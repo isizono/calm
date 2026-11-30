@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 _project_root = Path(__file__).resolve().parents[1]
@@ -125,10 +126,14 @@ def iter_delivered(root: Path, body: str) -> Iterator[tuple[str, str, str]]:
             yield d.get("timestamp", ""), f"{path.parent.name}/{path.stem}", text or ""
 
 
-def regex_entry(regex: str) -> dict:
-    """_matchesに渡せる形のutteranceエントリ（DBの行の代わり）。"""
+def regex_entry(regex: str) -> sqlite3.Row:
+    """_matchesに渡せる形のutteranceエントリ（feedback_entriesの行の代わり）。"""
     cond = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": regex}]}
-    return {"id": 0, "name": "scan", "condition_json": json.dumps(cond)}
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT 0 AS id, 'scan' AS name, ? AS condition_json", (json.dumps(cond),)
+        ).fetchone()
 
 
 def match_utterances(regex: str, utterances) -> list[tuple[str, str, str]]:
