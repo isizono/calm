@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sqlite3
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -26,7 +28,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from hooks.feedback_hook import _connect, _matches  # noqa: E402
+from hooks.feedback_hook import _connect, _matches, _resolve_db_path  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
 
 CLAUDE_HOME = Path.home() / ".claude"
@@ -58,6 +60,7 @@ def _utterance_of(d: dict) -> str | None:
 
 
 def _transcript_files(root: Path) -> list[Path]:
+    # <project>/<session>/subagents/ 配下はエージェント同士のやり取りなので、直下だけを見る
     return sorted(p for p in root.glob("*/*.jsonl"))
 
 
@@ -93,14 +96,18 @@ def iter_history_utterances(path: Path) -> Iterator[tuple[str, str, str]]:
 
 
 def iter_delivered(root: Path, body: str) -> Iterator[tuple[str, str, str]]:
-    """bodyが載ったUserPromptSubmit配達ごとに、親を辿って見つけた人間の発話を返す。"""
+    """bodyが載ったUserPromptSubmit配達ごとに、親を辿って見つけた人間の発話を返す。
+
+    resumeで複製されたtranscriptの配達行はuuidが元と同じなので、uuidで重複を除く。
+    """
     needle = f"- {body}("
+    seen: set[str] = set()
     for path in _transcript_files(root):
         by_uuid: dict[str, dict] = {}
         for d in _read_lines(path):
             if "uuid" in d:
                 by_uuid[d["uuid"]] = d
-        for d in by_uuid.values():
+        for uuid, d in by_uuid.items():
             att = d.get("attachment") or {}
             if (
                 att.get("type") != "hook_additional_context"
@@ -108,6 +115,9 @@ def iter_delivered(root: Path, body: str) -> Iterator[tuple[str, str, str]]:
                 or needle not in json.dumps(att.get("content"), ensure_ascii=False)
             ):
                 continue
+            if uuid in seen:
+                continue
+            seen.add(uuid)
             parent = by_uuid.get(d.get("parentUuid") or "")
             while parent is not None and _utterance_of(parent) is None:
                 parent = by_uuid.get(parent.get("parentUuid") or "")
@@ -127,10 +137,21 @@ def match_utterances(regex: str, utterances) -> list[tuple[str, str, str]]:
 
 
 def _entry_body(name: str) -> str:
+    db = _resolve_db_path()
+    # _connectはファイルが無いと空のDBを作るので、開く前に確かめる
+    if not Path(db).is_file():
+        sys.exit(f"DBが見つからない: {db}")
     conn = _connect()
-    row = conn and conn.execute(
-        "SELECT body FROM feedback_entries WHERE name = ? AND deleted_at IS NULL", (name,)
-    ).fetchone()
+    if conn is None:
+        sys.exit(f"DBを開けない: {db}")
+    try:
+        row = conn.execute(
+            "SELECT body FROM feedback_entries WHERE name = ? AND deleted_at IS NULL", (name,)
+        ).fetchone()
+    except sqlite3.OperationalError as e:
+        sys.exit(f"DBからエントリを読めない: {db}: {e}")
+    finally:
+        conn.close()
     if not row:
         sys.exit(f"エントリが見つからない: {name}")
     return row["body"]
@@ -156,6 +177,11 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
 
     if args.cmd == "match":
+        # _matchesは不正な正規表現を「当たらない」として扱うので、走査前に弾く
+        try:
+            re.compile(args.regex)
+        except re.error as e:
+            sys.exit(f"正規表現が不正: {args.regex}: {e}")
         utterances = (
             iter_history_utterances(args.history)
             if args.source == "history"

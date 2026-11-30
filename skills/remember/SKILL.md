@@ -100,7 +100,8 @@ description: 【必須】ユーザーに記憶を頼まれたとき、保存先�
 │   │      観測した表記に、ありうる揺れを正規表現の選択肢として足す。誤変換の
 │   │      結果がありふれた語（これ・コード等）なら単独では当てず、前後の語との
 │   │      組み合わせ条件にするか、エントリにしない。書く前に
-│   │      scripts/utterance_scan.py で過去の発話に当て直し、誤爆が多ければ締める
+│   │      scripts/utterance_scan.py で過去の発話に当て直し（使い方はスクリプトの
+│   │      docstringを見る）、誤爆が多ければ締める
 │   ├─ 踏む直前に自分が言いがちな言い回し → エントリ（strength=notify・
 │   │    timing=output、conditionのfieldは'text'。書いたあと報告）
 │   │    ※次の区切り（次のUserPromptSubmit）で届く。止めはしない。人間の
