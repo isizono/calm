@@ -294,8 +294,29 @@ def load_rows(path: Path) -> dict[str, dict[str, Any]]:
     # 壊れた行があれば例外で止める(読み飛ばすと書き戻しで過去の集計が消える)
     if not path.exists():
         return {}
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return {row["date"]: row for row in rows}
+    rows: dict[str, dict[str, Any]] = {}
+    for number, line in enumerate(path.read_bytes().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line.decode("utf-8"))
+            date.fromisoformat(row["date"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"{path} の{number}行目が壊れている") from exc
+        rows[row["date"]] = row
+    return rows
+
+
+def load_remote_state(path: Path) -> dict[str, int] | None:
+    """前回の読み取り位置。まだ無ければNone、読めない内容ならValueError。"""
+    if not path.exists():
+        return None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or not all(
+        isinstance(state.get(key), int) and state[key] >= 0 for key in ("inode", "offset")
+    ):
+        raise ValueError("inode か offset が無いか不正")
+    return state
 
 
 def _ratio_lines(rows: list[dict[str, Any]], key: str) -> str:
@@ -511,7 +532,11 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None, tz: tzin
     today = (now or datetime.now(timezone.utc)).astimezone(tz).date()  # noqa: UP017 (Python 3.9)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     daily_path = args.out_dir / f"daily-{args.label}.jsonl"
-    old = load_rows(daily_path)
+    try:
+        old = load_rows(daily_path)
+    except ValueError as exc:
+        print(f"{exc}。何も書き換えずに終了する", file=sys.stderr)
+        return 1
 
     days = args.days or (DEFAULT_DAYS if old else FIRST_RUN_DAYS)
     start = today - timedelta(days=days - 1)
@@ -528,7 +553,12 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None, tz: tzin
     failed = False
     if args.remote_log:
         try:
-            previous = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
+            previous = load_remote_state(state_path)
+        except (OSError, ValueError):
+            print(f"{state_path} を読めないので、リモートログの基準を置き直す", file=sys.stderr)
+            previous = None
+            failed = True
+        try:
             count, state = read_remote_log(args.remote_log, previous)
         except OSError as exc:
             print(f"リモートログを読めない: {exc.strerror}", file=sys.stderr)

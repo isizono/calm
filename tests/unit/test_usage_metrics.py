@@ -330,6 +330,43 @@ def test_remote_log_counts_only_lines_added_after_the_first_run(dirs, tmp_path):
     assert today_count() == 24
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [b"", b"{", b"\xff", b"[]", b'{"inode": 1}', b'{"inode": 1, "offset": "0"}', b'{"inode": 1, "offset": -1}'],
+)
+def test_unreadable_remote_state_resets_the_baseline_and_still_writes(dirs, tmp_path, capsys, broken):
+    _write(dirs[0] / "p" / f"{SID}.jsonl", [_human("u1")])
+    log = tmp_path / "remote.log"
+    log.write_text("CallToolRequest\n", encoding="utf-8")
+    dirs[1].mkdir()
+    state = dirs[1] / "remote-log-state-local.json"
+    state.write_bytes(broken)
+
+    assert _run(dirs, "--remote-log", str(log)) == 1
+    assert len(capsys.readouterr().err.splitlines()) == 1
+    row = _rows(dirs)["2026-05-10"]
+    assert (row["human_turns"], row["remote_log_calls"]) == (1, None)
+    assert (dirs[1] / "summary-local.md").exists()
+    assert json.loads(state.read_text(encoding="utf-8"))["offset"] == log.stat().st_size
+
+    assert _run(dirs, "--remote-log", str(log)) == 0
+    assert _rows(dirs)["2026-05-10"]["remote_log_calls"] == 0
+
+
+@pytest.mark.parametrize("broken", [b'{"date": "2026-05', b"\xff", b"[]", b"{}", b'{"date": "x"}'])
+def test_broken_daily_line_stops_without_rewriting_anything(dirs, capsys, broken):
+    _write(dirs[0] / "p" / f"{SID}.jsonl", [_human("u1")])
+    _run(dirs)
+    daily = dirs[1] / "daily-local.jsonl"
+    daily.write_bytes(daily.read_bytes() + broken + b"\n")
+    before = {p.name: p.read_bytes() for p in dirs[1].iterdir()}
+    capsys.readouterr()
+
+    assert _run(dirs) == 1
+    assert f"{daily} の2行目" in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in dirs[1].iterdir()} == before
+
+
 @pytest.fixture
 def calm_server():
     """MCPエンドポイントの代役。応答はSSEで返す。"""
