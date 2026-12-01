@@ -5,6 +5,7 @@ stdio <-> HTTP ブリッジは統合テストで検証する。
 """
 import asyncio
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -851,6 +852,72 @@ class TestBridgeSessionTermination:
             asyncio.run(launcher._bridge(launcher._StdinBridgeState()))
 
         assert captured["terminate_on_close"] is True
+        # 大きなツール結果が1件のSSEイベントで届くため、SDK既定の上限は使わない
+        assert captured["max_sse_event_size"] is None
+
+
+class TestBridgeProtocolVersionHeader:
+    """_bridge: initializeで合意した版を、以降の送信のヘッダに載せる。
+
+    SDKのtransportは素通しのメッセージからは版を拾わないため、載せ忘れるとサーバーは
+    古い版のクライアントとして扱う。
+    """
+
+    def test_stamps_negotiated_version_after_initialize(self, monkeypatch):
+        import types as std_types
+        from contextlib import asynccontextmanager
+
+        import anyio
+        import mcp.client.streamable_http as streamable_http_module
+        from mcp import types
+        from mcp.shared.message import SessionMessage
+
+        sent: list = []
+        state = launcher._StdinBridgeState()
+
+        def request(request_id: int, method: str):
+            return SessionMessage(
+                types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+            )
+
+        @asynccontextmanager
+        async def fake_client(**kwargs):
+            read_send, read_recv = anyio.create_memory_object_stream(10)
+            write_send, write_recv = anyio.create_memory_object_stream(10)
+
+            async def serve() -> None:
+                async for session_msg in write_recv:
+                    sent.append(session_msg)
+                    if session_msg.message.method == "initialize":
+                        await read_send.send(
+                            SessionMessage(
+                                types.JSONRPCResponse(
+                                    jsonrpc="2.0",
+                                    id=session_msg.message.id,
+                                    result={"protocolVersion": "2025-11-25"},
+                                )
+                            )
+                        )
+                        while state.protocol_version is None:
+                            await anyio.sleep(0.01)
+                        state.outbound.put_nowait(request(2, "tools/list"))
+                        state.outbound.put_nowait(None)
+                await read_send.aclose()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(serve)
+                yield (read_recv, write_send)
+
+        monkeypatch.setattr(streamable_http_module, "streamable_http_client", fake_client)
+        monkeypatch.setattr(
+            launcher.sys, "stdout", std_types.SimpleNamespace(buffer=io.BytesIO())
+        )
+        state.outbound.put_nowait(request(1, "initialize"))
+
+        asyncio.run(asyncio.wait_for(launcher._bridge(state), timeout=5.0))
+
+        assert sent[0].metadata is None
+        assert sent[1].metadata.headers == {"mcp-protocol-version": "2025-11-25"}
 
 
 class TestBridgeIdentityHeader:
@@ -963,11 +1030,8 @@ class TestHeartbeatLoop:
             _read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, _write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await _read_send.aclose()
                 await _write_recv.aclose()
@@ -1035,9 +1099,6 @@ class TestBridgeStdinEofWithHeartbeat:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _mirror_write_closure() -> None:
                 # write_stream（queue_to_server が stdin EOF 後に aclose する側）
                 # のクローズを検知したら read_stream 側も閉じる。
@@ -1050,7 +1111,7 @@ class TestBridgeStdinEofWithHeartbeat:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_mirror_write_closure)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1128,11 +1189,8 @@ class TestBridgeStdinEofGraceTimeout:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -1183,14 +1241,11 @@ class TestServerToStdoutConsecutiveExceptionCap:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             for _ in range(5):
                 await read_send.send(RuntimeError("stream hiccup"))
 
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -1317,9 +1372,6 @@ class TestOutboundQueuePersistsAcrossBridgeFailure:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _capture_writes() -> None:
                 try:
                     async for session_msg in write_recv:
@@ -1330,7 +1382,7 @@ class TestOutboundQueuePersistsAcrossBridgeFailure:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_capture_writes)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1388,9 +1440,6 @@ class TestPendingRequestFailsOnBridgeDisconnect:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _kill_after_send() -> None:
                 # 送信を1件確認したらread_stream側を閉じ、サーバーが応答せず
                 # 切断する状況を模す
@@ -1401,7 +1450,7 @@ class TestPendingRequestFailsOnBridgeDisconnect:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_kill_after_send)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1465,18 +1514,13 @@ class TestPendingIdsDistinguishMessageDirection:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _echo_request_with_same_id() -> None:
                 # サーバー側から、pendingにあるid=1と同じidのJSONRPCRequestを
                 # 送る。Response/Errorではないため、これを受け取ってもpending_ids
                 # からid=1が消えないはず
                 async for _ in write_recv:
-                    bogus_request = mcp_types.JSONRPCMessage(
-                        root=mcp_types.JSONRPCRequest(
-                            jsonrpc="2.0", id=1, method="server/bogus", params={}
-                        )
+                    bogus_request = mcp_types.JSONRPCRequest(
+                        jsonrpc="2.0", id=1, method="server/bogus", params={}
                     )
                     await read_send.send(SessionMessage(bogus_request))
                 await read_send.aclose()
@@ -1484,7 +1528,7 @@ class TestPendingIdsDistinguishMessageDirection:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_echo_request_with_same_id)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1553,11 +1597,8 @@ class TestRetryLoopCancellationWhileBridgeConnected:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -2097,9 +2138,6 @@ class TestStdinAndRetryLoopIntegration:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _serve_one_then_disconnect() -> None:
                 # 1件受け取ったら切断する。1回目は応答せずに切断（サーバー側
                 # 切断を模す）、2回目以降は応答してから切断する
@@ -2107,12 +2145,10 @@ class TestStdinAndRetryLoopIntegration:
                 # ことを検証するため）。
                 async for session_msg in write_recv:
                     if call_no >= 2:
-                        req = session_msg.message.root
-                        resp = types.JSONRPCMessage(
-                            root=types.JSONRPCResponse(
+                        req = session_msg.message
+                        resp = types.JSONRPCResponse(
                                 jsonrpc="2.0", id=req.id, result={}
                             )
-                        )
                         await read_send.send(SessionMessage(resp))
                     await read_send.aclose()
                     return
@@ -2120,7 +2156,7 @@ class TestStdinAndRetryLoopIntegration:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_serve_one_then_disconnect)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
