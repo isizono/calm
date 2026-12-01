@@ -18,12 +18,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import config_registry
-from src.db import get_connection
+from src.db import get_connection, get_db_path
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
 from src.services import (
     activity_service,
     ask_service,
+    backup_service,
     budget_service,
     citation_renderer,
     decision_service,
@@ -302,6 +303,13 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
         refresh_instructions()
     except Exception:
         logger.exception("failed to add habits to instructions")
+
+    try:
+        warning = backup_service.check_health_and_snapshot(get_db_path())
+        if warning:
+            logger.warning(warning)
+    except Exception:
+        logger.exception("DB health check / snapshot failed")
 
     if heal_habit_projection:
         try:
@@ -3350,7 +3358,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    from src.db import get_db_path, init_database, verify_sqlite_vec
+    from src.db import init_database, verify_sqlite_vec
 
     if args.transport == "http":
         # verify_sqlite_vec/init_databaseより前にログをファイルへ永続化する。

@@ -1,8 +1,7 @@
 """DBスナップショット: 取得・ヘルスチェック・ローテーション・復元
 
 種別（kind）ごとにディレクトリと保持世代数を分けて管理する。
-periodicはSessionStart hookから呼び出される既存経路との互換のため、
-DBと同階層の snapshots/ 直下に据え置く。他の種別は snapshots/<kind>/ に置く。
+periodicはDBと同階層の snapshots/ 直下に置く。他の種別は snapshots/<kind>/ に置く。
 """
 import argparse
 import json
@@ -10,6 +9,7 @@ import logging
 import shutil
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -249,6 +249,69 @@ def should_take_snapshot(snapshot_dir: Path | None = None, interval_hours: int |
 
 
 # =============================================
+# 定期スナップショット（サーバー起動時・check_in時）
+# =============================================
+
+_ANOMALY_HEADER = (
+    "\U0001f6a8\U0001f6a8\U0001f6a8 【緊急】DBデータ異常減少を検知 \U0001f6a8\U0001f6a8\U0001f6a8\n"
+    "\n"
+    "前回スナップショットと比較して以下のテーブルで大幅なデータ減少を確認:\n"
+)
+_ANOMALY_FOOTER = (
+    "\n"
+    "\u26a1 データ消失インシデントの可能性があります。\n"
+    "\u26a1 スナップショットからの復元が可能です。\n"
+    "\u26a1 ユーザーに即座に状況を報告し、復元するか確認してください。\n"
+    "\u26a1 db-recovery スキルを発動して自律復旧を進めてください(手動手順は calm:man を参照)。\n"
+)
+
+_snapshot_lock = threading.Lock()
+
+
+def check_health_and_snapshot(db_path: str) -> str | None:
+    """ヘルスチェックし、異常があれば警告文を返す。正常なら定期スナップショットを裏で取る。
+
+    異常時はスナップショットを取らない（減った状態で正常な世代を押し出さないため）。
+    DBファイルが無ければ何もしない。
+    """
+    if not Path(db_path).exists():
+        return None
+    snapshot_dir = snapshot_dir_for(db_path, "periodic")
+    result = health_check(db_path, snapshot_dir)
+    if not result.is_healthy:
+        return _ANOMALY_HEADER + "\n".join(result.warnings) + "\n" + _ANOMALY_FOOTER
+    start_snapshot_if_due(db_path, snapshot_dir)
+    return None
+
+
+def start_snapshot_if_due(db_path: str, snapshot_dir: Path) -> threading.Thread | None:
+    """取得間隔を過ぎていればスナップショットを別スレッドで取る。
+
+    同じプロセスで取得中なら何もせずNoneを返す。スレッドはdaemonにしない
+    （プロセス終了でコピーが途中のまま残らないようにする）。
+    """
+    if not _snapshot_lock.acquire(blocking=False):
+        return None
+
+    def _run() -> None:
+        try:
+            if should_take_snapshot(snapshot_dir, db_path=db_path):
+                take_snapshot(db_path, snapshot_dir)
+        except Exception:
+            logger.exception("periodic snapshot failed")
+        finally:
+            _snapshot_lock.release()
+
+    thread = threading.Thread(target=_run, name="db-snapshot")
+    try:
+        thread.start()
+    except RuntimeError:
+        _snapshot_lock.release()
+        raise
+    return thread
+
+
+# =============================================
 # 取得・ローテーション
 # =============================================
 
@@ -257,7 +320,7 @@ def _unique_snapshot_paths(snapshot_dir: Path) -> tuple[Path, Path]:
     """衝突しないスナップショットの.db/.jsonパスを発行し、.dbを空ファイルとして確保する。
 
     同一秒内に複数回取得される場合（restore()のprerestore退避が短時間に連続する、
-    複数プロセスがほぼ同時にSessionStart hookを発火する等）に既存ファイルを上書き
+    複数プロセスがほぼ同時にサーバーを起動する等）に既存ファイルを上書き
     しないよう、open(path, "x")（O_CREAT | O_EXCL）で.dbをアトミックに排他作成して
     ファイル名を確定する。.existsチェック→作成の間に別プロセスが割り込むTOCTOUを避ける。
     確保される.dbは0バイトの空ファイル（＝空DB扱い）で、呼び出し側がbackup()または

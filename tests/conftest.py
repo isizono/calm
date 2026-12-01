@@ -152,6 +152,26 @@ def _synchronous_fetch_telemetry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _synchronous_periodic_snapshot(monkeypatch):
+    """定期スナップショットの別スレッドを、呼び出し内でjoinしてから返すようにする。
+
+    スレッドがテスト終了後も生きていると、一時ディレクトリの削除や次のテストの
+    DBと競合する（`_synchronous_telemetry` と同じ理由）。
+    """
+    from src.services import backup_service
+
+    original = backup_service.start_snapshot_if_due
+
+    def synchronous_wrapper(*args, **kwargs):
+        thread = original(*args, **kwargs)
+        if thread is not None:
+            thread.join(timeout=10.0)
+        return thread
+
+    monkeypatch.setattr(backup_service, "start_snapshot_if_due", synchronous_wrapper)
+
+
+@pytest.fixture(autouse=True)
 def _no_implicit_embedding_backfill(monkeypatch):
     """embeddingサーバー接続成立時に自動起動するバックフィルスレッドをテストでは起動させない。
 
