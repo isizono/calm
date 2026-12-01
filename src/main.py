@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast, get_args
 
+import fastmcp
 from fastmcp import Context, FastMCP
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -274,6 +275,10 @@ class _FullDocstringMCP(FastMCP):
 
         return decorator
 
+
+# ツール一覧は実行中に変わらない。subscriptions/listenを提供すると、開いたままの
+# ストリームが処理中リクエストに数えられ、陳腐化時の自動再起動が進まなくなる。
+fastmcp.settings.enable_subscriptions_listen = False
 
 # MCPサーバーを作成
 mcp = _FullDocstringMCP("calm", instructions=build_instructions())
