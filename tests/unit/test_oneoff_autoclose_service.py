@@ -17,6 +17,7 @@ from src.services.activity_service import add_activity, update_activity
 from src.services.checkin_tier_service import collect_and_assemble as check_in
 from src.services.material_service import add_material
 from src.services.relation_service import add_relation
+from src.services.retract_service import retract
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision, add_log
 
@@ -420,9 +421,11 @@ def _goal_rows(goal_id) -> list:
         c.close()
 
 
-@pytest.mark.parametrize("record_type", ["decision", "material", "log"])
-def test_each_record_type_counts_as_evidence(conn, record_type):
-    target = _activity()
+_RECORD_TABLES = {"decision": "decisions", "material": "materials", "log": "discussion_logs"}
+
+
+def _linked_record(activity_id: int, record_type: str, created: str | None = None) -> int:
+    """記録を作ってactivityに結ぶ。createdを渡すと記録の作成時刻をその値にする。"""
     topic_id = add_topic(title="話題", description="d", tags=["domain:chat"])["topic_id"]
     if record_type == "decision":
         record_id = add_decision(topic_id=topic_id, decision="決定", reason="理由")["decision_id"]
@@ -430,16 +433,79 @@ def test_each_record_type_counts_as_evidence(conn, record_type):
         record_id = add_material("資材", "c", ["domain:chat"], "テスト")["material_id"]
     else:
         record_id = add_log(topic_id=topic_id, title="経緯", content="c")["log_id"]
-    _link_record(target, record_type, record_id)
+    _link_record(activity_id, record_type, record_id)
+    if created is not None:
+        c = get_connection()
+        try:
+            c.execute(
+                f"UPDATE {_RECORD_TABLES[record_type]} SET created_at = ? WHERE id = ?",
+                (created, record_id),
+            )
+            c.commit()
+        finally:
+            c.close()
+    return record_id
+
+
+@pytest.mark.parametrize("record_type", list(_RECORD_TABLES))
+@pytest.mark.parametrize(
+    ("created", "status"),
+    [
+        ({"days": 59}, "completed"),
+        # activityの作成と同時刻の記録は数え、1秒でも前なら数えない
+        ({"days": 60}, "completed"),
+        ({"days": 60, "seconds": 1}, "shelved"),
+        ({"days": 90}, "shelved"),
+    ],
+)
+def test_only_records_made_since_the_activity_count_as_evidence(conn, record_type, created, status):
+    target = _activity()
+    _linked_record(target, record_type, _ago(**created))
+    _age(target, created=_ago(days=60))
+
+    assert [c["status"] for c in _candidates(conn)] == [status]
+
+
+@pytest.mark.parametrize("record_type", list(_RECORD_TABLES))
+def test_retracted_record_is_not_evidence(conn, record_type):
+    target = _activity()
+    record_id = _linked_record(target, record_type)
+    assert retract(record_type, [record_id])["success"] == [record_id]
+    _age(target)
+
+    assert [c["status"] for c in _candidates(conn)] == ["shelved"]
+
+
+@pytest.mark.parametrize("record_type", list(_RECORD_TABLES))
+def test_one_valid_record_among_invalid_ones_is_enough(conn, record_type):
+    target = _activity()
+    retract("log", [_linked_record(target, "log")])
+    _linked_record(target, "decision", _ago(days=90))
+    _linked_record(target, record_type, _ago(days=20))
     _age(target)
 
     assert [c["status"] for c in _candidates(conn)] == ["completed"]
 
 
-def test_topic_alone_is_not_evidence(conn):
-    target = _activity()
+def test_record_linked_to_another_activity_is_not_evidence(conn):
+    target, other = _activity(), _activity(title="もう1件", status="completed")
+    for record_type in _RECORD_TABLES:
+        _linked_record(other, record_type)
+    _age(target)
+
+    assert [c["status"] for c in _candidates(conn)] == ["shelved"]
+
+
+@pytest.mark.parametrize("record_type", list(_RECORD_TABLES))
+def test_topic_sharing_its_number_with_a_record_is_not_evidence(conn, record_type):
+    target, other = _activity(), _activity(title="もう1件", status="completed")
     topic_id = add_topic(title="話題", description="d", tags=["domain:chat"])["topic_id"]
     _link_record(target, "topic", topic_id)
+    while _linked_record(other, record_type) < topic_id:
+        pass
+    assert conn.execute(
+        f"SELECT COUNT(*) FROM {_RECORD_TABLES[record_type]} WHERE id = ?", (topic_id,)
+    ).fetchone()[0] == 1
     _age(target)
 
     assert [c["status"] for c in _candidates(conn)] == ["shelved"]

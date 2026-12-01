@@ -20,6 +20,25 @@ _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
 
 
+# 成果とみなす記録: 取り消されておらず、activityの作成以降に作られたもの。
+# 起票時に背景として結んだ既存の記録は、その相談で何かをした証拠にならない。
+# relationsのCHECKにより、activityとこれらの組は必ずactivityがsource側になる
+_RECORD_MADE_DURING_ACTIVITY = " UNION ALL ".join(
+    f"""
+    SELECT 1 FROM activities a
+    JOIN relations r ON r.source_type = 'activity' AND r.source_id = a.id
+                    AND r.target_type = '{record_type}'
+    JOIN {table} x ON x.id = r.target_id
+    WHERE a.id = :id AND x.retracted_at IS NULL AND x.created_at >= a.created_at
+    """
+    for record_type, table in (
+        ("decision", "decisions"),
+        ("material", "materials"),
+        ("log", "discussion_logs"),
+    )
+)
+
+
 def _cutoff(now: datetime, days: int) -> str:
     return (now.astimezone(UTC) - timedelta(days=days)).strftime(_TIMESTAMP_FORMAT)
 
@@ -169,17 +188,7 @@ def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tupl
             return "completed", "goalの条件が終端"
         return "shelved", "goalに充足した条件が無い"
 
-    has_record = _exists(
-        conn,
-        """
-        SELECT 1 FROM relations
-        WHERE (source_type = 'activity' AND source_id = :id
-               AND target_type IN ('decision', 'material', 'log'))
-           OR (target_type = 'activity' AND target_id = :id
-               AND source_type IN ('decision', 'material', 'log'))
-        """,
-        {"id": activity_id},
-    )
+    has_record = _exists(conn, _RECORD_MADE_DURING_ACTIVITY, {"id": activity_id})
     return ("completed", "成果の記録あり") if has_record else ("shelved", "成果の記録なし")
 
 
