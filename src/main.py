@@ -82,6 +82,7 @@ from src.services.tag_service import (
 from src.services.tag_service import (
     update_tag as _update_tag,
 )
+from src.skill_catalog import build_skill_provider
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +319,9 @@ from src.middleware.destination_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(DestinationCandidateMiddleware())
+
+# MCPサーバーに直接つないだクライアントへskillを配る
+mcp.add_provider(build_skill_provider())
 
 # サーバー再起動後も既存クライアントがMCPセッションを張り直さずに続行できるよう、
 # MCPセッションIDをサーバー側に保持しない（stateless）。呼び出し元の識別は
