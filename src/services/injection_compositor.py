@@ -58,13 +58,14 @@ def compose(
     conn: sqlite3.Connection,
     session_id: str | None,
     sections: list[Section],
+    failures: list[str] | None = None,
 ) -> str:
     """priority昇順にセクションを評価し、宣言予算内の文字列へ組み立てる。
 
     各セクションのbuilderにはconn（位置引数）とsession_id（キーワード引数）を渡す。
 
     セクション単位のtry/exceptで例外を握り、そのセクションを空扱いにして残りは
-    続行する。この握り自体は沈黙させず、
+    続行する（failuresを渡すと、握った節の名前をそこへ追記する）。この握り自体は沈黙させず、
     signal_events へ machine_error として記録する（設計上fail-openな箇所が
     無警告のまま常態化するのを防ぐため）。
 
@@ -90,6 +91,8 @@ def compose(
                 summary=f"section '{section.name}' failed: {e}"[:200],
                 source=f"checkin:section:{section.name}",
             )
+            if failures is not None:
+                failures.append(section.name)
             continue
         if not text:
             continue

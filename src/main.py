@@ -125,7 +125,9 @@ INSTRUCTIONS_MAX_CHARS = 4000
 def build_instructions_with_habits(always_contents: list[str]) -> str:
     """RULES全文の後ろに、always層のhabitを1件1行でINSTRUCTIONS_MAX_CHARS以内に足す。
 
-    入り切らない分は行の途中で切らず、残り件数の1行に置き換える。
+    RULESは常に全文を返す（RULESだけで上限に近い・超えるときは、habitも
+    「他N件」の行も足さずRULESだけを返す）。入り切らない分は行の途中で切らず、
+    残り件数の1行に置き換える。
     """
     if not always_contents:
         return RULES
@@ -136,6 +138,8 @@ def build_instructions_with_habits(always_contents: list[str]) -> str:
         return text
 
     room = INSTRUCTIONS_MAX_CHARS - len(head) - len(f"- 他{len(lines)}件 → get_habits\n")
+    if room < 0:
+        return RULES
     kept: list[str] = []
     for line in lines:
         room -= len(line) + 1

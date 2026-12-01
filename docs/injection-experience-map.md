@@ -18,6 +18,8 @@
 
 ### check_in応答に添える一覧と通知
 
+check_inを呼ばないセッションには、一覧とDB異常の警告は届かない（instructionsだけが届く）。
+
 `env.dashboard`・`env.notices`は同じ呼び出し元の最初のcheck_inにだけ付き（呼び出し元を特定できなければ毎回、サブエージェントには付けない）、`env.alerts`は毎回付く。いずれも`check_in`の全体予算の外である。
 
 | 節 | 予算（字） | 保証種別 | 備考 |

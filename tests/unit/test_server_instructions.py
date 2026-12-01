@@ -128,3 +128,33 @@ def test_startup_heals_habits_projection_only_when_asked(temp_db, monkeypatch, t
 
     main.run_startup_tasks(heal_habit_projection=True)
     assert path.exists()
+
+
+def test_rules_are_never_cut_and_nothing_is_added_when_no_room_is_left(monkeypatch):
+    long_rules = "# 長いRULES\n" + "あ" * (main.INSTRUCTIONS_MAX_CHARS + 100)
+    monkeypatch.setattr(main, "RULES", long_rules)
+
+    assert main.build_instructions_with_habits(["habit"]) == long_rules
+
+
+def test_rules_near_limit_get_no_habit_lines_and_no_remainder_line_that_would_overflow(monkeypatch):
+    # 見出しと「他N件」の行すら入らない余白しか無い
+    rules = "R" * (main.INSTRUCTIONS_MAX_CHARS - 20)
+    monkeypatch.setattr(main, "RULES", rules)
+
+    text = main.build_instructions_with_habits(["a" * 50, "b" * 50])
+
+    assert text == rules
+    assert len(text) <= main.INSTRUCTIONS_MAX_CHARS
+
+
+def test_remainder_line_only_when_no_habit_fits_but_the_line_does(monkeypatch):
+    head_len = len("\n## 振る舞い\n\n")
+    remainder = "- 他2件 → get_habits\n"
+    rules = "R" * (main.INSTRUCTIONS_MAX_CHARS - head_len - len(remainder))
+    monkeypatch.setattr(main, "RULES", rules)
+
+    text = main.build_instructions_with_habits(["a" * 50, "b" * 50])
+
+    assert text == f"{rules}\n## 振る舞い\n\n- 他2件 → get_habits\n"
+    assert len(text) == main.INSTRUCTIONS_MAX_CHARS

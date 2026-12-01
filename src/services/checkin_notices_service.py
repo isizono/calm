@@ -352,17 +352,6 @@ _DASHBOARD_SECTIONS: list[Section] = [
 ]
 
 
-def _first_time_for(caller_id: str | None) -> bool:
-    if caller_id is None:
-        return True
-    with _shown_callers_lock:
-        if caller_id in _shown_callers:
-            return False
-        session_identity.evict_for_new_key(_shown_callers, _SHOWN_CALLERS_MAX)
-        _shown_callers[caller_id] = True
-        return True
-
-
 def _cli_session_id(caller_id: str | None) -> str | None:
     """打刻（last_heartbeat_session_id）と照合する、呼び出し元CLIのセッション識別子。"""
     if caller_id is None:
@@ -371,21 +360,62 @@ def _cli_session_id(caller_id: str | None) -> str | None:
     return resolved.get("cli_session_id") if resolved else None
 
 
+def _shown_key(caller_id: str | None, cli_session_id: str | None) -> str | None:
+    """出し済みの管理キー。CLIのセッションが解決できればそれ、できなければブリッジ。
+
+    同じブリッジ（同じlauncher）で/clearやresumeをするとCLIのセッションだけが
+    替わるため、解決できるときはCLIのセッションを優先する。呼び出し元を特定
+    できないときはNone（毎回出す）。
+    """
+    if caller_id is None:
+        return None
+    if cli_session_id is not None:
+        return f"cli:{cli_session_id}"
+    return f"bridge:{caller_id}"
+
+
+def _already_shown(key: str | None) -> bool:
+    if key is None:
+        return False
+    with _shown_callers_lock:
+        return key in _shown_callers
+
+
+def _mark_shown(key: str | None) -> None:
+    if key is None:
+        return
+    with _shown_callers_lock:
+        if key not in _shown_callers:
+            session_identity.evict_for_new_key(_shown_callers, _SHOWN_CALLERS_MAX)
+        _shown_callers[key] = True
+
+
 def _build_overview() -> dict[str, str]:
+    """このセッションで最初のcheck_inなら一覧と通知を組んで返す。
+
+    出し済みの登録は組み立てが済んでからにする。組み立てが例外になる、または
+    節が失敗して何も出せなかったときは登録せず、次のcheck_inでもう一度試す
+    （並行する2つのcheck_inで二重に出ることは許容する）。
+    """
     caller_id = session_identity.get_bridge_session_id()
-    if not _first_time_for(caller_id):
-        return {}
     session_id = _cli_session_id(caller_id)
+    key = _shown_key(caller_id, session_id)
+    if _already_shown(key):
+        return {}
+    failures: list[str] = []
     conn = get_connection()
     try:
         # noticesを先に組む（節がDBを書き換えても一覧に反映される順にする）
         built = {
-            "notices": compose(conn, session_id, _NOTICE_SECTIONS),
-            "dashboard": compose(conn, session_id, _DASHBOARD_SECTIONS),
+            "notices": compose(conn, session_id, _NOTICE_SECTIONS, failures),
+            "dashboard": compose(conn, session_id, _DASHBOARD_SECTIONS, failures),
         }
     finally:
         conn.close()
-    return {key: text for key, text in built.items() if text}
+    shown = {key_: text for key_, text in built.items() if text}
+    if shown or not failures:
+        _mark_shown(key)
+    return shown
 
 
 def attach_checkin_extras(result: dict) -> None:

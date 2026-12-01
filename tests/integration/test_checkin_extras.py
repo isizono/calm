@@ -195,3 +195,92 @@ def test_one_failing_section_leaves_the_others(activity_id, monkeypatch):
 
     assert "dashboard" not in env
     assert "未トリアージのシグナル" in env["notices"]
+
+
+def _first_dashboard(env: dict) -> bool:
+    return "dashboard" in env
+
+
+def test_failed_build_does_not_mark_the_caller_as_shown(activity_id, monkeypatch):
+    """組み立てが例外で落ちたセッションにも、次のcheck_inで一覧が出る。"""
+    _as_caller(monkeypatch, "bridge-a")
+    real = checkin_notices_service.get_connection
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("db busy")
+        return real()
+
+    monkeypatch.setattr(checkin_notices_service, "get_connection", flaky)
+
+    first = _call("check_in", {"activity_id": activity_id})["env"]
+    second = _call("check_in", {"activity_id": activity_id})["env"]
+    third = _call("check_in", {"activity_id": activity_id})["env"]
+
+    assert not _first_dashboard(first)
+    assert _first_dashboard(second)
+    assert not _first_dashboard(third)
+
+
+def test_all_sections_failing_leaves_the_caller_unmarked(activity_id, monkeypatch):
+    """dashboardもnoticesも節の失敗で空になったときは、出し済みにしない。"""
+    _as_caller(monkeypatch, "bridge-a")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(checkin_notices_service.dashboard_service, "get_active_domains_with_conn", boom)
+        broken.setattr(
+            checkin_notices_service,
+            "_NOTICE_SECTIONS",
+            [checkin_notices_service.Section("boom", boom, 100, priority=0)],
+        )
+        env = _call("check_in", {"activity_id": activity_id})["env"]
+    assert "dashboard" not in env and "notices" not in env
+
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+def test_partial_section_failure_that_still_delivers_marks_the_caller(activity_id, monkeypatch):
+    """一部の節が失敗しても何か出せたなら出し済みにする（失敗が続く節で毎回出直さない）。"""
+    _as_caller(monkeypatch, "bridge-a")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        checkin_notices_service,
+        "_NOTICE_SECTIONS",
+        [checkin_notices_service.Section("boom", boom, 100, priority=0)],
+    )
+
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+def test_new_cli_session_on_same_bridge_gets_the_dashboard_again(activity_id, monkeypatch):
+    """同じブリッジで/clearやresumeをしてCLIのセッションが替わったら、再び出る。"""
+    _as_caller(monkeypatch, "bridge-a")
+    cli = {"id": "cli-1"}
+    monkeypatch.setattr(
+        checkin_notices_service.session_identity,
+        "resolve_cli_session",
+        lambda bridge: {"cli_session_id": cli["id"]},
+    )
+
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    cli["id"] = "cli-2"
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+def test_unresolvable_cli_session_falls_back_to_the_bridge_once(activity_id, monkeypatch):
+    _as_caller(monkeypatch, "bridge-a")
+    monkeypatch.setattr(checkin_notices_service.session_identity, "resolve_cli_session", lambda bridge: None)
+
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
