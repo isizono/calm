@@ -562,14 +562,18 @@ class _StdinBridgeState:
         self.outbound: asyncio.Queue = asyncio.Queue()
         self.pending_ids: set = set()
         self.stdin_eof = asyncio.Event()
+        # initializeで合意したプロトコル版。SDKのtransportは自分で拾わないため、
+        # 以降の送信に MCP-Protocol-Version ヘッダを付けるのに使う。
+        self.initialize_id: int | str | None = None
+        self.protocol_version: str | None = None
 
 
 def _message_id(message):
-    """JSONRPCMessageのroot（Request/Notification/Response/Error）からidを取り出す。
+    """JSONRPCMessage（Request/Notification/Response/Error）からidを取り出す。
 
     Notificationにはid自体が存在しないため、その場合はNoneを返す。
     """
-    return getattr(message.root, "id", None)
+    return getattr(message, "id", None)
 
 
 def _write_message_to_stdout(message) -> None:
@@ -584,12 +588,10 @@ def _write_jsonrpc_error(request_id, code: int, message: str) -> None:
     from mcp import types
 
     _write_message_to_stdout(
-        types.JSONRPCMessage(
-            root=types.JSONRPCError(
-                jsonrpc="2.0",
-                id=request_id,
-                error=types.ErrorData(code=code, message=message),
-            )
+        types.JSONRPCError(
+            jsonrpc="2.0",
+            id=request_id,
+            error=types.ErrorData(code=code, message=message),
         )
     )
 
@@ -618,12 +620,12 @@ def _handle_stdin_line(line: bytes, state: "_StdinBridgeState") -> None:
     from mcp.shared.message import SessionMessage
 
     try:
-        message = types.JSONRPCMessage.model_validate_json(line)
+        message = types.jsonrpc_message_adapter.validate_json(line, by_name=False)
     except Exception:
         logger.exception("Failed to parse stdin message")
         return
 
-    if getattr(message.root, "method", None) == "server/discover":
+    if getattr(message, "method", None) == "server/discover":
         request_id = _message_id(message)
         if request_id is not None:
             _write_jsonrpc_error(request_id, -32601, "Method not found")
@@ -821,13 +823,15 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 遅延import: デーモン起動ロジックはMCP SDKに依存しないため、
     # ブリッジ実行時まで重いimportを遅延させて起動速度を確保する
     import anyio
-    import httpx
+    import httpx2
     from mcp import types
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared._httpx_utils import (
         MCP_DEFAULT_SSE_READ_TIMEOUT,
         MCP_DEFAULT_TIMEOUT,
     )
+    from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
+    from mcp.shared.message import ClientMessageMetadata
 
     # stdin EOFとサーバー切断を区別するためのフラグ
     # stdin EOF: queue_to_serverが先に終了 → 正常終了
@@ -839,16 +843,16 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 呼び出し元セッション識別子の解決（src/infra/session_identity.py）が読む。
     #
     # create_mcp_http_clientはtrust_envを渡せないため、同等のデフォルト
-    # timeoutを明示してhttpx.AsyncClientを直接組み立てる。ローカルモードでは
+    # timeoutを明示してhttpx2.AsyncClientを直接組み立てる。ローカルモードでは
     # trust_env=False（環境のプロキシ設定を無視する）にする。ループバック
     # 接続が、手動プロキシ設定はあるが環境変数が無い環境で社内プロキシへ
     # 誤って送られるのを防ぐため（リモートモードはプロキシ経由が必要な
     # 場合があるため既定どおりtrust_env=Trueのままにする）。
-    http_client = httpx.AsyncClient(
+    http_client = httpx2.AsyncClient(
         headers={
             BRIDGE_SESSION_HEADER: _session_id,
         },
-        timeout=httpx.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+        timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
         trust_env=not _IS_LOCAL,
     )
     async with http_client:
@@ -861,7 +865,9 @@ async def _bridge(state: "_StdinBridgeState") -> None:
             url=MCP_ENDPOINT,
             http_client=http_client,
             terminate_on_close=True,
-        ) as (read_stream, write_stream, _get_session_id):
+            # 大きなツール結果が1件のSSEイベントで届くため、SDK既定の上限を外す。
+            max_sse_event_size=None,
+        ) as (read_stream, write_stream):
 
             async def queue_to_server() -> None:
                 """共有state.outboundキューから1件ずつ取り出し、write_streamに送る。
@@ -882,8 +888,17 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             state.outbound.put_nowait(None)
                             break
                         message = session_msg.message
-                        if isinstance(message.root, types.JSONRPCRequest):
-                            state.pending_ids.add(message.root.id)
+                        is_initialize = False
+                        if isinstance(message, types.JSONRPCRequest):
+                            state.pending_ids.add(message.id)
+                            if message.method == "initialize":
+                                is_initialize = True
+                                state.initialize_id = message.id
+                                state.protocol_version = None
+                        if state.protocol_version and not is_initialize:
+                            session_msg.metadata = ClientMessageMetadata(
+                                headers={MCP_PROTOCOL_VERSION_HEADER: state.protocol_version}
+                            )
                         await write_stream.send(session_msg)
                 finally:
                     await write_stream.aclose()
@@ -914,8 +929,18 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             continue
                         consecutive_exceptions = 0
                         message = session_msg_or_exc.message
-                        if isinstance(message.root, (types.JSONRPCResponse, types.JSONRPCError)):
-                            state.pending_ids.discard(message.root.id)
+                        if isinstance(message, types.JSONRPCError) and message.id is None:
+                            # idの無いエラーはどのリクエストにも対応づけられず、書き出すと
+                            # idキーの欠けた行になる。
+                            logger.warning(f"Dropping error without id from server: {message.error}")
+                            continue
+                        if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)):
+                            state.pending_ids.discard(message.id)
+                        if (
+                            isinstance(message, types.JSONRPCResponse)
+                            and message.id == state.initialize_id
+                        ):
+                            state.protocol_version = message.result.get("protocolVersion")
                         _write_message_to_stdout(message)
                 except anyio.ClosedResourceError:
                     pass
