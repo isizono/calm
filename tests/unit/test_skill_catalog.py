@@ -127,7 +127,14 @@ def test_local_only_usage_is_detected(tmp_path):
     (tmp_path / "bad" / "ref.md").write_text(
         "$CLAUDE_PLUGIN_ROOT $CLAUDE_PROJECT_DIR ${CLAUDE_SESSION_ID}", encoding="utf-8"
     )
-    assert len(_local_only_usages(tmp_path / "bad")) == 6
+    assert _local_only_usages(tmp_path / "bad") == [
+        "SKILL.md: !`",
+        "SKILL.md: frontmatter allowed-tools",
+        "SKILL.md: frontmatter hooks",
+        "ref.md: CLAUDE_PLUGIN_ROOT",
+        "ref.md: CLAUDE_PROJECT_DIR",
+        "ref.md: CLAUDE_SESSION_ID",
+    ]
 
 
 def test_broken_skill_is_dropped_and_logged(tmp_path, caplog):
