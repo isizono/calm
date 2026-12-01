@@ -204,7 +204,11 @@ def _normalize_repo_url(url: str) -> str | None:
 
 @functools.lru_cache(maxsize=32)
 def _origin_repo(location: str) -> str | None:
-    """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。"""
+    """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。
+
+    Noneも含めてキャッシュする。hookのような短命プロセスが前提で、長寿命プロセスから呼ぶとorigin設定後も古いNoneを返し続ける。
+    タイムアウトが重なったときの待ちは、場所ごとに最大GIT_TIMEOUT_SEC秒（同じ場所のgit呼び出しは1回）。
+    """
     try:
         result = subprocess.run(
             ["git", "-C", location, "remote", "get-url", "origin"],

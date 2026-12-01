@@ -288,4 +288,4 @@ def test_git_failure_leaves_the_hook_working(db, repos, monkeypatch, capsys, err
     reason = out["hookSpecificOutput"]["permissionDecisionReason"]
     assert "常に出る注意" in reason
     assert "対象リポジトリの注意" not in reason
-    assert timeouts == [2]
+    assert timeouts == [rules.GIT_TIMEOUT_SEC]
