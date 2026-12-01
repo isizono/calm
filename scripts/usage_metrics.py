@@ -32,6 +32,11 @@ ROUTE_PREFIXES = {
     "direct": "mcp__calm__",
 }
 ROUTES = tuple(ROUTE_PREFIXES)
+# これらを1回でも呼んだセッションを、作業を始めた(check-in済み)とみなす
+CHECKIN_TOOLS = ("check_in", "add_activity")
+# 記録役(裏で会話を記録するClaude)はこの末尾の作業ディレクトリで起動する
+RECORDER_CWD_SUFFIX = "recorder_runs/_cwd"
+KINDS = {"interactive": "対話", "noninteractive": "非対話", "recorder": "記録役"}
 DEFAULT_DAYS = 3
 FIRST_RUN_DAYS = 30
 SUMMARY_TABLE_DAYS = 60
@@ -82,12 +87,13 @@ class Scan:
         self.turns: list[tuple[str, date]] = []
         self.active: dict[date, set[str]] = {}
         self.unattended: set[str] = set()  # bg と claude -p / SDK
+        self.recorder: set[str] = set()
         self.bad_lines = 0
 
     def first_turn(self) -> dict[str, date]:
         first: dict[str, date] = {}
         for sid, day in self.turns:
-            if sid not in self.unattended:
+            if sid not in self.unattended and sid not in self.recorder:
                 first[sid] = min(day, first.get(sid, day))
         return first
 
@@ -136,6 +142,8 @@ def _read_row(
     scan.active.setdefault(day, set()).add(sid)
     if row.get("sessionKind") == "bg" or str(row.get("entrypoint", "")).startswith("sdk"):
         scan.unattended.add(sid)
+    if str(row.get("cwd", "")).replace("\\", "/").endswith(RECORDER_CWD_SUFFIX):
+        scan.recorder.add(sid)
     if row["type"] == "user":
         if not is_sub and _is_human_input(row):
             scan.turns.append((sid, day))
@@ -157,7 +165,7 @@ def _route_counts(calls: list[tuple[str, date, str, str, bool]]) -> dict[str, di
     return {
         route: {
             "calls": sum(1 for c in calls if c[2] == route),
-            "check_in": sum(1 for c in calls if c[2] == route and c[3] == "check_in"),
+            **{tool: sum(1 for c in calls if c[2] == route and c[3] == tool) for tool in CHECKIN_TOOLS},
             "sessions": len({c[0] for c in calls if c[2] == route}),
         }
         for route in ROUTES
@@ -169,7 +177,7 @@ def build_rows(scan: Scan, dates: list[date], label: str, today: date) -> dict[s
     first_turn = scan.first_turn()
     first_check_in: dict[str, date] = {}
     for sid, day, _route, short, is_sub in scan.calls:
-        if short == "check_in" and not is_sub:
+        if short in CHECKIN_TOOLS and not is_sub:
             first_check_in[sid] = min(day, first_check_in.get(sid, day))
 
     rows: dict[str, dict[str, Any]] = {}
@@ -179,6 +187,8 @@ def build_rows(scan: Scan, dates: list[date], label: str, today: date) -> dict[s
             continue
         # その日までに人間の入力があったかで決める(後日の入力で過去の行が変わらない)
         interactive = {s for s in active if s in first_turn and first_turn[s] <= day}
+        recorder = active & scan.recorder
+        noninteractive = active - interactive - recorder
         calls = [c for c in scan.calls if c[1] == day]
         main_interactive = [c for c in calls if not c[4] and c[0] in interactive]
         per_session = [sum(1 for c in main_interactive if c[0] == s) for s in interactive]
@@ -186,9 +196,15 @@ def build_rows(scan: Scan, dates: list[date], label: str, today: date) -> dict[s
         rows[day.isoformat()] = {
             "date": day.isoformat(),
             "label": label,
-            "sessions": {"interactive": len(interactive), "noninteractive": len(active - interactive)},
+            "sessions": {
+                "interactive": len(interactive),
+                "noninteractive": len(noninteractive),
+                "recorder": len(recorder),
+            },
             "human_turns": sum(1 for s, d in scan.turns if d == day and s in interactive),
             "interactive": _route_counts(main_interactive),
+            "noninteractive": _route_counts([c for c in calls if c[0] in noninteractive]),
+            "recorder": _route_counts([c for c in calls if c[0] in recorder]),
             "all": _route_counts(calls),
             "subagent": _route_counts([c for c in calls if c[4]]),
             "interactive_checkin_ratio": round(checked / len(interactive), 3) if interactive else None,
@@ -229,9 +245,11 @@ def _empty_row(day: date, label: str) -> dict[str, Any]:
     return {
         "date": day.isoformat(),
         "label": label,
-        "sessions": {"interactive": 0, "noninteractive": 0},
+        "sessions": {kind: 0 for kind in KINDS},
         "human_turns": 0,
         "interactive": _route_counts([]),
+        "noninteractive": _route_counts([]),
+        "recorder": _route_counts([]),
         "all": _route_counts([]),
         "subagent": _route_counts([]),
         "interactive_checkin_ratio": None,
@@ -294,7 +312,9 @@ def _period_section(title: str, rows: list[dict[str, Any]]) -> list[str]:
         f"## {title}",
         "",
         f"- 対話セッション本体の経路別比率: {_ratio_lines(rows, 'interactive')}",
-        f"- 全体(非対話・サブエージェント込み)の経路別比率: {_ratio_lines(rows, 'all')}",
+        f"- 全体(非対話・記録役・サブエージェント込み)の経路別比率: {_ratio_lines(rows, 'all')}",
+        f"  - 非対話: {_ratio_lines(rows, 'noninteractive')}",
+        f"  - 記録役: {_ratio_lines(rows, 'recorder')}",
         f"- 人間ターン数: {turns}",
         "",
     ]
@@ -314,9 +334,10 @@ def render_summary(rows: dict[str, dict[str, Any]], label: str, today: date) -> 
         "",
         "呼び出しの欄は plugin/connector/direct の順。",
         "",
-        "| 日付 | 対話 | 非対話 | 人間ターン | 対話本体の呼び出し | 対話本体のcheck_in | 全体の呼び出し |"
-        " うちサブエージェント | check_inあり割合 | 呼び出し中央値 | リモートログ |",
-        "|" + "---|" * 11,
+        "| 日付 | 対話 | 非対話 | 記録役 | 人間ターン | 対話本体の呼び出し | 対話本体のcheck_in |"
+        " 対話本体のadd_activity | 非対話の呼び出し | 記録役の呼び出し | 全体の呼び出し |"
+        " うちサブエージェント | check-inあり割合 | 呼び出し中央値 | リモートログ |",
+        "|" + "---|" * 15,
     ]
     for row in reversed(ordered[-SUMMARY_TABLE_DAYS:]):
 
@@ -326,11 +347,13 @@ def render_summary(rows: dict[str, dict[str, Any]], label: str, today: date) -> 
         ratio = row["interactive_checkin_ratio"]
         cells = [
             row["date"] + (" (途中)" if row["partial"] else ""),
-            row["sessions"]["interactive"],
-            row["sessions"]["noninteractive"],
+            *(row["sessions"][kind] for kind in KINDS),
             row["human_turns"],
             per_route("interactive"),
             per_route("interactive", "check_in"),
+            per_route("interactive", "add_activity"),
+            per_route("noninteractive"),
+            per_route("recorder"),
             per_route("all"),
             per_route("subagent"),
             "-" if ratio is None else f"{ratio:.0%}",
@@ -344,6 +367,9 @@ def render_summary(rows: dict[str, dict[str, Any]], label: str, today: date) -> 
         "",
         "- plugin はローカルのプラグイン、connector は claude.ai のコネクタ、direct は claude mcp add の直接登録。",
         "- 対話は人間の入力があるセッション。bg・claude -p・SDKは入力があっても非対話に数える。",
+        "- 記録役は、裏で会話を記録するために起動されるセッション。対話にも非対話にも含めない。",
+        "- check-inありは、check_in か add_activity を1回以上呼んだ対話セッション。",
+        "- 遡って数えた期間は、削除済みのtranscriptの分だけ少ない。",
         "- 割り込みの発話の多くはtranscriptに入力行が残らず、人間ターンに数えられない。",
         "- リモートログはサーバーが受けた呼び出し行数で、実行した日に計上する。"
         "Claude Codeのconnector経由の分とも重なる。",
@@ -437,16 +463,16 @@ def _print_per_session(scan: Scan, dates: list[date]) -> None:
     window = set(dates)
     first_turn = scan.first_turn()
     sessions = sorted(set().union(*(scan.active.get(d, set()) for d in window)))
-    print("session  kind  turns  " + "  ".join(ROUTES) + "  check_in  subagent")
+    print("session  kind  turns  " + "  ".join(ROUTES) + "  check-in  subagent")
     for sid in sessions:
         calls = [c for c in scan.calls if c[0] == sid and c[1] in window]
         main = [c for c in calls if not c[4]]
         print(
             sid[:8],
-            "interactive" if sid in first_turn else "noninteractive",
+            "recorder" if sid in scan.recorder else "interactive" if sid in first_turn else "noninteractive",
             sum(1 for s, d in scan.turns if s == sid and d in window),
             *(sum(1 for c in main if c[2] == route) for route in ROUTES),
-            sum(1 for c in main if c[3] == "check_in"),
+            sum(1 for c in main if c[3] in CHECKIN_TOOLS),
             len(calls) - len(main),
             sep="  ",
         )

@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from hooks.hook_transcript import _CHECKIN_TOOLS
 from scripts import usage_metrics as um
 
 JST = timezone(timedelta(hours=9))
@@ -110,7 +111,7 @@ def test_split_message_lines_and_forked_files_are_counted_once(dirs):
     row = _rows(dirs)["2026-05-10"]
     assert row["all"]["direct"]["calls"] == 1
     assert row["human_turns"] == 1
-    assert row["sessions"] == {"interactive": 1, "noninteractive": 0}
+    assert row["sessions"] == {"interactive": 1, "noninteractive": 0, "recorder": 0}
 
 
 def test_only_human_input_counts_as_turn(dirs):
@@ -165,7 +166,7 @@ def test_unattended_sessions_and_subagents_are_separated(dirs):
 
     _run(dirs)
     row = _rows(dirs)["2026-05-10"]
-    assert row["sessions"] == {"interactive": 2, "noninteractive": 3}
+    assert row["sessions"] == {"interactive": 2, "noninteractive": 3, "recorder": 0}
     assert row["human_turns"] == 2
     assert row["interactive"]["direct"]["calls"] == 2
     assert row["interactive"]["plugin"]["calls"] == 0
@@ -173,6 +174,46 @@ def test_unattended_sessions_and_subagents_are_separated(dirs):
     assert row["subagent"]["plugin"]["calls"] == 1
     assert row["interactive_checkin_ratio"] == 0.5
     assert row["interactive_calls_median"] == 1.0
+
+
+def test_recorder_sessions_are_their_own_kind(dirs):
+    project = dirs[0] / "p"
+    cwd = "/home/x/.claude/.claude-code-memory/state/recorder_runs/_cwd"
+    _write(
+        project / "rec.jsonl",
+        [
+            _human("r1", sid="rec", cwd=cwd),
+            # cwdの無い行も同じセッションなら記録役
+            {k: v for k, v in _tool("r2", "rt1", "mcp__calm__add_activity", sid="rec").items() if k != "cwd"},
+        ],
+    )
+    _write(
+        project / "rec" / "subagents" / "agent-1.jsonl",
+        [_tool("r3", "rt2", "mcp__calm__search", sid="rec", isSidechain=True)],
+    )
+    _write(project / f"{SID}.jsonl", [_human("u1"), _tool("a1", "t1", "mcp__plugin_calm_calm__search")])
+
+    _run(dirs)
+    row = _rows(dirs)["2026-05-10"]
+    assert row["sessions"] == {"interactive": 1, "noninteractive": 0, "recorder": 1}
+    assert row["human_turns"] == 1
+    assert row["interactive"]["direct"]["calls"] == 0
+    assert row["interactive_checkin_ratio"] == 0.0
+    assert row["recorder"]["direct"]["calls"] == 2
+    assert row["noninteractive"]["direct"]["calls"] == 0
+
+
+def test_add_activity_counts_as_check_in_like_the_stop_hook(dirs):
+    assert set(um.CHECKIN_TOOLS) == _CHECKIN_TOOLS
+    _write(
+        dirs[0] / "p" / f"{SID}.jsonl",
+        [_human("u1"), _tool("a1", "t1", "mcp__plugin_calm_calm__add_activity")],
+    )
+    _run(dirs)
+    row = _rows(dirs)["2026-05-10"]
+    assert row["interactive"]["plugin"]["add_activity"] == 1
+    assert row["interactive"]["plugin"]["check_in"] == 0
+    assert row["interactive_checkin_ratio"] == 1.0
 
 
 def test_dates_follow_local_timezone_and_earlier_check_in_carries_over(dirs):
