@@ -4,19 +4,23 @@
 """
 from pathlib import Path
 
+import pytest
+
 from tests.helpers import all_tool_schemas
 
 _INSTRUCTIONS = Path(__file__).resolve().parents[2] / "hooks" / "recorder_instructions.md"
 
 
-def test_add_material_required_args_are_listed():
-    lines = [
+@pytest.mark.parametrize("tool", ["add_logs", "add_material", "add_relation"])
+def test_recording_tool_required_args_are_listed(tool):
+    # ツールの項目は「- `ツール名`」で始まる箇条書き1行
+    items = [
         line
         for line in _INSTRUCTIONS.read_text(encoding="utf-8").splitlines()
-        if "`add_material` の必須引数" in line
+        if line.lstrip().startswith(f"- `{tool}`")
     ]
-    assert len(lines) == 1
+    assert len(items) == 1
 
-    required = all_tool_schemas()["add_material"]["required"]
-    missing = [name for name in required if f"`{name}`" not in lines[0]]
+    required = all_tool_schemas()[tool]["required"]
+    missing = [name for name in required if f"`{name}`" not in items[0]]
     assert not missing
