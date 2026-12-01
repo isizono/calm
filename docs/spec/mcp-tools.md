@@ -12,7 +12,7 @@ last-synced-migration: 0077
 
 このドキュメントはツール横断の約束事と、docstringに収まらない返り値の形状だけを置く。各ツールの引数・返り値・用途は `src/main.py` の `@mcp.tool` デコレータ付き関数のdocstringが正本である。
 
-- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状（2.3・2.18・2.32・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
+- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状（2.3・2.18・2.32・2.34・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
 - 全ツールの一覧・引数表は `docs/spec/openapi.yaml`（`scripts/generate_openapi.py` が `mcp.list_tools()` から自動生成し、CIで乖離を検出する）と `docs/reference.md` を使う。
 - ツール名・引数名・型名は外部APIとして直接参照されるためそのまま英語表記で残す。本文は常体（だ・である調）。
 - CALM内部ID（D#/M#/A#/L#/T#）は本文では使わず、論理名（decision/material/activity/log/topic）で書く。
@@ -100,6 +100,40 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 **返り値**: `{guarantee, routing, topics, budget, truncated, materials_truncated}`。`guarantee`は`enumerated`（routing成立・全件列挙完了）/ `routing_miss`（近傍topicなし）/ `routing_unavailable`（embeddingサーバー停止）のいずれか。`routing.mode`は`vector`（embedding routingで解決）/ `explicit`（topic_ids指定でrouting skip）/ `unavailable`（embeddingサーバー停止でrouting不能）。`routing.candidates`は各`{topic_id_raw, title, distance, selected}`（topic_ids指定時はdistanceなし。存在しないtopic_idを指定した場合は`{topic_id_raw, error: "not_found"}`）。`topics[].decisions`各要素は`detail="full"`（本文展開）または`detail="index"`（id/title等のみ、`get_by_ids`で本文追補可）。`detail="full"`のdecisionには`archived_tags`（{tag, archived_reason}の配列、該当なしでも空配列で常に付く）が付く。`detail="index"`のdecisionはtags自体を持たないためarchived_tagsも付かない。`budget`は本文予算（`budget_chars`）の配分結果（`limit/used/full/index_only`）に加え、レスポンス全体の実測文字数が実サイズ上限（既定32000字、`CALM_PRECEDENT_RESPONSE_CHARS_MAX`）を超えた場合の追加降格結果を`response_chars`（`{limit, measured, demoted}`）として持つ。full itemは配分順の逆順で`detail="index"`へ`demoted`件数分降格され、それでも超過するときは`topics[].materials`が`{type, id_raw, title}`のみへ縮退し`materials_truncated=true`になる。`response_chars`は`guarantee=enumerated`かつ対象decisionが1件以上のときのみ付与され、`routing_miss`/`routing_unavailable`時や対象topicのdecisionが0件のときは`budget`に`response_chars`キー自体が無い（この場合の状態は`guarantee`が既に開示している）。
 **動作**: `search`がランクtop-Nの確率的発見であるのに対し、本ツールは選ばれたtopicの非retract decisionを全件（最低でも索引粒度で）応答に含めることを保証する。read-only（statusを更新する副作用なし）。
 **関連**: 設計・裁定の前に近傍topicの判例を網羅確認したい場面で`get_decisions`/`check_in`のChoose節から参照される。
+
+### 2.34 audit_workflow
+
+運用の詰まり・摩擦を検出器ごとに数える点検ツールである。判定はすべてサーバー側の集計で行う。
+
+| 名前 | 型 | 必須 | デフォルト | 説明 |
+| --- | --- | --- | --- | --- |
+| days | int | no | 7 | 窓の日数（1〜3650）。`stale_in_progress`では停滞とみなす日数 |
+| detectors | list[string] | no | null | 使う検出器。省略時は全部 |
+| record | bool | no | false | trueのとき、結果を資材に残し、増えた検出をsignalに積む |
+
+**返り値**: `{generated_at, window: {days, since, until}, findings, skipped}`。`record=true`のときは`recorded`が加わる。
+- `findings[]`: `{detector, severity, count, delta_vs_last, examples, why, fix_hint}`。`severity`は`low`/`medium`/`high`。`delta_vs_last`は前回の記録との差で、比べる記録が無ければnull。`examples`は最大5件の`{type, id, title, age_days}`（`id`は`fix_hint`の引数にそのまま渡せる整数。実体のない実例ではnull）。`fix_hint`は次に呼ぶツールと引数の`{tool, args}`。件数0の検出器は載らない。
+- `skipped[]`: `{detector, reason}`。前提を満たさず件数を出せなかった検出器で、0件とは区別する。
+- `recorded`: `{material_id, signals}`。`signals`は`report_signal`と同じ応答の配列。資材の保存に失敗したときは`{error}`、signalの記録に失敗したときは`error`が加わる。
+
+**検出器**:
+
+| 名前 | 数えるもの | 前回比の基準 |
+| --- | --- | --- |
+| `stale_in_progress` | 最終更新とheartbeatの新しい方が`days`日より古い、in_progressのアクティビティ | 同じ`days`の記録 |
+| `closed_goal_leftover` | 判定済み（`closed=1`）のgoalに残ったopenの条件 | 直近の記録 |
+| `human_wait_age` | openのaskと、未判定goalの人担当のopen条件。待ち始めの古い順 | 直近の記録 |
+| `auto_ask_noise` | 期間内に作られた自動ask（`stop-escalation`タグ）。割合と取り下げ率は`why`に書く | 同じ`days`の記録 |
+| `tool_misuse` | 期間内に発生があった、dismissed以外のツール引数エラー。findingはツールごとに1件。既知の別名でも前回の記録でもない引数名は、`type="arg_alias_candidate"`の実例と`why`に出す | 直近の記録との累計の差 |
+| `handback_friction` | 内部IDガードが`SubagentHandback`を止めた回数 | 同じ`days`の記録 |
+
+**注意点**:
+- `tool_misuse`の`count`は、期間内に最後の発生があった行の累計で、期間内の回数の上限である。signalは同じ内容の再発を1行に畳み、発生時刻を1回ずつは持たない。`delta_vs_last`は累計の差なので、前回の記録以降の増分になる。
+- `handback_friction`は、サーバーが動く機械の`~/.cc-memory/logs/preblock_hook.jsonl`を数える。signalの`guard_block`はツールを区別せず1行に畳むため、ツール別の回数を持たない。
+- 前回比の基準は、タグ`workflow-audit`の資材の末尾にあるJSONである。検出器ごとに、その検出器を測った最新の記録を引く。取り消した資材と、JSONを読めない資材は基準にしない。
+- `record=true`でも、比べる記録が無い検出器の結果はsignalに積まない（初回は基準を作るだけ）。
+
+**副作用**: `record=false`では無い（検出中のDB接続は`query_only`）。`record=true`では資材1件の追加と、増えた検出ごとの`custom:workflow_smell`のsignalの記録。
 
 ---
 

@@ -124,6 +124,7 @@ graph TB
 | `ask_service` | asks（判断委譲。open→answered→promoted/dismissed、open→withdrawnの状態遷移） |
 | `goal_service` | goals / goal_conditions / goal_activities（activityの終了条件） |
 | `overview_service` | 4節の窓を集計する読み取り専用サービス（activities / asks横断） |
+| `workflow_audit_service` | 詰まり・摩擦を検出器ごとに数える点検サービス（既定は読み取り専用。記録時のみ資材とsignalを書く） |
 
 ### 3.3 横断クエリ・読み出し
 

@@ -77,6 +77,7 @@ TOOL_TAGS: dict[str, str] = {
     "get_signals": "misc",
     "report_signal": "misc",
     "update_signal": "misc",
+    "audit_workflow": "misc",
     "roll_dice": "misc",
     "pull_precedents": "misc",
     "detect_reask_candidates": "misc",

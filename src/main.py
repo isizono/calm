@@ -51,6 +51,7 @@ from src.services import (
     signal_service,
     timeline_service,
     topic_service,
+    workflow_audit_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
 from src.services.checkin_tier_service import (
@@ -2497,6 +2498,26 @@ def update_signal(
     """
     return signal_service.update_signal(
         signal_id, status, promoted_type=promoted_type, promoted_id=promoted_id
+    )
+
+
+@mcp.tool()
+def audit_workflow(
+    days: int = 7,
+    detectors: list[str] | None = None,
+    record: bool = False,
+) -> dict:
+    """運用の詰まり・摩擦をサーバー側の集計で点検する（audit workflow smells）。
+
+    既定は読み取り専用。record=Trueのときだけ結果を資材（タグworkflow-audit）に残し、
+    前回より増えた検出をsignalに積む。検出器の一覧と返り値の形は
+    docs/spec/mcp-tools.mdの2.34。
+
+    Returns:
+        {generated_at, window, findings, skipped}
+    """
+    return workflow_audit_service.audit_workflow(
+        days=days, detectors=detectors, record=record, session_id=get_caller_session_id()
     )
 
 
