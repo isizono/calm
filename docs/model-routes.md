@@ -35,10 +35,10 @@ CALMがclaudeを起動するとき、作業の層（ルート）ごとに、使�
 }
 ```
 
-- `model`: `claude --model`に渡す名前。省くと`--model`を付けない（その環境の既定に任せる）。
+- `model`: `claude --model`に渡す名前。省くとその層の既定のモデルのまま（記録役なら`sonnet`）で、`env`だけを足せる。`null`と書くと`--model`を付けず、その環境の既定に任せる。
 - `env`: claudeを起動するときに入れる環境変数。接続先（`ANTHROPIC_BASE_URL`）、認証（`ANTHROPIC_AUTH_TOKEN`）、Claude以外のモデルの文脈長（`CLAUDE_CODE_AUTO_COMPACT_WINDOW`）など。
-- 層の欄があれば、その欄の内容だけで決まる。欄の中で`model`を省いても既定には戻らない。欄が無い層は既定で動く。
-- `env`を書くなら、ファイルは本人だけが読める権限にする（`chmod 600`）。本人以外も読める権限のままだと、その層は起動しない。
+- 欄が無い層は既定で動く。
+- `env`を書くなら、ファイルは本人だけが読める権限にする（`chmod 600`）。本人以外も読める権限のままだと、その層は起動しない。Windowsでは権限を検査しない。
 - ファイルが壊れている、知らない項目がある、といった場合は起動を止めてエラーにする。黙って既定に戻すと、ローカルへ向けたつもりの層がClaudeで動き続けても気づけないため。
 
 Claude以外のモデルにつなぐと、Remote Control・claude.aiのコネクタ・プロンプトキャッシュは使えない。hook・skill・MCP（CALM）は動く。
@@ -61,6 +61,8 @@ uv run --directory <calmのパス> python scripts/claude_route.py simple -- --bg
 
 - `--show`: 層がどう決まったか（モデル、`env`の変数名、出どころ）をJSONで出す。変数の値は出さない。
 - `--print`: 起動せず、組み立てたコマンドを出す。
+
+Windowsでは`os.execvp`がプロセスを置き換えないため、入口のプロセスはclaudeの終了を待たずに戻る。記録役はtmux前提でWindowsに未対応なので、Windowsで使うのはこの入口だけになる。
 
 ## 確かめていないこと
 

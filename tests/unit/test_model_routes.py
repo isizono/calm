@@ -57,11 +57,23 @@ class TestLoadRoute:
             source=str(path),
         )
 
-    def test_entry_without_model_does_not_fall_back_to_default(self, routes_file):
-        """欄があればその内容だけで決まる。modelを省くと既定のhaikuではなくNoneになる。"""
-        routes_file({"routes": {"simple": {}}})
+    def test_entry_without_model_keeps_default_model(self, routes_file):
+        """envだけ足した欄で、既定のモデル（記録役ならsonnet）を失わない。"""
+        routes_file({"routes": {"recorder": {"env": {"ANTHROPIC_BASE_URL": "http://gw.example.test"}}}})
+
+        route = mr.load_route("recorder")
+
+        assert (route.model, route.env) == ("sonnet", {"ANTHROPIC_BASE_URL": "http://gw.example.test"})
+
+    def test_explicit_null_model_means_no_model_flag(self, routes_file):
+        routes_file({"routes": {"simple": {"model": None}}})
 
         assert mr.load_route("simple").model is None
+
+    def test_custom_route_without_model_has_no_model(self, routes_file):
+        routes_file({"routes": {"vision": {}}})
+
+        assert mr.load_route("vision").model is None
 
     def test_route_absent_from_file_falls_back_to_default(self, routes_file):
         routes_file({"routes": {"simple": {"model": "local"}}})

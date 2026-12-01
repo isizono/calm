@@ -888,8 +888,8 @@ class TestStartUsesModelRoute:
         assert settings_path.stat().st_mode & 0o077 == 0
         assert result["route_source"] == str(routes_path)
 
-    def test_route_without_model_omits_model_flag(self, calm_root, tmp_path, monkeypatch, _mock_subprocess):
-        self._write_routes(tmp_path, monkeypatch, {"recorder": {}})
+    def test_route_with_null_model_omits_model_flag(self, calm_root, tmp_path, monkeypatch, _mock_subprocess):
+        self._write_routes(tmp_path, monkeypatch, {"recorder": {"model": None}})
 
         self._start(calm_root, tmp_path, monkeypatch)
 

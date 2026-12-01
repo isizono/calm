@@ -9,15 +9,15 @@
 docs/model-routes.md にある。
 
 設定ファイルが無ければ、記録役は従来どおり`sonnet`で、他の層は下の既定で動く。
-ファイルに層の欄があれば、その欄の内容だけで決まる（欄の中で`model`を省いた
-場合は`--model`を付けず、その環境の既定に任せる。既定へは戻らない）。
+層の欄で`model`を省くと既定のモデルのまま（`env`だけ足せる）、`"model": null`と
+書くと`--model`を付けずその環境の既定に任せる。
 
-標準ライブラリだけに依存する（scriptsからもhookからもimportできるようにする）。
+依存は標準ライブラリと、同じく標準ライブラリだけで書かれた`src.env_compat`のみ
+（scriptsからもhookからもimportできるようにする）。
 """
 from __future__ import annotations
 
 import json
-import os
 import re
 import stat
 import sys
@@ -87,7 +87,8 @@ def _parse_entry(name: str, raw: object, path: Path) -> Route:
         raise ModelRouteError(
             f"{path} の routes.{name} に知らない項目がある: {unknown}（書けるのは model と env）"
         )
-    model = raw.get("model")
+    # 省略は既定のまま、明示のnullは`--model`を付けない
+    model = raw["model"] if "model" in raw else DEFAULT_MODELS.get(name)
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ModelRouteError(f"{path} の routes.{name}.model は空でない文字列で書く")
     env_raw = raw.get("env", {})
@@ -109,7 +110,7 @@ def load_route(name: str, path: Path | None = None) -> Route:
     """層の名前から、起動に使うモデルと接続先を返す。
 
     - 設定ファイルが無い: 既定（DEFAULT_MODELS）。既定に無い名前はエラー
-    - ファイルがあり、その層の欄がある: 欄の内容だけで決める
+    - ファイルがあり、その層の欄がある: 欄の内容で決める（modelの省略は既定のまま）
     - ファイルがあり、その層の欄が無い: 既定。既定にも無い名前はエラー
     - ファイルが壊れている・形が違う: エラー（黙って既定に戻すと、ローカルへ
       向けたつもりの層がClaudeで動き続けても気づけないため）
@@ -144,7 +145,8 @@ def settings_with_env(settings: dict, route: Route) -> dict:
     """settings.jsonの中身に、層の接続先をenvとして足したものを返す（元は変えない）。
 
     claudeはsettingsのenvを起動時に自分の環境へ入れるため、`--settings`で渡せば
-    tmux越しでも`--bg`でも接続先が届く。envが空なら何も足さない。
+    tmux越しの記録役にも接続先が届く想定である。`claude --bg`に届くかは未確認
+    （docs/model-routes.md）。envが空なら何も足さない。
     """
     if not route.env:
         return settings
@@ -155,9 +157,3 @@ def settings_with_env(settings: dict, route: Route) -> dict:
 
 def model_args(route: Route) -> list[str]:
     return ["--model", route.model] if route.model else []
-
-
-def ensure_private_file(path: Path) -> None:
-    """書いたファイルを本人だけが読める権限にする（POSIXのみ）。"""
-    if sys.platform != "win32":
-        os.chmod(path, 0o600)

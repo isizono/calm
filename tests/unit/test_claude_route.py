@@ -113,3 +113,18 @@ def test_unknown_route_exits_2(execvp_calls, capsys):
     assert rc == 2
     assert "'nope'" in capsys.readouterr().err
     assert execvp_calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="権限の検査はPOSIXのみ")
+def test_regenerated_settings_file_replaces_old_one_and_stays_private(execvp_calls, tmp_path):
+    """前回の起動で作ったファイルがあっても、新しいenvで置き換わり、本人だけが読める権限のまま。"""
+    old = tmp_path / "route-settings" / "simple.settings.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "old"}}), encoding="utf-8")
+    os.chmod(old, 0o644)
+    _write_routes(tmp_path, {"simple": {"model": "m", "env": {"ANTHROPIC_AUTH_TOKEN": "new"}}})
+
+    claude_route.main(["simple", "--", "--bg", "x"])
+
+    assert json.loads(old.read_text(encoding="utf-8")) == {"env": {"ANTHROPIC_AUTH_TOKEN": "new"}}
+    assert old.stat().st_mode & 0o077 == 0
