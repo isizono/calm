@@ -69,6 +69,8 @@ MCPサーバーのinstructionsにあるcheck_in・アクティビティ作成・
 
 - 既存記録の確認用: `search`・`get_activities`・`get_asks`・`get_by_ids`・`get_config`・`get_decisions`・`get_feedback_entries`・`get_goal`・`get_habits`・`get_logs`・`get_map`・`get_material`・`get_overview`・`get_sessions`・`get_signals`・`get_timeline`・`get_topics`
 - 記録本体: `add_logs`・`add_material`・`add_relation`
+  - `add_material` の必須引数は `title`・`content`・`tags`・`source` である
+  - `source` には片番号を含む出典を書け（例: `source="ユーザー発言（transcript片0013）"`。`0013` は処理中の片の番号に置き換えよ）
 - 片ファイルの読み取り用(実行ディレクトリ配下のみ): `Read`
 
 これ以外のツールは使うな。`add_decisions`・`check_in`・`add_activity`・`add_topic`・`add_habit`・`update_tag`・`update_material`・`retract`は持っていない。
