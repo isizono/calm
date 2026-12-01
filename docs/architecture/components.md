@@ -282,6 +282,7 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 - `src/infra/lock_file.py`: プロセス間ロック
 - `src/infra/cli_session.py`: Claude Code CLIプロセスが公開するsession fileの読み取り専用アクセサ（セッション別名解決の基盤）
 - `src/infra/git_repo.py`: git worktree配下からmain repoルートを解決する共有ユーティリティ（`launcher.py` / `restart_service.py`が利用）
+- `src/infra/model_routes.py` / `scripts/claude_route.py`: 作業の層（記録役・単純・普通・難しい）ごとに、claudeを起動するときのモデルと接続先の環境変数を引く。記録役の起動と、層を指定した起動の入口が使う。設定ファイルは`~/.config/calm/model-routes.json`（`CALM_MODEL_ROUTES`で変更）で、無ければ従来どおり。詳しくは`docs/model-routes.md`
 - `src/env_compat.py`: 環境変数の新旧名（`CALM_*` / 旧`CCM_*`・`CC_MEMORY_*`）フォールバック解決
 
 ### 6.2 リモート公開
