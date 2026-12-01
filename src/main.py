@@ -1208,7 +1208,7 @@ def update_activity(
         title: 新しいタイトル（35字以内）
         description: 新しい説明
         tags: 新しいタグ配列（指定時は全置換。1個以上必須）
-        closed_by: activityを閉じた意思の主体（"user"|"claude"|"external"）。
+        closed_by: activityを閉じた主体（"user"|"claude"|"external"。"auto"は不可）。
             status="completed"と同時のときだけ受け付ける
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ受け付ける
         move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）を

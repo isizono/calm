@@ -1,0 +1,271 @@
+"""一回きりの相談・調査のactivityを、動きが無くなってから自動で閉じる。
+
+判定（find_stale_oneoffs_with_conn、読み取りのみ）と、閉じる処理
+（close_stale_oneoffs_with_conn）を分ける。判定は保守的で、一回きりと言い切れない
+ものは閉じない。未判定のgoalには触れない（goalの判定はjudge_goalだけが行う）。
+"""
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+from src.services.signal_service import capture_signal_safe
+
+# activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
+ONEOFF_INTENTS = frozenset({"discuss", "investigate", "research", "相談"})
+# domainが「続いているプロジェクト」かを量るための、作る仕事のintent
+PROJECT_INTENTS = frozenset({"implement", "design", "fix", "refactor"})
+# domainのactivity（intent付き）のうちPROJECT_INTENTSを持つものの割合が、この値以上ならプロジェクト
+PROJECT_DOMAIN_SHARE = 0.25
+
+_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
+_LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
+
+
+def _cutoff(now: datetime, days: int) -> str:
+    return (now.astimezone(UTC) - timedelta(days=days)).strftime(_TIMESTAMP_FORMAT)
+
+
+def _exists(conn: sqlite3.Connection, query: str, params: dict) -> bool:
+    return conn.execute(f"SELECT EXISTS({query})", params).fetchone()[0] == 1
+
+
+def _tags(conn: sqlite3.Connection, activity_id: int) -> set[tuple[str, str]]:
+    rows = conn.execute(
+        "SELECT t.namespace, t.name FROM activity_tags at JOIN tags t ON t.id = at.tag_id "
+        "WHERE at.activity_id = ?",
+        (activity_id,),
+    ).fetchall()
+    return {(r[0], r[1]) for r in rows}
+
+
+def _non_project_domains(conn: sqlite3.Connection) -> set[str]:
+    """intent付きactivityがあり、作る仕事の割合が閾値未満のdomain名を返す。"""
+    intents = sorted(PROJECT_INTENTS)
+    placeholders = ",".join("?" * len(intents))
+    rows = conn.execute(
+        f"""
+        WITH intent_activities AS (
+            SELECT at.activity_id, MAX(t.name IN ({placeholders})) AS builds
+            FROM activity_tags at JOIN tags t ON t.id = at.tag_id
+            WHERE t.namespace = 'intent'
+            GROUP BY at.activity_id
+        )
+        SELECT d.name
+        FROM intent_activities ia
+        JOIN activity_tags at ON at.activity_id = ia.activity_id
+        JOIN tags d ON d.id = at.tag_id AND d.namespace = 'domain'
+        GROUP BY d.id
+        HAVING AVG(ia.builds) < ?
+        """,
+        (*intents, PROJECT_DOMAIN_SHARE),
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def oneoff_blockers_with_conn(
+    conn: sqlite3.Connection, activity_id: int, non_project_domains: set[str]
+) -> list[str]:
+    """一回きりの相談・調査として閉じてはいけない理由を返す。空なら閉じてよい。
+
+    状態（in_progress）と経過日数は見ない（find_stale_oneoffs_with_connが見る）。
+    """
+    activity = conn.execute(
+        "SELECT title, created_at FROM activities WHERE id = ?", (activity_id,)
+    ).fetchone()
+    tags = _tags(conn, activity_id)
+    intents = {name for ns, name in tags if ns == "intent"}
+    domains = {name for ns, name in tags if ns == "domain"}
+    params = {"id": activity_id, "created_at": activity["created_at"]}
+
+    blockers = []
+    if not intents or not intents <= ONEOFF_INTENTS:
+        blockers.append("intent")
+    if not domains or not domains <= non_project_domains:
+        blockers.append("domain")
+    if ("", "orch") in tags or activity["title"].startswith("[統合]"):
+        blockers.append("orch")
+    if _exists(
+        conn,
+        """
+        SELECT 1 FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+        WHERE gc.bound_type = 'activity' AND gc.bound_id = :id AND g.closed = 0
+        """,
+        params,
+    ):
+        blockers.append("bound")
+    if _exists(
+        conn,
+        """
+        SELECT 1 FROM goal_activities ga
+        JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
+        JOIN goal_activities sib ON sib.goal_id = ga.goal_id AND sib.activity_id <> ga.activity_id
+        JOIN activities o ON o.id = sib.activity_id
+        WHERE ga.activity_id = :id AND o.status <> 'completed'
+        """,
+        params,
+    ):
+        blockers.append("sibling")
+    if _exists(
+        conn,
+        """
+        SELECT 1 FROM activity_dependencies d
+        JOIN activities o
+          ON o.id = CASE WHEN d.dependent_id = :id THEN d.dependency_id ELSE d.dependent_id END
+        WHERE :id IN (d.dependent_id, d.dependency_id) AND o.status <> 'completed'
+        """,
+        params,
+    ):
+        blockers.append("dependency")
+    if _exists(
+        conn,
+        """
+        SELECT 1 FROM relations r
+        JOIN activities o
+          ON o.id = CASE WHEN r.source_id = :id THEN r.target_id ELSE r.source_id END
+        WHERE r.source_type = 'activity' AND r.target_type = 'activity'
+          AND :id IN (r.source_id, r.target_id)
+          AND o.status IN ('in_progress', 'pending') AND o.created_at > :created_at
+        """,
+        params,
+    ):
+        blockers.append("followup")
+    if _exists(
+        conn,
+        """
+        SELECT 1 FROM ask_blocks b JOIN asks k ON k.id = b.ask_id
+        WHERE b.activity_id = :id
+          AND (k.status = 'open' OR (k.status = 'answered' AND k.triage IS NULL))
+        """,
+        params,
+    ):
+        blockers.append("ask")
+    return blockers
+
+
+def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tuple[str, str]:
+    """閉じ方（completed/shelved）と、そう見た根拠を返す。
+
+    済んでいる証拠があるものだけcompletedにする。
+    """
+    title = conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()[0]
+    if title.startswith("[未完]"):
+        return "shelved", "題が[未完]"
+
+    goal = conn.execute(
+        """
+        SELECT g.closed AS closed,
+               (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'open') AS open,
+               (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'satisfied') AS satisfied
+        FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id
+        WHERE ga.activity_id = ?
+        """,
+        (activity_id,),
+    ).fetchone()
+    if goal is not None:
+        if goal["closed"]:
+            return "completed", "goalが判定済み"
+        if goal["open"]:
+            return "shelved", "goalの条件が残っている"
+        if goal["satisfied"]:
+            return "completed", "goalの条件が終端"
+        return "shelved", "goalに充足した条件が無い"
+
+    has_record = _exists(
+        conn,
+        """
+        SELECT 1 FROM relations
+        WHERE (source_type = 'activity' AND source_id = :id
+               AND target_type IN ('decision', 'material', 'log'))
+           OR (target_type = 'activity' AND target_id = :id
+               AND source_type IN ('decision', 'material', 'log'))
+        """,
+        {"id": activity_id},
+    )
+    return ("completed", "成果の記録あり") if has_record else ("shelved", "成果の記録なし")
+
+
+def find_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
+    """days日以上動きの無い、一回きりの相談・調査のactivityを返す（読み取りのみ）。
+
+    Returns:
+        [{"id", "title", "status"(閉じた後の状態), "evidence", "idle_days"}, ...]（id昇順）
+    """
+    stale = conn.execute(
+        f"""
+        SELECT id, title, {_LAST_TOUCH} AS last_touch FROM activities
+        WHERE status = 'in_progress' AND {_LAST_TOUCH} <= ?
+        ORDER BY id
+        """,
+        (_cutoff(now, days),),
+    ).fetchall()
+    if not stale:
+        return []
+
+    non_project_domains = _non_project_domains(conn)
+    found = []
+    for row in stale:
+        if oneoff_blockers_with_conn(conn, row["id"], non_project_domains):
+            continue
+        status, evidence = decide_outcome_with_conn(conn, row["id"])
+        last_touch = datetime.strptime(row["last_touch"], _TIMESTAMP_FORMAT).replace(tzinfo=UTC)
+        found.append(
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "status": status,
+                "evidence": evidence,
+                "idle_days": (now - last_touch).days,
+            }
+        )
+    return found
+
+
+def close_candidates_with_conn(
+    conn: sqlite3.Connection, candidates: list[dict], now: datetime, days: int
+) -> list[dict]:
+    """候補を1件ずつ閉じてコミットし、実際に閉じたものだけを返す。
+
+    判定のあとに触られた行は閉じない。1件の失敗はsignalに残し、残りを続ける。
+    DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、そこで打ち切る
+    （次回の呼び出しが拾う）。
+    """
+    closed = []
+    for c in candidates:
+        label = "済み" if c["status"] == "completed" else "途中"
+        reason = (
+            f"一回きりの相談・調査で、{c['idle_days']}日動きが無かったため自動で閉じた"
+            f"（{label}: {c['evidence']}）"
+        )
+        now_text = _cutoff(now, 0)
+        try:
+            cursor = conn.execute(
+                f"""
+                UPDATE activities
+                SET status = ?, closed_at = ?, closed_by = 'auto', closed_reason = ?, updated_at = ?
+                WHERE id = ? AND status = 'in_progress' AND {_LAST_TOUCH} <= ?
+                """,
+                (c["status"], now_text, reason, now_text, c["id"], _cutoff(now, days)),
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            capture_signal_safe(
+                "machine_error",
+                "一回きりのactivityの自動クローズに失敗",
+                source="hook:oneoff_autoclose",
+                detail=f"activity {c['id']}: {type(e).__name__}: {e}",
+            )
+            if isinstance(e, sqlite3.OperationalError):
+                break
+            continue
+        if cursor.rowcount == 1:
+            closed.append(c)
+    return closed
+
+
+def close_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
+    """判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
+    if days <= 0:
+        return []
+    return close_candidates_with_conn(
+        conn, find_stale_oneoffs_with_conn(conn, now, days), now, days
+    )

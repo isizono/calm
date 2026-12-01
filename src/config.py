@@ -15,6 +15,8 @@ DB_PATH: str | None = env_get("CALM_DB_PATH") or os.environ.get("DISCUSSION_DB_P
 # --- Activity ---
 HEARTBEAT_TIMEOUT_MINUTES: int = int(env_get("CALM_HEARTBEAT_TIMEOUT", "20"))
 SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
+# 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
+ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
@@ -134,9 +136,10 @@ INJECTION_BUDGET_ASK_NOTIFY_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ASK_
 INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_TRANSCRIPT_PATH", "200"))
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
+INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が
 # セクションを追加・調整する際は必ずこの上限も合わせて見直すこと。
-TOTAL_INJECTION_BUDGET_CHARS: int = int(env_get("CALM_TOTAL_INJECTION_BUDGET_CHARS", "12000"))
+TOTAL_INJECTION_BUDGET_CHARS: int = int(env_get("CALM_TOTAL_INJECTION_BUDGET_CHARS", "12400"))
 
 # --- Precedent pull ---
 # 本文展開（decision + reason）の予算（文字数）。index行・material snippet・routing

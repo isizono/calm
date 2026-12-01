@@ -49,7 +49,7 @@ REAL_STATUSES = {"pending", "in_progress", "completed", "snoozed", "shelved"}
 ACTIVE_STATUSES = ("in_progress", "pending")
 # get_activities用（エイリアス含む）
 VALID_STATUSES = REAL_STATUSES | {"active"}
-# update_activityのclosed_by引数が受け付ける値（'goal_judge'はサーバー専用で引数としては受けない）
+# update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
 
 # 期限切れsnoozed（updated_atがSNOOZE_DURATION_DAYSを超過）をpending相当として扱うための
@@ -698,8 +698,8 @@ def update_activity(
         tags: 新しいタグ配列（optional、指定時は全置換。1個以上必須）
         closed_by: activityを閉じた意思の主体（"user"|"claude"|"external"）。
             status="completed"と同時のときだけ受け付ける。省略時、紐づくgoalが
-            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'自体は
-            引数として渡せない）
+            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'と、自動で
+            閉じたことを示す'auto'は引数として渡せない）
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
             受け付ける
         move_asks_to: このactivityを止めている未決着ask（openまたは回答済み未triage）の
