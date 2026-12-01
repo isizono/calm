@@ -112,7 +112,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | record | bool | no | false | trueのとき、結果を資材に残し、増えた検出をsignalに積む |
 
 **返り値**: `{generated_at, window: {days, since, until}, findings, skipped}`。`record=true`のときは`recorded`が加わる。
-- `findings[]`: `{detector, severity, count, delta_vs_last, examples, why, fix_hint}`。`severity`は`low`/`medium`/`high`。`delta_vs_last`は前回の記録との差で、比べる記録が無ければnull。`examples`は最大5件の`{type, id, title, age_days}`（`id`は`fix_hint`の引数にそのまま渡せる整数。実体のない実例ではnull）。`fix_hint`は次に呼ぶツールと引数の`{tool, args}`。件数0の検出器は載らない。
+- `findings[]`: `{detector, severity, count, delta_vs_last, examples, why, fix_hint}`。`severity`は`low`/`medium`/`high`。`delta_vs_last`は前回の記録との差で、比べる記録が無ければnull。`examples`は最大5件の`{type, id_raw, title, age_days}`（`id_raw`は整数。実体のない実例ではnull）。`fix_hint`は次に呼ぶツールと引数の`{tool, args}`。件数0の検出器は載らない。
 - `skipped[]`: `{detector, reason}`。前提を満たさず件数を出せなかった検出器で、0件とは区別する。
 - `recorded`: `{material_id, signals}`。`signals`は`report_signal`と同じ応答の配列。資材の保存に失敗したときは`{error}`、signalの記録に失敗したときは`error`が加わる。
 

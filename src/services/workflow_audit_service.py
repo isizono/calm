@@ -121,7 +121,7 @@ def _one_line(text: str) -> str:
 
 
 def _example(type_: str, id_: int | None, title: str, age_days: int) -> dict:
-    return {"type": type_, "id": id_, "title": _one_line(title), "age_days": age_days}
+    return {"type": type_, "id_raw": id_, "title": _one_line(title), "age_days": age_days}
 
 
 def _by_threshold(value: float, *, medium: float, high: float) -> str:

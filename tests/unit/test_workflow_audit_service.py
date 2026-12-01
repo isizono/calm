@@ -145,7 +145,7 @@ class TestResponseShape:
         assert set(finding) == {
             "detector", "severity", "count", "delta_vs_last", "examples", "why", "fix_hint",
         }
-        assert set(finding["examples"][0]) == {"type", "id", "title", "age_days"}
+        assert set(finding["examples"][0]) == {"type", "id_raw", "title", "age_days"}
 
     @pytest.mark.parametrize("days", [0, -1, wa.MAX_DAYS + 1])
     def test_rejects_days_out_of_range(self, temp_db, days):
@@ -246,7 +246,7 @@ class TestClosedGoalLeftover:
 
         assert finding["count"] == 1
         assert finding["examples"] == [
-            {"type": "goal_condition", "id": conds[0], "title": "残った条件", "age_days": 3}
+            {"type": "goal_condition", "id_raw": conds[0], "title": "残った条件", "age_days": 3}
         ]
         assert finding["fix_hint"] == {"tool": "get_goal", "args": {"goal_id": judged}}
 
@@ -272,7 +272,7 @@ class TestHumanWaitAge:
         finding = _only(_audit("human_wait_age"))
 
         assert finding["count"] == 3
-        assert [(e["type"], e["id"], e["title"], e["age_days"]) for e in finding["examples"]] == [
+        assert [(e["type"], e["id_raw"], e["title"], e["age_days"]) for e in finding["examples"]] == [
             ("ask", ask_old, "古い質問", 9),
             ("goal_condition", cond, "人が確かめる", 5),
             ("ask", ask_new, "新しい質問", 2),
@@ -315,7 +315,7 @@ class TestAutoAskNoise:
         assert finding["count"] == 5
         assert finding["why"] == "期間内のask 10件のうち5件（50%）が自動askで、そのうち3件（60%）が取り下げられた"
         assert finding["severity"] == "high"
-        assert {e["id"] for e in finding["examples"][:3]} == set(auto[:3])
+        assert {e["id_raw"] for e in finding["examples"][:3]} == set(auto[:3])
 
     def test_no_auto_ask_in_window_yields_no_finding(self, temp_db):
         _ask("期間外", _activity(), tags=["domain:test", "stop-escalation"], created=_ago(days=8))
@@ -369,7 +369,7 @@ class TestToolMisuse:
         finding = _only(_audit("tool_misuse"))
 
         assert finding["examples"][0] == {
-            "type": "arg_alias_candidate", "id": signal_id, "title": "get_topics(topic_ids=…)", "age_days": 0,
+            "type": "arg_alias_candidate", "id_raw": signal_id, "title": "get_topics(topic_ids=…)", "age_days": 0,
         }
         assert "別名の候補: topic_ids" in finding["why"]
 
@@ -428,7 +428,7 @@ class TestHandbackFriction:
 
         assert finding["count"] == 2
         assert [e["age_days"] for e in finding["examples"]] == [0, 6]
-        assert finding["examples"][0] == {"type": "guard_block", "id": None, "title": "止めた欄: message", "age_days": 0}
+        assert finding["examples"][0] == {"type": "guard_block", "id_raw": None, "title": "止めた欄: message", "age_days": 0}
 
     def test_blocked_literals_are_not_echoed(self, temp_db, preblock_log):
         _block(preblock_log)
