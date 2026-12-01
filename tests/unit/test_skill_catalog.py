@@ -162,3 +162,23 @@ def test_mounted_server_serves_the_same_skills(temp_db):
 
     _assert_matches_disk(skills)
     assert skills == asyncio.run(_fetch_skills(mcp))
+
+
+def _advertised_capabilities(server) -> dict:
+    async def run():
+        async with Client(server) as client:
+            assert client.protocol_version == "2026-07-28"
+            return client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
+
+    return asyncio.run(run())
+
+
+def test_subscriptions_listen_is_not_served(temp_db):
+    """開いたままのlistenストリームは処理中リクエストに数えられ、陳腐化時の自動再起動を止める。"""
+    outer = FastMCP("outer")
+    outer.mount(mcp)
+
+    for server in (mcp, outer):
+        capabilities = _advertised_capabilities(server)
+        assert capabilities["tools"]["listChanged"] is False
+        assert capabilities["resources"]["subscribe"] is False
