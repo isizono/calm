@@ -69,6 +69,8 @@ def _isolate_state(tmp_path, monkeypatch):
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path / "state")
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_PID", raising=False)
+    # 手元の ~/.config/calm/model-routes.json を読まないよう、存在しないパスへ向ける
+    monkeypatch.setenv("CALM_MODEL_ROUTES", str(tmp_path / "no-model-routes.json"))
 
 
 @pytest.fixture(autouse=True)
@@ -827,3 +829,79 @@ class TestStartUsesSharedCwd:
         run_dir = watch_hook.run_dir_for("main-a")
         assert f"--settings {run_dir / 'settings.json'}" in pane_command
         assert f"--mcp-config {run_dir / 'mcp.json'}" in pane_command
+
+
+class TestStartUsesModelRoute:
+    """記録役の層（recorder）の設定が、起動コマンドのモデルとsettings.jsonのenvに届く。"""
+
+    pytestmark = _posix_only_start
+
+    def _start(self, calm_root, tmp_path, monkeypatch, main_sid="main-a"):
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", main_sid)
+        monkeypatch.setenv("CLAUDE_PID", str(_MAIN_PID))
+        transcript = tmp_path / f"{main_sid}.jsonl"
+        _write_jsonl(transcript, [_entry("u1")])
+        return svc.start(calm_root=calm_root, transcript=str(transcript), sid_factory=_fixed_sid_factory("rec-a"))
+
+    def _write_routes(self, tmp_path, monkeypatch, routes, mode=0o600):
+        path = tmp_path / "model-routes.json"
+        path.write_text(json.dumps({"routes": routes}), encoding="utf-8")
+        os.chmod(path, mode)
+        monkeypatch.setenv("CALM_MODEL_ROUTES", str(path))
+        return path
+
+    def _pane_args(self, tmux_calls):
+        import shlex
+
+        return shlex.split(next(c for c in tmux_calls if c[1] == "new-session")[-1])
+
+    def test_without_routes_file_launches_sonnet_and_settings_has_no_env(
+        self, calm_root, tmp_path, monkeypatch, _mock_subprocess
+    ):
+        result = self._start(calm_root, tmp_path, monkeypatch)
+
+        args = self._pane_args(_mock_subprocess)
+        assert args[args.index("--model") + 1] == "sonnet"
+        settings = json.loads((watch_hook.run_dir_for("main-a") / "settings.json").read_text(encoding="utf-8"))
+        assert "env" not in settings
+        assert result["model"] == "sonnet"
+        assert result["route_source"] == "default"
+
+    def test_route_model_and_env_reach_command_and_settings(
+        self, calm_root, tmp_path, monkeypatch, _mock_subprocess
+    ):
+        routes_path = self._write_routes(
+            tmp_path,
+            monkeypatch,
+            {"recorder": {"model": "qwen3.6:35b-a3b", "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:11434"}}},
+        )
+
+        result = self._start(calm_root, tmp_path, monkeypatch)
+
+        args = self._pane_args(_mock_subprocess)
+        assert args[args.index("--model") + 1] == "qwen3.6:35b-a3b"
+        settings_path = watch_hook.run_dir_for("main-a") / "settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert settings["env"] == {"ANTHROPIC_BASE_URL": "http://127.0.0.1:11434"}
+        # 既存の中身（見張りのStop hook）は残る
+        assert "Stop" in settings["hooks"]
+        assert settings_path.stat().st_mode & 0o077 == 0
+        assert result["route_source"] == str(routes_path)
+
+    def test_route_without_model_omits_model_flag(self, calm_root, tmp_path, monkeypatch, _mock_subprocess):
+        self._write_routes(tmp_path, monkeypatch, {"recorder": {}})
+
+        self._start(calm_root, tmp_path, monkeypatch)
+
+        assert "--model" not in self._pane_args(_mock_subprocess)
+
+    def test_broken_routes_file_refuses_to_launch(self, calm_root, tmp_path, monkeypatch, _mock_subprocess):
+        path = tmp_path / "model-routes.json"
+        path.write_text("{broken", encoding="utf-8")
+        monkeypatch.setenv("CALM_MODEL_ROUTES", str(path))
+
+        with pytest.raises(svc.RecorderLaunchError, match="記録役の接続先"):
+            self._start(calm_root, tmp_path, monkeypatch)
+
+        assert _mock_subprocess == []
+        assert is_recorder_attached("main-a") is False

@@ -33,6 +33,14 @@ from hooks.recorder_watch import (
     run_dir_for,
     tmux_session_name,
 )
+from src.infra.model_routes import (
+    DEFAULT_MODELS,
+    ModelRouteError,
+    Route,
+    load_route,
+    model_args,
+    settings_with_env,
+)
 from src.infra.process_signature import process_start_signature
 
 SUBPROCESS_TIMEOUT_SEC = 10.0
@@ -175,10 +183,26 @@ def build_settings(calm_root: Path, run_dir: Path) -> dict:
     }
 
 
-def write_settings_json(run_dir: Path, calm_root: Path) -> Path:
+def write_settings_json(run_dir: Path, calm_root: Path, route: Route | None = None) -> Path:
+    """settings.jsonを書く。routeに接続先の環境変数があればenvとして足す。
+
+    `_write_json_atomic`はmkstempで作ったファイルを置き換えるため、書かれる
+    ファイルは本人だけが読める権限になる（envに認証トークンが入りうる）。
+    """
     path = run_dir / "settings.json"
-    _write_json_atomic(path, build_settings(calm_root, run_dir), indent=2)
+    settings = build_settings(calm_root, run_dir)
+    if route is not None:
+        settings = settings_with_env(settings, route)
+    _write_json_atomic(path, settings, indent=2)
     return path
+
+
+def recorder_route() -> Route:
+    """記録役の層（recorder）のモデルと接続先を引く。設定が壊れていれば起動しない。"""
+    try:
+        return load_route("recorder")
+    except ModelRouteError as e:
+        raise RecorderLaunchError(f"記録役の接続先の設定を使えない: {e}") from e
 
 
 def recorder_cwd() -> Path:
@@ -286,12 +310,17 @@ def ensure_cursor(run_dir: Path, main_transcript: Path, *, from_start: bool) -> 
 # ===================================================================
 
 
-def build_recorder_shell_command(calm_root: Path, run_dir: Path, recorder_sid: str) -> str:
+def build_recorder_shell_command(
+    calm_root: Path, run_dir: Path, recorder_sid: str, route: Route | None = None
+) -> str:
     """記録役のtmuxペインで実行するシェルコマンド文字列を組み立てる。
 
     `exec`でclaudeに置き換えることで、`tmux display-message '#{pane_pid}'`が
-    シェル自身ではなくclaude本体のpidを返すようにする。
+    シェル自身ではなくclaude本体のpidを返すようにする。モデルはrouteから取る
+    （省略時は記録役の既定）。routeのmodelがNoneなら`--model`を付けない。
     """
+    if route is None:
+        route = Route(name="recorder", model=DEFAULT_MODELS["recorder"])
     parts = [
         "exec", "claude",
         "--session-id", recorder_sid,
@@ -301,16 +330,21 @@ def build_recorder_shell_command(calm_root: Path, run_dir: Path, recorder_sid: s
         "--mcp-config", str(run_dir / "mcp.json"),
         "--append-system-prompt-file", str(calm_root / "hooks" / "recorder_instructions.md"),
         "--permission-mode", "dontAsk",
-        "--model", "sonnet",
+        *model_args(route),
         INITIAL_PROMPT,
     ]
     return " ".join(shlex.quote(part) for part in parts)
 
 
 def _launch_tmux_session(
-    session_name: str, cwd: Path, run_dir: Path, calm_root: Path, recorder_sid: str
+    session_name: str,
+    cwd: Path,
+    run_dir: Path,
+    calm_root: Path,
+    recorder_sid: str,
+    route: Route | None = None,
 ) -> None:
-    pane_command = build_recorder_shell_command(calm_root, run_dir, recorder_sid)
+    pane_command = build_recorder_shell_command(calm_root, run_dir, recorder_sid, route)
     try:
         subprocess.run(
             ["tmux", "new-session", "-d", "-s", session_name, "-c", str(cwd), pane_command],
@@ -365,11 +399,12 @@ def start(
             f"main pid {main_pid} の起動時刻を取得できない(プロセスが存在しない可能性)"
         )
     main_transcript = resolve_main_transcript(main_sid, transcript, projects_root=projects_root)
+    route = recorder_route()
 
     run_dir = run_dir_for(main_sid)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    write_settings_json(run_dir, calm_root)
+    write_settings_json(run_dir, calm_root, route)
     write_mcp_json(run_dir, calm_root)
     ensure_cursor(run_dir, main_transcript, from_start=from_start)
 
@@ -379,7 +414,7 @@ def start(
 
     recorder_sid = sid_factory()
     session_name = tmux_session_name(main_sid)
-    _launch_tmux_session(session_name, cwd, run_dir, calm_root, recorder_sid)
+    _launch_tmux_session(session_name, cwd, run_dir, calm_root, recorder_sid, route)
     try:
         pane_pid = _pane_pid(session_name)
         write_marker(main_sid, pane_pid)
@@ -408,6 +443,8 @@ def start(
         "recorder_sid": recorder_sid,
         "tmux_session": session_name,
         "pane_pid": pane_pid,
+        "model": route.model,
+        "route_source": route.source,
     }
 
 

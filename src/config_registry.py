@@ -115,6 +115,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_BASE_URL", None, "リモートサーバーの公開URL（リモート起動時に必須）", "internal"),
     EnvVar("CALM_ALLOWED_USERS", None, "リモートサーバーに入れるGitHubユーザー（リモート起動時に必須）", "internal"),
     EnvVar("CALM_PENDING_DIR", None, "bg依頼文ラッパーが、CALMに書けない内容を退避する場所", "internal"),
+    EnvVar("CALM_MODEL_ROUTES", "~/.config/calm/model-routes.json", "層ごとのモデルと接続先を書く設定ファイルの場所（docs/model-routes.md）", "internal"),
     # --- emergency ---
     EnvVar("CALM_HABITS_RULES_EXPORT", "1", "0でhabits投影を止める。止めると投影済みファイルはプレースホルダのまま更新されない", "emergency"),
     EnvVar("CALM_MIGRATION_SNAPSHOT", "1", "0でマイグレーション前のスナップショット取得を止める", "emergency"),
