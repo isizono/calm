@@ -96,6 +96,31 @@ MCPサーバーとして手動で登録している場合は、テーブル名�
 
 隠したツールを使うスキル（`/memory-export`、`/memory-import`、`/tag-cleanup`）は動かなくなります。`/audit`、`/remember`、`/recompose-context`でタグのnotesを縮める手順も、`demote_tag_notes`を隠すと実行できません。必要になったらそのツールを一覧から外してください。設定項目の詳細は[Codexの設定リファレンス](https://developers.openai.com/codex/config-reference)を参照してください。ツール名の一覧は[リファレンス](docs/reference.md)にあります。
 
+## プラグインを使わずにつなぐ
+
+CALMのMCPサーバーにHTTPで直接つなぐこともできます。Claude Code v2.1.331以上なら、サーバーが配るskillを`/calm:<skill>`で呼べます。サーバーからのskill配布はClaude Code側がベータ版で、使えるプランやモデルの条件は[Claude Codeのドキュメント](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers)を参照してください。
+
+サーバーは自動起動しません。リポジトリをcloneして、自分で起動します。
+
+```bash
+CALM_AUTO_SHUTDOWN_SEC=0 uv run --directory <cloneしたディレクトリ> python -m src.main --transport http
+```
+
+`CALM_AUTO_SHUTDOWN_SEC=0`が無いと、直接つないだクライアントは接続中のセッションとして数えられないため、起動から30秒ほどでサーバーが停止します。この指定をすると、コードを更新したときの自動再起動も行われません。更新後は自分で起動し直してください。
+
+サーバーが動いている状態で、Claude Codeに登録します。
+
+```bash
+claude mcp add --transport http --scope user calm http://127.0.0.1:52837/mcp
+```
+
+プラグインとして入れた場合との違いは次のとおりです。
+
+- hookが動かないため、セッション開始時の文脈の注入などはありません
+- 配るskillは一部です（対象は`src/skill_catalog.py`の一覧）。手元のファイルやスクリプト、他のセッションとのやり取りに頼るskillは含みません
+- 記録役は起動しません
+- どのセッションからの呼び出しかをサーバーが識別できないため、セッションをまたいで状態を持つ機能は働きません
+
 ## 仕組みの概要
 
 CALMが記録する情報には次の種類があります。
