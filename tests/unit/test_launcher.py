@@ -852,8 +852,6 @@ class TestBridgeSessionTermination:
             asyncio.run(launcher._bridge(launcher._StdinBridgeState()))
 
         assert captured["terminate_on_close"] is True
-        # 大きなツール結果が1件のSSEイベントで届くため、SDK既定の上限は使わない
-        assert captured["max_sse_event_size"] is None
 
 
 class TestBridgeProtocolVersionHeader:
@@ -918,6 +916,59 @@ class TestBridgeProtocolVersionHeader:
 
         assert sent[0].metadata is None
         assert sent[1].metadata.headers == {"mcp-protocol-version": "2025-11-25"}
+
+
+class TestBridgeLargeSseEvent:
+    """_bridge: SDK既定の1MiBを超える1件のSSEイベントも、切れずにstdoutへ届く。"""
+
+    def test_event_over_default_sse_limit_reaches_stdout(self, monkeypatch):
+        import io
+        import types as std_types
+
+        import httpx2
+
+        payload = "x" * (2 * 1024 * 1024)
+        body = "event: message\ndata: " + json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"payload": payload}}
+        ) + "\n\n"
+
+        def handler(request):
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=body.encode()
+            )
+
+        real_client = httpx2.AsyncClient
+        monkeypatch.setattr(
+            httpx2,
+            "AsyncClient",
+            lambda **kwargs: real_client(transport=httpx2.MockTransport(handler), **kwargs),
+        )
+        out = io.BytesIO()
+        monkeypatch.setattr(launcher.sys, "stdout", std_types.SimpleNamespace(buffer=out))
+        monkeypatch.setattr(launcher, "HEARTBEAT_INTERVAL_SEC", 1000.0)
+
+        async def run() -> None:
+            from mcp import types
+            from mcp.shared.message import SessionMessage
+
+            state = launcher._StdinBridgeState()
+            state.outbound.put_nowait(
+                SessionMessage(types.JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/call"))
+            )
+
+            async def eof_after_response() -> None:
+                while 1 in state.pending_ids or not out.getvalue():
+                    await asyncio.sleep(0.02)
+                state.outbound.put_nowait(None)
+
+            task = asyncio.ensure_future(eof_after_response())
+            await asyncio.wait_for(launcher._bridge(state), timeout=15)
+            await task
+
+        asyncio.run(run())
+
+        (line,) = out.getvalue().decode("utf-8").splitlines()
+        assert json.loads(line)["result"]["payload"] == payload
 
 
 class TestBridgeIdentityHeader:
