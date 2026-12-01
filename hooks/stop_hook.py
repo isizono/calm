@@ -140,10 +140,13 @@ def main() -> None:
             if current_turn == _CHECKIN_DEFER_TURNS:
                 # one-shot block: 正確にdefer turnで1回だけblock
                 state.increment_block_count()
-                harness.emit_block(
+                reason = (
                     "アクティビティにcheck-inしてください。"
                     "該当するものがなければadd_activityで作成してください。"
                 )
+                if transcript_path:
+                    reason += f"\nこのセッションのtranscript path: {transcript_path}"
+                harness.emit_block(reason)
                 return
         elif (
             not state.get_recording_obligation_fired()

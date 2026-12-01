@@ -26,6 +26,7 @@ from src.services import (
     ask_service,
     backup_service,
     budget_service,
+    checkin_notices_service,
     citation_renderer,
     decision_service,
     destabilization_service,
@@ -1686,6 +1687,8 @@ def check_in(
         control.decision_candidatesは記録役が退避した閉じていない決定事項の候補
         （guideに閉じ方がある。decisionと結ぶかretractすると出なくなる）。
         env.session.alias_collisionがtrueならユーザーに伝えること。
+        env.alertsがあればDB異常の緊急警告。env.dashboard（アクティビティ一覧）と
+        env.notices（ask・シグナル等）は最初のcheck_inにだけ付く。
         応答全体が10,000字を超えるとtruncatedキーが付く（cuts[].sectionは
         "anchor.pinned"のようなドット区切りパス）。control・env.tag_notesは
         この10,000字に数えず、それぞれ独立の天井を持つ
@@ -1707,6 +1710,8 @@ def _finalize_checkin_result(result: dict, flavor: citation_renderer.Flavor) -> 
         if flavor != "raw":
             _apply_flavor_to_check_in_result(result, flavor)
         result = response_budget.apply_budget(result, TIER_FORM_BUDGET_POLICY)
+        # 全体予算の外に置くため、切り詰めの後で足す
+        checkin_notices_service.attach_checkin_extras(result)
     return result
 
 

@@ -460,14 +460,9 @@ class TestAskNotify:
     def test_questions_exceeding_session_start_budget_are_shown_in_full_and_consumed(
         self, state_dir, temp_db
     ):
-        """本経路はcompose()を経由せず文字数予算を持たない。回答本文は
-        hook経由で注入しないため行の長さはquestionだけで決まるが、
-        2件を同時に追跡し合計がSessionStart側の予算（既定600字）を超える
-        組み合わせでも、本経路は予算を意識せず両方とも全文表示・消費される
-        （対照: 同じ2件をSessionStart hook経由で処理すると1件しか表示され
-        ないことをtests/e2e/test_session_start_hook.py::
-        test_questions_exceeding_budget_are_deferred_not_lost_across_calls
-        で確認している）。"""
+        """本経路は文字数予算を持たない。回答本文はhook経由で注入しないため
+        行の長さはquestionだけで決まるが、長いquestionの2件を同時に追跡しても
+        両方とも全文表示・消費される。"""
         from src.services import ask_service as ak
 
         act = self._seed_activity()

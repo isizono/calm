@@ -1,40 +1,37 @@
-"""hooks/session_start_hook.py の予算宣言セクション構成に対する回帰テスト
+"""check_inのenv.dashboard / env.noticesの予算に対する回帰テスト
 
-1. CIゼロサムテスト: 宣言予算の合計がTOTAL_INJECTION_BUDGET_CHARSを超えないこと
-   （超えると個々のセクションがbudget_chars以内に収まっていてもcompose()全体の
-   予算保証が成立しなくなる）
-2. 膨張fixtureテスト: 既存の各セクション実装内部に存在する無制限箇所
-   （heartbeat中の他セッションactivity全件列挙・signalsのkind内訳無制限）
-   を実際にデータで膨張させ、compose()経由の
-   additionalContext合計がTOTAL_INJECTION_BUDGET_CHARS以内に収まることを検証する。
-   個々のセクション内部実装がこの膨張を自前で防いでいなくても、compose()の
-   ハード切り詰めにより全体予算は常に守られるという契約の確認が目的。
+1. ゼロサムテスト: 節の宣言予算の合計がTOTAL_INJECTION_BUDGET_CHARSを超えないこと
+2. 膨張fixtureテスト: 節の内部に件数上限の無い箇所（heartbeat中の他セッション
+   activityの全件列挙・signalsのkind内訳）をデータで膨張させても、compose()の
+   切り詰めで予算内に収まること
 """
 from datetime import UTC, datetime
 
-from hooks import session_start_hook
 from src import config
 from src.db import get_connection
+from src.services import checkin_notices_service
 from src.services.injection_compositor import total_declared_budget
 
 
 def test_declared_budgets_do_not_exceed_total():
     """Σ budget_chars <= TOTAL_INJECTION_BUDGET_CHARSであること。
 
-    セクションを追加・予算調整する際は必ずこのテストと整合させること
-    （超えると本テストが落ちて気付ける設計）。
+    節を追加・予算調整する際は必ずこのテストと整合させること
+    （超えるとcompose()がValueErrorを出し、その枠が丸ごと出なくなる）。
     """
-    assert total_declared_budget(session_start_hook._SECTIONS) <= config.TOTAL_INJECTION_BUDGET_CHARS
+    for sections in (checkin_notices_service._NOTICE_SECTIONS, checkin_notices_service._DASHBOARD_SECTIONS):
+        assert total_declared_budget(sections) <= config.TOTAL_INJECTION_BUDGET_CHARS
 
 
-def test_all_sections_are_actually_processed_by_compose(temp_db):
-    """_SECTIONSに登録された全セクション（transcript_path含む）が、
-    compose()経由で実際にbuilderを呼ばれ出力に反映されることを確認する。
-
-    宣言予算の合計チェック（test_declared_budgets_do_not_exceed_total）だけでは、
-    _SECTIONSに追加したエントリがbuilderの呼び出し引数不一致等で
-    例外送出→セクション単位try/exceptで握りつぶされていても検知できない。
+def test_all_sections_are_actually_processed_by_compose(temp_db, monkeypatch):
+    """登録された節が、compose()経由で実際にbuilderを呼ばれ出力に反映されることを
+    確認する（builderの引数不一致等で例外になり、節単位のtry/exceptで握られて
+    いても検知できるように）。
     """
+    # heartbeat中の他セッションが階層1に出るには打刻主の生存確認が要る
+    monkeypatch.setattr(
+        checkin_notices_service.dashboard_service.session_registry_service, "is_session_alive", lambda sid: True
+    )
     conn = get_connection()
     try:
         domain_tag_id = _seed_domain_tag(conn, "wiring-check")
@@ -45,14 +42,11 @@ def test_all_sections_are_actually_processed_by_compose(temp_db):
     finally:
         conn.close()
 
-    result = session_start_hook._build_session_context(
-        source="startup", transcript_path="/tmp/wiring-check-transcript.jsonl"
-    )
+    result = checkin_notices_service._build_overview()
 
-    assert "heartbeat膨張タスク0" in result  # activities section
-    assert "未トリアージのシグナル" in result  # signals section
-    assert "wiring確認用ask" in result  # open_asks section
-    assert "このセッションのtranscript path: /tmp/wiring-check-transcript.jsonl" in result  # transcript_path section
+    assert "heartbeat膨張タスク0" in result["dashboard"]
+    assert "未トリアージのシグナル" in result["notices"]
+    assert "wiring確認用ask" in result["notices"]
 
 
 def _seed_open_ask(conn, question: str) -> int:
@@ -115,8 +109,7 @@ def _seed_many_signal_kinds(conn, count: int) -> None:
 
 
 class TestInflationFixturesStayWithinBudget:
-    """既存セクション実装内部の無制限箇所を実際に膨張させても、compose()経由の
-    additionalContext合計がTOTAL_INJECTION_BUDGET_CHARS以内に収まることを検証する"""
+    """節の内部の無制限箇所を実際に膨張させても、宣言予算内に収まることを検証する"""
 
     def test_many_heartbeat_active_activities_stays_within_budget(self, temp_db):
         conn = get_connection()
@@ -127,10 +120,10 @@ class TestInflationFixturesStayWithinBudget:
         finally:
             conn.close()
 
-        result = session_start_hook._build_session_context(session_id="sess-self")
+        result = checkin_notices_service._build_overview()["dashboard"]
 
-        assert len(result) <= config.TOTAL_INJECTION_BUDGET_CHARS, (
-            f"1000件のheartbeat activityでadditionalContextが予算超過（実測{len(result)}字）"
+        assert len(result) <= config.INJECTION_BUDGET_ACTIVITIES_CHARS, (
+            f"1000件のheartbeat activityでdashboardが予算超過（実測{len(result)}字）"
         )
 
     def test_many_signal_kinds_stays_within_budget(self, temp_db):
@@ -141,8 +134,8 @@ class TestInflationFixturesStayWithinBudget:
         finally:
             conn.close()
 
-        result = session_start_hook._build_session_context()
+        result = checkin_notices_service._build_overview()["notices"]
 
-        assert len(result) <= config.TOTAL_INJECTION_BUDGET_CHARS, (
-            f"1000種のsignal kindでadditionalContextが予算超過（実測{len(result)}字）"
+        assert len(result) <= config.INJECTION_BUDGET_SIGNALS_CHARS, (
+            f"1000種のsignal kindでnoticesが予算超過（実測{len(result)}字）"
         )

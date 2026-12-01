@@ -1,4 +1,4 @@
-"""SessionStart注入セクションの予算宣言レジストリ + compose()。
+"""予算宣言つきの節を1つの文字列に組み立てる compose()。
 
 各セクションは budget_chars（宣言予算・文字数）を持つ。builder の実出力が
 budget_chars を超えた場合、固定の縮退マーカー付きハード切り詰めで必ず
@@ -23,14 +23,13 @@ from dataclasses import dataclass
 from src import config
 from src.services.signal_service import capture_signal_safe
 
-SectionBuilder = Callable[..., str]  # (conn, session_id=..., source=..., transcript_path=..., **_kwargs) -> str
+SectionBuilder = Callable[..., str]  # (conn, session_id=...) -> str
 
 
 @dataclass(frozen=True)
 class Section:
     name: str  # レジストリ内の一意キー。予算超過時のハード切り詰めマーカーに
-    # そのまま埋め込まれ、compose()の戻り値経由でSessionStartのadditionalContext
-    # （ユーザーのセッションへ実際に注入される文字列）に含まれうる
+    # そのまま埋め込まれ、compose()の戻り値（セッションに届く文字列）に含まれうる
     builder: SectionBuilder
     budget_chars: int
     priority: int  # 昇順。出力順を決める（予算の奪い合いには使わない。各セクション独立）
@@ -58,18 +57,14 @@ def _hard_truncate_total(text: str, budget: int) -> str:
 def compose(
     conn: sqlite3.Connection,
     session_id: str | None,
-    source: str | None,
-    transcript_path: str | None,
     sections: list[Section],
 ) -> str:
     """priority昇順にセクションを評価し、宣言予算内の文字列へ組み立てる。
 
-    各セクションのbuilderにはconn（位置引数）に加え、session_id・source・
-    transcript_pathをキーワード引数で渡す。個々のbuilderは自身が使わない
-    キーワード引数を`**_kwargs`で無視できる（シグネチャは全builder共通）。
+    各セクションのbuilderにはconn（位置引数）とsession_id（キーワード引数）を渡す。
 
     セクション単位のtry/exceptで例外を握り、そのセクションを空扱いにして残りは
-    続行する（既存hookの挙動を保持）。この握り自体は沈黙させず、
+    続行する。この握り自体は沈黙させず、
     signal_events へ machine_error として記録する（設計上fail-openな箇所が
     無警告のまま常態化するのを防ぐため）。
 
@@ -88,17 +83,12 @@ def compose(
     parts: list[str] = []
     for section in sorted(sections, key=lambda s: s.priority):
         try:
-            text = section.builder(
-                conn,
-                session_id=session_id,
-                source=source,
-                transcript_path=transcript_path,
-            )
+            text = section.builder(conn, session_id=session_id)
         except Exception as e:
             capture_signal_safe(
                 kind="machine_error",
                 summary=f"section '{section.name}' failed: {e}"[:200],
-                source=f"hook:section:{section.name}",
+                source=f"checkin:section:{section.name}",
             )
             continue
         if not text:

@@ -12,17 +12,22 @@
           {
             "type": "command",
             "command": "uv",
-            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/session_start_hook.py"]
-          },
-          {
-            "type": "command",
-            "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/sanitize_backfill_hook.py"]
           },
           {
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/recorder_autostart_hook.py"]
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/session_start_hook.py"]
           }
         ]
       }

@@ -1,39 +1,22 @@
-"""hooks/session_start_hook.py の E2E テスト
+"""check_inのenv.dashboard / env.notices に出る内容の結合テスト
 
-subprocess.run で session_start_hook.py を呼び出し、stdin→stdout の入出力をテスト。
-DISCUSSION_DB_PATH 環境変数でテスト用DBを指定する。
-
-hookはhabits rules投影ファイル（既定 ~/.claude/rules/cc-memory-habits.md）を
-verify_and_heal経由で検証・書き込みしうる。テストプロセスとhookは別プロセス
-なのでconftestのmonkeypatch（_isolate_habits_rules_projection）は伝播しない。
-_run_session_start_hook（tests.helpers.run_session_start_hookの別名importで、
-呼び出し箇所を書き換えずに済ませている）が呼び出しごとに使い捨ての
-CALM_HABITS_RULES_PATHを強制注入し、実ファイルへの書き込みを防ぐ。
+check_in応答に足す経路（attach_checkin_extras）をそのまま通し、実DBに仕込んだ
+データがどう表示されるかを検証する。呼び出し元の識別だけを差し替える。
 """
-import json
 import os
 import shutil
 import tempfile
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from hooks.ask_notify_section import _format_ask_line
 from src.db import get_connection
+from src.services import checkin_notices_service
 from tests.helpers import (
     register_alive_heartbeat_session,
     register_dead_heartbeat_session,
 )
-from tests.helpers import (
-    run_session_start_hook as _run_session_start_hook,
-)
-from tests.helpers import (
-    run_session_start_hook_process as _run_session_start_hook_process,
-)
-
-# プロジェクトルート
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -59,6 +42,24 @@ def temp_db(_temp_db_template):
             del os.environ["DISCUSSION_DB_PATH"]
         env_pop("CALM_DB_PATH")
         src.config.DB_PATH = None
+
+
+def _run_overview(session_id: str | None = None) -> str:
+    """session_id（呼び出し元CLIのセッション）から見たdashboardとnoticesを連結して返す。"""
+    caller = None if session_id is None else "bridge-test"
+    checkin_notices_service._shown_callers.clear()
+    result: dict = {}
+    with (
+        patch.object(checkin_notices_service.session_identity, "get_bridge_session_id", lambda: caller),
+        patch.object(
+            checkin_notices_service.session_identity,
+            "resolve_cli_session",
+            lambda bridge_id: {"cli_session_id": session_id},
+        ),
+    ):
+        checkin_notices_service.attach_checkin_extras(result)
+    env = result["env"]
+    return "\n".join(env[key] for key in ("dashboard", "notices") if key in env)
 
 
 def _seed_activity(title: str, status: str = "pending", domain: str = "test") -> int:
@@ -133,32 +134,11 @@ def _seed_habit(content: str, active: int = 1) -> int:
         conn.close()
 
 
-def _set_habit_trigger_mode(habit_id: int, trigger_mode: str, description: str = "") -> None:
-    """テスト用振る舞いのtrigger_mode/descriptionを更新する"""
-    conn = get_connection()
-    try:
-        conn.execute(
-            "UPDATE habits SET trigger_mode = ?, description = ? WHERE id = ?",
-            (trigger_mode, description, habit_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-class TestSessionStartHookBasic:
-    """基本的なhook出力テスト"""
-
-    def test_output_structure(self, temp_db):
-        """hook出力がhookSpecificOutput構造を持つ"""
-        result = _run_session_start_hook(temp_db)
-
-        assert "hookSpecificOutput" in result
-        assert result["hookSpecificOutput"]["hookEventName"] == "SessionStart"
-        assert "additionalContext" in result["hookSpecificOutput"]
+class TestOverviewBasic:
+    """基本的な出力テスト"""
 
     def test_empty_db_returns_empty_context(self, temp_db):
-        """データが空の場合、ヘッダを持つ動的セクション（アクティビティ一覧見出し・
+        """データが空の場合、ヘッダを持つ動的な節（アクティビティ一覧見出し・
         振る舞い）は出力されない。アクティビティ一覧の固定ナビ（check_in導線）は
         activityが0件でも常に出力される"""
         # 初期データを削除
@@ -171,23 +151,23 @@ class TestSessionStartHookBasic:
         finally:
             conn.close()
 
-        result = _run_session_start_hook(temp_db)
+        result = _run_overview()
 
-        context = result["hookSpecificOutput"]["additionalContext"]
+        context = result
         assert "check_in（なければ作成 — activity-start）" in context
         assert "# アクティビティ一覧" not in context
         assert "振る舞い" not in context
 
 
-class TestSessionStartHookActivities:
+class TestOverviewActivities:
     """アクティビティ一覧の注入テスト"""
 
     def test_activities_section_present(self, temp_db):
         """アクティブなアクティビティがあればアクティビティ一覧セクションが含まれる"""
         _seed_activity( "[作業] テスト実装", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "# アクティビティ一覧" in context
         assert "テスト実装" in context
@@ -198,8 +178,8 @@ class TestSessionStartHookActivities:
         topic_id = _seed_topic("pin source")
         _add_pin_activity("topic", topic_id, activity_id)
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "設計作業" in context
 
@@ -209,8 +189,8 @@ class TestSessionStartHookActivities:
         未表示があればヘッダは出る）"""
         _seed_activity("[設計] 設計作業", status="pending")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "# アクティビティ一覧" in context
         assert "## 優先" not in context
@@ -229,27 +209,27 @@ class TestSessionStartHookActivities:
         finally:
             conn.close()
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "完了済み" not in context
 
 
-class TestSessionStartHookTopicsRemoved:
+class TestOverviewTopicsRemoved:
     """トピック一覧が廃止されていることのテスト"""
 
     def test_topics_section_not_present(self, temp_db):
         """トピックがあってもトピック一覧セクションは表示されない"""
         _seed_topic("テストトピック")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "# トピック一覧" not in context
         assert "テストトピック" not in context
 
 
-class TestSessionStartHookDuplicateActivities:
+class TestOverviewDuplicateActivities:
     """複数domainに属するアクティビティの重複排除テスト"""
 
     def _seed_activity_multi_domain(self, title: str, domains: list[str], status: str = "in_progress") -> int:
@@ -291,316 +271,22 @@ class TestSessionStartHookDuplicateActivities:
             "[作業] 重複テスト", ["alpha", "beta"]
         )
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         # アクティビティIDが1回だけ出現する
         assert context.count(f"#{activity_id} ") == 1
 
 
-class TestSessionStartHookHabits:
-    """振る舞いの注入テスト"""
-
-    def test_habits_section_present(self, temp_db):
-        """アクティブな振る舞いがあれば振る舞いセクションが含まれる"""
-        _seed_habit("テスト用振る舞い")
-
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "# 振る舞い" in context
-        assert "テスト用振る舞い" in context
-
-    def test_inactive_habit_not_shown(self, temp_db):
-        """inactive(active=0)の振る舞いは表示されない"""
-        _seed_habit("無効な振る舞い", active=0)
-
-        # 他のアクティブな振る舞いも削除
-        conn = get_connection()
-        try:
-            conn.execute("DELETE FROM habits WHERE active = 1")
-            conn.commit()
-        finally:
-            conn.close()
-
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "無効な振る舞い" not in context
-
-    def test_intelligently_habit_degrades_to_count_only(self, temp_db):
-        """trigger_mode='intelligently'の振る舞いは、投影ファイル未生成時の縮退フォール
-        バックではタイトルも全文も出ず、件数1行にとどまる（全文はrulesファイル経由で
-        配信され、hookのフォールバックは全文9,500字級の再注入を避ける設計のため）"""
-        habit_id = _seed_habit("intelligently層の本文全部が長い振る舞い内容")
-        _set_habit_trigger_mode(habit_id, "intelligently", description="短い要旨")
-
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "短い要旨" not in context
-        assert "intelligently層の本文全部が長い振る舞い内容" not in context
-        assert f"habit_id={habit_id}" not in context
-        assert "他の振る舞い: 1件" in context
-
-    def test_always_habit_shown_in_full(self, temp_db):
-        """trigger_mode='always'（既定）の振る舞いは全文が出る"""
-        _seed_habit("always層の振る舞い全文")
-
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "always層の振る舞い全文" in context
-
-
-class TestSessionStartHookHabitsProjectionCutover:
-    """habits rules投影ファイルの鮮度に応じた、hookの検証+縮退注入のテスト
-
-    正の配信経路は~/.claude/rules配下の自動生成ファイル（launch時読み込み）で
-    あり、本hookはverify_and_heal経由でそのファイルの鮮度を検証するだけの
-    縮退面になる。各テストはhabits_rules_pathを固定してファイル状態を
-    テスト間で制御する。
-    """
-
-    def test_fresh_projection_yields_no_habits_injection(self, temp_db, tmp_path):
-        """投影ファイルがDB内容と一致(fresh)なら、hookはhabitsセクションを注入しない
-        （habitsはrulesファイル経由で既にコンテキストへ読み込まれている前提のため）"""
-        _seed_habit("fresh判定用の振る舞い")
-        habits_path = tmp_path / "cc-memory-habits.md"
-
-        # 1回目: ファイル不在(absent)のため生成される
-        _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-
-        # 2回目: DBに変化なし → ファイルはfreshのはず
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "振る舞い" not in context
-
-    def test_stale_projection_yields_single_line_and_heals_file(self, temp_db, tmp_path):
-        """投影ファイルがDBより古い(stale)場合、1行通知のみを注入しファイルを修復する"""
-        _seed_habit("stale判定用の振る舞い1")
-        habits_path = tmp_path / "cc-memory-habits.md"
-        _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))  # 初回生成
-
-        # サービス層のexport経路を経由せずDBだけ変更し、ファイルを古い状態のまま残す
-        _seed_habit("stale判定用の振る舞い2")
-
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "次回セッション起動から" in context
-        assert "stale判定用の振る舞い1" not in context
-        assert "stale判定用の振る舞い2" not in context
-        assert "stale判定用の振る舞い2" in habits_path.read_text(encoding="utf-8")
-
-    def test_absent_projection_degrades_to_always_full_and_manifest_count(self, temp_db, tmp_path):
-        """投影ファイル不在(absent)時は、always層は全文、intelligently層は件数1行に
-        減格したうえでファイルを新規生成する"""
-        _seed_habit("absent時のalways全文振る舞い")
-        intelligently_id = _seed_habit("absent時のintelligently本文（全文は出ないはず）")
-        _set_habit_trigger_mode(intelligently_id, "intelligently", description="短い要旨")
-
-        habits_path = tmp_path / "cc-memory-habits.md"
-        assert not habits_path.exists()
-
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "absent時のalways全文振る舞い" in context
-        assert "absent時のintelligently本文（全文は出ないはず）" not in context
-        assert "短い要旨" not in context
-        assert "他の振る舞い: 1件" in context
-        assert habits_path.exists()
-
-    def test_kill_switch_degrades_without_being_treated_as_fresh(self, temp_db, tmp_path):
-        """kill switch（CALM_HABITS_RULES_EXPORT=0）中はfresh扱いにせず、
-        always全文+件数1行の縮退注入にフォールバックする（プレースホルダ運用中の
-        ファイルがそのまま読まれ続ける事態を避けるため）"""
-        _seed_habit("kill switch下のalways振る舞い")
-        habits_path = tmp_path / "cc-memory-habits.md"
-
-        result = _run_session_start_hook(
-            temp_db,
-            habits_rules_path=str(habits_path),
-            extra_env={"CALM_HABITS_RULES_EXPORT": "0"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "kill switch下のalways振る舞い" in context
-
-    def test_absent_write_failure_yields_failure_fallback_not_silent_success(self, temp_db, tmp_path):
-        """投影ファイルが不在(absent)で、かつ修復の書き込み自体が失敗するケース
-        (failed_absent)。投影先の親パスコンポーネントを通常ファイルにすることで
-        os.replaceベースの書き込みを構造的に失敗させる（root権限でも回避できない
-        FS制約であり、chmodベースの権限テストと違って実行ユーザーに依存しない）。
-        healed_absentと違い実際にはファイルは書けていないが、常に安全側の
-        always層全文フォールバックが注入され、例外で握りつぶされないことを確認する"""
-        _seed_habit("absent書き込み失敗時に注入されるべきalways全文")
-        blocker_file = tmp_path / "blocker"
-        blocker_file.write_text("this is a file, not a directory", encoding="utf-8")
-        # 親ディレクトリ相当のパスコンポーネントが既存の通常ファイルなので、
-        # habit_projection._write 内の path.parent.mkdir が必ず失敗する
-        habits_path = blocker_file / "cc-memory-habits.md"
-
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "absent書き込み失敗時に注入されるべきalways全文" in context
-        assert not habits_path.exists()
-
-    def test_compact_source_reinjects_habits_even_when_fresh(self, temp_db, tmp_path):
-        """マージ前ゲート対応確認: SessionStart(source=compact)時は、compact後に
-        rulesファイル内容がコンテキストへ保持されるかの実機検証が未了なため、
-        投影ファイルがfresh（通常なら注入なし）でも安全側に倒してhabitsの
-        always層全文フォールバックを再注入する"""
-        _seed_habit("compact再注入対象の振る舞い")
-        habits_path = tmp_path / "cc-memory-habits.md"
-
-        # 1回目: absentからのheal。2回目以降がfresh判定になる前提を作る
-        _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-
-        # 2回目: DBに変化なし（freshのはず）だが source=compact を明示
-        result = _run_session_start_hook(
-            temp_db,
-            habits_rules_path=str(habits_path),
-            stdin_payload={"source": "compact"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "compact再注入対象の振る舞い" in context
-
-    def test_non_compact_source_still_yields_no_injection_when_fresh(self, temp_db, tmp_path):
-        """source=startup等（compact以外）では従来通り、freshなら注入なし"""
-        _seed_habit("fresh判定確認用の振る舞い")
-        habits_path = tmp_path / "cc-memory-habits.md"
-
-        _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-
-        result = _run_session_start_hook(
-            temp_db,
-            habits_rules_path=str(habits_path),
-            stdin_payload={"source": "startup"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "振る舞い" not in context
-
-    def test_verify_and_heal_exception_does_not_break_other_sections(self, temp_db, tmp_path):
-        """habitsセクションが例外を投げても、他セクション（アクティビティ一覧等）は
-        引き続き返る（builders統一IFのセクション単位try/exceptの回帰確認）"""
-        _seed_activity("[作業] habits例外時も表示される", status="in_progress")
-
-        conn = get_connection()
-        try:
-            conn.execute("DROP TABLE habits")
-            conn.commit()
-        finally:
-            conn.close()
-
-        habits_path = tmp_path / "cc-memory-habits.md"
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "habits例外時も表示される" in context
-        assert "振る舞い" not in context
-
-    def test_standard_fixture_context_within_budget_on_fresh_habits_path(self, temp_db, tmp_path):
-        """habits投影ファイルがfresh（配信済み）な標準fixtureでも、additionalContext
-        合計が1,900字以下である。fresh経路はhabitsセクションが0字になるため、既存の
-        絶対経路（初回=absent）の回帰テストとは別に、fresh判定自体が字数超過を
-        起こさないことを確認する"""
-        for i in range(3):
-            _seed_activity(f"[作業] 通常タスク{i}", status="in_progress")
-
-        pinned_id = _seed_activity("[設計] pinned設計作業", status="pending")
-        topic_id = _seed_topic("pin source")
-        _add_pin_activity("topic", topic_id, pinned_id)
-
-        for i in range(2):
-            _seed_habit(f"標準的な長さの振る舞い内容その{i}")
-
-        habits_path = tmp_path / "cc-memory-habits.md"
-        # 1回目: absentからのheal。DB状態を投影ファイルへ反映させる
-        _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-
-        # 2回目: freshのはず
-        result = _run_session_start_hook(temp_db, habits_rules_path=str(habits_path))
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "振る舞い" not in context
-        assert len(context) <= 1900, (
-            f"additionalContextが1,900字を超えている（実測{len(context)}字）"
-        )
-
-
-class TestSessionStartHookOwRoleEnvIgnored:
-    """残存する OW_ROLE 環境変数がhook挙動に影響しないことのテスト"""
-
-    def test_no_ow_role_env_shows_activity_list(self, temp_db):
-        """OW_ROLE未設定（通常セッション）ではアクティビティ一覧が出る"""
-        _seed_activity("[作業] 通常表示テスト", status="in_progress")
-
-        result = _run_session_start_hook(temp_db, env_remove=["OW_ROLE"])
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "# アクティビティ一覧" in context
-        assert "通常表示テスト" in context
-
-    def test_stale_ow_role_env_still_shows_activity_list(self, temp_db):
-        """OW_ROLE=workerが環境に残存していてもアクティビティ一覧は注入される"""
-        _seed_activity("[作業] 残存env下タスク", status="in_progress")
-        _seed_habit("残存env下振る舞い")
-
-        result = _run_session_start_hook(
-            temp_db,
-            extra_env={"OW_ROLE": "worker"},
-            stdin_payload={"session_id": "sess-stale-env"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "# アクティビティ一覧" in context
-        assert "残存env下タスク" in context
-        assert "# 振る舞い" in context
-        assert "残存env下振る舞い" in context
-
-
-class TestSessionStartHookErrorHandling:
-    """エラーハンドリングのテスト"""
-
-    def test_invalid_db_returns_empty_json(self):
-        """不正なDBパスでも空JSONを出力してクラッシュしない"""
-        result = _run_session_start_hook_process("/nonexistent/path/db.sqlite")
-
-        stdout = result.stdout.strip()
-        assert stdout, "should produce some output"
-        parsed = json.loads(stdout)
-        # エラー時は空JSON
-        assert parsed == {}
-
-    def test_invalid_db_signal_capture_failure_does_not_crash_hook(self):
-        """シグナル捕捉自体が失敗する状況（DB到達不能）でもhookはクラッシュしない。
-
-        try_capture_signal 経由の capture_signal_safe はDB接続不能を内部で握りつぶし、
-        stderrにログを残した上でhookは空JSONを返し続ける（多層防御の内側の層が
-        先に捕まえる想定通りの経路）。
-        """
-        result = _run_session_start_hook_process("/nonexistent/path/db.sqlite")
-
-        stdout = result.stdout.strip()
-        assert json.loads(stdout) == {}
-        assert "capture_signal_safe failed" in result.stderr
-
-
-class TestSessionStartHookTier2AndFixedNav:
+class TestOverviewTier2AndFixedNav:
     """階層3・4廃止後のダッシュボード（階層1・2の個別表示 + 末尾固定ナビ）のテスト"""
 
     def test_legacy_sections_removed(self, temp_db):
         """旧『直近作成(24h以内)』『スコアリング対象』のフラット2分割は出力されない"""
         _seed_activity("[作業] 普通の作業", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "## \U0001f195 直近作成（24h以内）" not in context
         assert "## スコアリング対象" not in context
@@ -614,8 +300,8 @@ class TestSessionStartHookTier2AndFixedNav:
         )
         _set_updated_at(stale_id, old_iso)
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "→ check_in・get_activitiesで確認" not in context
         assert "直近24h" not in context
@@ -630,8 +316,8 @@ class TestSessionStartHookTier2AndFixedNav:
         )
         _set_updated_at(excluded_id, old_iso)
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert f"#{excluded_id} " not in context
         assert "## 未表示 1件" in context
@@ -643,8 +329,8 @@ class TestSessionStartHookTier2AndFixedNav:
         _set_heartbeat(activity_id, session_id="sess-hb-unaffected")
         register_alive_heartbeat_session("sess-hb-unaffected")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "## 作業中（別セッション）" in context
         heartbeat_idx = context.index("## 作業中（別セッション）")
@@ -658,8 +344,8 @@ class TestSessionStartHookTier2AndFixedNav:
         a2 = _seed_activity("[作業] A-2", status="in_progress")
         b1 = _seed_activity("[作業] B-1", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         for activity_id in (a1, a2, b1):
             assert f"- #{activity_id} " in context
@@ -668,8 +354,8 @@ class TestSessionStartHookTier2AndFixedNav:
         """通常アクティビティが1件以上あれば末尾固定文が付く"""
         _seed_activity("[作業] 通常タスク", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "決定論的に組み立てた表示用 markdown" in context
         assert "再フォーマットや優先順の再評価をせず" in context
@@ -678,8 +364,8 @@ class TestSessionStartHookTier2AndFixedNav:
         """旧スコアリング指示文は出力されない"""
         _seed_activity("[作業] タスク", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "# スコアリング指示" not in context
         assert "優先度の高い上位5件を選び" not in context
@@ -688,8 +374,8 @@ class TestSessionStartHookTier2AndFixedNav:
         """階層2に表示があっても、固定ナビ（check_in導線）は末尾に出続ける"""
         _seed_activity("[作業] 優先タスク", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "check_in（なければ作成 — activity-start）" in context
 
@@ -708,19 +394,17 @@ def _set_heartbeat(activity_id: int, session_id: str | None) -> None:
         conn.close()
 
 
-class TestSessionStartHookSelfSessionHeartbeat:
+class TestOverviewSelfSessionHeartbeat:
     """P1-7: 自セッション自身の heartbeat を「別セッション扱い」しない"""
 
     def test_self_session_heartbeat_not_in_other_session_block(self, temp_db):
-        """stdin session_id と一致する heartbeat は「## 作業中（別セッション）」に出ない"""
+        """呼び出し元のsession_id と一致する heartbeat は「## 作業中（別セッション）」に出ない"""
         activity_id = _seed_activity("[作業] 自セッション中", status="in_progress")
         _set_heartbeat(activity_id, session_id="sess-self")
         register_alive_heartbeat_session("sess-self")  # 自セッション判定単体で弾かれることを見る
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         # 「別セッション」ブロック自体が出ないか、出ても対象 activity が含まれない
         if "## 作業中（別セッション）" in context:
@@ -739,10 +423,8 @@ class TestSessionStartHookSelfSessionHeartbeat:
         _set_heartbeat(activity_id, session_id="sess-other")
         register_alive_heartbeat_session("sess-other")
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         assert "## 作業中（別セッション）" in context
         heartbeat_idx = context.index("## 作業中（別セッション）")
@@ -757,24 +439,21 @@ class TestSessionStartHookSelfSessionHeartbeat:
         activity_id = _seed_activity("[作業] 旧データ", status="in_progress")
         _set_heartbeat(activity_id, session_id=None)
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         assert "## 作業中（別セッション）" not in context
         assert f"#{activity_id} " in context
 
     def test_no_stdin_session_id_keeps_other_session_block(self, temp_db):
-        """stdin に session_id が無い場合は自セッション照合不能 → 生存中なら
+        """呼び出し元のsession_id が分からない場合は自セッション照合不能 → 生存中なら
         従来通り別セッション扱い"""
         activity_id = _seed_activity("[作業] sid不明", status="in_progress")
         _set_heartbeat(activity_id, session_id="sess-anything")
         register_alive_heartbeat_session("sess-anything")
 
-        # 引数省略で stdin_payload=None → {}
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "## 作業中（別セッション）" in context
         heartbeat_idx = context.index("## 作業中（別セッション）")
@@ -786,10 +465,8 @@ class TestSessionStartHookSelfSessionHeartbeat:
         _set_heartbeat(activity_id, session_id="sess-dead")
         register_dead_heartbeat_session("sess-dead")
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         assert "## 作業中（別セッション）" not in context
         assert f"#{activity_id} " in context
@@ -800,10 +477,8 @@ class TestSessionStartHookSelfSessionHeartbeat:
         _set_heartbeat(activity_id, session_id="sess-unregistered")
         # register_alive/dead のいずれも呼ばない = session_aliases.json にエントリが無い
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         assert "## 作業中（別セッション）" not in context
         assert f"#{activity_id} " in context
@@ -863,7 +538,7 @@ def _add_activity_dependency(dependent_id: int, dependency_id: int) -> None:
         conn.close()
 
 
-class TestSessionStartHookTier1And2:
+class TestOverviewTier1And2:
     """階層1（作業中別セッション）・階層2（優先）の個別表示 + 末尾固定ナビのテスト"""
 
     def _seed_old_activity(
@@ -892,10 +567,8 @@ class TestSessionStartHookTier1And2:
         recent_id = _seed_activity("[作業] 新着タスク", status="pending")
         other_id = self._seed_old_activity("[作業] 過去タスク")
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         idx_tier1 = context.index("## 作業中（別セッション）")
         idx_tier2 = context.index("## 優先")
@@ -918,8 +591,8 @@ class TestSessionStartHookTier1And2:
         source_topic_id = _seed_topic("pin source topic")
         _add_pin_activity("topic", source_topic_id, pinned_id)
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "## 優先" in context
         idx_tier2 = context.index("## 優先")
@@ -944,8 +617,8 @@ class TestSessionStartHookTier1And2:
 
         new_ip_id = _seed_activity("[作業] 新しい進行中", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         idx_tier2 = context.index("## 優先")
         idx_next = context.find("\n## ", idx_tier2 + 1)
@@ -965,8 +638,8 @@ class TestSessionStartHookTier1And2:
 
         plain_id = _seed_activity("[作業] plain", status="in_progress")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         lines = context.splitlines()
         blocked_line_idx = None
@@ -1005,8 +678,8 @@ class TestSessionStartHookTier1And2:
         )
         _add_pin_activity("topic", source_topic_id, stale_id)
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         # 階層 2『優先』には上位 5 件のみ入り、最古の pinned は溢れている
         idx_tier2 = context.index("## 優先")
@@ -1032,10 +705,8 @@ class TestSessionStartHookTier1And2:
         source_topic_id = _seed_topic("pin source topic")
         _add_pin_activity("topic", source_topic_id, heartbeat_id)
 
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"session_id": "sess-self"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview(session_id="sess-self")
+        context = result
 
         assert "## 作業中（別セッション）" in context
         idx_tier1 = context.index("## 作業中（別セッション）")
@@ -1053,17 +724,17 @@ class TestSessionStartHookTier1And2:
         assert "\U0001f4cc" in target_line, "階層 1 の pinned 行に 📌 が付いていない"
 
 
-class TestSessionStartHookOrchChildTree:
+class TestOverviewOrchChildTree:
     """goal_conditions（bound_type='activity'）から組み立てる親子ツリーのE2Eテスト
 
     ユニットテスト（tests/unit/test_active_context.py）が判定ロジックの
-    詳細を担うため、ここではhookのsubprocess実行を通した配線の疎通のみ確認する。
+    詳細を担うため、ここではcheck_in応答に足す経路の配線の疎通のみ確認する。
     """
 
     def test_open_child_rendered_under_parent_via_subprocess(self, temp_db):
-        """subprocess経由のhook実行でも、未完了の子が親の下にツリーで出る"""
-        from hooks.session_start_hook import _LEGEND_LINE
+        """check_in応答のdashboardでも、未完了の子が親の下にツリーで出る"""
         from src.services import goal_service
+        from src.services.dashboard_service import _LEGEND_LINE
 
         parent_id = _seed_activity("[統合] 親orch", status="in_progress")
         child_id = _seed_activity("[作業] 未着手の子", status="in_progress")
@@ -1085,8 +756,8 @@ class TestSessionStartHookOrchChildTree:
         )
         assert "error" not in set_result
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "## 優先" in context
         assert f"- #{child_id} " not in context, "子が親から独立した行として出ている"
@@ -1095,13 +766,13 @@ class TestSessionStartHookOrchChildTree:
         assert _LEGEND_LINE in context
 
 
-class TestSessionStartHookSignals:
+class TestOverviewSignals:
     """未トリアージシグナルの1行表示テスト"""
 
     def test_no_signals_section_absent(self, temp_db):
         """新規シグナルが0件のときセクション自体が出ない"""
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル" not in context
 
@@ -1109,8 +780,8 @@ class TestSessionStartHookSignals:
         """新規シグナルが1件以上あるとき件数付きで1行表示される"""
         _seed_signal("machine_error", "boom")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル: 1件 (machine_error 1) → get_signals で確認" in context
 
@@ -1120,8 +791,8 @@ class TestSessionStartHookSignals:
         _seed_signal("machine_error", "boom 2")
         _seed_signal("friction", "使いにくい")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル: 3件" in context
         assert "machine_error 2" in context
@@ -1134,8 +805,8 @@ class TestSessionStartHookSignals:
         signal_id = _seed_signal("machine_error", "boom")
         update_signal(signal_id, status="dismissed")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル" not in context
 
@@ -1145,8 +816,8 @@ class TestSessionStartHookSignals:
         _seed_signal("custom:rule_conflict", "外部ルール衝突")
         _seed_signal("custom:other_thing", "別のカスタム観測")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル: 3件 (machine_error 1 / custom 2) → get_signals で確認" in context
         assert "custom:rule_conflict" not in context
@@ -1156,177 +827,14 @@ class TestSessionStartHookSignals:
         """custom以外のkindが無いときもbreakdownは「custom N」だけになる"""
         _seed_signal("custom:rule_conflict", "外部ルール衝突")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert "未トリアージのシグナル: 1件 (custom 1) → get_signals で確認" in context
 
 
-class TestSessionStartHookAskNotify:
-    """add_ask通知セクション（HookState.tracked_ask_idsのhook側二重網）のE2Eテスト。
-
-    tracked_ask_ids fileはHOOK_STATE_DIR配下に直接書き込む（Stop hookが
-    通常書く経路の代わりに、本テストではSessionStart hook単体の消費側だけを
-    検証するため）。identity解決には一切触れない。
-    """
-
-    def _seed_tracked_ask_ids(self, state_dir: Path, session_id: str, ask_ids: list[int]) -> None:
-        os.makedirs(state_dir, exist_ok=True)
-        path = Path(state_dir) / f"tracked_ask_ids_{session_id}"
-        path.write_text("\n".join(str(a) for a in ask_ids))
-
-    def test_no_tracked_asks_section_absent(self, temp_db, tmp_path):
-        state_dir = tmp_path / "hook-state"
-        result = _run_session_start_hook(
-            temp_db,
-            extra_env={"HOOK_STATE_DIR": str(state_dir)},
-            stdin_payload={"session_id": "sess-no-track"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "askの回答が届いています" not in context
-
-    def test_answered_tracked_ask_is_injected_and_consumed(self, temp_db, tmp_path):
-        from src.services import ask_service as ak
-
-        act = _seed_activity("a1")
-        r1 = ak.add_ask("何色にする?", tags=["domain:test"], blocks=[act])
-        ak.answer_ask(r1["id"], "青にしよう")
-
-        state_dir = tmp_path / "hook-state"
-        self._seed_tracked_ask_ids(state_dir, "sess-track-1", [r1["id"]])
-
-        result = _run_session_start_hook(
-            temp_db,
-            extra_env={"HOOK_STATE_DIR": str(state_dir)},
-            stdin_payload={"session_id": "sess-track-1"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "askの回答が届いています" in context
-        assert "何色にする?" in context
-        assert "get_asks" in context
-        assert "青にしよう" not in context  # 回答本文はhook経由で注入しない
-
-        # 消費済み: remove_tracked_ask_idsは残りが空ならfileごと削除する（空文字列を書くパスは無い）
-        tracked_file = state_dir / "tracked_ask_ids_sess-track-1"
-        assert not tracked_file.exists()
-
-    def test_still_open_tracked_ask_not_injected(self, temp_db, tmp_path):
-        from src.services import ask_service as ak
-
-        act = _seed_activity("a1")
-        r1 = ak.add_ask("まだ答えてない質問", tags=["domain:test"], blocks=[act])
-
-        state_dir = tmp_path / "hook-state"
-        self._seed_tracked_ask_ids(state_dir, "sess-track-2", [r1["id"]])
-
-        result = _run_session_start_hook(
-            temp_db,
-            extra_env={"HOOK_STATE_DIR": str(state_dir)},
-            stdin_payload={"session_id": "sess-track-2"},
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "askの回答が届いています" not in context
-        # openのままなので追跡対象からは外れていない
-        tracked_file = state_dir / "tracked_ask_ids_sess-track-2"
-        assert tracked_file.read_text().strip() == str(r1["id"])
-
-    def test_questions_exceeding_budget_are_deferred_not_lost_across_calls(
-        self, temp_db, tmp_path
-    ):
-        """回答本文はhook経由で注入しない（_format_ask_line）ため、行の長さは
-        question（サービス層で500字上限）だけで決まり、1件だけでは
-        config.INJECTION_BUDGET_ASK_NOTIFY_CHARS（既定600字）を超えない。
-        2件が同時に追跡中で合計が予算を超える場合に、収まる分だけ表示・消費し
-        残りは追跡対象に残す（compose()側のハード切り詰めで表示が欠落しうる
-        ため）ことを確認する。
-
-        SessionStart hookを2回呼び、1回目で表示しきれなかった分が
-        ロストせず、2回目（残り1件だけになり予算に収まる）で表示・消費される
-        ことも合わせて確認する（予算制約の無いUserPromptSubmit hook側の
-        全文表示・消費の確認はtests/e2e/test_user_prompt_submit_hook.py::
-        TestAskNotifyが担当する）。
-        """
-        from src.services import ask_service as ak
-
-        act = _seed_activity("a1")
-        long_q_a = "A" * 500  # 質問はサービス層で500字上限
-        long_q_b = "B" * 500
-        r_a = ak.add_ask(long_q_a, tags=["domain:test"], blocks=[act])
-        r_b = ak.add_ask(long_q_b, tags=["domain:test"], blocks=[act])
-        ak.answer_ask(r_a["id"], "answer a")
-        ak.answer_ask(r_b["id"], "answer b")
-
-        state_dir = tmp_path / "hook-state"
-        session_id = "sess-track-budget-overflow"
-        # get_asksはlast_seen_at DESC, id DESC順で返すため、後に作ったr_bが先頭に来る
-        self._seed_tracked_ask_ids(state_dir, session_id, [r_a["id"], r_b["id"]])
-
-        # open_asksセクションが別途answered-未triageのasksを"(#id) question"の
-        # 形式（矢印なし）でも表示するため、ID+questionの部分文字列だけでは
-        # ask_notifyセクションでの表示/非表示を判定できない（実測: 両方とも
-        # 常にopen_asks側に出るため、この部分文字列だけの判定はr_aが除外
-        # されていても常にTrueになる）。ask_notify固有の"→ 回答あり..."を
-        # 含む行全体で判定する必要があるため、フォーマットを手書きせず実装の
-        # _format_ask_lineから導出する（フォーマット変更に追従させるため）。
-        line_a = f"- {_format_ask_line({'id_raw': r_a['id'], 'question': long_q_a, 'status': 'answered'})}"
-        line_b = f"- {_format_ask_line({'id_raw': r_b['id'], 'question': long_q_b, 'status': 'answered'})}"
-
-        result1 = _run_session_start_hook(
-            temp_db,
-            extra_env={"HOOK_STATE_DIR": str(state_dir)},
-            stdin_payload={"session_id": session_id},
-        )
-        context1 = result1["hookSpecificOutput"]["additionalContext"]
-        assert "askの回答が届いています" in context1
-        assert line_b in context1  # 先頭（r_b）は1件なら予算に収まり表示される
-        assert line_a not in context1  # r_aは2件目で予算を超えるため見送られる
-
-        tracked_file = state_dir / f"tracked_ask_ids_{session_id}"
-        assert tracked_file.read_text().strip() == str(r_a["id"])  # ロストせず追跡対象に残る
-
-        # 2回目のSessionStart呼び出しでは残り1件だけになり予算に収まるため表示・消費される
-        result2 = _run_session_start_hook(
-            temp_db,
-            extra_env={"HOOK_STATE_DIR": str(state_dir)},
-            stdin_payload={"session_id": session_id},
-        )
-        context2 = result2["hookSpecificOutput"]["additionalContext"]
-        assert line_a in context2
-        assert not tracked_file.exists()
-
-
-class TestSessionStartHookTranscriptPath:
-    """transcript_path 1行注入テスト（聞き返し検出tool一発化のための下地）"""
-
-    def test_transcript_path_present_in_payload_is_injected(self, temp_db):
-        """stdin payloadにtranscript_pathがあれば1行注入される"""
-        result = _run_session_start_hook(
-            temp_db, stdin_payload={"transcript_path": "/tmp/example-transcript.jsonl"}
-        )
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "このセッションのtranscript path: /tmp/example-transcript.jsonl" in context
-
-    def test_transcript_path_absent_from_payload_no_injection(self, temp_db):
-        """stdin payloadにtranscript_pathが無ければセクション自体が出ない"""
-        result = _run_session_start_hook(temp_db, stdin_payload={"session_id": "sid-1"})
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "transcript path" not in context
-
-    def test_transcript_path_non_string_ignored(self, temp_db):
-        """transcript_pathが文字列でない場合は無視され注入されない"""
-        result = _run_session_start_hook(temp_db, stdin_payload={"transcript_path": 12345})
-        context = result["hookSpecificOutput"]["additionalContext"]
-
-        assert "transcript path" not in context
-
-
-class TestSessionStartHookContextBudget:
-    """SessionStart additionalContext出力全体の字数回帰テスト
+class TestOverviewContextBudget:
+    """dashboard + notices全体の字数回帰テスト
 
     構造部分（一覧・固定ナビ・末尾固定文等）の膨張を検知することが目的。
     本番相当のデータ量（habitsの大量投入等）による超過は別途の運用課題であり、
@@ -1335,7 +843,7 @@ class TestSessionStartHookContextBudget:
 
     def test_standard_fixture_context_within_budget(self, temp_db):
         """habits数件・activity数件+pinned1件程度の標準fixtureで
-        additionalContext合計が1,900字以下である"""
+        dashboard + noticesの合計が1,900字以下である"""
         for i in range(3):
             _seed_activity(f"[作業] 通常タスク{i}", status="in_progress")
 
@@ -1346,22 +854,21 @@ class TestSessionStartHookContextBudget:
         for i in range(2):
             _seed_habit(f"標準的な長さの振る舞い内容その{i}")
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
         assert len(context) <= 1900, (
-            f"additionalContextが1,900字を超えている（実測{len(context)}字）"
+            f"出力が1,900字を超えている（実測{len(context)}字）"
         )
 
 
-class TestSessionStartHookNoGoalInjection:
-    """SessionStart hookはgoal機構を一切参照しない。goal付きのactivityが
-    存在していても、その終了条件・次の一手はSessionStartのadditionalContextに
-    出てはならない（goalブロックの配達経路はcheck_inだけである）。
+class TestOverviewNoGoalInjection:
+    """一覧はgoalの本体を出さない。goal付きのactivityが存在していても、その
+    終了条件・次の一手はdashboardに出ない（goalブロックの配達はcontrol.goalが担う）。
     """
 
     def test_goal_block_not_injected_at_session_start(self, temp_db):
-        """goal付きactivityがあってもSessionStartのcontextにgoalの本体・次の一手が出ない"""
+        """goal付きactivityがあってもdashboardにgoalの本体・次の一手が出ない"""
         from src.services import goal_service
 
         activity_id = _seed_activity("[作業] goal付きタスク", status="in_progress")
@@ -1369,8 +876,8 @@ class TestSessionStartHookNoGoalInjection:
             activity_id,
             {
                 "new": {
-                    "handle": "session-start-no-inject",
-                    "statement": "この一文はSessionStartには出てはならない",
+                    "handle": "overview-no-inject",
+                    "statement": "この一文は一覧には出てはならない",
                     "conditions": [
                         {"statement": "Claudeが自力で進められる条件", "actor": "claude"}
                     ],
@@ -1379,10 +886,10 @@ class TestSessionStartHookNoGoalInjection:
         )
         assert "error" not in set_result
 
-        result = _run_session_start_hook(temp_db)
-        context = result["hookSpecificOutput"]["additionalContext"]
+        result = _run_overview()
+        context = result
 
-        assert "session-start-no-inject" not in context
-        assert "この一文はSessionStartには出てはならない" not in context
+        assert "overview-no-inject" not in context
+        assert "この一文は一覧には出てはならない" not in context
         assert "Claudeが自力で進められる条件" not in context
         assert "goal_id_raw" not in context

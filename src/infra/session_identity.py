@@ -123,18 +123,23 @@ def get_caller_session_id() -> str | None:
     自体の失敗を含む）は、ctx.session_id（ephemeral。stateless HTTP ではリクエスト単位で、リクエストごとに変わりうる）
     にフォールバックする。
     """
+    return get_bridge_session_id() or _ephemeral_session_id()
+
+
+def get_bridge_session_id() -> str | None:
+    """launcherがヘッダで送る識別子。ヘッダを送らない呼び出し元ならNone。"""
     try:
         from fastmcp.server.dependencies import get_http_headers
 
         headers = get_http_headers()
     except Exception:
-        return _ephemeral_session_id()
+        return None
 
     for header in (BRIDGE_SESSION_HEADER, LEGACY_BRIDGE_SESSION_HEADER):
         stable_id = headers.get(header)
         if isinstance(stable_id, str) and stable_id.strip():
             return stable_id.strip()
-    return _ephemeral_session_id()
+    return None
 
 
 # サブエージェント内のCALM呼び出しに PreToolUse hook（hooks/agent_identity_hook.py）が足す引数名。
