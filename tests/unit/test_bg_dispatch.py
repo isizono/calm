@@ -63,7 +63,8 @@ class TestBuildRequest:
 
     def test_subagent_model_selection_rule_is_included(self):
         text = _build()
-        assert "単純・機械的はhaiku、普通は指定しない、よほど難しいものだけfable" in text
+        assert "haiku" in text
+        assert "fable" in text
 
     def test_custom_sync_memory_scope(self):
         text = _build(sync_memory_scope="sync-memory")

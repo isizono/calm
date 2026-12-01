@@ -47,7 +47,7 @@ anchorの新規作成・更新の対話手順は [references/anchor-setup.md](re
 - どの activity/decision がどの cluster に入るかの内訳（ユーザーは記録を把握していない）
 - 関連エンティティの個別 ID 一覧
 
-SA のモデルは作業の難しさで選ぶ（事実の転記・突き合わせだけなら`haiku`、統合や判断が要るなら指定しない。[orch](../orch/SKILL.md#モデルの選び方)）。
+SA のモデルは作業の難しさで選ぶ（事実の転記・突き合わせだけなら`haiku`、統合や判断が要るなら指定しない（自分が`fable`なら`sonnet`か`opus`を指定）。[orch](../orch/SKILL.md#モデルの選び方)）。
 
 OK が出たら自走モードに入り、以降ステップ2-8はユーザーへの追加確認なしで進める。OK が出るまでは記録 read のみで write はしない。
 
@@ -131,7 +131,7 @@ buffer が空でなければ [references/anchor-setup.md](references/anchor-setu
 - 未実装 → 「周辺コード＋関連decisionの前後関係から、この合意の方向で進めて問題ないか確認して」
 - 事実調査 → 「このmaterialの一次ソースが、この合意の根拠として通用するか確認して」
 
-SA（run_in_background）で並行実行。モデルは作業の難しさで選ぶ（事実の転記・突き合わせだけなら`haiku`、統合や判断が要るなら指定しない。[orch](../orch/SKILL.md#モデルの選び方)）。結果はマトリクス化して、合意との一致/ズレを記録。
+SA（run_in_background）で並行実行。モデルは作業の難しさで選ぶ（事実の転記・突き合わせだけなら`haiku`、統合や判断が要るなら指定しない（自分が`fable`なら`sonnet`か`opus`を指定）。[orch](../orch/SKILL.md#モデルの選び方)）。結果はマトリクス化して、合意との一致/ズレを記録。
 
 - 一致 → そのまま維持
 - ズレ → 「残論点」に追加。ズレが「anchor側が古い」起因なら anchor-setup.md の更新モードに回す候補としてマーク
