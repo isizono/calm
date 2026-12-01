@@ -216,7 +216,7 @@ CALMに関する議論を始めるとき、「これはどの層の話か」を�
 
 **status:** pending / in_progress / completed / snoozed / shelved の5値。「active」はpending+in_progressのエイリアス。
 
-**scoring:** SessionStart時に未完アクティビティを優先度付きで提示する。判断基準: depends_on未完=減点、締切近=加点、自分がブロッカー=加点、鮮度=やや加点。
+**scoring:** 最初のcheck_inの応答で未完アクティビティを優先度付きで提示する。判断基準: depends_on未完=減点、締切近=加点、自分がブロッカー=加点、鮮度=やや加点。
 
 **nudge:** 記録忘れ防止のシステムリマインダー。
 
@@ -224,7 +224,7 @@ CALMに関する議論を始めるとき、「これはどの層の話か」を�
 - follow_up nudge: add_decisionsを呼んだが補完エンティティ（topic/logs/activity/material/tag_notes）が更新されてない時に発火
 - recompose hint: 素タグに対するrecompose-context実行のメンテナンスナッジ
 
-**habits:** 全セッション共通の行動ルール。タグやファイルに依存しない横断ルール。正はDBで、`trigger_mode='always'`は`~/.claude/rules`配下の自動生成ファイル経由で全文配信、`'intelligently'`はタイトルのみのマニフェスト表示（詳細は`get_habits(habit_id=...)`でon-demand取得）。SessionStart hookは投影ファイルの鮮度検証と縮退フォールバックのみを担う。
+**habits:** 全セッション共通の行動ルール。タグやファイルに依存しない横断ルール。正はDBで、`trigger_mode='always'`は`~/.claude/rules`配下の自動生成ファイル経由で全文配信、`'intelligently'`はタイトルのみのマニフェスト表示（詳細は`get_habits(habit_id=...)`でon-demand取得）。投影ファイルの鮮度検証はローカルサーバーの起動時に行う。always層はMCPのinstructionsにも載る。
 
 **tag-notes:** タグに紐づく教訓・運用ルール。そのタグに遭遇したとき（セッション内初回）にAIへ自動注入される。CLAUDE.mdのタグ版。
 
@@ -250,10 +250,10 @@ CALMに関する議論を始めるとき、「これはどの層の話か」を�
 #### skillsとの三層責務分担
 
 - **man = pull型説明**: ユーザーが「使い方教えて」とpullしたとき発動
-- **SessionStart = 静的認知**: 毎セッション同じものを注入（habits投影ファイルの鮮度検証 + アクティビティ一覧 + 鮮度警告）
+- **instructions / check_in = 静的認知**: instructionsは利用ガイドとalways層のhabit、最初のcheck_inはアクティビティ一覧と通知を届ける
 - **nudge = 文脈依存の機会提示**: シグナル検出 → 提案（pin提案、recompose提案、記録忘れ警告）
 
-**やらないとどうなる:** manに動的情報を入れすぎる、SessionStartにcontext依存情報を入れて毎回スキャンする、nudgeで静的情報を再注入する、といった責務混線で注入予算が浪費される。
+**やらないとどうなる:** manに動的情報を入れすぎる、instructionsにcontext依存情報を入れて毎回スキャンする、nudgeで静的情報を再注入する、といった責務混線で注入予算が浪費される。
 
 #### hint/nudge発火原則とノイズ制御
 
@@ -323,7 +323,7 @@ orch運用下で生成される activity/decision/material 等には `orch-manag
 #### orch-managedの扱い（撤去済み: orch運用体系の解体に伴い抑制ロジック自体がコードから削除されている）
 
 - orch生成 activity は `orch-managed` タグ付与必須
-- 個人セッションのSessionStartは `orch-managed` を含まないクエリで一覧を返す
+- 個人セッションの一覧は `orch-managed` を含まないクエリで一覧を返す
 - 既知の問題: タグ運用依存で機械的整合が取れていない（横断テーマT-A「文面の規律」の典型）
 
 **やらないとどうなる:** orchが量産したactivityが個人セッションのscoring/nudgeに混入し、ユーザーが「自分のタスク」を見失う。
@@ -399,7 +399,7 @@ session_id を捨てる heartbeat、events.jsonl と relay の二系統真実源
 
 **hint**: ツールレスポンスやcheck-in結果に注入される提案。recompose提案などの文脈依存ナッジ。
 
-**scoring**: SessionStartでの未完アクティビティの優先度付け。
+**scoring**: アクティビティ一覧での未完アクティビティの優先度付け。
 
 **coverage**: check-inで「どれだけ情報を引けたか」を示すメトリクス。
 
@@ -422,7 +422,7 @@ session_id を捨てる heartbeat、events.jsonl と relay の二系統真実源
 ## 残課題（v0 → v1 で詰める）
 
 1. 各specのアンカー欄を、実コードベースのファイル/モジュール名で具体化する（v0では論理名にとどめた）
-2. 4.1フロー層spec の scoring判定基準を、SessionStart実装の判定軸と照合して詳細化する
+2. 4.1フロー層spec の scoring判定基準を、一覧の実装の判定軸と照合して詳細化する
 3. 5.1協調層spec の delta通知（実装中）について、実装完了後に振る舞いを書き足す
 4. プロトコル層と協調層の接点（worker decision proposalのrelayスキーマ）が薄い。orch側設計書を参照しつつ補強する
 5. affordance議論（CALMのデフォルトエクスペリエンス問題）への接続を、4.2playbookと連動して書き足す

@@ -830,8 +830,8 @@ def detect_reask_candidates(
     """
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
     transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
-    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはSessionStart時にコンテキストへ
-    注入されたものをそのまま渡す。
+    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはコンテキストにある
+    「このセッションのtranscript path」の値をそのまま渡す。
 
     「この既存記録があれば聞き返しは不要だったか」の主観判定とreport_signalの呼び出しは
     このtoolの範囲外（呼び出し側であるskills/sync-memory/SKILL.mdのステップ5が担う）。
@@ -2521,7 +2521,7 @@ def get_signals(
         status: フィルタ対象のstatus（"new"|"triaged"|"promoted"|"dismissed"）。
             null指定で全status横断（文字列"null"も大小文字不問で同じ）。デフォルトは未トリアージの"new"のみ
         kind: フィルタ対象のkind（予約9種またはcustom:<名前>）。null指定（文字列"null"も大小文字不問で同じ）で全kind横断。
-            custom の個別名はSessionStartの内訳表示ではcustom N 1件に畳まれるため、
+            custom の個別名はcheck_inの内訳表示ではcustom N 1件に畳まれるため、
             include_stats=Trueの集計で見る
         ids: 指定時はこのsignal idの集合だけに絞る（他のフィルタとAND条件）。
             get_asksのids同様、空配列はids条件なし扱い。この経路はdetailを
@@ -2704,7 +2704,7 @@ def get_asks(
     tracked_ask_idsからの除去）は、hook経由の照会でのみ発生する。この
     MCPツールをLLMが自分で直接呼んだ場合はローカルのtracked_ask_idsを
     更新しないため（呼び出し元セッションのstateファイルにMCPサーバーから
-    直接書き込めない）、次のSessionStart/UserPromptSubmitで同じ回答が
+    直接書き込めない）、次のUserPromptSubmitで同じ回答が
     hook経由でもう一度表示されることがある。
     """
     return ask_service.get_asks(

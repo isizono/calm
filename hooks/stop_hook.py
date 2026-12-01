@@ -101,7 +101,7 @@ def main() -> None:
         # 重複して増えることはない。ただし、tracked_ask_idsはcompact時にも
         # 温存される（_COMPACT_PRESERVE）ため、offset_was_resetでtranscript
         # 冒頭から再読込されると、既に消費済み（表示・追跡除外済み）の
-        # ask_idがnew_entries経由で一度だけ再追跡され、次のSessionStart/
+        # ask_idがnew_entries経由で一度だけ再追跡され、次の
         # UserPromptSubmitで再表示されることがある（自己修復し無限ループには
         # ならない）。
         # identity解決（resolve_identity_by_ancestry等）には一切触れない

@@ -115,7 +115,7 @@ def _extract_domains(tags: list[str]) -> list[str]:
 def _days_since(timestamp_str: str, now: datetime) -> int:
     """`YYYY-MM-DD HH:MM:SS`（UTC）文字列から now までの経過日数を計算する。
 
-    hooks/session_start_hook.py の _calc_elapsed_days と同じ床関数の意味になる
+    src/services/dashboard_service.py の _calc_elapsed_days と同じ床関数の意味になる
     （naive文字列にUTCを付与してnowとの差を取り、timedelta.daysで切り捨てる）。
     now は呼び出し元から渡す。get_overview 内で二度目の datetime.now() を
     読むと、generated_at・SQL側の:nowバインドと基準時刻がずれうるため

@@ -55,7 +55,7 @@ VALID_CLOSED_BY = {"user", "claude", "external"}
 # 期限切れsnoozed（updated_atがSNOOZE_DURATION_DAYSを超過）をpending相当として扱うための
 # 共通条件・表示ステータス式。SNOOZE_DURATION_DAYSはconfigの固定intであり、文字列連結でも
 # 注入経路にはならない（_sql_in_listと同じ理由）。読み取り専用の一覧
-# （get_active_domains_with_conn等、session_start_hookが使う）がget_activitiesのような
+# （get_active_domains_with_conn等、dashboard_serviceが使う）がget_activitiesのような
 # 一括UPDATEを踏まずに済むよう、表示時だけpending扱いする（DBのstatusは書き換えない）。
 _EXPIRED_SNOOZED_SQL = (
     f"(a.status = 'snoozed' AND a.updated_at <= datetime('now', '-{SNOOZE_DURATION_DAYS} days'))"
@@ -590,7 +590,7 @@ def get_active_activities_by_tag_with_conn(conn, tag_id: int) -> list[dict]:
     期限切れsnoozedはpending相当として含める（statusを'pending'として返すが、DBの
     statusは書き換えない。表示時の評価のみ。_EXPIRED_SNOOZED_SQL参照）。
 
-    last_heartbeat_session_id は呼び出し側（session_start_hook）が自セッション
+    last_heartbeat_session_id は呼び出し側（dashboard_service）が自セッション
     照合に使うため一緒に返す。
 
     Returns:

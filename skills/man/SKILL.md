@@ -94,7 +94,7 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 - **`/rule-placement`** — メタask裁定で発効した一般化ルールを、rules/habits/tag-notes/pin/判例decision/skill/ツールdocstring/server instructionsのどこへ配信するかを評価軸に基づいて判定する。`/remember`の判定木で迷ったときや、1つの裁定に性質の異なる複数ルールが混ざっているときにも使う
 - **`/audit`** — 過去の決定事項との矛盾や方針のブレを疑ったときに、経緯を掘り下げて正しい記録場所に整理し直す
 - **`/recompose-context`** — アクティビティやトピックに散らばった関連情報を整理・統合し、次回のcheck-inを軽くする。整理範囲のアクティビティのgoal・親への結びつけも整える。「情報整理して」「まとめて」でも発動。`--all`（全体モード）ではアクティビティ(active/shelved/snoozed)全域を棚卸しし、実態確認のうえでcompleted化・shelved化・description訂正・重複統合・裁定待ちのいずれかに処遇する。「アクティビティ棚卸しして」で発動
-- **`/db-recovery`** — SessionStart hookがDBデータ異常減少を検知したときに、スナップショット所在確認から復元実行・再検証までを自律的に進める。DB件数の異常な少なさに自分で気づいたときも対象
+- **`/db-recovery`** — サーバーがDBデータ異常減少を検知したときに、スナップショット所在確認から復元実行・再検証までを自律的に進める。DB件数の異常な少なさに自分で気づいたときも対象
 - **`/decision-record`** — ユーザーとの合意が成立したとき、または論点が未決のまま話題が移ったときに、決定事項の記録をガイドする
 - **`/digest`** — 直近の記録を期間横断で俯瞰するダイジェストを生成する。「最近何やったっけ」「今週のまとめ」など期間ベースの振り返りに
 - **`/overview`** — 今動いているもの・最近終わったもの・人間の裁定待ち・残りの内訳を一望表示する。「今何が進んでる」「全体状況見せて」などで発動
@@ -226,7 +226,7 @@ CALMは情報を構造的に管理している。
 だから、**ユーザーが能動的にAIに指示を出す**ことで記録の質が大きく変わる。
 
 - **アクティビティの範囲を指示する**: 「このissueの調査をアクティビティにして」「設計と実装は別アクティビティに分けて」のように、自分が管理したい粒度で切るようAIに伝える。AIに任せると1セッション＝1アクティビティになりがちだが、実際には1セッションで複数の話題を扱うことも、複数セッションで1つの作業を続けることもある
-- **タグを指示する**: 「`domain:backend`をつけて」「`sprint-3`タグで管理したい」のように、自分の整理軸をAIに伝える。`domain:`タグはアクティブコンテキスト（SessionStart hookの注入情報）のグルーピングに直結するので、複数プロジェクトを扱うなら早めに設計しておくと効く
+- **タグを指示する**: 「`domain:backend`をつけて」「`sprint-3`タグで管理したい」のように、自分の整理軸をAIに伝える。`domain:`タグはアクティブコンテキスト（check_inで届くアクティビティ一覧）のグルーピングに直結するので、複数プロジェクトを扱うなら早めに設計しておくと効く
 - **議論→設計→作業のフェーズを意識する**: 急いで作業に入らず、議論と設計を丁寧にやるとAIの引き継ぎ品質が上がる。「まず議論フェーズで進めて」「設計が固まったら作業アクティビティを作って」のように、フェーズ遷移も明示するとAIが適切な`intent:`タグ（discuss / design / implement）を付けてくれる
 - **繰り返し伝えていることをtag-notesに永続化する**: 同じフィードバックを2回以上したら登録のサイン。「AIに毎回言い直している指示」があれば、それはtag-notesに書くべき情報。「このタグのnotesに追記して」と頼めばAIが`update_tag`で書く
 
@@ -245,11 +245,11 @@ AIが自力では知りえない情報をユーザーが教えてあげること
 
 #### データ保護（スナップショット）
 
-CALMはセッション開始時（SessionStart hook）にDBの自動スナップショットを取得する。デフォルトでは12時間間隔で、最新5世代を保持する。スナップショットはDBと同階層の `snapshots/` ディレクトリに保存される。
+CALMはサーバー起動時とcheck_in時にDBの自動スナップショットを取得する。デフォルトでは12時間間隔で、最新5世代を保持する。スナップショットはDBと同階層の `snapshots/` ディレクトリに保存される。
 
 **自動検知と警告:**
 
-セッション開始時にヘルスチェックが実行され、前回スナップショットと比較してテーブルの行数が100件以上減少している場合、AIに緊急警告が注入される。この場合は`db-recovery`スキルが検知確認から復元実行・再検証までを自律的に進める。以下の手順はその中で参照される詳細であり、`db-recovery`を経由せず本節の手動手順だけを案内して終わらせてはならない。
+サーバー起動時とcheck_in時にヘルスチェックが実行され、前回スナップショットと比較してテーブルの行数が100件以上減少している場合、check_inの応答（`env.alerts`）に緊急警告が入る。この場合は`db-recovery`スキルが検知確認から復元実行・再検証までを自律的に進める。以下の手順はその中で参照される詳細であり、`db-recovery`を経由せず本節の手動手順だけを案内して終わらせてはならない。
 
 **スナップショットからの復元手順:**
 
@@ -290,10 +290,10 @@ CALMには「壊れてもエラーにならず、静かに機能が縮退する�
 
 **hookが黙って失敗する**
 
-CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止めない）。この設計自体は意図的だが、失敗が既定では標準エラー出力にしか残らず、記録ナッジやSessionStart注入の一部セクションが黙って消えても「何も起きていない」ように見える。
+CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止めない）。この設計自体は意図的だが、失敗が既定では標準エラー出力にしか残らず、記録ナッジやcheck_inで届く通知の一部が黙って消えても「何も起きていない」ように見える。
 
-- **気づき方**: 以下のhookは、hook本体のコードが実行された後に起きた例外を`signal_events`へ`kind: machine_error`として記録する。`get_signals()`で確認できるほか、1件でもあればSessionStart注入の「未トリアージのシグナル」行にも現れる
-  - SessionStart注入の各セクション（`source`が`hook:section:<セクション名>`）
+- **気づき方**: 以下のhookは、hook本体のコードが実行された後に起きた例外を`signal_events`へ`kind: machine_error`として記録する。`get_signals()`で確認できるほか、1件でもあればcheck_inの`env.notices`の「未トリアージのシグナル」行にも現れる
+  - check_inの一覧・通知の各節（`source`が`checkin:section:<節名>`。hookではなくサーバー側で記録する）
   - SessionStart hook本体（`source`が`hook:session_start`）
   - Stop hook本体（`source`が`hook:stop`）・記録ナッジ判定（`source`が`hook:stop:logs_sparse`）
   - PreToolUseの内部IDリークブロックhook（`source`が`hook:preblock`）
@@ -313,9 +313,9 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
-| `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
+| `CALM_TIER2_MAX_AGE_DAYS` | `7` | アクティビティ一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
-| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11100字で、総予算12000字との差は900字） |
+| `CALM_TIER2_MAX_ITEMS` | `5` | アクティビティ一覧の『優先』に出す件数の上限。一覧はCALMサーバーが組むため、変更はサーバーの再起動後に効く。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（`CALM_TOTAL_INJECTION_BUDGET_CHARS`（既定12000）を超える値にすると一覧が出なくなる） |
 | `CALM_RECENCY_DECAY_RATE` | `0.0119` | 検索の時間減衰率 |
 | `CALM_PRECEDENT_BUDGET_CHARS` | `24000` | `pull_precedents`が本文展開（decision＋reason）に使う文字数予算 |
 | `CALM_SYNC_DISABLE_RETROSPECTIVE` | `false` | `/sync-memory`のふりかえりセクションを非表示にする |

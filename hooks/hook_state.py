@@ -169,7 +169,7 @@ class HookState:
     #
     # add_ask/unsubscribe_askの呼び出し検出（hooks/hook_transcript.py
     # extract_ask_registrations）はStop hookが行い、その結果をここに反映する。
-    # SessionStart/UserPromptSubmit hookはここに記録されたask_id一覧を使って
+    # UserPromptSubmit hookはここに記録されたask_id一覧を使って
     # get_asksへ直接問い合わせるだけで、identity解決（resolve_identity_by_
     # ancestry等）には一切触れない。
 
