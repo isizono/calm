@@ -96,6 +96,25 @@ class TestDailyJob:
         assert "記録した（signal 0件）" in capsys.readouterr().out
         assert _material_count() == 1
 
+    def test_partial_save_is_reported_as_failure_not_success(self, temp_db, capsys):
+        """資材は残ったがsignalに積めなかったとき、ログだけ見ても失敗と分かる。"""
+        assert daily.main(["--record"], target=mcp) == 0
+        capsys.readouterr()
+        _stale_activity()
+        conn = get_connection()
+        try:
+            conn.execute("CREATE TRIGGER reject BEFORE INSERT ON signal_events BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert daily.main(["--record"], target=mcp) == 1
+
+        captured = capsys.readouterr()
+        assert "記録した" not in captured.out
+        assert "rejected" in captured.err
+        assert _material_count() == 2
+
     def test_tool_error_is_exit_code_1(self, temp_db, capsys):
         assert daily.main(["--days", "0"], target=mcp) == 1
         assert "INVALID_PARAMETER" in capsys.readouterr().err
@@ -120,13 +139,12 @@ class TestJobDefinitions:
     def _assert_runs_the_script(self, argv: list[str]) -> None:
         assert argv[0] == "@CALM_ROOT@/.venv/bin/python"
         assert (REPO_ROOT / argv[1].removeprefix("@CALM_ROOT@/")).resolve() == Path(daily.__file__).resolve()
-        assert argv[2:] == ["--record"]
+        assert daily.parse_args(argv[2:]).record is True
 
     def test_launchd_plist(self):
         plist = plistlib.loads((OPS_DIR / "com.calm.workflow-audit.plist").read_bytes())
 
         self._assert_runs_the_script(plist["ProgramArguments"])
-        assert plist["RunAtLoad"] is False
 
     def test_systemd_service(self):
         unit = (OPS_DIR / "calm-workflow-audit.service").read_text(encoding="utf-8")

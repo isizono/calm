@@ -51,18 +51,22 @@ def _format(result: dict) -> list[str]:
         lines.append(f"  [{f['severity']}] {f['detector']} {f['count']}件 ({delta}) {f['why']}")
     lines += [f"  [skip] {s['detector']}: {s['reason']}" for s in result["skipped"]]
     recorded = result.get("recorded")
-    if recorded is not None and "material_id" in recorded:
+    if recorded is not None and "error" not in recorded:
         lines.append(f"  記録した（signal {len(recorded['signals'])}件）")
     return lines
 
 
-def main(argv: list[str] | None = None, target: Any = None) -> int:
-    """targetはテストで接続先（FastMCPのインスタンス）を差し替えるための引数。"""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--record", action="store_true", help="結果を資材とsignalに残す")
     parser.add_argument("--url", default=DEFAULT_URL)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None, target: Any = None) -> int:
+    """targetはテストで接続先（FastMCPのインスタンス）を差し替えるための引数。"""
+    args = parse_args(argv)
 
     try:
         result = asyncio.run(_call(target or args.url, args.days, args.record))
