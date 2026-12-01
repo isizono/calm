@@ -2,7 +2,6 @@
 
 mount方式でmain.pyのmcpインスタンスを取り込み、
 GitHub OAuth認証付きの別サーバーとして起動する。
-internal版（main.py）への変更はゼロ。
 
 環境変数:
     GITHUB_CLIENT_ID: GitHub OAuth AppのClient ID
@@ -22,6 +21,7 @@ from fastmcp.server.auth.providers.github import GitHubProvider
 from src.db import init_database, verify_sqlite_vec
 from src.env_compat import env_get, env_names
 from src.main import mcp as internal_mcp
+from src.main import run_startup_tasks, serve_instructions_to
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +79,7 @@ def create_remote_server() -> FastMCP:
 
     remote = FastMCP("calm-remote", auth=auth)
     remote.mount(internal_mcp)
+    serve_instructions_to(remote)
     return remote
 
 
@@ -87,6 +88,7 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+    run_startup_tasks(heal_habit_projection=False)
 
     server = create_remote_server()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")

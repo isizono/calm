@@ -34,6 +34,7 @@ from src.services import (
     export_candidate_service,
     feedback_service,
     goal_service,
+    habit_projection,
     habit_service,
     import_bundle_service,
     instance_service,
@@ -114,6 +115,33 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 def build_instructions() -> str:
     """MCP instructionsを返す"""
     return RULES
+
+
+INSTRUCTIONS_MAX_CHARS = 4000
+
+
+def build_instructions_with_habits(always_contents: list[str]) -> str:
+    """RULES全文の後ろに、always層のhabitを1件1行でINSTRUCTIONS_MAX_CHARS以内に足す。
+
+    入り切らない分は行の途中で切らず、残り件数の1行に置き換える。
+    """
+    if not always_contents:
+        return RULES
+    lines = [f"- {' '.join(content.split())}" for content in always_contents]
+    head = f"{RULES}\n## 振る舞い\n\n"
+    text = head + "\n".join(lines) + "\n"
+    if len(text) <= INSTRUCTIONS_MAX_CHARS:
+        return text
+
+    room = INSTRUCTIONS_MAX_CHARS - len(head) - len(f"- 他{len(lines)}件 → get_habits\n")
+    kept: list[str] = []
+    for line in lines:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    kept.append(f"- 他{len(lines) - len(kept)}件 → get_habits")
+    return head + "\n".join(kept) + "\n"
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:
@@ -240,8 +268,47 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 )
 
 
-# MCPサーバーを作成
+# MCPサーバーを作成（import時点ではDBを開かないため、habitは起動時に足す）
 mcp = FastMCP("calm", instructions=build_instructions())
+
+# instructionsを配るサーバー。リモートサーバーはmountでは内側のinstructionsが
+# 渡らないため、serve_instructions_toで外側を登録する
+_instruction_servers: list[FastMCP] = [mcp]
+
+
+def serve_instructions_to(server: FastMCP) -> None:
+    """serverにも同じinstructionsを持たせ、以後の入れ直しの対象にする。"""
+    server.instructions = mcp.instructions
+    _instruction_servers.append(server)
+
+
+def refresh_instructions() -> None:
+    """always層のhabitをDBから読み直してinstructionsに入れる。"""
+    with contextlib.closing(get_connection()) as conn:
+        text = build_instructions_with_habits(
+            habit_service.get_active_habit_contents_with_conn(conn)
+        )
+    for server in _instruction_servers:
+        server.instructions = text
+
+
+def run_startup_tasks(*, heal_habit_projection: bool) -> None:
+    """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
+
+    heal_habit_projectionは、投影ファイル（~/.claude/rules配下）の鮮度修復を行うか。
+    """
+    habit_projection.add_commit_listener(refresh_instructions)
+    try:
+        refresh_instructions()
+    except Exception:
+        logger.exception("failed to add habits to instructions")
+
+    if heal_habit_projection:
+        try:
+            with contextlib.closing(get_connection()) as conn:
+                habit_projection.verify_and_heal(conn)
+        except Exception:
+            logger.exception("habits projection verify_and_heal failed")
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -3294,6 +3361,7 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+    run_startup_tasks(heal_habit_projection=True)
 
     if args.transport == "http":
         from src.infra.lock_file import acquire, release
