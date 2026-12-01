@@ -1546,9 +1546,13 @@ class TestMainProjectRoot:
         "{not valid json",
         json.dumps({"plugins": {}}),
         None,
-    ], ids=["install_path_missing", "broken_json", "no_entry", "no_file"])
+        b"\xff\xfe\x00broken",
+        "[]",
+    ], ids=["install_path_missing", "broken_json", "no_entry", "no_file", "not_utf8", "top_is_list"])
     def test_falls_back_to_running_root_when_unresolvable(self, env, capsys, content):
-        if content is not None:
+        if isinstance(content, bytes):
+            env.plugins_json.write_bytes(content)
+        elif content is not None:
             env.plugins_json.write_text(content, encoding="utf-8")
 
         restart_service.main()
