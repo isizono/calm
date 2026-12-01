@@ -252,6 +252,10 @@ class _FullDocstringMCP(FastMCP):
     """
 
     def tool(self, **kwargs):  # type: ignore[override]
+        """``@mcp.tool(...)`` の括弧付きの書き方だけに対応する（装飾子をASTで読む検査がこの書き方を前提にする）。
+
+        ``__doc__`` を一時的に外すため、登録はimport時に単一スレッドで行う前提。
+        """
         register = super().tool
 
         def decorator[F: Callable](fn: F) -> F:

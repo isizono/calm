@@ -887,6 +887,7 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             if message.method == "initialize":
                                 is_initialize = True
                                 state.initialize_id = message.id
+                                # 版の合意前に送るメッセージにはヘッダを付けない。
                                 state.protocol_version = None
                         if state.protocol_version and not is_initialize:
                             session_msg.metadata = ClientMessageMetadata(
