@@ -4,13 +4,22 @@ spec = {"tool": str|null, "all": [{"field": str, "op": "regex"|"len_gt", "value"
 （all は0〜3要素）。フィールドの予約名・ドットパス解決・文字列化規則の実行時
 アルゴリズムはこのモジュールが実装の真実源であり、他に仕様書は無い。
 
+timing='pre_tool'・'tool_fail' の field には、tool_inputのドットパスのほかに予約名が使える。
+- "$cwd": hook入力のcwdそのもの
+- "$repo": コマンドが動く場所（先頭の `cd X` があればX、無ければcwd）のgitリモート
+  originを "owner/name" にしたもの
+どちらも解決できなければ「不一致」。
+
 標準ライブラリだけで書く（hookからも呼ばれるため、numpy・yoyo等を引き込む
 importは避ける）。
 """
 from __future__ import annotations
 
+import functools
 import json
+import os
 import re
+import subprocess
 
 MAX_CLAUSES = 3
 MAX_REGEX_VALUE_LEN = 200
@@ -18,6 +27,11 @@ MAX_EVAL_TEXT_LEN = 20_000
 
 _VALID_OPS = ("regex", "len_gt")
 _VALID_TIMINGS = ("utterance", "tool_fail", "pre_tool", "output")
+_RESERVED_FIELDS = ("$cwd", "$repo")
+GIT_TIMEOUT_SEC = 2
+
+_LEADING_CD_RE = re.compile(r"\s*cd(?![^\s;&|])[ \t]*")
+_CD_TARGET_RE = re.compile(r"""("[^"]*"|'[^']*'|[^\s;&|"'\\]+)[ \t]*(?=&&|;|\n)""")
 
 # entryの行を`e`として持つクエリからの相関サブクエリとして書く
 # （呼び出し側は必ず `FROM feedback_entries e` で問い合わせること）。
@@ -107,6 +121,8 @@ def validate_condition(condition: dict, *, strength: str, timing: str) -> dict:
             raise ConditionError("timing='utterance' の field は 'prompt' 固定")
         if timing == "output" and field != "text":
             raise ConditionError("timing='output' の field は 'text' 固定")
+        if field.startswith("$") and field not in _RESERVED_FIELDS:
+            raise ConditionError(f"'$' で始まる field は {_RESERVED_FIELDS} のいずれか")
         if op not in _VALID_OPS:
             raise ConditionError(f"op は {_VALID_OPS} のいずれか")
         if op == "regex":
@@ -147,6 +163,70 @@ def _resolve_dot_path(data, path: str) -> str | None:
     return str(current)
 
 
+def _command_location(tool_input: dict | None, cwd: str | None) -> str | None:
+    """コマンドが動く場所を返す。読み取れない場合はNone。
+
+    先頭がcdなのに行き先を読み取れないときは、cwdへ戻さずNoneにする
+    （違うリポジトリを答えないため）。
+    """
+    # ponytail: 見るのは先頭の `cd X` だけ。途中のcd・サブシェル・pushd・`git -C`・
+    # `GH_REPO`・fork元を指すupstreamは見ない。必要になったらコマンドの構文解析に替える。
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return cwd
+    head = _LEADING_CD_RE.match(command)
+    if head is None:
+        return cwd
+    rest = command[head.end():]
+    # 引数なしの `cd`、`cd -`、`cd -P x` などのオプション付き
+    if not rest or rest[0] in ";&|\n-":
+        return None
+    target = _CD_TARGET_RE.match(rest)
+    if target is None:
+        # `cd $(...)`・`cd a\ b` のように行き先が読めない形はNone。
+        # それ以外（`cd x || y` 等）は先頭の `cd X` とみなさない
+        return None if re.match(r"[^;&|\n]*[$`\\]", rest) else cwd
+    path = target.group(1).strip("\"'")
+    if not path or path == "-" or "$" in path or "`" in path:
+        return None
+    path = os.path.expanduser(path)
+    if os.path.isabs(path):
+        return path
+    return os.path.join(cwd, path) if cwd else None
+
+
+def _normalize_repo_url(url: str) -> str | None:
+    """git remoteのURLを "owner/name" にする。2要素にならない形（ローカルパス等）はNone。"""
+    match = re.match(r"(?:https?|ssh|git)://[^/]*/(.*)$", url) or re.match(
+        r"(?:[^/@:]+@)?[^/:@]{2,}:(?!//)(.*)$", url
+    )
+    if match is None:
+        return None
+    parts = match.group(1).strip("/").removesuffix(".git").rstrip("/").split("/")
+    return "/".join(parts) if len(parts) == 2 and all(parts) else None
+
+
+@functools.lru_cache(maxsize=32)
+def _origin_repo(location: str) -> str | None:
+    """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。"""
+    try:
+        result = subprocess.run(
+            ["git", "-C", location, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=GIT_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _normalize_repo_url(result.stdout.strip())
+
+
 def _resolve_field_text(
     field: str,
     *,
@@ -155,6 +235,7 @@ def _resolve_field_text(
     error_text: str | None,
     prompt_text: str | None,
     output_text: str | None,
+    cwd: str | None,
 ) -> str | None:
     """フィールド名を実際の評価対象テキストへ解決する。該当なしはNone。"""
     if timing == "utterance":
@@ -163,6 +244,13 @@ def _resolve_field_text(
         return output_text if field == "text" else None
     if timing == "tool_fail" and field == "error":
         return error_text
+    if field in _RESERVED_FIELDS:
+        cwd = cwd if isinstance(cwd, str) and cwd else None
+        if field == "$cwd":
+            return cwd
+        # 空文字列の `git -C` はhookプロセス自身のcwdを見るので、場所が無ければ呼ばない
+        location = _command_location(tool_input, cwd)
+        return _origin_repo(location) if location else None
     return _resolve_dot_path(tool_input, field)
 
 
@@ -174,6 +262,7 @@ def _evaluate_clause(
     error_text: str | None,
     prompt_text: str | None,
     output_text: str | None,
+    cwd: str | None,
 ) -> bool:
     text = _resolve_field_text(
         clause["field"],
@@ -182,6 +271,7 @@ def _evaluate_clause(
         error_text=error_text,
         prompt_text=prompt_text,
         output_text=output_text,
+        cwd=cwd,
     )
     if text is None:
         return False
@@ -205,6 +295,7 @@ def evaluate_condition(
     error_text: str | None = None,
     prompt_text: str | None = None,
     output_text: str | None = None,
+    cwd: str | None = None,
 ) -> bool:
     """正規化済みcondition（validate_conditionの戻り値と同じ形状）を実データに対して評価する。
 
@@ -227,6 +318,7 @@ def evaluate_condition(
             error_text=error_text,
             prompt_text=prompt_text,
             output_text=output_text,
+            cwd=cwd,
         ):
             return False
     return True
