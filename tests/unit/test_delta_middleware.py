@@ -21,7 +21,7 @@ temp_db / disable_embedding フィクスチャは tests/conftest.py で共有。
 from unittest.mock import MagicMock
 
 import pytest
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 
 import src.middleware.delta_middleware as delta_middleware
 from src.infra import session_identity

@@ -44,7 +44,12 @@ def test_import_succeeds_with_fcntl_blocked(module_name, tmp_path):
         "USERPROFILE": str(tmp_path),
         "CALM_DB_PATH": str(tmp_path / "discussion-test.db"),
     }
-    code = f"import sys; sys.modules['fcntl'] = None; import {module_name}"
+    # MCP SDKのstdio層はsys.platformを見てfcntlをimportするため、実際のWindowsでは
+    # 読まないfcntlをこのMacでは読む。先にimportしてから塞ぐ。
+    code = (
+        "import mcp.server.stdio, sys; "
+        f"sys.modules['fcntl'] = None; import {module_name}"
+    )
     result = subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(PROJECT_ROOT),
