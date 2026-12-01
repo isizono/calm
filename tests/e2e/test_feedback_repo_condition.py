@@ -90,6 +90,8 @@ def test_worktree_resolves_to_origin(repos):
         "cd ../calm && ls",
         "cd ~/calm && ls",
         'cd "~/calm" && ls',
+        "cd {calm} || exit 1; ls",
+        "cd {calm}",
     ],
 )
 def test_leading_cd_selects_the_target(repos, template):
@@ -116,6 +118,9 @@ def test_leading_cd_with_space_in_path(repos):
         "cd\nls",
         "cd",
         "cd -P /tmp && ls",
+        "cd /tmp 2>/dev/null && ls",
+        "cd /tmp | ls",
+        "cd /tmp & ls",
     ],
 )
 def test_unreadable_cd_does_not_fall_back_to_cwd(repos, command):

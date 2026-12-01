@@ -31,7 +31,7 @@ _RESERVED_FIELDS = ("$cwd", "$repo")
 GIT_TIMEOUT_SEC = 2
 
 _LEADING_CD_RE = re.compile(r"\s*cd(?![^\s;&|])[ \t]*")
-_CD_TARGET_RE = re.compile(r"""("[^"]*"|'[^']*'|[^\s;&|"'\\]+)[ \t]*(?=&&|;|\n)""")
+_CD_TARGET_RE = re.compile(r"""("[^"]*"|'[^']*'|[^\s;&|<>"'\\]+)[ \t]*(?=&&|\|\||;|\n|\Z)""")
 
 # entryの行を`e`として持つクエリからの相関サブクエリとして書く
 # （呼び出し側は必ず `FROM feedback_entries e` で問い合わせること）。
@@ -166,7 +166,8 @@ def _resolve_dot_path(data, path: str) -> str | None:
 def _command_location(tool_input: dict | None, cwd: str | None) -> str | None:
     """コマンドが動く場所を返す。読み取れない場合はNone。
 
-    先頭がcdなのに行き先を読み取れないときは、cwdへ戻さずNoneにする
+    先頭がcdでなければcwd。先頭がcdなら、行き先の直後が `&&`・`||`・`;`・改行・
+    末尾のときだけ行き先を返し、それ以外はcwdへ戻さずNoneにする
     （違うリポジトリを答えないため）。
     """
     # ponytail: 見るのは先頭の `cd X` だけ。途中のcd・サブシェル・pushd・`git -C`・
@@ -177,17 +178,12 @@ def _command_location(tool_input: dict | None, cwd: str | None) -> str | None:
     head = _LEADING_CD_RE.match(command)
     if head is None:
         return cwd
-    rest = command[head.end():]
-    # 引数なしの `cd`、`cd -`、`cd -P x` などのオプション付き
-    if not rest or rest[0] in ";&|\n-":
-        return None
-    target = _CD_TARGET_RE.match(rest)
+    # 引数なし・オプション付き・パイプ・`&`・リダイレクト等はここで一致しないか、下で弾く
+    target = _CD_TARGET_RE.match(command, head.end())
     if target is None:
-        # `cd $(...)`・`cd a\ b` のように行き先が読めない形はNone。
-        # それ以外（`cd x || y` 等）は先頭の `cd X` とみなさない
-        return None if re.match(r"[^;&|\n]*[$`\\]", rest) else cwd
+        return None
     path = target.group(1).strip("\"'")
-    if not path or path == "-" or "$" in path or "`" in path:
+    if not path or path.startswith("-") or "$" in path or "`" in path:
         return None
     path = os.path.expanduser(path)
     if os.path.isabs(path):
