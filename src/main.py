@@ -1,11 +1,13 @@
 """MCPサーバーのメインエントリーポイント"""
 import contextlib
+import inspect
 import logging
 import os
 import random
 import re
 import socket
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast, get_args
@@ -240,8 +242,31 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 )
 
 
+class _FullDocstringMCP(FastMCP):
+    """docstring全文をそのままツールのdescriptionにする。
+
+    FastMCPは既定でdocstringを解析し、Args節を引数スキーマへ移してReturns節以降を
+    descriptionから落とすため、登録の間だけ``__doc__``を外して解析させない。
+    """
+
+    def tool(self, **kwargs):  # type: ignore[override]
+        register = super().tool
+
+        def decorator[F: Callable](fn: F) -> F:
+            doc = fn.__doc__
+            description = inspect.getdoc(fn)
+            fn.__doc__ = None
+            try:
+                register(description=description, **kwargs)(fn)
+            finally:
+                fn.__doc__ = doc
+            return fn
+
+        return decorator
+
+
 # MCPサーバーを作成
-mcp = FastMCP("calm", instructions=build_instructions())
+mcp = _FullDocstringMCP("calm", instructions=build_instructions())
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
