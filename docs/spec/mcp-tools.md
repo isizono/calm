@@ -127,6 +127,19 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | `tool_misuse` | 期間内に発生があった、dismissed以外のツール引数エラー。findingはツールごとに1件。既知の別名でも前回の記録でもない引数名は、`type="arg_alias_candidate"`の実例と`why`に出す | 直近の記録との累計の差 |
 | `handback_friction` | 内部IDガードが`SubagentHandback`を止めた回数 | 同じ`days`の記録 |
 
+**severity**（しきい値の根拠は`src/services/workflow_audit_service.py`の冒頭のコメント）:
+
+| 名前 | medium | high |
+| --- | --- | --- |
+| `stale_in_progress` | 30日以上のものが5件、または全体で20件 | 30日以上のものが20件 |
+| `closed_goal_leftover` | 20件 | 100件 |
+| `human_wait_age` | 最も古いものが14日以上 | 30日以上のものが5件 |
+| `auto_ask_noise` | 取り下げ率50%以上、または割合30%以上 | 取り下げ率50%以上かつ5件以上 |
+| `tool_misuse` | 増分3回 | 増分10回 |
+| `handback_friction` | 5回 | 20回 |
+
+`tool_misuse`は、前回の記録が無いときは増分の代わりに、期間内だと確実に言える回数（期間内に初めて出た行は全回数、それより前からある行は1回）で見る。
+
 **注意点**:
 - `tool_misuse`の`count`は、期間内に最後の発生があった行の累計で、期間内の回数の上限である。signalは同じ内容の再発を1行に畳み、発生時刻を1回ずつは持たない。`delta_vs_last`は累計の差なので、前回の記録以降の増分になる。
 - `handback_friction`は、サーバーが動く機械の`~/.cc-memory/logs/preblock_hook.jsonl`を数える。signalの`guard_block`はツールを区別せず1行に畳むため、ツール別の回数を持たない。

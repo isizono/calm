@@ -50,6 +50,29 @@ _TITLE_MAX_CHARS = 60
 
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+# severity の読み方: low は気づいたときに片付ければよい、medium は棚卸しする量がある、
+# high は人や仕組みが止まっていて今見たほうがよい。
+#
+# しきい値は2026-12-02の実データを見て決めた。それまでは件数や最古の日数だけで見ていて、
+# 古い残りが積もると窓の長さに関わらず high に張り付いた。
+#
+# 停滞と人待ちは、窓ではなく絶対の日数で「1か月以上止まっているもの」を数える。窓を短くして
+# 数日前のものが増えても severity は上がらず、古いものを片付ければ下がる。
+# - 停滞した in_progress（実測15件。30日超12件、残りは14日未満）: 止まって困るのは宣言が
+#   実態とずれることだけなので、30日超が5件で medium、20件で high。数だけ多いときも medium
+# - 人待ち（実測11件。30日超5件、残りは6日以下）: 待つ相手がいる分だけ重い。1か月以上
+#   待つものが5件あれば、個別の待ちではなく人に届いていないとみて high。2週間待つものが
+#   1件でもあれば medium
+_LONG_DAYS = 30
+_STALE_LONG_MEDIUM, _STALE_LONG_HIGH, _STALE_TOTAL_MEDIUM = 5, 20, 20
+_WAIT_OVERDUE_DAYS = 14
+_WAIT_LONG_HIGH = 5
+# 判定済みgoalの残り（実測44件、約2か月で溜まった量）: 誰も止めないので件数を緩く取り、
+# 1日1件弱の漏れが溜まっている量を medium、その倍以上の速さを疑う量を high とする。
+_LEFTOVER_MEDIUM, _LEFTOVER_HIGH = 20, 100
+# 引数エラー: 窓あたりの回数で見る。日に1回を超えて続いていれば high。
+_MISUSE_MEDIUM, _MISUSE_HIGH = 3, 10
+
 
 @dataclass(frozen=True)
 class _Window:
@@ -110,14 +133,22 @@ class _Skip(Exception):
     """検出器が前提を満たさず、件数を出せない。0件とは区別してskippedに載せる。"""
 
 
+# 「#798の方針」のように番号で始まる本文は見出しではない。
+_HEADING = re.compile(r"#{1,6}(?:\s+|$)")
+
+
 def _one_line(text: str) -> str:
-    """見出し行を飛ばし、最初の本文行を表示用の長さに切る。"""
+    """見出し行を飛ばし、最初の本文行を表示用の長さに切る。見出ししか無ければ見出しの文にする。"""
+    heading = ""
     for raw in text.splitlines():
         line = raw.strip()
-        if line and not line.startswith("#"):
-            line = line.removeprefix("- ").strip()
-            return line if len(line) <= _TITLE_MAX_CHARS else line[: _TITLE_MAX_CHARS - 1] + "…"
-    return ""
+        match = _HEADING.match(line)
+        if match:
+            heading = heading or line[match.end():]
+        elif line:
+            heading = line.removeprefix("- ").strip()
+            break
+    return heading if len(heading) <= _TITLE_MAX_CHARS else heading[: _TITLE_MAX_CHARS - 1] + "…"
 
 
 def _example(type_: str, id_: int | None, title: str, age_days: int) -> dict:
@@ -152,16 +183,23 @@ def _detect_stale_in_progress(conn: sqlite3.Connection, window: _Window, _: _Bas
     detection = _Detection(values={key: len(rows)})
     if rows:
         oldest = rows[0]
+        long_stale = sum(window.age_days(r["last_touch"]) >= _LONG_DAYS for r in rows)
+        severity = _by_threshold(long_stale, medium=_STALE_LONG_MEDIUM, high=_STALE_LONG_HIGH)
+        if severity == "low" and len(rows) >= _STALE_TOTAL_MEDIUM:
+            severity = "medium"
         detection.findings.append(_Finding(
             key=key,
             detector=key,
-            severity=_by_threshold(len(rows), medium=3, high=10),
+            severity=severity,
             count=len(rows),
             examples=[
                 _example("activity", r["id"], r["title"], window.age_days(r["last_touch"]))
                 for r in rows[:MAX_EXAMPLES]
             ],
-            why=f"in_progressのまま{window.days}日以上動いていないアクティビティが{len(rows)}件ある",
+            why=(
+                f"in_progressのまま{window.days}日以上動いていないアクティビティが{len(rows)}件ある"
+                f"（うち{_LONG_DAYS}日以上が{long_stale}件）"
+            ),
             fix_hint={"tool": "check_in", "args": {"activity_id": oldest["id"]}},
         ))
     return detection
@@ -188,7 +226,7 @@ def _detect_closed_goal_leftover(conn: sqlite3.Connection, window: _Window, _: _
         detection.findings.append(_Finding(
             key=key,
             detector=key,
-            severity=_by_threshold(len(rows), medium=5, high=20),
+            severity=_by_threshold(len(rows), medium=_LEFTOVER_MEDIUM, high=_LEFTOVER_HIGH),
             count=len(rows),
             examples=[
                 _example("goal_condition", r["id"], r["statement"], window.age_days(r["judged_at"]))
@@ -225,7 +263,12 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
     detection = _Detection(values={key: len(rows)})
     if rows:
         oldest = rows[0]
-        oldest_age = window.age_days(oldest["since"])
+        ages = [window.age_days(r["since"]) for r in rows]
+        long_wait = sum(age >= _LONG_DAYS for age in ages)
+        if long_wait >= _WAIT_LONG_HIGH:
+            severity = "high"
+        else:
+            severity = "medium" if ages[0] >= _WAIT_OVERDUE_DAYS else "low"
         hint = (
             {"tool": "get_asks", "args": {"ids": [oldest["id"]], "status": None}}
             if oldest["type"] == "ask"
@@ -234,13 +277,16 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
         detection.findings.append(_Finding(
             key=key,
             detector=key,
-            severity=_by_threshold(oldest_age, medium=7, high=14),
+            severity=severity,
             count=len(rows),
             examples=[
                 _example(r["type"], r["id"], r["title"], window.age_days(r["since"]))
                 for r in rows[:MAX_EXAMPLES]
             ],
-            why=f"人の回答・行動を待っているものが{len(rows)}件あり、最も古いものは{oldest_age}日待っている",
+            why=(
+                f"人の回答・行動を待っているものが{len(rows)}件あり、最も古いものは{ages[0]}日待っている"
+                f"（{_LONG_DAYS}日以上が{long_wait}件）"
+            ),
             fix_hint=hint,
         ))
     return detection
@@ -371,7 +417,13 @@ def _detect_tool_misuse(conn: sqlite3.Connection, window: _Window, baseline: _Ba
             if f"{tool}.{arg}" not in seen_before and not is_known_alias(tool, arg)
         ]
         count = sum(r["occurrence_count"] for r in recent)
-        increase = total - baseline.values.get(key, 0) if baseline else count
+        # 期間内に初めて出た行は全回数が期間内、それより前からある行は最後の1回だけが確実。
+        # 前回の記録が無いうちは、この下限で見る。累計で見ると、期間より前に積もった回数が
+        # そのまま増分として扱われる。
+        certain = sum(
+            r["occurrence_count"] if r["first_seen_at"] >= window.since_str else 1 for r in recent
+        )
+        increase = total - baseline.values.get(key, 0) if baseline else certain
         examples = [
             _example("arg_alias_candidate", r["id"], f"{tool}({arg}=…)", window.age_days(r["last_seen_at"]))
             for arg, r in candidates
@@ -379,13 +431,13 @@ def _detect_tool_misuse(conn: sqlite3.Connection, window: _Window, baseline: _Ba
             _example("signal", r["id"], _arg_error_label(r["summary"]), window.age_days(r["last_seen_at"]))
             for r in recent
         ]
-        why = f"{tool} の引数エラーが期間内に続いている（該当行の累計{count}回）"
+        why = f"{tool} の引数エラーが期間内に少なくとも{certain}回ある（該当行の累計{count}回）"
         if candidates:
             why += "。別名の候補: " + ", ".join(arg for arg, _ in candidates)
         detection.findings.append(_Finding(
             key=key,
             detector="tool_misuse",
-            severity=_by_threshold(increase, medium=2, high=5),
+            severity=_by_threshold(increase, medium=_MISUSE_MEDIUM, high=_MISUSE_HIGH),
             count=count,
             examples=examples[:MAX_EXAMPLES],
             why=why,

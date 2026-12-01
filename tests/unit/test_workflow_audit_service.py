@@ -277,7 +277,7 @@ class TestHumanWaitAge:
             ("goal_condition", cond, "人が確かめる", 5),
             ("ask", ask_new, "新しい質問", 2),
         ]
-        assert finding["severity"] == "medium"
+        assert finding["severity"] == "low"
         assert finding["fix_hint"] == {"tool": "get_asks", "args": {"ids": [ask_old], "status": None}}
 
     def test_ignores_answered_asks_non_human_and_judged_goal_conditions(self, temp_db):
@@ -296,7 +296,7 @@ class TestHumanWaitAge:
 
         finding = _only(_audit("human_wait_age"))
 
-        assert finding["severity"] == "high"
+        assert finding["severity"] == "medium"
         assert finding["fix_hint"] == {"tool": "get_goal", "args": {"goal_id": goal_id}}
 
 
@@ -412,6 +412,138 @@ class TestToolMisuse:
         record_signal("machine_error", "ToolError: x: 必須引数 SECRET-VALUE がありません。", source="tool:add_material")
 
         assert "SECRET-VALUE" not in json.dumps(_audit("tool_misuse"), ensure_ascii=False)
+
+
+class TestTitles:
+    @pytest.mark.parametrize(("text", "title"), [
+        ("#798の方針をユーザーが決める", "#798の方針をユーザーが決める"),
+        ("## 概要\n- #798を見る", "#798を見る"),
+        ("## 概要\n\n本文", "本文"),
+        ("#\n##\n本文", "本文"),
+        ("#tag 付きの文", "#tag 付きの文"),
+        ("## 見出しだけ", "見出しだけ"),
+        ("", ""),
+    ])
+    def test_only_markdown_headings_are_skipped(self, temp_db, text, title):
+        goal_id, (cond,) = _goal(_activity("g"), "title-goal", ("仮", "human"))
+        _execute("UPDATE goal_conditions SET statement = ? WHERE id = ?", (text or " x ", cond))
+
+        example = _only(_audit("human_wait_age"))["examples"][0]
+
+        assert example["title"] == (title or "x")
+
+    def test_long_title_is_cut_for_both_body_and_heading(self, temp_db):
+        _ask("あ" * 100, _activity())
+        _ask("# " + "い" * 100, _activity())
+
+        titles = {e["title"] for e in _only(_audit("human_wait_age"))["examples"]}
+
+        assert titles == {"あ" * 59 + "…", "い" * 59 + "…"}
+
+
+class TestSeverity:
+    """severityが件数・日数に応じて分かれ、古い残りの累積だけでhighに張り付かないこと。"""
+
+    def _stale(self, *days: int) -> None:
+        for i, d in enumerate(days):
+            _touch(_activity(f"a{i}-{d}"), _ago(days=d))
+
+    def _waits(self, *days: int) -> None:
+        activity = _activity("待つ", status="pending")
+        for i, d in enumerate(days):
+            _ask(f"質問{i}", activity, created=_ago(days=d))
+
+    def _leftovers(self, n: int) -> None:
+        goal_id, _ = _goal(_activity("判定済み", status="pending"), "left", *[(f"条件{i}", "claude") for i in range(n)])
+        _execute("UPDATE goals SET closed = 1, verdict = 'failed', judged_by = 'session', "
+                 "judged_at = ?, judge_note = 'n' WHERE id = ?", (_ago(days=40), goal_id))
+
+    def test_the_four_detectors_split_on_data_shaped_like_the_real_one(self, temp_db):
+        """2026-12-02の実データの形。すべてhighになっていた。"""
+        self._stale(*[40] * 7, *[65] * 5)
+        self._leftovers(44)
+        self._waits(65, 62, 46, 46, 46, 6, 6, 6, 5, 0, 0)
+        signal_id = _arg_error("add_material", "topic", times=16)
+        _execute("UPDATE signal_events SET first_seen_at = ? WHERE id = ?", (_ago(days=54), signal_id))
+
+        result = _audit("stale_in_progress", "closed_goal_leftover", "human_wait_age", "tool_misuse")
+
+        assert {f["detector"]: f["severity"] for f in result["findings"]} == {
+            "stale_in_progress": "medium", "closed_goal_leftover": "medium",
+            "human_wait_age": "high", "tool_misuse": "low",
+        }
+
+    @pytest.mark.parametrize(("days", "severity"), [
+        ([8] * 12, "low"),
+        ([8] * 20, "medium"),
+        ([40] * 4, "low"),
+        ([40] * 5, "medium"),
+        ([40] * 20, "high"),
+    ])
+    def test_stale_in_progress(self, temp_db, days, severity):
+        self._stale(*days)
+
+        assert _only(_audit("stale_in_progress"))["severity"] == severity
+
+    def test_shorter_window_adds_count_but_does_not_raise_severity(self, temp_db):
+        self._stale(*[40] * 6, *[2] * 10)
+
+        week, day = _only(_audit("stale_in_progress")), _only(_audit("stale_in_progress", days=1))
+
+        assert (week["count"], day["count"]) == (6, 16)
+        assert week["severity"] == day["severity"] == "medium"
+
+    def test_clearing_old_items_lowers_severity(self, temp_db):
+        ids = [_activity(f"a{i}") for i in range(6)]
+        for activity_id in ids:
+            _touch(activity_id, _ago(days=40))
+        assert _only(_audit("stale_in_progress"))["severity"] == "medium"
+        for activity_id in ids[:2]:
+            update_activity(activity_id, status="completed")
+
+        assert _only(_audit("stale_in_progress"))["severity"] == "low"
+
+    @pytest.mark.parametrize(("count", "severity"), [(1, "low"), (19, "low"), (20, "medium"), (100, "high")])
+    def test_closed_goal_leftover(self, temp_db, count, severity):
+        self._leftovers(count)
+
+        assert _only(_audit("closed_goal_leftover"))["severity"] == severity
+
+    @pytest.mark.parametrize(("days", "severity"), [
+        ([13] * 30, "low"),
+        ([14], "medium"),
+        ([90, 90, 90, 90], "medium"),
+        ([30] * 5, "high"),
+    ])
+    def test_human_wait_age(self, temp_db, days, severity):
+        self._waits(*days)
+
+        assert _only(_audit("human_wait_age"))["severity"] == severity
+
+    @pytest.mark.parametrize(("times", "severity"), [(2, "low"), (3, "medium"), (10, "high")])
+    def test_tool_misuse_by_increase_since_the_record(self, temp_db, times, severity):
+        _arg_error("search", "topic_id", times=50)
+        _audit("tool_misuse", record=True)
+        _arg_error("search", "topic_id", times=times)
+
+        assert _only(_audit("tool_misuse"))["severity"] == severity
+
+    def test_first_run_does_not_treat_the_accumulated_total_as_an_increase(self, temp_db):
+        signal_id = _arg_error("search", "topic_id", times=16)
+        _execute("UPDATE signal_events SET first_seen_at = ? WHERE id = ?", (_ago(days=54), signal_id))
+
+        finding = _only(_audit("tool_misuse"))
+
+        assert finding["delta_vs_last"] is None
+        assert finding["severity"] == "low"
+        assert finding["count"] == 16
+        assert "少なくとも1回ある（該当行の累計16回）" in finding["why"]
+
+    @pytest.mark.parametrize(("times", "severity"), [(2, "low"), (3, "medium"), (10, "high")])
+    def test_first_run_still_rates_errors_that_began_inside_the_window(self, temp_db, times, severity):
+        _arg_error("search", "topic_id", times=times)
+
+        assert _only(_audit("tool_misuse"))["severity"] == severity
 
 
 class TestHandbackFriction:
@@ -538,11 +670,11 @@ class TestRecord:
     def test_tool_misuse_delta_is_the_increase_since_the_record(self, temp_db):
         _arg_error("search", "topic_id", times=10)
         _audit("tool_misuse", record=True)
-        _arg_error("search", "topic_id", times=2)
+        _arg_error("search", "topic_id", times=3)
 
         finding = _only(_audit("tool_misuse"))
 
-        assert finding["delta_vs_last"] == 2
+        assert finding["delta_vs_last"] == 3
         assert finding["severity"] == "medium"
 
     def test_tool_reappearing_after_a_quiet_window_counts_only_the_increase(self, temp_db):
