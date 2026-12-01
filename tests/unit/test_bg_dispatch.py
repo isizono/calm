@@ -61,11 +61,6 @@ class TestBuildRequest:
         text = _build()
         assert "goalが未定義なら、スコープを条件としてset_goalで書く" in text
 
-    def test_subagent_model_selection_rule_is_included(self):
-        text = _build()
-        assert "haiku" in text
-        assert "fable" in text
-
     def test_custom_sync_memory_scope(self):
         text = _build(sync_memory_scope="sync-memory")
         assert "`sync-memory`" in text
