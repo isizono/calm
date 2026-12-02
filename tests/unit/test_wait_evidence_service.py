@@ -3,7 +3,9 @@
 2026-12-02の実例（goal「Linux機のスリープ復帰不具合」の人の条件を聞いたが、別の話題に
 その後Linux機を使い込んだ記録があった）を、文を言い換えて再現する。
 """
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -290,10 +292,9 @@ class TestGoal278Regression:
         (item,) = section["goal_human_waiting"]["items"]
         assert item["later_records"][0]["id_raw"] == expected
         assert section["later_records_hint"] == we.HINT
-        # 「[未合意] RCの…」の活動は、それ自体が人の返事で止まっている活動なので、定期の突き合わせにも挙がる
-        assert [(w["type"], w["id_raw"]) for w in waits] == [
-            ("goal_condition", case.condition), ("activity", case.rc_activity),
-        ]
+        # 「[未合意] RCの…」の活動は人の返事で止まっているが、後の記録は「サスペンド」と「再起動」
+        # （ありふれた語）だけが合う試走ログ1件で、ありふれた語は数えないので挙がらない
+        assert [(w["type"], w["id_raw"]) for w in waits] == [("goal_condition", case.condition)]
         assert [r["id_raw"] for r in waits[0]["later_records"]] == [case.rc_activity, case.rc_decision, case.rc_topic]
 
     def test_open_claude_conditions_get_nothing(self, temp_db):
@@ -312,6 +313,167 @@ class TestGoal278Regression:
 
         assert all("later_records" not in c for c in goal["conditions"])
         assert "later_records_hint" not in goal
+
+
+_SLEEP_RECORDS = json.loads((Path(__file__).parent / "wait_evidence_sleep_records.json").read_text(encoding="utf-8"))
+# 本番で人の条件を聞いた時点
+_ASKED_AT = "2026-12-01 23:34:15"
+
+
+class _SleepFailureCase:
+    """本番の記録（全文）で、人の条件「朝用スクリプトを実行・再起動し、サスペンド復帰でWi-Fiと再起動が
+    正常に動くことを確かめた」に当てたときの状況。記録の作成時刻も本番の値で、質問した時点より
+    後の記録は入れない。"""
+
+    RC_TOPIC = ("topic", "Linux機のRemote Control常駐とDuet接続")
+    RC_DECISION = ("decision", "systemdでRCのClaudeを常駐しclaude.aiに登録")
+    RC_CHECK = ("activity", "[確認] RC経由でLinux機を操作できるか")
+    RC_PENDING = ("activity", "[未合意] RCのログイン前起動とスリープの扱い")
+    EXPECTED = [RC_DECISION, RC_TOPIC, RC_PENDING]
+    LEFT_OUT = [
+        # Linuxとありふれた語（再起動・スクリプト）だけが合う
+        ("decision", "Linux機の旧cc-memoryを廃止しcalmへ移す"),
+        ("activity", "[確認] RC経由でLinux機を操作できるか"),
+        ("material", "Xboxパッド(BLE)がLinuxで切断する問題"), ("activity", "[調査] Dota 2の試合中60fps頭打ちを計測"),
+        ("material", "X11でKWinのblurをアプリに適用する方法"), ("material", "MCPでskillを配る仕様の調査(12/02)"),
+        ("material", "利用状況集計の実装報告と数え方の穴"),
+        # Linuxが無い、または主題でない語（検証済など）で合う
+        ("activity", "[作業] 一回きりactivityの自動クローズ"),
+        ("material", "Claude DesktopをArchに入れる調査(12/02)"),
+        # Linuxとスリープが本文の奥にしかない
+        ("decision", "goalの質の問題は手入れが主、形だけが従"),
+        ("material", "lab輪の人の訂正・指示33件の分類と次案"),
+        # サーバーの再起動の話
+        ("decision", "restart_serverはinstallPathの最新版から起動する"),
+        ("log", "restartの版の修正が実装・コミットされ、壊れたjsonへの耐性を追加依頼中"),
+        ("log", "restart_serverをinstallPath基準にする修正: 窓口の確認済み（794bfcd9）"),
+        ("log", "skill配布のPR #935を作成、リモートへ載せる手順を用意"),
+        # 待ちの状況報告（待ちを言い直している）
+        ("log", "状況報告時の確認: bg全終了、対象機へのSSHがタイムアウト"),
+    ]
+
+    def __init__(self):
+        self._filler()
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE discussion_logs SET created_at = '2026-11-10 00:00:00'")
+            conn.execute("UPDATE search_index SET created_at = '2026-11-10 00:00:00' WHERE source_type = 'log'")
+            conn.commit()
+        finally:
+            conn.close()
+        self.scratch_topic = _topic("別の話題")
+        self.ids: dict[tuple[str, str], int] = {}
+        # 話題は先に作る（記録が属する先）
+        for rec in _SLEEP_RECORDS:
+            if rec["type"] == "topic":
+                self._create(rec)
+        for rec in _SLEEP_RECORDS:
+            if rec["type"] != "topic":
+                self._create(rec)
+        rc_topic = self.ids[self.RC_TOPIC]
+        for key in [self.RC_DECISION, self.RC_CHECK, self.RC_PENDING]:
+            add_relation(key[0], self.ids[key], [{"type": "topic", "ids": [rc_topic]}], relation_type="belongs_to")
+        for key in [self.RC_CHECK, self.RC_PENDING]:
+            add_relation("activity", self.ids[key], [{"type": "decision", "ids": [self.ids[self.RC_DECISION]]}])
+
+        self.activity = _activity("[デバッグ] Linux機のスリープ復帰不具合と掃除", when="2026-11-23 17:56:36")
+        goal_service.set_goal(self.activity, {"new": {
+            "handle": "linux-box-sleep-bugs",
+            "statement": _GOAL_STATEMENT,
+            "conditions": [{"statement": _CONDITION_902, "actor": "human"}],
+        }})
+        conn = get_connection()
+        try:
+            self.condition = conn.execute("SELECT id FROM goal_conditions WHERE actor = 'human'").fetchone()[0]
+        finally:
+            conn.close()
+        _execute("UPDATE goal_conditions SET updated_at = '2026-11-23 17:56:54' WHERE id = ?", (self.condition,))
+
+    @staticmethod
+    def _filler() -> None:
+        """本番の語の頻度に近づける。「ユーザー」は全記録の2割超（捨てる語）、「スクリプト」「再起動」は
+        5〜20%（ありふれた語）、「Linux」「サスペンド」「Wi-Fi」はありふれない語のまま。"""
+        topic_id = _topic("雑多な作業")
+        for i in range(0, 300, 10):
+            items = []
+            for j in range(i, i + 10):
+                extra = "スクリプトを直した。" if j % 10 == 0 else ("サーバーを再起動した。" if j % 10 == 1 else "")
+                items.append({"topic_id": topic_id, "title": f"雑記{j}",
+                              "content": f"ユーザーの依頼で作業{j}をした。{extra}"})
+            add_logs(items)
+
+    def _create(self, rec: dict) -> None:
+        type_, title, when = rec["type"], rec["title"], rec["created_at"]
+        assert when <= _ASKED_AT
+        if type_ == "topic":
+            new = _topic(title, rec["body"])
+        elif type_ == "decision":
+            topic_id = self.ids[self.RC_TOPIC] if (type_, title) == self.RC_DECISION else self.scratch_topic
+            new = add_decisions([{"topic_id": topic_id, "decision": rec["decision"], "reason": rec["reason"],
+                                  "title": title}])["created"][0]["decision_id"]
+        elif type_ == "activity":
+            new = _activity(title, rec["body"])
+        elif type_ == "material":
+            new = _material(title, rec["body"])
+        else:
+            new = add_logs([{"topic_id": self.scratch_topic, "title": title, "content": rec["body"]}])["created"][0]["log_id"]
+        _set_created(type_, new, when)
+        self.ids[(type_, title)] = new
+
+    def found(self) -> list[tuple[str, str]]:
+        """見つかった記録を（種別, 題名）で返す。"""
+        back = {(k[0], v): k for k, v in self.ids.items()}
+        conn = get_connection()
+        try:
+            records = we.later_records_for_conditions(conn, [self.condition]).get(self.condition, [])
+        finally:
+            conn.close()
+        return [back[(r["type"], r["id_raw"])] for r in records]
+
+
+class TestSleepFailureWithProductionRecords:
+    """本番DBのコピーで、人の条件に15〜19件の無関係な記録が出ていた件の回帰テスト。"""
+
+    def test_word_frequencies_are_close_to_production(self, temp_db):
+        _SleepFailureCase()
+
+        conn = get_connection()
+        try:
+            index = we._Index(conn)
+            assert index.is_stop("ユーザー")
+            assert index.is_common("再起動") and not index.is_stop("再起動")
+            assert index.is_common("スクリプト") and not index.is_stop("スクリプト")
+            assert not index.is_common("Linux")
+            assert not index.is_common("サスペンド")
+            assert not index.is_common("Wi-Fi")
+        finally:
+            conn.close()
+
+    def test_only_the_records_about_the_machine_appear(self, temp_db):
+        case = _SleepFailureCase()
+
+        found = case.found()
+
+        assert set(found) == set(case.EXPECTED)
+        assert len(found) == len(case.EXPECTED)
+
+    def test_none_of_the_unrelated_records_appear(self, temp_db):
+        case = _SleepFailureCase()
+
+        found = case.found()
+
+        assert [k for k in case.LEFT_OUT if k in found] == []
+
+    def test_the_subject_word_comes_from_the_activity_title_without_its_mark(self, temp_db):
+        case = _SleepFailureCase()
+
+        conn = get_connection()
+        try:
+            (item,) = we.condition_items(conn, [case.condition])
+        finally:
+            conn.close()
+
+        assert item.context == "Linux機のスリープ復帰不具合と掃除"
 
 
 class TestMatchingRules:
@@ -391,20 +553,39 @@ class TestMatchingRules:
 
         assert self._find(self._wait("ユーザーのベンチマークを見る")) == []
 
-    def test_common_words_count_but_need_a_rare_one(self, temp_db):
+    def test_common_words_do_not_count_toward_the_two_words(self, temp_db):
         _filler(400)  # 「スクリプト」「再起動」が全記録の5〜20%になるよう母数を作る
         topic_id = _topic("雑多")
         for i in range(0, 60, 10):
             add_logs([{"topic_id": topic_id, "title": f"雑記{j}", "content": f"スクリプトを直しサーバーを再起動した{j}"}
                       for j in range(i, i + 10)])
         t = _topic("t")
-        with_rare = _log(t, "ベンチマークの前に再起動した")
+        with_two_rare = _log(t, "ベンチマークとレイテンシを取る前に再起動した")
+        one_rare = _log(t, "ベンチマークの前に再起動した")
         common_only = _log(t, "スクリプトを書いて再起動した")
 
-        records = self._find(self._wait("スクリプトで再起動してベンチマークを取る"))
+        records = self._find(self._wait("スクリプトで再起動してベンチマークとレイテンシを取る"))
 
-        assert [r["id_raw"] for r in records] == [with_rare]
+        assert [r["id_raw"] for r in records] == [with_two_rare]
+        assert one_rare not in [r["id_raw"] for r in records]
         assert common_only not in [r["id_raw"] for r in records]
+
+    def test_a_topic_comes_along_only_with_a_record_that_passed(self, temp_db):
+        """話題そのものは「スクリプト（ありふれた語）＋ベンチマーク」しか合わず厳しい規則を通らないが、
+        中の記録が通った話題は一緒に出る。通った記録が無い話題は出ない。"""
+        _filler(400)
+        noise = _topic("雑多")
+        for i in range(0, 60, 10):
+            add_logs([{"topic_id": noise, "title": f"雑記{j}", "content": f"スクリプトを直しサーバーを再起動した{j}"}
+                      for j in range(i, i + 10)])
+        carried = _topic("計測", "スクリプトでベンチマークを取る")
+        passed = _log(carried, "ベンチマークとレイテンシを取った")
+        alone = _topic("別の計測", "スクリプトでベンチマークを取る")
+        _log(alone, "ベンチマークの前にスクリプトを書いた")
+
+        records = self._find(self._wait("スクリプトでベンチマークとレイテンシを取る"))
+
+        assert sorted((r["type"], r["id_raw"]) for r in records) == sorted([("log", passed), ("topic", carried)])
 
     def test_conditions_need_a_subject_word_but_asks_do_not(self, temp_db):
         _filler(30)

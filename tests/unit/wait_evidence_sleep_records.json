@@ -1,0 +1,120 @@
+[
+ {
+  "type": "decision",
+  "created_at": "2026-12-01 16:50:21",
+  "decision": "Linux機に `claude remote-control` をsystemdのユーザーサービスとして立て、claude.aiに登録する。権限モードは auto、名前は linux-pc、作業フォルダーは /home/isizono/workspace。ログイン時に自動起動する。",
+  "reason": "Claude DuetからLinux機を操作できるようにするため（2026-12-02 ユーザー指示「このPCにsystemdでrc claudeを立てて、それをclaude aiに登録する感じにしていきたい」）。autoにしたのは、遠隔からの指示が悪意ある文章に誘導された場合に、承認なしでPC全体を操作されるのを避けるため（--dangerously-skip-permissionsは常駐に使わない）。\n\n未決: linger（ログイン前からの起動）、スリープの扱い、workspaceの設定にある Bash(sudo pacman:*) の許可を外すか。Duetから見えるかは未確認。",
+  "title": "systemdでRCのClaudeを常駐しclaude.aiに登録"
+ },
+ {
+  "type": "decision",
+  "created_at": "2026-12-01 17:11:11",
+  "decision": "作業用Linux機の旧cc-memory（claude-code-exterminal-memory）を廃止し、記録はclaude.aiコネクタのcalmに移す。旧版のMCP登録・DB・ナレッジ・ローカルリポジトリは、バックアップを取って移行を照合した後に削除する。/home/isizono/.claude の rules/research-documentation.md・skills/research.md・commands/sync_memory.md はcalmのツールを使う形に書き換える。GitHubのリポジトリ（改名後のisizono/calm）とリモートのcalmは消さない。",
+  "reason": "ユーザー指示（2026-12-02「任せるよ。諸々やっといて。cc-memoryはもうケスで」、再起動後の別セッションで「このPCからcc-memory→calmの移行を進めてってほしい」）。記録が2か所に分かれるのを避けるため。\n\n移し方（計画で示し、任された点）: 旧版の開発議論（トピック2・決定3・ログ5）は、現在のdomain:calmの検索に混ぜないため資材1本にまとめる。完了済み2件・マージ済みのPR #31・前提が消えた4件のタスクは移さない。作成日は移行日になるので、元の日付を本文に書く。calmのプラグインは、ローカルサーバーも起動して記録がまた分かれるおそれがあるため、今は入れない（起動するかは未確認）。",
+  "title": "Linux機の旧cc-memoryを廃止しcalmへ移す"
+ },
+ {
+  "type": "decision",
+  "created_at": "2026-12-01 23:31:58",
+  "decision": "決定4687「goalの質の問題がどこにあるか」の答え: 主な問題は手入れ（決めた後に状況が変わっても更新されない）で、中身が形だけなのはその次。決め方（Claudeが機械的に書く）は今回の材料では主因と言えない。",
+  "reason": "2026-12-02 ユーザーの求めでCALMの実データを裏取りし、見立てをユーザーが了承した。根拠: 人間待ち条件が開いたままのgoal 15件のうち14件は、11/30〜12/01の一括棚卸しで判定済み（多くはfailed・取り下げ）だったが、判定までに50〜69日手が入らず止まっていた。残り1件（linux-box-sleep-bugs）は未判定のまま8日。形だけの面は、条件文の多くが「PRがmainにマージされた」の定型で、判定の86%がClaudeの当日判定（11/24の集計）。なお判定済みgoalの開いた条件が人間待ちに数えられるのは決定4709の修正（PR #927〜#930、未マージ）で直る表示上の問題で、実際の閉じ忘れは1件。",
+  "title": "goalの質の問題は手入れが主、形だけが従"
+ },
+ {
+  "type": "decision",
+  "created_at": "2026-12-01 03:51:12",
+  "decision": "restart_server.py（restart_service.main）は、プラグインキャッシュ内から実行されたとき、自分の置き場所ではなく ~/.claude/plugins/installed_plugins.json のinstallPathを起動・依存同期・キャッシュ掃除の対象にする。解決は既存の src/infra/plugin_install.resolve_installed_plugin_root を使う。実行元と食い違ったときは、どちらを使ったかをstderrに1行出す（stdoutはskillが読むJSONなので混ぜない）。解決できないとき（gitチェックアウトからの実行、ファイル欠落、installPath不在）は実行元を使う。実行中の旧版ディレクトリは、同じ実行の掃除（prune）の対象から外す。restart skillは結果の報告にこの1行の読み方を足す。",
+  "reason": "2026-12-01、ユーザーの指示。restart skillは既にinstallPathを自分で引いてスクリプトを打つ形になっており（報告後に直っていた）、残る穴はスクリプト側。launcherにも最新版を選ぶ処理はあるが、最新版に .venv がある場合に限るため、古い版の依存だけを同期すると古い版で起動してしまう。\n却下案:\n- 起動元を決める処理を新しく書く: 既存の関数と二重になる\n- 1行をstdoutに出す: JSONを読む側が壊れる\n適用外:\n- gitチェックアウトからの実行（開発・Windowsの反映手順）は従来どおり実行元を使う",
+  "title": "restart_serverはinstallPathの最新版から起動する"
+ },
+ {
+  "type": "topic",
+  "created_at": "2026-12-01 16:50:10",
+  "title": "Linux機のRemote Control常駐とDuet接続",
+  "body": "作業用Linux機（Arch、有線198.51.100.6）に `claude remote-control` をsystemdのユーザーサービスで常駐させてclaude.aiに登録し、Claude Duetやスマホから操作できるようにする件。\n\n2026-12-02 01:25に試行で起動。01:30のPC再起動で止まり（自動起動が未登録だった）、01:42に起動し直して自動起動も登録した。設定は /home/isizono/.config/systemd/user/claude-remote-control.service（--name linux-pc --permission-mode auto --spawn same-dir、作業フォルダー /home/isizono/workspace、ログイン中だけ動く）。止め方は `systemctl --user disable --now claude-remote-control`。"
+ },
+ {
+  "type": "activity",
+  "created_at": "2026-12-01 17:11:36",
+  "title": "[未合意] RCのログイン前起動とスリープの扱い",
+  "body": "Linux機のRemote Controlを外出先からも使うかどうかで、次の2つを決める。**どちらもユーザーに聞いたが未回答。**\n\n1. ログイン前からの起動: 今はgraphical-session.target連動なので、再起動後はログインするまでつながらない見込み。使うなら `loginctl enable-linger` と、サービスのWantedByを default.target に変える（PartOf/Afterも外す）。lingerは現在オフ\n2. スリープ: スリープ中はつながらない。powerdevilrcには AutoSuspendAction=0 があるが、どのプロファイルの値かは未確認。このPCにはスリープ復帰の不具合の記録がある（「[統合] Linux機の不具合潰しとInkling試走」）\n\n家で使うだけなら、今のままで足りる。"
+ },
+ {
+  "type": "activity",
+  "created_at": "2026-12-01 17:11:32",
+  "title": "[確認] RC経由でLinux機を操作できるか",
+  "body": "2026-12-02、セッション開始画面に `archlinux`（~/workspace）が出ることはユーザーが確認した。サーバーの接続数も1/32から2/32に増えており、新しいセッションが1つ開いたとみられる。**その中で実際に操作できるか、Claude Duetからも使えるかは未確認。**\n\n確認のしかた: DuetまたはスマホのClaudeアプリから `archlinux` を選び、`uname -a` と `uptime` を頼む。カーネル名に arch1 が出れば届いている。\n\nサーバー側の確認:\n- `systemctl --user status claude-remote-control`\n- `journalctl --user -u claude-remote-control -o cat | grep -o 'Capacity: [0-9]*/32' | tail -1`\n\n併せて、次の再起動・ログイン後に自動で起動するかも見る（自動起動の登録は2026-12-02 01:42に済み、再起動では未検証）。"
+ },
+ {
+  "type": "activity",
+  "created_at": "2026-12-01 16:47:23",
+  "title": "[調査] Dota 2の試合中60fps頭打ちを計測",
+  "body": "旧cc-memoryのタスク11から移行（元の作成日: 2026-11-22）。決定「60fpsの原因はプレイ中の計測で切り分ける」。次回Dotaを起動するときにユーザーが声をかけるので、プレイ中に計測する。\n\n## 手順\n1. プレイ中に `nvidia-smi dmon -s pucm`(電力・クロック・使用率)と、dota2プロセスのCPU使用率(スレッドごと)を記録する。\n2. 同時に、Dota内の表示で試合中のFPSを見てもらう(fps_maxは144に変更済み)。\n3. 次のどれかを切り分ける。\n   - GPU律速：使用率が高く、電力上限170Wに張り付いている\n   - CPU律速：特定スレッドが100%\n   - 何らかの上限：両方とも余裕がある\n\n## 現時点の手がかり\n- 2026-11-22のプレイ中(13:45〜14:58)、RTX 3060が合計約38分、電力上限170Wに張り付いていた(`nvidia-smi -q -d PERFORMANCE` の SW Power Capping)。\n- グラフィック設定は低〜中(video.txt)、解像度1920x1080、mat_vsync 0、ボーダーレスウィンドウ(fullscreen 0 / nowindowborder 1 / coop_fullscreen 1)、r_low_latency 1。\n- モニターは143.98Hz、起動オプションは空、ネイティブ版(SteamLinuxRuntime_sniper経由)。\n\n## 関連ファイル\n- /home/isizono/.local/share/Steam/userdata/278272884/570/local/cfg/machine_convars.vcfg\n- /home/isizono/.local/share/Steam/userdata/278272884/570/local/cfg/video.txt\n- 変更前のバックアップ：/tmp/claude-1000/-home-isizono-workspace/cdb234a9-c19b-47dc-ab42-f166e1dda52e/scratchpad/machine_convars.vcfg.bak(一時領域。2026-12-02に再起動したので消えている可能性が高い)"
+ },
+ {
+  "type": "activity",
+  "created_at": "2026-12-01 00:11:08",
+  "title": "[作業] 一回きりactivityの自動クローズ",
+  "body": "## 背景\n2026-12-01、ユーザーの依頼。一回きりの相談・調査で終わったactivityがin_progressのまま何週間も残る。今は習慣（一回きりの相談は2週間動きが無ければ聞かずに閉じる）の運用ルールだけなので、コード側で自動化する。設計は決定「一回きりの相談は14日で自動で閉じる」が正本（判定6条・閉じ方・発火場所・却下案はそこを読む）。\n\n## スコープ\n1. サービス層の新モジュール（例: src/services/oneoff_autoclose_service.py）に、判定（候補を返す読み取り関数）と閉じる関数（conn を受ける _with_conn 形）を分けて書く。update_activity・公開ツールの引数は広げない（closed_by=\"auto\" はサーバー専用。VALID_CLOSED_BYに足さない）。定数 ONEOFF_INTENTS={discuss, investigate, research, 相談}、PROJECT_INTENTS={implement, design, fix, refactor}、プロジェクト割合の閾値 0.25 をモジュールの先頭に置く\n   - 判定のSQL/Pythonは、実データで検証済みの参考スクリプト /private/tmp/claude-501/-Users-babajunichi-workspace/cbfc160b-8d04-48c1-ac40-5c7ae24e69a3/scratchpad/backtest.py の judge() と verdict() に揃える（status条件だけ in_progress に限る。14日は max(updated_at, COALESCE(last_heartbeat_at,''))）\n   - 基準時刻は引数で受け、テストで固定できるようにする\n   - 閉じる更新は「status='in_progress' かつ まだ14日動きが無い」をWHEREに入れた1文のUPDATEにし、判定と更新の間に触られたものを閉じない。書くのは status / closed_at / closed_by='auto' / closed_reason / updated_at。理由文は「一回きりの相談・調査で、N日動きが無かったため自動で閉じた（済み/途中）」の形で、済みと見た根拠（goalの条件が終端・成果の記録あり 等）も入れる\n   - activityごとに独立に処理し、1件の例外が他を止めない。失敗は signal（machine_error）に積む（capture_signal_safe）。起動は絶対に止めない\n2. migration: activities.closed_by のCHECKに 'auto' を足す。テーブルの作り直しはせず、closed_by列だけを足し直す（新しい列を足して値を写し、古い列をDROP COLUMNし、RENAME COLUMNで戻す）。DROP COLUMNできない場合だけ別の方法を検討し、採った方法と理由を報告する。検索インデックスのトリガーが写しのUPDATEで動くので、updated_at が変わらないことも確かめる。番号は origin/main（0092）と open PR の最大値+1\n3. 発火: SessionStart hook（hooks/session_start_hook.py）で、アクティビティ一覧を組み立てる前に1回呼ぶ。CALM_ONEOFF_AUTOCLOSE_DAYS（既定14、0で無効、config_registryにkind=userで登録、README/man等の環境変数表の同期）で切れる。閉じたものがあれば一覧の前に1回だけ「自動で閉じたアクティビティ」の行（題名・completed/shelved）を出す（予算・文字数の既存の作法に従う。0件なら何も出さない）。途中で失敗したら閉じた分だけ書き、起動は続ける\n4. 既存の表示との整合: get_overview・check_in・SessionStartの closed_by の表示、docs/spec/db-schema.md・db-schema-tables.md（scripts/dump_db_schema.py で再生成）・openapi.yaml・main.pyのdocstringのclosed_byの値の一覧（引数の値は増やさない）、mcp-tools.md に 'auto' を反映\n5. テスト（新規、tests/unit と必要なら tests/integration）:\n   - 判定: 6条それぞれで1つだけ外すと対象外になる（intent不明・project domain・orch・統合・束縛・兄弟・依存・動いている後続・open ask・回答済み未捌きask・[未完]は閉じるがshelved・pending/snoozedは対象外・13日は対象外/14日は対象・heartbeatが新しければ対象外）。プロジェクト割合の境界（0.25ちょうどは対象外）\n   - 閉じ方: completed/shelvedの分岐（goalの全終端・goal判定済み・成果の記録あり・無し）、未判定goalは判定されない、shelved後に judge_goal すると completed/goal_judge になる、closed_by=auto・closed_at・closed_reasonが両方で書かれる、update_activity(closed_by=\"auto\") は拒否される、check_inで戻せる\n   - 競合: 判定後に触られた行は閉じない、0で無効、閉じる処理が例外でもhookが続く\n   - migration: 行が入ったDBで、activities と子テーブル（goal_activities・ask_blocks・activity_tags・activity_dependencies・relations 等、FK/トリガー先）の行数と、sqlite_masterのトリガー一覧・インデックスが前後で同じ、'auto' が入り、変な値は拒否される、既存のclosed_byの値が全て保たれる\n   - 仮データは書き込み経路で作れる状態だけにし、テストが壊れた実装で落ちることを確かめる（主要な判定を1つずつ壊して確かめ、結果を報告に書く）\n6. 検証: 変更ファイルに関わるテスト、uv run mypy、pre-commit、scripts/dump_db_schema.py の差分なし、migration-lint。全件テストは反復しない（1回まで）。実データのコピー（読み取り専用で複製した一時ファイル。本番DBには触らない）に migration と判定を当て、閉じる対象が何件・どれになるかを報告する（期待: in_progressに絞れば0件）\n\n## 進め方\n- 作業ツリー /Users/babajunichi/workspace/calm/.trees/oneoff-autoclose（ブランチ oneoff-autoclose、origin/mainから）でコミットまで。push・PR作成・マージ・プラグイン更新はしない\n- 決定に書いたことと違う判断が要るとき（特に判定・goalの扱い・発火場所）は進めずに報告先へ返す。実装上の細部は自分で決めて報告に書く\n- コードコメント・コミット文に内部ID、習慣の番号を書かない\n\n## やらないこと\n- push / PR / マージ / プラグイン更新、本番DBへの書き込み、サーバーの再起動\n- habitの削除・書き換え（マージ後に別に片付ける）"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-12-01 16:46:54",
+  "title": "Xboxパッド(BLE)がLinuxで切断する問題",
+  "body": "ファームウェアが古いXbox Series X|S系コントローラー（BLE接続）は、BlueZでペアリングしてもしばらくすると切断され、コントローラー側がペアリング情報を忘れて再接続できなくなる（ロゴがゆっくり点滅）。原因はBlueZのLEプライバシー設定で、対処は`/etc/bluetooth/main.conf`の設定とファームウェア更新。元の記録日: 2026-11-22（旧cc-memoryのナレッジから移行）。\n\n## 背景\n2026-11-22、ユーザーのXboxコントローラー（045E:0B13、BLE HID v5.09）がつながらない件を調べた。経緯は次のとおり。\n- 最初はUSBドングルCSR8510（BT 4.0）にペアリングされていて、接続直後にGATTエラー（`hog-lib ... Request attribute has encountered an unlikely error`）が出て約67秒で切断した。\n- 内蔵MediaTek（BT 5.3）で再ペアリングしたら、GATTエラーは消えたが、やはり約72秒で切断。その後はゆっくり点滅のまま、ホスト側からの接続もタイムアウトした。\n\n## 本文\n\n### 症状と原因\n- BLEを使うXboxコントローラー（Series X|S以降）、主に古いファームウェアで起きる。ペアリング後に点滅し続けて入力が来ず、約150秒で切断して鍵を忘れるため、再接続が `PIN or Key Missing` 等で失敗する 📋[公式]（xpadneoドキュメント）\n- 原因：BlueZはLE privacyを有効にしないとidentity information（IRK等）を配布しない 📋[公式]\n- 今回の実機では、切断までの時間が約70秒だった（文書の約150秒とはずれる）📊[データ]\n\n### 対処1：BlueZ設定（/etc/bluetooth/main.conf）📋[公式]\n```\n[General]\nPrivacy = device\nJustWorksRepairing = confirm\n\n[LE]\nMinConnectionInterval = 7\nMaxConnectionInterval = 9\nConnectionLatency = 0\nConnectionSupervisionTimeout = 200\n```\n- 設定後にBluetoothを再起動し、`bluetoothctl remove <MAC>` してから、ペアリングと信頼済み設定をやり直す。一部のユーザーは `JustWorksRepairing = always` が必要だった。\n- `Privacy = device` は無関係な機器のペアリングを妨げることがある。その場合は一時的に外す。\n- それでも点滅が続く場合は、`/var/lib/bluetooth/<ADAPTER>/<DEVICE>/info` に `[ConnectionParameters] MinInterval=6 MaxInterval=6 Latency=0 Timeout=300` を追記する（再ペアリングのたびに上書きされる）。\n- [LE]の接続パラメータ変更は「BlueZ開発者は非推奨」とされている。\n\n### 対処2：コントローラーのファームウェア更新 📋[公式]\n- WindowsにUSBでつないで「Xbox Accessories」アプリで更新する。更新すれば対処1は通常不要になる。\n- 更新後は、デバイス削除 → 再起動 → 再ペアリングが必要。\n\n### アダプタについて 📋[公式]\n- CSR 85xx系とIntel AX200系は再接続に問題がある。\n- ファームウェア5.x以降はUHIDが必須（Archのカーネルは対応済みで、今回もuhid経由で認識していた）📊[データ]\n\n### その他\n- USB有線接続なら、カーネル標準のxpadドライバで動く（回避策）📋[公式]\n- `ControllerMode = dual`（既定）であることも確認ポイント。今回の環境は既定のまま 📊[データ]\n\n## 参考資料一覧\n- [xpadneo TROUBLESHOOTING.md](https://raw.githubusercontent.com/atar-axis/xpadneo/master/docs/TROUBLESHOOTING.md) - 📋[公式]\n- [xpadneo GitHub](https://github.com/atar-axis/xpadneo) - 📋[公式]\n- [Launchpad: Xbox Series X|S controller doesn't work and Xbox icon still blinks after pairing](https://bugs.launchpad.net/bugs/1904638) - 📝[ブログ]\n- [Manjaro forum: Xbox Series S/X Controller Randomly Disconnecting via Bluetooth](https://forum.manjaro.org/t/xbox-series-s-x-controller-randomly-disconnecting-via-bluetooth-acl-packet-error/183261) - 📝[ブログ]"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-12-01 16:46:46",
+  "title": "X11でKWinのblurをアプリに適用する方法",
+  "body": "KDE Plasma（X11）で、WezTermなどblurを自動リクエストしないアプリにblurを適用する方法。確実に動くのはxpropでの手動適用。元の記録日: 2026-01-13（旧cc-memoryのナレッジから移行）。\n\n## 背景\nWaylandからX11に切り替えると、WezTermのblurが効かなくなる。これはWezTermがX11ではblurをリクエストしないため。\n\n## 本文\n\n### 原因\n- Waylandでは標準で合成が行われ、アプリがblurをリクエストできる 📋[公式]\n- X11ではcompositor（KWinなど）が別途必要で、アプリ側からblurをリクエストする仕組みが異なる 🤔[推測]\n- WezTermはLinux X11環境でネイティブのblurをサポートしていない 🔬[研究]\n\n### 解決方法\n\n#### 方法1: xpropで手動適用（確実に動作）\n```bash\n# 単一ウィンドウに適用（クリックで選択）\nxprop -f _KDE_NET_WM_BLUR_BEHIND_REGION 32c -set _KDE_NET_WM_BLUR_BEHIND_REGION 0\n\n# WezTermの全ウィンドウに一括適用\nfor wid in $(xdotool search --class wezterm); do\n  xprop -f _KDE_NET_WM_BLUR_BEHIND_REGION 32c -set _KDE_NET_WM_BLUR_BEHIND_REGION 0 -id \"$wid\"\ndone\n```\n📋[公式]\n\n#### 方法2: Force Blur KWinスクリプト\n- KDE Storeから「Force Blur」をインストール\n- ウィンドウクラスを指定して自動でblurを適用\n- **注意**: Plasma 6環境では検索にヒットしない場合あり 🔬[研究]\n\n#### 方法3: kwin-effects-forceblur\n- GitHubにPlasma 6対応のforkあり: https://github.com/taj-ny/kwin-effects-forceblur\n- AURパッケージは存在しない（2026年1月時点） 🔬[研究]\n\n### 前提条件\n- WezTermの透過設定が必要:\n  ```lua\n  -- ~/.config/wezterm/wezterm.lua\n  config.window_background_opacity = 0.85\n  ```\n- KWinのblurエフェクトが有効であること（システム設定 → デスクトップ効果 → ぼかし）\n- xdotoolのインストール: `sudo pacman -S xdotool`\n\n### 注意事項\n- picomはKWinと競合するため使わない\n- ラッパースクリプトでの自動化は、WezTermが予期せず終了する問題が発生する可能性あり\n\n## 参考資料一覧\n- [KDE UserBase - Force Transparency And Blur](https://userbase.kde.org/Tutorials/Force_Transparency_And_Blur) - 📋[公式]\n- [kwin-effects-forceblur (GitHub)](https://github.com/taj-ny/kwin-effects-forceblur) - 🔬[研究]"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-12-01 17:22:37",
+  "title": "MCPでskillを配る仕様の調査(12/02)",
+  "body": "MCPでskillを配る仕組みは公式拡張「Skills extension」(SEP-2640、Final、2026-09-13マージ、拡張ID io.modelcontextprotocol/skills)として存在し、Claude Codeはv2.1.331以降で公開ベータ対応。CALMへは「指示だけのskillはMCPから、hooks・スクリプト系はpluginに残す」二段構えを推奨。詳細はClaude Doc「MCPでskillを配布する仕様の調査」。\n\n## 仕様\n- コアではなく拡張。ベースは2026-07-28版プロトコル。既存Resourcesに `skill://<skill-path>/<file>` でSKILL.mdと付属ファイルを載せ、`skills/list`・`skills/get` が必須。`directoryRead` で `resources/directory/read` も任意。\n- エントリは uri / frontmatter / resources(全ファイルのdigest sha256とsize、または \"dynamic\")。クライアントは使用時に読み、digestとfrontmatterを照合。\n- plugin相当のバンドル配布は対象外と明記。\n- 別案SEP-2076(独自プリミティブ)はクローズ。\n\n## Claude Code(公式ドキュメント mcp#use-skills-from-mcp-servers)\n- 名前は `/<server>:<skill>`。plugin経由は `plugin_<plugin>_<server>:<skill>`。\n- auto modeは分類器が判断、Manualは「Allow this version」で版ごと承認。\n- `Skill(mcp__<server>__*)` の allow ルールは user/local scopeとmanagedのサーバーだけ。plugin・.mcp.json・コネクタには効かない。\n- 使えない: クラウドセッション、claude -p、claude remote-control server mode、GitHub Actions、Agent SDK、独自ANTHROPIC_BASE_URL等。feature flag fetchingオフ(DISABLE_TELEMETRY等)でも止まる。\n- MCP skillでは allowed-tools・hooks等のfrontmatter、`!`コマンド、`@`参照、${CLAUDE_PROJECT_DIR}/${CLAUDE_SESSION_ID}置換が効かない。1サーバー100 skillまで。\n- サーバーは2026-07-28以降をHTTPかstdioで話す必要あり。\n\n## CALMへの当てはめ\n- MCP skillはCALMサーバーが登録されていることが前提。Linux機にCALMが無い問題はこれでは直らない。\n- Linux機のsystemd常駐 `claude remote-control` はおそらく非対応側(未確認)。\n- FastMCP 4.2.0(2026-11-13)の SkillCatalogProvider が必要。CALMは記録上3系なのでメジャー更新が要る。PyPI最新4.2.6(2026-11-25)。\n- 順番: 前提確認 → FastMCP 4.2化 → 指示系skillをサーバーから配る → 両機で確認後plugin側から外す → plugin無しの軽い入れ方(claude mcp add --scope user)をREADMEに。\n\nユーザーの意図: 今pluginの一部として登録しているskillをMCP側に載せたい。判断はClaudeに任された(2026-12-02)。まだ実装は始めていない。"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-12-01 18:36:24",
+  "title": "利用状況集計の実装報告と数え方の穴",
+  "body": "CALM利用状況の日次集計スクリプトの実装報告（2026-12-02、builder `usage-metrics`）と、窓口レビューで見つかった数え方の穴。**以下の比率は記録役セッション込みで歪んでいるため、基準値に使わない。**\n\n## 成果物（未push・PRなし、feat/usage-metrics）\n- 0bdd9369 scripts/usage_metrics.py と tests/unit/test_usage_metrics.py\n- 81d24148 docs/usage-metrics.md と README の1行リンク\n- 新規11件pass（既存と合わせ29件）、mypy・ruff OK。全テストは未実行。Python 3.9.6で実データ実行可\n\n## 実データ（30日指定、記録は27日分、修正前の数え方）\n- 全期間・対話本体: plugin 69%(496) / connector 0 / direct 31%(225)\n- 全期間・全体: plugin 76%(701) / connector 0 / direct 24%(225)\n- 直近7日・対話本体: plugin 64%(164) / direct 36%(92)\n- 人間ターン183、セッション日の延べ 対話107・非対話24、check_in 18\n- 12/01の素朴な数え直し（jq）とは全部一致\n\n## 数え方の仕様（実物で確認して指示から変えた点）\n- 人間ターンの重複除去はuuidのみ（同じpromptIdを別入力4件が共有する例があった）\n- bg と claude -p は人間の印があっても非対話\n- 人間の印が付いたlocal-command-stdout行は除外\n- --days未指定は記録なし初回30、以後3\n- リモートログは行に日付が無いのでinode＋バイト位置で差分を取る\n- 資材書き込みは一時DB・別ポートで、FastMCP 3.2.0と4.2.6の両方で確認\n\n## 窓口が見つけた穴（修正依頼中）\n- directの約3割は全部記録役（cwdが `…/state/recorder_runs/_cwd`）。entrypointがcliのため「対話」に入っていた → 独立の種類に分ける\n- Stop hookは `add_activity` もcheck-inとみなすのに、集計は `check_in` のみ → 揃える\n\n## 事故\nテストで8765番を使ったところ、別の `serve.py`（11/27起動）が待ち受けていて、POSTが数回届いた（501で拒否。停止も操作もしていない）。空きを確かめてから使うよう伝えた。\n\n## 未確認\n本番サーバーへの資材書き込み、launchdの登録と実行、Linux実機とsystemd例、Windowsでのテスト、transcript削除との長期の兼ね合い\n\n## launchd案（未実行、マージ後）\n資材「CALM利用状況の日次集計」を1本作ってidを控える → スクリプトを `~/.local/bin/calm_usage_metrics.py` へコピー → `~/Library/LaunchAgents/local.calm-usage.plist`（23:50実行、引数は絶対パス、`--remote-log $HOME/.calm-remote.log --post-material <id> --calm-url http://127.0.0.1:52837/mcp`）→ `launchctl bootstrap gui/$(id -u) <plist>`\n"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-12-01 16:50:31",
+  "title": "Claude DesktopをArchに入れる調査(12/02)",
+  "body": "公式のClaude Desktop Linux版（ベータ）はUbuntu/Debianのみ対応でArchは対象外。AURの `claude-desktop` が公式 .deb の再パッケージで、ハッシュはAnthropicの署名付きインデックスと一致した。\n\n## 背景\n2026-12-02、ユーザーの「claude desktopを入れといて」という依頼。対象は作業用Linux機（Arch、KDE Plasma、X11）。\n\n## 本文\n\n### 公式\n- 対応はUbuntu 22.04以降かDebian 12以降、x86_64/arm64。Fedora・ArchはCLIを使うよう案内されている。📋[公式]\n- Coworkを使うにはKVM・QEMU・UEFIファームウェア（virtiofsdを含む）が必要。📋[公式]\n- 自動更新はせず、OSのパッケージ更新で更新する。📋[公式]\n\n### AUR\n- `claude-desktop` 6.28899.6-1（31票、2026-11-22更新）。公式 .deb の中身だけを展開し、起動ラッパーとCowork用のシンボリックリンクを足す。インストールスクリプトは無い。📊[データ]（PKGBUILDを全文確認）\n- .deb のSHA256 `7e381601…0638cf8` は、公式リポジトリのPackagesの値と一致。PackagesはInReleaseで署名検証済み（鍵 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE、公式文書の記載と同じ）。📊[データ]\n- ほかに `claude-desktop-extra`（Computer Use等を足した改造版）などがある。未検証。📊[データ]\n\n### このPCでの状態\n- ビルド済み: /home/isizono/.cache/claude-desktop-pkg/claude-desktop-6.28899.6-1-x86_64.pkg.tar.zst 📊[データ]\n- 足りない依存は virtiofsd・qemu-system-x86・edk2-ovmf の3つだけ（すべてCowork用）。共有ライブラリの不足は無し。📊[データ]\n- pacmanのDBが2026-07-08のままなので、依存を取りに行く `-S` / `-Sy` は部分更新になる恐れがある。`--assume-installed` で3つを飛ばせばDBに触れずに入り、Cowork以外は使える見込み。🤔[推測]\n- インストールはsudoが要るため未実施（2026-12-02 01:50時点）。\n\n## 参考資料一覧\n- [Claude Desktop on Linux](https://code.claude.com/docs/en/desktop-linux) - 📋[公式]\n- [AUR: claude-desktop](https://aur.archlinux.org/packages/claude-desktop) - 📝[ブログ]"
+ },
+ {
+  "type": "material",
+  "created_at": "2026-11-25 00:20:44",
+  "title": "lab輪の人の訂正・指示33件の分類と次案",
+  "body": "lab輪（2026-10-08〜11）で人が打った訂正・指示33件を中身で4分類した分析と、次のlabで変える案（2026-11-25、窓口の仮説。分類は窓口の判断で、ユーザーの合意前）。\n\n## 分類（観測役の数え一覧をもとに）\n| 分類 | 件数 | 発言の例 |\n|---|---|---|\n| 運用の舵取り（本数・モデル・止める・交代） | 12 | 「全員fableになってる、見直して」「一回全員止めて」「5本体制にして」「世代交代を待って」 |\n| 止まる・聞きすぎる | 9 | 「でなんで止まってるの」「選ぶことを聞かずに進めろ」 |\n| 状況が見えない | 6 | 「問い・答え・ゴールの対応表をちょうだい」 |\n| 中身・方向の穴 | 6 | 「このセッションが死んだら誰が拾うの」 |\n\n## 窓口の読み（仮説）\n- 「考えるための文脈を集める」話が関係するのは最少の6件だけ。差分の議論は最も少ない所を詰めようとしていた可能性がある。\n- 最多の運用の舵取りは、ルールで決められるため仕組み側に持たせられると考えられる。\n- 状況が見えない6件は作業グラフTUIが答えになる。\n- 止まる・聞きすぎるはモデルのくせで直しにくい。\n\n## 次のlabで変える案\n1. 運用の舵取りを決定論の仕組み側に持たせる\n2. 進み具合を作業グラフでいつでも見えるようにする\n3. 人が入るのは中身・方向の関門だけにする\n\n## 経緯\n- ユーザーは「話が抽象的になりすぎて進まなくなってる」と指摘し、具体化を求めた。\n\n## 同じ区間の観測\n- Linux機（198.51.100.3 有線 / 198.51.100.4 無線）はping・SSHとも応答なし。電源断・スリープ固まり・IP変更のいずれかと推測。"
+ },
+ {
+  "type": "log",
+  "created_at": "2026-12-01 04:01:27",
+  "title": "restartの版の修正が実装・コミットされ、壊れたjsonへの耐性を追加依頼中",
+  "body": "builder（restart-fix）の完了報告と窓口の確認（2026-12-01）。\n\n- コミット aed94b43「fix: 再起動をインストール済みのプラグイン版から行う」、ブランチ fix/restart-latest-plugin（親 f323fe68）。push・PRなし\n- 挙動: 引数なしの再起動は installed_plugins.json の指す版から行う。実行元と違うときだけstderrに1行（stdoutはJSON）。pruneは実行中の版を除外。--status/--stopは不変。解決できないときやリポジトリ直下からは従来どおり実行元\n- 検証: 関連テスト525 passed、mypy成功、cochange lint OK。実装を戻すと新テストが落ちる。実データ（restart_all差し替え）でキャッシュの古いコピーからはinstallPath、worktreeからは実行元が選ばれた。フルスイートとWindowsは未実行\n- CALM_PROJECT_ROOTに古いパスが残っても新サーバーとembeddingには影響しないことをコードで確認\n- この修正が効くのは、打つ側のスクリプトがこの変更を含む版になってから\n\n【見つかった穴】resolve_installed_plugin_root は JSONDecodeError と OSError しか捕捉せず、非UTF-8やトップがdictでない壊れ方では実行元に戻らず再起動前に落ちると読める（コード読みのみ）。今回の変更で復旧用の restart_server.py がこのファイルを読むようになるため、窓口が同じブランチに2つ目のコミットで直すようbuilderに依頼した。signal 1755・2146のtriagedはその後。"
+ },
+ {
+  "type": "log",
+  "created_at": "2026-12-01 04:03:27",
+  "title": "restart_serverをinstallPath基準にする修正: 窓口の確認済み（794bfcd9）",
+  "body": "fix/restart-latest-plugin に2コミット（aed94b43: installPathの版から再起動・食い違いのstderr 1行・実行中の版をpruneから除外、794bfcd9: 壊れたinstalled_plugins.jsonで例外にしない）。pushはしていない。窓口が差分を読み、関連テスト243件とmypyを走らせ直し、restart_allを差し替えた古い版のコピーからmainを呼んで、本物のinstalled_plugins.jsonのinstallPath（f323fe6821eb）が選ばれること・stderr 1行・stdoutがJSONのままなのを確かめた。本物のサーバーは再起動していない。\n\n【事実】restart skillは既にinstallPathを引く形だった。skillの変更は結果の報告1項目と実行節の1文。\n【事実】キャッシュにある3版（c4a5f97b8fdc・81ce18f8a907・f323fe6821eb）にはこの修正が入っていない。効くのはマージとプラグイン更新の後で、さらに打つ側のスクリプトが新しい版のときだけ（それより古い版を読んだセッションが古いスクリプトを直接打つと、旧い挙動のまま）。\n【事実】CALM_PROJECT_ROOTに古いパスが残っていても、launcherの_start_http_serverが上書きするため、新サーバーとembeddingの起動元には影響しない（コードの読み取り）。\n【未解決】signal「古い版のサーバーでsearchがno such module: vec0」は、restartを経ずに古い版で動き続けていたプロセスの話で、原因（sqlite-vec拡張の未ロードは推測）はこの修正では確かめられておらず、直ったとは言えない。newのまま残す。"
+ },
+ {
+  "type": "log",
+  "created_at": "2026-12-01 19:22:39",
+  "title": "skill配布のPR #935を作成、リモートへ載せる手順を用意",
+  "body": "2026-12-02の経過。\n\n- 窓口がlisten無効設定を戻すとテストが1件落ちることを確認（基準は19 passed）。check_test_removal・lint_doc_cochange OK。ブランチをpushして isizono/calm#935「MCPのSkills拡張でskillをサーバーから配る」を非draftで作成（マージなし、CIと自動レビュー待ち）。作成時にテスト削除・改名確認のhookに1回止められ、削除・改名は無いと確認済みで打ち直した\n- #934のレビュー対応後のCIは全項目緑\n- リモートに載せるために、`origin/feat/skills-over-mcp`（0338ea05）を専用のworktree `~/workspace/calm/.trees/remote-skills` に用意し依存を同期。ダミー認証情報と別ポートで起動し、認証なしが401、OAuthメタデータが200になることを確認。worktree作成はブランチをmain以外から切ることを止めるhookに一度止められ、detachで作り直した\n- ユーザーに提示した手順（実行はユーザーの「載せた」待ち）: `calm-remote.sh` を `.before-skills` で退避、`oauth-proxy` を `.before-skills` でコピー、`CALM_DIR` を `.trees/remote-skills` に置換して `launchctl kickstart -k`。戻すには退避したスクリプトを戻してkickstart、戻した後に認証が通らないときだけ `oauth-proxy` を退避版に戻す（退避後の再ログインは失われる）\n- 注意点として伝えたこと: 再起動直前の書き込みは失敗に見えてもDBに入っていることがある、無操作30分で接続が切れて初期化し直し（FastMCP 4の既定、コネクタの自動再接続は載せて確認）、載せている間はmainに追従しない、instructionsは今回載せてもコネクタに渡らない（#934で直る）\n- 載せた後の確認計画: コネクタのツールで読み書きが従来どおり動くか、Claude Codeからコネクタのskillが見えるか。claude.aiのWeb側はユーザーの目視が必要\n\nユーザー返答待ち: 資材への毎日の自動書き込みの可否、リモートへの載せ替えの実施。"
+ },
+ {
+  "type": "log",
+  "created_at": "2026-11-24 23:31:10",
+  "title": "状況報告時の確認: bg全終了、対象機へのSSHがタイムアウト",
+  "body": "ユーザーの「状況報告」に対して現状を確認して返した（2026-11-24）。\n\n- 親goalは3条件中2つが済み（試走の子・努力目標の子はachieved）。残りはデバッグの子で、人の条件（朝用スクリプトの実行・再起動・サスペンド再試験）待ち\n- 夜に立てたbg 3本は claude agents の一覧から消えていた（終了済み）。止め忘れは無い\n- Macから対象機 198.51.100.3 へのSSH（読み取りで、sleep.conf.dの有無・sysrq・mem_sleep・suspendログ・Wallpaper Engineパッケージ・claude-nosleepの状態を見る予定だった）は接続タイムアウト。スリープ中・電源断・再起動でIPが変わった・Wi-Fi断のどれかは判別できない。12時間のスリープ抑止が切れたあと自動スリープし、既知の不具合で落ちている可能性もある（推測）\n- ユーザーには、対象機の状態と朝の手順を実施したか（したなら --diag の結果）、IPが変わったなら新IP、Inklingの今後（現有機で使う／GPU増設／見送り）の3点をまとめて聞いた。返答はまだ無い"
+ }
+]

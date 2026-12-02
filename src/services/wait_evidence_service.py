@@ -7,19 +7,29 @@
 
 判定は決定論的で、埋め込み（意味検索）は使わない（埋め込みサーバーの有無で結果が
 変わらないようにするため）。手順:
-1. 項目の文と、その文脈（goalの一文・活動の題名）から語を取り出す。語は3字以上の
-   カタカナ・漢字の連なりと英数字の語（索引がtrigramなので3字未満は引けない）。
-   同義語表の語は1つの概念にまとめ、どの書き方の記録も同じ語として引く
-   （条件は「サスペンド」、後の記録は「スリープ」と書いていた）
+1. 項目の文と、その文脈（goalに紐づく活動の題名。頭の[デバッグ]のような印は除く。
+   活動が無いときだけgoalの一文）から語を取り出す。語は3字以上のカタカナ・漢字の連なりと
+   英数字の語（索引がtrigramなので3字未満は引けない）。同義語表の語は1つの概念に
+   まとめ、どの書き方の記録も同じ語として引く（条件は「サスペンド」、後の記録は
+   「スリープ」と書いていた）。goalの一文の語を使うと「検証済み」のような一般的な語が
+   主題になるため、機械や話の名前が入る活動の題名を使う
 2. 全記録の20%（最低50件）を超える記録に出る語は捨てる。5%（最低20件）を超える語は
-   「ありふれた語」として数には入れるが、それだけでは足りない
+   「ありふれた語」とする。ありふれた語は合っても数えない（「再起動」「スクリプト」だけで
+   無関係な記録が通るため）。珍しさの合計には入れる
 3. 次をすべて満たす記録を、合った語の珍しさ（IDF）の合計の大きい順に最大5件返す
    - 待ち始めから6時間より後に作られた
    - 同じスレッドに属さない
-   - 2語以上が合い、1語以上は項目の文から、1語以上はありふれていない語
-   - goal条件では、文脈の珍しい語（どの機械・どの話か）を1語以上含む。条件の文は短く、
-     主題がgoalの一文や活動の題名にしか無いため。askは問いの文に主題があるので求めない
+   - ありふれていない語が2語以上合い、1語以上は項目の文から
+   - goal条件では、文脈の珍しい語（どの機械・どの話か）が記録の冒頭（題名と本文の最初の
+     一文）に出る。その機械が記録の主題であるときだけ証拠とみなし、本文の奥で一度
+     触れただけの記録を除くため。条件の文は短く、主題が活動の題名にしか無い。
+     askは問いの文に主題があるので求めない
    - 待ちそのものを報告する記録ではない（下記）
+4. 3を通った記録が属する話題（belongs_to）は、話題そのものが緩い規則（待ち始めから
+   6時間より後・同じスレッドでない・待ちの言い直しでない・2語以上が合い1語以上は項目の
+   文から・条件なら冒頭の規則）を満たせば一緒に返す。話題は後の作業が集まる場所で、中の
+   記録が厳しい規則を通ったことが関係の根拠になる。話題そのものは語が少なく、
+   厳しい規則では落ちることがある
 
 同じスレッドは、項目の活動と、goalの条件でその活動を束ねている親の活動（orchなど）から、
 relationsで2段以内にある記録。待ち始めから6時間以内の記録も、同じ作業の流れで書かれた
@@ -94,10 +104,10 @@ _ENTITY_TABLES = {
 class WaitItem:
     """突き合わせる待ち項目1件。
 
-    text は項目そのものの文（askの問い・条件の文）、context は語を補う文脈（goalの一文・
-    活動の題名）。since は待ち始めの時刻（askは初出、条件は最終更新）。thread_activity_ids は
-    項目が属する活動で、そこから2段以内の記録を同じスレッドとして除く。require_subject は、
-    文脈の珍しい語を1語以上含む記録だけに絞るか（goal条件はTrue）。
+    text は項目そのものの文（askの問い・条件の文）、context は語を補う文脈（活動の題名）。
+    since は待ち始めの時刻（askは初出、条件は最終更新）。thread_activity_ids は項目が属する
+    活動で、そこから2段以内の記録を同じスレッドとして除く。require_subject は、文脈の
+    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。
     """
 
     key: tuple[str, int]
@@ -276,6 +286,28 @@ def _plan(index: _Index, item: WaitItem) -> _Plan:
     return _Plan(own=own, subject=[c for c in subject if c in keep], rare=rare & set(keep), all_concepts=keep)
 
 
+def _subject_in_head(concepts: list[str], subject: set[str], entry: tuple[str, str, str]) -> bool:
+    """合った主題の語（同義語の書き方も含む）が、題名か本文の最初の一文に出るか。"""
+    title, text, _ts = entry
+    head = (title + "\n" + _first_line(text).split("。")[0]).lower()
+    return any(form.lower() in head for c in concepts if c in subject for form in _forms(c))
+
+
+def _topics_of(conn: sqlite3.Connection, records: Iterable[tuple[str, int]]) -> list[tuple[str, int]]:
+    """記録が belongs_to している話題。"""
+    topics: dict[tuple[str, int], None] = {}
+    for type_, id_ in records:
+        for row in conn.execute(
+            """
+            SELECT target_id FROM relations
+            WHERE source_type = ? AND source_id = ? AND relation_type = 'belongs_to' AND target_type = 'topic'
+            """,
+            (type_, id_),
+        ):
+            topics.setdefault(("topic", row[0]), None)
+    return list(topics)
+
+
 def _restates_the_wait(index: _Index, plan: _Plan, matched: list[str], text: str) -> bool:
     """項目の文の語の8割以上を含み、待ちを表す語も含む記録（待ちの状況報告）か。
 
@@ -288,6 +320,24 @@ def _restates_the_wait(index: _Index, plan: _Plan, matched: list[str], text: str
     own_matched = sum(c in matched for c in present)
     needed = max(_RESTATE_MIN, math.ceil(len(present) * _RESTATE_RATIO))
     return own_matched >= needed and bool(_WAITING.search(text))
+
+
+def _passing(
+    conn: sqlite3.Connection,
+    index: _Index,
+    plan: _Plan,
+    item: WaitItem,
+    thread: set[tuple[str, int]],
+    candidates: dict[tuple[str, int], list[str]],
+) -> dict[tuple[str, int], tuple[str, str, str]]:
+    """候補のうち、スレッド外・取り消されていない・待ちの言い直しでない・（条件なら）主題が冒頭にある記録。"""
+    live = _live(conn, (r for r in candidates if r not in thread))
+    subject = set(plan.subject)
+    return {
+        r: entry for r, entry in live.items()
+        if not _restates_the_wait(index, plan, candidates[r], entry[0] + "\n" + entry[1])
+        and (not (item.require_subject and subject) or _subject_in_head(candidates[r], subject, entry))
+    }
 
 
 def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[tuple[str, int], list[dict]]:
@@ -317,22 +367,20 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
                     matched.setdefault(record, []).append(concept)
                     created[record] = created_at
         own = set(plan.own)
-        subject = set(plan.subject)
-        candidates = {
-            r: cs for r, cs in matched.items()
-            if len(cs) >= _MIN_MATCHED
-            and own.intersection(cs)
-            and plan.rare.intersection(cs)
-            and (not item.require_subject or not subject or subject.intersection(cs))
+        loose = {r: cs for r, cs in matched.items() if len(cs) >= _MIN_MATCHED and own.intersection(cs)}
+        strict = {
+            r: cs for r, cs in loose.items()
+            if len([c for c in cs if c in plan.rare]) >= _MIN_MATCHED and own.intersection(c for c in cs if c in plan.rare)
         }
-        if not candidates:
+        if not strict:
             continue
         thread = _thread(conn, item.thread_activity_ids)
-        live = _live(conn, (r for r in candidates if r not in thread))
-        kept = {
-            r: candidates[r] for r, (title, text, _ts) in live.items()
-            if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
-        }
+
+        live = _passing(conn, index, plan, item, thread, strict)
+        for topic in _topics_of(conn, live):
+            if topic in loose and topic not in live:
+                live.update(_passing(conn, index, plan, item, thread, {topic: loose[topic]}))
+        kept = {r: loose[r] for r in live}
         score = {r: sum(index.idf(c) for c in cs) for r, cs in kept.items()}
         # 新しい順に並べてから、珍しさの合計の大きい順に安定ソートする（同点は新しい記録が先）
         ranked = sorted(kept, key=lambda r: (created[r], r), reverse=True)
@@ -357,8 +405,13 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
 # ========================================
 
 
+def _strip_mark(title: str) -> str:
+    """題名の頭の[デバッグ]のような印を除く（印の語が主題の語にならないように）。"""
+    return re.sub(r"^(?:\s*\[[^\]]*\])+\s*", "", title)
+
+
 def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[WaitItem]:
-    """goal条件のidから待ち項目を作る。文脈はgoalの一文と、goalに紐づく活動の題名。"""
+    """goal条件のidから待ち項目を作る。文脈はgoalに紐づく活動の題名（印を除く）。活動が無いときだけgoalの一文。"""
     if not condition_ids:
         return []
     placeholders = ",".join("?" * len(condition_ids))
@@ -382,7 +435,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
         items.append(WaitItem(
             key=("goal_condition", row["id"]),
             text=row["statement"],
-            context="\n".join([row["goal_statement"], *(a["title"] for a in activities)]),
+            context="\n".join(_strip_mark(a["title"]) for a in activities) or row["goal_statement"],
             since=row["updated_at"],
             thread_activity_ids=tuple(a["id"] for a in activities),
             require_subject=True,
