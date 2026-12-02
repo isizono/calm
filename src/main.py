@@ -274,11 +274,6 @@ from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa:
 
 mcp.add_middleware(DeltaNotificationMiddleware())
 
-# 記録の本文に出てくる対象（machine/repo等の別名）へ about で自動的につなぐ middleware を登録する
-from src.middleware.subject_link_middleware import SubjectLinkMiddleware  # noqa: E402
-
-mcp.add_middleware(SubjectLinkMiddleware())
-
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
     DestinationCandidateMiddleware,
@@ -1413,7 +1408,7 @@ def check_in(
     Returns:
         anchor: {activity, pinned} / control: {goal, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
-        env: {tag_notes, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
+        env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。

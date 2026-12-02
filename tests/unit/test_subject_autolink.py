@@ -1,26 +1,27 @@
 """対象（subject）への自動リンクと、check_in での対象の事実の出し方のテスト
 
-- 本文に自動リンク対象の別名があれば about でつながる。英数字の別名は単語の途中では一致しない
-- auto_link=0 の別名と handle では自動リンクしない
-- 書き込みツールのレスポンスから作られた記録を読み、middleware 経由でつながる
-- check_in の env.subjects に、activity とつながった対象・タグが一致する対象の事実が出る
+- 記録を書くと、本文に自動リンク対象の別名があれば about でつながる
+- 別名の端と同じ種類の文字（英数字・漢字・カタカナ）が隣にあれば別の語として一致にしない
+- auto_link=0 の別名・handle・decision の reason では自動リンクしない
+- add_activity が同じ呼び出しで返す check_in に、本文からつながった対象が出る
+- check_in の env.subjects は直接つながった対象を先に、値は長さを切って出す
 """
 import contextlib
-from unittest.mock import MagicMock
 
 import pytest
-from fastmcp.tools.tool import ToolResult
 
 from src.db import get_connection
-from src.middleware.subject_link_middleware import (
-    SubjectLinkMiddleware,
-    created_records,
-)
 from src.services.activity_service import add_activity
 from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
-from src.services.subject_service import _mentions, autolink, get_subject, set_subject
+from src.services.material_service import add_material
+from src.services.subject_service import (
+    CHECKIN_SUBJECTS_MAX,
+    _mentions,
+    get_subject,
+    set_subject,
+)
 from src.services.topic_service import add_topic
 
 TAGS = ["domain:test"]
@@ -46,80 +47,89 @@ def _links(handle):
     [
         ("Linux機でビルドした", "Linux機", True),
         ("linux機で", "Linux機", True),
+        ("Linux機能を使う", "Linux機", False),
+        ("新Linux機", "Linux機", True),  # 英字の頭の前に漢字があるのは区切り
         ("calmのテスト", "calm", True),
         ("calmly done", "calm", False),
         ("mycalm", "calm", False),
         ("(calm)", "calm", True),
+        ("ラボラトリー", "ラボ機材", False),
+        ("ミニラボで", "ラボ", False),
     ],
 )
 def test_mentions_word_edges(text, alias, expected):
     assert _mentions(text, alias) is expected
 
 
-def test_autolink_uses_auto_aliases_only(subjects, topic_id):
+def test_writes_link_by_auto_aliases_only(subjects, topic_id):
     logs = add_logs([
         {"topic_id": topic_id, "content": "Linux機にRuby 3.3を入れた"},
         {"topic_id": topic_id, "content": "ラボで作業した。oopsの件"},  # 2文字の別名と handle では拾わない
     ])
     first, second = (c["log_id"] for c in logs["created"])
-    linked = autolink([("log", first), ("log", second)])
-    assert linked == [{"type": "log", "id": first, "subject": "linux-pc"}]
-    assert autolink([("log", first)]) == []  # 既にあれば張り直さない
-    assert _links("linux-pc") == {("log", first)}
-    assert _links("oops") == set()
+    dec = add_decisions([
+        {"topic_id": topic_id, "decision": "oops repoのCIを回す", "reason": "却下案: Linux機で回す"},
+    ])["created"][0]["decision_id"]
+    mid = add_material(title="Linux機の手順", content="c", tags=TAGS, source="test")["material_id"]
+    assert _links("linux-pc") == {("log", first), ("material", mid)}  # decision の reason は見ない
+    assert _links("oops") == {("decision", dec)}
 
 
-def test_created_records_reads_each_tool_shape():
-    assert created_records("add_decisions", {"created": [{"decision_id": 3}, {"decision_id": 4}]}) == [
-        ("decision", 3),
-        ("decision", 4),
-    ]
-    assert created_records("add_material", {"material_id": 7}) == [("material", 7)]
-    assert created_records("add_activity", {"activity_id": 9, "check_in_result": {}}) == [("activity", 9)]
-    assert created_records("add_logs", {"error": "x"}) == []
-    assert created_records("search", {"results": []}) == []
+def test_add_activity_checkin_shows_linked_subject(subjects):
+    set_subject("linux-pc", facts=[{"key": "ip", "value": "192.168.0.6", "verified": True}])
+    res = add_activity(title="Linux機でoopsのテストを回す", description="d", tags=TAGS)
+    assert res["check_in_result"]["env"]["subjects"] == {
+        "items": [
+            {"handle": "linux-pc", "kind": "machine", "name": "Linux機",
+             "facts": [{"key": "ip", "value": "192.168.0.6", "age_days": 0}]},
+        ]
+    }
 
 
-@pytest.mark.asyncio
-async def test_middleware_links_after_write(subjects, topic_id):
-    res = add_decisions([{"topic_id": topic_id, "decision": "oops repoのCIはLinux機で回す", "reason": "r"}])
-    did = res["created"][0]["decision_id"]
-    context = MagicMock()
-    context.message.name = "add_decisions"
-
-    async def call_next(_ctx):
-        return ToolResult(structured_content=res)
-
-    out = await SubjectLinkMiddleware().on_call_tool(context, call_next)
-    assert out.structured_content == res  # レスポンスは変えない
-    assert _links("linux-pc") == {("decision", did)}
-    assert _links("oops") == {("decision", did)}
-
-
-def test_checkin_shows_subject_facts(subjects, topic_id):
-    set_subject("calm", kind="repo", tag="domain:calm", facts=[{"key": "default_branch", "value": "main"}])
-    set_subject("linux-pc", facts=[{"key": "ip", "value": "192.168.0.6", "verified": True}, {"key": "ruby", "value": "3.3"}])
+def test_checkin_order_stale_note_and_value_cut(subjects, topic_id):
+    set_subject("calm", kind="repo", tag="domain:test", facts=[{"key": "tools", "value": "x" * 300}])
+    set_subject("linux-pc", facts=[{"key": "ruby", "value": "3.3"}])
     with contextlib.closing(get_connection(load_vec=False)) as conn:
-        # ruby は確認から時間が経った事実として扱う
         conn.execute("UPDATE subject_facts SET observed_at = datetime('now', '-40 days') WHERE key = 'ruby'")
         conn.commit()
-    act = add_activity(
-        title="Linux機でoopsのテストを回す", description="d", tags=["domain:calm"], check_in=False
-    )["activity_id"]
-    autolink([("activity", act)])
-    env = collect_and_assemble(act)["env"]
-    assert env["subjects"] == [
-        {"handle": "linux-pc", "kind": "machine", "name": "Linux機", "facts": [
-            {"key": "ip", "value": "192.168.0.6", "age_days": 0},
-            {"key": "ruby", "value": "3.3", "age_days": 40, "check": "古い。使う前に確かめる"},
-        ]},
-        # タグ domain:calm が一致する repo も出る
-        {"handle": "calm", "kind": "repo", "name": "calm", "facts": [
-            {"key": "default_branch", "value": "main", "age_days": 0},
-        ]},
+    act = add_activity(title="Linux機の作業", description="d", tags=TAGS, check_in=False)["activity_id"]
+    subjects_env = collect_and_assemble(act)["env"]["subjects"]
+    # 本文でつながった linux-pc が、タグ一致だけの calm より先に来る
+    assert [i["handle"] for i in subjects_env["items"]] == ["linux-pc", "calm"]
+    assert subjects_env["items"][0]["facts"] == [
+        {"key": "ruby", "value": "3.3", "age_days": 40, "check": "古い。使う前に確かめる"}
     ]
+    cut = subjects_env["items"][1]["facts"][0]["value"]
+    assert cut.startswith("x" * 120) and cut.endswith("（全文は get_subject）") and len(cut) < 300
+
+
+def test_checkin_caps_subjects_and_counts_rest(topic_id):
+    for i in range(CHECKIN_SUBJECTS_MAX + 2):
+        set_subject(f"m{i}", kind="machine", tag="domain:test")
+    act = add_activity(title="無関係", description="d", tags=TAGS, check_in=False)["activity_id"]
+    env = collect_and_assemble(act)["env"]["subjects"]
+    assert len(env["items"]) == CHECKIN_SUBJECTS_MAX and env["more"] == 2
 
 
 def test_checkin_without_subjects_has_no_section(topic_id):
     act = add_activity(title="無関係", description="d", tags=TAGS, check_in=False)["activity_id"]
     assert "subjects" not in collect_and_assemble(act)["env"]
+
+
+def test_subjects_block_folds_over_cap():
+    from src.services.checkin_tier_service import (
+        CHECKIN_SUBJECTS_CAP_CHARS,
+        _fold_subjects,
+    )
+    from src.services.response_budget import measure_chars
+
+    facts = [{"key": f"k{i}", "value": "v" * 100, "age_days": 0} for i in range(8)]
+    response = {"env": {"subjects": {"items": [
+        {"handle": f"m{n}", "kind": "machine", "name": "m", "facts": [dict(f) for f in facts]} for n in range(5)
+    ]}}}
+    _fold_subjects(response)
+    block = response["env"]["subjects"]
+    assert measure_chars(block) <= CHECKIN_SUBJECTS_CAP_CHARS
+    # 対象は残したまま事実から削り、削った数を more_facts に出す
+    assert len(block["items"]) == 5
+    assert all(len(i.get("facts", [])) + i["more_facts"] == 8 for i in block["items"])

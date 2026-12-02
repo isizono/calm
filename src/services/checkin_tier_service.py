@@ -533,6 +533,30 @@ def _activity_description_pointer(response: dict) -> list[dict]:
     return [{"tool": "get_by_ids", "args": {"items": [{"type": "activity", "id": _activity_id(response)}]}}]
 
 
+# env.subjects の天井。対象と事実は件数・値の長さを切って出すが、それでも長い値が
+# 重なったときに context を削らせないよう、全体予算の外で独自に抑える
+CHECKIN_SUBJECTS_CAP_CHARS = 2000
+
+
+def _fold_subjects(response: dict) -> None:
+    """env.subjects が天井を超えたら、事実の多い対象の末尾から事実を more_facts へ、
+    事実が尽きたら末尾の対象を more へ畳む（全部は get_subject で引ける）。"""
+    block = response.get("env", {}).get("subjects")
+    if not isinstance(block, dict):
+        return
+    items = block.get("items") or []
+    while items and response_budget.measure_chars(block) > CHECKIN_SUBJECTS_CAP_CHARS:
+        target = max(items, key=lambda i: len(i.get("facts") or []))
+        if target.get("facts"):
+            target["facts"].pop()
+            target["more_facts"] = target.get("more_facts", 0) + 1
+            if not target["facts"]:
+                del target["facts"]
+        else:
+            items.pop()
+            block["more"] = block.get("more", 0) + 1
+
+
 def _fold_tag_notes(response: dict) -> None:
     """env.tag_notesの天井超過分を、大きいnotesから順に1行ポインタへ縮退させる。
 
@@ -584,6 +608,10 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
         CappedSection(
             name="tag_notes", paths=("env.tag_notes",),
             cap_chars=CHECKIN_TAG_NOTES_CAP_CHARS, fold=_fold_tag_notes,
+        ),
+        CappedSection(
+            name="subjects", paths=("env.subjects",),
+            cap_chars=CHECKIN_SUBJECTS_CAP_CHARS, fold=_fold_subjects,
         ),
     ),
     pinned=PinnedPolicy(
