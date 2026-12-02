@@ -391,7 +391,7 @@ def extract_ask_registrations(
     return registered, unsubscribed
 
 
-def _is_unsubscribe_call(short: str, tool_input) -> bool:
+def _is_unsubscribe_call(short: str, tool_input: object) -> bool:
     """通知解除の呼び出しかを判定する。
 
     現行はresolve_ask(action="unsubscribe")。統合前の旧ツールunsubscribe_askも

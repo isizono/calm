@@ -2354,6 +2354,22 @@ def get_asks(
     )
 
 
+# resolve_askのactionごとに受け付ける引数（ask_id/action以外）。和集合はresolve_askの
+# シグネチャと一致させる（tests/unit/test_resolve_ask_tool.pyが検証する）。
+_RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
+    "answer": frozenset({"answer_body"}),
+    "triage": frozenset(
+        {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
+    ),
+    "withdraw": frozenset({"reason"}),
+    "unsubscribe": frozenset(),
+}
+
+
+def _resolve_ask_error(message: str) -> dict:
+    return {"error": {"code": "VALIDATION_ERROR", "message": message}}
+
+
 @mcp.tool()
 def resolve_ask(
     ask_id: int,
@@ -2370,39 +2386,37 @@ def resolve_ask(
     """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
 
     actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
-    - answer: open askに回答する（answer_body必須、空不可・8000字以内）。1問1答で、
-      open以外への再回答は拒否（訂正はadd_askで新規post）。一覧して1件ずつ答える
-      定型作業は`ask-answer` skillを経由する。返り値: {id, status: "answered",
-      triage_pending, blocked_activities, next_step}
-    - triage: answered かつ未トリアージのaskを振り分ける（verdict必須）。
-      verdict="promote"はdecision/reason/topic_id必須（title 35字以内・tagsは任意）で
-      add_decisionsと同じ検証でdecisionを作り紐付ける。"dismiss"はdismiss_reason必須で
-      実体は作らない。ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。
-      一般化ルールの発効は、メタask（kind="meta"）への人間のpromote裁定を経ること
-      （判例の蓄積だけで自己発効しない）。メタaskのpromoteはrule-placement skillで配置を
-      先に済ませてから呼び、reasonに配置台帳（DB外はパス必須）を残す。
-      返り値: {id, status: "promoted", promoted_decision_id(, next_step)} / {id, status: "dismissed"}
-    - withdraw: 誤って積んだopen askを取り下げる（reason必須）。止めていたactivityの
-      blockを外す（要求元の記録は残る）。同一内容の再postは5分間拒否。similar_asksの
-      一貫した裁定に従って自己裁定する場合もこれを使い、reasonに根拠のask/decisionを書く。
-      返り値: {id, status: "withdrawn"}
-    - unsubscribe: notify_wantedを外し、以後の回答・dismissで通知・hook起床をしない。
-      pull（check_in/get_asks）では引き続き見える。statusを問わず呼べるが、要求元
-      セッションが2件以上のaskは拒否。返り値: {id, notify_wanted: false}
+    - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
+      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する
+    - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
+      ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。一般化ルールの発効は
+      メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
+      メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
+    - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
+      同一内容の再postは5分間拒否。similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。statusを問わず
+      呼べるが、要求元セッションが2件以上のaskは拒否
+    詳細はdocs/spec/mcp-tools.mdの2.35節。
 
-    失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（対象が当該actionを
-    受け付ける状態でない場合・必須引数欠落を含む）
+    Args:
+        ask_id: 対象ask ID
+        action: "answer"|"triage"|"withdraw"|"unsubscribe"
+        answer_body: answerで必須。回答本文（空不可、8000字以内）
+        verdict: triageで必須。"promote"|"dismiss"
+        decision: promoteで必須。生成するdecisionの内容
+        reason: promoteではdecisionの理由（必須）。withdrawでは取り下げ理由（必須。自己裁定なら根拠のask/decision）
+        title: promote時のdecisionの見出し（35字以内）
+        tags: promote時のdecisionのタグ
+        topic_id: promoteで必須。decisionを紐付けるトピックID
+        dismiss_reason: dismissで必須。見送り理由
+
+    Returns:
+        answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
+        triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
+        withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
     """
-    given = {
-        "answer_body": answer_body,
-        "verdict": verdict,
-        "decision": decision,
-        "reason": reason,
-        "title": title,
-        "tags": tags,
-        "topic_id": topic_id,
-        "dismiss_reason": dismiss_reason,
-    }
+    given = {name: value for name, value in locals().items() if name not in ("ask_id", "action")}
     if action not in _RESOLVE_ASK_ARGS:
         return _resolve_ask_error(
             f"Invalid action: {action!r}. Must be one of {', '.join(_RESOLVE_ASK_ARGS)}"
@@ -2439,21 +2453,6 @@ def resolve_ask(
             return _resolve_ask_error("reason is required for action='withdraw'")
         return ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
     return ask_service.unsubscribe_ask(ask_id)
-
-
-# resolve_askのactionごとに受け付ける引数（ask_id/action以外）。
-_RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
-    "answer": frozenset({"answer_body"}),
-    "triage": frozenset(
-        {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
-    ),
-    "withdraw": frozenset({"reason"}),
-    "unsubscribe": frozenset(),
-}
-
-
-def _resolve_ask_error(message: str) -> dict:
-    return {"error": {"code": "VALIDATION_ERROR", "message": message}}
 
 
 # asks ダッシュボード向けHTTP API（MCPプロトコル外の薄いラッパー）。

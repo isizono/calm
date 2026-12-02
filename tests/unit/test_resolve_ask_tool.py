@@ -4,6 +4,7 @@
 actionの必須引数の欠落がVALIDATION_ERRORになることを検証する。ask_service自体の
 ロジックはtests/unit/test_ask_service.pyが担う。
 """
+import inspect
 from unittest.mock import MagicMock
 
 import pytest
@@ -42,6 +43,22 @@ def test_triage_passes_verdict_and_decision_fields(monkeypatch):
     kwargs = stub.call_args.kwargs
     assert (kwargs["decision"], kwargs["reason"], kwargs["title"]) == ("d", "r", "t")
     assert (kwargs["tags"], kwargs["topic_id"]) == (["x"], 9)
+
+
+def test_triage_dismiss_passes_dismiss_reason(monkeypatch):
+    stub = _stub(monkeypatch, "triage_ask")
+    main_module.resolve_ask(3, "triage", verdict="dismiss", dismiss_reason="前提が変わった")
+    assert stub.call_args.args == (3, "dismiss")
+    assert stub.call_args.kwargs["dismiss_reason"] == "前提が変わった"
+
+
+def test_action_arg_table_covers_exactly_the_signature():
+    """actionごとの許可引数表(_RESOLVE_ASK_ARGS)の和集合がシグネチャの引数と一致すること。
+
+    表から漏れた引数はどのactionでも「他actionの引数」として拒否され、表にだけある名前は
+    検査されないため、両者のずれを導出型で検出する。"""
+    params = set(inspect.signature(main_module.resolve_ask).parameters) - {"ask_id", "action"}
+    assert set().union(*main_module._RESOLVE_ASK_ARGS.values()) == params
 
 
 def test_withdraw_delegates_reason(monkeypatch):
