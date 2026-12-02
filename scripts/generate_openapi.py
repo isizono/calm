@@ -42,6 +42,7 @@ TOOL_TAGS: dict[str, str] = {
     "get_activities": "activity",
     "update_activity": "activity",
     "get_overview": "activity",
+    "find_answers": "search",
     "add_material": "material",
     "get_material": "material",
     "update_material": "material",

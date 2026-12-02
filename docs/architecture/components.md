@@ -124,7 +124,7 @@ graph TB
 | `ask_service` | asks（判断委譲。open→answered→promoted/dismissed、open→withdrawnの状態遷移） |
 | `goal_service` | goals / goal_conditions / goal_activities（activityの終了条件） |
 | `overview_service` | 4節の窓を集計する読み取り専用サービス（activities / asks横断） |
-| `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask）に、待ち始めより後の別の記録を語で突き合わせる（読み取り専用） |
+| `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し
 

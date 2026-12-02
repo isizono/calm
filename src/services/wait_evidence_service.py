@@ -11,8 +11,8 @@
    カタカナ・漢字の連なりと英数字の語（索引がtrigramなので3字未満は引けない）。
    同義語表の語は1つの概念にまとめ、どの書き方の記録も同じ語として引く
    （条件は「サスペンド」、後の記録は「スリープ」と書いていた）
-2. 全記録の20%を超える記録に出る語は捨てる。5%（最低20件）を超える語は「ありふれた語」
-   として数には入れるが、それだけでは足りない
+2. 全記録の20%（最低50件）を超える記録に出る語は捨てる。5%（最低20件）を超える語は
+   「ありふれた語」として数には入れるが、それだけでは足りない
 3. 次をすべて満たす記録を、合った語の珍しさ（IDF）の合計の大きい順に最大5件返す
    - 待ち始めから6時間より後に作られた
    - 同じスレッドに属さない
@@ -50,6 +50,8 @@ _COMMON_RATIO = 0.05
 # 記録が少ないうちは5%がすぐ数件になり、ほとんどの語が「ありふれた語」になってしまうため下限を置く
 _COMMON_MIN = 20
 _STOP_RATIO = 0.20
+# 記録が少ないうちは20%が数件になり、どの語も捨てられて照合が働かなくなるため下限を置く
+_STOP_MIN = 50
 _MAX_KEYWORDS = 16
 _RESTATE_RATIO = 0.8
 _RESTATE_MIN = 3
@@ -77,12 +79,14 @@ _SYNONYM_OF = {form.lower(): group[0] for group in _SYNONYMS for form in group}
 # 証拠ではなく状況報告とみなす。
 _WAITING = re.compile(r"待ち|未確認|未検証|未実施|未回答|未完|残り|まだ|保留|返答")
 
+# 種別 -> (テーブル, 取り消しの列があるか, 本文の式, 新しさの時刻の式)。活動・資材は後から
+# 書き足されるので、新しさは最終更新で見る。
 _ENTITY_TABLES = {
-    "log": ("discussion_logs", True, "content"),
-    "decision": ("decisions", True, "decision || char(10) || reason"),
-    "material": ("materials", True, "content"),
-    "activity": ("activities", False, "description"),
-    "topic": ("discussion_topics", False, "description"),
+    "log": ("discussion_logs", True, "content", "created_at"),
+    "decision": ("decisions", True, "decision || char(10) || reason", "created_at"),
+    "material": ("materials", True, "content", "updated_at"),
+    "activity": ("activities", False, "description", "updated_at"),
+    "topic": ("discussion_topics", False, "description", "created_at"),
 }
 
 
@@ -160,7 +164,7 @@ class _Index:
         return self._hits[concept]
 
     def is_stop(self, concept: str) -> bool:
-        return len(self.hits(concept)) > self.total * _STOP_RATIO
+        return len(self.hits(concept)) > max(self.total * _STOP_RATIO, _STOP_MIN)
 
     def is_common(self, concept: str) -> bool:
         return len(self.hits(concept)) > max(self.total * _COMMON_RATIO, _COMMON_MIN)
@@ -221,25 +225,25 @@ def _thread(conn: sqlite3.Connection, activity_ids: Iterable[int]) -> set[tuple[
     return seen
 
 
-def _live(conn: sqlite3.Connection, keys: Iterable[tuple[str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
-    """取り消されていない記録の (題名, 本文)。取り消し済み・消えた記録は含めない。"""
-    found: dict[tuple[str, int], tuple[str, str]] = {}
+def _live(conn: sqlite3.Connection, keys: Iterable[tuple[str, int]]) -> dict[tuple[str, int], tuple[str, str, str]]:
+    """取り消されていない記録の (題名, 本文, 新しさの時刻)。取り消し済み・消えた記録は含めない。"""
+    found: dict[tuple[str, int], tuple[str, str, str]] = {}
     by_type: dict[str, list[int]] = {}
     for type_, id_ in keys:
         by_type.setdefault(type_, []).append(id_)
     for type_, ids in by_type.items():
         if type_ not in _ENTITY_TABLES:
             continue
-        table, retractable, body_expr = _ENTITY_TABLES[type_]
+        table, retractable, body_expr, ts_expr = _ENTITY_TABLES[type_]
         title_expr = "COALESCE(title, decision)" if type_ == "decision" else "title"
         placeholders = ",".join("?" * len(ids))
         where = " AND retracted_at IS NULL" if retractable else ""
         for row in conn.execute(
-            f"SELECT id, {title_expr} AS title, {body_expr} AS body FROM {table} "
+            f"SELECT id, {title_expr} AS title, {body_expr} AS body, {ts_expr} AS ts FROM {table} "
             f"WHERE id IN ({placeholders}){where}",
             ids,
         ):
-            found[(type_, row["id"])] = (row["title"] or "", row["body"] or "")
+            found[(type_, row["id"])] = (row["title"] or "", row["body"] or "", row["ts"] or "")
     return found
 
 
@@ -272,12 +276,17 @@ def _plan(index: _Index, item: WaitItem) -> _Plan:
     return _Plan(own=own, subject=[c for c in subject if c in keep], rare=rare & set(keep), all_concepts=keep)
 
 
-def _restates_the_wait(plan: _Plan, matched: list[str], text: str) -> bool:
-    """項目の文の語の8割以上を含み、待ちを表す語も含む記録（待ちの状況報告）か。"""
-    if len(plan.own) < _RESTATE_MIN:
+def _restates_the_wait(index: _Index, plan: _Plan, matched: list[str], text: str) -> bool:
+    """項目の文の語の8割以上を含み、待ちを表す語も含む記録（待ちの状況報告）か。
+
+    割合の分母には、どの記録にも出ない語を入れない（質問の「大丈夫」のような語が分母に入ると、
+    待ちを言い直した報告でも8割に届かなくなる）。
+    """
+    present = [c for c in plan.own if index.hits(c)]
+    if len(present) < _RESTATE_MIN:
         return False
-    own_matched = sum(c in matched for c in plan.own)
-    needed = max(_RESTATE_MIN, math.ceil(len(plan.own) * _RESTATE_RATIO))
+    own_matched = sum(c in matched for c in present)
+    needed = max(_RESTATE_MIN, math.ceil(len(present) * _RESTATE_RATIO))
     return own_matched >= needed and bool(_WAITING.search(text))
 
 
@@ -321,8 +330,8 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
         thread = _thread(conn, item.thread_activity_ids)
         live = _live(conn, (r for r in candidates if r not in thread))
         kept = {
-            r: candidates[r] for r, (title, text) in live.items()
-            if not _restates_the_wait(plan, candidates[r], title + "\n" + text)
+            r: candidates[r] for r, (title, text, _ts) in live.items()
+            if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
         }
         score = {r: sum(index.idf(c) for c in cs) for r, cs in kept.items()}
         # 新しい順に並べてから、珍しさの合計の大きい順に安定ソートする（同点は新しい記録が先）
@@ -411,6 +420,120 @@ def ask_items(conn: sqlite3.Connection, ask_ids: list[int]) -> list[WaitItem]:
     return items
 
 
+# 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
+# この種の活動は status=pending で作られていた（in_progressだけを見ると取りこぼす）。
+_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|回答待ち|承認待ち|保留)\]")
+_WAITING_DESCRIPTION = re.compile(
+    r"未合意|承認待ち|回答待ち|返答待ち|返事待ち|確認待ち|聞いたが(?:まだ)?(?:未回答|返事|返答)|"
+    r"ブロッカー: ?ユーザー|ユーザーの(?:承認|返事|返答|回答)待ち"
+)
+_ACTIVITY_TEXT_MAX = 600
+_WAITING_STATUSES = ("pending", "in_progress")
+
+
+def is_waiting_activity(title: str, description: str) -> bool:
+    """人の返事で止まっている活動か（題名の印か、説明の言い回しで判断する）。"""
+    return bool(_WAITING_TITLE.match(title) or _WAITING_DESCRIPTION.search(description or ""))
+
+
+def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
+    """人の返事で止まっている活動を待ち項目にする。それ以外の活動とcompleted等は含めない。
+
+    待ち始めは活動の作成時刻。最終更新はcheck_inや状態の変更のたびに今へ進むので、
+    check_inした瞬間に後の記録が見えなくなる。語は題名と説明の先頭から取る（説明は長く、
+    全文から取ると語が多すぎる）。同じスレッドは活動自身とその親から数える。
+    """
+    if not activity_ids:
+        return []
+    placeholders = ",".join("?" * len(activity_ids))
+    rows = conn.execute(
+        f"""
+        SELECT id, title, description, created_at FROM activities
+        WHERE id IN ({placeholders}) AND status IN {_WAITING_STATUSES!r}
+        """,
+        activity_ids,
+    ).fetchall()
+    return [
+        WaitItem(
+            key=("activity", row["id"]),
+            text=row["title"] + "\n" + (row["description"] or "")[:_ACTIVITY_TEXT_MAX],
+            context="",
+            since=row["created_at"],
+            thread_activity_ids=(row["id"],),
+        )
+        for row in rows
+        if is_waiting_activity(row["title"], row["description"])
+    ]
+
+
+def later_records_for_activities(conn: sqlite3.Connection, activity_ids: list[int]) -> dict[int, list[dict]]:
+    found = find_later_records(conn, activity_items(conn, activity_ids))
+    return {key[1]: records for key, records in found.items()}
+
+
+ANSWER_HINT = (
+    "answer_candidatesは、質問と同じ語を含む記録を新しい順に並べたもの。"
+    "読んで答えが分かれば、ユーザーに聞かずに進める"
+)
+_ANSWER_TYPES = ("decision", "material", "log", "activity")
+_EXCERPT_CHARS = 160
+
+
+def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS) -> dict:
+    """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に返す。
+
+    照合の規則は待ち項目と同じ（同義語・捨てる語・ありふれた語・待ちの状況報告の除外）。
+    待ち始めもスレッドも無いので、時期と結び付きでは絞らない。質問から使える語が1つしか
+    なければ1語の一致でよい（「GPU」だけの質問もある）。
+
+    Returns:
+        {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
+        excerpt}]}。見つからなければ records は空。
+    """
+    index = _Index(conn)
+    item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
+    plan = _plan(index, item)
+    result: dict = {"concepts": plan.own, "records": []}
+    if index.total == 0 or not plan.own or not plan.rare:
+        return result
+    needed = min(_MIN_MATCHED, len(plan.own))
+    matched: dict[tuple[str, int], list[str]] = {}
+    for concept in plan.own:
+        for record in index.hits(concept):
+            if record[0] in _ANSWER_TYPES:
+                matched.setdefault(record, []).append(concept)
+    candidates = {r: cs for r, cs in matched.items() if len(cs) >= needed and plan.rare.intersection(cs)}
+    live = _live(conn, candidates)
+    kept = {
+        r: (title, text, ts) for r, (title, text, ts) in live.items()
+        if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
+    }
+    ranked = sorted(kept, key=lambda r: (kept[r][2], r), reverse=True)
+    for r in ranked[:limit]:
+        title, text, ts = kept[r]
+        result["records"].append({
+            "type": r[0],
+            "id_raw": r[1],
+            "title": _short(title),
+            "updated_at": ts,
+            "matched": candidates[r],
+            "excerpt": _excerpt(text, candidates[r]),
+        })
+    return result
+
+
+def _excerpt(text: str, concepts: list[str]) -> str:
+    """最初に合った語のあたりを切り出す。"""
+    flat = " ".join(text.split())
+    lowered = flat.lower()
+    positions = [
+        lowered.find(form.lower()) for c in concepts for form in _forms(c) if form.lower() in lowered
+    ]
+    start = max(0, min(positions) - 40) if positions else 0
+    piece = flat[start:start + _EXCERPT_CHARS]
+    return ("…" if start else "") + piece + ("…" if start + _EXCERPT_CHARS < len(flat) else "")
+
+
 def later_records_for_conditions(conn: sqlite3.Connection, condition_ids: list[int]) -> dict[int, list[dict]]:
     found = find_later_records(conn, condition_items(conn, condition_ids))
     return {key[1]: records for key, records in found.items()}
@@ -427,7 +550,8 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 
 
 def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
-    """openのaskと、未判定goalの人担当のopen条件を全部突き合わせ、後の記録がある項目を返す。
+    """openのask、未判定goalの人担当のopen条件、人の返事で止まっている活動を全部突き合わせ、
+    後の記録がある項目を返す。
 
     定期の点検（audit_workflowの検出器など）から呼ぶ。待ち始めの古い順に
     {type, id_raw, title, since, later_records} を返す。
@@ -441,7 +565,10 @@ def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
             """
         )
     ]
-    items = ask_items(conn, ask_ids) + condition_items(conn, condition_ids)
+    activity_ids = [
+        r[0] for r in conn.execute(f"SELECT id FROM activities WHERE status IN {_WAITING_STATUSES!r}")
+    ]
+    items = ask_items(conn, ask_ids) + condition_items(conn, condition_ids) + activity_items(conn, activity_ids)
     found = find_later_records(conn, items)
     waits = [
         {

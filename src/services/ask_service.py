@@ -293,6 +293,7 @@ def add_ask(
 
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
+        _attach_answer_candidates(conn, result, question)
         return result
     except Exception as e:
         conn.rollback()
@@ -538,6 +539,19 @@ def get_asks(
         return result
     finally:
         conn.close()
+
+
+def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: str) -> None:
+    """起票した問いと同じ語を含む記録（答えになりそうなもの）があれば足す（in-place）。
+
+    人に聞く前に記録で答えが分からないかを、askの経路では起票の応答で自動で確かめる。
+    """
+    from src.services import wait_evidence_service
+
+    records = wait_evidence_service.find_answers(conn, question)["records"]
+    if records:
+        result["answer_candidates"] = records
+        result["answer_candidates_hint"] = wait_evidence_service.ANSWER_HINT
 
 
 def _attach_later_records(conn: sqlite3.Connection, result: dict) -> None:

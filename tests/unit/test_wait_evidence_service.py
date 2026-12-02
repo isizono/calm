@@ -10,7 +10,8 @@ import pytest
 from src.db import get_connection
 from src.services import ask_service, goal_service, overview_service
 from src.services import wait_evidence_service as we
-from src.services.activity_service import add_activity, update_activity
+from src.services.activity_service import add_activity, get_activities, update_activity
+from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
 from src.services.material_service import add_material
@@ -289,7 +290,11 @@ class TestGoal278Regression:
         (item,) = section["goal_human_waiting"]["items"]
         assert item["later_records"][0]["id_raw"] == expected
         assert section["later_records_hint"] == we.HINT
-        assert [(w["type"], w["id_raw"]) for w in waits] == [("goal_condition", case.condition)]
+        # 「[未合意] RCの…」の活動は、それ自体が人の返事で止まっている活動なので、定期の突き合わせにも挙がる
+        assert [(w["type"], w["id_raw"]) for w in waits] == [
+            ("goal_condition", case.condition), ("activity", case.rc_activity),
+        ]
+        assert [r["id_raw"] for r in waits[0]["later_records"]] == [case.rc_activity, case.rc_decision, case.rc_topic]
 
     def test_open_claude_conditions_get_nothing(self, temp_db):
         case = _Goal278()
@@ -381,7 +386,7 @@ class TestMatchingRules:
         assert record["id_raw"] == later
 
     def test_words_in_more_than_a_fifth_of_records_are_ignored(self, temp_db):
-        _filler(30)  # 「ユーザー」は全記録に出る
+        _filler(60)  # 「ユーザー」は全記録に出て、捨てる語の下限（50件）も超える
         _log(_topic("t"), "ユーザーのベンチマーク")
 
         assert self._find(self._wait("ユーザーのベンチマークを見る")) == []
@@ -435,9 +440,23 @@ class TestMatchingRules:
         assert done in ids
         assert partial in ids
 
+    def test_words_that_appear_nowhere_do_not_count_toward_restatement(self, temp_db):
+        """「マウス」がどの記録にも出ないので、分母は6語でなく5語になり、8割は4語。4語でも言い直しになる。"""
+        _filler(30)
+        t = _topic("t")
+        four = _log(t, "ベンチマークとグラフィックとドライバとモニターは未確認")
+        five = _log(t, "ベンチマークとグラフィックとドライバとモニターとケーブルは未確認")
+
+        records = self._find(self._wait("ベンチマークとグラフィックとドライバとモニターとケーブルとマウスを確かめる"))
+
+        ids = [r["id_raw"] for r in records]
+        assert four not in ids
+        assert five not in ids
+
     def test_restatement_needs_most_of_the_items_words(self, temp_db):
         """項目の語6つのうち4つ（8割未満）を含む記録は、待ちの語があっても言い直しではない。"""
         _filler(30)
+        _log(_topic("昔の話"), "マウスを替えた", when=_ago(days=30))  # 6語ともどこかの記録に出るようにする
         t = _topic("t")
         four = _log(t, "ベンチマークとグラフィックとドライバとモニターは未確認")
         five = _log(t, "ベンチマークとグラフィックとドライバとモニターとケーブルは未確認")
@@ -541,3 +560,206 @@ def test_scan_skips_judged_goals_claude_conditions_and_closed_asks(temp_db):
     goal_service.judge_goal(goal_id, "failed", note="取り下げ")
 
     assert we.scan_open_waits(get_connection()) == []
+
+
+class TestWaitingActivities:
+    """人の返事で止まっている活動（実データでは status=pending で作られていた）。"""
+
+    def _waiting(self, status: str = "pending") -> int:
+        activity_id = _activity(
+            "[未合意] workspaceのsudo pacman許可を外す",
+            "workspaceの設定にある `Bash(sudo pacman:*)` の許可を外す。**変更は未合意**（2回聞いたが未回答）。"
+            "理由: Remote Controlのサービスはこのフォルダーで動くので、遠隔のセッションにもこの許可が効く",
+        )
+        if status != "pending":
+            update_activity(activity_id, status=status)
+        _set_created("activity", activity_id, _ago(days=3))
+        return activity_id
+
+    @pytest.mark.parametrize(("title", "description", "waiting"), [
+        ("[未合意] 設定を変える", "", True),
+        ("[確認] 動くか", "", True),
+        ("[作業] 設定を変える", "変更は未合意。2回聞いたが未回答", True),
+        ("[作業] 設定を変える", "ブロッカー: ユーザーの承認", True),
+        ("[作業] 設定を変える", "ユーザーの返事待ち", True),
+        ("[作業] 設定を変える", "設定を変えた", False),
+        ("[作業] 確認の手順を書く", "", False),
+    ])
+    def test_waiting_markers(self, title, description, waiting):
+        assert we.is_waiting_activity(title, description) is waiting
+
+    def test_check_in_does_not_move_the_start_of_the_wait(self, temp_db):
+        """check_inは活動をin_progressにし最終更新を今へ進めるが、後の記録は見え続ける。"""
+        _filler(30)
+        activity_id = self._waiting()
+        later = _log(_topic("設定の作業"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+
+        collect_and_assemble(activity_id)
+        again = collect_and_assemble(activity_id)
+
+        assert [r["id_raw"] for r in again["control"]["later_records"]] == [later]
+
+    def test_later_records_appear_in_get_activities_and_check_in(self, temp_db):
+        _filler(30)
+        activity_id = self._waiting()
+        later = _log(_topic("設定の作業"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+        _log(_topic("昔の話"), "Bash(sudo pacman:*) の許可をworkspaceに足した", when=_ago(days=10))
+
+        listed = {a["id_raw"]: a for a in get_activities(status="pending", limit=20)["activities"]}
+        checked = collect_and_assemble(activity_id)
+
+        assert [r["id_raw"] for r in listed[activity_id]["later_records"]] == [later]
+        assert [r["id_raw"] for r in checked["control"]["later_records"]] == [later]
+        assert checked["control"]["later_records_hint"] == we.HINT
+
+    def test_in_progress_counts_and_completed_does_not(self, temp_db):
+        _filler(30)
+        in_progress = self._waiting(status="in_progress")
+        completed = self._waiting(status="completed")
+        _log(_topic("別"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+
+        conn = get_connection()
+        try:
+            found = we.later_records_for_activities(conn, [in_progress, completed])
+        finally:
+            conn.close()
+
+        assert list(found) == [in_progress]
+
+    def test_activities_without_waiting_markers_get_nothing(self, temp_db):
+        _filler(30)
+        plain = _activity("[作業] workspaceのsudo pacman許可を外す", "許可を外す作業")
+        _log(_topic("別"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+
+        conn = get_connection()
+        try:
+            assert we.later_records_for_activities(conn, [plain]) == {}
+        finally:
+            conn.close()
+
+    def test_periodic_scan_includes_waiting_activities(self, temp_db):
+        _filler(30)
+        activity_id = self._waiting()
+        _log(_topic("別"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+
+        conn = get_connection()
+        try:
+            waits = we.scan_open_waits(conn)
+        finally:
+            conn.close()
+
+        assert [(w["type"], w["id_raw"]) for w in waits] == [("activity", activity_id)]
+        assert waits[0]["title"] == "[未合意] workspaceのsudo pacman許可を外す"
+
+
+class TestFindAnswers:
+    """項目に結び付かない自由な質問。実際にあった「Linux機のGPU」の聞き方で作る。"""
+
+    def _gpu_records(self) -> dict:
+        _filler(30)
+        t = _topic("ローカルLLM")
+        return {
+            "old_decision": _decision(t, "GPU購入前にOllamaで実機検証を先行",
+                                      "現有のLinux機(RTX 3060 12GB)で先に試す", when=_ago(days=140)),
+            "inkling": _material("Inkling-2-Mini試走: 速度と/v1/messages(11/24)",
+                                 "作業用Linux機（RTX 3060 12GB / Ryzen 7 5700X / RAM 32GB）。VRAMは約1GBをデスクトップが使う",
+                                 when=_ago(days=8)),
+            "qwen": _material("Qwen3.6-35B-A3B試走: 速度と/v1/messages",
+                              "作業用Linux機（RTX 3060 12GB）。12GBのVRAMで、最大の構成でも約1.1GBの余りを残せる",
+                              when=_ago(hours=5)),
+            "mac": _material("Mac mini状態の読み取り結果", "メモリ16GB、VRAMの概念は無い統合メモリ", when=_ago(hours=4)),
+            "topic": _topic("GPUを買い足すかの判断", "Linux機のGPUとVRAMの話題", when=_ago(hours=3)),
+        }
+
+    def _ask(self, question: str) -> dict:
+        conn = get_connection()
+        try:
+            return we.find_answers(conn, question)
+        finally:
+            conn.close()
+
+    def test_returns_matching_records_newest_first(self, temp_db):
+        r = self._gpu_records()
+
+        result = self._ask("Linux機のGPUのVRAMは何GBだった？")
+
+        assert result["concepts"] == ["Linux", "GPU", "VRAM"]
+        assert [(x["type"], x["id_raw"]) for x in result["records"]] == [
+            ("material", r["qwen"]), ("material", r["inkling"]), ("decision", r["old_decision"]),
+        ]
+        assert "VRAM" in result["records"][0]["excerpt"]
+
+    def test_topics_and_records_without_enough_words_are_left_out(self, temp_db):
+        r = self._gpu_records()
+
+        ids = [(x["type"], x["id_raw"]) for x in self._ask("Linux機のGPUのVRAMは何GBだった？")["records"]]
+
+        assert ("topic", r["topic"]) not in ids
+        assert ("material", r["mac"]) not in ids
+
+    def test_one_usable_word_is_enough_when_the_question_has_only_one(self, temp_db):
+        r = self._gpu_records()
+
+        ids = [x["id_raw"] for x in self._ask("GPUはどうする？")["records"]]
+
+        assert ids == [r["old_decision"]]
+
+    def test_paraphrase_and_status_report_rules_are_shared(self, temp_db):
+        _filler(30)
+        t = _topic("t")
+        answer = _log(t, "Linux機はスリープから普通に戻った。ベンチマークも問題なし", when=_ago(days=1))
+        report = _log(t, "Linux機のサスペンドとベンチマークの確認は、まだユーザーの返事待ち", when=_ago(hours=1))
+
+        ids = [x["id_raw"] for x in self._ask("Linux機のサスペンドとベンチマークは大丈夫だった？")["records"]]
+
+        assert ids == [answer]
+        assert report not in ids
+
+    def test_common_words_alone_are_not_an_answer(self, temp_db):
+        _filler(400)
+        topic_id = _topic("雑多")
+        for i in range(0, 60, 10):
+            add_logs([{"topic_id": topic_id, "title": f"雑記{j}", "content": f"スクリプトを直しサーバーを再起動した{j}"}
+                      for j in range(i, i + 10)])
+        t = _topic("t")
+        with_rare = _log(t, "ベンチマークの前に再起動した")
+        common_only = _log(t, "スクリプトを書いて再起動した")
+
+        ids = [x["id_raw"] for x in self._ask("スクリプトで再起動してベンチマークを取った？")["records"]]
+
+        assert with_rare in ids
+        assert common_only not in ids
+
+    def test_excerpt_starts_near_the_first_match(self, temp_db):
+        _filler(30)
+        _log(_topic("t"), "前置き。" * 60 + "Linux機のGPUはVRAM 12GBだった。")
+
+        (record,) = self._ask("Linux機のGPUのVRAMは？")["records"]
+
+        assert record["excerpt"].startswith("…")
+        assert "VRAM 12GB" in record["excerpt"]
+
+    def test_retracted_records_are_left_out(self, temp_db):
+        r = self._gpu_records()
+        retract("material", [r["qwen"]])
+
+        ids = [x["id_raw"] for x in self._ask("Linux機のGPUのVRAMは何GBだった？")["records"]]
+
+        assert r["qwen"] not in ids
+
+    def test_only_ignored_words_return_nothing(self, temp_db):
+        _filler(60)
+
+        assert self._ask("ユーザーに確認して実行する？") == {"concepts": [], "records": []}
+
+    def test_add_ask_response_carries_the_candidates(self, temp_db):
+        r = self._gpu_records()
+
+        created = ask_service.add_ask(question="Linux機のGPUのVRAMは何GBでしたか", blocks=[_activity("待つ")],
+                                      tags=["domain:test"])
+        nothing = ask_service.add_ask(question="引っ越しの電話はしましたか", blocks=[_activity("待つ2")],
+                                      tags=["domain:test"])
+
+        assert created["answer_candidates"][0]["id_raw"] == r["qwen"]
+        assert created["answer_candidates_hint"] == we.ANSWER_HINT
+        assert "answer_candidates" not in nothing
