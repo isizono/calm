@@ -27,7 +27,7 @@ from typing import TypeGuard, cast
 
 from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
-from src.services import ask_service
+from src.services import ask_service, wait_evidence_service
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
 
@@ -1713,7 +1713,25 @@ def build_goal_block_for_activity(conn: sqlite3.Connection, activity_id: int) ->
     enriched = _enrich_conditions(condition_rows, bound_states)
     next_info = scope_next or _select_next_goal_scope(goal_row, enriched, activity_scoped=True)
     linked_rows = _linked_activity_rows(conn, goal_id)
-    return _assemble_goal_block(conn, goal_row, enriched, next_info, linked_rows, exclude_activity_id=activity_id)
+    block = _assemble_goal_block(conn, goal_row, enriched, next_info, linked_rows, exclude_activity_id=activity_id)
+    # 畳み（_fold_to_budget）の後に足す。条件の一覧が件数表示に畳まれても、後の記録は残す。
+    _attach_later_records(conn, block, enriched)
+    return block
+
+
+def _human_waits(conditions: list[dict]) -> list[int]:
+    return [c["id"] for c in conditions if c["actor"] == "human" and c["state"] == "open"]
+
+
+def _attach_later_records(conn: sqlite3.Connection, block: dict, conditions: list[dict]) -> None:
+    """人担当のopen条件に、待ち始めより後の別の記録があれば、goalブロックに足す（in-place）。"""
+    found = wait_evidence_service.later_records_for_conditions(conn, _human_waits(conditions))
+    if not found:
+        return
+    block["later_records"] = [
+        {"condition_id_raw": cid, "records": found[cid]} for cid in sorted(found)
+    ]
+    block["later_records_hint"] = wait_evidence_service.HINT
 
 
 def build_goal_block_by_goal_id(conn: sqlite3.Connection, goal_id: int) -> dict | None:
@@ -1935,6 +1953,13 @@ def get_goal(
 
         block, label = _goal_core_fields(goal_row, enriched, next_info)
         block["conditions"] = [_full_condition_entry(c) for c in enriched]
+        if goal_row["closed"] == 0:
+            later = wait_evidence_service.later_records_for_conditions(conn, _human_waits(enriched))
+            for entry in block["conditions"]:
+                if entry["id_raw"] in later:
+                    entry["later_records"] = later[entry["id_raw"]]
+            if later:
+                block["later_records_hint"] = wait_evidence_service.HINT
         block["activities"] = _linked_activities_payload(conn, resolved_goal_id)
         _attach_children_attention(conn, block, enriched)
 

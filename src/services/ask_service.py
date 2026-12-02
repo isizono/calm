@@ -522,7 +522,7 @@ def get_asks(
     開いて閉じるだけの薄いラッパー。"""
     conn = get_connection()
     try:
-        return get_asks_with_conn(
+        result = get_asks_with_conn(
             conn,
             status=status,
             blocking_activity_id=blocking_activity_id,
@@ -534,8 +534,25 @@ def get_asks(
             offset=offset,
             include_stats=include_stats,
         )
+        _attach_later_records(conn, result)
+        return result
     finally:
         conn.close()
+
+
+def _attach_later_records(conn: sqlite3.Connection, result: dict) -> None:
+    """openのaskに、初出より後の別の記録があれば足す（in-place）。hookが使う
+    get_asks_with_connには足さない（hookの応答時間を増やさないため）。"""
+    from src.services import wait_evidence_service
+
+    open_ids = [a["id_raw"] for a in result.get("asks", []) if a.get("status") == "open"]
+    found = wait_evidence_service.later_records_for_asks(conn, open_ids)
+    if not found:
+        return
+    for ask in result["asks"]:
+        if ask["id_raw"] in found:
+            ask["later_records"] = found[ask["id_raw"]]
+    result["later_records_hint"] = wait_evidence_service.HINT
 
 
 # ========================================
