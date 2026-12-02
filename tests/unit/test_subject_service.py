@@ -26,7 +26,7 @@ def topic_id(temp_db):
 
 @pytest.fixture
 def decision_id(topic_id):
-    res = add_decisions([{"topic_id": topic_id, "decision": "Linux機は有線", "reason": "r"}])
+    res = add_decisions([{"topic_id": topic_id, "decision": "有線でつなぐ", "reason": "r"}])
     return res["created"][0]["decision_id"]
 
 
@@ -119,7 +119,7 @@ def test_error_rolls_back_whole_call(linux):
 
 
 def test_link_unlink_and_relations_graph_untouched(linux, decision_id, topic_id):
-    mid = add_material(title="Linux機のセットアップ", content="c", tags=TAGS, source="test")["material_id"]
+    mid = add_material(title="セットアップ手順", content="c", tags=TAGS, source="test")["material_id"]
     res = set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}, {"type": "material", "id": mid}])
     assert (res["linked"], res["unlinked"]) == (2, 0)
     assert set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}])["linked"] == 0  # 冪等
@@ -196,4 +196,4 @@ def test_history_marks_retired(linux):
 
 def test_recent_link_title_falls_back_to_body(linux, decision_id):
     set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}])
-    assert get_subject("linux-pc")["recent_links"] == [{"type": "decision", "id": decision_id, "title": "Linux機は有線"}]
+    assert get_subject("linux-pc")["recent_links"] == [{"type": "decision", "id": decision_id, "title": "有線でつなぐ"}]
