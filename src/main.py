@@ -274,6 +274,11 @@ from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa:
 
 mcp.add_middleware(DeltaNotificationMiddleware())
 
+# 記録の本文に出てくる対象（machine/repo等の別名）へ about で自動的につなぐ middleware を登録する
+from src.middleware.subject_link_middleware import SubjectLinkMiddleware  # noqa: E402
+
+mcp.add_middleware(SubjectLinkMiddleware())
+
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
     DestinationCandidateMiddleware,
@@ -864,7 +869,8 @@ def demote_tag_notes(
     | 状態・進行ジャーナル(「〜時点で〜中」等) | 0行。書かない | activity / topic / log |
     | 運用手順 | 1行ポインタ | docs配下、または資材 |
     | 歴史記録 | 1行ポインタ、または0行 | 資材 |
-    | 環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
+    | 特定の機械・repoの事実(IP・入っている道具等) | 0行 | set_subjectのfacts(check_inに出る) |
+    | その他の環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
     既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
     1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。

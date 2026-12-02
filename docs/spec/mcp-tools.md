@@ -60,7 +60,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 **返り値**: `{tag, material_id, material_title, material_created, demoted_sections, pointers_added, notes_length: {before, after, ceiling, over_budget}, citations_converted}`。`notes_length.over_budget` は縮小後もなお天井を超えているかを示す（ラチェット則により、超えている間は縮む更新以外のあらゆる追記が拒否され続ける）。`citations_converted` は退避先資材の本文中で生ID参照が `{{cite:...}}` へ自動変換された件数。
 
-**tag notes 記述規約**: notesに全文で置いてよいのは行動を変える取扱注意（教訓・落とし穴、環境知識）のみで、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行（書くこと自体を禁止）とする。規約全文はツールdocstring（`demote_tag_notes`）が正典。
+**tag notes 記述規約**: notesに全文で置いてよいのは行動を変える取扱注意（教訓・落とし穴、環境知識）のみで（特定の機械・repoの事実は `set_subject` の facts に置く）、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行（書くこと自体を禁止）とする。規約全文はツールdocstring（`demote_tag_notes`）が正典。
 
 ### 2.18 check_in
 

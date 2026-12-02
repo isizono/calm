@@ -10,7 +10,7 @@ anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
     control: goal, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
-    env:     tag_notes, hints, coverage, session, flow_guide
+    env:     tag_notes, subjects, hints, coverage, session, flow_guide
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from src.services import (
     hint_service,
     response_budget,
     session_ledger_service,
+    subject_service,
 )
 from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
@@ -275,11 +276,14 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     total_logs = (1 if latest_log else 0) + len(logs_catalog_full)
 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
+    # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
+    subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
 
     return {
         "activity": activity,
         "tags": tags,
         "tag_notes": tag_notes,
+        "subjects": subjects,
         "related_topics": related_topics,
         "related_activities": related_activities[:RELATED_ACTIVITIES_MAX],
         "dependencies": dependencies,
@@ -457,6 +461,7 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         env = _drop_empty(
             {
                 "tag_notes": static["tag_notes"],
+                "subjects": static["subjects"],
                 "hints": immediate_hints[:HINTS_MAX],
                 "coverage": static["coverage"],
                 "session": session_block,

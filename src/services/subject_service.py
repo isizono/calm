@@ -13,6 +13,7 @@ about 行と related 行が混ざるため）。
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from src.db import get_connection
@@ -405,3 +406,116 @@ def get_subject(subject: str | int | None = None, kind: str | None = None, histo
         return result
     finally:
         conn.close()
+
+
+# 自動リンクで本文を読む列（記録の種別ごと）
+_TEXT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "activity": ("title", "description"),
+    "decision": ("title", "decision", "reason"),
+    "log": ("title", "content"),
+    "material": ("title", "content"),
+}
+_ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
+
+
+def _mentions(text: str, alias: str) -> bool:
+    """本文が別名に触れているか。英数字の別名は単語の途中での一致を除く（"calm" と "calmly" 等）。"""
+    low, needle = text.lower(), alias.lower()
+    start = 0
+    while (pos := low.find(needle, start)) >= 0:
+        end = pos + len(needle)
+        before = low[pos - 1] if pos > 0 else ""
+        after = low[end] if end < len(low) else ""
+        cut_before = bool(_ASCII_WORD.match(needle[0])) and bool(before and _ASCII_WORD.match(before))
+        cut_after = bool(_ASCII_WORD.match(needle[-1])) and bool(after and _ASCII_WORD.match(after))
+        if not (cut_before or cut_after):
+            return True
+        start = pos + 1
+    return False
+
+
+def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]]) -> list[dict]:
+    """新しく書かれた記録の本文に、自動リンク対象の別名が出ていれば about でつなぐ。
+
+    auto_link=1 の別名（3文字以上）だけを使う。handle は使わない（"oops" のような
+    handle は普通の語と区別できないため。本文で拾いたい名前は別名として登録する）。
+    Returns: 新しく張ったつながり [{type, id, subject}]。
+    """
+    aliases = conn.execute(
+        "SELECT a.alias, s.id AS subject_id, s.handle FROM subject_aliases a "
+        "JOIN subjects s ON s.id = a.subject_id WHERE a.auto_link = 1"
+    ).fetchall()
+    if not aliases:
+        return []
+    linked = []
+    for etype, eid in records:
+        cols = _TEXT_COLUMNS.get(etype)
+        if cols is None:
+            continue
+        table, _ = LINKABLE_TYPES[etype]
+        row = conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE id = ?", (eid,)).fetchone()
+        if row is None:
+            continue
+        text = "\n".join(str(v) for v in row if v)
+        done: set[int] = set()
+        for a in aliases:
+            if a["subject_id"] in done or not _mentions(text, a["alias"]):
+                continue
+            done.add(a["subject_id"])
+            if link_with_conn(conn, a["subject_id"], etype, eid):
+                linked.append({"type": etype, "id": eid, "subject": a["handle"]})
+    return linked
+
+
+def autolink(records: list[tuple[str, int]]) -> list[dict]:
+    conn = get_connection(load_vec=False)
+    try:
+        linked = autolink_with_conn(conn, records)
+        conn.commit()
+        return linked
+    finally:
+        conn.close()
+
+
+# check_in で出す対象の上限と、確認からこの日数を過ぎた事実に付ける注意
+CHECKIN_SUBJECTS_MAX = 5
+CHECKIN_FACTS_MAX = 8
+STALE_FACT_DAYS = 30
+
+
+def subjects_for_activity_with_conn(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
+    """activity に関わる対象と、その現行の事実を返す（check_in 用）。
+
+    関わる対象 = activity と about でつながった対象 ＋ activity のタグに tag_id が
+    一致する対象（例: domain:calm の作業なら repo calm）。
+    """
+    rows = conn.execute(
+        "SELECT s.id, s.handle, s.kind, s.name, s.anchor FROM subjects s WHERE s.id IN ("
+        "  SELECT target_id FROM relations WHERE source_type = 'activity' AND source_id = ? "
+        "    AND target_type = 'subject' AND relation_type = 'about' "
+        "  UNION SELECT s2.id FROM subjects s2 JOIN activity_tags at ON at.tag_id = s2.tag_id "
+        "    WHERE at.activity_id = ?"
+        ") ORDER BY s.kind, s.handle LIMIT ?",
+        (activity_id, activity_id, CHECKIN_SUBJECTS_MAX),
+    ).fetchall()
+    facts = _current_facts_with_conn(conn, [r["id"] for r in rows])
+    out = []
+    for r in rows:
+        item: dict = {"handle": r["handle"], "kind": r["kind"], "name": r["name"]}
+        if r["anchor"]:
+            item["anchor"] = r["anchor"]
+        shown = []
+        for f in facts[r["id"]][:CHECKIN_FACTS_MAX]:
+            fact = {"key": f["key"], "value": f["value"], "age_days": f["age_days"]}
+            if f["age_days"] is not None and f["age_days"] > STALE_FACT_DAYS:
+                fact["check"] = "古い。使う前に確かめる"
+            if f.get("source_retracted"):
+                fact["check"] = "出典が取り下げ済み"
+            shown.append(fact)
+        if shown:
+            item["facts"] = shown
+        more = len(facts[r["id"]]) - len(shown)
+        if more > 0:
+            item["more_facts"] = more
+        out.append(item)
+    return out
