@@ -91,22 +91,39 @@ def _filler(n: int) -> None:
                   for j in range(i, min(i + 10, n))])
 
 
-class _SuspendCase:
-    """goal「Linux機のスリープ復帰不具合」の人の条件が開いたまま、別の話題で機械が使われた状況。"""
+# 本番の文（2026-12-02に本番DBのコピーで試した記録より）。IPアドレスなどは除いた。
+_GOAL_STATEMENT = "Linux機のスリープ復帰不具合の原因が特定され、対処が適用・検証済みでWallpaper Engineが消えている"
+_CONDITION_902 = "ユーザーが朝用スクリプトを実行・再起動し、サスペンド復帰でWi-Fiと再起動が正常に動くことを確かめた"
+
+
+def _prod_like_filler() -> None:
+    """本番に近い語の頻度を作る。「ユーザー」は全記録の2割超（捨てる語）、「スクリプト」
+    「再起動」は5〜20%（ありふれた語）。本番ではこの3語がありふれた語として扱われ、条件902の
+    文から使える語は「サスペンド」「Wi-Fi」だけになっていた。"""
+    topic_id = _topic("雑多な作業")
+    for i in range(0, 300, 10):
+        items = []
+        for j in range(i, i + 10):
+            extra = "スクリプトを直した。" if j % 10 == 0 else ("サーバーを再起動した。" if j % 10 == 1 else "")
+            items.append({"topic_id": topic_id, "title": f"雑記{j}", "content": f"ユーザーの依頼で作業{j}をした。{extra}"})
+        add_logs(items)
+
+
+class _Goal278:
+    """goal 278（Linux機のスリープ復帰不具合）の条件902が開いたまま、別の話題で機械が使われた状況。"""
 
     def __init__(self):
-        _filler(60)
+        _prod_like_filler()
         thread_topic = _topic("Linux機のスリープ復帰不具合", when=_ago(days=10))
         self.activity = _activity("[デバッグ] Linux機のスリープ復帰不具合と掃除", topic_id=thread_topic, when=_ago(days=10))
         goal_service.set_goal(self.activity, {"new": {
             "handle": "linux-box-sleep-bugs",
-            "statement": "Linux機のスリープ復帰不具合の原因が特定され、対処が適用・検証済みでWallpaper Engineが消えている",
+            "statement": _GOAL_STATEMENT,
             "conditions": [
-                {"statement": "症状ごとにログを引用した原因の推定をまとめた", "actor": "claude",
+                {"statement": "症状ごとにログ行を引用した原因の推定と対処案をmaterialにまとめた", "actor": "claude",
                  "state": "satisfied"},
                 {"statement": "Claudeが再起動とサスペンドの手順を朝用スクリプトにした", "actor": "claude"},
-                {"statement": "ユーザーが朝用スクリプトを実行・再起動し、サスペンド復帰でWi-Fiと再起動が正常に動くことを確かめた",
-                 "actor": "human"},
+                {"statement": _CONDITION_902, "actor": "human"},
             ],
         }})
         conn = get_connection()
@@ -122,114 +139,174 @@ class _SuspendCase:
         finally:
             conn.close()
         _execute("UPDATE goal_conditions SET updated_at = ? WHERE goal_id = ?", (_ago(days=9), self.goal_id))
-        # 同じスレッド: 依頼そのものを書いた報告と、同じ話題のログ。どちらも語は最もよく合う
+
+        # 同じスレッド: 依頼そのものを書いた報告（活動に関連付け済み）と、2段目の資材、話題のログ
         self.report = _material(
-            "朝の報告: Linux機の不具合", "朝用スクリプトを実行し、再起動のあとサスペンド復帰とWi-Fiを確かめてほしい",
+            "朝の報告: Linux機の不具合とInkling試走(11/24)",
+            "朝にユーザーがやること: morning-fix.sh を読んで sudo で適用 → 再起動 → サスペンドを1回だけ → Wi-Fiを確かめる",
             related_activity=self.activity, when=_ago(days=9, hours=-2))
-        self.thread_log = _log(thread_topic, "Linux機の再起動とサスペンドの確認待ち", when=_ago(days=8))
-        self.second_hop = _material("スリープ抑止の迂回", "Linux機の再起動とサスペンドを抑止した経緯", when=_ago(days=8))
+        self.second_hop = _material("Linux機のスリープ抑止: inhibit拒否と迂回(11/24)",
+                                    "Linux機の自動サスペンドを止め、12時間で切れるスリープ抑止を入れた", when=_ago(days=8))
         add_relation("material", self.report, [{"type": "material", "ids": [self.second_hop]}])
+        self.thread_log = _log(thread_topic, "Linux機の再起動とサスペンドの確認待ち", when=_ago(days=8))
+        # 関連する活動が属する話題のログ（話題が2段目、ログは3段目）
         sibling_topic = _topic("Wi-Fiの切れ方", when=_ago(days=10))
-        sibling = _activity("[調査] Wi-Fiの切れ方", topic_id=sibling_topic, when=_ago(days=10))
+        sibling = _activity("[調査] Linux機のWi-Fiの切れ方", topic_id=sibling_topic, when=_ago(days=10))
         add_relation("activity", self.activity, [{"type": "activity", "ids": [sibling]}])
-        self.sibling_topic_log = _log(sibling_topic, "再起動とサスペンドのあとWi-Fiが切れる", when=_ago(days=7))
-        # 親（orch）の話題に、待ちを作った直後の完了報告がある。項目の活動とはrelationsで遠いが、
-        # 親の活動はgoalの条件で項目の活動を束ねている
-        parent_topic = _topic("Linux機の不具合潰しのまとめ", when=_ago(days=10))
-        parent = _activity("[統合] Linux機の不具合潰し", topic_id=parent_topic, when=_ago(days=10))
+        self.sibling_topic_log = _log(sibling_topic, "Linux機は再起動とサスペンドのあとWi-Fiが切れる", when=_ago(days=7))
+        # 別の話題だが、待ちを作った直後（同じ作業の流れ）に書いた手順
+        self.same_session = _log(_topic("同じ夜の別メモ"), "Linux機の再起動とサスペンドの手順を書いた",
+                                 when=_ago(days=9, hours=-2))
+        # 親（orch）の話題: 待ちを作った直後の完了報告。項目の活動とrelationsで遠い
+        parent_topic = _topic("Linux機の不具合潰しとInkling試走", when=_ago(days=10))
+        parent = _activity("[統合] Linux機の不具合潰しとInkling試走", topic_id=parent_topic, when=_ago(days=10))
         goal_service.set_goal(parent, {"new": {"handle": "parent-orch", "statement": "子が終わる", "conditions": [
             {"statement": "子が終わった", "actor": "claude", "bound": {"type": "activity", "id": self.activity}},
         ]}})
-        self.parent_log = _log(parent_topic, "子の完了報告。残りは人の条件（朝用スクリプトの実行・再起動・サスペンドの再試験）",
-                               when=_ago(days=8))
-        # 別の話題だが、待ちを作った直後（同じ作業の流れ）の記録
-        self.same_session = _log(_topic("同じ夜の別メモ"), "Linux機の再起動とサスペンドの手順を書いた",
-                                 when=_ago(days=9, hours=-2))
-        # 待ち始めより前の記録
-        self.before = _decision(_topic("昔の話"), "Linux機を再起動してスリープを試した", "前の週の記録", when=_ago(days=20))
-        # 別のスレッドの後の記録（これが解消の証拠）
-        rc_topic = _topic(
-            "Linux機のRemote Control常駐",
-            "Linux機にremote-controlをsystemdのユーザーサービスで常駐させた。01:30のPC再起動で止まり、起動し直した",
+        self.parent_log = _log(
+            parent_topic,
+            "子「[デバッグ] Linux機のスリープ復帰不具合と掃除」のclaude条件3件をsatisfiedにした。"
+            "残りは人の条件（朝にスクリプト実行・再起動・サスペンド再試験）だけ。修正は未検証",
+            when=_ago(days=8))
+
+        # 余計に出た記録: 親goalの状況報告。relationsが無く、待ち始めから約30時間後
+        self.status_report = _log(
+            _topic("Inkling断らない版とClaude Code接続の経緯"),
+            "ユーザーの「状況報告」に対して現状を確認して返した（2026-11-24）。\n"
+            "- 親goalは3条件中2つが済み（試走の子・努力目標の子はachieved）。残りはデバッグの子で、"
+            "人の条件（朝用スクリプトの実行・再起動・サスペンド再試験）待ち\n"
+            "- Macから対象機へのSSH（読み取りで、sleep.conf.dの有無・sysrq・mem_sleep・suspendログ・"
+            "Wallpaper Engineパッケージ・claude-nosleepの状態を見る予定だった）は接続タイムアウト。"
+            "スリープ中・電源断・再起動でIPが変わった・Wi-Fi断のどれかは判別できない\n"
+            "- ユーザーには、対象機の状態と朝の手順を実施したかを聞いた。返答はまだ",
+            when=_ago(days=7, hours=17))
+        # 本番DBのコピーで試した記録そのもの（次のコピーには入る）。条件の文を引用している
+        self.trial_log = _log(
+            _topic("人間待ちの照合"),
+            f"PR #937を本番DBのコピーで試した。条件902の文は「{_CONDITION_902}」。"
+            "親goalの状況報告は「人の条件（朝用スクリプトの実行・再起動・サスペンド再試験）待ち」と書いていた",
+            when=_ago(hours=2))
+
+        # 期待の記録（別の話題。Linux機をその後使い込んだ）
+        self.rc_topic = _topic(
+            "Linux機のRemote Control常駐とDuet接続",
+            "作業用Linux機（Arch）に `claude remote-control` をsystemdのユーザーサービスで常駐させてclaude.aiに登録し、"
+            "Claude Duetやスマホから操作できるようにする件。2026-12-02 01:25に試行で起動。"
+            "01:30のPC再起動で止まり（自動起動が未登録だった）、01:42に起動し直して自動起動も登録した。",
             when=_ago(hours=20))
-        self.rc_topic = rc_topic
+        self.rc_decision = _decision(
+            self.rc_topic,
+            "Linux機に `claude remote-control` をsystemdのユーザーサービスとして立て、claude.aiに登録する。"
+            "権限モードは auto、名前は linux-pc。ログイン時に自動起動する。",
+            "Claude DuetからLinux機を操作できるようにするため。"
+            "未決: linger（ログイン前からの起動）、スリープの扱い、Duetから見えるかは未確認。",
+            when=_ago(hours=20))
         self.rc_activity = _activity(
             "[未合意] RCのログイン前起動とスリープの扱い",
-            "Linux機のRemote Controlを外から使うなら、再起動後のログイン前起動とスリープの扱いを決める",
-            topic_id=rc_topic, when=_ago(hours=19))
-        # 雑音: 項目の文の語を1つしか含まない
-        self.noise = _decision(_topic("サーバー"), "サーバーの再起動は最新版から行う", "古い版のまま再起動していた",
-                               when=_ago(hours=30))
+            "Linux機のRemote Controlを外出先からも使うかどうかで、次の2つを決める。どちらもユーザーに聞いたが未回答。\n"
+            "1. ログイン前からの起動: 今はgraphical-session.target連動なので、再起動後はログインするまでつながらない見込み。\n"
+            "2. スリープ: スリープ中はつながらない。このPCにはスリープ復帰の不具合の記録がある"
+            "（「[統合] Linux機の不具合潰しとInkling試走」）\n家で使うだけなら、今のままで足りる。",
+            when=_ago(hours=19))
+
+        # 主題（Linux機）を含まない記録: 語は合うが別の機械・別の話
+        self.mac_state = _material("Mac mini状態の読み取り結果（12/2、見張り準備）",
+                                   "pmsetのスリープ設定は無効。Wi-Fiは有線と併用している", when=_ago(hours=10))
+        self.restart_noise = _decision(_topic("サーバー"), "restart_serverはinstallPathの最新版から起動する",
+                                       "古い版のまま再起動していた。スクリプトから再起動するときも同じ", when=_ago(hours=30))
+        # 待ち始めより前の記録
+        self.before = _decision(_topic("昔の話"), "Linux機を再起動してスリープを試した", "前の週の記録", when=_ago(days=20))
 
 
-class TestSuspendCase:
-    def test_get_goal_shows_the_later_records_from_another_thread(self, temp_db):
-        case = _SuspendCase()
+class TestGoal278Regression:
+    """本番DBのコピーで、期待の記録が出ず親の状況報告が出た件（2026-12-02）の回帰テスト。"""
+
+    def _found(self, case) -> list[tuple[str, int]]:
+        conn = get_connection()
+        try:
+            found = we.later_records_for_conditions(conn, [case.condition])
+        finally:
+            conn.close()
+        return [(r["type"], r["id_raw"]) for r in found.get(case.condition, [])]
+
+    def test_the_expected_records_appear_and_nothing_else(self, temp_db):
+        case = _Goal278()
+
+        assert self._found(case) == [
+            ("activity", case.rc_activity), ("decision", case.rc_decision), ("topic", case.rc_topic),
+        ]
+
+    def test_paraphrase_of_the_items_own_word_counts(self, temp_db):
+        """条件は「サスペンド」、期待の記録は「スリープ」と書いている。"""
+        case = _Goal278()
 
         goal = goal_service.get_goal(goal_id=case.goal_id)
 
-        (human,) = [c for c in goal["conditions"] if c["actor"] == "human"]
-        records = human["later_records"]
-        assert [(r["type"], r["id_raw"]) for r in records] == [("activity", case.rc_activity), ("topic", case.rc_topic)]
-        assert records[0]["matched"] == ["再起動", "スリープ", "Linux"]
-        assert goal["later_records_hint"] == we.HINT
-        claude_open = [c for c in goal["conditions"] if c["id_raw"] == case.claude_open]
-        assert claude_open and "later_records" not in claude_open[0]
+        (human,) = [c for c in goal["conditions"] if c["id_raw"] == case.condition]
+        # 同義語は項目側の言い方で示す。並びは項目の文に出てくる順、文脈の語はその後
+        assert human["later_records"][0]["matched"] == ["再起動", "サスペンド", "Linux"]
 
-    def test_own_thread_older_records_and_single_word_matches_are_left_out(self, temp_db):
-        case = _SuspendCase()
+    def test_status_report_of_the_wait_is_not_evidence(self, temp_db):
+        case = _Goal278()
 
-        found = we.later_records_for_conditions(get_connection(), [case.condition])
+        found = self._found(case)
 
-        ids = {(r["type"], r["id_raw"]) for r in found[case.condition]}
-        assert ("material", case.report) not in ids
-        assert ("log", case.thread_log) not in ids
-        assert ("decision", case.before) not in ids
-        assert ("decision", case.noise) not in ids
-        assert ("log", case.parent_log) not in ids
-        assert ("material", case.second_hop) not in ids
-        assert ("log", case.sibling_topic_log) not in ids
-        assert ("log", case.same_session) not in ids
+        assert ("log", case.status_report) not in found
+        assert ("log", case.trial_log) not in found
 
-    def test_check_in_block_keeps_the_records_outside_of_folding(self, temp_db):
-        case = _SuspendCase()
+    def test_own_thread_and_parent_thread_are_left_out(self, temp_db):
+        case = _Goal278()
+
+        found = self._found(case)
+
+        for left_out in [("material", case.report), ("material", case.second_hop), ("log", case.thread_log),
+                         ("log", case.sibling_topic_log), ("log", case.parent_log), ("log", case.same_session),
+                         ("decision", case.before)]:
+            assert left_out not in found
+
+    def test_records_without_the_subject_are_left_out(self, temp_db):
+        case = _Goal278()
+
+        found = self._found(case)
+
+        assert ("material", case.mac_state) not in found
+        assert ("decision", case.restart_noise) not in found
+
+    def test_check_in_overview_and_scan_show_the_same_records(self, temp_db):
+        case = _Goal278()
+        expected = case.rc_activity
 
         conn = get_connection()
         try:
             block = goal_service.build_goal_block_for_activity(conn, case.activity)
+            waits = we.scan_open_waits(conn)
         finally:
             conn.close()
-
-        assert block["later_records"][0]["condition_id_raw"] == case.condition
-        assert block["later_records"][0]["records"][0]["id_raw"] == case.rc_activity
-
-    def test_overview_marks_the_human_wait(self, temp_db):
-        case = _SuspendCase()
-
         section = overview_service.get_overview()["awaiting_human"]
 
+        assert block["later_records"][0]["condition_id_raw"] == case.condition
+        assert block["later_records"][0]["records"][0]["id_raw"] == expected
         (item,) = section["goal_human_waiting"]["items"]
-        assert item["id_raw"] == case.condition
-        assert item["later_records"][0]["id_raw"] == case.rc_activity
+        assert item["later_records"][0]["id_raw"] == expected
         assert section["later_records_hint"] == we.HINT
+        assert [(w["type"], w["id_raw"]) for w in waits] == [("goal_condition", case.condition)]
+
+    def test_open_claude_conditions_get_nothing(self, temp_db):
+        case = _Goal278()
+
+        goal = goal_service.get_goal(goal_id=case.goal_id)
+
+        (claude_open,) = [c for c in goal["conditions"] if c["id_raw"] == case.claude_open]
+        assert "later_records" not in claude_open
 
     def test_nothing_is_shown_once_the_goal_is_judged(self, temp_db):
-        case = _SuspendCase()
+        case = _Goal278()
         goal_service.judge_goal(case.goal_id, "failed", note="別の形で確かめた")
 
         goal = goal_service.get_goal(goal_id=case.goal_id)
 
         assert all("later_records" not in c for c in goal["conditions"])
         assert "later_records_hint" not in goal
-
-    def test_periodic_scan_lists_the_wait(self, temp_db):
-        case = _SuspendCase()
-
-        waits = we.scan_open_waits(get_connection())
-
-        assert [(w["type"], w["id_raw"]) for w in waits] == [("goal_condition", case.condition)]
-        assert waits[0]["title"].startswith("ユーザーが朝用スクリプトを実行")
-        assert waits[0]["later_records"][0]["id_raw"] == case.rc_activity
 
 
 class TestMatchingRules:
@@ -275,18 +352,101 @@ class TestMatchingRules:
 
         assert self._find(self._wait("ベンチマークのグラフィックを見る")) == []
 
-    def test_ranks_by_words_from_the_item_then_by_newness(self, temp_db):
+    def test_ranks_by_rarity_of_matched_words_then_by_newness_up_to_five(self, temp_db):
         _filler(30)
         t = _topic("t")
-        old_strong = _log(t, "ベンチマークとグラフィックとドライバ", when=_ago(days=3))
-        new_weak = _log(t, "ベンチマークとグラフィック", when=_ago(days=1))
-        new_strong = _log(t, "ベンチマークとグラフィックとドライバ", when=_ago(days=2))
-        for i in range(3):
-            _log(t, f"ベンチマークとグラフィック{i}", when=_ago(days=4))
+        strong = _log(t, "ベンチマークとグラフィックとドライバ", when=_ago(days=3))
+        weak = [_log(t, f"ベンチマークとグラフィック{i}", when=_ago(days=4, hours=i)) for i in range(6)]
 
         records = self._find(self._wait("ベンチマークとグラフィックとドライバ"))
 
-        assert [r["id_raw"] for r in records] == [new_strong, old_strong, new_weak]
+        assert [r["id_raw"] for r in records] == [strong, *weak[:4]]
+
+    def test_paraphrases_in_the_synonym_table_match(self, temp_db):
+        _filler(30)
+        later = _log(_topic("t"), "ベンチマークの前にスリープを切った")
+
+        (record,) = self._find(self._wait("ベンチマークのあとサスペンドを試す"))
+
+        assert record["id_raw"] == later
+        assert record["matched"] == ["ベンチマーク", "サスペンド"]
+
+    def test_paraphrases_that_are_not_split_as_words_match(self, temp_db):
+        """「無線LAN」は漢字2字と英字3字に分かれ、語としては取り出せない。"""
+        _filler(30)
+        later = _log(_topic("t"), "ベンチマークのあとWi-Fiが切れた")
+
+        (record,) = self._find(self._wait("無線LANとベンチマークを確かめる"))
+
+        assert record["id_raw"] == later
+
+    def test_words_in_more_than_a_fifth_of_records_are_ignored(self, temp_db):
+        _filler(30)  # 「ユーザー」は全記録に出る
+        _log(_topic("t"), "ユーザーのベンチマーク")
+
+        assert self._find(self._wait("ユーザーのベンチマークを見る")) == []
+
+    def test_common_words_count_but_need_a_rare_one(self, temp_db):
+        _filler(400)  # 「スクリプト」「再起動」が全記録の5〜20%になるよう母数を作る
+        topic_id = _topic("雑多")
+        for i in range(0, 60, 10):
+            add_logs([{"topic_id": topic_id, "title": f"雑記{j}", "content": f"スクリプトを直しサーバーを再起動した{j}"}
+                      for j in range(i, i + 10)])
+        t = _topic("t")
+        with_rare = _log(t, "ベンチマークの前に再起動した")
+        common_only = _log(t, "スクリプトを書いて再起動した")
+
+        records = self._find(self._wait("スクリプトで再起動してベンチマークを取る"))
+
+        assert [r["id_raw"] for r in records] == [with_rare]
+        assert common_only not in [r["id_raw"] for r in records]
+
+    def test_conditions_need_a_subject_word_but_asks_do_not(self, temp_db):
+        _filler(30)
+        t = _topic("t")
+        with_subject = _log(t, "Raspberryでベンチマークとグラフィックを見た")
+        without_subject = _log(t, "Macでベンチマークとグラフィックを見た")
+        condition = we.WaitItem(key=("goal_condition", 1), text="ベンチマークとグラフィックを見る",
+                                context="Raspberryの調子", since=_ago(days=5), thread_activity_ids=(),
+                                require_subject=True)
+        ask = we.WaitItem(key=("ask", 1), text="ベンチマークとグラフィックを見る", context="Raspberryの調子",
+                          since=_ago(days=5), thread_activity_ids=())
+
+        conn = get_connection()
+        try:
+            found = we.find_later_records(conn, [condition, ask])
+        finally:
+            conn.close()
+
+        assert [r["id_raw"] for r in found[("goal_condition", 1)]] == [with_subject]
+        assert {r["id_raw"] for r in found[("ask", 1)]} == {with_subject, without_subject}
+
+    def test_restating_the_wait_while_waiting_is_not_evidence_but_reporting_it_done_is(self, temp_db):
+        _filler(30)
+        t = _topic("t")
+        waiting = _log(t, "ベンチマークとグラフィックとドライバの確認は、まだユーザーの返答待ち")
+        done = _log(t, "ベンチマークとグラフィックとドライバを確かめ、問題なかった")
+        partial = _log(t, "ベンチマークとグラフィックは未確認のまま")
+
+        records = self._find(self._wait("ベンチマークとグラフィックとドライバを確かめる"))
+
+        ids = [r["id_raw"] for r in records]
+        assert waiting not in ids
+        assert done in ids
+        assert partial in ids
+
+    def test_restatement_needs_most_of_the_items_words(self, temp_db):
+        """項目の語6つのうち4つ（8割未満）を含む記録は、待ちの語があっても言い直しではない。"""
+        _filler(30)
+        t = _topic("t")
+        four = _log(t, "ベンチマークとグラフィックとドライバとモニターは未確認")
+        five = _log(t, "ベンチマークとグラフィックとドライバとモニターとケーブルは未確認")
+
+        records = self._find(self._wait("ベンチマークとグラフィックとドライバとモニターとケーブルとマウスを確かめる"))
+
+        ids = [r["id_raw"] for r in records]
+        assert four in ids
+        assert five not in ids
 
     def test_long_titles_are_cut(self, temp_db):
         _filler(30)
