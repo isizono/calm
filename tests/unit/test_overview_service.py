@@ -126,7 +126,8 @@ class TestWorkingSection:
         assert working_ids == {act}
         item = result["working"]["items"][0]
         assert item["is_live"] is False
-        assert item["days_since_touch"] == 0
+        # updated_at（30日前）ではなくheartbeatの側で数えている
+        assert item["hours_since_touch"] == ov.STALLED_AFTER_HOURS - 2
 
     def test_stale_in_progress_not_hot_lands_in_backlog(self, temp_db):
         act = _make_activity(status="in_progress")
@@ -771,6 +772,24 @@ class TestStalledSection:
         result = ov.get_overview(days=7)
 
         assert [i["id_raw"] for i in result["stalled"]["items"]] == [today, old]
+
+    @pytest.mark.parametrize("ended", [True, False])
+    def test_session_ended_by_the_launcher_session_id(self, temp_db, ended):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _days_ago(2))
+        _set_heartbeat_session(act, "bridge-9")
+        _add_session("bridge-9", ended=ended)
+
+        assert ov.get_overview()["stalled"]["items"][0]["session_ended"] is ended
+
+    def test_resumed_conversation_is_ended_only_when_every_session_ended(self, temp_db):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _days_ago(2))
+        _set_heartbeat_session(act, "cli-7")
+        _add_session("bridge-a", cli_session_id="cli-7", ended=True)
+        _add_session("bridge-b", cli_session_id="cli-7", ended=False)
+
+        assert ov.get_overview()["stalled"]["items"][0]["session_ended"] is False
 
     @pytest.mark.parametrize("ended", [True, False])
     def test_session_ended_from_the_session_that_last_touched_it(self, temp_db, ended):

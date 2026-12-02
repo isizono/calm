@@ -7,6 +7,7 @@ dependencies・recomposeナッジ・セッション別名登録・goal配線）�
 再開順序など、tier実装固有の振る舞いを確認する。
 """
 import json
+import sqlite3
 from datetime import date
 
 import pytest
@@ -2117,3 +2118,36 @@ class TestCheckInTouchesHeartbeat:
         at, sid = self._heartbeat(activity_id)
         assert at > "2000-01-01 00:00:00"
         assert sid == "sess-1"
+
+    def test_failed_touch_does_not_stop_check_in(self, activity_id, monkeypatch):
+        class _FailingConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                if sql.startswith("UPDATE activities SET last_heartbeat_at"):
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        original = checkin_tier_service.get_connection
+        monkeypatch.setattr(checkin_tier_service, "get_connection", lambda: _FailingConn(original()))
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert "error" not in result
+        assert result["anchor"]["activity"]["status"] == "in_progress"
+        assert self._heartbeat(activity_id) == (None, None)
+
+    def test_no_heartbeat_when_status_could_not_become_in_progress(self, activity_id, monkeypatch):
+        monkeypatch.setattr(
+            checkin_tier_service.activity_service,
+            "update_activity",
+            lambda *a, **k: {"error": {"code": "DATABASE_ERROR", "message": "boom"}},
+        )
+
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert self._heartbeat(activity_id) == (None, None)

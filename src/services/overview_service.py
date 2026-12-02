@@ -68,8 +68,10 @@ _STALLED_WHERE = f"""
 
 # 最後にheartbeatを打ったセッションが終わっているか。stop hookはCLIの会話識別子を、
 # check_inは起動器の識別子を書くので両方の列で引く。台帳に行が無ければNULL（不明）。
+# 同じ会話を再開すると1つのcli_session_idに複数の行が付くので、一致した行が全部
+# 終わっているときだけ終了済みとする（1行でも生きていれば、作業はまだ続いている）。
 _SESSION_ENDED = """(
-    SELECT MAX(CASE WHEN s.ended_at IS NOT NULL THEN 1 ELSE 0 END)
+    SELECT MIN(CASE WHEN s.ended_at IS NOT NULL THEN 1 ELSE 0 END)
     FROM sessions s
     WHERE a.last_heartbeat_session_id IS NOT NULL
       AND (s.session_id = a.last_heartbeat_session_id
@@ -190,7 +192,7 @@ def _collect_working_with_conn(conn: sqlite3.Connection, *, limit: int, hb_min: 
         SELECT a.id, a.title, a.status,
                {_LAST_TOUCH} AS last_touch_at,
                CASE WHEN {_IS_LIVE} THEN 1 ELSE 0 END AS is_live,
-               CAST(julianday(:now) - julianday({_LAST_TOUCH}) AS INTEGER) AS days_since_touch,
+               CAST((julianday(:now) - julianday({_LAST_TOUCH})) * 24 AS INTEGER) AS hours_since_touch,
                (SELECT COUNT(*) FROM ask_blocks ab
                  JOIN asks k ON k.id = ab.ask_id
                 WHERE ab.activity_id = a.id AND k.status = 'open') AS open_ask_count
