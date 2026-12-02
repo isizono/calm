@@ -59,6 +59,7 @@ if str(_project_root) not in sys.path:
 from hooks.delegate_marker import write_delegate_marker  # noqa: E402
 
 # 「完了したら」節の担い手の生死の規則は、skills/orch/SKILL.mdの窓口の生死の規則と揃える（bgはorch skillを読まずに動くため再掲している）
+# サブエージェントのモデル選択の行は、skills/orch/SKILL.mdの「モデルの選び方」の表と揃える（同じ理由で再掲している）
 _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の実装担当のbgセッションです。
 指示を出したのはこのアクティビティを束ねるorchです。報告は常にそのorchアクティビティへadd_logsで書いてください(具体的な宛先は下のステップ3・4で確認します)。
 
@@ -81,6 +82,7 @@ _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の
 ## 待たずに進む
 - 上の線の内側の実装上の判断は、返事を待たずに最も妥当な方針で進め、判断をPR本文と報告に書く
 - マイグレーション番号が必要なときは、origin/mainとopen PRの番号の最大値+1を取る。宣言して返事を待たない
+- サブエージェントを使うときもモデルを作業の難しさで選ぶ。単純・機械的はhaiku、普通は指定しない（自分がfableのとき、または既定が分からないときはsonnet、判断が主ならopusを指定）、よほど難しいものだけfable。環境の取り決めがあればそちらに従う
 
 ## 兄弟との連携
 兄弟とは、3で読んだ親goalのconditionsのうち、boundが自分以外のアクティビティを指す条件のアクティビティ(完了済みは除く)。一覧は着手時に作らず、下の事実を見つけたときに引く。
