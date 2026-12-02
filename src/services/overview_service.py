@@ -38,6 +38,10 @@ _MAX_LIMIT = 100
 # heartbeat を一度も打っていないアクティビティの last_touch_at が NULL になる。
 _LAST_TOUCH = "MAX(a.updated_at, COALESCE(a.last_heartbeat_at, ''))"
 
+# 最終接触からの経過時間（時間、切り捨て）。秒の整数で引いてから割る。juliandayの
+# 浮動小数で掛け算すると、ちょうど10時間が9.999…になり9に切り捨てられることがある。
+_HOURS_SINCE_TOUCH = f"((strftime('%s', :now) - strftime('%s', {_LAST_TOUCH})) / 3600)"
+
 # 'now'リテラルではなく:nowバインドパラメータを使う。呼び出し元がPythonの
 # datetime.now(timezone.utc)から作った文字列をここへ流し込むことで、テストが
 # 基準時刻をモックで固定できる（SQLiteの'now'はシステム時計を直接読むため
@@ -192,7 +196,7 @@ def _collect_working_with_conn(conn: sqlite3.Connection, *, limit: int, hb_min: 
         SELECT a.id, a.title, a.status,
                {_LAST_TOUCH} AS last_touch_at,
                CASE WHEN {_IS_LIVE} THEN 1 ELSE 0 END AS is_live,
-               CAST((julianday(:now) - julianday({_LAST_TOUCH})) * 24 AS INTEGER) AS hours_since_touch,
+               {_HOURS_SINCE_TOUCH} AS hours_since_touch,
                (SELECT COUNT(*) FROM ask_blocks ab
                  JOIN asks k ON k.id = ab.ask_id
                 WHERE ab.activity_id = a.id AND k.status = 'open') AS open_ask_count
@@ -227,7 +231,7 @@ def _collect_stalled_with_conn(conn: sqlite3.Connection, *, limit: int, hb_min: 
         f"""
         SELECT a.id, a.title, a.status,
                {_LAST_TOUCH} AS last_touch_at,
-               CAST((julianday(:now) - julianday({_LAST_TOUCH})) * 24 AS INTEGER) AS hours_idle,
+               {_HOURS_SINCE_TOUCH} AS hours_idle,
                {_SESSION_ENDED} AS session_ended,
                (SELECT COUNT(*) FROM ask_blocks ab
                  JOIN asks k ON k.id = ab.ask_id
