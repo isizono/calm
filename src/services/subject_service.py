@@ -197,10 +197,12 @@ def set_subject(
             if conn.execute("SELECT 1 FROM subject_kinds WHERE kind = ?", (kind,)).fetchone() is None:
                 known = [r["kind"] for r in conn.execute("SELECT kind FROM subject_kinds ORDER BY kind")]
                 raise SubjectError(f"未登録の kind です: {kind}（登録済み: {known}）")
-            subject_id = conn.execute(
+            cur = conn.execute(
                 "INSERT INTO subjects (kind, handle, name, description, anchor, tag_id) VALUES (?, ?, ?, ?, ?, ?)",
                 (kind, handle, name or handle, description, anchor, tag_id),
-            ).lastrowid
+            )
+            assert cur.lastrowid is not None
+            subject_id: int = cur.lastrowid
         else:
             subject_id = row["id"]
             if kind is not None and kind != row["kind"]:
