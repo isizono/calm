@@ -103,6 +103,7 @@ def test_kinds_seeded_and_unknown_kind_rejected(migrated_with_rows):
         ("decision", 1, "subject", 1, "related"),  # subjectを含むのにabout以外
         ("decision", 1, "decision", 2, "about"),  # aboutなのにsubjectが無い
         ("subject", 1, "subject", 2, "about"),  # subject同士
+        ("subject", 1, "topic", 1, "about"),  # aboutの相手がtopic（subjectがsourceになる組）
     ],
 )
 def test_about_constraints(migrated_with_rows, row):

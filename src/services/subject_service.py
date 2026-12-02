@@ -13,6 +13,7 @@ about 行と related 行が混ざるため）。
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from src.db import get_connection
@@ -31,6 +32,7 @@ _HAS_RETRACTED_AT = frozenset({"decision", "log", "material"})
 _VERIFIERS = frozenset({"claude", "human"})
 # 3文字未満の別名は誤リンクが多いため自動リンクの対象にしない（migration側のCHECKと揃える）
 AUTO_LINK_MIN_LEN = 3
+_HANDLE_RE = re.compile(r"[a-z0-9-]+")  # migration 0094 の CHECK と同じ
 _RECENT_LINK_LIMIT = 10
 
 
@@ -42,11 +44,12 @@ def _resolve_subject_with_conn(conn: sqlite3.Connection, ref: str | int) -> sqli
     """id（int）・handle・別名から subject 行を引く。数字だけの文字列は handle・別名を先に見る。"""
     if isinstance(ref, int):
         return conn.execute("SELECT * FROM subjects WHERE id = ?", (ref,)).fetchone()
+    ref = ref.strip()
     row = conn.execute("SELECT * FROM subjects WHERE handle = ?", (ref,)).fetchone()
     if row is None:
         row = conn.execute(
             "SELECT s.* FROM subjects s JOIN subject_aliases a ON a.subject_id = s.id WHERE a.alias = ?",
-            (ref.strip(),),
+            (ref,),
         ).fetchone()
     if row is None and ref.isdigit():
         row = conn.execute("SELECT * FROM subjects WHERE id = ?", (int(ref),)).fetchone()
@@ -128,7 +131,8 @@ def _set_fact_with_conn(
             raise SubjectError(f"source が見つかりません: {source_type}#{source_id}")
 
     current = conn.execute(
-        "SELECT id, value FROM subject_facts WHERE subject_id = ? AND key = ? AND superseded_by IS NULL",
+        "SELECT id, value, source_type, source_id FROM subject_facts "
+        "WHERE subject_id = ? AND key = ? AND superseded_by IS NULL",
         (subject_id, key),
     ).fetchone()
 
@@ -142,14 +146,21 @@ def _set_fact_with_conn(
         raise SubjectError(f"fact の value は文字列です: {key}")
 
     if current is not None and current["value"] == value:
-        # 値が同じなら新しい行は作らず、確認日時だけ進める
+        # 値が同じなら新しい行は作らず、出典の付け替えと確認日時の更新だけを行う
+        result = "unchanged"
+        if source_type is not None and (current["source_type"], current["source_id"]) != (source_type, source_id):
+            conn.execute(
+                "UPDATE subject_facts SET source_type = ?, source_id = ? WHERE id = ?",
+                (source_type, source_id, current["id"]),
+            )
+            result = "source_updated"
         if verified:
             conn.execute(
                 "UPDATE subject_facts SET verified_at = CURRENT_TIMESTAMP, verified_by = ? WHERE id = ?",
                 (verifier, current["id"]),
             )
             return {"key": key, "result": "verified", "fact_id": current["id"]}
-        return {"key": key, "result": "unchanged", "fact_id": current["id"]}
+        return {"key": key, "result": result, "fact_id": current["id"]}
 
     if current is not None:
         # 部分UNIQUE（現行は1件）を守るため、先に旧行を一時的に現行から外す
@@ -190,6 +201,26 @@ def _set_alias_with_conn(conn: sqlite3.Connection, subject_id: int, alias: str |
     )
 
 
+def _validate_set_subject_inputs(
+    handle: object,
+    name: object,
+    description: object,
+    anchor: object,
+    tag: object,
+    remove_aliases: object,
+) -> None:
+    """DBの型親和性や汎用の制約違反メッセージに任せず、入力の形をここで確かめる。"""
+    if not isinstance(handle, str) or not _HANDLE_RE.fullmatch(handle):
+        raise SubjectError(f"handle は英小文字・数字・- だけです: {handle!r}")
+    for what, v in (("name", name), ("description", description), ("anchor", anchor), ("tag", tag)):
+        if v is not None and not isinstance(v, str):
+            raise SubjectError(f"{what} は文字列です")
+    if remove_aliases is not None and (
+        not isinstance(remove_aliases, list) or not all(isinstance(a, str) for a in remove_aliases)
+    ):
+        raise SubjectError("remove_aliases は文字列の配列です")
+
+
 def set_subject(
     handle: str,
     kind: str | None = None,
@@ -211,6 +242,7 @@ def set_subject(
     """
     conn = get_connection(load_vec=False)
     try:
+        _validate_set_subject_inputs(handle, name, description, anchor, tag, remove_aliases)
         row = conn.execute("SELECT * FROM subjects WHERE handle = ?", (handle,)).fetchone()
         created = row is None
         tag_id = _resolve_tag_id_with_conn(conn, tag) if tag is not None else None
@@ -297,6 +329,17 @@ def _current_facts_with_conn(conn: sqlite3.Connection, subject_ids: list[int]) -
         f"FROM subject_facts WHERE subject_id IN ({marks}) AND superseded_by IS NULL ORDER BY key",
         subject_ids,
     ).fetchall()
+    # 出典の取り下げ状態は種別ごとに1回で引く（事実ごとに引かない）
+    live: set[tuple[str, int]] = set()
+    for stype in _HAS_RETRACTED_AT:
+        ids = sorted({r["source_id"] for r in rows if r["source_type"] == stype})
+        if ids:
+            table, _ = LINKABLE_TYPES[stype]
+            q = ",".join("?" * len(ids))
+            live.update(
+                (stype, x["id"])
+                for x in conn.execute(f"SELECT id FROM {table} WHERE id IN ({q}) AND retracted_at IS NULL", ids)
+            )
     out: dict[int, list[dict]] = {sid: [] for sid in subject_ids}
     for r in rows:
         fact = {
@@ -310,11 +353,8 @@ def _current_facts_with_conn(conn: sqlite3.Connection, subject_ids: list[int]) -
         }
         if r["source_type"]:
             fact["source"] = {"type": r["source_type"], "id": r["source_id"]}
-            if r["source_type"] in _HAS_RETRACTED_AT:
-                table, _ = LINKABLE_TYPES[r["source_type"]]
-                src = conn.execute(f"SELECT retracted_at FROM {table} WHERE id = ?", (r["source_id"],)).fetchone()
-                if src is None or src["retracted_at"] is not None:
-                    fact["source_retracted"] = True
+            if r["source_type"] in _HAS_RETRACTED_AT and (r["source_type"], r["source_id"]) not in live:
+                fact["source_retracted"] = True
         out[r["subject_id"]].append(fact)
     return out
 
