@@ -21,9 +21,9 @@ SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
 GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", "6"))
 
 # --- Active Context 表示 ---
-# SessionStart一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
+# アクティビティ一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
 TIER2_MAX_AGE_DAYS: int = int(env_get("CALM_TIER2_MAX_AGE_DAYS", "7"))
-# SessionStart一覧の階層2（優先）に出すアクティビティ件数の上限。負値は末尾スライスになり意図と逆になるため0に丸める
+# アクティビティ一覧の階層2（優先）に出すアクティビティ件数の上限。負値は末尾スライスになり意図と逆になるため0に丸める
 TIER2_MAX_ITEMS: int = max(0, int(env_get("CALM_TIER2_MAX_ITEMS", "5")))
 # pinned アクティビティが階層2表示を維持できる updated_at 上限（日）。
 # 超過すると階層2から外れ固定ナビの未表示件数句に計上される（pin自体は残る）
@@ -124,14 +124,10 @@ RELATED_RECORDS_SIMILARITY_THRESHOLD: float = float(
 # 最終的な上位RELATED_RECORDS_TOP_N件を確保するには候補を広めに取る必要がある。
 RELATED_RECORDS_CANDIDATE_LIMIT: int = int(env_get("CALM_RELATED_RECORDS_CANDIDATE_LIMIT", "10"))
 
-# --- SessionStart injection compositor（各セクションの宣言予算） ---
-INJECTION_BUDGET_SNAPSHOT_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SNAPSHOT", "1500"))
+# --- check_inのenv.dashboard / env.notices（各節の宣言予算） ---
 INJECTION_BUDGET_ACTIVITIES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ACTIVITIES", "4000"))
-INJECTION_BUDGET_HABITS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_HABITS", "2500"))
 INJECTION_BUDGET_SIGNALS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SIGNALS", "500"))
 INJECTION_BUDGET_OPEN_ASKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_OPEN_ASKS", "1200"))
-INJECTION_BUDGET_ASK_NOTIFY_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ASK_NOTIFY", "600"))
-INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_TRANSCRIPT_PATH", "200"))
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が

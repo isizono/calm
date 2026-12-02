@@ -222,14 +222,14 @@ description: 【必須】ユーザーに記憶を頼まれたとき、保存先�
 
 ## habits投影の仕組み
 
-`add_habit`で記録したhabitは常にtrigger_mode='intelligently'（マニフェスト表示）で作成される。SessionStart時に~/.claude/rules/へ自動投影されるが、intelligently層はタイトルのみで、全文は`get_habits`でのon-demand取得が必要になる。
+`add_habit`で記録したhabitは常にtrigger_mode='intelligently'（マニフェスト表示）で作成される。~/.claude/rules/へ自動投影されるが、intelligently層はタイトルのみで、全文は`get_habits`でのon-demand取得が必要になる。
 
 「毎回必ず全文で見てほしい」レベルの制約は、記録後に`update_habit`で`trigger_mode="always"`へ昇格する追加ステップが要る（新規作成と同時にalways指定はできない）。判定に迷う場合はユーザーに確認する。
 
 ## 注入の強度
 
 ```
-強 ┃ habits（always層）        — 全文をSessionStartで常時投影。絶対守れ
+強 ┃ habits（always層）        — 全文を常時投影。絶対守れ
    ┃ rules/                    — セッション起動時に全文注入。従え
    ┃ pin                       — pin元へのcheck_inのたび本文ごと再配達
    ┃                             （pinned合計が予算超過時は小さい順に優先、

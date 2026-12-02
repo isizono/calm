@@ -339,7 +339,7 @@ def update_habit(
         habit_id: 振る舞いID
         content: 新しい内容（optional）
         active: 有効/無効フラグ（True/False、optional）
-        trigger_mode: 'always'（全文をSessionStartで常時注入）または
+        trigger_mode: 'always'（全文を常時配信）または
             'intelligently'（マニフェストのみ表示、詳細はget_habits(habit_id=...)で
             on-demand取得）のいずれか（optional）。'intelligently'から'always'への
             昇格は_check_always_promotion_gate_with_connの検査を通過する必要がある

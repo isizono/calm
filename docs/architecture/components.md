@@ -182,8 +182,8 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
-| `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア |
-| `hooks/session_start_hook.py` | SessionStart（`*`） | habits投影ファイルの鮮度検証+縮退フォールバック、アクティビティダッシュボード注入、鮮度警告 |
+| `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
+| `hooks/session_start_hook.py` | SessionStart（`compact`） | check-in中のアクティビティの立ち位置とtranscript pathの表示 |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_autostart_hook.py` | SessionStart（`*`） | `CALM_RECORDER=1`のとき記録役セッションを自動で付ける |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
@@ -200,7 +200,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `hooks/hook_state.py`: 状態ファイル群（`block_count` / `transcript_offset` / `current_turn` / `checked_in_activity`）と events.jsonl の読み書きを一元化（`HookState` クラス）。永続化先は `~/.claude/.claude-code-memory/state/`
 - `hooks/hook_transcript.py`: transcriptの差分抽出
 - `hooks/heartbeat.py`: `stop_hook`から呼ばれるheartbeat更新の隔離モジュール（独立したhookイベントではない）
-- `hooks/readable_id_format.py` / `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
+- `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
 - `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理。記録役が付いているセッションではStop hookの記録催促を抑制する
 - `hooks/recorder_watch.py`: 記録役セッションの見張り（Stop hook、asyncRewake）。プラグイン共通の`hooks/hooks.json`には登録せず、記録役の実行ディレクトリにだけ動的生成されたsettings.json経由でサブプロセス起動される
 
@@ -246,7 +246,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 ```
 SessionStart        → hook_state clear / session_start_hook / sanitize_backfill_hook
-                       → 状態クリア / アクティビティダッシュボード・鮮度警告注入 / transcript差分backfill
+                       → 状態クリア / compact時の立ち位置表示 / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床

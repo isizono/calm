@@ -2,7 +2,7 @@
 
 DB不要（ダミーのbuilder関数のみで完結する純ロジックテスト）。
 compose()の予算管理契約（priority順・try/except・ハード切り詰め）を
-実DB経由のhookテスト(tests/e2e/test_session_start_hook.py)とは独立に検証する。
+実DB経由のテスト(tests/integration/test_checkin_overview.py)とは独立に検証する。
 """
 import pytest
 
@@ -12,7 +12,7 @@ from src.services.injection_compositor import Section, compose, total_declared_b
 
 
 def _const_builder(text: str):
-    def _builder(conn, session_id=None, source=None, transcript_path=None):
+    def _builder(conn, session_id=None):
         return text
     return _builder
 
@@ -23,7 +23,7 @@ class TestComposeOrdering:
             Section("b", _const_builder("second"), budget_chars=100, priority=20),
             Section("a", _const_builder("first"), budget_chars=100, priority=10),
         ]
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert result == "first\nsecond"
 
@@ -32,31 +32,31 @@ class TestComposeOrdering:
             Section("empty", _const_builder(""), budget_chars=100, priority=0),
             Section("present", _const_builder("content"), budget_chars=100, priority=10),
         ]
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert result == "content"
 
 
 class TestComposeExceptionIsolation:
     def test_one_section_exception_does_not_break_others(self, temp_db):
-        def _boom(conn, session_id=None, source=None, transcript_path=None):
+        def _boom(conn, session_id=None):
             raise RuntimeError("boom")
 
         sections = [
             Section("boom", _boom, budget_chars=100, priority=0),
             Section("ok", _const_builder("survivor"), budget_chars=100, priority=10),
         ]
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert result == "survivor"
 
     def test_section_exception_is_recorded_as_machine_error_signal(self, temp_db):
         """握られた例外がsignal_eventsにmachine_errorとして残る（沈黙防止）。"""
-        def _boom(conn, session_id=None, source=None, transcript_path=None):
+        def _boom(conn, session_id=None):
             raise RuntimeError("boom")
 
         sections = [Section("habits", _boom, budget_chars=100, priority=0)]
-        compose(None, None, None, None, sections)
+        compose(None, None, sections)
 
         conn = get_connection()
         try:
@@ -66,21 +66,21 @@ class TestComposeExceptionIsolation:
 
         assert row is not None
         assert row["kind"] == "machine_error"
-        assert row["source"] == "hook:section:habits"
+        assert row["source"] == "checkin:section:habits"
         assert "boom" in row["summary"]
 
 
 class TestComposeBudgetEnforcement:
     def test_output_within_budget_passes_through_unchanged(self):
         sections = [Section("s", _const_builder("short text"), budget_chars=100, priority=0)]
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert result == "short text"
 
     def test_overflow_is_hard_truncated_within_budget(self):
         budget = 60
         sections = [Section("s", _const_builder("x" * 1000), budget_chars=budget, priority=0)]
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert len(result) <= budget
         assert "切り詰め" in result
@@ -104,7 +104,7 @@ class TestComposeTotalBudgetEnforcement:
             for i in range(5)
         ]
 
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert len(result) <= config.TOTAL_INJECTION_BUDGET_CHARS
         assert "切り詰め" in result
@@ -116,18 +116,16 @@ class TestComposeTotalBudgetEnforcement:
         TOTAL_INJECTION_BUDGET_CHARSを超えていた（修正前は10,005字）。
         """
         budgets = [
-            config.INJECTION_BUDGET_SNAPSHOT_CHARS,
             config.INJECTION_BUDGET_ACTIVITIES_CHARS,
-            config.INJECTION_BUDGET_HABITS_CHARS,
             config.INJECTION_BUDGET_SIGNALS_CHARS,
-            config.INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS,
+            config.INJECTION_BUDGET_OPEN_ASKS_CHARS,
         ]
         sections = [
             Section(f"s{i}", _const_builder("x" * budget), budget_chars=budget, priority=i)
             for i, budget in enumerate(budgets)
         ]
 
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert len(result) <= config.TOTAL_INJECTION_BUDGET_CHARS
 
@@ -146,7 +144,7 @@ class TestComposeInvariantEnforcement:
         ]
 
         with pytest.raises(ValueError, match="総宣言予算"):
-            compose(None, None, None, None, sections)
+            compose(None, None, sections)
 
     def test_declared_total_equal_to_total_budget_does_not_raise(self, monkeypatch):
         monkeypatch.setattr(config, "TOTAL_INJECTION_BUDGET_CHARS", 100)
@@ -155,7 +153,7 @@ class TestComposeInvariantEnforcement:
             Section("b", _const_builder("world"), budget_chars=40, priority=1),
         ]
 
-        result = compose(None, None, None, None, sections)
+        result = compose(None, None, sections)
 
         assert result == "hello\nworld"
 

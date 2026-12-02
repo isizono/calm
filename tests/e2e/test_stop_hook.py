@@ -315,6 +315,7 @@ class TestActivityCheckinBlock:
         )
         assert result["decision"] == "block"
         assert "check-in" in result["reason"]
+        assert f"\nこのセッションのtranscript path: {transcript}" in result["reason"]
 
     def test_two_turn_session_never_blocks(self, env_setup):
         """2件のユーザー発言で終わるセッション（軽量セッション）はcheck-in未呼出でもblockされない"""

@@ -1,18 +1,18 @@
 ---
 name: db-recovery
-description: CALMのDB件数の異常減少に対し、スナップショット確認・復旧方法の提示・承認後の復元・再検証まで進める。SessionStartの異常減少警告、記録の消失に気づいたとき、「データ消えてない?」などで発動。
+description: CALMのDB件数の異常減少に対し、スナップショット確認・復旧方法の提示・承認後の復元・再検証まで進める。check_inの異常減少警告、記録の消失に気づいたとき、「データ消えてない?」などで発動。
 user-invocable: false
 ---
 
 # db-recovery
 
-SessionStart hookが検知したDBデータ異常減少への自律復旧スキル。検知 → 確認 → 提示 → 承認 → 実行 → 再検証の順で進める。全自動実行はしない。実行前に必ずユーザー承認を取る。
+サーバーが検知したDBデータ異常減少への自律復旧スキル。検知 → 確認 → 提示 → 承認 → 実行 → 再検証の順で進める。全自動実行はしない。実行前に必ずユーザー承認を取る。
 
 ## 発動契機
 
 以下のいずれかで発動する。
 
-- SessionStart hookがDB異常減少警告（🚨🚨🚨 DBデータ異常減少を検知）を注入した
+- check_inの応答の`env.alerts`にDB異常減少警告（🚨🚨🚨 DBデータ異常減少を検知）がある
 - 会話中に、activity/decision/log等の想定件数の少なさや直近記録の消失に自分で気づいた
 - ユーザーから「データ消えてない?」「件数減ってない?」と指摘された
 
@@ -26,7 +26,7 @@ SessionStart hookが検知したDBデータ異常減少への自律復旧スキ�
 
 ## 発動時の前提
 
-hookの警告は `_build_snapshot_section`(`hooks/session_start_hook.py`)がSessionStartのadditionalContextとして注入する。警告本文には対象テーブルと減少件数(`前回件数 → 現在件数 (-N件)`)が含まれる。このスキルはこの警告文を読み取るところから始まる。
+警告は check_in の応答の `env.alerts` に、異常が続く間は呼ぶたびに入る（組み立ては `src/services/backup_service.py` の `check_health_and_snapshot`）。警告本文には対象テーブルと減少件数(`前回件数 → 現在件数 (-N件)`)が含まれる。このスキルはこの警告文を読み取るところから始まる。
 
 復元本体(`restore_snapshot`)は以下を内蔵している。**このスキルは重複実装しない**:
 - 復元前の現行DBの自動退避(`prerestore` スナップショット)
@@ -38,7 +38,7 @@ hookの警告は `_build_snapshot_section`(`hooks/session_start_hook.py`)がSess
 
 ### 1. 異常確認
 
-- hook警告本文をパースし、どのテーブルが何件減ったか(`discussion_topics` / `decisions` / `discussion_logs` / `activities` / `materials`)を把握する
+- 警告本文をパースし、どのテーブルが何件減ったか(`discussion_topics` / `decisions` / `discussion_logs` / `activities` / `materials`)を把握する
 - 現在のDB状態を実際にクエリして裏取りする(`get_activities` / `get_decisions` 等のCALMツール、または `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/snapshot.py" list` で分かる直近の行数)。警告は前回スナップショット取得時点との差分であり、直近の正当な操作(大量retract・tag-cleanup等)による見かけ上の減少でないか確認する
 - 確度を判定する:
   - **明確な異常**: 直近セッションで該当テーブルへの意図的な大量削除・retract操作の記憶がない
@@ -50,7 +50,7 @@ hookの警告は `_build_snapshot_section`(`hooks/session_start_hook.py`)がSess
 - `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/snapshot.py" list` で全kind横断の一覧を取得する
 - 各エントリの `kind` / `created_at` / `db_size_bytes` / `quick_check` を確認する。`quick_check` が `ok` 以外のものは復元候補から除外する
 - 異常検知直前(=データがまだ健全だった時点)に最も近いスナップショットを候補として特定する
-- 補足: `_build_snapshot_section` は異常検知時(`is_healthy=False`)に新規periodicスナップショットの取得をスキップする実装のため、異常検知セッション中に直前の健全世代が壊れたスナップショットで上書きされることはない
+- 補足: `check_health_and_snapshot` は異常検知時(`is_healthy=False`)に新規periodicスナップショットの取得をスキップする実装のため、異常検知セッション中に直前の健全世代が壊れたスナップショットで上書きされることはない
 
 ### 3. 復旧方法の提示
 
@@ -101,7 +101,7 @@ Cを選んだ場合は、誤検知と判断した理由を `add_logs` に記録�
 | 復元に使えるスナップショットが全て `quick_check` 失敗(破損) | 破損している旨を明示し、直近の非破損世代 or 「復元不能」を報告する |
 | 復元実行が失敗(`RestoreBlockedError`) | エラーメッセージをそのまま提示し、原因(サーバー稼働中 / 整合性検証失敗 / schema非互換)に応じた対処を提案。無断で `--force` / `--yes` を付けて再実行しない |
 | 誤検知(直近の正当な大量retract等が原因と判明) | Cを選択してskipし、判断理由をlogに記録する |
-| SessionStart警告以外でDB異常に気づいた場合(会話中に件数の少なさに気づく等) | 同じフローに入ってよい(TRIGGERの2つ目のケース)。Step1で「hook警告なし・自己認識起点」である旨を明記する |
+| check_inの警告以外でDB異常に気づいた場合(会話中に件数の少なさに気づく等) | 同じフローに入ってよい(TRIGGERの2つ目のケース)。Step1で「警告なし・自己認識起点」である旨を明記する |
 | 復元後も異常が解消しない | Step5の通り別世代を試すか、解消不能として報告する |
 
 ## 注意

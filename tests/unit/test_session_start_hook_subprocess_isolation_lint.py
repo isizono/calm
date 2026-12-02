@@ -63,7 +63,7 @@ def test_session_start_hook_subprocess_launchers_import_shared_helper():
 
 def test_lint_target_scan_actually_finds_the_known_launchers():
     """回帰保護: 走査ロジックが、実際にhookをsubprocess起動している既知の
-    ファイル（test_snapshot.py）を正しく候補として拾えていること
+    ファイル（test_windows_encoding.py）を正しく候補として拾えていること
     （検出条件の書き間違いで0件のままvacuous passし続ける事故を防ぐ）。
     """
     matched = {
@@ -72,4 +72,4 @@ def test_lint_target_scan_actually_finds_the_known_launchers():
         if _HOOK_MENTION_RE.search(p.read_text(encoding="utf-8"))
         and _SUBPROCESS_CALL_RE.search(p.read_text(encoding="utf-8"))
     }
-    assert "tests/e2e/test_snapshot.py" in matched
+    assert "tests/windows/test_windows_encoding.py" in matched

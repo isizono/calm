@@ -1,22 +1,18 @@
-"""hooks/session_start_hook.py の open_asks セクション（_build_open_asks_section）
-専用のユニットテスト。
+"""check_inのenv.noticesのopen ask節（_build_open_asks_section）のユニットテスト。
 
 open askと回答済み未捌き（status='answered' AND triage未了）askをkind別
-（メタ/非メタ）にタイトル表示するセクションの振る舞いを検証する。E2E経由の
-subprocess呼び出し（tests/e2e/test_session_start_hook.py）ではなく、関数を
-直接importしテスト用DBのconnをそのまま渡す（他の_build_*_sectionユニット
-テストと同じ方式）。
+（メタ/非メタ）にタイトル表示する節を、テスト用DBのconnを渡して直接検証する。
 """
-from hooks.session_start_hook import (
+from src import config
+from src.db import get_connection
+from src.services import ask_service
+from src.services.checkin_notices_service import (
     _ASK_SERVICE_MAX_LIMIT,
     _OPEN_ASKS_GLOBAL_CTA,
     _OPEN_ASKS_NON_META_DISPLAY_LIMIT,
     _build_open_asks_section,
     _section_text_len,
 )
-from src import config
-from src.db import get_connection
-from src.services import ask_service
 from src.services.topic_service import add_topic
 
 

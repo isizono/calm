@@ -18,13 +18,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import config_registry
-from src.db import get_connection
+from src.db import get_connection, get_db_path
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
 from src.services import (
     activity_service,
     ask_service,
+    backup_service,
     budget_service,
+    checkin_notices_service,
     citation_renderer,
     decision_service,
     destabilization_service,
@@ -34,6 +36,7 @@ from src.services import (
     export_candidate_service,
     feedback_service,
     goal_service,
+    habit_projection,
     habit_service,
     import_bundle_service,
     instance_service,
@@ -115,6 +118,37 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 def build_instructions() -> str:
     """MCP instructionsを返す"""
     return RULES
+
+
+INSTRUCTIONS_MAX_CHARS = 4000
+
+
+def build_instructions_with_habits(always_contents: list[str]) -> str:
+    """RULES全文の後ろに、always層のhabitを1件1行でINSTRUCTIONS_MAX_CHARS以内に足す。
+
+    RULESは常に全文を返す（RULESだけで上限に近い・超えるときは、habitも
+    「他N件」の行も足さずRULESだけを返す）。入り切らない分は行の途中で切らず、
+    残り件数の1行に置き換える。
+    """
+    if not always_contents:
+        return RULES
+    lines = [f"- {' '.join(content.split())}" for content in always_contents]
+    head = f"{RULES}\n## 振る舞い\n\n"
+    text = head + "\n".join(lines) + "\n"
+    if len(text) <= INSTRUCTIONS_MAX_CHARS:
+        return text
+
+    room = INSTRUCTIONS_MAX_CHARS - len(head) - len(f"- 他{len(lines)}件 → get_habits\n")
+    if room < 0:
+        return RULES
+    kept: list[str] = []
+    for line in lines:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    kept.append(f"- 他{len(lines) - len(kept)}件 → get_habits")
+    return head + "\n".join(kept) + "\n"
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:
@@ -241,8 +275,54 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 )
 
 
-# MCPサーバーを作成
+# MCPサーバーを作成（import時点ではDBを開かないため、habitは起動時に足す）
 mcp = FastMCP("calm", instructions=build_instructions())
+
+# instructionsを配るサーバー。リモートサーバーはmountでは内側のinstructionsが
+# 渡らないため、serve_instructions_toで外側を登録する
+_instruction_servers: list[FastMCP] = [mcp]
+
+
+def serve_instructions_to(server: FastMCP) -> None:
+    """serverにも同じinstructionsを持たせ、以後の入れ直しの対象にする。"""
+    server.instructions = mcp.instructions
+    _instruction_servers.append(server)
+
+
+def refresh_instructions() -> None:
+    """always層のhabitをDBから読み直してinstructionsに入れる。"""
+    with contextlib.closing(get_connection()) as conn:
+        text = build_instructions_with_habits(
+            habit_service.get_active_habit_contents_with_conn(conn)
+        )
+    for server in _instruction_servers:
+        server.instructions = text
+
+
+def run_startup_tasks(*, heal_habit_projection: bool) -> None:
+    """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
+
+    heal_habit_projectionは、投影ファイル（~/.claude/rules配下）の鮮度修復を行うか。
+    """
+    habit_projection.add_commit_listener(refresh_instructions)
+    try:
+        refresh_instructions()
+    except Exception:
+        logger.exception("failed to add habits to instructions")
+
+    try:
+        warning = backup_service.check_health_and_snapshot(get_db_path())
+        if warning:
+            logger.warning(warning)
+    except Exception:
+        logger.exception("DB health check / snapshot failed")
+
+    if heal_habit_projection:
+        try:
+            with contextlib.closing(get_connection()) as conn:
+                habit_projection.verify_and_heal(conn)
+        except Exception:
+            logger.exception("habits projection verify_and_heal failed")
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -755,8 +835,8 @@ def detect_reask_candidates(
     """
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
     transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
-    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはSessionStart時にコンテキストへ
-    注入されたものをそのまま渡す。
+    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはコンテキストにある
+    「このセッションのtranscript path」の値をそのまま渡す。
 
     「この既存記録があれば聞き返しは不要だったか」の主観判定とreport_signalの呼び出しは
     このtoolの範囲外（呼び出し側であるskills/sync-memory/SKILL.mdのステップ5が担う）。
@@ -1612,6 +1692,8 @@ def check_in(
         control.decision_candidatesは記録役が退避した閉じていない決定事項の候補
         （guideに閉じ方がある。decisionと結ぶかretractすると出なくなる）。
         env.session.alias_collisionがtrueならユーザーに伝えること。
+        env.alertsがあればDB異常の緊急警告。env.dashboard（アクティビティ一覧）と
+        env.notices（ask・シグナル等）は最初のcheck_inにだけ付く。
         応答全体が10,000字を超えるとtruncatedキーが付く（cuts[].sectionは
         "anchor.pinned"のようなドット区切りパス）。control・env.tag_notesは
         この10,000字に数えず、それぞれ独立の天井を持つ
@@ -1633,6 +1715,8 @@ def _finalize_checkin_result(result: dict, flavor: citation_renderer.Flavor) -> 
         if flavor != "raw":
             _apply_flavor_to_check_in_result(result, flavor)
         result = response_budget.apply_budget(result, TIER_FORM_BUDGET_POLICY)
+        # 全体予算の外に置くため、切り詰めの後で足す
+        checkin_notices_service.attach_checkin_extras(result)
     return result
 
 
@@ -2442,7 +2526,7 @@ def get_signals(
         status: フィルタ対象のstatus（"new"|"triaged"|"promoted"|"dismissed"）。
             null指定で全status横断（文字列"null"も大小文字不問で同じ）。デフォルトは未トリアージの"new"のみ
         kind: フィルタ対象のkind（予約9種またはcustom:<名前>）。null指定（文字列"null"も大小文字不問で同じ）で全kind横断。
-            custom の個別名はSessionStartの内訳表示ではcustom N 1件に畳まれるため、
+            custom の個別名はcheck_inの内訳表示ではcustom N 1件に畳まれるため、
             include_stats=Trueの集計で見る
         ids: 指定時はこのsignal idの集合だけに絞る（他のフィルタとAND条件）。
             get_asksのids同様、空配列はids条件なし扱い。この経路はdetailを
@@ -2645,7 +2729,7 @@ def get_asks(
     tracked_ask_idsからの除去）は、hook経由の照会でのみ発生する。この
     MCPツールをLLMが自分で直接呼んだ場合はローカルのtracked_ask_idsを
     更新しないため（呼び出し元セッションのstateファイルにMCPサーバーから
-    直接書き込めない）、次のSessionStart/UserPromptSubmitで同じ回答が
+    直接書き込めない）、次のUserPromptSubmitで同じ回答が
     hook経由でもう一度表示されることがある。
     """
     return ask_service.get_asks(
@@ -3304,7 +3388,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    from src.db import get_db_path, init_database, verify_sqlite_vec
+    from src.db import init_database, verify_sqlite_vec
 
     if args.transport == "http":
         # verify_sqlite_vec/init_databaseより前にログをファイルへ永続化する。
@@ -3315,6 +3399,7 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+    run_startup_tasks(heal_habit_projection=True)
 
     if args.transport == "http":
         from src.infra.lock_file import acquire, release

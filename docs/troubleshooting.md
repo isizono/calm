@@ -19,7 +19,7 @@
 
 1. Claude Codeで`/mcp`を実行し、calmサーバーがconnected状態であることを確認する
 2. `/man`を実行し、使い方の案内が返ってくることを確認する（MCPツール呼び出しの疎通確認を兼ねる）
-3. `~/.claude/rules/cc-memory-habits.md`が生成されていることを確認する（SessionStart hookの動作確認）
+3. `~/.claude/rules/cc-memory-habits.md`が生成されていることを確認する（CALMサーバー起動時の投影の確認）
 4. embeddingサーバーの疎通: 検索やcheck-in等を一度実行した後、`curl http://localhost:52836/health`が`{"status": "ok"}`を返すか確認する（一度もembeddingを呼んでいない場合は未起動なので接続不可が正常）
 
 ## よくある詰まり
@@ -30,17 +30,16 @@
 | 決定事項・アクティビティ等の記録が急に減った・消えたように見える | `/db-recovery`でスナップショットからの復旧を検討する |
 | 検索が過去の記録を拾わない／精度が低い | embeddingサーバーが未起動か古い可能性がある。`/restart`で再起動する（embeddingサーバーも一緒に入れ替わる）（`search`応答の`degraded: true`はベクトル検索が利用不可だったことを示す） |
 | MCPツールが使えない・CALMサーバーに接続できない | `/mcp`から再接続する。直らなければ`/restart` |
-| 記録ナッジやSessionStartの一部セクションが理由もなく出なくなった | hookがfail-openで例外を握っている可能性がある。[hookが黙って失敗したときに気づく](#hookが黙って失敗したときに気づく)を参照 |
+| 記録ナッジやcheck_inで届く通知の一部が理由もなく出なくなった | hookがfail-openで例外を握っている可能性がある。[hookが黙って失敗したときに気づく](#hookが黙って失敗したときに気づく)を参照 |
 
 ## hookが黙って失敗したときに気づく
 
 embeddingサーバー起動失敗・検索の`degraded`については[よくある詰まり](#よくある詰まり)を参照してください。ここではその表に無い、hookのfail-open沈黙について書きます。
 
-CALMのhookはfail-open設計であり、1つのhookが例外を投げてもClaude Codeの他の操作（tool呼び出し・セッション開始等）を止めない。この設計自体は意図的だが、失敗は既定では標準エラー出力にしか残らず、記録ナッジやSessionStart注入の一部が黙って消えても「何も起きていない」ように見える。
+CALMのhookはfail-open設計であり、1つのhookが例外を投げてもClaude Codeの他の操作（tool呼び出し・セッション開始等）を止めない。この設計自体は意図的だが、失敗は既定では標準エラー出力にしか残らず、記録ナッジやcheck_inで届く通知の一部が黙って消えても「何も起きていない」ように見える。
 
-以下のhookは、hook本体のコードが実行された後に起きた例外を`signal_events`テーブルへ`kind: machine_error`として記録する。`get_signals`ツールで確認できるほか、1件でもあればSessionStart注入の「未トリアージのシグナル」行にも件数が現れる。
+以下のhookは、hook本体のコードが実行された後に起きた例外を`signal_events`テーブルへ`kind: machine_error`として記録する。`get_signals`ツールで確認できるほか、1件でもあればcheck_inの`env.notices`の「未トリアージのシグナル」行にも件数が現れる。サーバー側のcheck_inの一覧・通知の各節が失敗した場合（`checkin:section:<節名>`）も同じく記録される。
 
-- SessionStart注入の各セクション（アクティビティ一覧・habits・signals等）が個別に失敗した場合（`hook:section:<セクション名>`）
 - SessionStart hook本体が失敗した場合（`hook:session_start`）
 - Stop hookの記録ナッジ（`logs_sparse`判定）が失敗した場合（`hook:stop:logs_sparse`）
 - Stop hook本体が失敗した場合（`hook:stop`）

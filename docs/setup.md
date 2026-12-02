@@ -18,7 +18,7 @@ CALMは`$HOME`配下にいくつかのファイルを生成し、hookを全イ�
 
 **hooksの登録内容とコスト**
 
-SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加え、PreToolUse・PostToolUse・PostToolUseFailureは`matcher: "*"`で登録されており、**ツール呼び出し1回ごとに`uv run python`で新規プロセスが起動します**。初回の`uv run`は依存関係の解決・インストールが走るため重く、2回目以降はvenvがキャッシュされるため起動コストは小さくなります。PreToolUseの内部IDリーク防止hookは、cwd上方の`pyproject.toml`の`[project].name`がCALM自身のプロジェクト名と一致する場合のみ実際にブロック判定を行うため、通常のユーザープロジェクトでは判定自体は常にno-opで通過します（プロセス起動自体は発生します）。
+SessionStart(4スクリプト。立ち位置の表示はcompact時のみ)・Stop・UserPromptSubmit・MessageDisplayに加え、PreToolUse・PostToolUse・PostToolUseFailureは`matcher: "*"`で登録されており、**ツール呼び出し1回ごとに`uv run python`で新規プロセスが起動します**。初回の`uv run`は依存関係の解決・インストールが走るため重く、2回目以降はvenvがキャッシュされるため起動コストは小さくなります。PreToolUseの内部IDリーク防止hookは、cwd上方の`pyproject.toml`の`[project].name`がCALM自身のプロジェクト名と一致する場合のみ実際にブロック判定を行うため、通常のユーザープロジェクトでは判定自体は常にno-opで通過します（プロセス起動自体は発生します）。
 
 **無効化スイッチ**
 
@@ -37,8 +37,8 @@ SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加�
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
-| `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
-| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11100字で、総予算12000字との差は900字） |
+| `CALM_TIER2_MAX_AGE_DAYS` | `7` | アクティビティ一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
+| `CALM_TIER2_MAX_ITEMS` | `5` | アクティビティ一覧の『優先』に出す件数の上限。一覧はCALMサーバーが組むため、変更はサーバーの再起動後に効く。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（`CALM_TOTAL_INJECTION_BUDGET_CHARS`（既定12000）を超える値にすると一覧が出なくなる） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
 | `CALM_RECENCY_DECAY_RATE` | `0.0119` | 検索の時間減衰率 |
 | `CALM_PRECEDENT_BUDGET_CHARS` | `24000` | `pull_precedents`が本文展開（decision＋reason）に使う文字数予算 |

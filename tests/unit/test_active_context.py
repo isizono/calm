@@ -1,7 +1,7 @@
 """_build_activities_section および関連ヘルパー関数のユニットテスト
 
 データ取得関数はsrc/services/activity_service.pyに、
-表示整形関数はhooks/session_start_hook.pyに配置されている。
+表示整形関数はsrc/services/dashboard_service.pyに配置されている。
 """
 import os
 from datetime import UTC, datetime, timedelta
@@ -10,18 +10,10 @@ from unittest.mock import patch
 import pytest
 
 import src.services.embedding_service as emb
-from hooks.session_start_hook import (
-    _DETERMINISTIC_RENDER_NOTICE,
-    _LEGEND_LINE,
-    _UNDISPLAYED_EXAMPLE_DOMAINS,
-    _build_activities_section,
-    _build_fixed_nav,
-    _calc_elapsed_days,
-)
 from src import config
 from src.config import SNOOZE_DURATION_DAYS
 from src.db import get_connection
-from src.services import goal_service
+from src.services import dashboard_service, goal_service
 from src.services.activity_service import (
     add_activity,
     get_active_activities_by_tag,
@@ -30,6 +22,14 @@ from src.services.activity_service import (
     update_activity,
 )
 from src.services.ask_service import add_ask
+from src.services.dashboard_service import (
+    _DETERMINISTIC_RENDER_NOTICE,
+    _LEGEND_LINE,
+    _UNDISPLAYED_EXAMPLE_DOMAINS,
+    _build_activities_section,
+    _build_fixed_nav,
+    _calc_elapsed_days,
+)
 from src.services.pin_service import add_pin
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision
@@ -1184,8 +1184,6 @@ class TestOrchChildTree:
     def test_unresolved_deps_not_queried_twice_for_open_child(self, temp_db):
         """未完了の子のdepends_on問い合わせは、blocked_by用のバッチ取得と
         _classify_children内の判定とで重複して発行されない（N+1回避の契約）"""
-        import hooks.session_start_hook as hook_module
-
         parent = add_activity(title="[統合] 親I", description="d", tags=["domain:myapp"], check_in=False)
         update_activity(parent["activity_id"], status="in_progress")
         child = add_activity(title="[作業] 重複確認子", description="d", tags=["domain:myapp"], check_in=False)
@@ -1198,7 +1196,7 @@ class TestOrchChildTree:
         ])
 
         with patch.object(
-            hook_module, "_get_unresolved_deps", wraps=hook_module._get_unresolved_deps
+            dashboard_service, "_get_unresolved_deps", wraps=dashboard_service._get_unresolved_deps
         ) as spy:
             _build_active_context_wrapper()
             assert spy.call_count == 1
@@ -1234,7 +1232,7 @@ class TestOrchChildTree:
 
 class TestExpiredSnoozedDisplayedAsPending:
     """期限切れsnoozedは一覧上でpending相当として扱われる（表示時の評価のみ、
-    DBのstatusは書き換えない）。session_start_hookはget_activitiesのような
+    DBのstatusは書き換えない）。一覧の組み立てはget_activitiesのような
     一括UPDATEを踏まないため、この表示時評価が無いと期限切れsnoozedは
     一覧からも未表示件数からも永久に消える。
     """

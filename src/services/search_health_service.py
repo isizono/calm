@@ -2,7 +2,7 @@
 
 ベクトル検索が利用不可でキーワード検索のみへ縮退した状態、クエリ拡張が
 発火しない状態は、どちらもsearch()の戻り値には現れず、後からsearch_telemetry
-を手で集計しないと気づけない。本モジュールはSessionStart起動時にその集計を
+を手で集計しないと気づけない。本モジュールはその集計を
 代わりに行い、閾値超過時のみ結果を返す。
 
 DBの行数急減検知（backup_service.health_check/should_take_snapshot）と同じ

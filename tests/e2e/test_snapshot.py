@@ -1,14 +1,10 @@
 """scripts/snapshot.py (backup_service) の E2E テスト
 
 スナップショット取得・ヘルスチェック・ローテーション、
-session_start_hook.py との統合、CLIエントリポイントの疎通テスト。
+CLIエントリポイントの疎通テスト。
 
 restore_snapshot() の安全装置（サーバー稼働中チェック・互換性警告等）を
 含む詳細な検証は tests/unit/test_backup_service.py で行う。
-
-session_start_hook.pyの起動は tests.helpers.run_session_start_hook を使う
-（habits rules投影ファイルのCALM_HABITS_RULES_PATH隔離を内包している。
-詳細は tests/e2e/test_session_start_hook.py のモジュールdocstring参照）。
 """
 import json
 import os
@@ -24,7 +20,6 @@ from src.services.backup_service import (
     should_take_snapshot,
     take_snapshot,
 )
-from tests.helpers import run_session_start_hook as _run_session_start_hook
 
 # プロジェクトルート
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -264,72 +259,3 @@ class TestSnapshotCLI:
         assert verify_result.returncode == 0
         payload = json.loads(verify_result.stdout)
         assert payload["ok"] is True
-
-
-class TestSessionStartHookSnapshot:
-    """session_start_hook.py とスナップショットの統合テスト"""
-
-    def test_session_start_hook_with_snapshot(self, temp_db):
-        """hookのE2E: 正常時は警告なし"""
-        result = _run_session_start_hook(temp_db)
-
-        context = result["hookSpecificOutput"]["additionalContext"]
-        # 正常時は警告メッセージが含まれない
-        assert "\U0001f6a8" not in context
-        assert "DBデータ異常減少" not in context
-
-    def test_session_start_hook_anomaly_warning(self, temp_db):
-        """hookのE2E: 行削除→subprocess実行で警告メッセージが出る"""
-        snapshot_dir = Path(temp_db).parent / "snapshots"
-
-        # 大量の行を追加してスナップショット取得
-        _seed_rows(temp_db, "activities", 200)
-        take_snapshot(temp_db, snapshot_dir)
-
-        # 行を削除して異常状態を作る
-        import sqlite3
-        conn = sqlite3.connect(temp_db)
-        try:
-            conn.execute("DELETE FROM activities")
-            conn.commit()
-        finally:
-            conn.close()
-
-        result = _run_session_start_hook(temp_db)
-
-        context = result["hookSpecificOutput"]["additionalContext"]
-        # 警告メッセージが含まれる
-        assert "DBデータ異常減少" in context
-        assert "activities" in context
-        assert "復元" in context
-        # db-recoveryスキルへの誘導が含まれる
-        assert "db-recovery" in context
-        # 手動手順の参照先(calm:man)も併記されている
-        assert "calm:man" in context
-
-    def test_session_start_hook_anomaly_no_new_snapshot(self, temp_db):
-        """hookのE2E: 異常検知時にスナップショットが新規作成されない"""
-        snapshot_dir = Path(temp_db).parent / "snapshots"
-
-        # 大量の行を追加してスナップショット取得
-        _seed_rows(temp_db, "activities", 200)
-        take_snapshot(temp_db, snapshot_dir)
-
-        # 取得直後のスナップショット数を記録
-        snapshots_before = list(snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*.db"))
-
-        # 行を削除して異常状態を作る
-        import sqlite3
-        conn = sqlite3.connect(temp_db)
-        try:
-            conn.execute("DELETE FROM activities")
-            conn.commit()
-        finally:
-            conn.close()
-
-        # hookを実行（異常検知 → スナップショット取得しないはず）
-        _run_session_start_hook(temp_db)
-
-        # スナップショット数が増えていないこと
-        snapshots_after = list(snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*.db"))
-        assert len(snapshots_after) == len(snapshots_before)

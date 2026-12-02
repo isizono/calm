@@ -18,7 +18,6 @@ import pytest
 
 from tests.helpers import (
     REAL_HABITS_RULES_PATH,
-    run_session_start_hook,
     session_start_hook_env,
 )
 
@@ -48,26 +47,3 @@ def test_session_start_hook_env_defaults_to_isolated_tmp_path():
 
     # with block を抜けた後は使い捨てディレクトリが削除されている
     assert not tmp_dir.exists()
-
-
-def test_run_session_start_hook_writes_habits_projection_to_injected_path_only(
-    temp_db, tmp_path
-):
-    """hookを実際にsubprocess起動したとき、habits投影ファイルの書き込み先が
-    注入したCALM_HABITS_RULES_PATHへ実際に向くこと。
-
-    verify_and_healは投影ファイル不在時に必ず新規作成する（absent→healed_absent）。
-    habits_rules_pathへ明示指定した隔離パスにファイルが実際に作られることをもって、
-    hookの書き込みが実ファイルではなく注入したパスへ向いたことを確認する
-    （config.HABITS_RULES_PATHの値がhookプロセス内の書き込み先を一意に決めるため、
-    ここへの書き込みが確認できれば実ファイルへは書き込まれていない）。
-    """
-    isolated_path = tmp_path / "cc-memory-habits.md"
-    assert not isolated_path.exists()
-
-    result = run_session_start_hook(temp_db, habits_rules_path=str(isolated_path))
-
-    assert "hookSpecificOutput" in result
-    assert isolated_path.is_file(), "habits投影ファイルが注入した隔離パスへ書き込まれていない"
-    written = isolated_path.read_text(encoding="utf-8")
-    assert "振る舞い" in written
