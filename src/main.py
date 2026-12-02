@@ -1381,14 +1381,15 @@ def get_goal(
 def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
-    DB の現状（アクティビティの status / heartbeat、ask の status）から4節を1回で集計して
-    返す。読み取り専用で、DB を一切書き換えない（get_activities のような snoozed 自動復活も
-    起こさない）。
+    DB の現状（アクティビティの status / heartbeat、ask の status）から5節を1回で集計して
+    返す。読み取り専用で、DB を一切書き換えない（snoozed 自動復活も起こさない）。
 
-    4節:
+    5節:
     - working: 今動いているもの。heartbeat が生きているか、in_progress かつ
-      max(更新日時, heartbeat) が days 日以内。status='in_progress' は宣言であって
-      実態ではないため、鮮度を掛けたものだけを載せる
+      max(更新日時, heartbeat) が12時間以内
+    - stalled: in_progress のまま12時間以上触られていないもの。止まった時間
+      （hours_idle）と、最後に触ったセッションが終わったか（session_ended、不明はnull）
+      つきで新しく止まった順。止まった作業はここで拾い直す
     - recently_done: 最近終わったもの。completed かつ更新日時が days 日以内。
       完了時刻カラムは存在せず更新日時での近似なので、完了後にタグ等を編集すると
       再浮上する。件数を「今週の完了数」として語らないこと
@@ -1401,24 +1402,24 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
       （completed・shelved の activity に残った閉じ忘れ）に、条件文・goal の
       handle・activity・経過日数（条件の更新日時から）つきで古い順に返す
     - backlog: それ以外の残り。件数と status 別・domain 別の内訳のみ。
-      stale_in_progress_count は「in_progress と宣言されているが days 日動いていない」件数。
+      stale_in_progress_count は stalled の total_count と同じ。
       by_status は期限切れ snoozed（SNOOZE_DURATION_DAYS 超過）を pending として数える
       （表示時の評価のみで、DB の status は書き換えない。get_activities のような
       自動復活はここでは起こさない）
 
-    working/recently_done/backlog の各節は count と total_count が異なる場合、
+    working/stalled/recently_done/backlog の各節は count と total_count が異なる場合、
     limit で切り詰められている。awaiting_human は meta ask が limit を無視して
     追加されるため、count が limit を超えることがある（total_count は kind で
     絞っていない open ask 全体の件数で meta も含むため、count とは一致しない
     場合がある）。
 
     Args:
-        days: 鮮度窓・遡り窓の日数（既定 7）
+        days: recently_done の遡り窓の日数（既定 7）
         limit: 各節が返す要素数の上限（既定 20、100 超は 100 に丸める）。
                実効値は params.limit に返る
 
     Returns:
-        {"generated_at", "params", "working", "recently_done", "awaiting_human", "backlog"}
+        {"generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog"}
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
     return overview_service.get_overview(days=days, limit=limit)

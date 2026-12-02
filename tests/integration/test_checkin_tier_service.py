@@ -2079,3 +2079,41 @@ class TestSessionAlias:
         result = checkin_tier_service.collect_and_assemble(activity_id, session_id="unresolved-check")
 
         assert result["env"]["session"] == {"registered": False, "reason": "cli_unresolved"}
+
+
+class TestCheckInTouchesHeartbeat:
+    """check_inは着手・再開の宣言なので、その時点のheartbeatを打つ。hookの無い
+    経路（コネクタ）からの作業が、get_overviewで止まっていると出ないようにする（D#4777）。"""
+
+    def _heartbeat(self, activity_id: int) -> tuple[str | None, str | None]:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT last_heartbeat_at, last_heartbeat_session_id FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return row["last_heartbeat_at"], row["last_heartbeat_session_id"]
+        finally:
+            conn.close()
+
+    def test_sets_heartbeat_and_session(self, activity_id):
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        at, sid = self._heartbeat(activity_id)
+        assert at is not None
+        assert sid == "sess-1"
+
+    def test_unknown_session_keeps_the_previous_session(self, activity_id):
+        collect_and_assemble(activity_id, session_id="sess-1")
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE activities SET last_heartbeat_at = '2000-01-01 00:00:00' WHERE id = ?", (activity_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        collect_and_assemble(activity_id, session_id=None)
+
+        at, sid = self._heartbeat(activity_id)
+        assert at > "2000-01-01 00:00:00"
+        assert sid == "sess-1"
