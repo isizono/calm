@@ -112,7 +112,9 @@ CREATE TABLE relations (
     CHECK (source_type < target_type OR (source_type = target_type AND source_id < target_id)),
     -- 片側が subject なら必ず 'about'、'about' なら片側が subject（subject 同士は結ばない）
     CHECK ((relation_type = 'about') = (source_type = 'subject' OR target_type = 'subject')),
-    CHECK (NOT (source_type = 'subject' AND target_type = 'subject'))
+    CHECK (NOT (source_type = 'subject' AND target_type = 'subject')),
+    -- 'about' の相手は記録（activity/decision/log/material）に限る。型名の並びで subject は常に target になる
+    CHECK (relation_type <> 'about' OR (target_type = 'subject' AND source_type IN ('activity', 'decision', 'log', 'material')))
 );
 
 INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type, created_at)

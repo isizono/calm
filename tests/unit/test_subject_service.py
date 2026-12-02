@@ -197,3 +197,23 @@ def test_history_marks_retired(linux):
 def test_recent_link_title_falls_back_to_body(linux, decision_id):
     set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}])
     assert get_subject("linux-pc")["recent_links"] == [{"type": "decision", "id": decision_id, "title": "有線でつなぐ"}]
+
+
+def test_same_value_with_new_source_updates_source(linux, decision_id):
+    set_subject("linux-pc", facts=[{"key": "net", "value": "有線"}])
+    res = set_subject(
+        "linux-pc", facts=[{"key": "net", "value": "有線", "source": {"type": "decision", "id": decision_id}}]
+    )
+    assert res["facts"][0]["result"] == "source_updated"
+    fact = get_subject("linux-pc")["facts"][0]
+    assert fact["source"] == {"type": "decision", "id": decision_id}
+
+
+def test_input_shapes_rejected_as_errors(linux):
+    assert "handle" in set_subject("Linux-PC", kind="machine")["error"]
+    assert "remove_aliases" in set_subject("linux-pc", remove_aliases=[1])["error"]
+    assert "name" in set_subject("linux-pc", name=123)["error"]
+
+
+def test_handle_lookup_ignores_surrounding_spaces(linux):
+    assert get_subject(" linux-pc ")["handle"] == "linux-pc"
