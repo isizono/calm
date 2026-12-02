@@ -1365,6 +1365,42 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_subject:
+    post:
+      tags:
+      - misc
+      summary: 機械・repoなどの対象を引く（get a machine or repo with its current facts）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                subject:
+                  anyOf:
+                  - type: string
+                  - type: integer
+                  - type: 'null'
+                  default: null
+                kind:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                history:
+                  default: false
+                  type: boolean
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/get_timeline:
     post:
       tags:
@@ -2134,6 +2170,104 @@ paths:
                   type: string
               required:
               - alias
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/set_subject:
+    post:
+      tags:
+      - misc
+      summary: 機械・repoなど記録の外にある対象を作る・更新する（register/update a machine or repo and its facts）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                handle:
+                  type: string
+                kind:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                name:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                description:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                anchor:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                tag:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                aliases:
+                  anyOf:
+                  - items:
+                      anyOf:
+                      - type: string
+                      - additionalProperties: true
+                        type: object
+                    type: array
+                  - type: 'null'
+                  default: null
+                remove_aliases:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                facts:
+                  anyOf:
+                  - items:
+                      additionalProperties: true
+                      type: object
+                    type: array
+                  - type: 'null'
+                  default: null
+                verified_by:
+                  default: claude
+                  enum:
+                  - claude
+                  - human
+                  type: string
+                link:
+                  anyOf:
+                  - items:
+                      additionalProperties: true
+                      type: object
+                    type: array
+                  - type: 'null'
+                  default: null
+                unlink:
+                  anyOf:
+                  - items:
+                      additionalProperties: true
+                      type: object
+                    type: array
+                  - type: 'null'
+                  default: null
+              required:
+              - handle
               type: object
       responses:
         '200':

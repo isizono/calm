@@ -2,8 +2,8 @@
 watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
-last-synced: 2026-10-07
-last-synced-migration: 0092
+last-synced: 2026-12-02
+last-synced-migration: 0094
 -->
 
 # CALM DBスキーマ v0
@@ -106,7 +106,7 @@ erDiagram
 | `decision_tags` | — | decision ↔ tag junction |
 | `log_tags` | — | log ↔ tag junction |
 | `material_tags` | — | material ↔ tag junction |
-| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属（ポリモーフィック） |
+| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属 + 記録と subject をつなぐ about（ポリモーフィック、about は relations_view に出さない） |
 | `activity_dependencies` | — | activity 間の有向 depends_on |
 | `decision_supersedes` | — | decision 間の有向 supersedes/destabilizes（kind列で区別） |
 | `decision_destabilization_resolutions` | — | destabilizesエッジ単位の解消記録（reaffirmed/revised/retracted） |
@@ -129,6 +129,10 @@ erDiagram
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
+| `subject_kinds` | — | subject の種別（machine / repo）。種別を足すときは行を足す |
+| `subjects` | subject | 機械・repoなど記録の外にある対象（handle で一意） |
+| `subject_aliases` | — | subject の別名（大文字小文字無視で一意、3文字以上は既定で自動リンク対象） |
+| `subject_facts` | — | subject についての事実。key ごとに現行1件（superseded_by IS NULL）、置き換え履歴と確認日時を持つ |
 
 行数感（規模）はランタイム情報のため本ドキュメントでは未記載とする。
 

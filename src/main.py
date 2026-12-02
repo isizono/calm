@@ -49,6 +49,7 @@ from src.services import (
     session_ledger_service,
     session_registry_service,
     signal_service,
+    subject_service,
     timeline_service,
     topic_service,
     workflow_audit_service,
@@ -1991,6 +1992,46 @@ def remove_pin(
         失敗時: {"error": {"code": str, "message": str}}
     """
     return pin_service.remove_pin(source_type, source_ref, target_type, target_ref)
+
+
+@mcp.tool()
+def set_subject(
+    handle: str,
+    kind: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    anchor: str | None = None,
+    tag: str | None = None,
+    aliases: list[str | dict] | None = None,
+    remove_aliases: list[str] | None = None,
+    facts: list[dict] | None = None,
+    verified_by: Literal["claude", "human"] = "claude",
+    link: list[dict] | None = None,
+    unlink: list[dict] | None = None,
+) -> dict:
+    """機械・repoなど記録の外にある対象を作る・更新する（register/update a machine or repo and its facts）。渡した項目だけ変える。
+
+    handle: 一意の短い名前（英小文字・数字・-）。未登録なら新規作成でkind必須（machine/repo）
+    aliases: 別名。"Linux機" か {"alias", "auto_link"}。3文字以上は既定で自動リンク対象
+    facts: [{"key", "value", "verified"?, "source"?: {"type", "id"}}]。keyごとに現行は1件。値が変われば置き換え（履歴は残る）、同じ値ならverified=Trueのときだけ確認日時を進める、value=nullで取り下げ。IP・GPU・入っている道具など環境の事実はタグnotesでなくここに置く
+    verified_by: verified=Trueの事実を誰が確かめたか
+    link/unlink: この対象についての記録とのつながり。[{"type": "activity"|"decision"|"log"|"material", "id": int}]
+    """
+    return subject_service.set_subject(
+        handle, kind, name, description, anchor, tag, aliases, remove_aliases, facts, verified_by, link, unlink
+    )
+
+
+@mcp.tool()
+def get_subject(subject: str | int | None = None, kind: str | None = None, history: bool = False) -> dict:
+    """機械・repoなどの対象を引く（get a machine or repo with its current facts）。
+
+    subject: id・handle・別名のどれか。省略すると一覧（kindで絞れる）
+    history: 置き換え・取り下げ済みの事実も返す
+
+    Returns: 1件なら {handle, kind, name, aliases, facts: [{key, value, verified_at, verified_by, age_days, source?, source_retracted?}], recent_links}。age_daysは確認（無ければ記録）からの日数なので、古い事実は確かめてから使う
+    """
+    return subject_service.get_subject(subject, kind, history)
 
 
 @mcp.tool()
