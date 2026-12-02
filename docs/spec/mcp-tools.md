@@ -32,7 +32,7 @@ last-synced-migration: 0077
 - `title`: 決定の要点を表す1行（35字以内）。check-in・timeline・search等の見出しに使われるため付与を推奨。省略時はdecision本文にfallback。タグに`layer:direction`を含む場合は必須（省略・空文字は当該itemが`errors`に`ITEM_ERROR`として格納され、decision自体は作成されない）。
 - `tags`: 省略時はtopicのタグを継承。内容を表すタグを積極的に追加することが望ましい。namespace規約はdocs/architecture/invariants.mdの「タグnamespace」節を参照。
 - `propagate_to`: `{type: "habit" | "tag_note", content: string, tag?: string}`。tagはtype="tag_note"のとき必須。type="tag_note"は教訓・注意点のみに使い、仕様・手順の全文転記には使わない。
-- `resolves`: このdecisionが答えになるgoal条件のidの配列（`add_logs`の各itemも同じ引数を持つ）。同じitemのSAVEPOINTの中で、各条件を`state='satisfied'`・`bound=(decision, 新id)`・`last_satisfied_at`/`checked_at`=現在・`checked_by='claude'`にする。束縛先がopenのaskなら、既存の回答経路でそのaskもanswered（回答本文は新しい記録を指す1行）にする。条件が無い・openでない・goalが判定済み・activity/decision/log/materialに束縛済み（張り替えるとそのポインタを失う）のいずれかなら当該itemが`ITEM_ERROR`になり、decisionも作られない。
+- `resolves`: このdecisionが答えになるgoal条件のidの配列（`add_logs`の各itemも同じ引数を持つ）。同じitemのSAVEPOINTの中で、各条件を`state='satisfied'`・`bound=(decision, 新id)`・`last_satisfied_at`/`checked_at`=現在・`checked_by='claude'`にする。束縛先がopenのaskなら、既存の回答経路でそのaskもanswered（回答本文は新しい記録を指す1行）にする。条件が無い・openでない・goalが判定済み・activity/decision/log/materialに束縛済み（張り替えるとそのポインタを失う）のいずれかなら当該itemが`ITEM_ERROR`になり、decisionも作られない。`add_material`には`resolves`が無い（materialは束縛先にはなれるので、materialで答えた待ちは`update_goal`の`edit`で束縛を張って`set`で閉じる）。
 
 **返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...]}`。
 - `related_decisions`（応答トップレベル、呼び出し全体で同topic内の類似decision上位3件、各`{type, id, title, snippet}`。similarity降順、閾値未満・embeddingサーバー未起動・セッション内で提示済みのdecisionは含まれない）は既存decisionとの矛盾・重複に気づくための導線。

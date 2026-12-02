@@ -4,9 +4,8 @@
 - update_goal の set op の checked / checked_by、人待ち条件を根拠なしで satisfied にする拒否
 - log/material 束縛の読み出し時の済/崩れ導出、get_goal の checked_at / checked_by
 """
-import time
-
 from src.db import get_connection
+from src.services import ask_notify
 from src.services import ask_service as ak
 from src.services import goal_service as gs
 from src.services.activity_service import add_activity
@@ -147,6 +146,36 @@ class TestResolvesOnAddLogs:
         assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "log", log_id)
 
 
+    def test_resolves_notifies_answered_ask_after_commit(self, temp_db, monkeypatch):
+        calls: list[tuple[int, str]] = []
+        monkeypatch.setattr(ask_notify, "write_notification", lambda ask_id, status: calls.append((ask_id, status)))
+        act = _activity()
+        ask_id = ak.add_ask("通知を待つ問い", tags=["domain:test"], blocks=[act], notify=True)["id"]
+        _, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        result = _log("答えた", resolves=[cond_id])
+        assert result["errors"] == []
+        assert calls == [(ask_id, "answered")]
+
+    def test_failure_later_in_item_rolls_back_ask_answer_and_skips_notify(self, temp_db, monkeypatch):
+        calls: list[tuple[int, str]] = []
+        monkeypatch.setattr(ask_notify, "write_notification", lambda ask_id, status: calls.append((ask_id, status)))
+        act = _activity()
+        ask_id = ak.add_ask("通知を待つ問い", tags=["domain:test"], blocks=[act], notify=True)["id"]
+        _, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        # 1件目でaskを回答済みにしたあと、2件目の条件が無くてitemごと巻き戻る
+        result = _log("答えた", resolves=[cond_id, 999999])
+        assert result["created"] == []
+        assert calls == []
+        conn = get_connection()
+        try:
+            status = conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()["status"]
+        finally:
+            conn.close()
+        assert status == "open"
+        row = _cond(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", "ask", ask_id)
+
+
 class TestResolvesOnAddDecisions:
     def test_decision_resolves_open_conditions(self, temp_db):
         _, (c1, c2) = _goal_with([HUMAN, {"statement": "外部の返事", "actor": "external"}])
@@ -214,6 +243,27 @@ class TestHumanSatisfiedRule:
             row = _cond(cond_id)
             assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "log", log_id)
 
+    def test_human_bound_to_activity_without_note_rejected(self, temp_db):
+        child = _activity()
+        goal_id, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "activity", "id": child}}])
+        result = gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "satisfied"}])
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_human_bound_to_open_ask_without_note_rejected(self, temp_db):
+        act = _activity()
+        ask_id = ak.add_ask("未回答の問い", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        goal_id, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        result = gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "satisfied"}])
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_human_bound_to_answered_ask_allowed(self, temp_db):
+        act = _activity()
+        ask_id = ak.add_ask("回答済みの問い", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        ak.answer_ask(ask_id, "Aで")
+        goal_id, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        result = gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "satisfied"}])
+        assert "error" not in result
+
     def test_claude_satisfied_without_note_allowed(self, temp_db):
         goal_id, (cond_id,) = _goal_with([{"statement": "テストが通る", "actor": "claude"}])
         result = gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "satisfied"}])
@@ -230,9 +280,9 @@ class TestHumanSatisfiedRule:
 class TestChecked:
     def test_checked_only_bumps_checked_at(self, temp_db):
         goal_id, (cond_id,) = _goal_with([HUMAN])
+        _exec("UPDATE goal_conditions SET updated_at = datetime('now', '-1 hours') WHERE id = ?", (cond_id,))
         before = _cond(cond_id)
         assert before["checked_at"] is None
-        time.sleep(1.1)
         result = gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "checked": True}])
         assert "error" not in result
         after = _cond(cond_id)

@@ -9,6 +9,7 @@ decision_service・discussion_log_service から goal_service を import する�
 from __future__ import annotations
 
 import sqlite3
+from typing import Literal
 
 from src.services.internal_id_patterns import FULLWORD_TO_CODE
 
@@ -31,7 +32,7 @@ def parse_resolves(value: object) -> list[int]:
 def resolve_conditions_with_conn(
     conn: sqlite3.Connection,
     condition_ids: list[int],
-    record_type: str,
+    record_type: Literal["log", "decision"],
     record_id: int,
     notify_asks: list[int],
 ) -> list[dict]:
@@ -46,6 +47,8 @@ def resolve_conditions_with_conn(
 
     Returns: [{"id_raw": 条件id, "goal_handle": str}, ...]
     """
+    if record_type not in ("log", "decision"):
+        raise ValueError(f"resolves: unsupported record type {record_type!r}")
     # ask_service は decision_service を import しているため遅延 import にする
     from src.services import ask_service
 

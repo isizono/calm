@@ -429,7 +429,7 @@ def set_goal(activity_id: int, goal: dict | None, replace: bool = False) -> dict
 # ========================================
 
 
-def _apply_change_add(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _apply_change_add(conn: sqlite3.Connection, goal_id: int, change: dict, _satisfied: set[int]) -> dict | None:
     result = _validate_condition_form(change)
     if not result["ok"]:
         return result["error"]
@@ -455,7 +455,8 @@ def _get_condition_for_goal(conn: sqlite3.Connection, goal_id: int, condition_id
     return {"ok": True, "row": row}
 
 
-def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict, satisfied: set[int]) -> dict | None:
+    """条件の状態を書く。open/waivedからsatisfiedへ移した条件のidをsatisfiedに積む。"""
     lookup = _get_condition_for_goal(conn, goal_id, change.get("id"))
     if not lookup["ok"]:
         return lookup["error"]
@@ -494,6 +495,7 @@ def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict) -> d
     values: list = [state, note]
     if state == "satisfied" and row["state"] != "satisfied":
         set_parts.append("last_satisfied_at = CURRENT_TIMESTAMP")
+        satisfied.add(row["id"])
     if state != row["state"]:
         set_parts.append("checked_at = CURRENT_TIMESTAMP, checked_by = ?")
         values.append(checked_by)
@@ -506,27 +508,35 @@ def _check_human_satisfied_evidence(conn: sqlite3.Connection, condition_ids: lis
     """setでsatisfiedにした人待ち（actor=human/external）の条件に、答えの在り処があるかを確かめる。
 
     同じ呼び出しのeditで束縛を張る順序に依らないよう、全changesの適用後に見る。
-    束縛（答えを書いた記録・ask等）も空でないnoteも無ければVALIDATION_ERROR。
+    答えの在り処と数えるのは、記録（decision/log/material）への束縛、回答済み（open・
+    withdrawn以外）のaskへの束縛、空でないnoteのいずれか。activityへの束縛や未回答の
+    askへの束縛は答えそのものではないため数えない。
     自動経路（add_logs/add_decisionsのresolves、addで終端の条件を作る事後記録）は対象外。
     """
     for cond_id in condition_ids:
         row = conn.execute(
-            "SELECT actor, state, note, bound_type FROM goal_conditions WHERE id = ?", (cond_id,)
+            """
+            SELECT gc.actor, gc.state, gc.note, gc.bound_type, k.status AS ask_status
+            FROM goal_conditions gc
+            LEFT JOIN asks k ON gc.bound_type = 'ask' AND k.id = gc.bound_id
+            WHERE gc.id = ?
+            """,
+            (cond_id,),
         ).fetchone()
-        if (
-            row["actor"] in ("human", "external")
-            and row["state"] == "satisfied"
-            and row["bound_type"] is None
-            and not _is_non_empty_str(row["note"])
-        ):
+        has_answer = (
+            row["bound_type"] in _RECORD_BOUND_TYPES
+            or (row["bound_type"] == "ask" and row["ask_status"] not in (None, "open", "withdrawn"))
+            or _is_non_empty_str(row["note"])
+        )
+        if row["actor"] in ("human", "external") and row["state"] == "satisfied" and not has_answer:
             return _validation_error(
                 f"condition {cond_id} is a {row['actor']} wait: bind the record holding the answer "
-                "(edit bound, e.g. {type: 'log', id}) or pass a note saying what answered it"
+                "(edit bound to a log/decision/material or an answered ask) or pass a note saying what answered it"
             )
     return None
 
 
-def _apply_change_edit(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _apply_change_edit(conn: sqlite3.Connection, goal_id: int, change: dict, _satisfied: set[int]) -> dict | None:
     lookup = _get_condition_for_goal(conn, goal_id, change.get("id"))
     if not lookup["ok"]:
         return lookup["error"]
@@ -662,20 +672,14 @@ def update_goal_with_conn(
         conn.execute("UPDATE goals SET statement = ? WHERE id = ?", (statement.strip(), goal_id))
 
     applied = 0
-    newly_satisfied: list[int] = []
+    newly_satisfied: set[int] = set()
     for change in changes:
-        if change["op"] == "set" and change.get("state") == "satisfied" and isinstance(change.get("id"), int):
-            before = conn.execute(
-                "SELECT state FROM goal_conditions WHERE id = ? AND goal_id = ?", (change.get("id"), goal_id)
-            ).fetchone()
-            if before is not None and before["state"] != "satisfied":
-                newly_satisfied.append(change["id"])
         applier = _CHANGE_APPLIERS[change["op"]]
-        err = applier(conn, goal_id, change)
+        err = applier(conn, goal_id, change, newly_satisfied)
         if err:
             return err
         applied += 1
-    evidence_err = _check_human_satisfied_evidence(conn, newly_satisfied)
+    evidence_err = _check_human_satisfied_evidence(conn, sorted(newly_satisfied))
     if evidence_err:
         return evidence_err
 
