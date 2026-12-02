@@ -543,6 +543,41 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/audit_workflow:
+    post:
+      tags:
+      - misc
+      summary: 運用の詰まり・摩擦をサーバー側の集計で点検する（audit workflow smells）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                days:
+                  default: 7
+                  type: integer
+                detectors:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                record:
+                  default: false
+                  type: boolean
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/check_in:
     post:
       tags:

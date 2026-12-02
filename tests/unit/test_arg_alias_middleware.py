@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastmcp.exceptions import ToolError
 
-from src.middleware.arg_alias_middleware import ArgAliasMiddleware
+from src.middleware.arg_alias_middleware import ArgAliasMiddleware, is_known_alias
 
 
 async def _run(tool, arguments):
@@ -300,3 +300,23 @@ async def test_alias_with_undecodable_json_string_is_renamed_but_not_decoded():
 )
 async def test_values_are_normalized(tool, args, expected):
     assert await _run(tool, dict(args)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,arg",
+    [
+        ("search", "query"),
+        ("add_logs", "entries"),
+        ("get_logs", "topic_id"),
+        ("get_decisions", "activity_id"),
+        ("search", "topic_id"),
+        ("get_topics", "topic_ids"),
+        ("get_map", "depth"),
+    ],
+)
+async def test_is_known_alias_agrees_with_what_the_middleware_rewrites(tool, arg):
+    """別名一覧に載っていても書き換えられない名前を「既知」と答えると、別名の候補から漏れる。"""
+    rewritten = await _run(tool, {arg: 1})
+
+    assert is_known_alias(tool, arg) == (arg not in rewritten)

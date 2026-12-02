@@ -1,0 +1,7 @@
+# 雛形。@CALM_ROOT@ を置き換えてから使う（README.md参照）
+[Unit]
+Description=CALM workflow audit (one shot)
+
+[Service]
+Type=oneshot
+ExecStart=@CALM_ROOT@/.venv/bin/python @CALM_ROOT@/scripts/audit_workflow_daily.py --record
