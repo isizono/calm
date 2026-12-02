@@ -555,6 +555,9 @@ def _fold_subjects(response: dict) -> None:
         else:
             items.pop()
             block["more"] = block.get("more", 0) + 1
+    if not items:
+        # 全部畳んだら items を残さず、対象がいくつあったかだけを出す
+        block.pop("items", None)
 
 
 def _fold_tag_notes(response: dict) -> None:

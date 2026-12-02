@@ -87,6 +87,16 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 **副作用**: statusがin_progress以外なら自動的にin_progressに更新。
 **呼び出し基準**: 既存アクティビティに関連する作業を始めるとき。
 
+### 2.19 対象への自動リンク（add_activity / add_decisions / add_logs / add_material）
+
+記録を新しく書くと、本文に対象（`set_subject`で登録した機械・repo）の別名が出ていれば、その記録と対象を`about`でつなぐ（`get_subject`の`recent_links`と`check_in`の`env.subjects`に出る）。
+
+- 使うのは`auto_link`がtrueの別名（3文字以上）だけ。handleは使わない。本文で拾いたい名前は別名として登録する
+- 見る列: activity=title・description、decision=title・decision（reasonは見ない。却下案で別の対象に触れることが多いため）、log=title・content、material=title・content
+- 大文字小文字は区別しない。別名の端と同じ種類の文字（英数字・漢字・カタカナ）が隣にあれば別の語とみなす（`calm`は`calmly`に、`Linux機`は`Linux機能`に当たらない）
+- 書き込みと同じトランザクションの中で行い、失敗しても記録の書き込みは巻き込まない（自動リンクだけが無くなる）
+- 新しく書いたときだけ。更新（`update_activity`・`update_material`）やimport_bundleでは張らない。張り直し・外すのは`set_subject`の`link`/`unlink`
+
 ### 2.32 pull_precedents
 
 | 名前 | 型 | 必須 | デフォルト | 説明 |

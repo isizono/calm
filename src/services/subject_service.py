@@ -472,14 +472,18 @@ def _script(ch: str) -> str | None:
     return None
 
 
-def _mentions(text: str, alias: str) -> bool:
-    """本文が別名に触れているか。
+def _fold_case(s: str) -> str:
+    """大文字小文字をそろえる。長さが変わる文字（"İ" など）はそのまま残し、位置をずらさない。"""
+    return "".join(c if len(low := c.lower()) != 1 else low for c in s)
+
+
+def _mentions(low: str, needle: str) -> bool:
+    """本文が別名に触れているか（どちらも _fold_case 済みで渡す）。
 
     別名の端の文字と、本文で隣り合う文字が同じ種類（英数字・漢字・カタカナ）なら、
     別の語の一部とみなして一致にしない（"calm" と "calmly"、"Linux機" と "Linux機能"、
     "ラボ" と "ラボラトリー"）。ひらがな・記号・空白は区切りになる。
     """
-    low, needle = text.lower(), alias.lower()
     head, tail = _script(needle[0]), _script(needle[-1])
     start = 0
     while (pos := low.find(needle, start)) >= 0:
@@ -499,10 +503,13 @@ def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]])
     handle は普通の語と区別できないため。本文で拾いたい名前は別名として登録する）。
     Returns: 新しく張ったつながり [{type, id, subject}]。
     """
-    aliases = conn.execute(
-        "SELECT a.alias, s.id AS subject_id, s.handle FROM subject_aliases a "
-        "JOIN subjects s ON s.id = a.subject_id WHERE a.auto_link = 1"
-    ).fetchall()
+    aliases = [
+        {"needle": _fold_case(r["alias"]), "subject_id": r["subject_id"], "handle": r["handle"]}
+        for r in conn.execute(
+            "SELECT a.alias, s.id AS subject_id, s.handle FROM subject_aliases a "
+            "JOIN subjects s ON s.id = a.subject_id WHERE a.auto_link = 1"
+        )
+    ]
     if not aliases:
         return []
     linked = []
@@ -514,10 +521,10 @@ def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]])
         row = conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE id = ?", (eid,)).fetchone()
         if row is None:
             continue
-        text = "\n".join(str(v) for v in row if v)
+        text = _fold_case("\n".join(str(v) for v in row if v))
         done: set[int] = set()
         for a in aliases:
-            if a["subject_id"] in done or not _mentions(text, a["alias"]):
+            if a["subject_id"] in done or not _mentions(text, a["needle"]):
                 continue
             done.add(a["subject_id"])
             if link_with_conn(conn, a["subject_id"], etype, eid):
@@ -529,7 +536,9 @@ def autolink_in_write_with_conn(conn: sqlite3.Connection, records: list[tuple[st
     """記録を書くサービスが commit の直前に呼ぶ。失敗しても本来の書き込みは巻き込まない。
 
     サービス層で呼ぶのは、add_activity が同じ呼び出しの中で返す check_in に
-    つながった対象を出すため、また import や ask の回答経由の書き込みも拾うため。
+    つながった対象を出すため（ask の回答で add_logs 等を経由する書き込みもここで拾う）。
+    import_bundle は別の実体の記録を写すだけなので対象にしない。更新（update_*）でも
+    張り直さない。つなぎ直したいときは set_subject の link/unlink を使う。
     """
     if not records:
         return
@@ -554,7 +563,9 @@ def subjects_for_activity_with_conn(conn: sqlite3.Connection, activity_id: int) 
     """activity に関わる対象と、その現行の事実を返す（check_in 用）。対象が無ければ None。
 
     関わる対象 = activity と about でつながった対象（先に並べる）＋ activity のタグに
-    tag_id が一致する対象（例: domain:calm の作業なら repo calm）。
+    tag_id が一致する対象（例: domain:calm の作業なら repo calm）。上限を超えた分は
+    直接つながった対象を残し、タグ一致の対象を kind・handle 順の後ろから落とす
+    （落ちた数は more。どれが落ちたかは get_subject で引く）。
     Returns: {"items": [...], "more"?: 出しきれなかった対象の数}
     """
     rows = conn.execute(

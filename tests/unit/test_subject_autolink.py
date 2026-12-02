@@ -18,6 +18,7 @@ from src.services.discussion_log_service import add_logs
 from src.services.material_service import add_material
 from src.services.subject_service import (
     CHECKIN_SUBJECTS_MAX,
+    _fold_case,
     _mentions,
     get_subject,
     set_subject,
@@ -55,24 +56,52 @@ def _links(handle):
         ("(calm)", "calm", True),
         ("ラボラトリー", "ラボ機材", False),
         ("ミニラボで", "ラボ", False),
+        ("İ calm", "calm", True),  # 小文字化で長さが変わる文字があっても位置がずれない
+        ("calmİ", "calm", True),
     ],
 )
 def test_mentions_word_edges(text, alias, expected):
-    assert _mentions(text, alias) is expected
+    assert _mentions(_fold_case(text), _fold_case(alias)) is expected
 
 
-def test_writes_link_by_auto_aliases_only(subjects, topic_id):
-    logs = add_logs([
-        {"topic_id": topic_id, "content": "Linux機にRuby 3.3を入れた"},
-        {"topic_id": topic_id, "content": "ラボで作業した。oopsの件"},  # 2文字の別名と handle では拾わない
-    ])
-    first, second = (c["log_id"] for c in logs["created"])
+def test_log_links_by_auto_alias(subjects, topic_id):
+    log = add_logs([{"topic_id": topic_id, "content": "Linux機にRuby 3.3を入れた"}])["created"][0]["log_id"]
+    assert _links("linux-pc") == {("log", log)}
+
+
+def test_short_alias_and_handle_do_not_link(subjects, topic_id):
+    add_logs([{"topic_id": topic_id, "content": "ラボで作業した。oopsの件"}])  # 2文字の別名と handle
+    assert _links("linux-pc") == set() and _links("oops") == set()
+
+
+def test_decision_links_by_body_but_not_reason(subjects, topic_id):
     dec = add_decisions([
         {"topic_id": topic_id, "decision": "oops repoのCIを回す", "reason": "却下案: Linux機で回す"},
     ])["created"][0]["decision_id"]
-    mid = add_material(title="Linux機の手順", content="c", tags=TAGS, source="test")["material_id"]
-    assert _links("linux-pc") == {("log", first), ("material", mid)}  # decision の reason は見ない
     assert _links("oops") == {("decision", dec)}
+    assert _links("linux-pc") == set()
+
+
+def test_material_links_by_title(subjects):
+    mid = add_material(title="Linux機の手順", content="c", tags=TAGS, source="test")["material_id"]
+    assert _links("linux-pc") == {("material", mid)}
+
+
+def test_autolink_failure_keeps_the_write(subjects, topic_id, monkeypatch, caplog):
+    from src.services import subject_service
+
+    def boom(conn, records):
+        conn.execute("INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type) "
+                     "VALUES ('log', 1, 'subject', 1, 'about')")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(subject_service, "autolink_with_conn", boom)
+    log = add_logs([{"topic_id": topic_id, "content": "Linux機の作業"}])["created"][0]["log_id"]
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        assert conn.execute("SELECT 1 FROM discussion_logs WHERE id = ?", (log,)).fetchone() is not None
+        # 失敗した自動リンクの途中の書き込みは巻き戻っている
+        assert conn.execute("SELECT COUNT(*) FROM relations WHERE relation_type = 'about'").fetchone()[0] == 0
+    assert "subject autolink failed" in caplog.text
 
 
 def test_add_activity_checkin_shows_linked_subject(subjects):
@@ -133,3 +162,16 @@ def test_subjects_block_folds_over_cap():
     # 対象は残したまま事実から削り、削った数を more_facts に出す
     assert len(block["items"]) == 5
     assert all(len(i.get("facts", [])) + i["more_facts"] == 8 for i in block["items"])
+
+
+def test_subjects_block_folds_subjects_when_facts_run_out(monkeypatch):
+    from src.services import checkin_tier_service
+
+    monkeypatch.setattr(checkin_tier_service, "CHECKIN_SUBJECTS_CAP_CHARS", 10)
+    response = {"env": {"subjects": {"items": [
+        {"handle": f"m{n}", "kind": "machine", "name": "m", "facts": [{"key": "k", "value": "v", "age_days": 0}]}
+        for n in range(3)
+    ]}}}
+    checkin_tier_service._fold_subjects(response)
+    # 事実も対象も畳みきったら、空の items は残さず数だけ出す
+    assert response["env"]["subjects"] == {"more": 3}
