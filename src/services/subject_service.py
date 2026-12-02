@@ -16,14 +16,14 @@ from __future__ import annotations
 import sqlite3
 
 from src.db import get_connection
-from src.services.tag_service import ensure_tag_ids, parse_tag
+from src.services.tag_service import resolve_tag_ids, validate_and_parse_tags
 
-# about 行で対象とつなげる記録の種別 → テーブル名・表示用タイトル列
+# about 行で対象とつなげる記録の種別 → テーブル名・表示用タイトルの式（テーブル別名 t）
 LINKABLE_TYPES: dict[str, tuple[str, str]] = {
-    "activity": ("activities", "title"),
-    "decision": ("decisions", "title"),
-    "log": ("discussion_logs", "title"),
-    "material": ("materials", "title"),
+    "activity": ("activities", "t.title"),
+    "decision": ("decisions", "COALESCE(t.title, substr(t.decision, 1, 60))"),
+    "log": ("discussion_logs", "COALESCE(t.title, substr(t.content, 1, 60))"),
+    "material": ("materials", "t.title"),
 }
 # 事実の出典に指定できる種別（retracted_at を持つものは取り下げ検知に使う）
 _SOURCE_TYPES = frozenset(LINKABLE_TYPES)
@@ -39,18 +39,41 @@ class SubjectError(ValueError):
 
 
 def _resolve_subject_with_conn(conn: sqlite3.Connection, ref: str | int) -> sqlite3.Row | None:
-    """id・handle・別名のいずれかから subject 行を引く。"""
-    if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit()):
+    """id（int）・handle・別名から subject 行を引く。数字だけの文字列は handle・別名を先に見る。"""
+    if isinstance(ref, int):
+        return conn.execute("SELECT * FROM subjects WHERE id = ?", (ref,)).fetchone()
+    row = conn.execute("SELECT * FROM subjects WHERE handle = ?", (ref,)).fetchone()
+    if row is None:
+        row = conn.execute(
+            "SELECT s.* FROM subjects s JOIN subject_aliases a ON a.subject_id = s.id WHERE a.alias = ?",
+            (ref.strip(),),
+        ).fetchone()
+    if row is None and ref.isdigit():
         row = conn.execute("SELECT * FROM subjects WHERE id = ?", (int(ref),)).fetchone()
-        if row is not None:
-            return row
-    row = conn.execute("SELECT * FROM subjects WHERE handle = ?", (str(ref),)).fetchone()
-    if row is not None:
-        return row
-    return conn.execute(
-        "SELECT s.* FROM subjects s JOIN subject_aliases a ON a.subject_id = s.id WHERE a.alias = ?",
-        (str(ref).strip(),),
-    ).fetchone()
+    return row
+
+
+def _resolve_tag_id_with_conn(conn: sqlite3.Connection, tag: str) -> int | None:
+    """対象に対応づけるタグを既存タグから引く（新しいタグは作らない）。"" は対応を外す。"""
+    if tag == "":
+        return None
+    parsed = validate_and_parse_tags([tag])
+    if isinstance(parsed, dict):
+        raise SubjectError(parsed["error"]["message"])
+    if not parsed:
+        return None
+    ids = resolve_tag_ids(conn, parsed)
+    if not ids:
+        raise SubjectError(f"タグが見つかりません: {tag}（既存のタグだけ対応づけられる）")
+    return ids[0]
+
+
+def _strict_bool(value: object, what: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise SubjectError(f"{what} は true/false です: {value!r}")
+    return value
 
 
 def _record_exists(conn: sqlite3.Connection, entity_type: str, entity_id: int) -> bool:
@@ -94,7 +117,7 @@ def _set_fact_with_conn(
         raise SubjectError("facts の各要素には key が必要です")
     key = key.strip()
     value = fact.get("value")
-    verified = bool(fact.get("verified", False))
+    verified = _strict_bool(fact.get("verified"), "verified")
     verifier = fact.get("verified_by", default_verifier)
     if verifier not in _VERIFIERS:
         raise SubjectError(f"verified_by は {sorted(_VERIFIERS)} のいずれかです: {verifier}")
@@ -145,22 +168,25 @@ def _set_fact_with_conn(
 def _set_alias_with_conn(conn: sqlite3.Connection, subject_id: int, alias: str | dict) -> None:
     if isinstance(alias, dict):
         text, auto = alias.get("alias"), alias.get("auto_link")
+        if auto is not None:
+            auto = _strict_bool(auto, "auto_link")
     else:
         text, auto = alias, None
     if not isinstance(text, str) or len(text.strip()) < 2:
         raise SubjectError(f"別名は2文字以上です: {text!r}")
     text = text.strip()
-    if auto is None:
-        auto = len(text) >= AUTO_LINK_MIN_LEN
-    if auto and len(text) < AUTO_LINK_MIN_LEN:
-        raise SubjectError(f"{AUTO_LINK_MIN_LEN}文字未満の別名は自動リンクにできません: {text}")
-    owner = conn.execute("SELECT subject_id FROM subject_aliases WHERE alias = ?", (text,)).fetchone()
+    owner = conn.execute("SELECT subject_id, auto_link FROM subject_aliases WHERE alias = ?", (text,)).fetchone()
     if owner is not None and owner["subject_id"] != subject_id:
         raise SubjectError(f"別名 {text} は別の対象で使われています")
+    if auto is None:
+        # 指定が無ければ、既存の別名は今の設定のまま、新しい別名は長さで決める
+        auto = bool(owner["auto_link"]) if owner is not None else len(text) >= AUTO_LINK_MIN_LEN
+    if auto and len(text) < AUTO_LINK_MIN_LEN:
+        raise SubjectError(f"{AUTO_LINK_MIN_LEN}文字未満の別名は自動リンクにできません: {text}")
     conn.execute(
         "INSERT INTO subject_aliases (subject_id, alias, auto_link) VALUES (?, ?, ?) "
         "ON CONFLICT(alias) DO UPDATE SET auto_link = excluded.auto_link",
-        (subject_id, text, int(bool(auto))),
+        (subject_id, text, int(auto)),
     )
 
 
@@ -185,12 +211,9 @@ def set_subject(
     """
     conn = get_connection(load_vec=False)
     try:
-        conn.execute("PRAGMA foreign_keys = ON")
         row = conn.execute("SELECT * FROM subjects WHERE handle = ?", (handle,)).fetchone()
         created = row is None
-        tag_id = None
-        if tag is not None:
-            tag_id = ensure_tag_ids(conn, [parse_tag(tag)])[0]
+        tag_id = _resolve_tag_id_with_conn(conn, tag) if tag is not None else None
         if created:
             if not kind:
                 raise SubjectError(f"新しい対象 {handle} には kind が必要です")
@@ -199,7 +222,7 @@ def set_subject(
                 raise SubjectError(f"未登録の kind です: {kind}（登録済み: {known}）")
             cur = conn.execute(
                 "INSERT INTO subjects (kind, handle, name, description, anchor, tag_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (kind, handle, name or handle, description, anchor, tag_id),
+                (kind, handle, name or handle, description or None, anchor or None, tag_id),
             )
             assert cur.lastrowid is not None
             subject_id: int = cur.lastrowid
@@ -207,11 +230,13 @@ def set_subject(
             subject_id = row["id"]
             if kind is not None and kind != row["kind"]:
                 raise SubjectError(f"kind は変えられません（{row['kind']}）")
-            updates = {
-                k: v
-                for k, v in (("name", name), ("description", description), ("anchor", anchor), ("tag_id", tag_id))
-                if v is not None
-            }
+            # None は変えない、"" は空にする（name は空にできない）
+            updates: dict = {"name": name} if name else {}
+            for col, v in (("description", description), ("anchor", anchor)):
+                if v is not None:
+                    updates[col] = v or None
+            if tag is not None:
+                updates["tag_id"] = tag_id
             if updates:
                 cols = ", ".join(f"{k} = ?" for k in updates)
                 conn.execute(
@@ -296,10 +321,10 @@ def _current_facts_with_conn(conn: sqlite3.Connection, subject_ids: list[int]) -
 
 def _recent_links_with_conn(conn: sqlite3.Connection, subject_id: int, limit: int) -> list[dict]:
     parts = []
-    for etype, (table, title_col) in LINKABLE_TYPES.items():
+    for etype, (table, title_expr) in LINKABLE_TYPES.items():
         retracted = "AND t.retracted_at IS NULL" if etype in _HAS_RETRACTED_AT else ""
         parts.append(
-            f"SELECT '{etype}' AS type, t.id AS id, t.{title_col} AS title, t.created_at AS created_at "
+            f"SELECT '{etype}' AS type, t.id AS id, {title_expr} AS title, t.created_at AS created_at "
             f"FROM relations r JOIN {table} t ON t.id = r.source_id "
             f"WHERE r.source_type = '{etype}' AND r.target_type = 'subject' AND r.target_id = ? "
             f"AND r.relation_type = 'about' {retracted}"
@@ -362,12 +387,19 @@ def get_subject(subject: str | int | None = None, kind: str | None = None, histo
         result["facts"] = _current_facts_with_conn(conn, [row["id"]])[row["id"]]
         if history:
             past = conn.execute(
-                "SELECT key, value, observed_at, superseded_by FROM subject_facts "
+                "SELECT id, key, value, observed_at, superseded_by FROM subject_facts "
                 "WHERE subject_id = ? AND superseded_by IS NOT NULL ORDER BY key, id",
                 (row["id"],),
             ).fetchall()
             result["past_facts"] = [
-                {"key": p["key"], "value": p["value"], "observed_at": p["observed_at"]} for p in past
+                {
+                    "key": p["key"],
+                    "value": p["value"],
+                    "observed_at": p["observed_at"],
+                    # 置き換え先なしで取り下げた事実（superseded_by が自分自身）
+                    "retired": p["superseded_by"] == p["id"],
+                }
+                for p in past
             ]
         result["recent_links"] = _recent_links_with_conn(conn, row["id"], _RECENT_LINK_LIMIT)
         return result

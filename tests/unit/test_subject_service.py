@@ -13,6 +13,7 @@ from src.services.material_service import add_material
 from src.services.relation_service import get_map
 from src.services.retract_service import retract
 from src.services.subject_service import get_subject, set_subject
+from src.services.tag_service import update_tag
 from src.services.topic_service import add_topic
 
 TAGS = ["domain:test"]
@@ -124,9 +125,10 @@ def test_link_unlink_and_relations_graph_untouched(linux, decision_id, topic_id)
     assert set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}])["linked"] == 0  # 冪等
     links = get_subject("linux-pc")["recent_links"]
     assert {(link["type"], link["id"]) for link in links} == {("decision", decision_id), ("material", mid)}
-    # about 行は既存の関係グラフ（get_map）に出ない
+    # about 行は既存の関係グラフ（get_map）に出ない（decision の belongs_to 先 topic は出る）
     graph = get_map("decision", decision_id)
-    assert "subject" not in str(graph)
+    assert "error" not in graph
+    assert "subject" not in str(graph) and "topic" in str(graph)
     retract("material", [mid])
     assert [(link["type"], link["id"]) for link in get_subject("linux-pc")["recent_links"]] == [("decision", decision_id)]
     res = set_subject("linux-pc", unlink=[{"type": "decision", "id": decision_id}])
@@ -135,13 +137,63 @@ def test_link_unlink_and_relations_graph_untouched(linux, decision_id, topic_id)
     assert "link 先が見つかりません" in set_subject("linux-pc", link=[{"type": "log", "id": 424242}])["error"]
 
 
-def test_list_and_kind_immutable(linux):
-    set_subject("calm", kind="repo", tag="domain:calm", facts=[{"key": "default_branch", "value": "main"}])
+def test_list_and_kind_immutable(linux, topic_id):
+    set_subject("calm", kind="repo", tag="domain:test", facts=[{"key": "default_branch", "value": "main"}])
     assert get_subject()["subjects"] == [
         {"handle": "linux-pc", "kind": "machine", "name": "Linux機", "facts": 0},
         {"handle": "calm", "kind": "repo", "name": "calm", "facts": 1},
     ]
     assert [s["handle"] for s in get_subject(kind="repo")["subjects"]] == ["calm"]
-    assert get_subject("calm")["tag"] == "domain:calm"
+    assert get_subject("calm")["tag"] == "domain:test"
     assert "kind は変えられません" in set_subject("calm", kind="machine")["error"]
     assert "見つかりません" in get_subject("nope")["error"]
+
+
+def test_tag_must_exist_and_can_be_cleared(linux, topic_id):
+    assert "タグが見つかりません" in set_subject("linux-pc", tag="domain:typo")["error"]
+    assert "namespace" in set_subject("linux-pc", tag="foo:bar")["error"]
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tags WHERE name IN ('typo', 'bar')").fetchone()[0] == 0
+    set_subject("linux-pc", tag="domain:test", anchor="192.168.0.6")
+    assert (get_subject("linux-pc")["tag"], get_subject("linux-pc")["anchor"]) == ("domain:test", "192.168.0.6")
+    set_subject("linux-pc", tag="", anchor="")
+    assert (get_subject("linux-pc")["tag"], get_subject("linux-pc")["anchor"]) == (None, None)
+
+
+def test_subject_tag_follows_canonical(linux, topic_id):
+    add_topic(title="t2", description="d", tags=["domain:test2"])
+    set_subject("linux-pc", tag="domain:test2")
+    assert "error" not in update_tag("domain:test2", canonical="domain:test")
+    assert get_subject("linux-pc")["tag"] == "domain:test"
+
+
+def test_readd_alias_keeps_explicit_auto_link(linux):
+    set_subject("linux-pc", aliases=[{"alias": "Linux機", "auto_link": False}])
+    set_subject("linux-pc", aliases=["Linux機"])
+    assert {"alias": "Linux機", "auto_link": False} in get_subject("linux-pc")["aliases"]
+    assert "true/false" in set_subject("linux-pc", aliases=[{"alias": "Linux機", "auto_link": "no"}])["error"]
+
+
+def test_verified_must_be_bool(linux):
+    res = set_subject("linux-pc", facts=[{"key": "ip", "value": "1", "verified": "false"}])
+    assert "true/false" in res["error"]
+    assert get_subject("linux-pc")["facts"] == []
+
+
+def test_digit_handle_wins_over_id(linux):
+    set_subject("2024", kind="repo")
+    assert get_subject("2024")["handle"] == "2024"
+    assert get_subject(linux)["handle"] == "linux-pc"  # int は id として引く
+
+
+def test_history_marks_retired(linux):
+    set_subject("linux-pc", facts=[{"key": "ip", "value": "1"}])
+    set_subject("linux-pc", facts=[{"key": "ip", "value": "2"}])
+    set_subject("linux-pc", facts=[{"key": "ip", "value": None}])
+    past = get_subject("linux-pc", history=True)["past_facts"]
+    assert [(p["value"], p["retired"]) for p in past] == [("1", False), ("2", True)]
+
+
+def test_recent_link_title_falls_back_to_body(linux, decision_id):
+    set_subject("linux-pc", link=[{"type": "decision", "id": decision_id}])
+    assert get_subject("linux-pc")["recent_links"] == [{"type": "decision", "id": decision_id, "title": "Linux機は有線"}]

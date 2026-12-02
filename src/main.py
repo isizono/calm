@@ -2012,6 +2012,7 @@ def set_subject(
     """機械・repoなど記録の外にある対象を作る・更新する（register/update a machine or repo and its facts）。渡した項目だけ変える。
 
     handle: 一意の短い名前（英小文字・数字・-）。未登録なら新規作成でkind必須（machine/repo）
+    tag: 対応づける既存タグ（例 "domain:calm"）。その作業のcheck_inに出る。description/anchor/tagは""で空にする
     aliases: 別名。"Linux機" か {"alias", "auto_link"}。3文字以上は既定で自動リンク対象
     facts: [{"key", "value", "verified"?, "source"?: {"type", "id"}}]。keyごとに現行は1件。値が変われば置き換え（履歴は残る）、同じ値ならverified=Trueのときだけ確認日時を進める、value=nullで取り下げ。IP・GPU・入っている道具など環境の事実はタグnotesでなくここに置く
     verified_by: verified=Trueの事実を誰が確かめたか

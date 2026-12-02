@@ -48,6 +48,8 @@ tags:
   description: 横断検索・タグ検索・ID取得
 - name: session
   description: 並行セッションの別名管理
+- name: subject
+  description: 機械・repoなど対象と、その事実の登録・参照
 - name: tag
   description: タグの更新・分析
 - name: timeline
@@ -1368,7 +1370,7 @@ paths:
   /tools/get_subject:
     post:
       tags:
-      - misc
+      - subject
       summary: 機械・repoなどの対象を引く（get a machine or repo with its current facts）。
       requestBody:
         required: true
@@ -2183,7 +2185,7 @@ paths:
   /tools/set_subject:
     post:
       tags:
-      - misc
+      - subject
       summary: 機械・repoなど記録の外にある対象を作る・更新する（register/update a machine or repo and its facts）。
       requestBody:
         required: true

@@ -21,17 +21,34 @@ _REL = (
 
 
 @pytest.fixture
-def migrated_with_rows():
+def db_before_0094():
     with db_before_migration("0094") as db_path:
-        conn = get_connection(load_vec=False)
-        try:
-            conn.execute(_REL, ("decision", 1, "decision", 2, "related"))
-            conn.execute(_REL, ("activity", 5, "topic", 3, "belongs_to"))
-            conn.commit()
-        finally:
-            conn.close()
-        init_database()
         yield db_path
+
+
+def test_subject_rows_rejected_before_migration(db_before_0094):
+    conn = get_connection(load_vec=False)
+    try:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'subjects'").fetchone() is None
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(_REL, ("decision", 1, "subject", 1, "about"))
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@pytest.fixture
+def migrated_with_rows(db_before_0094):
+    conn = get_connection(load_vec=False)
+    try:
+        conn.execute(_REL, ("decision", 1, "decision", 2, "related"))
+        conn.execute(_REL, ("activity", 5, "topic", 3, "belongs_to"))
+        conn.execute("UPDATE relations SET created_at = '2026-01-02 03:04:05'")
+        conn.commit()
+    finally:
+        conn.close()
+    init_database()
+    yield db_before_0094
 
 
 def _conn():
@@ -50,11 +67,12 @@ def test_existing_relations_survive(migrated_with_rows):
     conn = _conn()
     try:
         rows = conn.execute(
-            "SELECT source_type, source_id, target_type, target_id, relation_type FROM relations ORDER BY source_type"
+            "SELECT source_type, source_id, target_type, target_id, relation_type, created_at "
+            "FROM relations ORDER BY source_type"
         ).fetchall()
         assert [tuple(r) for r in rows] == [
-            ("activity", 5, "topic", 3, "belongs_to"),
-            ("decision", 1, "decision", 2, "related"),
+            ("activity", 5, "topic", 3, "belongs_to", "2026-01-02 03:04:05"),
+            ("decision", 1, "decision", 2, "related", "2026-01-02 03:04:05"),
         ]
         view = conn.execute(
             "SELECT source_type, source_id, target_type, target_id FROM relations_view "
@@ -153,4 +171,30 @@ def test_alias_rules(migrated_with_rows):
             conn.execute("INSERT INTO subject_aliases (subject_id, alias) VALUES (?, 'linux機')", (sid,))
     finally:
         conn.rollback()
+        conn.close()
+
+
+def test_existing_cascade_triggers_still_target_relations(migrated_with_rows):
+    """legacy_alter_table=ON で再作成したので、既存のCASCADEトリガーは改名後の旧表でなく新しい relations を消す"""
+    conn = _conn()
+    try:
+        bodies = [r["sql"] for r in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_relations_cascade_delete_%'"
+        )]
+        assert len(bodies) == 6  # 既存5本 + subject
+        assert all("relations_old_0094" not in b for b in bodies)
+        did = conn.execute("INSERT INTO decisions (decision, reason) VALUES ('d', 'r')").lastrowid
+        sid = _subject(conn)
+        conn.execute(_REL, ("decision", did, "decision", did + 100, "related"))
+        conn.execute(_REL, ("decision", did, "subject", sid, "about"))
+        conn.commit()
+        conn.execute("DELETE FROM decisions WHERE id = ?", (did,))
+        conn.commit()
+        left = conn.execute(
+            "SELECT COUNT(*) AS c FROM relations WHERE (source_type = 'decision' AND source_id = ?) "
+            "OR (target_type = 'decision' AND target_id = ?)",
+            (did, did),
+        ).fetchone()["c"]
+        assert left == 0
+    finally:
         conn.close()
