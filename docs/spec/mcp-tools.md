@@ -12,7 +12,7 @@ last-synced-migration: 0077
 
 このドキュメントはツール横断の約束事と、docstringに収まらない返り値の形状だけを置く。各ツールの引数・返り値・用途は `src/main.py` の `@mcp.tool` デコレータ付き関数のdocstringが正本である。
 
-- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状（2.3・2.18・2.32・2.34・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
+- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状・挙動の詳細（2.3・2.18・2.32・2.34〜2.37・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
 - 全ツールの一覧・引数表は `docs/spec/openapi.yaml`（`scripts/generate_openapi.py` が `mcp.list_tools()` から自動生成し、CIで乖離を検出する）と `docs/reference.md` を使う。
 - ツール名・引数名・型名は外部APIとして直接参照されるためそのまま英語表記で残す。本文は常体（だ・である調）。
 - CALM内部ID（D#/M#/A#/L#/T#）は本文では使わず、論理名（decision/material/activity/log/topic）で書く。
@@ -79,7 +79,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
 `anchor.pinned.decisions`の各要素は、未resolveなdestabilizesエッジを持つ場合のみdestabilizationが付く。
-このactivityを`add_ask`のblocksでblockしているaskが1件以上あるときのみ`control.asks: {awaiting_answer, awaiting_triage}`が追加される（無ければキー自体が無い）。`awaiting_answer`はstatus='open'のask一覧（各`{id_raw, question, last_seen_at}`）、`awaiting_triage`はstatus='answered'かつ未トリアージのask一覧（各`{id_raw, question, answer_body, last_seen_at}`）。activities.statusがcompleted以外のときのみ配達され、promoted/dismissed/withdrawn済みのaskは配達されない。合わせて新しい順に最大5件、超過分は`more`（件数）と`next`（`get_asks`へのポインタ）に畳む。`awaiting_triage`の存在自体が「triage_askで振り分けるべき」という状態情報であり、`env.hints`にはこの旨のテキストを重複させない。activityが紐づくdomain:タグのnotesが推奨文字数の上限を超えている場合、`env.hints`に整理を促す文言（`notes_over_budget`）が1件追加される。他のimmediate hintと異なり恒久抑制マーカーは効かず、超過が解消するまで発火し続ける（`demote_tag_notes`でnotesを資材へ退避して縮めることを想定した設計）。
+このactivityを`add_ask`のblocksでblockしているaskが1件以上あるときのみ`control.asks: {awaiting_answer, awaiting_triage}`が追加される（無ければキー自体が無い）。`awaiting_answer`はstatus='open'のask一覧（各`{id_raw, question, last_seen_at}`）、`awaiting_triage`はstatus='answered'かつ未トリアージのask一覧（各`{id_raw, question, answer_body, last_seen_at}`）。activities.statusがcompleted以外のときのみ配達され、promoted/dismissed/withdrawn済みのaskは配達されない。合わせて新しい順に最大5件、超過分は`more`（件数）と`next`（`get_asks`へのポインタ）に畳む。`awaiting_triage`の存在自体が「resolve_ask(action="triage")で振り分けるべき」という状態情報であり、`env.hints`にはこの旨のテキストを重複させない。activityが紐づくdomain:タグのnotesが推奨文字数の上限を超えている場合、`env.hints`に整理を促す文言（`notes_over_budget`）が1件追加される。他のimmediate hintと異なり恒久抑制マーカーは効かず、超過が解消するまで発火し続ける（`demote_tag_notes`でnotesを資材へ退避して縮めることを想定した設計）。
 `control.neighbor_asks`は、このactivityと隣の作業（goalの親子関係にある作業、`depends_on`でつながる作業。向きは問わない）を止めている、未決（open）または回答済み未トリアージのaskのうち、このactivity自身は止めていないもの。`{items: [{id_raw, question, status, activity}], more?, next?}`で、`activity`はどの作業のaskかを示す作業の題。回答本文は載せない。`control.recent_settled_asks`は、このactivityと隣の作業を止めていたaskのうちトリアージから7日以内のもの。`{items: [{id_raw, question, activity, outcome, detail}], more?, next?}`で、`outcome`は`promoted`|`dismissed`、`detail`はpromoteなら昇格先decisionの見出し、dismissなら却下理由。どちらも新しい順に最大3件、超過分は`more`（件数）と`next`（超過したaskを止めている作業ごとの`get_asks(blocking_activity_id=<その作業>, status=null)`へのポインタ。最大3件）に畳み、該当が無ければキー自体を省く。`control`は10,000字の予算に数えない枠なので、予算の切り詰め対象は変わらない。
 `control.decision_candidates`は、記録役が決定事項の候補として退避したmaterial（素タグ`recorder-decision-candidate`）のうち、閉じていないものを新しい順に出す。対象は、このactivityに直接つながる候補と、このactivityの関連topicに属する候補。閉じているとは、retractされている、またはdecisionとの関係（`add_relation`）を持つこと。`{items: [{id_raw, title}], guide, more?}`で、`items`は最大3件（titleは60字で切る）、超過分は`more`（残りの件数）に畳む（ポインタは付けない。閉じると残りが次のcheck_inで出る）。`guide`は閉じ方の案内で、本文に明示的な承認があれば`add_decisions`で決定事項にして候補と`add_relation`で結ぶ（同じ決定事項が既にあればそれと結ぶ）、合意でなかったなら`retract`、曖昧ならユーザーに確かめる、という内容。該当が無ければキー自体を省く。`control`の3,000字の天井の中に収まるよう件数とtitleの長さを絞っている。
 `env.session`は呼び出し元のClaude Code CLIプロセスを解決できた場合`{"name": str, "alias": str, "alias_collision": bool}`、解決できない場合（非CLIクライアント、launcher登録が間に合っていない起動直後等）は`{"registered": false, "reason": "cli_unresolved"}`。このセッション別名レジストリ更新はベストエフォートであり、失敗してもcheck_in本体は成功応答を返す。`alias_collision`がtrueの場合にユーザーへ伝えるかどうかは呼び出し側（check-inスキル等）の責務であり、`env.hints`には重複させない。詳細は2.42bを参照。
@@ -98,6 +98,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | include_materials | bool | no | true | decision/topicに紐づくmaterialカタログを同時展開する（30件で打ち切り、超過時`materials_truncated=true`） |
 
 **返り値**: `{guarantee, routing, topics, budget, truncated, materials_truncated}`。`guarantee`は`enumerated`（routing成立・全件列挙完了）/ `routing_miss`（近傍topicなし）/ `routing_unavailable`（embeddingサーバー停止）のいずれか。`routing.mode`は`vector`（embedding routingで解決）/ `explicit`（topic_ids指定でrouting skip）/ `unavailable`（embeddingサーバー停止でrouting不能）。`routing.candidates`は各`{topic_id_raw, title, distance, selected}`（topic_ids指定時はdistanceなし。存在しないtopic_idを指定した場合は`{topic_id_raw, error: "not_found"}`）。`topics[].decisions`各要素は`detail="full"`（本文展開）または`detail="index"`（id/title等のみ、`get_by_ids`で本文追補可）。`detail="full"`のdecisionには`archived_tags`（{tag, archived_reason}の配列、該当なしでも空配列で常に付く）が付く。`detail="index"`のdecisionはtags自体を持たないためarchived_tagsも付かない。`budget`は本文予算（`budget_chars`）の配分結果（`limit/used/full/index_only`）に加え、レスポンス全体の実測文字数が実サイズ上限（既定32000字、`CALM_PRECEDENT_RESPONSE_CHARS_MAX`）を超えた場合の追加降格結果を`response_chars`（`{limit, measured, demoted}`）として持つ。full itemは配分順の逆順で`detail="index"`へ`demoted`件数分降格され、それでも超過するときは`topics[].materials`が`{type, id_raw, title}`のみへ縮退し`materials_truncated=true`になる。`response_chars`は`guarantee=enumerated`かつ対象decisionが1件以上のときのみ付与され、`routing_miss`/`routing_unavailable`時や対象topicのdecisionが0件のときは`budget`に`response_chars`キー自体が無い（この場合の状態は`guarantee`が既に開示している）。
+`topics[].decisions`の`material_ids`/`linked_decision_ids`はdecision↔material間の関連付けを表す。
 **動作**: `search`がランクtop-Nの確率的発見であるのに対し、本ツールは選ばれたtopicの非retract decisionを全件（最低でも索引粒度で）応答に含めることを保証する。read-only（statusを更新する副作用なし）。
 **関連**: 設計・裁定の前に近傍topicの判例を網羅確認したい場面で`get_decisions`/`check_in`のChoose節から参照される。
 
@@ -147,6 +148,38 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 - `record=true`でも、比べる記録が無い検出器の結果はsignalに積まない（初回は基準を作るだけ）。
 
 **副作用**: `record=false`では無い（検出中のDB接続は`query_only`）。`record=true`では資材1件の追加と、増えた検出ごとの`custom:workflow_smell`のsignalの記録。
+
+
+### 2.35 add_ask
+
+**同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、`context`と最終出現時刻は今回の値で上書きする。`kind`/`choices`/`notify`は今回渡した値を無視して初回投入時の値を保持する。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
+
+**通知**: `notify=True`（既定）のaskは、`resolve_ask`のanswer、またはtriageのdismissが実行されると`notify_path`（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`）へ1行追記される。Claude CodeではCALMのhookがこれを見て、askを積んだセッションを起こす。`resolve_ask(action="unsubscribe")`で後から外せるが、同一の問いが複数セッションから積まれた（要求元が2件以上の）askは、`notify_wanted`がask単位の単一フラグのため外せない。pull（`check_in`/`get_asks`）は通知希望の有無に関わらず常に見える。
+
+**resolve_askとの関係**: askの決着はすべて`resolve_ask`の`action`で行う。answer（open→answered）は1問1答で、トリアージ（promote/dismiss）は行わない（判定はLLMの仕事のため、次のcheck_inでの配達か`get_asks(triage_pending_only=true)`まで遅延する）。待ち状態の判定はaskのstatusで行うため、triage後も`ask_blocks`は残るが待ちとしては表示されない。withdrawは`ask_blocks`を削除し、要求元の記録は参照ログとして残す。
+
+### 2.36 get_overview
+
+DBの現状（アクティビティのstatus/heartbeat、askのstatus）から4節を1回で集計する。読み取り専用で、DBを一切書き換えない。
+
+- `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が`days`日以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
+- `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
+- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。担い手がhumanでopenのgoal条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（completed・shelvedのactivityに残った閉じ忘れ）に、条件文・goalのhandle・activity・経過日数（条件の更新日時から）つきで古い順に返す。
+- `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は「in_progressと宣言されているが`days`日動いていない」件数。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
+
+`working`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らないopen ask全体の件数なので`count`と一致しないことがある。
+
+### 2.37 export_bundle / import_bundle
+
+**export_bundle**:
+- 親topicの自動同梱: 選択されたdecision/logのbelongs_to先topicは必ずバンドルに含まれる（機械規則、ユーザー裁定を経ない）。activityには適用しない（activityは常に明示選択のみが対象）。
+- supersede先: 選択decisionのsupersede先（kind='replaces'）が選択集合外の場合、既定（`include_supersede_targets=False`）ではエッジ情報（複合キー）のみを運び実体は同梱しない。
+- 本文内参照の3段パイプライン: (1) 生の`X#NNN`参照を`{{cite:X#NNN}}`へ正規化（DB不在なら`[deleted X#NNN]`） (2) 参照先を複合キー形式へ書き換え（選択集合外でも書き換える。DB不在なら`[deleted X#NNN]`） (3) `#`省略形式等の残存生リテラルをマスク。マスク件数は`masked_literals`で返る。
+- `selection`は`manifest.yaml`の`selection`フィールドにそのまま書き込まれるだけで、読み取り側の実装は無い。
+
+**import_bundle**:
+- dry_run: (a) 再importの冪等性（hash一致は変化なし、不一致はtopic/activity/materialなら上書き候補・decision/logなら既定skip+警告） (b) ネイティブ重複の疑い（新規分のembedding類似検索。サーバー未起動時は`degraded=True`で継続） (c) タグ衝突（merge/create/archived_hit/alias_hitの4区分。domainタグ・notes持ちは`review_required`）を判定する。
+- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。タグ紐付けは追加のみ（外れたタグは削除しない）。
 
 ---
 

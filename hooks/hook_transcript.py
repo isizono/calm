@@ -331,7 +331,8 @@ def _try_parse_activity_id(text: str) -> int | None:
 def extract_ask_registrations(
     entries: list[TranscriptEntry],
 ) -> tuple[list[int], list[int]]:
-    """add_ask/unsubscribe_askの呼び出しをtranscriptエントリ群から抽出する。
+    """add_askと通知解除（resolve_ask(action="unsubscribe")、旧unsubscribe_ask）の
+    呼び出しをtranscriptエントリ群から抽出する。
 
     add_askはtool_use入力にask_idを含まない（レスポンスの"id"が正）ため、
     add_activityと同じ二段パターン（tool_use_idでtool_use/tool_resultを
@@ -368,7 +369,7 @@ def extract_ask_registrations(
                     use_id = block.get("id")
                     if use_id:
                         add_ask_use_ids.add(use_id)
-                elif short == "unsubscribe_ask":
+                elif _is_unsubscribe_call(short, block.get("input", {})):
                     use_id = block.get("id")
                     aid = block.get("input", {}).get("ask_id")
                     if use_id and aid is not None:
@@ -388,6 +389,21 @@ def extract_ask_registrations(
                         unsubscribed.append(unsubscribe_pending[use_id])
 
     return registered, unsubscribed
+
+
+def _is_unsubscribe_call(short: str, tool_input) -> bool:
+    """通知解除の呼び出しかを判定する。
+
+    現行はresolve_ask(action="unsubscribe")。統合前の旧ツールunsubscribe_askも
+    過去のtranscriptに残るため引き続き認識する。
+    """
+    if short == "unsubscribe_ask":
+        return True
+    return (
+        short == "resolve_ask"
+        and isinstance(tool_input, dict)
+        and tool_input.get("action") == "unsubscribe"
+    )
 
 
 def _parse_ask_id_from_result(result_content) -> int | None:

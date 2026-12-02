@@ -7,7 +7,7 @@ ask store（人間の判断待ちの問いのインボックス）に対して�
 - 対象読者: calmのMCPクライアント（Claude Code等）を経由せず、ブラウザ等から直接askを閲覧・回答したい外部アプリ
 - 認証: なし。calmはlocalhost（`127.0.0.1`）に他者がアクセスできる状況を脅威モデルに含めていないため、本APIも同じ前提を継承する。localhost以外からアクセス可能なネットワーク構成で運用する場合は、リバースプロキシ等で別途アクセス制御を行うこと
 - ベースURL: `http://localhost:52837`
-- 対象操作: askの一覧取得（`get_asks`相当）と回答（`answer_ask`相当）の2つに限定される。decision作成・トリアージ・取り下げ等、破壊的・機微な操作はこのAPIからは行えない
+- 対象操作: askの一覧取得（`get_asks`相当）と回答（`resolve_ask(action="answer")`相当）の2つに限定される。decision作成・トリアージ・取り下げ等、破壊的・機微な操作はこのAPIからは行えない
 
 ## Hostチェック / Originチェック / CORS
 
@@ -93,7 +93,7 @@ open状態のaskに1回だけ回答する。
   "status": "answered",
   "triage_pending": true,
   "blocked_activities": [7],
-  "next_step": "triage_askでpromote/dismissへ振り分けてください。"
+  "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。"
 }
 ```
 

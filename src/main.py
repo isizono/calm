@@ -375,32 +375,22 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
 
     呼び出し前に decision-record skill の判断ガイドを通すこと。
 
-    items: 決定事項情報の配列。各要素は以下のキーを持つ:
-        - topic_id (int, 必須): 関連するトピックのID
+    items: 決定事項の配列。各要素は
+        - topic_id (int, 必須)
         - decision (str, 必須): 決定内容
-        - reason (str, 必須): 決定の理由。任意で本文末尾に定型節（却下案:/適用条件:/適用外:/検証:/
-          隣接確認:）を書ける。書式・各節の意味は docs/precedent-format.md を参照。節はすべて
-          任意で、「該当なし」を埋めるための空項目・ダミー項目は書かないこと。
-        - title (str, optional): 決定の要点を表す1行（35字以内）。**付けることを強く推奨**
-          （check-in・timeline・search等の見出しに使われ可読性が大きく上がる）。省略時はdecision
-          本文にfallback。tagsに layer:direction を含む場合は必須（省略・空文字はエラー）
-        - tags (list[str], optional): 追加タグ。省略時はtopicのタグを継承。内容を表すタグを
-          積極的に追加すること。namespace規約は docs/architecture/invariants.md の
-          「タグnamespace」節を参照。例: ["intent:design", "naming-convention", "backward-compat"]
-        - propagate_to (dict, optional): 決定事項を注入先に伝搬する。
-            - type: "habit" | "tag_note"
-            - content: 伝搬先に書き込む文（decisionテキストとは別にエージェントが書き分ける）
-            - tag: タグ文字列（type="tag_note"の場合のみ必須）
-            type="tag_note"は教訓・注意点のみに使う。仕様・手順の全文転記には使わない。
+        - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
+          docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
+        - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
+        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す（namespace規約は
+          docs/architecture/invariants.mdの「タグnamespace」節）
+        - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
+          tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（応答トップレベル、呼び出し全体で同topic内の類似decision上位3件
-        [{type, id, title, snippet}]）は既存decisionとの矛盾・重複に気づくための導線。
-        tagsに layer:direction を含む要素には existing_direction_decisions と direction_note
-        も付く。reasonの定型節は precedent としてecho、書式ゆれ等があれば precedent_warnings
-        が付く（いずれもsoft validationであり、decision作成自体は拒否しない）。propagate_to
-        伝搬失敗時は応答トップレベルに propagation_failedが付く（decision作成済）。フィールド
-        形状の詳細は docs/spec/mcp-tools.md 2.3節を参照。
+        related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
+        layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
+        precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
+        propagation_failedが付く（decisionは作成済み）。形状の詳細はdocs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -503,41 +493,26 @@ def get_decisions(
     include_retracted: bool = False,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """
-    Choose: topic/activity に紐づく decision 一覧（list/get decisions）が欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
+    """Choose: topic/activity に紐づく decision 一覧（list/get decisions）が欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
 
     Args:
-        entity_type: エンティティタイプ（"topic" または "activity"）
-        entity_id: 対象エンティティのID
-        start_id: 取得開始位置の決定事項ID（ページネーション用）
-        limit: 取得件数上限（最大30件）
-        include_retracted: Trueのとき取り消し済み決定事項も含める（デフォルトFalse）
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-            docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        entity_type: "topic" | "activity"
+        entity_id: 対象のID
+        start_id: 取得開始位置のdecision ID（ページネーション）
+        limit: 件数上限（最大30）
+        include_retracted: Trueで取り消し済みも含める
+        flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        決定事項一覧（各decisionにtags付き）
-        entity_type == "activity" の場合はrelated topics（上限10件）経由でdecisions集約。
-            related topics が10件を超える場合、古い側の topic に属する decision は
-            total_count / truncated の対象外（この上限による切り捨ては可視化されない）。
-            activityに直接つないだdecisionは含まれない
-        total_count: 対象 topic 全体の decision 総件数（retractフィルタ適用後、limit/start_idの影響を受けない）
-        truncated: この応答が limit/start_id により後続の decision を打ち切ったとき true
-            （＝続きのページが存在する）。start_id 未指定時は total_count > limit と一致し、
-            start_id 指定時は start_id 以降にさらに残件があるかを表す
-        reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
-        docs/precedent-format.md）があるdecisionには precedent（{rejected_alternatives: 件数,
-        scope: bool, verification_anchors: [文字列, ...], adjacent_check: [文字列, ...]}）が
-        付く。節が無いdecisionにはキー自体が無い
-        （legacy本文と規約準拠本文の区別に使える。検証アンカーが空のdecisionは
-        「決定のみ・実測未確認」を意味する）
-        archived_tags: 応答に含まれるdecisionのタグのうちarchivedなものの集約
-            （{tag, archived_reason}の配列。該当なしでも空配列で常に付く）
-        未resolveなdestabilizesエッジ（add_relation(relation_type='destabilizes')で登録）を
-        持つdecisionには destabilization（{destabilized_by, unresolved_count, latest_source,
-        sources: [{decision_id, title, created_at, kind_reason}, ...]}）が付く。エッジが
-        無い、または全てresolve_destabilizationで解消済みのdecisionにはキー自体が無い。
-        is_superseded/supersede_chain（結論の置き換え）とは独立に併記され、両方成立しうる
+        decision一覧（各tags付き）。activity指定時はrelated topics（上限10件）経由の集約で、activity直結の
+        decisionは含まない（10件を超えた古い側のtopicのdecisionはtotal_count/truncatedにも数えず不可視）。
+        total_count: 対象topic全体の件数（retractフィルタ後、limit/start_idに依らない）。
+        truncated: 続きのページがあるときtrue。
+        precedent: reasonに定型節（docs/precedent-format.md）があるときだけ付く{rejected_alternatives: 件数,
+        scope: bool, verification_anchors: [...], adjacent_check: [...]}。検証アンカーが空なら「決定のみ・実測未確認」。
+        archived_tags: archivedタグの集約[{tag, archived_reason}]（常に付く）。
+        destabilization: 未resolveのdestabilizesエッジを持つときだけ付く（形状はdocs/spec/mcp-tools.md 3.2節）。
+        supersede（is_superseded/supersede_chain）とは独立で、両方成立しうる
     """
     flavor = _normalize_flavor(flavor)
     result = decision_service.get_decisions(entity_type, entity_id, start_id, limit, include_retracted=include_retracted)
@@ -559,44 +534,27 @@ def pull_precedents(
     include_materials: bool = True,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """
-    Choose: 設計・裁定の前に、近傍 topic の判例(decision)を網羅確認（pull precedents）したいとき。ランクtop-Nの確率的発見ならsearch、topic直下の一覧（LIMIT30・truncationの可視化なし）ならget_decisions。
+    """Choose: 設計・裁定の前に、近傍 topic の判例(decision)を網羅確認（pull precedents）したいとき。ランクtop-Nの確率的発見ならsearch、topic直下の一覧（LIMIT30・truncationの可視化なし）ならget_decisions。
 
-    設計文脈から近傍 topic を特定し、routing が当たった topic の非 retract decision を
-    ランク競争なしに全件、最低でも索引粒度で応答に含める。予算超過時も切り捨てず
-    truncated/budget で縮退を明示する。read-only（statusは更新しない。telemetryへの非同期書き込みはある）。
+    設計文脈から近傍topicを特定し、routingが当たったtopicの非retract decisionをランク競争なしに全件
+    （最低でも索引粒度で）返す。予算超過時も切り捨てずtruncated/budgetで縮退を明示する。read-only
+    （telemetryへの非同期書き込みのみ）。
 
     Args:
-        context: これから決めようとしている論点の記述（自由記述、2文字以上）。
-                 routing のクエリになる。topic_ids 指定時も telemetry 用に必須
-        topic_ids: 対象 topic を明示指定して routing をスキップする
-                   （embedding サーバー停止時でも動作する）
-        k: routing で採用する topic 数の上限（1..5にclamp）
-        budget_chars: 本文展開の文字数予算。省略時は config 既定値
-        include_materials: decision/topic直下のmaterialカタログを同時展開する
-                           （30件で打ち切り、超過時 materials_truncated=true）
-        flavor: citation展開モード（raw/internal/readable、既定internal）。
-                docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        context: これから決める論点の記述（2文字以上）。routingのクエリで、topic_ids指定時もtelemetry用に必須
+        topic_ids: 対象topicを明示してroutingを省く（embeddingサーバー停止時も動く）
+        k: routingで採用するtopic数の上限（1..5にclamp）
+        budget_chars: 本文展開の文字数予算（省略時はconfig既定値）
+        include_materials: decision/topic直下のmaterialカタログも展開（30件で打ち切り、materials_truncated=true）
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        {guarantee, routing, topics, budget, truncated, materials_truncated}
-        guarantee: "enumerated"（判例保証あり） / "routing_miss"（近傍topicなし、
-        前例なし扱い） / "routing_unavailable"（embeddingサーバー停止。topic_ids指定で回避可）
-        routing.candidates: 各{topic_id_raw, title, distance, selected}
-        （topic_ids指定時はdistanceなし。存在しないtopic_idはerror付き）
-        topics[].decisionsはdetail="full"（decision/reason全文+tags+sections[定型節
-        構造化、書式はdocs/precedent-format.md]+supersede_chain+archived_tags）または
-        detail="index"（id/title等のみ）。index落ち分はget_by_idsで追補可。
-        複数topicにbelongs_toするdecisionは最初のtopicのみ本文を持ち、他方は
-        index+also_in。
-        material_ids/linked_decision_idsはdecision↔material間の関連付け。
-        materials_truncatedはmaterialカタログの縮退（30件超過またはサイズ超過）を表す。
-        budgetはbudget_chars（本文文字数の一次予算）に基づく配分結果。実サイズ上限超過時は
-        full itemがindexへ追加降格され、guarantee=enumerated時のみ
-        budget.response_chars({limit, measured, demoted})に記録される。
-        詳細はdocs/spec/mcp-tools.md 2.32節参照。
-        未resolveなdestabilizesエッジを持つdecision itemにはdestabilizationが付く
-        （無ければキー自体が無い。フィールド形状はdocs/spec/mcp-tools.md 3.2節参照）。
+        {guarantee, routing, topics, budget, truncated, materials_truncated}。guaranteeは"enumerated"
+        （判例保証あり）/ "routing_miss"（近傍topicなし＝前例なし扱い）/ "routing_unavailable"（embedding
+        停止。topic_ids指定で回避可）。topics[].decisionsはdetail="full"（全文+tags+sections+supersede_chain+
+        archived_tags）か"index"（id/title等。get_by_idsで追補可）。複数topicに属するdecisionは最初のtopic
+        だけが本文を持ち、他はindex+also_in。routing.candidates・material_ids・budget.response_chars・
+        destabilizationの形状はdocs/spec/mcp-tools.md 2.32節・3.2節
     """
     flavor = _normalize_flavor(flavor)
     result = precedent_pull_service.pull_precedents(
@@ -663,69 +621,34 @@ def search(
     date_before: str | None = None,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """
-    キーワードで過去の記録（topic/decision/log/material/activity）を横断検索する（search past records by keyword）。
+    """キーワードで過去の記録（topic/decision/log/material/activity）を横断検索する（search past records by keyword）。
 
-    FTS5 trigramとベクトル検索のハイブリッド。RRFスコアで統合・ランキング。
-    2文字以上のキーワードを指定する。3文字以上のキーワードのみFTS5（完全一致trigram）が
-    発動し、ベクトル検索と併用される。2文字のキーワードはベクトル検索のみで評価され、
-    ベクトル検索が無効な環境ではKEYWORD_TOO_SHORTエラーになる。
-    配列で複数キーワードを渡すとAND検索（すべてを含む結果のみ返す）。
-    keyword_mode="or"でOR検索（いずれかを含む結果を返す）。
-    tagsでフィルタリング可能（AND結合）。未指定で全件検索。
-
-    精度を上げるヒント: キーワードが曖昧なときは、先にsearch_tagsで
-    関連タグを確認し、見つかったタグをtagsフィルタに指定すると効果的。
-    特にdomain:タグでスコープを絞ると、無関係な結果を排除できる。
+    FTS5 trigramとベクトル検索のハイブリッド（RRFで統合）。キーワードは2文字以上。完全一致（FTS5）は
+    3文字以上で発動し、2文字はベクトル検索のみ（ベクトル無効環境ではKEYWORD_TOO_SHORT）。
+    曖昧なときは先にsearch_tagsで関連タグを探し、tags（特にdomain:）で絞ると精度が上がる。
 
     Args:
-        keyword: 検索キーワード（2文字以上。完全一致検索は3文字以上のみ発動）。配列で複数指定時はAND検索
-        tags: タグフィルタ（AND条件。未指定=全件検索）
-        entity_type: 検索対象の絞り込み（'topic', 'decision', 'activity', 'log', 'material'。未指定で全種類）
-        limit: 取得件数上限（デフォルト10件、最大50件）
-        offset: スキップ件数（デフォルト0）。ページネーション用
-        keyword_mode: キーワード結合モード（"and" または "or"。デフォルト "and"）
-        include_details: Trueのとき上位10件にdetailsを自動添付する（デフォルトFalse）
-        domain: ドメインフィルタ。内部でtags=["domain:{domain}"]にマージされる
-        date_after: 日付フィルタ（以降）。YYYY-MM-DD or YYYY-MM-DD HH:MM:SS形式
-        date_before: 日付フィルタ（以前）。YYYY-MM-DD or YYYY-MM-DD HH:MM:SS形式
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-            docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        keyword: 検索キーワード。配列はkeyword_modeで結合（既定AND）
+        tags: タグフィルタ（AND。未指定=全件）
+        entity_type: 'topic'|'decision'|'activity'|'log'|'material'（未指定で全種類）
+        limit: 件数上限（既定10、最大50）
+        offset: スキップ件数（ページネーション）
+        keyword_mode: "and"（既定）|"or"
+        include_details: Trueで上位10件にdetailsを添付
+        domain: tags=["domain:{domain}"]にマージされる
+        date_after / date_before: 日付フィルタ（YYYY-MM-DD または YYYY-MM-DD HH:MM:SS）
+        flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        検索結果一覧（type, id, title, score, snippet, tags）
-        scoreは0〜1に正規化された関連度スコア。1.0は全検索ソースで1位（理論最大）。
-        片方のソースのみヒット時は最大0.5。目安: 0.4以上=高関連、0.15〜0.4=中関連、0.15未満=低関連。
-        snippetは各typeの対応するソースカラムの先頭200文字（materialはtitle優先表示）。
-        tagsはエンティティに紐づくタグ文字列のリスト。
-        include_details=Trueの場合、上位10件にdetailsが追加される。
-
-        search_methods_used: 実際に使われた検索手法のリスト（"fts5" / "vector" / "tag_like" の
-        部分集合）。"vector" が含まれないときはベクトル検索（embeddingサーバー）がこの呼び出し
-        時点で利用不可だったことを意味する。
-
-        degraded: bool。True はこの呼び出し時点でベクトル検索（embeddingサーバー）が利用不可
-        だったことを示す。この場合、結果はFTS5キーワード一致・タグ名一致のみに基づいており、
-        意味的には関連するが字面が異なる項目を取りこぼしている可能性がある。「類似する情報が
-        見つからない」と判断する前に degraded を確認し、True であれば少し時間を置くか
-        embeddingサーバーの起動を待ってから再検索することを検討する。False のときはベクトル
-        検索が実際に実行されたことを示し、ヒット件数が0件だった場合も False のままである
-        （「使えたが該当なし」と「使えなかった」を区別する）。バリデーションエラーなどベクトル
-        検索を試す前に結果が確定するケースでは degraded キー自体がレスポンスに存在しない。
-
-        nearby_tags: 検索結果に共起するタグの上位5件 [{"tag": str, "co_count": int}, ...]。
-        offset>0 のときは常に空リスト。
-
-        取り消し済み（retracted）のdecision/logはretract時に物理削除されているため、
-        検索結果には現れない。直接取得したい場合はget_decisions/get_logsで
-        include_retracted=Trueを指定する。
-
-        snippetでなく全文が必要な場合は、結果のtype+idをget_by_idsに渡す。
-
-        archived_tags: 応答に含まれる全結果のタグのうちarchivedなものの集約
-        （{tag, archived_reason}の配列。該当なしでも空配列で常に付く）。各結果アイテム
-        自体にもarchived（bool）・archived_tags（配列）・score_breakdown.archived_factor
-        が付く（全タグがarchivedのアイテムのみdemoteされ、archived: Trueになる）。
+        results: 各{type, id, title, score, snippet, tags}。scoreは0〜1（全ソース1位で1.0、片方のみヒットは
+        最大0.5。目安: 0.4以上=高関連、0.15未満=低関連）。snippetは先頭200字（全文はtype+idをget_by_idsへ）。
+        search_methods_used: "fts5"/"vector"/"tag_like"の部分集合。
+        degraded: Trueはベクトル検索（embeddingサーバー）が使えず字面一致のみの結果。「見つからない」と判断する
+        前に確認し、Trueなら待って再検索を検討する（実行できれば0件でもFalse。検索前のエラーではキー自体が無い）。
+        nearby_tags: 共起タグ上位5件[{tag, co_count}]（offset>0では空）。
+        archived_tags: 結果タグのうちarchivedなものの集約[{tag, archived_reason}]（常に付く）。各結果にも
+        archived・archived_tags・score_breakdown.archived_factorが付き、全タグarchivedの結果だけdemoteされる。
+        retract済みのdecision/logは現れない（get_decisions/get_logsのinclude_retracted=Trueで取得）。
     """
     flavor = _normalize_flavor(flavor)
     result = search_service.search(
@@ -884,57 +807,24 @@ def update_tag(
     archived: bool | None = None,
     archived_reason: str | None = None,
 ) -> dict:
-    """
-    既存タグの notes（教訓・運用ルール）・エイリアス・名前・説明・退役状態を更新する（update tag notes, rename, alias, archive a tag）。
+    """既存タグの notes（教訓・運用ルール）・エイリアス・名前・説明・退役状態を更新する（update tag notes, rename, alias, archive a tag）。
 
-    notes / canonical / rename / description / archived は相互排他（1つだけ指定可能）。
-    少なくとも1つを指定する。
-
-    notes: タグに紐づく教訓や運用ルールを記録する。CLAUDE.mdのタグ版として機能し、
-    そのタグの文脈で作業するときに自動的にAIに注入される。上書き方式（全文置換）。
-
-    notes記述規約: notesに全文で置いてよいのは行動を変える取扱注意のみ。仕様・状態・
-    手順・歴史記録は正典（コード/docs/decision/activity等）に置き、notesには1行の
-    ポインタだけを残す（種別と正典の対応表は demote_tag_notes のdocstring参照）。
-    文字数上限を超えている場合は、notesを直接書き換える前に demote_tag_notes で
-    該当セクションを資材へ退避してから縮めること。
-
-    canonical: エイリアス先タグを指定する。設定すると、tagがcanonicalのエイリアスになり、
-    以降tagで記録・検索するとcanonical側のタグIDで解決される。
-    設定時に既存の紐付け（topic_tags等4テーブル）をcanonical側に付け替える。
-    この付け替えは設定時の1回のみで、canonical上書き時に旧付け替え分は戻らない。
-    canonical=""（空白のみも同じ）で解除。連鎖（エイリアスのエイリアス）は禁止。
-    notes付きタグはエイリアスにできない（先にnotesを除去すること）。
-    archivedなタグをcanonical先に指定する、またはarchivedなタグ自身をcanonical化する
-    ことはできない（ARCHIVED_CANONICAL_INVALID）。
-
-    rename: 新しいタグ名。namespace変更も可能（例: "hooks" → "domain:hooks"）。
-    IDベースの参照なので紐付けはそのまま維持される。
-    新名が既存タグと衝突する場合はエラー。
-
-    description: タグの短い説明文（最大100文字）。空文字はNULLに正規化される。
-
-    archived: Trueで退役、Falseで解除。退役タグは以下の効果を持つ:
-    - tag notesの自動注入（push）から完全除外される
-    - search結果では削除されず、全タグがarchivedのアイテムのみarchived_factor分
-      final_scoreが下がる形で下位表示される（pull経路では消えない）
-    既にarchivedのタグへarchived=Trueを再適用しても冪等（archived_atは更新されず
-    updated: Falseを返す。archived_reasonの後追い書き換えも不可）。
-    archived=Falseに戻すとarchived_reasonも自動的にNULLへ戻る。
-    他タグのcanonical先になっているタグはarchived化できない（先にエイリアスを
-    解除すること）。
-
-    archived_reason: 退役理由の短いテキスト（最大100文字）。archived=Trueと同時指定の
-    ときのみ有効（単独指定はORPHAN_ARCHIVED_REASONエラー）。
+    notes / canonical / rename / description / archived は相互排他で、どれか1つを指定する。
 
     Args:
-        tag: 対象タグ（例: "domain:calm", "hooks"）
-        notes: 教訓・運用ルールのテキスト（全文置換）
-        canonical: エイリアス先タグ（""または空白のみで解除）
-        rename: 新しいタグ名（例: "domain:hooks"）
-        description: タグの短い説明文（最大100文字）
-        archived: Trueで退役、Falseで解除
-        archived_reason: 退役理由（最大100文字。archived=Trueと同時指定のときのみ有効）
+        tag: 対象タグ（例: "domain:calm"）
+        notes: そのタグの文脈で作業するときAIに自動注入される教訓・運用ルール（全文置換）。全文で置いて
+            よいのは行動を変える取扱注意のみで、仕様・状態・手順・歴史は正典に置き1行ポインタにする
+            （規約は demote_tag_notes のdocstring）。文字数上限超過時は先に demote_tag_notes で退避して縮める
+        canonical: エイリアス先タグ。設定時に既存の紐付け（topic_tags等4テーブル）をcanonical側へ付け替える
+            （設定時の1回のみ。上書きしても戻らない）。""（空白のみも同じ）で解除。連鎖不可、notes付き
+            タグはエイリアスにできない。archivedタグとの組み合わせはARCHIVED_CANONICAL_INVALID
+        rename: 新しいタグ名（namespace変更可。例: "hooks"→"domain:hooks"）。紐付けは維持、既存名と衝突はエラー
+        description: 短い説明（最大100字、空文字はNULL）
+        archived: Trueで退役（tag notesの自動注入から除外。searchでは消えず、全タグarchivedの結果だけ下位
+            表示）、Falseで解除（archived_reasonもNULLに戻る）。再適用は冪等（updated: False、理由の後追い
+            変更不可）。他タグのcanonical先は退役できない（先にエイリアスを解除）
+        archived_reason: 退役理由（最大100字）。archived=Trueと同時のときのみ（単独はORPHAN_ARCHIVED_REASON）
 
     Returns:
         更新結果
@@ -962,59 +852,42 @@ def demote_tag_notes(
 ) -> dict:
     """tag notesの指定セクションを資材へ逐語退避し、notesを縮小する（demote/archive tag notes to a material）。
 
-    ## tag notes 記述規約(正典)
+    ## tag notes 記述規約(正典。update_tag等には要約と本docstringへの参照のみ置く)
 
-    tag notesに全文で置いてよいのは「そのタグに触れる者が最初に知るべき、行動を
-    変える取扱注意」だけである。種別ごとの扱いは以下の通り。
+    notesに全文で置いてよいのは「そのタグに触れる者が最初に知るべき、行動を変える取扱注意」だけである。
 
     | 種別 | notesに置く量 | 置き場所(正典) |
     |---|---|---|
-    | 教訓・落とし穴(そのタグ固有・現役) | 全文 | notes自身 |
+    | 教訓・落とし穴(タグ固有・現役) | 全文 | notes自身 |
     | 仕様スナップショット | 1行ポインタ | コード / docs / decision |
-    | 状態・進行ジャーナル(「YYYY-MM-DD時点で〜中」等) | 0行。書くこと自体を禁止 | activity / topic / log |
+    | 状態・進行ジャーナル(「〜時点で〜中」等) | 0行。書かない | activity / topic / log |
     | 運用手順 | 1行ポインタ | docs配下、または資材 |
     | 歴史記録 | 1行ポインタ、または0行 | 資材 |
     | 環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
-    既に書かれてしまった分は本ツールで資材へ逐語退避してから縮める。縮小と退避は
-    必ず同時に行うこと(引き先が無い状態で縮めるとその場で情報が消える)。本ツールは
-    退避書き込みとnotes縮小を1トランザクションにまとめており、notesの書き込みが
-    文字数上限(4000字)で拒否された場合は退避書き込み側も含めて全体がロールバック
-    され、退避先資材は作られずに残る。
+    既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
+    1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。
 
-    この規約は tag notes に触れる全てのツール呼び出しへ配る正典であり、update_tag
-    等の他ツールのdocstringには要約と本docstringへの参照のみを置く。
-
-    ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節参照)
+    ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節)
 
     tag: 対象タグ。
-    sections: 退避する見出しテキストの配列("## "の有無は問わず正規化して照合)。
-        存在しない見出しはSECTION_NOT_FOUND、重複見出しはAMBIGUOUS_SECTIONで拒否。
-        前文(最初の"## "行より前)は退避対象にできない。
-    mode: "pointer"(既定)=退避後にnotes末尾へ1行ポインタを残す(索引は1セクションに
-        集約・重複排除)。"drop"=ポインタも残さない。
-    archive_material_id: 既存の退避先資材へ追記(省略時は新規作成)。retract済み・
-        存在しないIDはVALIDATION_ERROR。
+    sections: 退避する見出しの配列("## "の有無は不問)。無い見出しはSECTION_NOT_FOUND、重複見出しは
+        AMBIGUOUS_SECTION。最初の"## "行より前の前文は退避できない。
+    mode: "pointer"(既定)=notes末尾に1行ポインタを残す(索引は1セクションに集約)。"drop"=残さない。
+    archive_material_id: 既存の退避先資材へ追記(省略時は新規。retract済み・不在はVALIDATION_ERROR)。
     archive_tags: 退避先資材のタグ(省略時 [tag, "tag-notes-archive"])。
     reason: 退避理由の1行(退避先資材の冒頭に入る)。
 
     ## 返り値
 
-    成功時: {tag, material_id, material_title, material_created, demoted_sections,
-    pointers_added, notes_length: {before, after, ceiling, over_budget},
-    citations_converted}。
+    成功時: {tag, material_id, material_title, material_created, demoted_sections, pointers_added,
+    notes_length: {before, after, ceiling, over_budget}, citations_converted}。
+    over_budgetがTrueの間は縮む更新以外の追記が拒否され続ける(ラチェット則)。整理の終了はdemote回数でなく
+    over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
+    件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
 
-    notes_length.over_budget が True の間は、縮む更新以外のあらゆる追記が拒否され
-    続ける(ラチェット則)。整理の終了条件はdemote回数でなくover_budgetがFalseに
-    なったかで判定すること。
-
-    citations_converted は退避先資材の本文中で生ID参照が {{cite:...}} へ変換された
-    件数。notesに残した側はバイト同一を保証するが、退避先はこの変換分だけ表記が
-    変わりうる。
-
-    失敗時: {"error": {"code": str, "message": str}}
-    (NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION / VALIDATION_ERROR /
-     CONSTRAINT_VIOLATION / DATABASE_ERROR)
+    失敗時: {"error": {"code": str, "message": str}}(NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION /
+    VALIDATION_ERROR / CONSTRAINT_VIOLATION / DATABASE_ERROR)
     """
     # NOTE: 上記docstringは tag_service.demote_tag_notes のdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。
@@ -1068,28 +941,25 @@ def add_activity(
     pins: list[dict] | None = None,
     check_in: bool = True,
 ) -> dict:
-    """
-    作業・議論の単位となるアクティビティを新規作成する（add/create a new activity, start a task）。デフォルトで作成後にcheck_inも実行する。
+    """作業・議論の単位となるアクティビティを新規作成する（add/create a new activity, start a task）。デフォルトで作成後にcheck_inも実行する。
 
-    典型的な使い方:
-    - 作業アクティビティを作成: add_activity("○○機能を実装", "詳細説明...", ["domain:calm", "intent:implement", "search"])
-    - トピック紐付け: add_activity(..., related=[{"type": "topic", "ids": [123]}])
-    - 複数関連: add_activity(..., related=[{"type": "topic", "ids": [1, 2]}, {"type": "activity", "ids": [3]}])
-    - intent:implementはdecisionをrelateする: add_activity(..., ["domain:calm", "intent:implement"], related=[{"type": "decision", "ids": [10, 11]}])
-    - 作成と同時にpinも張る: add_activity(..., pins=[{"type": "material", "ref": 42}, {"type": "tag", "ref": "domain:calm"}])
-    - check_inなしで作成: add_activity(..., check_in=False)
+    例: add_activity("○○機能を実装", "詳細説明...", ["domain:calm", "intent:implement", "search"],
+        related=[{"type": "decision", "ids": [10]}], pins=[{"type": "tag", "ref": "domain:calm"}])
 
     Args:
-        title: アクティビティのタイトル（35字以内）
-        description: アクティビティの詳細説明（必須）。スコアリングに活用されるため、締め切り・ブロッカー・影響度/緊急度があれば記載を推奨
-        tags: タグ配列（必須、1個以上）。domain:とintent:は必須、素タグも積極的に付ける。例: ["domain:calm", "intent:implement", "search"]
-        related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式、複数同時紐付け可。作成と同時にリレーションを張る。intent:implementタグ時はtype="decision"を1件以上含めないとIMPLEMENT_WORKFLOW_GUARDエラーになる
-        pins: 作成したactivity自身から張るpin（optional）。[{"type": "tag"|"activity"|"topic"|"decision"|"log"|"material", "ref": int|str}, ...] 形式（refはadd_pinのtarget_refと同じ、tagのみnamespace:name文字列可）。いずれか1件でも解決失敗すると、activity作成自体を含め全体がロールバックされる（部分成功なし）
-        check_in: 作成後にcheck_inを実行するか（デフォルト: True）。Trueなら返り値にcheck_in_resultを含む
+        title: タイトル（35字以内）
+        description: 詳細説明（必須）。スコアリングに使うため締め切り・ブロッカー・影響度/緊急度があれば書く
+        tags: タグ配列（1個以上。domain:とintent:は必須、素タグも積極的に付ける）
+        related: 作成と同時に張るリレーション[{"type": "topic"|"activity"|"material"|"decision"|"log",
+            "ids": [int, ...]}, ...]。intent:implementではtype="decision"を1件以上含めないと
+            IMPLEMENT_WORKFLOW_GUARDエラー
+        pins: 作成したactivityから張るpin[{"type": "tag"|"activity"|"topic"|"decision"|"log"|"material",
+            "ref": int|str}, ...]（refはadd_pinのtarget_refと同じ）。1件でも解決に失敗するとactivity作成ごと
+            全体がロールバックされる
+        check_in: 作成後にcheck_inするか（既定True）
 
     Returns:
-        作成されたアクティビティ情報（check_in=Trueの場合はcheck_in_resultにtag_notes等を含む）。
-        check_in_resultはcheck_inツールと同じ最終化（flavor=internal適用+全体予算）を通す
+        作成されたアクティビティ。check_in=Trueならcheck_in_result（check_inツールと同じ最終化を通す）を含む
     """
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
@@ -1116,43 +986,25 @@ def get_activities(
     until: str | None = None,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """
-    アクティビティ一覧を取得する（list/get activities、tags/statusでフィルタリング可能）。
+    """アクティビティ一覧を取得する（list/get activities、tags/statusでフィルタリング可能）。
 
-    典型的な使い方:
-    - 全アクティビティ確認: get_activities()
-    - ドメイン指定: get_activities(["domain:calm"])
-    - 進行中のみ: get_activities(["domain:calm"], status="in_progress")
-    - 完了アクティビティの確認: get_activities(status="completed")
-    - 最近1週間: get_activities(since="2026-03-09")
+    例: get_activities(["domain:calm"], status="in_progress") / get_activities(since="2026-03-09")
 
-    ワークフロー位置: アクティビティ状況の確認時
+    呼び出し自体がトリガーとなり、更新からSNOOZE_DURATION_DAYS（既定3日）を超えたsnoozedはpendingへ一括復活する。
 
     Args:
-        tags: タグ配列（optional）。指定時はAND条件でフィルタ。未指定時は全件返す。例: ["domain:calm"]
-        status: フィルタするステータス（active/pending/in_progress/completed/snoozed/shelved、デフォルト: active）
-                "active"はpending+in_progressの両方を返すエイリアス（snoozed/shelvedは含まない）
-        limit: 取得件数上限（デフォルト: 5）
-        since: ISO日付文字列（例: "2026-03-10"）。この日付以降に更新されたアクティビティのみ返す
-        until: ISO日付文字列。この日付以前に更新されたアクティビティのみ返す
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-                docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
-
-    呼び出し時、更新日時がSNOOZE_DURATION_DAYS（デフォルト3日）を超過したsnoozedアクティビティは
-    pendingへ自動的に一括復活する（このツールの呼び出し自体が復活のトリガーになる）。
+        tags: AND条件のタグフィルタ（未指定で全件）
+        status: active（既定。pending+in_progress）/pending/in_progress/completed/snoozed/shelved
+        limit: 件数上限（既定5）
+        since / until: ISO日付。この日以降/以前に更新されたものだけ返す
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        アクティビティ一覧（total_countで該当ステータスの全件数を確認可能）
-        descriptionは200字で切って返し、切った項目には末尾に「…」と
-        description_truncated: trueが付く。書き換える前はget_by_idsで全文を取る
-        archived_tags: 応答に含まれるアクティビティのタグのうちarchivedなものの集約
-            （{tag, archived_reason}の配列。該当なしでも空配列で常に付く）
-        activities・total_countの字数（archived_tags・tag_notesは含まない）が
-        ACTIVITIES_BUDGET_CHARS（既定10,000字）を超えるとactivitiesを後方
-        （limitで絞った中の古い側）から切り、truncatedキー（budget/before/after/cuts）
-        が付く。cuts[].nextに絞り込みのヒントが入る（limitとは独立の別枠）。
-        archived_tags・tag_notesはこの予算に数えない（切り詰め後に残ったactivities
-        だけから集めるため）
+        activitiesとtotal_count（該当statusの全件数）。descriptionは200字で切り、切った項目は末尾「…」と
+        description_truncated: trueが付く（書き換える前はget_by_idsで全文を取る）。archived_tags:
+        archivedタグの集約[{tag, archived_reason}]（常に付く）。activities・total_countの字数が
+        ACTIVITIES_BUDGET_CHARS（既定10,000字）を超えると古い側から切り、truncated（budget/before/after/cuts、
+        cuts[].nextに絞り込みのヒント）が付く
     """
     flavor = _normalize_flavor(flavor)
     result = activity_service.get_activities(
@@ -1183,49 +1035,30 @@ def update_activity(
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
 ) -> dict:
-    """
-    アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
+    """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
-    典型的な使い方:
-    - アクティビティ開始: update_activity(activity_id, status="in_progress")
-    - アクティビティ完了: update_activity(activity_id, status="completed", closed_by="user", closed_reason="ユーザーが完了を宣言")
-    - アクティビティを寝かせる: update_activity(activity_id, status="snoozed")
-    - アクティビティを棚上げする: update_activity(activity_id, status="shelved")
-    - タイトル変更: update_activity(activity_id, title="新しいタイトル")
-    - 説明更新: update_activity(activity_id, description="新しい説明")
-      （get_activitiesが切って返した値＝現在値の先頭200字（末尾の「…」・前後の空白は無視）はVALIDATION_ERRORで拒否する。
-      書き換える前はget_by_idsで全文を取る）
-    - タグ変更: update_activity(activity_id, tags=["domain:calm", "intent:implement"])
+    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="ユーザーが完了を宣言")
 
-    snoozed状態のアクティビティに対しstatusを指定せずtitle/description等のみ更新すると、
-    自動的にstatus="pending"へ復活する（明示的にsnoozedを維持したい更新はできない）。
-
-    紐づくgoalが判定済みのactivityを閉じ直すとき（読むために開いた後、残作業が無い場合）は
-    closed_byを渡さない。判定済みgoalが根拠なら自動的にclosed_by="goal_judge"が書かれる。
+    snoozedのactivityをstatus指定なしで更新すると自動でstatus="pending"へ復活する（snoozedのまま更新はできない）。
+    紐づくgoalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でclosed_by="goal_judge"）。
 
     Args:
         activity_id: アクティビティID
-        status: 新しいステータス（pending/in_progress/completed/snoozed/shelved）
+        status: pending/in_progress/completed/snoozed/shelved
         title: 新しいタイトル（35字以内）
-        description: 新しい説明
-        tags: 新しいタグ配列（指定時は全置換。1個以上必須）
-        closed_by: activityを閉じた意思の主体（"user"|"claude"|"external"）。
-            status="completed"と同時のときだけ受け付ける
-        closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ受け付ける
-        move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）を
-            付け替える先のactivity（完了済み不可）
+        description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
+            無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
+        tags: 新しいタグ配列（全置換、1個以上）
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
+        closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
+        move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
 
     Returns:
-        更新されたアクティビティ情報。既にcompletedのactivityへstatus="completed"を
-        再度指定し、かつclosed_by/closed_reasonも渡した場合、その値は1回目の記録を
-        保持したまま書き換わらない。この場合closed_fields_unchanged=trueを応答に足す
-        （closed_by/closed_reasonを渡さなければ、このキーは付かない）。
-        status="completed"の呼び出しでは、紐づくgoalが未判定ならgoal_hint
-        （{goal_id_raw, handle, label, next, open_activities_left,
-        open_questions?, warning?}）も返す（拒否はしない）。
-        status="completed"では、止めている未決着ask（付け替え後の残り）を
-        pending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
+        更新後のアクティビティ。completed済みへ再度completedとclosed_by/closed_reasonを渡しても1回目の値を
+        保持し、closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
+        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
+        止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
     """
     return activity_service.update_activity(
         activity_id, status, title, description, tags,
@@ -1382,41 +1215,18 @@ def get_goal(
 def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
-    DB の現状（アクティビティの status / heartbeat、ask の status）から4節を1回で集計して
-    返す。読み取り専用で、DB を一切書き換えない（get_activities のような snoozed 自動復活も
-    起こさない）。
-
-    4節:
-    - working: 今動いているもの。heartbeat が生きているか、in_progress かつ
-      max(更新日時, heartbeat) が days 日以内。status='in_progress' は宣言であって
-      実態ではないため、鮮度を掛けたものだけを載せる
-    - recently_done: 最近終わったもの。completed かつ更新日時が days 日以内。
-      完了時刻カラムは存在せず更新日時での近似なので、完了後にタグ等を編集すると
-      再浮上する。件数を「今週の完了数」として語らないこと
-    - awaiting_human: 人間の裁定待ち。open の ask を items に返す。kind="meta" の ask は
-      limit に関わらず必ず items に含まれる（非メタのみ limit で切り詰められる）。
-      回答済みで未トリアージのものは triage_pending_count として件数を返すのに加え、
-      triage_pending_items にタイトル(question)付きで列挙する（meta も同様に limit
-      無視で必ず含まれる）。加えて、担い手が human で open の goal 条件を
-      goal_human_waiting（未完了 activity に紐づくもの）と goal_human_stale
-      （completed・shelved の activity に残った閉じ忘れ）に、条件文・goal の
-      handle・activity・経過日数（条件の更新日時から）つきで古い順に返す
-    - backlog: それ以外の残り。件数と status 別・domain 別の内訳のみ。
-      stale_in_progress_count は「in_progress と宣言されているが days 日動いていない」件数。
-      by_status は期限切れ snoozed（SNOOZE_DURATION_DAYS 超過）を pending として数える
-      （表示時の評価のみで、DB の status は書き換えない。get_activities のような
-      自動復活はここでは起こさない）
-
-    working/recently_done/backlog の各節は count と total_count が異なる場合、
-    limit で切り詰められている。awaiting_human は meta ask が limit を無視して
-    追加されるため、count が limit を超えることがある（total_count は kind で
-    絞っていない open ask 全体の件数で meta も含むため、count とは一致しない
-    場合がある）。
+    DBの現状から4節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
+    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)がdays日以内
+    - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
+    - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
+      （kind="meta"はlimitに関わらず必ず含む）、人担当のopenなgoal条件（goal_human_waiting と、閉じた
+      activityに残ったgoal_human_stale）
+    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count
+    countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
     Args:
-        days: 鮮度窓・遡り窓の日数（既定 7）
-        limit: 各節が返す要素数の上限（既定 20、100 超は 100 に丸める）。
-               実効値は params.limit に返る
+        days: 鮮度窓・遡り窓の日数（既定7）
+        limit: 各節の要素数上限（既定20、100超は100。実効値はparams.limit）
 
     Returns:
         {"generated_at", "params", "working", "recently_done", "awaiting_human", "backlog"}
@@ -1583,38 +1393,25 @@ def check_in(
     activity_id: int,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """
-    Choose: アクティビティに着手・再開するときに関連情報を一括取得したいとき（check in to an activity, resume work）。status を in_progress に自動更新する。関連グラフだけ俯瞰したいなら get_map、log/decision/material の時系列なら get_timeline、log だけなら get_logs、decision だけなら get_decisions、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
+    """Choose: アクティビティに着手・再開するときに関連情報を一括取得したいとき（check in to an activity, resume work）。status を in_progress に自動更新する。関連グラフだけ俯瞰したいなら get_map、log/decision/material の時系列なら get_timeline、log だけなら get_logs、decision だけなら get_decisions、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
 
-    アクティビティにcheck-inする。関連情報を5つの枠（anchor/control/context/catalog/env）に
-    分けて集約取得する。
-
-    既存アクティビティに関連する作業を始めるときに呼ぶ。
-    tag_notes・資材カタログ・関連decisionsを一括取得し、
-    statusがin_progress以外なら自動的にin_progressに更新する。
-    coverageが低い項目（目安: 50%未満）がある場合、特にlogsは議論の経緯を含むため優先的に取得を検討してください。
+    既存アクティビティの作業を始めるときに呼ぶ。tag_notes・資材カタログ・関連decisions等を5つの枠に集約し、
+    statusがin_progress以外ならin_progressに更新する。coverageが低い項目（目安50%未満）、特に議論の経緯を
+    含むlogsは優先して取得を検討する。
 
     Args:
         activity_id: アクティビティID
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-            docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        5つの枠（anchor: {activity, pinned} / control: {goal, asks,
-        decision_candidates, dependencies} / context: {topics, activities, decisions, latest_log,
-        materials} / catalog: {logs, map} / env: {tag_notes, hints, coverage,
-        session, flow_guide}）に分けて返す。中身が空の枠・キーは省く
-        （anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
-        フィールドの詳細はdocs/spec/mcp-tools.md 2.18節を参照。
-        control.goalは終了条件の現在状態と次の一手（next）を1件返す（未定義=
-        undefined・不要印=not_needed・goal付き=active|judge_ready|closed）。
-        control.asks.awaiting_triageが1件以上あればtriage_askで振り分けること。
-        control.decision_candidatesは記録役が退避した閉じていない決定事項の候補
-        （guideに閉じ方がある。decisionと結ぶかretractすると出なくなる）。
-        env.session.alias_collisionがtrueならユーザーに伝えること。
-        応答全体が10,000字を超えるとtruncatedキーが付く（cuts[].sectionは
-        "anchor.pinned"のようなドット区切りパス）。control・env.tag_notesは
-        この10,000字に数えず、それぞれ独立の天井を持つ
+        anchor: {activity, pinned} / control: {goal, asks, decision_candidates, dependencies} /
+        context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
+        env: {tag_notes, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
+        control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
+        control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
+        control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
+        control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
+        env.session.alias_collisionがtrueならユーザーに伝える
     """
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()
@@ -1759,39 +1556,26 @@ def add_relation(
     targets: list[dict],
     relation_type: str = "related",
 ) -> dict:
-    """
-    topic/activity/decision等の記録同士を関連付ける（add a relation, link records）。
+    """topic/activity/decision等の記録同士を関連付ける（add a relation, link records）。
 
-    典型的な使い方:
-    - トピック同士を関連付け: add_relation("topic", 1, [{"type": "topic", "ids": [2, 3]}])
-    - アクティビティとトピックを関連付け: add_relation("activity", 10, [{"type": "topic", "ids": [1]}])
-    - 資材とアクティビティを関連付け: add_relation("material", 5, [{"type": "activity", "ids": [10]}])
-    - 決定事項とトピックを関連付け: add_relation("decision", 1, [{"type": "topic", "ids": [1]}])
-    - 複数タイプを一度に: add_relation("topic", 1, [{"type": "topic", "ids": [2]}, {"type": "activity", "ids": [10, 11]}])
-    - 依存関係を追加: add_relation("activity", 1, [{"type": "activity", "ids": [2]}], relation_type="depends_on")
-    - 上書き関係を追加: add_relation("decision", 2, [{"type": "decision", "ids": [1]}], relation_type="supersedes")
-    - 前提の揺らぎを追加: add_relation("decision", 2, [{"type": "decision", "ids": [1, 3]}], relation_type="destabilizes")
+    例: add_relation("topic", 1, [{"type": "topic", "ids": [2]}, {"type": "activity", "ids": [10, 11]}])
+        add_relation("decision", 2, [{"type": "decision", "ids": [1]}], relation_type="supersedes")
 
-    子（activity/material/decision/log）→topicの関連付けは、relation_typeが
-    "related"（デフォルト）または明示的な "belongs_to" のときに限り、親帰属（belongs_to）
-    として書き込まれる。"depends_on"/"supersedes" を指定するとtargetがtopicのため
-    バリデーションエラーになり、何も書き込まれない。この親帰属の書き込みは
-    get_decisions/get_timeline/check_inのトピック帰属集計やget_by_idsのtopic_id解決の
-    基盤になっている。参考リンクのつもりでdecision/logを別のtopicにrelated付けしても、
-    そのtopicの「決定事項」「ログ」として扱われる点に注意する。
+    子（activity/material/decision/log）→topicは、relation_typeが"related"（既定）か"belongs_to"のとき親帰属
+    （belongs_to）として書かれ、get_decisions/get_timeline/check_inの帰属集計やget_by_idsのtopic_id解決に
+    使われる。参考リンクのつもりでdecision/logを別topicにつないでも、そのtopicの決定事項・ログ扱いになる。
 
     Args:
-        source_type: 起点エンティティのタイプ（"topic", "activity", "material", "decision", or "log"）
-        source_id: 起点エンティティのID
-        targets: ターゲットリスト [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
-        relation_type: リレーションタイプ（"related", "depends_on", "supersedes", or "destabilizes"）。
-            depends_onはactivity同士のみ、supersedes/destabilizesはdecision同士のみ有効。
-            子→topicのペアは"related"（デフォルト）または"belongs_to"指定時のみbelongs_toとして
-            書き込まれる。"destabilizes"はsourceがtargetの前提を揺るがしたとマークする
-            （pin transferなし、循環判定はsupersedesと合算）。解消はresolve_destabilizationで行う。
+        source_type: 起点のタイプ（"topic"|"activity"|"material"|"decision"|"log"）
+        source_id: 起点のID
+        targets: [{"type": 上記いずれか, "ids": [int, ...]}, ...]（複数タイプを一度に指定可）
+        relation_type: "related"（既定）|"depends_on"（activity同士のみ）|"supersedes"|"destabilizes"
+            （decision同士のみ）。"destabilizes"はsourceがtargetの前提を揺るがしたと印す（pin移転なし、循環
+            判定はsupersedesと合算、解消はresolve_destabilization）。子→topicにdepends_on/supersedesを
+            指定するとバリデーションエラーで何も書かれない
 
     Returns:
-        成功時: {"added": int}（実際に追加された件数。重複はカウントしない）
+        成功時: {"added": int}（実際に追加された件数。重複は数えない）
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     return relation_service.add_relation(source_type, source_id, targets, relation_type)
@@ -1952,38 +1736,26 @@ def collect_export_candidates(
     limit: int | None = None,
     offset: int = 0,
 ) -> dict:
-    """Choose: 他インスタンスへのexport候補を洗い出したいとき（collect export candidates）。get_mapと違いdecision/logも
-    カタログ本体に含み、retracted/superseded/status/本文サイズ/親topicタイトル等の
-    export判断に必要な付加情報を返す。決定論的なexport実行そのもの（バンドル書き出し）は
-    別ツールが担い、このツールは読み取り専用の候補一覧化のみを行う。
+    """Choose: 他インスタンスへのexport候補を洗い出したいとき（collect export candidates）。get_mapと違いdecision/logもカタログ本体に含め、export判断用の付加情報（retracted/superseded/status/本文サイズ/親topicタイトル等）を返す。読み取り専用（書き出しはexport_bundle）。
 
-    起点(roots)からrelationを辿って到達可能な5型(topic/activity/material/decision/log)の
-    エンティティを収集する。tag_rootsを指定すると、指定タグを持つ全エンティティを深度0
-    固定でシード集合に合流させる（グラフ拡張はしない）。roots/tag_rootsの少なくとも
-    一方の指定が必須。
+    rootsからrelationを辿って到達できる5型を集める。tag_rootsは指定タグを持つ全エンティティを深度0の
+    シードに加える（グラフ拡張なし）。roots/tag_rootsの少なくとも一方が必須。
 
     Args:
-        roots: 起点。[{"type": "topic"|"activity"|"material"|"decision"|"log", "id": int}, ...]
-            （複数起点可）。tag_rootsのみでシードする場合は省略可
-        max_depth: rootsからの走査深度上限（デフォルト2、上限10）。tag_rootsのシードには
-            適用されない
-        include_types: 返却する型のフィルタ（デフォルト5型全部）。走査・closure_warnings
-            判定には影響しない表示フィルタ
-        tag_roots: 指定タグ文字列（例: ["domain:calm"]）を持つ全エンティティを
-            シード集合に合流させる
-        include_snippets: Falseにすると各candidateからsnippetキーを省く
-            （ドメイン規模での応答サイズ対策）
-        limit: 返却candidates件数の上限（デフォルト無制限）
-        offset: 返却開始位置（デフォルト0）
+        roots: 起点[{"type": "topic"|"activity"|"material"|"decision"|"log", "id": int}, ...]
+        max_depth: rootsからの走査深度（既定2、上限10。tag_rootsには適用しない）
+        include_types: 返却型のフィルタ（既定5型全部。走査・closure_warningsには影響しない）
+        tag_roots: シードにするタグ（例: ["domain:calm"]）
+        include_snippets: Falseでsnippetを省く（応答サイズ対策）
+        limit: 返却件数上限（既定無制限）
+        offset: 返却開始位置
 
     Returns:
-        成功時: {candidates: [{type, id_raw, title, snippet, tags, depth, size_chars,
-            parent_topic_title, retracted?, superseded?, status?}, ...],
-            closure_warnings: [{kind: "supersede_target_outside"|"destabilize_target_outside"|
-            "cite_target_outside"|"belongs_to_target_outside"|"related_target_outside"|
-            "depends_on_target_outside", from_title, target_title, target: {type, id_raw}}, ...],
-            total_count: int, truncated: bool}
-        tag_roots指定時のみco_tags: [{tag, overlap, share}, ...]が追加される。
+        成功時: {candidates: [{type, id_raw, title, snippet, tags, depth, size_chars, parent_topic_title,
+            retracted?, superseded?, status?}], closure_warnings: [{kind, from_title, target_title,
+            target: {type, id_raw}}], total_count, truncated}。closure_warnings.kindは
+            "<supersede|destabilize|cite|belongs_to|related|depends_on>_target_outside"。
+            tag_roots指定時はco_tags: [{tag, overlap, share}]も付く
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     return export_candidate_service.collect_export_candidates(
@@ -2027,40 +1799,22 @@ def export_bundle(
     include_supersede_targets: bool = False,
     selection: dict | None = None,
 ) -> dict:
-    """Choose: collect_export_candidatesで確定した候補リストから、他インスタンスへ渡すバンドルを書き出すとき（export a bundle to files）。候補の
-    洗い出し自体はcollect_export_candidates、単発資材の書き出しはexport_materialを使う。
+    """Choose: collect_export_candidatesで確定した候補リストから、他インスタンスへ渡すバンドルを書き出すとき（export a bundle to files）。候補の洗い出しはcollect_export_candidates、単発資材の書き出しはexport_materialを使う。
 
-    確定選択(items)からバンドルを書き出す。instance_idが未設定だとエラーを返す
-    (set_instance_identityで先に設定する)。
-
-    親topicの自動同梱: 選択されたdecision/logのbelongs_to先topicは必ずバンドルに
-    含まれる(機械規則、ユーザー裁定を経ない)。activityには適用しない(activityは
-    常に明示選択のみが対象)。
-
-    supersede先の扱い: 選択decisionのsupersede先(kind='replaces')が選択集合外の場合、
-    既定(include_supersede_targets=False)ではエッジ情報(複合キー)のみを運び実体は
-    同梱しない。同梱したい場合はTrueを指定する。
-
-    本文内参照は3段パイプラインで変換する: (1) 生の`X#NNN`参照を`{{cite:X#NNN}}`へ
-    正規化(DB不在なら`[deleted X#NNN]`) (2) 参照先を複合キー形式へ書き換え(選択集合外
-    でも書き換えは行う。DB不在なら`[deleted X#NNN]`) (3) `#`省略形式等の残存生リテラルを
-    マスク。マスク件数はmasked_literalsで返る。
-
-    出力先は`~/cc-memory-export/bundles/<bundle-name>/`配下に限定される(パスガード)。
+    instance_id未設定ならエラー（先にset_instance_identity）。選択decision/logのbelongs_to先topicは自動で同梱
+    する（activityは明示選択のみ）。選択外のsupersede先は既定ではエッジ（複合キー）だけ運ぶ。本文内の`X#NNN`
+    参照はcite正規化→複合キー化（DB不在は`[deleted X#NNN]`）→残った生リテラルのマスクの順に変換する。
+    出力先は`~/cc-memory-export/bundles/<bundle-name>/`配下に限る。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
-        items: 確定選択。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
-        bundle_name: バンドルディレクトリ名(省略時は`<instance_id>-<日時>-<起点slug>`)
-        include_supersede_targets: Trueのとき選択decisionのsupersede先実体も同梱する(デフォルトFalse)
-        selection: collect_export_candidatesへの入力をverbatimで記録する任意dict
-            (manifest.yamlのselectionフィールドにそのまま書き込まれるだけで、読み取り側の
-            実装は無い)
+        items: 確定選択[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
+        bundle_name: ディレクトリ名（省略時`<instance_id>-<日時>-<起点slug>`）
+        include_supersede_targets: Trueで選択外のsupersede先の実体も同梱する（既定False）
+        selection: collect_export_candidatesへの入力を記録する任意dict（manifest.yamlにそのまま書くだけ）
 
     Returns:
-        成功時: {"path": str, "bundle_id": str, "counts": {type: n}, "auto_included": [...],
-            "unresolved_refs": [...], "masked_literals": int, "warnings": [...]}
-        失敗時: {"error": {"code": "VALIDATION_ERROR" | "INSTANCE_ID_NOT_SET" | "NOT_FOUND" |
-            "IO_ERROR" | "DATABASE_ERROR", "message": str}}
+        成功時: {path, bundle_id, counts: {type: n}, auto_included, unresolved_refs, masked_literals, warnings}
+        失敗時: {"error": {"code": "VALIDATION_ERROR"|"INSTANCE_ID_NOT_SET"|"NOT_FOUND"|"IO_ERROR"|"DATABASE_ERROR", "message": str}}
     """
     return export_bundle_service.export_bundle(
         items,
@@ -2077,45 +1831,29 @@ def import_bundle(
     resolutions: dict | None = None,
     skip_duplicate_check: bool = False,
 ) -> dict:
-    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"
-    (既定、DB無変更)でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を
-    呼ぶと1トランザクションでDBへ書き込む(失敗時は全巻き戻し)。
+    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"（既定、DB無変更）でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を呼ぶと1トランザクションで書き込む（失敗時は全巻き戻し）。
 
-    dry_runは(a)再importの冪等性(hash一致は変化なし、不一致はtopic/activity/material
-    なら上書き候補・decision/logなら既定skip+警告)、(b)ネイティブ重複の疑い(新規分の
-    embedding類似検索、サーバー未起動時はdegraded=Trueで継続)、(c)タグ衝突
-    (merge/create/archived_hit/alias_hitの4区分、domainタグ・notes持ちはreview_required)
-    を判定する。
-
-    applyは全参照(belongs_to/related/supersedes/depends_on・本文中cite)を
-    バンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決し、
-    解決不能な本文citationは「{title}」(未取り込みの外部記録)に置換、frontmatterの
-    エッジは解決不能なら張らず件数のみ計上する。新規エンティティのcreated_atは
-    import実行時刻を採用(originの値はimport_provenance.origin_created_atに保持)。
-    activityは明示選択のみが対象。新規作成時はstatusをバンドルの値のまま採用するが、
-    既存を上書き更新するときはローカルのstatus/retracted_atを保持し変更しない。
-    タグ紐付けは追加のみ（外れたタグは削除しない）。
+    dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは既定skip+
+    警告）・ネイティブ重複の疑い（embedding未起動ならdegraded=True）・タグ衝突（domainタグ・notes持ちは
+    review_required）を判定する。applyは参照を解決し、解決不能な本文citationは「{title}」に置換、エッジは
+    張らず件数だけ数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
+    タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
-        bundle_path: `export_bundle`が書き出したバンドルディレクトリのパス
-            (`manifest.yaml`を直下に持つディレクトリ)。DEFAULT_EXPORT_DIR配下限定
-        mode: "dry_run"(既定)または"apply"
-        resolutions: mode="apply"向けの裁定結果。dry_runでは無視される。
-            {"tag_renames": {incoming_tag: local_tag, ...},
-             "on_upstream_change": {entity_type: "overwrite"|"skip", ...},
-             "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}, ...}}
-        skip_duplicate_check: Trueのとき重複疑い検知をスキップ(既定False、dry_run限定)
+        bundle_path: export_bundleが書き出したバンドルディレクトリ（manifest.yamlを直下に持つ）。
+            DEFAULT_EXPORT_DIR配下限定
+        mode: "dry_run"（既定）|"apply"
+        resolutions: apply向けの裁定（dry_runでは無視）。{"tag_renames": {incoming_tag: local_tag},
+            "on_upstream_change": {entity_type: "overwrite"|"skip"},
+            "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}}}
+        skip_duplicate_check: Trueで重複疑い検知を省く（dry_run限定）
 
     Returns:
-        dry_run成功時: {"format_version_ok", "bundle_id", "source_instance",
-            "summary": {type: {status: n}}, "upstream_changed", "tag_report",
-            "duplicates_suspected", "dangling_refs", "degraded", "load_errors"}
-        apply成功時: {"format_version_ok", "bundle_id", "source_instance",
-            "created": {type: n}, "updated": {type: n}, "skipped": {type: n},
-            "skip_reasons": {status: n}, "created_edges", "dropped_edges",
-            "unresolved_body_refs", "warnings", "load_errors"}
-        失敗時: {"error": {"code": "VALIDATION_ERROR" | "NOT_FOUND" |
-            "INSTANCE_ID_NOT_SET" | "DATABASE_ERROR", "message": str}}
+        dry_run: {format_version_ok, bundle_id, source_instance, summary: {type: {status: n}}, upstream_changed,
+            tag_report, duplicates_suspected, dangling_refs, degraded, load_errors}
+        apply: {format_version_ok, bundle_id, source_instance, created/updated/skipped: {type: n}, skip_reasons,
+            created_edges, dropped_edges, unresolved_body_refs, warnings, load_errors}
+        失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"INSTANCE_ID_NOT_SET"|"DATABASE_ERROR", "message": str}}
     """
     return import_bundle_service.import_bundle(
         bundle_path,
@@ -2380,35 +2118,26 @@ def report_signal(
 ) -> dict:
     """calm 自身への故障報告・使用感不満・矛盾検出・運用計測イベントを記録する（report a signal: bug, friction, contradiction）。
 
-    kind（予約9種、いずれか必須。または custom:<名前> で独自区分を追加できる）:
-      - "machine_error": ツールエラー・hook 失敗・サーバー異常を観察した
-      - "friction": calm の使い勝手への不満・違和感（ユーザー発話由来を含む）
-      - "contradiction": 既存記録(decision/material/log)と矛盾する結論を出した/検出した。
-        refs に矛盾の両側の id を必ず含めること。summary は
-        「<新しい結論の要旨> ↔ <矛盾する既存記録の title>」形式。
-        detail にはどちらの検証アンカー(コミット・日付・検証手段)が強いかの観察を書く。
-        context.resolution に existing_correct / new_correct / unresolved を書く
-      - "precedent_miss" / "precedent_misapplied": 判例参照の見落とし・誤類推の事後発覚。
-        context に missed_ids / cited_id 等の規約キーを書く
-      - "boundary_case" / "rollback": 運用上の案件記録。summary に PR 番号等の
-        案件識別子を含める（dedup の集約単位を案件ごとに分けるため）
-      - "goal_rollback": update_goal の reopen_reason（goal 判定の差し戻し）が
-        書く専用の kind。手で report_signal を呼んで報告するものではない
-      - "guard_block": PreToolUse hook がリクエストを deny したときにそのhookが書く
-        専用の kind。手で report_signal を呼んで報告するものではない
-      - "custom:<名前>": 予約9種のどれにも当てはまらない観測を記録する
-        （例: "custom:external_rule_conflict" で外部の指示と calm が配るルールの
-        衝突を記録する）。既存 kind への流用は、その kind を数える集計を汚すため
-        避けること。名前は [a-z0-9][a-z0-9_-]{0,39}（英小文字・数字・_・-、1〜40字）
+    kind（必須。予約9種か custom:<名前>）:
+    - "machine_error": ツールエラー・hook失敗・サーバー異常を観察した
+    - "friction": calmの使い勝手への不満・違和感（ユーザー発話由来を含む）
+    - "contradiction": 既存記録と矛盾する結論を出した/検出した。refsに両側のidを必ず含め、summaryは
+      「<新しい結論の要旨> ↔ <既存記録のtitle>」、detailにどちらの検証アンカーが強いかの観察、
+      context.resolutionにexisting_correct / new_correct / unresolvedを書く
+    - "precedent_miss" / "precedent_misapplied": 判例の見落とし・誤類推の事後発覚（contextにmissed_ids / cited_id等）
+    - "boundary_case" / "rollback": 運用上の案件記録。summaryにPR番号等の案件識別子を含める（dedup単位を分ける）
+    - "goal_rollback" / "guard_block": update_goal・PreToolUse hookが書く専用。手で報告しない
+    - "custom:<名前>": 予約kindに当てはまらない観測（例: custom:external_rule_conflict）。既存kindへの流用は
+      その集計を汚すので避ける。名前は[a-z0-9][a-z0-9_-]{0,39}
 
-    同一内容の再報告は自動で集約される(occurrence_count)。
+    同一内容の再報告は自動で集約される（occurrence_count）。
 
     Args:
-        kind: 上記9種のいずれか、または custom:<名前>
-        summary: 1行要約（空文字不可）
-        detail: traceback・引数ダイジェスト・自由記述（optional）
-        refs: [{"type": "decision", "id": 123}, ...] 形式の参照リスト（optional）
-        context: kind ごとの構造化ペイロード（optional）
+        kind: 上記のいずれか
+        summary: 1行要約（空不可）
+        detail: traceback・引数ダイジェスト・自由記述
+        refs: [{"type": "decision", "id": 123}, ...]
+        context: kindごとの構造化ペイロード
 
     Returns:
         成功時: {"id": int, "deduped": bool, "occurrence_count": int}
@@ -2538,54 +2267,32 @@ def add_ask(
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
-    離席中・セッション跨ぎでしか答えられない判断に限る。その場で答えられるなら
-    聞いてdecisionにする。
+    離席中・セッション跨ぎでしか答えられない判断に限る（その場で答えられるなら聞いてdecisionにする）。
+    question/contextは`ask-compose` skillで組み立てる（kind="meta"は`ask-distill`/`ask-watch`に従い直接呼ぶ）。
 
-    question/contextの構成は`ask-compose` skillを必ず経由すること。kind="meta"は
-    例外で、`ask-distill`/`ask-watch`の組み立て方に従い直接呼ぶ。
+    同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
+    （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
+    詳細はdocs/spec/mcp-tools.mdの2.35節。similar_asksで同型の問いに一貫した裁定が続いていれば、
+    `ask-distill` skillでメタaskの起票を検討する。
 
-    同じ問い（正規化後questionのfingerprint一致）が答え待ち（open）で既にあれば
-    新規行を作らず出現回数を+1し、blocks/要求元セッションはUNIONで追記、
-    context/最終出現時刻は今回の値で上書きする。answered/promoted/dismissed/withdrawnの
-    同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
-    dedup時（同一fingerprintのopen ask再post）は今回渡したkind/choicesを無視し、
-    初回投入時の値を保持する。tagsはこのaskにまだ1件も紐付いていない場合のみ解決・付与される
-    （タグ解決自体が失敗した場合は次回の同一問い再postで
-    再試行される）。
-
-    レスポンスのsimilar_asks（裁定内容込み）を読み、同型の問いが繰り返され裁定が
-    一貫していると判断した場合は、`ask-distill` skill を使ってメタaskの起票を
-    検討すること。
-
-    Claude Codeでは、notify希望のaskが回答・処理済みになるとCALMのhookが
-    このセッションを起こす（Monitorは不要）。待たないならnotify=False。
-    push未着でも次回のcheck_in/get_asksで拾える（正はpull）。
+    notify=Trueのaskが回答・処理済みになると、Claude CodeではCALMのhookがこのセッションを起こす
+    （Monitor不要）。push未着でも次回のcheck_in/get_asksで拾える（正はpull）。
 
     Args:
         question: 問い本文（空不可、500字以内）
-        tags: タグ配列（必須、1個以上。`domain:`タグを最低1つ含むこと。素タグは任意）
-        blocks: この問いが答え待ちで止めているactivityのid一覧。通常ask（kind="ask"）では
-            1件以上必須。kind="meta"のときだけ省略・空配列を許す（特定のactivityを
-            止めない裁定依頼のため）。指定する場合は全て存在するactivityであること。
-            全てcompleted状態のときはエラー（1件でも進行中/未着手/一時停止のactivityが
-            あれば通す）
-        kind: "ask"（通常ask、デフォルト）または"meta"（メタask）
-        context: 背景（optional、8000字以内）
-        choices: 選択肢テンプレート（optional、最大3件、1件100字以内）。指定すると
-            AskUserQuestion風の選択式UIをダッシュボード等で組み立てられる。
-            回答（answer_ask）は引き続き自由文字列のまま
-        notify: 既定True。Falseで通知書き込み・hookによる待機・起床をしない
-            （後からunsubscribe_askでも外せる）。pull（check_in/get_asks）には影響しない
+        tags: タグ配列（必須。`domain:`タグを1つ以上含む）
+        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須、kind="meta"は省略可。
+            存在するactivityに限り、全てcompletedならエラー
+        kind: "ask"（既定）|"meta"（メタask）
+        context: 背景（8000字以内）
+        choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
+        notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
 
     Returns:
-        成功時: {"id": int, "deduped": bool, "occurrence_count": int,
-            "notify_path": str, "similar_precedents": [...], "similar_asks": [...]}
-            （notify_pathは未生成のことがある。similar_*は各最大3件、
-            embeddingサーバー未起動時は空配列）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
-            （ask行の作成自体は成功しタグ解決のみ失敗した場合は "id" も含まれる。
-            ask自体は作成済み・タグは空のまま残るため、同一questionで再度add_askを
-            呼べばタグ解決が再試行される）
+        成功時: {id, deduped, occurrence_count, notify_path, similar_precedents, similar_asks}
+        （notify_pathは未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
+        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(
         question,
@@ -2614,39 +2321,25 @@ def get_asks(
     """add_askで記録されたaskを一覧・集計する（list/get asks）。
 
     Args:
-        status: フィルタ対象のstatus（"open"|"answered"|"promoted"|"dismissed"|"withdrawn"）。
-            null指定で全status横断（文字列"null"も大小文字不問で同じ）。デフォルトは答え待ちの"open"のみ。
-            triage_pending_only指定時は無視される
-        blocking_activity_id: 指定時はそのactivityをblockしているaskだけに絞る
-        triage_pending_only: Trueでstatus='answered'かつ未トリアージのみに絞る
-        tags: タグ配列（optional。指定時はAND条件でフィルタ、未指定時は全件。
-            空配列を明示指定した場合はVALIDATION_ERRORになる）
-        kind: フィルタ対象のkind（"ask"|"meta"）。null指定（文字列"null"も大小文字不問で同じ）でフィルタなし
-        ids: 指定時はこのask idの集合だけに絞る（他のフィルタとAND条件）。
-            自分がadd_askした特定のask_id一覧の状態を直接引き当てたい場合に使う
-            （statusは既定"open"のままだと絞り込まれてしまうため、状態を問わず
-            確認したい場合はstatus=nullも併せて指定すること）
-        limit: 取得件数上限（最大100件、デフォルト20）
-        offset: 取得開始位置（ページネーション用）
-        include_stats: Trueのときstatus別クロス集計と直近30日サマリを付与
+        status: "open"（既定）|"answered"|"promoted"|"dismissed"|"withdrawn"。null（文字列"null"も可）で
+            全status。triage_pending_only指定時は無視
+        blocking_activity_id: そのactivityをblockしているaskだけに絞る
+        triage_pending_only: Trueでanswered かつ未トリアージのみ
+        tags: AND条件のタグフィルタ（空配列はVALIDATION_ERROR）
+        kind: "ask"|"meta"。null（文字列"null"も可）でフィルタなし
+        ids: このask idだけに絞る（他フィルタとAND）。状態を問わず引くならstatus=nullも指定する
+        limit: 件数上限（既定20、最大100）
+        offset: 取得開始位置
+        include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
 
     Returns:
-        成功時: {"asks": [...], "total_count": int, "stats": {...}(include_stats時のみ)}
+        成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
+        blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
+        notify_wanted（0/1）を持つ。
         失敗時: {"error": {"code": ..., "message": ...}}
-        各askのidはid_rawとして返る。promoted_decision_idも他エンティティへの内部ID
-        参照のためpromoted_decision_id_rawへ退避される。fingerprintは含まない。
-        各askにblocks（[{"id_raw", "title", "status"}, ...]）、requesters
-        （要求元session_idの文字列リスト）、tags（タグ文字列のリスト。タグnotesは
-        含まない）が合流される。choicesはadd_ask時に指定していればstring配列、
-        未指定ならnull。notify_wanted（0または1）は通知希望の有無
-        （add_askのnotify引数、またはunsubscribe_askでの解除状態）を示す。
 
-    既知の制約: 通知の「消費済み」マーク（hooks/ask_notify_section.pyの
-    tracked_ask_idsからの除去）は、hook経由の照会でのみ発生する。この
-    MCPツールをLLMが自分で直接呼んだ場合はローカルのtracked_ask_idsを
-    更新しないため（呼び出し元セッションのstateファイルにMCPサーバーから
-    直接書き込めない）、次のSessionStart/UserPromptSubmitで同じ回答が
-    hook経由でもう一度表示されることがある。
+    既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
+    同じ回答が次のSessionStart/UserPromptSubmitでもう一度表示されることがある。
     """
     return ask_service.get_asks(
         status=status,
@@ -2662,35 +2355,11 @@ def get_asks(
 
 
 @mcp.tool()
-def answer_ask(ask_id: int, answer_body: str) -> dict:
-    """答え待ち（open）のaskに回答する（answer an ask）。1問1答（answerは1回のみ）。
-
-    open askを一覧して1件ずつ回答する定型作業は`ask-answer` skillを経由すること。
-
-    トリアージ（promote/dismiss）はここでは行わない。判定はLLMの仕事のため、
-    次のcheck_inで配達されるかget_asks(triage_pending_only=true)で拾われるまで
-    遅延する。answered/promoted/dismissed済みのaskへの再回答は拒否する
-    （訂正はadd_askで新規postする別ライフとして扱う）。
-
-    Args:
-        ask_id: 対象ask ID
-        answer_body: 回答本文（空不可、8000字以内）
-
-    Returns:
-        成功時: {"id": int, "status": "answered", "triage_pending": true,
-            "blocked_activities": [int, ...], "next_step": "..."}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
-            （対象がopen状態でない場合を含む）
-    """
-    return ask_service.answer_ask(
-        ask_id, answer_body, session_id=get_caller_session_id()
-    )
-
-
-@mcp.tool()
-def triage_ask(
+def resolve_ask(
     ask_id: int,
-    action: str,
+    action: Literal["answer", "triage", "withdraw", "unsubscribe"],
+    answer_body: str | None = None,
+    verdict: Literal["promote", "dismiss"] | None = None,
     decision: str | None = None,
     reason: str | None = None,
     title: str | None = None,
@@ -2698,106 +2367,93 @@ def triage_ask(
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
 ) -> dict:
-    """answered状態のaskをpromote（decision化）またはdismissへ振り分ける（triage an answered ask）。
+    """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
 
-    promoteはdecision/reason/title/tags/topic_idをそのままadd_decisionsに渡して
-    decisionを生成し、promoted_decision_idとして紐付ける。dismissはdismiss_reasonを
-    記録するのみで実体は作らない。このaskが止めていたactivityとの紐づけ
-    （ask_blocks）は残す。待ち状態の判定はaskのstatusで行われるため、決着後は
-    待ちとして表示されず、check_inの「最近決着したask」枠から辿れる。
+    actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
+    - answer: open askに回答する（answer_body必須、空不可・8000字以内）。1問1答で、
+      open以外への再回答は拒否（訂正はadd_askで新規post）。一覧して1件ずつ答える
+      定型作業は`ask-answer` skillを経由する。返り値: {id, status: "answered",
+      triage_pending, blocked_activities, next_step}
+    - triage: answered かつ未トリアージのaskを振り分ける（verdict必須）。
+      verdict="promote"はdecision/reason/topic_id必須（title 35字以内・tagsは任意）で
+      add_decisionsと同じ検証でdecisionを作り紐付ける。"dismiss"はdismiss_reason必須で
+      実体は作らない。ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。
+      一般化ルールの発効は、メタask（kind="meta"）への人間のpromote裁定を経ること
+      （判例の蓄積だけで自己発効しない）。メタaskのpromoteはrule-placement skillで配置を
+      先に済ませてから呼び、reasonに配置台帳（DB外はパス必須）を残す。
+      返り値: {id, status: "promoted", promoted_decision_id(, next_step)} / {id, status: "dismissed"}
+    - withdraw: 誤って積んだopen askを取り下げる（reason必須）。止めていたactivityの
+      blockを外す（要求元の記録は残る）。同一内容の再postは5分間拒否。similar_asksの
+      一貫した裁定に従って自己裁定する場合もこれを使い、reasonに根拠のask/decisionを書く。
+      返り値: {id, status: "withdrawn"}
+    - unsubscribe: notify_wantedを外し、以後の回答・dismissで通知・hook起床をしない。
+      pull（check_in/get_asks）では引き続き見える。statusを問わず呼べるが、要求元
+      セッションが2件以上のaskは拒否。返り値: {id, notify_wanted: false}
 
-    一般化ルール（同型の問いを今後AIが自己裁定してよいというルール）の発効は、
-    必ずこのtriage_askによるメタask（kind="meta"のask）への人間のpromote裁定を
-    経て行うこと。機械もLLMも、判例の蓄積だけを根拠に自己判断で発効してはならない。
-
-    kind="meta"のpromoteはrule-placement skillに従い、配置（habits/tag-notes/
-    pin/判例decision/rules等どの経路へ置くか）を先に実行してから呼ぶこと。
-    生成するdecisionは発効の裁定記録1件とし、reasonにはどのルールをどこへ
-    置いたかの配置台帳を残す（DB外への配置は経路のパスを必須で書く）。
-
-    Args:
-        ask_id: 対象ask ID
-        action: "promote" または "dismiss"
-        decision: action="promote"のとき必須。生成するdecisionの内容
-        reason: action="promote"のとき必須。生成するdecisionの理由
-        title: action="promote"時のdecisionの見出し（optional、35字以内）
-        tags: action="promote"時のdecisionに付けるタグ（optional）
-        topic_id: action="promote"時、生成するdecisionを紐付けるトピックID。
-          add_decisions側でtopic_id必須のバリデーションを行うため、省略するとpromoteは
-          VALIDATION_ERRORで失敗する（action="dismiss"では不要）
-        dismiss_reason: action="dismiss"のとき必須。見送り理由
-
-    Returns:
-        成功時(promote): {"id": int, "status": "promoted", "promoted_decision_id": int}
-            （kind="meta"のaskのみ、配置フローへ誘導する"next_step": strを追加で含む）
-        成功時(dismiss): {"id": int, "status": "dismissed"}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
-            （対象がanswered かつ未トリアージでない場合、必須引数欠落を含む）
+    失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（対象が当該actionを
+    受け付ける状態でない場合・必須引数欠落を含む）
     """
-    return ask_service.triage_ask(
-        ask_id,
-        action,
-        decision=decision,
-        reason=reason,
-        title=title,
-        tags=tags,
-        topic_id=topic_id,
-        dismiss_reason=dismiss_reason,
-        session_id=get_caller_session_id(),
-    )
-
-
-@mcp.tool()
-def withdraw_ask(ask_id: int, reason: str) -> dict:
-    """答え待ち（open）のaskを自発的に取り下げる（withdraw/cancel an ask）。
-
-    誤って積んでしまった問いを、人間の回答を待たずに取り消す導線。取り下げ後は
-    このaskが止めていたactivityのblockを解除する（ask_blocksを削除、
-    要求元セッションの記録は参照ログとして残す）。同一内容の再postは、
-    誤操作保護のため取り下げから5分間は拒否される。
-
-    add_askのレスポンスに含まれるsimilar_asks（裁定内容=answer_body込み）を確認し、
-    同型の問いに既に一貫した裁定が存在してそれに従って自己裁定できると判断した場合は、
-    withdraw_askを呼び、reason引数に根拠となった判例（どのask/decisionに基づいたか）を
-    明記すること。
-
-    Args:
-        ask_id: 対象ask ID
-        reason: 取り下げ理由（空不可）
-
-    Returns:
-        成功時: {"id": int, "status": "withdrawn"}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
-            （対象がopen状態でない場合を含む）
-    """
-    return ask_service.withdraw_ask(
-        ask_id, reason, session_id=get_caller_session_id()
-    )
-
-
-@mcp.tool()
-def unsubscribe_ask(ask_id: int) -> dict:
-    """このaskの通知希望（notify_wanted）を明示的に外す（unsubscribe from ask notifications）。
-
-    以後answer_ask/triage_ask(dismiss)が実行されても、add_askが返した
-    notify_pathへの書き込みが行われなくなる（Monitor監視やhookの自動通知が
-    来なくなる）。「サブスクを外した＝完全に見えなくなる」わけではなく、
-    pull（check_in/get_asks）では引き続き通常通り見える。statusは問わず
-    いつでも呼べる（既に回答済み・却下済みのaskに対しても呼べる）。
-
-    同一の問いが複数セッションからadd_askされた（要求元セッションが2件以上）
-    askには対応していない。notify_wantedはask単位の単一フラグで要求元単位では
-    ないため、外すと他のセッションの通知希望も巻き添えで止まってしまう。
-
-    Args:
-        ask_id: 対象ask ID
-
-    Returns:
-        成功時: {"id": int, "notify_wanted": false}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
-            （対象askが存在しない場合、または要求元セッションが2件以上の場合）
-    """
+    given = {
+        "answer_body": answer_body,
+        "verdict": verdict,
+        "decision": decision,
+        "reason": reason,
+        "title": title,
+        "tags": tags,
+        "topic_id": topic_id,
+        "dismiss_reason": dismiss_reason,
+    }
+    if action not in _RESOLVE_ASK_ARGS:
+        return _resolve_ask_error(
+            f"Invalid action: {action!r}. Must be one of {', '.join(_RESOLVE_ASK_ARGS)}"
+        )
+    allowed = _RESOLVE_ASK_ARGS[action]
+    extra = sorted(name for name, value in given.items() if value is not None and name not in allowed)
+    if extra:
+        return _resolve_ask_error(
+            f"action={action!r} does not take: {', '.join(extra)}"
+        )
+    session_id = get_caller_session_id()
+    if action == "answer":
+        if answer_body is None:
+            return _resolve_ask_error("answer_body is required for action='answer'")
+        return ask_service.answer_ask(ask_id, answer_body, session_id=session_id)
+    if action == "triage":
+        if verdict is None:
+            return _resolve_ask_error(
+                "verdict ('promote' or 'dismiss') is required for action='triage'"
+            )
+        return ask_service.triage_ask(
+            ask_id,
+            verdict,
+            decision=decision,
+            reason=reason,
+            title=title,
+            tags=tags,
+            topic_id=topic_id,
+            dismiss_reason=dismiss_reason,
+            session_id=session_id,
+        )
+    if action == "withdraw":
+        if reason is None:
+            return _resolve_ask_error("reason is required for action='withdraw'")
+        return ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
     return ask_service.unsubscribe_ask(ask_id)
+
+
+# resolve_askのactionごとに受け付ける引数（ask_id/action以外）。
+_RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
+    "answer": frozenset({"answer_body"}),
+    "triage": frozenset(
+        {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
+    ),
+    "withdraw": frozenset({"reason"}),
+    "unsubscribe": frozenset(),
+}
+
+
+def _resolve_ask_error(message: str) -> dict:
+    return {"error": {"code": "VALIDATION_ERROR", "message": message}}
 
 
 # asks ダッシュボード向けHTTP API（MCPプロトコル外の薄いラッパー）。

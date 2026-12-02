@@ -1172,7 +1172,7 @@ def _activity_scope_next(pending_asks: dict | None) -> dict | None:
         return {"rule": 1, "what": f"人間の回答待ち: {answer[0]['question']}", "actor": "human"}
     triage = pending_asks.get("awaiting_triage") or []
     if triage:
-        return {"rule": 2, "what": f"triage_askで振り分ける: {triage[0]['question']}", "actor": "claude"}
+        return {"rule": 2, "what": f"resolve_ask(action=\"triage\")で振り分ける: {triage[0]['question']}", "actor": "claude"}
     return None
 
 
