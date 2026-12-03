@@ -220,7 +220,7 @@ logs・decisionsの中で言及されているが正式relationが張られて�
 ## recompose-context 完了: {対象エンティティのtitle}
 
 ### 統合material
-- M#xxx（tag pin: <代表tag>）
+- {統合materialのtitle}（tag pin: <代表tag>）
 
 ### anchor対応表
 - 合計N件（推測のみ N件 / 対話確定 N件 / 更新 N件）
