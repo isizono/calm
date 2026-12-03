@@ -8,7 +8,9 @@ resolutionsを受けて実際にDBへ書き込む(全体を1トランザクシ�
 衝突判定の骨格は3種類(dry_run/apply共通の分類ロジック):
   (a) 同一データの再import判定: import_provenance逆引き
       (origin_instance, entity_type, origin_id)でUNIQUE制約と同じキーに照合し、
-      content_hashの一致/不一致でunchanged/updatable/upstream_changed_skipを分ける
+      content_hashの一致/不一致でunchanged/updatable/upstream_changed_skipを分ける。
+      decision/logは本文を書き換えないので、上流で変わっていても更新しない
+      (upstream_changed_skip。上書きを求められても警告を返すだけ)
   (b) ネイティブ重複の疑い(dry_runのみ): 新規importされるエンティティ(status="new")
       について embeddingベクトル類似検索を行い、閾値超えの類似ローカルエンティティを
       支援情報として返す(機械判定不能・裁定はユーザーに委ねる)
@@ -98,6 +100,10 @@ DANGLING_SAMPLE_LIMIT = 10
 # タグ4区分の判定tiering(review_required)。namespace=='domain'は衝突コストが高い
 # ため常にAI一次判定対象、素タグはnotesという判定材料がある場合のみ対象にする。
 _REVIEW_REQUIRED_NAMESPACE = "domain"
+
+
+# 本文を書き換えない種別。再importで上流の本文が変わっていても更新しない。
+APPEND_ONLY_TYPES = frozenset({"decision", "log"})
 
 
 # --- バンドル読み込み ---
@@ -797,7 +803,6 @@ def _resolve_and_apply_tags_with_conn(
 def _determine_action(
     key: str,
     cls: dict,
-    on_upstream_change: dict[str, str],
     entity_overrides: dict,
 ) -> str:
     """分類ステータス+resolutionsから、apply時にこのキーへ行う操作を決める。
@@ -818,16 +823,37 @@ def _determine_action(
     status = cls["status"]
     if status == "new":
         return "create"
-    if status == "updatable":
+    if status == "updatable" and cls["type"] not in APPEND_ONLY_TYPES:
         return "update"
-    if status == "upstream_changed_skip":
-        # upstream_changed_skip は TYPE_TO_TABLE にある type の分類にしか付かない
-        etype = cls["type"]
-        if override_action == "import" or on_upstream_change.get(etype) == "overwrite":
-            return "update"
-        return "skip"
+    # upstream_changed_skip(decision/logの上流変更)は、on_upstream_changeや
+    # entity_overridesで上書きを求められても更新しない(本文は書き換えない)。
     # unchanged / self_origin / invalid_key はいずれもローカルへの書き込みが不要
     return "skip"
+
+
+def _refused_overwrite_warnings(
+    classifications: dict[str, dict],
+    on_upstream_change: dict[str, str],
+    entity_overrides: dict,
+) -> list[dict]:
+    """decision/logに上書きが求められた分を、取り込まなかった旨の警告にする。"""
+    warnings: list[dict] = []
+    for key, cls in sorted(classifications.items()):
+        if cls.get("status") != "upstream_changed_skip":
+            continue
+        override = entity_overrides.get(key)
+        override_action = override.get("action") if isinstance(override, dict) else override
+        if override_action == "import" or on_upstream_change.get(cls["type"]) == "overwrite":
+            warnings.append(
+                {
+                    "kind": "append_only_not_overwritten",
+                    "key": key,
+                    "type": cls["type"],
+                    "local_entity_id": cls.get("local_entity_id"),
+                    "message": f"{cls['type']} is append-only; the upstream change was not applied",
+                }
+            )
+    return warnings
 
 
 def _find_locally_retracted_update_keys_with_conn(
@@ -895,7 +921,9 @@ def _create_entity_row_with_conn(
 def _update_entity_row_with_conn(
     conn: sqlite3.Connection, etype: str, local_id: int, fm: dict, fields: dict[str, str], title_raw: str
 ) -> None:
-    """既存エンティティ行を上書き更新する(updatable/upstream_changed_skip明示上書き)。
+    """既存エンティティ行を上書き更新する(topic/activity/materialのupdatable)。
+
+    decision/logは本文を書き換えないので更新しない(来たらValueError)。
 
     retracted_atとactivity.statusはローカルの運用状態として扱い、ここでは触らない。
     ローカルでretract/un-retractやstatus遷移が別途行われている場合に、再importが
@@ -918,16 +946,8 @@ def _update_entity_row_with_conn(
             "updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now') WHERE id = ?",
             (title_raw, fields.get("content", ""), fm.get("source") or "unknown", local_id),
         )
-    elif etype == "decision":
-        conn.execute(
-            "UPDATE decisions SET decision = ?, reason = ?, title = ? WHERE id = ?",
-            (fields.get("decision", ""), fields.get("reason", ""), fm.get("title"), local_id),
-        )
-    elif etype == "log":
-        conn.execute(
-            "UPDATE discussion_logs SET content = ?, title = ? WHERE id = ?",
-            (fields.get("content", ""), fm.get("title") or "", local_id),
-        )
+    elif etype in APPEND_ONLY_TYPES:
+        raise ValueError(f"{etype} is append-only and must not be updated by import")
     else:
         raise ValueError(f"unsupported entity type: {etype}")
 
@@ -1024,7 +1044,7 @@ def _apply_bundle_with_conn(
 
     # --- 操作決定 + skip集計 ---
     actions: dict[str, str] = {
-        key: _determine_action(key, cls, on_upstream_change, entity_overrides)
+        key: _determine_action(key, cls, entity_overrides)
         for key, cls in classifications.items()
     }
     # ローカルで取り下げ済みの行は更新しない。取り下げ済みの行は検索索引から外れて
@@ -1097,7 +1117,7 @@ def _apply_bundle_with_conn(
 
     created_edges = 0
     dropped_edges = 0
-    warnings: list[dict] = []
+    warnings: list[dict] = _refused_overwrite_warnings(classifications, on_upstream_change, entity_overrides)
 
     for key, (etype, local_id) in created_local_id.items():
         fm = parsed_entities[key]["fm"]
@@ -1252,6 +1272,8 @@ def import_bundle(
             {"tag_renames": {incoming_tag: local_tag, ...},
              "on_upstream_change": {entity_type: "overwrite"|"skip", ...},
              "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}, ...}}
+            decision/logは本文を書き換えないので、overwrite/importを指定しても更新せず、
+            warningsにappend_only_not_overwrittenを返す
         skip_duplicate_check: Trueのときネイティブ重複疑い検知(embedding類似検索)を
             スキップする(デフォルトFalse、dry_runのみ関係)。domain規模の初回importで
             対象エンティティ数が多い場合の速度対策

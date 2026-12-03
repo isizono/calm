@@ -965,7 +965,16 @@ class TestApplyReimport:
         assert second["skip_reasons"].get("unchanged") == 1
         assert _count_rows("materials") == materials_after_first
 
-    def test_apply_on_upstream_change_overwrite_updates_decision(self, dbs, mock_embedding_server):
+    @pytest.mark.parametrize(
+        "resolutions_for",
+        [
+            lambda key: {"on_upstream_change": {"decision": "overwrite"}},
+            lambda key: {"entity_overrides": {key: {"action": "import"}}},
+        ],
+        ids=["on_upstream_change_overwrite", "entity_override_import"],
+    )
+    def test_apply_never_overwrites_decision_body(self, dbs, mock_embedding_server, resolutions_for):
+        """決定は本文を書き換えない。上流で変わったものに上書きを求めても更新せず、警告を返す。"""
         db_a, db_b = dbs
         _switch_db(db_a)
         _set_instance("team-a")
@@ -989,17 +998,49 @@ class TestApplyReimport:
         finally:
             conn.close()
 
-        result = import_bundle(
-            bundle["path"],
-            mode="apply",
-            resolutions={"on_upstream_change": {"decision": "overwrite"}},
-        )
+        key = f"team-a:D{d1}"
+        result = import_bundle(bundle["path"], mode="apply", resolutions=resolutions_for(key))
         assert "error" not in result
-        assert result["updated"]["decision"] == 1
+        assert result["updated"] == {}
+        assert result["skip_reasons"].get("upstream_changed_skip") == 1
+        refused = [w for w in result["warnings"] if w["kind"] == "append_only_not_overwritten"]
+        assert [(w["key"], w["type"], w["local_entity_id"]) for w in refused] == [(key, "decision", local_d)]
 
         row = _fetch_row("decisions", local_d)
-        assert row["decision"] == "Original decision"
-        assert row["reason"] == "Original reason"
+        assert row["decision"] == "Local decision"
+        assert row["reason"] == "Local reason"
+
+    def test_apply_never_overwrites_log_body(self, dbs, mock_embedding_server):
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Topic")
+        l1 = _log(t1, content="Original log")
+        bundle = export_bundle(items=[{"type": "log", "ids": [l1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        t_local = _topic("Local Topic")
+        local_l = _log(t_local, content="Local log")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('log', ?, 'team-a', ?, 'stale-hash-does-not-match', 'prior-bundle')",
+                (local_l, l1),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = import_bundle(
+            bundle["path"], mode="apply", resolutions={"on_upstream_change": {"log": "overwrite"}}
+        )
+        assert "error" not in result
+        assert result["updated"] == {}
+        assert [w["kind"] for w in result["warnings"]] == ["append_only_not_overwritten"]
+        assert _fetch_row("discussion_logs", local_l)["content"] == "Local log"
 
     def test_apply_skips_update_of_locally_retracted_material(self, dbs, mock_embedding_server):
         """ローカルで取り下げた資材は、上流で中身が変わっていても更新しない。

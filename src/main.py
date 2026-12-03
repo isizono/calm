@@ -1841,12 +1841,12 @@ def import_bundle(
     resolutions: dict | None = None,
     skip_duplicate_check: bool = False,
 ) -> dict:
-    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"（既定、DB無変更）でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を呼ぶと1トランザクションで書き込む（失敗時は全巻き戻し）。
+    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"（既定、DB無変更）でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を呼ぶと1トランザクションで書き込む。
 
-    dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは既定skip+
+    dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは常にskip+
     警告）・ネイティブ重複の疑い（embedding未起動ならdegraded=True）・タグ衝突（domainタグ・notes持ちは
     review_required）を判定する。applyは参照を解決し、解決不能な本文citationは「{title}」に置換、エッジは
-    張らず件数だけ数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
+    張らずに数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
     タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
@@ -1855,7 +1855,7 @@ def import_bundle(
         mode: "dry_run"（既定）|"apply"
         resolutions: apply向けの裁定（dry_runでは無視）。{"tag_renames": {incoming_tag: local_tag},
             "on_upstream_change": {entity_type: "overwrite"|"skip"},
-            "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}}}
+            "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}}}（decision/logには効かない）
         skip_duplicate_check: Trueで重複疑い検知を省く（dry_run限定）
 
     Returns:
