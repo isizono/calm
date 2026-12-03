@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0094）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0095）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -938,6 +938,8 @@ CREATE TABLE goal_activities (
 | bound_id | INTEGER | YES | — | — |
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| checked_at | TIMESTAMP | YES | — | — |
+| checked_by | TEXT | YES | — | — |
 
 インデックス:
 - `idx_goal_conditions_goal` ON `goal_conditions`(goal_id)
@@ -945,7 +947,7 @@ CREATE TABLE goal_activities (
 <details><summary>CREATE文（生成元migration）</summary>
 
 ```sql
-CREATE TABLE goal_conditions (
+CREATE TABLE "goal_conditions" (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     goal_id           INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
     statement         TEXT NOT NULL CHECK (LENGTH(TRIM(statement)) > 0),
@@ -953,10 +955,12 @@ CREATE TABLE goal_conditions (
     state             TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'satisfied', 'waived')),
     note              TEXT,
     last_satisfied_at TIMESTAMP,
-    bound_type        TEXT CHECK (bound_type IS NULL OR bound_type IN ('activity', 'decision', 'ask')),
+    bound_type        TEXT CHECK (bound_type IS NULL OR bound_type IN ('activity', 'decision', 'ask', 'log', 'material')),
     bound_id          INTEGER,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    checked_at        TIMESTAMP,
+    checked_by        TEXT CHECK (checked_by IS NULL OR checked_by IN ('claude', 'human')),
     CHECK (state <> 'satisfied' OR last_satisfied_at IS NOT NULL),
     CHECK (state <> 'waived' OR LENGTH(TRIM(COALESCE(note, ''))) > 0),
     CHECK ((bound_type IS NULL) = (bound_id IS NULL))

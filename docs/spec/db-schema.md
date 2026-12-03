@@ -3,7 +3,7 @@ watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
 last-synced: 2026-12-02
-last-synced-migration: 0094
+last-synced-migration: 0095
 -->
 
 # CALM DBスキーマ v0
@@ -577,15 +577,17 @@ goal機構（activityが目指す終わりを、真偽の付く条件の集合�
 
 ### 3.29 goal_conditions
 
-goalの終わりを判定する材料の1行。真偽が付く文、担い手（claude/human/external）、状態（open/satisfied/waived）、束縛（activity/decision/askのいずれか1件への多相参照）を持つ。
+goalの終わりを判定する材料の1行。真偽が付く文、担い手（claude/human/external）、状態（open/satisfied/waived）、束縛（activity/decision/ask/log/materialのいずれか1件への多相参照）、待ちの最終確認（checked_at/checked_by）を持つ。
 
 補足:
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
-- `bound_type`/`bound_id`はactivity/decision/askへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
+- `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
+- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）
+- `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
 
-関連 migration: 0077_add_goals
+関連 migration: 0077_add_goals / 0095_goal_conditions_bound_records_checked（bound_typeにlog/materialを追加、checked_at/checked_byを追加。CHECK変更のためテーブル再作成）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions` 節参照。
 

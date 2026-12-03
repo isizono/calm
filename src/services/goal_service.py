@@ -7,7 +7,7 @@ set_goal・update_goal・judge_goal・get_goalの4ツールを実装する。書
 
 goal ブロック（ラベル・次の一手・束縛先の状態）は保存せず、読み出すたびに
 導出する（保存するのは条件の状態と goal の判定記録だけ）。束縛先の状態は、
-goal の条件が何件あっても束縛先の型（activity/decision/ask、最大3種）ごとに
+goal の条件が何件あっても束縛先の型（activity/decision/ask/log/material）ごとに
 1本の問い合わせでまとめて読み、条件の数に比例して問い合わせが増えないように
 してある（`_fetch_bound_states`）。
 
@@ -28,6 +28,7 @@ from typing import TypeGuard, cast
 from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
 from src.services import ask_service, wait_evidence_service
+from src.services.condition_resolution import VALID_CHECKED_BY
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
 
@@ -36,7 +37,7 @@ _HANDLE_RE = re.compile(r"^[a-z0-9-]+$")
 
 VALID_ACTORS = {"claude", "human", "external"}
 VALID_STATES = {"open", "satisfied", "waived"}
-VALID_BOUND_TYPES = {"activity", "decision", "ask"}
+VALID_BOUND_TYPES = {"activity", "decision", "ask", "log", "material"}
 VALID_VERDICTS = {"achieved", "failed"}
 VALID_JUDGED_BY = {"session", "human"}
 
@@ -49,7 +50,13 @@ _BOUND_TABLE = {
     "activity": "activities",
     "decision": "decisions",
     "ask": "asks",
+    "log": "discussion_logs",
+    "material": "materials",
 }
+
+
+# 充足済みの条件の崩れを検査する束縛型（記録そのものを指す型。activity/askは対象外）
+_RECORD_BOUND_TYPES = ("decision", "log", "material")
 
 
 def _validation_error(message: str) -> dict:
@@ -427,7 +434,7 @@ def set_goal(activity_id: int, goal: dict | None, replace: bool = False) -> dict
 # ========================================
 
 
-def _apply_change_add(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _apply_change_add(conn: sqlite3.Connection, goal_id: int, change: dict, _satisfied: set[int]) -> dict | None:
     result = _validate_condition_form(change)
     if not result["ok"]:
         return result["error"]
@@ -453,11 +460,30 @@ def _get_condition_for_goal(conn: sqlite3.Connection, goal_id: int, condition_id
     return {"ok": True, "row": row}
 
 
-def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict, satisfied: set[int]) -> dict | None:
+    """条件の状態を書く。open/waivedからsatisfiedへ移した条件のidをsatisfiedに積む。"""
     lookup = _get_condition_for_goal(conn, goal_id, change.get("id"))
     if not lookup["ok"]:
         return lookup["error"]
     row = lookup["row"]
+
+    checked = change.get("checked", False)
+    if not isinstance(checked, bool):
+        return _validation_error("changes[].checked must be a boolean")
+    checked_by = change.get("checked_by", "claude")
+    if checked_by not in VALID_CHECKED_BY:
+        return _validation_error(f"changes[].checked_by must be one of {list(VALID_CHECKED_BY)}")
+    if checked:
+        # 「確認したがまだ待ち」: 状態は変えず、checked_at/checked_byだけを書く
+        if change.get("state", "open") != "open" or row["state"] != "open":
+            return _validation_error("changes[].checked=true is only for an open condition that stays open")
+        if change.get("note") is not None:
+            return _validation_error("changes[].checked=true cannot be combined with note")
+        conn.execute(
+            "UPDATE goal_conditions SET checked_at = CURRENT_TIMESTAMP, checked_by = ? WHERE id = ?",
+            (checked_by, row["id"]),
+        )
+        return None
 
     state = change.get("state")
     if state not in VALID_STATES:
@@ -467,29 +493,55 @@ def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict) -> d
         return _validation_error("changes[].note must be a string")
     if state == "waived" and not _is_non_empty_str(note):
         return _validation_error("changes[].note is required when state='waived'")
+    if "checked_by" in change and state == row["state"]:
+        return _validation_error("changes[].checked_by applies only with checked=true or a state change")
 
+    set_parts = ["state = ?", "note = ?", "updated_at = CURRENT_TIMESTAMP"]
+    values: list = [state, note]
     if state == "satisfied" and row["state"] != "satisfied":
-        conn.execute(
-            """
-            UPDATE goal_conditions
-            SET state = ?, note = ?, last_satisfied_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (state, note, row["id"]),
-        )
-    else:
-        conn.execute(
-            """
-            UPDATE goal_conditions
-            SET state = ?, note = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (state, note, row["id"]),
-        )
+        set_parts.append("last_satisfied_at = CURRENT_TIMESTAMP")
+        satisfied.add(row["id"])
+    if state != row["state"]:
+        set_parts.append("checked_at = CURRENT_TIMESTAMP, checked_by = ?")
+        values.append(checked_by)
+    values.append(row["id"])
+    conn.execute(f"UPDATE goal_conditions SET {', '.join(set_parts)} WHERE id = ?", tuple(values))
     return None
 
 
-def _apply_change_edit(conn: sqlite3.Connection, goal_id: int, change: dict) -> dict | None:
+def _check_human_satisfied_evidence(conn: sqlite3.Connection, condition_ids: list[int]) -> dict | None:
+    """setでsatisfiedにした人待ち（actor=human/external）の条件に、答えの在り処があるかを確かめる。
+
+    同じ呼び出しのeditで束縛を張る順序に依らないよう、全changesの適用後に見る。
+    答えの在り処と数えるのは、記録（decision/log/material）への束縛、回答済み（open・
+    withdrawn以外）のaskへの束縛、空でないnoteのいずれか。activityへの束縛や未回答の
+    askへの束縛は答えそのものではないため数えない。
+    自動経路（add_logs/add_decisionsのresolves、addで終端の条件を作る事後記録）は対象外。
+    """
+    for cond_id in condition_ids:
+        row = conn.execute(
+            """
+            SELECT gc.actor, gc.state, gc.note, gc.bound_type, k.status AS ask_status
+            FROM goal_conditions gc
+            LEFT JOIN asks k ON gc.bound_type = 'ask' AND k.id = gc.bound_id
+            WHERE gc.id = ?
+            """,
+            (cond_id,),
+        ).fetchone()
+        has_answer = (
+            row["bound_type"] in _RECORD_BOUND_TYPES
+            or (row["bound_type"] == "ask" and row["ask_status"] not in (None, "open", "withdrawn"))
+            or _is_non_empty_str(row["note"])
+        )
+        if row["actor"] in ("human", "external") and row["state"] == "satisfied" and not has_answer:
+            return _validation_error(
+                f"condition {cond_id} is a {row['actor']} wait: bind the record holding the answer "
+                "(edit bound to a log/decision/material or an answered ask) or pass a note saying what answered it"
+            )
+    return None
+
+
+def _apply_change_edit(conn: sqlite3.Connection, goal_id: int, change: dict, _satisfied: set[int]) -> dict | None:
     lookup = _get_condition_for_goal(conn, goal_id, change.get("id"))
     if not lookup["ok"]:
         return lookup["error"]
@@ -636,12 +688,16 @@ def update_goal_with_conn(
         conn.execute("UPDATE goals SET statement = ? WHERE id = ?", (statement.strip(), goal_id))
 
     applied = 0
+    newly_satisfied: set[int] = set()
     for change in changes:
         applier = _CHANGE_APPLIERS[change["op"]]
-        err = applier(conn, goal_id, change)
+        err = applier(conn, goal_id, change, newly_satisfied)
         if err:
             return err
         applied += 1
+    evidence_err = _check_human_satisfied_evidence(conn, sorted(newly_satisfied))
+    if evidence_err:
+        return evidence_err
 
     result: dict = {"goal_id": goal_id, "applied": applied}
     if reopened_info is not None:
@@ -730,23 +786,25 @@ def judge_goal_with_conn(
                     "message": "goal has no satisfied conditions",
                 }
             }
-        decision_specs = [
-            ("decision", c["bound_id"]) for c in satisfied_conditions if c["bound_type"] == "decision"
+        record_specs = [
+            (c["bound_type"], c["bound_id"])
+            for c in satisfied_conditions
+            if c["bound_type"] in _RECORD_BOUND_TYPES
         ]
-        decision_states = (
-            _fetch_bound_states(conn, decision_specs, exclude_goal_id=None) if decision_specs else {}
+        record_states = (
+            _fetch_bound_states(conn, record_specs, exclude_goal_id=None) if record_specs else {}
         )
         broken = [
             c
             for c in satisfied_conditions
-            if c["bound_type"] == "decision"
-            and decision_states[("decision", c["bound_id"])]["state"] != "done"
+            if c["bound_type"] in _RECORD_BOUND_TYPES
+            and record_states[(c["bound_type"], c["bound_id"])]["state"] != "done"
         ]
         if broken:
             return {
                 "error": {
                     "code": "GOAL_BINDING_BROKEN",
-                    "message": "a satisfied condition's decision binding is no longer done",
+                    "message": "a satisfied condition's record binding (decision/log/material) is no longer done",
                     "broken_conditions": [
                         {"id_raw": c["id"], "statement": c["statement"]} for c in broken
                     ],
@@ -851,7 +909,7 @@ def _fetch_bound_states(
     *,
     exclude_goal_id: int | None,
 ) -> dict:
-    """複数の束縛先の現在状態を、束縛の型（最大3種）ごとに1本の問い合わせで読む。
+    """複数の束縛先の現在状態を、束縛の型（最大5種）ごとに1本の問い合わせで読む。
 
     goalの条件が何件あっても、型の数だけ問い合わせを発行する（条件の数に比例しない）。
     decisionは、生きた置き換え（retractされていないdecisionからkind='replaces'の辺で
@@ -1017,13 +1075,36 @@ def _fetch_bound_states(
                 "successor_title": repl["title"] if repl is not None else None,
             }
 
+    for record_type in ("log", "material"):
+        if record_type not in by_type:
+            continue
+        ids = sorted(by_type[record_type])
+        placeholders = ",".join("?" * len(ids))
+        found = {
+            r["id"]: r
+            for r in conn.execute(
+                f"SELECT id, title, retracted_at FROM {_BOUND_TABLE[record_type]} WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        }
+        for i in ids:
+            row = found.get(i)
+            # log/materialは書かれた時点で済。消えた・取り消されたら崩れ
+            if row is None:
+                state, title, reason = "gone", None, "missing"
+            elif row["retracted_at"] is not None:
+                state, title, reason = "gone", row["title"], "retracted"
+            else:
+                state, title, reason = "done", row["title"], None
+            result[(record_type, i)] = {"state": state, "title": title, "reason": reason, "successor_title": None}
+
     return result
 
 
 def _condition_flags(cond_row, bound_state: dict | None) -> list[str]:
     """条件1行の5フラグ（reopened/broken/bound_done/bound_failed/recheck）を導く。
 
-    崩れ（broken）は、充足済みの条件がdecisionを束縛している場合だけ検査する
+    崩れ（broken）は、充足済みの条件が記録（decision/log/material）を束縛している場合だけ検査する
     （activity/askの束縛は、read-for-checkinが子activityをin_progressへ戻す
     副作用と地続きになり、正しく達成したgoalが閉じられなくなるため対象外とする）。
     open側の崩れ（束縛先が消えた）は型を問わない。束縛先activityのgoalがfailedで
@@ -1034,7 +1115,7 @@ def _condition_flags(cond_row, bound_state: dict | None) -> list[str]:
         flags.append("reopened")
 
     broken = False
-    if cond_row["state"] == "satisfied" and cond_row["bound_type"] == "decision":
+    if cond_row["state"] == "satisfied" and cond_row["bound_type"] in _RECORD_BOUND_TYPES:
         broken = bound_state is None or bound_state["state"] != "done"
     elif cond_row["state"] == "open" and cond_row["bound_type"] is not None:
         broken = bound_state is not None and bound_state["state"] == "gone"
@@ -1059,7 +1140,8 @@ def _load_conditions(conn: sqlite3.Connection, goal_id: int):
         """
         SELECT *,
                CASE WHEN state = 'open' AND actor IN ('human', 'external')
-                        AND updated_at < datetime('now', '-' || ? || ' hours')
+                        AND MAX(updated_at, COALESCE(checked_at, updated_at))
+                            < datetime('now', '-' || ? || ' hours')
                     THEN 1 ELSE 0 END AS is_recheck
         FROM goal_conditions
         WHERE goal_id = ?
@@ -1083,6 +1165,8 @@ def _enrich_conditions(condition_rows, bound_states: dict) -> list[dict]:
                 "note": c["note"],
                 "last_satisfied_at": c["last_satisfied_at"],
                 "updated_at": c["updated_at"],
+                "checked_at": c["checked_at"],
+                "checked_by": c["checked_by"],
                 "bound_type": c["bound_type"],
                 "bound_id": c["bound_id"],
                 "bound_state": bound_state,
@@ -1840,6 +1924,8 @@ def _full_condition_entry(c: dict) -> dict:
         "note": c["note"],
         "last_satisfied_at": c["last_satisfied_at"],
         "updated_at": c["updated_at"],
+        "checked_at": c["checked_at"],
+        "checked_by": c["checked_by"],
         "bound": None,
     }
     if c["bound_type"] is not None:

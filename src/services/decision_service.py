@@ -9,6 +9,11 @@ from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
 )
+from src.services.condition_resolution import (
+    notify_answered_asks,
+    parse_resolves,
+    resolve_conditions_with_conn,
+)
 from src.services.direction_service import (
     DIRECTION_NAME,
     DIRECTION_NAMESPACE,
@@ -91,6 +96,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               人間の抽象方向性判断であることを明示するタグ（付けた場合はtitle必須）。intent:design を
               含む場合はreasonに「隣接確認:」節（実行時／関連既決との整合の2軸）の記入を推奨する
               （無くてもエラーにはならないsoft validation、warningがcreated要素に付く）
+            - resolves (list[int], optional): このdecisionが答えになるgoal条件のid。同じitemの中で
+              state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がopenのaskなら
+              そのaskもansweredにする。条件が無い・openでない・activity/decision/log/materialに
+              束縛済みのときはitemエラー（decisionも作られない）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -132,6 +141,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
     created = []
     errors = []
+    notify_asks: list[int] = []
     habit_propagated = False
     propagation_failures = []
 
@@ -150,6 +160,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # 意味論が分かれるため、""をNULLに寄せて全箇所の挙動を一致させる。
                 title = (item.get("title") or "").strip() or None
                 tags = item.get("tags")
+                resolves = parse_resolves(item.get("resolves"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -222,6 +233,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     conn, "decision", decision_id, decision=decision, reason=reason
                 )
 
+                # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
+                item_notify: list[int] = []
+                resolved = resolve_conditions_with_conn(conn, resolves, "decision", decision_id, item_notify)
+
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")
                 propagation_result = None
@@ -258,6 +273,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                         propagation_failures.append(failure_entry)
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                notify_asks.extend(item_notify)
                 created_item = {
                     "decision_id": decision_id,
                     "topic_id": topic_id,
@@ -280,6 +296,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
                 if propagation_result:
                     created_item["propagation"] = propagation_result
+                if resolved:
+                    created_item["resolved_conditions"] = resolved
                 created.append(created_item)
 
             except Exception as e:
@@ -293,6 +311,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
+        notify_answered_asks(notify_asks)
 
         # created分の有効タグを一括取得
         if created:

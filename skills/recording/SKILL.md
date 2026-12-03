@@ -70,7 +70,9 @@ docstringを正とする。同一内容の再報告は `report_signal` 側で自
 
 ## 記録の直後にgoalの条件を満たす場合
 
-`add_logs` / `add_material` を呼んだ内容が、手元のgoalブロック（check_in等で読んで持っている場合）の未終端の条件を満たすなら、続けて `update_goal` を呼ぶ。`changes` に `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` を積み、根拠になった decision や子 activity があれば同じ `changes` に `{"op": "edit", "id": <条件id>, "bound": {"type": "decision"|"activity", "id": <id>}}` を並べて束縛する（1回の呼び出しでまとめてよい）。
+書くログが、手元のgoalブロック（check_in等で読んで持っている場合）の未終端の条件の答えになるなら、`add_logs` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこのログに向く（束縛先がopenのaskならそのaskも回答済みになる）。応答の `resolved_conditions` に閉じた条件とgoalのhandleが返る。
+
+`resolves` が使えないとき（`add_material` で記録した、条件が子activityや別のdecisionに束縛済みでitemエラーになった等）は、続けて `update_goal` を呼ぶ。`changes` に `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` を積み、根拠になった記録があれば同じ `changes` に `{"op": "edit", "id": <条件id>, "bound": {"type": "decision"|"log"|"material"|"activity", "id": <id>}}` を並べて束縛する（1回の呼び出しでまとめてよい）。担い手がhuman/externalの条件は、束縛も空でないnoteも無いと `satisfied` にできない。
 
 外部の事実（PRのマージ状況など）を根拠にする場合は、書く前にgh等で実際に確かめる。確かめたことが分かるように、その事実自体を `add_material` か `add_logs` として別途残す。推測のまま `satisfied` にしない。
 

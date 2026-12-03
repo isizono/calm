@@ -816,11 +816,11 @@ class TestAutoWaiveOnJudge:
             goal_id,
             reopen_reason="早すぎた",
             changes=[
-                {"op": "set", "id": ids[0], "state": "satisfied"},
+                {"op": "set", "id": ids[0], "state": "satisfied", "note": "口頭で回答"},
                 {"op": "set", "id": ids[1], "state": "waived", "note": "別の理由"},
             ],
         )
-        assert self._states(ids)[:2] == [("satisfied", None), ("waived", "別の理由")]
+        assert self._states(ids)[:2] == [("satisfied", "口頭で回答"), ("waived", "別の理由")]
 
     def test_failed_changes_roll_back_reopen(self, temp_db):
         goal_id, ids = self._goal()

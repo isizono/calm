@@ -348,16 +348,18 @@ def add_logs(items: list[dict]) -> dict:
 
     呼び出し前に recording skill の判断ガイドを通すこと。
 
-    items: ログ情報の配列。各要素は以下のキーを持つ:
-        - topic_id (int, 必須): 対象トピックのID
-        - content (str, 必須): 議論内容（マークダウン可）
-        - title (str, optional): ログのタイトル。省略時はcontentの先頭行から自動生成
-        - tags (list[str], optional): 追加タグ。省略時はtopicのタグを継承。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
+    items: 各要素は
+        - topic_id (int, 必須)
+        - content (str, 必須): マークダウン可
+        - title (str, optional): 省略時はcontentの先頭行
+        - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
+        - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
+          satisfied・bound=このログにする（束縛先のopen askはansweredに）。openでない・
+          activity/decision等に束縛済みならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
-        related_records（応答トップレベル、呼び出し全体で類似する既存記録上位3件
-        [{type, id, title, snippet}]、topicを除く全種別が対象）は関連する既存記録に
-        気づくための導線。
+        resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
+        related_recordsは呼び出し全体で類似する既存記録（topic以外）上位3件。
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -387,12 +389,14 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           docs/architecture/invariants.mdの「タグnamespace」節）
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
+        - resolves (list[int]): add_logsと同じ（bound=このdecision）
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
         layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
         precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。形状の詳細はdocs/spec/mcp-tools.md 2.3節
+        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions。形状の詳細は
+        docs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -1087,7 +1091,7 @@ def set_goal(activity_id: int, goal: dict | None, replace: bool = False) -> dict
             - {"new": {"handle": str, "statement": str, "conditions": [条件, ...]}}
               新規作成して紐づける。条件は {"statement": str,
               "actor": "claude"|"human"|"external",
-              "bound": {"type": "activity"|"decision"|"ask", "id": int} | None,
+              "bound": {"type": "activity"|"decision"|"ask"|"log"|"material", "id": int} | None,
               "state": "open"|"satisfied"|"waived"(既定open), "note": str | None}。
               waivedはnote必須
             - {"goal_id": int} 既存の未判定goalに紐づける(複数activityにまたがるgoal)
@@ -1116,20 +1120,19 @@ def update_goal(
     goalの一文(statement)の修正、判定済みgoalの差し戻し(reopen_reason)もこの1本で行う。
     新しいgoalを作って紐づけるのはset_goal、終了の明示判定はjudge_goal。
 
-    changesは前から順に適用する1トランザクション(1件でもエラーなら何も書かない)。
-    要素は次の3種:
-      - {"op": "add", ...条件の形(set_goalのconditionsと同じ)...} 条件を追加する
-        (stateを指定すれば事後の記録として終端で作れる)
-      - {"op": "set", "id": int, "state": "open"|"satisfied"|"waived", "note": str|None}
-        状態を書く。satisfiedにしたときだけlast_satisfied_atを更新する。waivedはnote必須
-      - {"op": "edit", "id": int, "actor": str|None, "bound": {...}|None}
-        担い手・束縛を変える(文は変えない)
-    同じ条件にset+editは1回ずつ並べられる。同じ条件に同じopを2回はVALIDATION_ERROR。
+    changesは前から順に1トランザクションで適用(1件でもエラーなら何も書かない)。要素は:
+      - {"op": "add", ...set_goalの条件の形...} 条件を追加(stateを渡せば終端で作れる)
+      - {"op": "set", "id", "state": "open"|"satisfied"|"waived", "note"?, "checked_by"?}
+        状態を書く(checked_atも更新。checked_byは"claude"既定|"human")。waivedはnote必須。
+        human/externalの条件をsatisfiedにするには束縛(答えの記録)か空でないnoteが要る。
+        {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録
+      - {"op": "edit", "id", "actor"?, "bound"?} 担い手・束縛を変える(文は変えない)
+    同じ条件にset+editは1回ずつ並べられる(同じopの2回はVALIDATION_ERROR)。
+    答えを書いた記録で閉じるならadd_logs/add_decisionsのresolvesが1回で済む。
 
-    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、判定時に自動でwaivedにした条件を
-    openに(noteも元に)戻し、goal_judgeで閉じたactivityをpendingに戻し、
-    signal_events(kind=goal_rollback)に1行積んでから、changes/statementを適用する。
-    changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
+    reopen_reasonは判定済みgoalをclosed=0に、判定時に自動でwaivedにした条件をopen(noteも元)に、
+    goal_judgeで閉じたactivityをpendingに戻し、signal_events(goal_rollback)に積んでから
+    changes/statementを適用する(単独でも可)。
 
     Args:
         goal_id: 対象goal
