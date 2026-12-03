@@ -823,6 +823,13 @@ class TestAutoWaiveOnJudge:
         assert self._states(ids) == self._initial()
         assert gs.judge_goal(goal_id, "achieved")["error"]["code"] == "GOAL_NOT_READY"
 
+    def test_reopen_drops_the_check_written_by_the_judgment(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる", judged_by="human")
+        gs.update_goal(goal_id, reopen_reason="早すぎた")
+        rows = list(map(_condition_row, ids))
+        assert [(r["checked_by"], r["checked_at"]) for r in rows[:2]] == [(None, None), (None, None)]
+
     def test_changes_in_reopen_call_apply_to_restored_conditions(self, temp_db):
         goal_id, ids = self._goal()
         gs.judge_goal(goal_id, "failed", note="やめる")

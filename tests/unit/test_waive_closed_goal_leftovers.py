@@ -101,4 +101,5 @@ def test_waived_leftover_returns_to_open_on_reopen(temp_db):
     gs.update_goal(goal_id, reopen_reason="まだ続ける")
 
     row = _cond(cond)
-    assert (row["state"], row["note"]) == ("open", None)
+    # 見送ったときの確認の主体・時刻は、開き直した条件には当てはまらないので残さない
+    assert (row["state"], row["note"], row["checked_at"], row["checked_by"]) == ("open", None, None, None)

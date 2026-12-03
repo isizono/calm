@@ -652,6 +652,7 @@ def update_goal_with_conn(
                 UPDATE goal_conditions
                 SET state = 'open',
                     note = CASE WHEN note = :auto THEN NULL ELSE substr(note, length(:auto) + 2) END,
+                    checked_at = NULL, checked_by = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE goal_id = :goal_id AND state = 'waived'
                   AND (note = :auto OR substr(note, 1, length(:auto) + 1) = :auto || char(10))
