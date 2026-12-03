@@ -261,6 +261,9 @@ class TestMainFlow:
         assert spec["permissionDecision"] == "deny"
         assert "claude --bg" in spec["permissionDecisionReason"]
         assert "Agent" in spec["permissionDecisionReason"]
+        # Workflowを無条件に許す文面にしない（bgの中のWorkflowはユーザーがattachして頼んだときだけ）
+        assert "Workflow are fine" not in spec["permissionDecisionReason"]
+        assert "attached" in spec["permissionDecisionReason"]
         assert len(agents_spy) == 1
 
     def test_deny_records_guard_block_signal(self, capsys, agents_spy, temp_db):
