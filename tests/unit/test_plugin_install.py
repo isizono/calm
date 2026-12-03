@@ -6,6 +6,8 @@ installed_plugins.jsonの読み取り・プラグインキー導出・インス�
 """
 import json
 
+import pytest
+
 from src.infra import plugin_install
 
 
@@ -69,6 +71,21 @@ def test_resolve_installed_plugin_root_none_when_json_malformed(tmp_path, monkey
     bundled = _bundled_root(tmp_path)
     plugins_json = tmp_path / "installed_plugins.json"
     plugins_json.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setenv(plugin_install.INSTALLED_PLUGINS_PATH_ENV, str(plugins_json))
+
+    assert plugin_install.resolve_installed_plugin_root(bundled) is None
+
+
+@pytest.mark.parametrize("content", [
+    b"\xff\xfe\x00broken",
+    b"[]",
+    b'{"plugins": []}',
+    b'{"plugins": {"calm@calm-marketplace": ["not a dict"]}}',
+], ids=["not_utf8", "top_is_list", "plugins_is_list", "entry_is_not_dict"])
+def test_resolve_installed_plugin_root_none_when_content_is_unexpected(tmp_path, monkeypatch, content):
+    bundled = _bundled_root(tmp_path)
+    plugins_json = tmp_path / "installed_plugins.json"
+    plugins_json.write_bytes(content)
     monkeypatch.setenv(plugin_install.INSTALLED_PLUGINS_PATH_ENV, str(plugins_json))
 
     assert plugin_install.resolve_installed_plugin_root(bundled) is None
