@@ -79,7 +79,7 @@ user-invocable: false
 
 ## 決定記録の直後にgoalの条件を満たす場合
 
-記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
+記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。回答済みになったaskは振り分け待ちに残るので、続けて `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ内容の決定がもう1件できる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
 
 `update_goal` の応答の `goal.label` が `judge_ready`（全条件が終端し判定待ち）になったら、そのまま持ち越さずその場で判定する。`goal.open_questions` に未決があれば畳むか1ターン聞き、そのうえで `goal.terminal` の充足が1件以上あれば `judge_goal(goal_id, verdict="achieved", note=...)`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` を呼ぶ。人間の判断は待たず、判定したことの報告もしない。
 

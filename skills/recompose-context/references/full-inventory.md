@@ -79,7 +79,7 @@ snoozedの実態確認も同様に`check_in`を避けるが、`get_activities`�
 | shelved + 再開条件 | 上流待ちなど、いま進める意味がなく再開条件が明確に書けるもの。`update_activity(status="shelved", description=<再開条件を明記>)` |
 | description訂正 | 状態は現状のままで正しいが、description・タイトルが実態と食い違っている(誤字含む)もの。`update_activity(description=...)` などで訂正のみ行う |
 | relation+completedで統合 | 同じ目的の重複activityが複数あるもの。情報量が多い方を残し、`add_relation(relation_type="related")`で残す側と紐づけたうえで、重複側を`update_activity(status="completed", closed_by="claude", closed_reason="重複: 「<残す側のタイトル>」に統合")` |
-| askで裁定待ち | 実態確認・ユーザーへのその場確認を経てもなお、その場では処遇を決め切れないもの(第三者の判断待ち・将来の外部イベント待ちなど)。`add_ask`で正式に裁定待ちとして記録する |
+| askで裁定待ち | 実態確認・ユーザーへのその場確認を経てもなお、その場では処遇を決め切れないもの(第三者の判断待ち・将来の外部イベント待ちなど)。`add_ask`で正式に裁定待ちとして記録し、[ask-compose](../../ask-compose/SKILL.md)の「askは必ずgoalの人の条件に結ぶ」節のとおりgoalの人の条件に結ぶ |
 | 進行・着手待ちは現状維持 | in_progress/pendingのまま、実態上も特に処遇変更が要らないもの。何もしない |
 
 「askで裁定待ち」は[自律度ルール](#自律度ルール)の🔴とは別物である。🔴はエージェント自身が処遇を分類しきれない場合に使う確認の仕組みであり、その場でユーザーに確認して解消する。確認した結果、ユーザー本人もいまその場では判断できないと分かった場合にのみ、この処遇語彙としての「askで裁定待ち」を使う。
