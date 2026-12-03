@@ -80,3 +80,39 @@ def test_rebuild_removes_leftovers_and_keeps_live_rows(db_before_0097):
         assert _hits(conn, "livemarker") == [live_si]
     finally:
         conn.close()
+
+
+def test_rebuild_skips_search_index_rows_without_source_row(db_before_0097):
+    """元の行が無い search_index の行は FTS5 に入れ直さない（title/body が NULL の行を作らない）"""
+    conn = get_connection()
+    try:
+        live = conn.execute(
+            "INSERT INTO decisions (decision, reason, title) VALUES (?, ?, ?)",
+            ("生きている本文livemarker", "理由", "題"),
+        ).lastrowid
+        live_si = conn.execute(
+            "SELECT id FROM search_index WHERE source_type = 'decision' AND source_id = ?", (live,)
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO search_index (id, source_type, source_id, title) VALUES (?, 'material', ?, ?)",
+            (987655, 987655, "ghost"),
+        )
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987655, "ghost", "ghostmarker"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _apply_migration_0097(db_before_0097)
+
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM search_index_fts WHERE rowid = 987655").fetchone()[0] == 0
+        assert _hits(conn, "ghostmarker") == []
+        assert _hits(conn, "livemarker") == [live_si]
+        # search_index の行は残す（vec_index と一緒に消す必要があるため）
+        assert conn.execute("SELECT COUNT(*) FROM search_index WHERE id = 987655").fetchone()[0] == 1
+    finally:
+        conn.close()

@@ -386,7 +386,7 @@ contentless FTS5 仮想テーブル。`search_index.id` を rowid に持ち、`t
 補足:
 - contentless のため `snippet()` は本文を保持しない（先頭 N 字を返すのみ、FTS マッチ位置から抽出されない）
 - 全エンティティのトリガー（`trg_search_*_insert/update/delete`）が search_index と並行に FTS5 を更新する
-- 0072 / 0097 で全量を作り直した（孤立行・rowid の衝突・削除値の食い違いの後始末。contentless のため `rebuild` が使えず、`delete-all` のあと search_index から入れ直す）
+- 0072 / 0097 で全量を作り直した（孤立行・rowid の衝突・削除値の食い違いの後始末。contentless のため `rebuild` が使えず、`delete-all` のあと search_index から入れ直す。0097 と保守スクリプトの作り直しは、元の行が無い search_index の行を入れない）
 
 関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）/ 0072 / 0096（UPDATE トリガーを本文の列に絞る）/ 0097
 

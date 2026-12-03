@@ -16,7 +16,9 @@
 --   0072 と同じ手順。contentless FTS5 は 'rebuild' が使えないので 'delete-all' で
 --   全消去し、search_index の各行について元の表の現在値から入れ直す。式は各 INSERT
 --   トリガーと同じ(decision は FTS の title に本文、body に理由)。search_index に
---   行の無い孤立行は入れ直されないので消える。
+--   行の無い孤立行は入れ直されないので消える。元の行が無い search_index の行は入れない
+--   (title/body が NULL の行を FTS5 に作らない。search_index の行そのものは vec_index と
+--   一緒に消す必要があるので、ここでは残す)。
 --   取り下げ済みなのに search_index に残っている行はここでは消さない(vec_index と
 --   一緒に消す必要があり、件数は検索の健全性チェックで数える)。
 
@@ -44,4 +46,5 @@ LEFT JOIN decisions d ON si.source_type = 'decision' AND si.source_id = d.id
 LEFT JOIN discussion_logs l ON si.source_type = 'log' AND si.source_id = l.id
 LEFT JOIN materials m ON si.source_type = 'material' AND si.source_id = m.id
 LEFT JOIN discussion_topics t ON si.source_type = 'topic' AND si.source_id = t.id
-LEFT JOIN activities a ON si.source_type = 'activity' AND si.source_id = a.id;
+LEFT JOIN activities a ON si.source_type = 'activity' AND si.source_id = a.id
+WHERE COALESCE(d.id, l.id, m.id, t.id, a.id) IS NOT NULL;
