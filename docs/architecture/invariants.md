@@ -20,3 +20,53 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 
 - 方向性decisionはtitleが必須（`decision_service.add_decisions`のitemバリデーション。省略・空文字はエラー）
 - 方向性decisionのハードキャップ（挿入拒否）は無い。件数超過は`direction_overflow` hintでの注意喚起に留める（判定不能を事前goに倒す原則。人間裁定の記録が機械にブロックされる事故を避けるため）
+
+---
+
+## 自動で状態が変わるもの
+
+呼び出した本人が明示的に指定した変更のほかに、サーバー（とhook・保守スクリプト）が自分で状態を変える箇所の一覧。新しく足すときはこの表にも行を足す。
+
+- 「誰が」は書き込んでいる関数（`ファイル` の関数名）。行番号は動くので書かない
+- 「戻し方」は、変わった状態を元に戻す手段。「戻らない」は戻す手段が無いもの
+- 「主体の記録」は、自動で変わったことと、誰の操作が引き金かが記録に残るか。「無い」は、手で変えた行と区別できないもの
+- 書いてあるのは今のコードの事実。閉じた主体の語彙（`closed_by` の値の集合など）は変わる予定があるが、ここには今の値だけを書く
+
+### activity の status
+
+| # | 誰が | 何を | きっかけ | 戻し方 | 主体の記録 |
+|---|---|---|---|---|---|
+| 1 | `src/services/activity_service.py` の `get_activities` | 期限切れ（`SNOOZE_DURATION_DAYS` 日、既定3日）の snoozed を pending にし、`updated_at` を今にする | 読み取りの `get_activities` を誰かが呼んだとき（どの絞り込みでも、全件に対して） | `update_activity(status='snoozed')` で戻せる。元の `updated_at` は残らない | 無い（`updated_at` が動くだけ） |
+| 2 | `src/services/activity_service.py` の `update_activity` | snoozed の activity を pending にする | `update_activity` で `status` を渡さず、ほかの欄だけを更新したとき | `update_activity(status='snoozed')` で戻せる | 無い |
+| 3 | `src/services/checkin_tier_service.py` の `_transition_status` | in_progress 以外の activity（completed・shelved・snoozed を含む）を in_progress にし、生存印（`last_heartbeat_at`・`last_heartbeat_session_id`）を今にする | `check_in` | `update_activity` で status を指定し直せば戻るが、前の status は残らない。`check_in` 自体が失敗したときは、check_in の前の status・`updated_at`・生存印に書き戻す | 無い。`closed_at`・`closed_by`・`closed_reason` は閉じたときの値のまま残る |
+| 4 | `src/services/oneoff_autoclose_service.py` の `close_stale_oneoffs_with_conn`（`hooks/session_start_hook.py` が起動時に呼ぶ） | 一回きりの相談・調査（intent が `ONEOFF_INTENTS` だけ）で、`CALM_ONEOFF_AUTOCLOSE_DAYS` 日（既定14日）動きの無い in_progress を、completed か shelved にする | SessionStart hook の注入の組み立て（リモート接続では動かない） | `check_in` で in_progress に戻る。閉じる前の `updated_at` は残らない | `closed_by='auto'`。`closed_reason` に日数と根拠。開き直したことは残らない |
+| 5 | `src/services/goal_service.py` の `judge_goal_with_conn` | 紐づく activity のうち completed でないもの（shelved・snoozed・別セッションが作業中のものを含む）を completed にする | `judge_goal` | `update_goal(reopen_reason=...)` で pending に戻る（下の 7）。元の status（shelved 等）には戻らない | `closed_by='goal_judge'`。`closed_reason` は判定の note |
+| 6 | `src/services/activity_service.py` の `update_activity` | `closed_by` を `'goal_judge'` と推して書き、`closed_reason` が無ければ判定の note を書く | `update_activity(status='completed')` で `closed_by` を省き、紐づく goal が判定済みのとき | — | 値そのものが推したもの |
+
+### goal と ask
+
+| # | 誰が | 何を | きっかけ | 戻し方 | 主体の記録 |
+|---|---|---|---|---|---|
+| 7 | `src/services/goal_service.py` の `update_goal_with_conn` | 判定済みの goal を未判定に戻し、判定時に自動で見送った条件を open に戻し、`closed_by='goal_judge'` で閉じた activity を pending に戻す | `update_goal(reopen_reason=...)` | 判定し直す | signal `goal_rollback`（理由と、戻す前の判定）。activity の `closed_by` は `'goal_judge'` のまま |
+| 8 | `src/services/goal_service.py` の `_auto_waive_open_conditions` | 残っている open の条件を waived にする | `judge_goal`。判定より前から残っていたものは保守スクリプト `scripts/waive_closed_goal_leftovers.py --apply` | 差し戻し（上の 7）で open に戻る | `note` の頭の目印、`checked_at`、`checked_by`（判定者が session なら claude、human なら human） |
+| 9 | `src/services/ask_service.py` の `_link_goal_conditions_with_conn` | blocks の作業が紐づく未判定の goal に、問いを文にした open の人の条件を足し、その ask に束縛する（同じ問いの再投稿では足さない） | `condition_ids` を渡さない `add_ask` | `update_goal` でその条件を waived にする（条件を消す操作は無い） | 無い（ask への束縛から推すだけ。`note` は空） |
+| 10 | `src/services/ask_service.py` の `settle_by_record_with_conn`（`src/services/condition_resolution.py` から呼ぶ） | ask に束縛された条件を閉じた記録で、その ask を answered にし、続けて promoted（決定の記録）か dismissed（ログの記録）にする。回答済みで未振り分けの ask も同じく閉じる | `add_decisions` / `add_logs` の `resolves` が、ask に束縛された条件を閉じたとき | 戻らない | `answered_session_id`・`triaged_session_id`（呼び出したセッション）、回答本文と理由の文（記録の題を書く） |
+| 11 | `src/services/ask_service.py` の `add_ask_with_conn` | open の同じ問い（同じ fingerprint）の `occurrence_count` を足し、`context` を新しい値で上書きする | 同じ問いの再投稿 | `context` は戻らない | `last_seen_session_id`・`last_seen_at` |
+| 12 | `src/services/ask_service.py` の `withdraw_ask_with_conn` | その ask の `ask_blocks`（止めている作業とのつながり）を消す | `withdraw_ask` | 戻らない | `withdrawn_session_id`・`withdraw_reason`（ask の側） |
+
+### 記録のつながり
+
+| # | 誰が | 何を | きっかけ | 戻し方 | 主体の記録 |
+|---|---|---|---|---|---|
+| 13 | `src/services/subject_service.py` の `autolink_in_write_with_conn` | 新しく書いた記録と対象（`set_subject` で登録した機械・repo）を `about` でつなぐ | `add_activity` / `add_decisions` / `add_logs` / `add_material` で、本文に対象の自動リンク用の別名が出たとき | `set_subject` の unlink | 無い（手で張ったつながりと区別できない） |
+| 14 | `src/services/destabilization_service.py` の `resolve_destabilization` | 改訂先の決定から元の決定へ置き換え（`replaces`）の辺を張る | `resolve_destabilization(resolution='revised')` | `remove_relation` | 解決の行（`resolution='revised'`・`revised_to_decision_id`） |
+| 15 | `src/services/relation_service.py` の `supersede_decisions_with_conn`（`src/services/pin_service.py` の `_transfer_pins_with_conn`） | 置き換えられた決定に付いていたピンを、置き換えた決定へ移す | 置き換えの辺を張ったとき（`add_relation(supersedes)`、`add_decisions` の `supersedes`、上の 14） | `remove_relation` ではピンは戻らない。`add_pin`・`remove_pin` で付け直す | 無い（移したピンは元のピンの `created_at` を引き継ぐ） |
+
+### セッション
+
+| # | 誰が | 何を | きっかけ | 戻し方 | 主体の記録 |
+|---|---|---|---|---|---|
+| 16 | `src/infra/session_manager.py` の liveness reaper → `src/services/session_ledger_service.py` の `mark_ended` | 台帳（`sessions`）の行を閉じる | 生存の申告（heartbeat）が `CALM_SESSION_LIVENESS_TIMEOUT_SEC` 秒（既定300秒）途絶えたとき | 同じ session_id の heartbeat が届けば生き返る。閉じている間に同じ CLI 会話の新しい世代の行が立っていれば戻らない | `ended_reason='ttl'` |
+| 17 | `src/services/session_ledger_service.py` の `close_stale_sessions` | 生存の申告が途絶えている台帳の行を閉じる | サーバーの起動時（1回） | 次の heartbeat で生き返る | `ended_reason='stale_on_startup'` |
+| 18 | `src/services/session_ledger_service.py` の `register` | 同じ harness・同じ CLI 会話の、閉じていない別の行を閉じる（世代交代） | 新しい launcher の登録 | 戻らない（意図どおり） | `ended_reason='superseded'` |
+| 19 | `src/services/session_registry_service.py` の `_gc`・`register_checkin` | セッションの対応表（`~/.cc-memory/session_aliases.json`）から、生存していない行・7日を超えた行を消す。別の activity へ `check_in` すると、手で付けた別名を捨てて自動の別名に戻す | `check_in`・`get_sessions`・`set_session_alias` | 戻らない | 無い（DB の外のファイル） |
