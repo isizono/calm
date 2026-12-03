@@ -302,6 +302,19 @@ class TestAwaitingHumanGoalConditions:
         (item,) = section["goal_human_waiting"]["items"]
         assert (item["statement"], item["ask"]) == ("AとBどっち", {"id_raw": ask_id})
 
+    def test_condition_bound_to_an_answered_ask_is_not_a_human_wait(self, temp_db):
+        """人が答えた後、振り分けまでの間は人待ちに出さない（残りはAIの振り分け）。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-answered", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        ask_service.answer_ask(ask_id, "A")
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert (section["items"], section["total_count"]) == ([], 0)
+        assert section["goal_human_waiting"]["items"] == []
+        assert section["goal_human_stale"]["items"] == []
+
     def test_ask_bound_to_no_condition_is_shown_as_an_ask(self, temp_db):
         act = _make_activity(status="in_progress")
         ask_id = ask_service.add_ask("goalの無い作業の問い", tags=["domain:test"], blocks=[act], notify=False)["id"]

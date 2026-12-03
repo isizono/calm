@@ -25,10 +25,10 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 
 ## 人待ちの数え方
 
-- 人待ちの正本は goal の人の条件（`goal_conditions` の `actor='human'`）。未判定の goal の open の人の条件を、1件で1つの人待ちとして数える（`src/services/wait_evidence_service.py` の `HUMAN_WAIT_CONDITION_WHERE`）
+- 人待ちの正本は goal の人の条件（`goal_conditions` の `actor='human'`）。未判定の goal の open の人の条件を、1件で1つの人待ちとして数える（`src/services/wait_evidence_service.py` の `HUMAN_WAIT_CONDITION_WHERE`）。ただし回答済み（`status='answered'`）で振り分け前の ask に束縛された条件は数えない。人はもう答えていて、残りは AI の振り分けだから
 - ask は条件に束縛された問いかけ役。人待ちの条件に束縛された open の ask は、ask としては数えない（`ask_bound_to_human_wait_sql`）。条件に束縛されていない open の ask（メタ ask、goal の無い作業の ask）だけを ask として数える
 - `get_overview` の `awaiting_human`（`items` と `goal_human_waiting`・`goal_human_stale`）、`audit_workflow` の `human_wait_age`、待ちの定期の突き合わせ（`scan_open_waits`）は、どれもこの同じ集合を使う。同じ待ちを ask と条件で二度数えない
-- ask を閉じると、束縛された条件も同じ書き込みで閉じる（下の「自動で状態が変わるもの」の 9b）。回答済みで未振り分けの ask に束縛された条件は、振り分けまで open のまま人待ちに数えられる
+- ask を閉じると、束縛された条件も同じ書き込みで閉じる（下の「自動で状態が変わるもの」の 9b）。回答済みで未振り分けの ask に束縛された条件は、振り分けまで open のまま残るが、人待ちには数えない
 
 ---
 

@@ -12,7 +12,7 @@ from hooks import preblock_hook
 from src.db import get_connection
 from src.services import workflow_audit_service as wa
 from src.services.activity_service import add_activity, update_activity
-from src.services.ask_service import add_ask, withdraw_ask
+from src.services.ask_service import add_ask, answer_ask, withdraw_ask
 from src.services.goal_service import judge_goal, set_goal, update_goal
 from src.services.material_service import add_material, get_material
 from src.services.retract_service import retract
@@ -540,6 +540,13 @@ class TestSeverity:
 
         assert finding["count"] == 1
         assert [(e["type"], e["id_raw"]) for e in finding["examples"]] == [("goal_condition", cond_id)]
+
+    def test_condition_bound_to_an_answered_ask_is_not_counted(self, temp_db):
+        activity = _activity("待つ", status="pending")
+        _goal(activity, "answered-wait", ("作業を終える", "claude"))
+        answer_ask(_ask("AとBどっち", activity), "A")
+
+        assert _audit("human_wait_age")["findings"] == []
 
     @pytest.mark.parametrize(("times", "severity"), [(2, "low"), (3, "medium"), (10, "high")])
     def test_tool_misuse_by_increase_since_the_record(self, temp_db, times, severity):

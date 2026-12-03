@@ -477,8 +477,12 @@ def ask_items(conn: sqlite3.Connection, ask_ids: list[int]) -> list[WaitItem]:
 # 未判定の goal の、担い手が human で open の条件すべて。ask はその条件に束縛された問いかけ役なので、
 # 人待ちの条件に束縛された open の ask は ask の側では数えない（ask_bound_to_human_wait_sql）。
 # 条件に束縛されていない ask（メタ ask・goal の無い作業の ask）だけを ask として数える。
+# 回答済みで振り分け前の ask に束縛された条件は数えない。人はもう答えていて、残りは AI の振り分けだから。
 HUMAN_WAIT_CONDITION_WHERE = """
     gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
+    AND NOT (gc.bound_type = 'ask' AND EXISTS (
+        SELECT 1 FROM asks answered WHERE answered.id = gc.bound_id AND answered.status = 'answered'
+    ))
 """
 
 
