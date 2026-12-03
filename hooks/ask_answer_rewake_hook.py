@@ -40,6 +40,7 @@ from hooks.hook_transcript import (
     _is_calm_tool,
     _parse_ask_id_from_result,
 )
+from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
@@ -165,6 +166,9 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
 
 
 def _wait_for_resolution(ask_id: int, *, sleep, now) -> int:
+    if is_remote_connection():
+        # askの番号はリモートのDBのもの。ローカルDBの同じ番号を見張っても意味が無い
+        return 0
     db_path = _resolve_db_path()
     claude_pid = _read_int_env("CLAUDE_PID")
     start = now()

@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 
 from hooks.hook_state import HookState
+from hooks.remote_mode import is_remote_connection
 
 
 def build_ask_notify_lines(
@@ -50,7 +51,8 @@ def build_ask_notify_lines(
     session_idが空/None、追跡対象が空、get_asksが失敗、該当が0件のいずれかも
     空リストを返す（呼び出し元は「注入すべき内容なし」として扱えばよい）。
     """
-    if not session_id:
+    if not session_id or is_remote_connection():
+        # リモート接続ではask_idがリモートのDBの番号なので、ローカルDBを引かない
         return []
 
     state = HookState(session_id)
@@ -141,7 +143,8 @@ def build_neighbor_ask_lines(
     この関数は知らせたask_idを消費済みにしない。出力が実際に注入されたことを
     確認した呼び出し元が、返り値のask_idを `mark_neighbor_asks_notified` に渡す。
     """
-    if not session_id:
+    if not session_id or is_remote_connection():
+        # リモート接続ではactivity_idがリモートのDBの番号なので、ローカルDBを引かない
         return [], []
     state = HookState(session_id)
     activity_id = state.get_checked_in_activity()

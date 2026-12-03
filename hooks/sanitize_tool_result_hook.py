@@ -38,6 +38,7 @@ if str(_project_root) not in sys.path:
 
 from hooks.citation_event_log import log_event
 from hooks.hook_transcript import _is_calm_tool
+from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
 from src.harness import select_harness
 from src.harness.claude_code import read_stdin_text
@@ -105,6 +106,9 @@ def _sanitize_content(content: str, db_path: str) -> tuple[str, dict]:
 
 
 def main() -> int:
+    if is_remote_connection():
+        # 番号の実在確認と変換はローカルDBを引くが、記録はリモートにある
+        return 0
     db_path = _resolve_db_path()
     session_id: str | None = None
     transcript_path: str | None = None

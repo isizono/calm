@@ -112,7 +112,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_CLAUDE_SESSIONS_DIR", None, "Claude Codeのセッションディレクトリの場所", "internal"),
     EnvVar("CALM_ASK_NOTIFY_DIR", None, "ask通知ファイルの置き場", "internal"),
     EnvVar("CALM_HARNESS", None, "codexを指定するとCodexハーネス向けの入出力になる", "internal"),
-    EnvVar("CALM_URL", None, "指定すると、launcherがローカルではなくこのリモートサーバーへ接続する", "internal"),
+    EnvVar("CALM_URL", None, "指定すると、launcherがローカルではなくこのリモートサーバーへ接続する。hookはローカルのDBを読み書きしなくなる（起動時の作業一覧・生存印・feedback・askの見張りが止まる）", "internal"),
     EnvVar("CALM_REMOTE_PORT", "8001", "リモートサーバーのポート", "internal"),
     EnvVar("CALM_BASE_URL", None, "リモートサーバーの公開URL（リモート起動時に必須）", "internal"),
     EnvVar("CALM_ALLOWED_USERS", None, "リモートサーバーに入れるGitHubユーザー（リモート起動時に必須）", "internal"),

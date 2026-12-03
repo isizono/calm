@@ -53,6 +53,7 @@ from hooks.hook_transcript import (
     extract_last_activity_id,
 )
 from hooks.recorder_marker import remove_marker, touch_marker
+from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
 from src.harness import select_harness
 from src.harness.claude_code import ClaudeCodeHarness
@@ -341,6 +342,9 @@ def _topic_candidates(db_path: str, activity_id: int | None) -> list[dict] | Non
     """
     if activity_id is None:
         return []
+    if is_remote_connection():
+        # activity_idはリモートのDBの番号。ローカルDBでは引けない（不明として扱う）
+        return None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     except sqlite3.Error:
