@@ -293,6 +293,7 @@ def add_ask(
 
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
+        _attach_answer_candidates(conn, result, question)
         return result
     except Exception as e:
         conn.rollback()
@@ -522,7 +523,7 @@ def get_asks(
     開いて閉じるだけの薄いラッパー。"""
     conn = get_connection()
     try:
-        return get_asks_with_conn(
+        result = get_asks_with_conn(
             conn,
             status=status,
             blocking_activity_id=blocking_activity_id,
@@ -534,8 +535,38 @@ def get_asks(
             offset=offset,
             include_stats=include_stats,
         )
+        _attach_later_records(conn, result)
+        return result
     finally:
         conn.close()
+
+
+def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: str) -> None:
+    """起票した問いと同じ語を含む記録（答えになりそうなもの）があれば足す（in-place）。
+
+    人に聞く前に記録で答えが分からないかを、askの経路では起票の応答で自動で確かめる。
+    """
+    from src.services import wait_evidence_service
+
+    records = wait_evidence_service.find_answers(conn, question)["records"]
+    if records:
+        result["answer_candidates"] = records
+        result["answer_candidates_hint"] = wait_evidence_service.ANSWER_HINT
+
+
+def _attach_later_records(conn: sqlite3.Connection, result: dict) -> None:
+    """openのaskに、初出より後の別の記録があれば足す（in-place）。hookが使う
+    get_asks_with_connには足さない（hookの応答時間を増やさないため）。"""
+    from src.services import wait_evidence_service
+
+    open_ids = [a["id_raw"] for a in result.get("asks", []) if a.get("status") == "open"]
+    found = wait_evidence_service.later_records_for_asks(conn, open_ids)
+    if not found:
+        return
+    for ask in result["asks"]:
+        if ask["id_raw"] in found:
+            ask["later_records"] = found[ask["id_raw"]]
+    result["later_records_hint"] = wait_evidence_service.HINT
 
 
 # ========================================
@@ -612,7 +643,7 @@ def answer_ask_with_conn(
         "status": "answered",
         "triage_pending": True,
         "blocked_activities": blocked_activities,
-        "next_step": "triage_askでpromote/dismissへ振り分けてください。",
+        "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。",
         "_notify_wanted": notify_wanted,
     }
 

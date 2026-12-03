@@ -454,9 +454,14 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         # env.sessionを常に置くという契約は、この非空性がそのまま満たす）。
         anchor = _drop_empty({"activity": activity_block, "pinned": static["pinned_targets"]})
 
+        from src.services import wait_evidence_service
+
+        waiting_records = wait_evidence_service.later_records_for_activities(conn, [activity_id]).get(activity_id)
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "later_records": waiting_records,
+                "later_records_hint": wait_evidence_service.HINT if waiting_records else None,
                 "asks": _cap_asks(pending_asks, activity_id),
                 "neighbor_asks": neighbor_asks,
                 "recent_settled_asks": recent_settled_asks,

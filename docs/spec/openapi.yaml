@@ -514,11 +514,11 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
-  /tools/answer_ask:
+  /tools/audit_workflow:
     post:
       tags:
-      - ask
-      summary: 答え待ち（open）のaskに回答する（answer an ask）。
+      - misc
+      summary: 運用の詰まり・摩擦をサーバー側の集計で点検する（audit workflow smells）。
       requestBody:
         required: true
         content:
@@ -526,13 +526,19 @@ paths:
             schema:
               additionalProperties: false
               properties:
-                ask_id:
+                days:
+                  default: 7
                   type: integer
-                answer_body:
-                  type: string
-              required:
-              - ask_id
-              - answer_body
+                detectors:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                record:
+                  default: false
+                  type: boolean
               type: object
       responses:
         '200':
@@ -792,6 +798,32 @@ paths:
                   default: null
               required:
               - material_id
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/find_answers:
+    post:
+      tags:
+      - search
+      summary: 'Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                question:
+                  type: string
+              required:
+              - question
               type: object
       responses:
         '200':
@@ -1743,6 +1775,85 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/resolve_ask:
+    post:
+      tags:
+      - ask
+      summary: 'askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                ask_id:
+                  type: integer
+                action:
+                  enum:
+                  - answer
+                  - triage
+                  - withdraw
+                  - unsubscribe
+                  type: string
+                answer_body:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                verdict:
+                  anyOf:
+                  - enum:
+                    - promote
+                    - dismiss
+                    type: string
+                  - type: 'null'
+                  default: null
+                decision:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                title:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                tags:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                topic_id:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
+                dismiss_reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+              required:
+              - ask_id
+              - action
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/resolve_destabilization:
     post:
       tags:
@@ -2091,93 +2202,6 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
-  /tools/triage_ask:
-    post:
-      tags:
-      - ask
-      summary: answered状態のaskをpromote（decision化）またはdismissへ振り分ける（triage an answered ask）。
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              additionalProperties: false
-              properties:
-                ask_id:
-                  type: integer
-                action:
-                  type: string
-                decision:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-                reason:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-                title:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-                tags:
-                  anyOf:
-                  - items:
-                      type: string
-                    type: array
-                  - type: 'null'
-                  default: null
-                topic_id:
-                  anyOf:
-                  - type: integer
-                  - type: 'null'
-                  default: null
-                dismiss_reason:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-              required:
-              - ask_id
-              - action
-              type: object
-      responses:
-        '200':
-          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
-          content:
-            application/json:
-              schema:
-                oneOf:
-                - type: object
-                - $ref: '#/components/schemas/ErrorResponse'
-  /tools/unsubscribe_ask:
-    post:
-      tags:
-      - ask
-      summary: このaskの通知希望（notify_wanted）を明示的に外す（unsubscribe from ask notifications）。
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              additionalProperties: false
-              properties:
-                ask_id:
-                  type: integer
-              required:
-              - ask_id
-              type: object
-      responses:
-        '200':
-          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
-          content:
-            application/json:
-              schema:
-                oneOf:
-                - type: object
-                - $ref: '#/components/schemas/ErrorResponse'
   /tools/update_activity:
     post:
       tags:
@@ -2489,35 +2513,6 @@ paths:
                   default: null
               required:
               - tag
-              type: object
-      responses:
-        '200':
-          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
-          content:
-            application/json:
-              schema:
-                oneOf:
-                - type: object
-                - $ref: '#/components/schemas/ErrorResponse'
-  /tools/withdraw_ask:
-    post:
-      tags:
-      - ask
-      summary: 答え待ち（open）のaskを自発的に取り下げる（withdraw/cancel an ask）。
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              additionalProperties: false
-              properties:
-                ask_id:
-                  type: integer
-                reason:
-                  type: string
-              required:
-              - ask_id
-              - reason
               type: object
       responses:
         '200':

@@ -27,7 +27,7 @@ from typing import TypeGuard, cast
 
 from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
-from src.services import ask_service
+from src.services import ask_service, wait_evidence_service
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
 
@@ -39,6 +39,11 @@ VALID_STATES = {"open", "satisfied", "waived"}
 VALID_BOUND_TYPES = {"activity", "decision", "ask"}
 VALID_VERDICTS = {"achieved", "failed"}
 VALID_JUDGED_BY = {"session", "human"}
+
+# 判定時に自動でwaivedにした条件の目印。差し戻しはこの文と一致する（または
+# この文+改行で始まる）noteを持つ条件だけをopenに戻すため、文を変えると
+# 判定済みのgoalの条件が戻らなくなる。
+_AUTO_WAIVE_NOTE = "goal判定時に自動で閉じた"
 
 _BOUND_TABLE = {
     "activity": "activities",
@@ -592,6 +597,17 @@ def update_goal_with_conn(
             "judge_note": goal_row["judge_note"],
         }
         conn.execute("UPDATE goals SET closed = 0 WHERE id = ? AND closed = 1", (goal_id,))
+        conn.execute(
+            """
+            UPDATE goal_conditions
+            SET state = 'open',
+                note = CASE WHEN note = :auto THEN NULL ELSE substr(note, length(:auto) + 2) END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE goal_id = :goal_id AND state = 'waived'
+              AND (note = :auto OR substr(note, 1, length(:auto) + 1) = :auto || char(10))
+            """,
+            {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id},
+        )
         linked_activity_rows = conn.execute(
             "SELECT activity_id FROM goal_activities WHERE goal_id = ?", (goal_id,)
         ).fetchall()
@@ -750,6 +766,18 @@ def judge_goal_with_conn(
         strip_entity_id_inplace(goal_ref, "goal_id")
         return {"info": "GOAL_ALREADY_CLOSED", "goal": goal_ref}
 
+    conn.execute(
+        """
+        UPDATE goal_conditions
+        SET state = 'waived',
+            note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :auto
+                        ELSE :auto || char(10) || note END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE goal_id = :goal_id AND state = 'open'
+        """,
+        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id},
+    )
+
     to_close = conn.execute(
         """
         SELECT a.id AS id, a.title AS title
@@ -787,7 +815,8 @@ def judge_goal(
     note: str | None = None,
     judged_by: str = "session",
 ) -> dict:
-    """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じる。
+    """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じ、
+    openのまま残る条件はwaivedにする。
 
     成功時・GOAL_ALREADY_CLOSEDのいずれも、このgoal自身のブロック
     （label=closed。規則5〜14から評価）を添える。エラー
@@ -1172,7 +1201,7 @@ def _activity_scope_next(pending_asks: dict | None) -> dict | None:
         return {"rule": 1, "what": f"人間の回答待ち: {answer[0]['question']}", "actor": "human"}
     triage = pending_asks.get("awaiting_triage") or []
     if triage:
-        return {"rule": 2, "what": f"triage_askで振り分ける: {triage[0]['question']}", "actor": "claude"}
+        return {"rule": 2, "what": f"resolve_ask(action=\"triage\")で振り分ける: {triage[0]['question']}", "actor": "claude"}
     return None
 
 
@@ -1713,7 +1742,25 @@ def build_goal_block_for_activity(conn: sqlite3.Connection, activity_id: int) ->
     enriched = _enrich_conditions(condition_rows, bound_states)
     next_info = scope_next or _select_next_goal_scope(goal_row, enriched, activity_scoped=True)
     linked_rows = _linked_activity_rows(conn, goal_id)
-    return _assemble_goal_block(conn, goal_row, enriched, next_info, linked_rows, exclude_activity_id=activity_id)
+    block = _assemble_goal_block(conn, goal_row, enriched, next_info, linked_rows, exclude_activity_id=activity_id)
+    # 畳み（_fold_to_budget）の後に足す。条件の一覧が件数表示に畳まれても、後の記録は残す。
+    _attach_later_records(conn, block, enriched)
+    return block
+
+
+def _human_waits(conditions: list[dict]) -> list[int]:
+    return [c["id"] for c in conditions if c["actor"] == "human" and c["state"] == "open"]
+
+
+def _attach_later_records(conn: sqlite3.Connection, block: dict, conditions: list[dict]) -> None:
+    """人担当のopen条件に、待ち始めより後の別の記録があれば、goalブロックに足す（in-place）。"""
+    found = wait_evidence_service.later_records_for_conditions(conn, _human_waits(conditions))
+    if not found:
+        return
+    block["later_records"] = [
+        {"condition_id_raw": cid, "records": found[cid]} for cid in sorted(found)
+    ]
+    block["later_records_hint"] = wait_evidence_service.HINT
 
 
 def build_goal_block_by_goal_id(conn: sqlite3.Connection, goal_id: int) -> dict | None:
@@ -1935,6 +1982,13 @@ def get_goal(
 
         block, label = _goal_core_fields(goal_row, enriched, next_info)
         block["conditions"] = [_full_condition_entry(c) for c in enriched]
+        if goal_row["closed"] == 0:
+            later = wait_evidence_service.later_records_for_conditions(conn, _human_waits(enriched))
+            for entry in block["conditions"]:
+                if entry["id_raw"] in later:
+                    entry["later_records"] = later[entry["id_raw"]]
+            if later:
+                block["later_records_hint"] = wait_evidence_service.HINT
         block["activities"] = _linked_activities_payload(conn, resolved_goal_id)
         _attach_children_attention(conn, block, enriched)
 

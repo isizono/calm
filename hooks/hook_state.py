@@ -167,7 +167,7 @@ class HookState:
 
     # --- tracked_ask_ids（このセッションがadd_askし通知待ちで追跡中のask_id一覧） ---
     #
-    # add_ask/unsubscribe_askの呼び出し検出（hooks/hook_transcript.py
+    # add_ask/resolve_ask(unsubscribe)の呼び出し検出（hooks/hook_transcript.py
     # extract_ask_registrations）はStop hookが行い、その結果をここに反映する。
     # SessionStart/UserPromptSubmit hookはここに記録されたask_id一覧を使って
     # get_asksへ直接問い合わせるだけで、identity解決（resolve_identity_by_
@@ -209,7 +209,7 @@ class HookState:
 
     def remove_tracked_ask_ids(self, ask_ids: list[int]) -> None:
         """指定ask_idを追跡対象から外す（get_asksで消費済みになったもの、
-        またはunsubscribe_askされたもの）。空になったらファイルごと削除する。
+        またはresolve_ask(action="unsubscribe")されたもの）。空になったらファイルごと削除する。
         """
         if not ask_ids:
             return
