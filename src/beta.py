@@ -21,7 +21,12 @@ BETA_ENV = "CALM_BETA"
 
 # 機能名 → 説明。機能名は英小文字とハイフン。ベータを卒業した機能はここから外し、
 # 読む側の is_enabled 呼び出しも消す。
-BETA_FEATURES: dict[str, str] = {}
+BETA_FEATURES: dict[str, str] = {
+    "recorder": (
+        "記録役（別セッションの記録専任プロセス）を scripts/recorder.py start で付けられるようにする。"
+        "長い作業の引き継ぎのときだけ使う"
+    ),
+}
 
 
 def enabled_features() -> frozenset[str]:

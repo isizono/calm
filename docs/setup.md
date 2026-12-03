@@ -65,3 +65,4 @@ SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加�
 
 | 機能名 | 中身 |
 |---|---|
+| `recorder` | 記録役（別セッションで記録だけをする補助）を `scripts/recorder.py start` で付けられるようにする。記録は話しているセッションがその場で書くのが本筋で、記録役は長い作業を引き継ぐときだけ明示的に付ける。自動では付かない |

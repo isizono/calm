@@ -99,7 +99,12 @@ def calm_root(tmp_path):
     (root / ".venv" / "bin").mkdir(parents=True)
     (root / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
     (root / "hooks" / "recorder_watch.py").write_text("", encoding="utf-8")
-    (root / "hooks" / "recorder_instructions.md").write_text("# guide", encoding="utf-8")
+    (root / "hooks" / "recorder_instructions.md").write_text("# guide\n{{RECORDING_CRITERIA}}\n", encoding="utf-8")
+    (root / "skills" / "recording").mkdir(parents=True)
+    (root / "skills" / "recording" / "SKILL.md").write_text(
+        "# recording\n<!-- recorder-criteria:begin -->\n## 発動例\n| L1 | 比較 |\n<!-- recorder-criteria:end -->\n",
+        encoding="utf-8",
+    )
     (root / ".mcp.json").write_text(
         json.dumps(
             {
@@ -714,6 +719,33 @@ class TestMainCli:
         # メッセージであることまで確かめる(他のRecorderLaunchErrorと混同しない)。
         assert "session_idを解決できない" in captured.err
 
+    def test_start_is_refused_unless_recorder_beta_is_enabled(self, monkeypatch, capsys, _mock_subprocess):
+        """記録役は引き継ぎ用のベータ機能。CALM_BETAにrecorderが無ければ起動しない。"""
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", _MAIN_SID)
+        monkeypatch.setenv("CLAUDE_PID", str(_MAIN_PID))
+
+        with pytest.raises(SystemExit) as exc_info:
+            svc.main(["start"])
+
+        assert exc_info.value.code == 1
+        assert capsys.readouterr().out == ""
+        assert _mock_subprocess == []
+        assert not watch_hook.run_dir_for(_MAIN_SID).exists()
+
+    @_posix_only_start
+    def test_start_runs_when_recorder_beta_is_enabled(self, calm_root, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("CALM_BETA", "recorder")
+        monkeypatch.setattr(svc, "_calm_root", lambda: calm_root)
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", _MAIN_SID)
+        monkeypatch.setenv("CLAUDE_PID", str(_MAIN_PID))
+        transcript = tmp_path / "t.jsonl"
+        _write_jsonl(transcript, [_entry("u1")])
+
+        svc.main(["start", "--transcript", str(transcript)])
+
+        assert json.loads(capsys.readouterr().out)["started"] is True
+
     def test_restart_requires_explicit_args(self):
         """restartは$CLAUDE_CODE_SESSION_ID等に頼れないため、引数は必須にする。"""
         with pytest.raises(SystemExit):
@@ -818,6 +850,16 @@ class TestStartUsesSharedCwd:
         projects = json.loads(svc.CLAUDE_CONFIG_PATH.read_text(encoding="utf-8"))["projects"]
         assert projects == {str(svc.recorder_cwd().resolve()): {"hasTrustDialogAccepted": True}}
 
+    def test_instructions_with_criteria_are_passed_from_run_dir(
+        self, calm_root, tmp_path, monkeypatch, _mock_subprocess
+    ):
+        self._start(calm_root, tmp_path, monkeypatch, "main-a", "rec-a")
+
+        pane_command = next(c for c in _mock_subprocess if c[1] == "new-session")[-1]
+        instructions = watch_hook.run_dir_for("main-a") / "instructions.md"
+        assert f"--append-system-prompt-file {instructions}" in pane_command
+        assert instructions.read_text(encoding="utf-8") == "# guide\n### 発動例\n| L1 | 比較 |\n"
+
     def test_settings_and_mcp_config_are_passed_by_absolute_path(
         self, calm_root, tmp_path, monkeypatch, _mock_subprocess
     ):
@@ -827,3 +869,35 @@ class TestStartUsesSharedCwd:
         run_dir = watch_hook.run_dir_for("main-a")
         assert f"--settings {run_dir / 'settings.json'}" in pane_command
         assert f"--mcp-config {run_dir / 'mcp.json'}" in pane_command
+
+
+# ===================================================================
+# 記録の判断基準の差し込み
+# ===================================================================
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class TestRecordingCriteria:
+    def test_repo_instructions_carry_the_recording_skill_criteria(self, tmp_path):
+        """実リポジトリの指示文に、recording skillの判断基準がそのまま入る。
+
+        判断基準の写しを持たず、recording skillの印の間を正本として差し込む
+        ことを、期待値をskill側から導いて確かめる。"""
+        skill = (_REPO_ROOT / "skills" / "recording" / "SKILL.md").read_text(encoding="utf-8")
+        block = skill.split("<!-- recorder-criteria:begin -->", 1)[1].split("<!-- recorder-criteria:end -->", 1)[0]
+        table_rows = [line for line in block.splitlines() if line.startswith("| L") or line.startswith("| M")]
+        assert table_rows
+
+        text = svc.write_instructions(tmp_path, _REPO_ROOT).read_text(encoding="utf-8")
+
+        assert svc.CRITERIA_PLACEHOLDER not in text
+        assert all(row in text for row in table_rows)
+
+    def test_missing_markers_refuse_to_launch(self, tmp_path):
+        root = tmp_path / "calm"
+        (root / "skills" / "recording").mkdir(parents=True)
+        (root / "skills" / "recording" / "SKILL.md").write_text("# recording\n", encoding="utf-8")
+
+        with pytest.raises(svc.RecorderLaunchError):
+            svc.recording_criteria(root)

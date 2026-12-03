@@ -189,6 +189,10 @@ _REMOVED_SETTINGS: dict[str, str] = {
         "pinの1件ごとの字数枠は廃止した。pinは本文ごと出す件数の上限"
         "（CALM_CHECKIN_PINNED_MAX_ITEMS）と応答全体の上限（CALM_CHECKIN_HARD_MAX_CHARS）で抑える"
     ),
+    "CALM_RECORDER": (
+        "記録役の自動起動は廃止した。記録は話しているセッションがその場で書く。"
+        "長い作業を引き継ぐときだけ、CALM_BETAにrecorderを入れてscripts/recorder.py startで付ける"
+    ),
 }
 
 

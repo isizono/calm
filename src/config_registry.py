@@ -125,8 +125,6 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_MIGRATION_HASH_ENFORCE", "error", "マイグレーション内容ハッシュ不一致時の動作。error=起動中断、warn=警告のみで続行", "emergency"),
     EnvVar("CALM_LEAK_GUARD", None, "offで内部ID漏出防止hookのブロックを止める", "emergency"),
     EnvVar("CALM_SANITIZE_DISABLE", None, "1でtool result・transcriptのsanitize hookを止める", "emergency"),
-    # --- session ---
-    EnvVar("CALM_RECORDER", None, "記録担当セッションに立つ印。settings.jsonのenvに書くと全セッションが記録担当になる", "session"),
     # --- beta ---
     EnvVar("CALM_BETA", None, "有効にするベータ機能の名前をカンマ区切りで並べる（例: panes）。未設定ならベータ機能はすべて無効", "beta"),
     # --- ci ---

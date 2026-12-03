@@ -186,7 +186,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア |
 | `hooks/session_start_hook.py` | SessionStart（`*`） | habits投影ファイルの鮮度検証+縮退フォールバック、一回きりの相談・調査の自動クローズ、アクティビティダッシュボード注入、鮮度警告 |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
-| `hooks/recorder_autostart_hook.py` | SessionStart（`*`） | `CALM_RECORDER=1`のとき記録役セッションを自動で付ける |
+| `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
 | `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理） |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
@@ -203,7 +203,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `hooks/heartbeat.py`: `stop_hook`から呼ばれるheartbeat更新の隔離モジュール（独立したhookイベントではない）
 - `hooks/remote_mode.py`: リモート接続（`CALM_URL`）の判定。リモート接続では記録と番号がリモートのDBにあるため、ローカルDBを読み書きするhookの処理（起動時注入の作業一覧・ask・一回きりの作業の自動クローズ・スナップショット、heartbeat、feedback、askの見張りと通知、ID表示のタイトル差し込み、生ID参照の変換、記録役のtopic候補、signalの記録）を飛ばす。hookをサーバー経由にするまでの当座の手当て。判定はhookのプロセスの環境変数を見るので、`CALM_URL`はClaude Code（Codex）を起動するシェルの環境に置く。MCPサーバー個別のenv（`claude mcp add -e`、Codexの`[mcp_servers.*.env]`）にだけ書くとlauncherはリモートへつなぐがhookからは見えず、ローカルDBを読み書きする。claude.aiのコネクタとローカルのプラグインhookを一緒に使う構成も判定できない
 - `hooks/readable_id_format.py` / `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
-- `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理。記録役が付いているセッションではStop hookの記録催促を抑制する
+- `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理（二重起動の防止と生死の確認に使う。記録役が付いていてもStop hookの記録催促は止めない）
 - `hooks/recorder_watch.py`: 記録役セッションの見張り（Stop hook、asyncRewake）。プラグイン共通の`hooks/hooks.json`には登録せず、記録役の実行ディレクトリにだけ動的生成されたsettings.json経由でサブプロセス起動される
 
 ### 4.2 skills/
@@ -253,7 +253,7 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
-Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。完了の合図があるのにcheck_in以降add_logsが無いときは、bg_dispatch.pyで立てた委譲先（宛先activityに目印あり）だけblockし、それ以外はrecord_before_finish nudgeに留める
+Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```

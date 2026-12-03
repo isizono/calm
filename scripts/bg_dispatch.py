@@ -56,8 +56,6 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from hooks.delegate_marker import write_delegate_marker  # noqa: E402
-
 # 「完了したら」節の担い手の生死の規則は、skills/orch/SKILL.mdの窓口の生死の規則と揃える（bgはorch skillを読まずに動くため再掲している）
 _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の実装担当のbgセッションです。
 指示を出したのはこのアクティビティを束ねるorchです。報告は常にそのorchアクティビティへadd_logsで書いてください(具体的な宛先は下のステップ3・4で確認します)。
@@ -92,8 +90,8 @@ _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の
 - マージ、--delete-branchの使用{dont_block}
 
 ## 記録
-- 経緯はadd_logsで記録する。完了の合図(update_goalのsatisfiedかSendMessage)があるのに
-  check_in以降にadd_logsが無いと、Stop hookが1回blockする(この依頼文の宛先activityにcheck-inしたセッションだけが対象)
+- 経緯はその場でadd_logsで記録する。完了の合図(update_goalのsatisfiedかSendMessage)があるのに
+  check_in以降にadd_logsが無いと、Stop hookが1回止める(どのセッションにも同じ規則)
 - CALMに書き込めない内容は{pending_line}
 - 最後の報告の前に `{sync_memory_scope}` でsync-memoryを実行する
 
@@ -206,9 +204,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    # 依頼文を出す宛先activityを委譲先として記録する(Stop hookの記録義務block用)。
-    # 依頼文の生成そのものはbuild_requestに閉じ、ファイルを書くのはCLI実行時だけ。
-    write_delegate_marker(args.activity_id)
     print(build_request(
         activity_id=args.activity_id,
         activity_title=args.activity_title,

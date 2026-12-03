@@ -22,7 +22,7 @@
           {
             "type": "command",
             "command": "uv",
-            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/recorder_autostart_hook.py"]
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/recorder_session_hook.py"]
           }
         ]
       }
