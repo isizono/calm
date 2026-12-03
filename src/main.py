@@ -3058,6 +3058,11 @@ if __name__ == "__main__":
     verify_sqlite_vec()
     init_database()
 
+    from src.config import removed_settings_in_use
+
+    for _name, _note in removed_settings_in_use():
+        logger.warning("%sは設定されているが読まない: %s", _name, _note)
+
     if args.transport == "http":
         from src.infra.lock_file import acquire, release
         from src.infra.session_manager import SessionManager, read_liveness_timeout_sec

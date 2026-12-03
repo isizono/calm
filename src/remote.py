@@ -91,6 +91,11 @@ if __name__ == "__main__":
     verify_sqlite_vec()
     init_database()
 
+    from src.config import removed_settings_in_use
+
+    for _name, _note in removed_settings_in_use():
+        logger.warning("%sは設定されているが読まない: %s", _name, _note)
+
     server = create_remote_server()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")
     server.run(transport="streamable-http", host="127.0.0.1", port=REMOTE_PORT)

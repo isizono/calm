@@ -180,6 +180,21 @@ CHECKIN_TAG_NOTES_CAP_CHARS: int = int(env_get("CALM_CHECKIN_TAG_NOTES_CAP_CHARS
 # 応答全体の実用上限（超過時のみactivity.descriptionを切る最後の手段）。
 CHECKIN_HARD_MAX_CHARS: int = int(env_get("CALM_CHECKIN_HARD_MAX_CHARS", "32000"))
 
+# --- 廃止した設定 ---
+# 設定されていても読まない。黙って無視すると意味が変わったことに気づけないため、
+# サーバー起動時に知らせる（removed_settings_in_use）。
+_REMOVED_SETTINGS: dict[str, str] = {
+    "CALM_CHECKIN_PINNED_SLOT_CHARS": (
+        "pinの1件ごとの字数枠は廃止した。pinは本文ごと出す件数の上限"
+        "（CALM_CHECKIN_PINNED_MAX_ITEMS）と応答全体の上限（CALM_CHECKIN_HARD_MAX_CHARS）で抑える"
+    ),
+}
+
+
+def removed_settings_in_use() -> list[tuple[str, str]]:
+    """設定されている廃止済みの環境変数（旧名を含む）と、その代わりの説明を返す。"""
+    return [(name, note) for name, note in _REMOVED_SETTINGS.items() if env_get(name) is not None]
+
 # --- get_activities 応答の全体予算 ---
 # 応答全体（JSON文字列化後）の予算。check_inと同じ考え方（超過時は後方を切り、
 # truncatedで示す）だが、limitとは独立の別枠として働く（limit件数内でも文字数が
