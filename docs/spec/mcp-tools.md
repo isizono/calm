@@ -237,7 +237,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 `find_answers(question)`は、項目に結び付かない自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順（活動・資材は最終更新、ほかは作成時刻）に最大5件返す。返り値は`{concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}`。照合の規則は4.1bと同じで、待ち始め・スレッド・主題による絞り込みは無い。質問から使える語が1つしか無ければ1語の一致でよい。`add_ask`の応答にも、起票した問いについて同じ結果が`answer_candidates`として付く（見つかったときだけ。読み方は`answer_candidates_hint`）。
 
 ### 4.1d 記録の形の検査
-- `add_topic` / `add_activity` / `add_material`、およびタグを全置換する`update_activity(tags=)` / `update_material(tags=)`は、タグに`domain:`が1つも無ければ`DOMAIN_TAG_REQUIRED`で拒否する（ツールの入口で見る。サーバー自身が作る記録＝点検の資材・tag notesの退避は対象外）。decision/logは所属topicのタグを継承するので、明示タグには求めない。
+- `add_topic` / `add_activity` / `add_material`、およびタグを全置換する`update_activity(tags=)` / `update_material(tags=)`は、タグに`domain:`が1つも無ければ`DOMAIN_TAG_REQUIRED`で拒否する（ツールの入口で見る。サーバー自身が作る記録＝点検の資材・tag notesの退避は対象外）。判定は別名を解決した後で行い、domainタグの別名になっている素タグも数える。タグの全置換では、置換前の記録にもdomainが無ければdomainの無い置換を通す（domainを持つ記録からdomainを外す置換だけを拒否する。domainの無い古い記録で、読んだタグを付け替える呼び出しを止めないため）。decision/logは所属topicのタグを継承するので、明示タグには求めない。
 - `add_logs`は`add_decisions`と同じく`topic_id`必須（無ければitemエラー）。
 - `remove_relation`は、decision/logの唯一のtopic所属を外す削除を何も消さずに`LAST_TOPIC_MEMBERSHIP`で拒否する。付け替えは新しいtopicを足してから古いtopicを外す。
 - `add_relation`（すべてのrelation_type）と、作成時の`related`は、両端のどちらかが存在しなければ何も書かずに`NOT_FOUND`を返す。インポートでは張らずに`dropped_edges`に数え、所属topicを1つも張れなかったdecision/logは作ったうえで`warnings`に`no_topic_membership`を返す。`set_subject`の`link`は以前から相手の実在を確かめる。

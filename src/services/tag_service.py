@@ -94,16 +94,62 @@ def validate_and_parse_tags(
     return parsed
 
 
-def require_domain_tag(tags: list[str] | None) -> dict | None:
+_DOMAIN_TAG_ENTITY_JUNCTIONS = {
+    "activity": ("activity_tags", "activity_id"),
+    "material": ("material_tags", "material_id"),
+}
+
+
+def require_domain_tag(
+    tags: list[str] | None,
+    *,
+    replacing: tuple[str, int] | None = None,
+) -> dict | None:
     """記録を書くツールのタグに `domain:` が1つ以上あるかを確かめる。無ければエラーdictを返す。
 
     ツールの入口（src.main）で呼ぶ。サーバーが自分で作る記録（点検の資材、tag notes の
     退避など）はここを通らない。
+
+    判定は別名を解決した後で行う（domain タグの別名になっている素タグも domain と数える）。
+    replacing=(entity_type, id) はタグの全置換を表す。置換前の記録にも domain が無ければ、
+    domain の無い置換を通す（domain を持つ記録から domain を外す置換だけを拒否する）。
+    domain を持たない古い記録の、domain と関係の無いタグの付け替えを止めないため。
     """
     for tag_str in tags or []:
         namespace, name = parse_tag(tag_str.strip())
         if namespace.strip().lower() == "domain" and name.strip():
             return None
+
+    parsed = [parse_tag(t.strip()) for t in tags or [] if t.strip()]
+    if not parsed and replacing is None:
+        return _domain_tag_required_error()
+    conn = get_connection()
+    try:
+        tag_ids = resolve_tag_ids(conn, parsed)
+        if tag_ids:
+            placeholders = ",".join("?" * len(tag_ids))
+            if conn.execute(
+                f"SELECT 1 FROM tags WHERE id IN ({placeholders}) AND namespace = 'domain' LIMIT 1",
+                tag_ids,
+            ).fetchone():
+                return None
+        if replacing is not None:
+            entity_type, entity_id = replacing
+            table, column = _DOMAIN_TAG_ENTITY_JUNCTIONS[entity_type]
+            had_domain = conn.execute(
+                f"SELECT 1 FROM {table} x JOIN tags t ON t.id = x.tag_id "
+                "LEFT JOIN tags c ON c.id = t.canonical_id "
+                f"WHERE x.{column} = ? AND COALESCE(c.namespace, t.namespace) = 'domain' LIMIT 1",
+                (entity_id,),
+            ).fetchone()
+            if not had_domain:
+                return None
+    finally:
+        conn.close()
+    return _domain_tag_required_error()
+
+
+def _domain_tag_required_error() -> dict:
     return {
         "error": {
             "code": "DOMAIN_TAG_REQUIRED",

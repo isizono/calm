@@ -1072,7 +1072,7 @@ def update_activity(
         （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
         止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
     """
-    if tags is not None and (err := require_domain_tag(tags)):
+    if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
     return activity_service.update_activity(
         activity_id, status, title, description, tags,
@@ -1322,7 +1322,7 @@ def update_material(
     Returns:
         更新された資材情報
     """
-    if tags is not None and (err := require_domain_tag(tags)):
+    if tags is not None and (err := require_domain_tag(tags, replacing=("material", material_id))):
         return err
     return material_service.update_material(material_id, content=content, title=title, tags=tags, source=source, mode=mode)
 
