@@ -20,6 +20,7 @@ from src.services.staleness_service import annotate_staleness
 from src.services.supersede_service import (
     compute_supersede_info_batch,
     living_replacement_exists_sql,
+    open_question_decision_sql,
 )
 from src.services.tag_service import get_effective_tags_batch_by_ids
 
@@ -78,7 +79,7 @@ def get_direction_decisions(
         created_at 昇順（古い方向性が先。基盤ほど先頭）のリスト。各要素:
         {id, title, decision, reason, tags, created_at, staleness}
         staleness は staleness_service.annotate_staleness が付与する形。
-        retract 済みは常に除外する。
+        retract 済みと、旧運用の未決の印（「[議論中]」）の decision は常に除外する（合意ではないため）。
     """
     direction_tag_id = get_direction_tag_id(conn)
     if direction_tag_id is None:
@@ -88,7 +89,8 @@ def get_direction_decisions(
         SELECT d.* FROM decisions d
         JOIN decision_tags dt ON dt.decision_id = d.id AND dt.tag_id = ?
         WHERE d.retracted_at IS NULL
-    """
+          AND NOT {open_question}
+    """.format(open_question=open_question_decision_sql("d"))
     params: list = [direction_tag_id]
 
     if domain_tag_ids:
@@ -157,7 +159,11 @@ def count_direction_decisions(
         JOIN decision_tags dt ON dt.decision_id = d.id AND dt.tag_id = ?
         WHERE d.retracted_at IS NULL
           AND NOT {living_replacement}
-    """.format(living_replacement=living_replacement_exists_sql("d.id"))
+          AND NOT {open_question}
+    """.format(
+        living_replacement=living_replacement_exists_sql("d.id"),
+        open_question=open_question_decision_sql("d"),
+    )
     params: list = [direction_tag_id]
 
     if domain_tag_ids:
