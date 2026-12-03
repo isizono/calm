@@ -104,6 +104,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 - 大文字小文字は区別しない。別名の端と同じ種類の文字（英数字・漢字・カタカナ）が隣にあれば別の語とみなす（`calm`は`calmly`に、`Linux機`は`Linux機能`に当たらない）
 - 書き込みと同じトランザクションの中で行い、失敗しても記録の書き込みは巻き込まない（自動リンクだけが無くなる）
 - 新しく書いたときだけ。更新（`update_activity`・`update_material`）やimport_bundleでは張らない。張り直し・外すのは`set_subject`の`link`/`unlink`
+- この自動リンクを含め、ツールの呼び出しに伴ってサーバーが自分で状態を変える箇所は、`docs/architecture/invariants.md` の「自動で状態が変わるもの」に一覧がある
 
 ### 2.32 pull_precedents
 
