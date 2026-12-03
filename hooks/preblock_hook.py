@@ -115,7 +115,12 @@ def _is_allowed(tool_name: str) -> bool:
     if tool_name in ALLOWLIST_EXACT:
         return True
     lowered = tool_name.lower()
-    return any(lowered.startswith(p) for p in ALLOWLIST_PREFIXES)
+    # 前置きの直後が "_" なら、名前が "calm_" のような別のサーバーのtool
+    # （mcp__calm___x）なので素通ししない（CALMのtool名は "_" で始まらない）
+    return any(
+        lowered.startswith(p) and not lowered[len(p):].startswith("_")
+        for p in ALLOWLIST_PREFIXES
+    )
 
 
 def _scan_text_for_literals(text: str) -> list[str]:

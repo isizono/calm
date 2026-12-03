@@ -295,6 +295,9 @@ class TestIsAllowed:
             "mcp__claude_ai_calm-fork__search",
             "mcp__calm-fork__search",
             "mcp__calmx__search",
+            # サーバー名が "calm_" の別サーバー（前置きの直後が "_" になる）
+            "mcp__calm___search",
+            "mcp__claude_ai_calm___search",
         ],
     )
     def test_lookalike_server_names_not_allowed(self, tool_name):
