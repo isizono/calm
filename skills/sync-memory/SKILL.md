@@ -19,7 +19,10 @@ description: セッション終了前にtranscriptを解析し、トピック・
 
 **アクション:**
 - セッション中に使ったトピックの `get_decisions(entity_type="topic", entity_id=...)` と `get_logs(entity_type="topic", entity_id=...)` を実行し、直近の決定事項・ログを取得
-- `get_activities(status="active", limit=N)` で未完了アクティビティを取得（pending + in_progress）。`limit` の既定は5件なので、Nは想定件数を確実に上回る値を明示する。レスポンスの `total_count`（該当statusの全件数）と返った `activities` の件数を突き合わせ、`total_count` の方が多ければ `limit` を上げて呼び直す
+- 未完了アクティビティを `get_activities(status="in_progress", limit=20)` と `get_activities(status="pending", limit=20)` に分けて取得する（`limit` の既定は5件なので必ず明示する）。statusごとに次のように続きを取る
+  - 応答に `truncated` が無く、返った `activities` の件数が `total_count`（該当statusの全件数）より少ないときだけ、`limit` を上げて呼び直す
+  - `truncated` が付いていたら、字数の予算で古い側が切られている。`limit` を上げても件数は増えないので、返った中で最も古い `updated_at` を `until` に渡して同じstatusで呼び直し、古い側の続きを取る（境目の1件は重なるのでIDで除く）。`truncated` が付かなくなるか、最も古い `updated_at` が前回と変わらなくなったら止める
+  - 件数が多ければ、このセッションで扱った `domain:` タグを `tags` に渡して絞ってよい
 - 取得した既存データとtranscriptを照合し、まだ記録されていない議論・決定・成果物・アクティビティの範囲を特定する
 
 **重複防止の判定基準:**
