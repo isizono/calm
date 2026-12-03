@@ -307,6 +307,7 @@ class TestBoundStatesAsk:
             conn.close()
         assert states[("ask", open_ask)]["state"] == "pending"
         assert states[("ask", answered_ask)]["state"] == "done"
+        assert states[("ask", answered_ask)]["ask_status"] == "answered"
         assert states[("ask", promoted_ask)]["state"] == "done"
         assert states[("ask", dismissed_ask)]["state"] == "done"
         assert states[("ask", withdrawn_ask)]["state"] == "gone"
@@ -836,6 +837,21 @@ class TestRule10BoundDone:
         assert block["next"]["rule"] == 10
         assert block["next"]["what"] == "「子作業が終わる」の束縛先は子のgoalが達成で閉じた。確かめてsatisfiedに書く"
 
+
+    def test_answered_untriaged_ask_points_to_triage(self, temp_db):
+        act = _activity()
+        goal_id = _new_goal(act, conditions=[{"statement": "作業を進める", "actor": "claude"}])["goal_id_raw"]
+        ask_id = _ask(act, "AとBのどちら？")
+        ak.answer_ask(ask_id, "A")
+        conn = get_connection()
+        try:
+            block = gs.build_goal_block_by_goal_id(conn, goal_id)
+        finally:
+            conn.close()
+        assert block["next"]["rule"] == 10
+        # update_goal で閉じ直させず、振り分けで条件ごと閉じさせる
+        assert "resolve_ask(action=\"triage\")" in block["next"]["what"]
+        assert "satisfiedに書く" not in block["next"]["what"]
 
 class TestRule11ClaudeTurn:
     def test_plain_claude_condition(self, temp_db):

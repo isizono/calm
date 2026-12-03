@@ -91,7 +91,11 @@ def test_script_waive_is_told_apart_from_judge_waive(temp_db):
 
     main(["--db-path", temp_db, "--apply"])
 
-    assert _cond(judged_cond)["note"] != _cond(leftover_cond)["note"]
+    leftover_note = _cond(leftover_cond)["note"]
+    # 保守スクリプトで閉じた印で始まり、判定時に見送った条件の note とは違う
+    assert leftover_note is not None
+    assert leftover_note.startswith(gs._LEFTOVER_WAIVE_NOTE)
+    assert not (_cond(judged_cond)["note"] or "").startswith(gs._LEFTOVER_WAIVE_NOTE)
 
 
 def test_waived_leftover_returns_to_open_on_reopen(temp_db):

@@ -838,7 +838,7 @@ class TestWaitingActivities:
         control = collect_and_assemble(activity_id)["control"]
 
         # 待ちがaskか条件に記録された活動では付かない（下の2件）ことと対で、印だけのときに案内が付く
-        assert "unrecorded_wait" in control
+        assert isinstance(control.get("unrecorded_wait"), str) and control["unrecorded_wait"].strip()
 
     def test_wait_recorded_as_open_ask_is_not_counted_on_the_activity(self, temp_db):
         _filler(30)

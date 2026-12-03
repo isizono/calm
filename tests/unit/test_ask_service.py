@@ -1398,7 +1398,15 @@ class TestClosingAskClosesBoundConditions:
         ak.withdraw_ask(ask_id, "聞き方を変える")
 
         row = _condition_row(existing["id"])
-        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", None, None)
+        assert (row["state"], row["bound_type"], row["bound_id"], row["checked_by"]) == ("open", None, None, "claude")
+        conn = get_connection()
+        try:
+            note = conn.execute("SELECT note FROM goal_conditions WHERE id = ?", (existing["id"],)).fetchone()["note"]
+        finally:
+            conn.close()
+        # 誰がなぜ束縛を外したかが残る
+        assert note.startswith("askの取り下げで束縛を外した")
+        assert "聞き方を変える" in note
 
     def test_resolves_closes_the_other_goals_condition_bound_to_the_same_ask(self, temp_db):
         from src.services.decision_service import add_decisions
@@ -1417,6 +1425,65 @@ class TestClosingAskClosesBoundConditions:
         for cond_id in (cond1, cond2):
             row = _condition_row(cond_id)
             assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", decision_id)
+
+    def test_resolves_accepts_both_goals_conditions_of_one_ask_in_one_item(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("b1"), _make_activity("b2")
+        goal1, goal2 = _set_goal(act1, "both-g1"), _set_goal(act2, "both-g2")
+        ask_id = ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)["id"]
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond1, cond2]}]
+        )
+
+        assert result["errors"] == []
+        decision_id = result["created"][0]["decision_id"]
+        for cond_id in (cond1, cond2):
+            row = _condition_row(cond_id)
+            assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", decision_id)
+        conn = get_connection()
+        try:
+            status = conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()["status"]
+        finally:
+            conn.close()
+        assert status == "promoted"
+
+    def test_resolves_in_a_later_item_reports_condition_closed_with_the_ask(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("c1"), _make_activity("c2")
+        goal1, goal2 = _set_goal(act1, "split-g1"), _set_goal(act2, "split-g2")
+        ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+        topic_id = _make_topic()
+
+        result = add_decisions([
+            {"topic_id": topic_id, "decision": "Aで行く", "reason": "合意", "resolves": [cond1]},
+            {"topic_id": topic_id, "decision": "Bも直す", "reason": "合意", "resolves": [cond2]},
+        ])
+
+        assert result["errors"] == []
+        assert len(result["created"]) == 2
+        first_decision = result["created"][0]["decision_id"]
+        row = _condition_row(cond2)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", first_decision)
+
+    def test_resolves_still_rejects_condition_closed_by_hand(self, temp_db):
+        from src.services.decision_service import add_decisions
+        from src.services.goal_service import update_goal
+
+        _, goal_id, _ = self._ask_on_goal("hand-closed")
+        cond_id = _auto_condition(goal_id)
+        update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "waived", "note": "不要になった"}])
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond_id]}]
+        )
+
+        assert result["created"] == []
+        assert "waived, not open" in result["errors"][0]["error"]["message"]
 
     def test_closed_ask_no_longer_counts_as_human_waiting(self, temp_db):
         from src.services.overview_service import get_overview

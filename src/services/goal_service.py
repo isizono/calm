@@ -1065,7 +1065,10 @@ def _fetch_bound_states(
             elif row["status"] == "withdrawn":
                 result[("ask", i)] = {"state": "gone", "title": row["question"], "reason": "withdrawn", "successor_title": None}
             else:
-                result[("ask", i)] = {"state": "done", "title": row["question"], "reason": None, "successor_title": None}
+                result[("ask", i)] = {
+                    "state": "done", "title": row["question"], "reason": None, "successor_title": None,
+                    "ask_status": row["status"],
+                }
 
     if "decision" in by_type:
         ids = sorted(by_type["decision"])
@@ -1457,6 +1460,9 @@ def _rule10_bound_done(ctx: dict) -> dict:
     bound_state = chosen["bound_state"] or {}
     if bound_state.get("via") == "goal":
         what = f"「{chosen['statement']}」の束縛先は子のgoalが達成で閉じた。確かめてsatisfiedに書く"
+    elif chosen["bound_type"] == "ask" and bound_state.get("ask_status") == "answered":
+        # 回答済みで振り分け前の ask は、振り分けると条件も一緒に閉じる（update_goal で閉じ直さない）
+        what = f"「{chosen['statement']}」の束縛先のaskは回答済み。resolve_ask(action=\"triage\")で振り分けると条件も閉じる"
     else:
         what = f"「{chosen['statement']}」の束縛先は済んでいる。確かめてsatisfiedに書く"
     return {

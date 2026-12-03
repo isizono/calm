@@ -69,6 +69,8 @@ _GOAL_UNLINKED_HINT = (
 # add_ask が自動で足した人の条件の note に入れる印。人が足した条件と見分け、取り下げのときに
 # 見送る（waived）か束縛を外すだけにするかを決めるのに使う。
 LINKED_CONDITION_NOTE = "askの起票で自動で足した"
+# resolves で ask を振り分けたとき、同じ ask に束縛されたほかの条件に付ける印
+SETTLED_BY_RESOLVES_NOTE = "同じaskの答えがresolvesで記録されたため自動で閉じた"
 
 
 def _parse_condition_ids(value: object) -> list[int] | dict:
@@ -192,6 +194,7 @@ def close_ask_conditions_with_conn(
     state: str,
     note: str,
     rebind: tuple[str, int] | None = None,
+    unbind_note: str | None = None,
 ) -> list[dict]:
     """ask が閉じたとき、その ask に束縛された未判定 goal の open の条件を一緒に閉じる。
 
@@ -202,7 +205,8 @@ def close_ask_conditions_with_conn(
     - state='waived'（取り下げ）: add_ask が自動で足した条件（note に LINKED_CONDITION_NOTE）
       は waived にする。condition_ids で結んだ既存の条件は、待ちが ask より前からあるので
       束縛だけ外して open に残す
-    note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。
+    note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。束縛だけ外す
+    ときは unbind_note（無ければ note）を同じように頭に足す。
     戻すときは update_goal でその条件を open に戻す。
 
     Returns:
@@ -221,10 +225,18 @@ def close_ask_conditions_with_conn(
     for row in rows:
         auto_added = LINKED_CONDITION_NOTE in (row["note"] or "")
         if state == "waived" and not auto_added:
+            # 待ちは ask より前からあるので open に残し、束縛だけ外す。誰がなぜ外したかを note の頭に残す
             conn.execute(
-                "UPDATE goal_conditions SET bound_type = NULL, bound_id = NULL, "
-                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (row["id"],),
+                """
+                UPDATE goal_conditions
+                SET bound_type = NULL, bound_id = NULL,
+                    note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :note
+                                ELSE :note || char(10) || note END,
+                    checked_at = CURRENT_TIMESTAMP, checked_by = 'claude',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+                """,
+                {"note": unbind_note or note, "id": row["id"]},
             )
             closed.append({"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": "open"})
             continue
@@ -965,7 +977,7 @@ def settle_by_record_with_conn(
         )
     close_ask_conditions_with_conn(
         conn, ask_id, state="satisfied",
-        note=_close_note("同じaskの答えがresolvesで記録されたため自動で閉じた", f"{label}「{title}」"),
+        note=_close_note(SETTLED_BY_RESOLVES_NOTE, f"{label}「{title}」"),
         rebind=(record_type, record_id),
     )
     return {"answered": answered, "_notify_wanted": notify_wanted}
@@ -1203,7 +1215,8 @@ def withdraw_ask_with_conn(
 
         conn.execute("DELETE FROM ask_blocks WHERE ask_id = ?", (ask_id,))
         closed = close_ask_conditions_with_conn(
-            conn, ask_id, state="waived", note=_close_note("askの取り下げで自動で見送った", reason)
+            conn, ask_id, state="waived", note=_close_note("askの取り下げで自動で見送った", reason),
+            unbind_note=_close_note("askの取り下げで束縛を外した（待ちはaskより前からあるためopenのまま）", reason),
         )
         conn.execute("RELEASE SAVEPOINT withdraw_ask")
     except Exception:
