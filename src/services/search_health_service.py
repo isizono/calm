@@ -42,6 +42,7 @@ class SearchHealthResult:
     qe_unhealthy: bool = False
     fts_orphan_count: int = 0
     retracted_indexed_count: int = 0
+    retracted_indexed_refs: list[str] = field(default_factory=list)
     index_unhealthy: bool = False
 
 
@@ -70,6 +71,31 @@ def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, i
     except sqlite3.OperationalError:
         return 0, 0
     return fts_orphan, retracted
+
+
+_RETRACTED_INDEXED_REF_LIMIT = 3
+
+
+def list_retracted_indexed_refs(conn: sqlite3.Connection, limit: int = _RETRACTED_INDEXED_REF_LIMIT) -> list[str]:
+    """取り下げ済みなのに search_index に残っている記録を「種別 id」の形で最大limit件返す。
+
+    もう一度 retract すれば索引から消えるので、その対象を案内するために使う。
+    """
+    refs: list[str] = []
+    try:
+        for etype in sorted(TYPES_WITH_RETRACT):
+            if len(refs) >= limit:
+                break
+            table = TYPE_TO_TABLE[etype]
+            rows = conn.execute(
+                f"SELECT e.id FROM search_index s JOIN {table} e ON e.id = s.source_id "
+                "WHERE s.source_type = ? AND e.retracted_at IS NOT NULL ORDER BY e.id LIMIT ?",
+                (etype, limit - len(refs)),
+            ).fetchall()
+            refs.extend(f"{etype} {r[0]}" for r in rows)
+    except sqlite3.OperationalError:
+        return []
+    return refs
 
 
 def _usable_diagnostics(raw: str | None) -> dict | None:
@@ -183,6 +209,8 @@ def check_search_health(
     fts_orphan, retracted_indexed = count_search_index_inconsistencies(conn)
     result.fts_orphan_count = fts_orphan
     result.retracted_indexed_count = retracted_indexed
+    if retracted_indexed:
+        result.retracted_indexed_refs = list_retracted_indexed_refs(conn)
     if fts_orphan or retracted_indexed:
         result.index_unhealthy = True
         result.warnings.append(

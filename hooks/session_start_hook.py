@@ -1070,8 +1070,15 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
     hints = []
     if result.degraded_unhealthy or result.qe_unhealthy:
         hints.append("search_telemetryのdiagnostics_jsonを集計して確認してください。")
-    if result.index_unhealthy:
-        hints.append("全文索引（search_index_fts）をsearch_indexから全量で作り直すと直ります。")
+    if result.fts_orphan_count:
+        hints.append("対応行の無い行は索引の全量作り直し（migration）で消えます。")
+    if result.retracted_indexed_count:
+        refs = "、".join(result.retracted_indexed_refs)
+        more = "ほか" if result.retracted_indexed_count > len(result.retracted_indexed_refs) else ""
+        hints.append(
+            f"取り下げ済みの残りはその記録をもう一度retractすると消えます（{refs}{more}）。"
+        )
+    # 3種が同時に出ても予算（INJECTION_BUDGET_SEARCH_HEALTH_CHARS）に収まる長さに保つ
     line = "⚠️ 検索品質の劣化を検知: " + "、".join(parts) + "。" + "".join(hints)
 
     if result.degraded_unhealthy:

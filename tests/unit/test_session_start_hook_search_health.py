@@ -176,7 +176,69 @@ def test_index_inconsistency_yields_one_line_warning_and_signal(temp_db):
         assert text.count("\n") == 1
         assert "全文索引の不整合" in text
         assert "diagnostics_json" not in text
+        assert "全量作り直し" in text
+        assert "retract" not in text
         rows = _signal_rows(conn, "hook:search_health")
         assert [r["summary"] for r in rows] == ["全文索引にsearch_indexと合わない行がある"]
+    finally:
+        conn.close()
+
+
+def test_retracted_leftover_hint_names_records_and_retract_again(temp_db):
+    """取り下げ済みで索引に残る記録があれば、もう一度retractする案内と対象を出す"""
+    from src.services.material_service import add_material
+
+    m = add_material(title="m1", content="body", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id = ?", (m,))
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert text.count("\n") == 1
+        assert "もう一度retract" in text
+        assert f"material {m}" in text
+        assert "全量作り直し" not in text
+    finally:
+        conn.close()
+
+
+def test_all_unhealthy_line_fits_section_budget(temp_db):
+    """縮退・クエリ拡張停止・索引の2種の不整合が同時に出ても、注意は予算に収まり切り詰められない"""
+    from src import config
+    from src.services.material_service import add_material
+
+    conn = get_connection()
+    try:
+        _seed_many(conn, 10, degraded=True, qe_expansions=[], start_days_ago=0.1)
+        _seed_many(conn, 20, degraded=False, qe_expansions=[], start_days_ago=0.2)
+        # 記録のidを5桁にして、対象の列挙が長い場合を作る
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'materials'")
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('materials', 99990)")
+        conn.commit()
+        ids = [
+            add_material(title=f"m{i}", content="body", tags=["domain:test"], source="test")["material_id"]
+            for i in range(5)
+        ]
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.execute(
+            "UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id IN ({})".format(
+                ",".join("?" * len(ids))
+            ),
+            ids,
+        )
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert ids[0] > 99990
+        assert f"material {ids[0]}" in text
+        assert "diagnostics_json" in text
+        assert len(text) <= config.INJECTION_BUDGET_SEARCH_HEALTH_CHARS
+        assert "ほか" in text
     finally:
         conn.close()

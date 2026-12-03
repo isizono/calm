@@ -153,8 +153,9 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     """エンティティを取り消し（retract）またはun-retractする。
 
     SAVEPOINT方式で各IDを個別処理し、部分成功を許容する。
-    冪等: 既にretracted状態でretractしても成功扱い、
-    既に非retracted状態でun-retractしても成功扱い。
+    冪等: 既にretracted状態でretractしても成功扱い（retracted_atは変えない）、
+    既に非retracted状態でun-retractしても成功扱い。既にretracted状態でも
+    search_index系に行が残っていれば消す（物理削除を始める前に取り下げた記録の後始末）。
 
     retract時はretracted_atをUPDATEした直後に、search_index / search_index_fts /
     vec_index からも物理削除する（同じSAVEPOINT内）。これによりsearch経路の
@@ -228,16 +229,18 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                         if reregistered:
                             pending_embedding_regen.append((entity_type, entity_id))
                 else:
-                    # retract: retracted_at IS NULLの場合のみ更新 + search index物理削除
+                    # retract: retracted_at IS NULLの場合のみ更新。search index の物理削除は
+                    # 既に取り下げ済みでも行う（行が無ければ何もしない）。物理削除を始める前に
+                    # 取り下げた記録が索引に残っている場合、もう一度retractすれば消える。
                     if row["retracted_at"] is None:
                         now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
                         conn.execute(
                             f"UPDATE {table} SET retracted_at = ? WHERE id = ?",
                             (now, entity_id),
                         )
-                        _delete_search_index_entry(
-                            conn, _SEARCH_INDEX_SOURCE_TYPE[entity_type], entity_id
-                        )
+                    _delete_search_index_entry(
+                        conn, _SEARCH_INDEX_SOURCE_TYPE[entity_type], entity_id
+                    )
 
                 conn.execute(f"RELEASE SAVEPOINT retract_{i}")
                 success.append(entity_id)

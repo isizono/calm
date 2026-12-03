@@ -293,6 +293,7 @@ def test_index_inconsistencies_are_counted_and_unhealthy(temp_db):
 
     assert result.fts_orphan_count == 1
     assert result.retracted_indexed_count == 1
+    assert result.retracted_indexed_refs == [f"material {m1}"]
     assert result.index_unhealthy is True
     assert result.is_healthy is False
     assert result.warnings == ["- 全文索引の不整合: 対応行の無い行1件、取り下げ済みで残る行1件"]
