@@ -10,22 +10,25 @@ import sqlite3
 # 未決の論点を decision として残していた旧運用の印。新しくは作らせず（add_decisions が拒否）、
 # 既存のものは判例の配信から外す。未決は goal の人の条件に置く。
 OPEN_QUESTION_PREFIX = "[議論中]"
+# 印の前に付いていても見ない空白（半角・タブ・改行・全角）。Python と SQL で同じ集合にする
+_LEADING_SPACE = " \t\n\r\u3000"
+_LEADING_SPACE_SQL = "' ' || char(9, 10, 13, 12288)"
 
 _IN_CHUNK = 500
 
 
 def is_open_question_decision(title: str | None, decision: str | None) -> bool:
-    """題か本文が未決の印（OPEN_QUESTION_PREFIX）で始まるかを返す。"""
-    return (title or "").startswith(OPEN_QUESTION_PREFIX) or (decision or "").startswith(
-        OPEN_QUESTION_PREFIX
-    )
+    """題か本文が未決の印（OPEN_QUESTION_PREFIX）で始まるかを返す（頭の空白は見ない）。"""
+    return (title or "").lstrip(_LEADING_SPACE).startswith(OPEN_QUESTION_PREFIX) or (
+        decision or ""
+    ).lstrip(_LEADING_SPACE).startswith(OPEN_QUESTION_PREFIX)
 
 
 def open_question_decision_sql(alias: str) -> str:
     """is_open_question_decision と同じ判定の SQL 式（alias は decisions の別名）。"""
     return (
-        f"(COALESCE({alias}.title, '') LIKE '{OPEN_QUESTION_PREFIX}%'"
-        f" OR COALESCE({alias}.decision, '') LIKE '{OPEN_QUESTION_PREFIX}%')"
+        f"(LTRIM(COALESCE({alias}.title, ''), {_LEADING_SPACE_SQL}) LIKE '{OPEN_QUESTION_PREFIX}%'"
+        f" OR LTRIM(COALESCE({alias}.decision, ''), {_LEADING_SPACE_SQL}) LIKE '{OPEN_QUESTION_PREFIX}%')"
     )
 
 

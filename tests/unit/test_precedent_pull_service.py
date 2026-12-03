@@ -333,6 +333,7 @@ class TestBrowseGuarantee:
         topic_id = _make_topic("t", 0)
         live_id = _decision(topic_id, "live", "r")
         insert_legacy_open_question_decision("[議論中] まだ決めていない論点", topic_id)
+        insert_legacy_open_question_decision(" \u3000[議論中] 頭に空白のある論点", topic_id)
 
         result = pps.pull_precedents("文脈", topic_ids=[topic_id])
         topic_entry = _topic_by_id(result, topic_id)

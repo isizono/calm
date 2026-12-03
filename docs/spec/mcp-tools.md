@@ -28,7 +28,7 @@ last-synced-migration: 0077
 | items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?, supersedes?}` |
 
 **items詳細**:
-- `decision`: 決定内容。題か本文が`[議論中]`で始まる要素は`ITEM_ERROR`になり作られない。未決の論点はdecisionにせず、作業のgoalに人の条件（`actor='human'`）として置き、合意してからdecisionにする（`resolves`でその条件を閉じられる）。この印を持つ既存のdecisionは`pull_precedents`の判例から外れる（2.32）。
+- `decision`: 決定内容。題か本文が`[議論中]`で始まる要素（頭の空白は見ない）は`ITEM_ERROR`になり作られない。未決の論点はdecisionにせず、作業のgoalに人の条件（`actor='human'`）として置き、合意してからdecisionにする（`resolves`でその条件を閉じられる）。この印を持つ既存のdecisionは`pull_precedents`の判例から外れる（2.32）。
 - `reason`: 決定の理由。任意で本文末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:）を書ける。書式・各節の意味はdocs/precedent-format.mdが正本。節はすべて任意で、「該当なし」を埋める空項目・ダミー項目は書かないこと。
 - `title`: 決定の要点を表す1行（35字以内）。check-in・timeline・search等の見出しに使われるため付与を推奨。省略時はdecision本文にfallback。タグに`layer:direction`を含む場合は必須（省略・空文字は当該itemが`errors`に`ITEM_ERROR`として格納され、decision自体は作成されない）。
 - `tags`: 省略時はtopicのタグを継承。内容を表すタグを積極的に追加することが望ましい。namespace規約はdocs/architecture/invariants.mdの「タグnamespace」節を参照。

@@ -31,8 +31,9 @@ class TestOpenQuestionRejected:
         [
             {"decision": "[議論中] キャッシュの持ち方は？"},
             {"decision": "キャッシュの持ち方", "title": "[議論中] キャッシュ方針"},
+            {"decision": " \u3000[議論中] 頭に空白のある論点"},
         ],
-        ids=["body", "title"],
+        ids=["body", "title", "leading_space"],
     )
     def test_open_question_item_is_item_error_and_not_created(self, topic_id, item_extra):
         before = _decision_count()
