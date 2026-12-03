@@ -5,9 +5,10 @@
 を手で集計しないと気づけない。本モジュールはSessionStart起動時にその集計を
 代わりに行い、閾値超過時のみ結果を返す。
 
-あわせて全文索引の整合（search_index に対応行の無い FTS5 の行、取り下げ済みなのに
-search_index に残っている行）を数える。どちらも検索の戻り値には現れにくく、
-数えないと誰も気づけない。
+あわせて全文索引の不整合のうち安く数えられる2種（search_index に対応行の無い FTS5 の
+行、取り下げ済みなのに search_index に残っている行）を数える。どちらも検索の戻り値には
+現れにくく、数えないと誰も気づけない。数えられない壊れ方もある
+（count_search_index_inconsistencies の docstring 参照）ので、0件は整合の保証ではない。
 
 DBの行数急減検知（backup_service.health_check/should_take_snapshot）と同じ
 運用（呼び出し元が閾値超過時のみ注意を表示する、通常時は空扱い）に揃える。
@@ -54,6 +55,12 @@ def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, i
         fts_orphan_count: search_index_fts にあって search_index に対応行の無い行の数
         retracted_indexed_count: 取り下げ済みの記録なのに search_index に残っている行の数
     表が無いとき（古いスキーマ）は (0, 0)。
+
+    数えられないもの: contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか
+    返さず、語の中身も読めない。そのため、(1) 孤立行の rowid を後から search_index の
+    別の記録が使った行（2つの記録の語が1つの rowid に混ざる）は対応行ありに見え、
+    (2) 挿入時と違う値で 'delete' された行の残り（docsize は消え、語だけが残る）は
+    走査に現れない。どちらも索引の全量作り直しでしか見つけられず、消せない。
     """
     try:
         fts_orphan = conn.execute(
