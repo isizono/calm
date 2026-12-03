@@ -31,7 +31,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - `active`（openの条件が残る）: 1ターンだけ確認し、ユーザーの選択に応じて次のいずれかにする
      - 残りの条件を理由付きでwaivedにしてから達成扱いにする: `update_goal(goal_id, changes=[{"op":"set","id":<条件id>,"state":"waived","note":理由}, ...])` → `judge_goal(goal_id, verdict="achieved", judged_by="human")`（waivedにするとsatisfiedが0件になる場合はこの選択肢を示さない。全条件のidが要るときは `get_goal(activity_id=...)` で確認する）
      - `judge_goal(goal_id, verdict="failed", note=理由, judged_by="human")` で閉じる
-     - 同じgoalに未完了の兄弟activityが残るなら、このactivityだけ `update_activity(status="completed", closed_by="user")`（goalは未判定のまま残る）
+     - 同じgoalに未完了の兄弟activityが残るなら、このactivityだけ `update_activity(status="completed", closed_by="user", closed_reason=...)`（goalは未判定のまま残る）
    - `judge_ready`（判定待ち）: 手元のgoalブロック（またはget_goalの応答）の`open_questions`に未決があれば畳むか1ターン聞く。そのうえで条件のうちsatisfiedが1件以上あれば `judge_goal(goal_id, verdict="achieved")`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` か条件を足す。`judged_by` は、goalに紐づく未完了activityがこの1件だけなら `"human"`（/afの起動自体をgoal全体の完了明言とみなす）、他にも未完了activityがあれば `"session"`
    - `closed`（判定済み）: `update_activity(status="completed")` だけを呼ぶ。`closed_by` は渡さない（サーバーが `closed_by="goal_judge"` を自動で書く）
 5. **完了記録の追記**: `description` の末尾に完了記録を追記する。日付に加えて、会話から自明な範囲で「何がどうなって終わったか」を一行添える（例: `\n\n## 完了\nYYYY-MM-DD ○○を実装しPRを作成して完了`）。自明でない場合はユーザーへの質問はせず日付のみ記載する
@@ -41,6 +41,21 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 6. 完了したことをユーザーに一言伝える。goalを判定した場合は判定したこと（達成／未達）も一言添える
    - 閉じたアクティビティが `[議論]` または `[設計]` で、次フェーズ（`[設計]` / `[作業]`）に進むことが会話で決まっている、または会話から明らかな場合は、次のactivityを作り、作ったことをタイトルで一言伝える（聞かない。要らなければ閉じればよい）。次に進むかが会話から読み取れないときは作らない
    - 作るときは `add_activity` を直接呼ばず [activity-start](../activity-start/SKILL.md) skillに委譲する（重複チェック・related候補特定・`IMPLEMENT_WORKFLOW_GUARD`先回りをスキップしないため）
+
+## 閉じた主体（closed_by）と理由（closed_reason）の書き方
+
+`update_activity(status="completed")` で閉じるときの `closed_by` と `closed_reason` は、どのskillから閉じるときも本節に従う（sync-memory・recompose-contextの全体モードなどもここを参照する）。
+
+| 誰の意思で閉じたか | closed_by | closed_reason |
+|---|---|---|
+| ユーザーが終わりを言った（/af、「完了」「クローズして」など） | `"user"` | 何をもって終わったかを1文で |
+| AIが自分の判断で閉じた（重複の統合、前提が変わって不要、後続フェーズへ移った、放置で不要と判断、など） | `"claude"` | 「<根拠の種類>: <見たもの>」の1文。例: `重複: 「〈残した方のタイトル〉」に統合`、`不要化: 前提だった〈何〉が無くなった`、`フェーズ移行: 後続の「〈タイトル〉」が着手済み` |
+| 外で完了したことを、AIが実際の手段（`gh pr view` など）で確かめた | `"external"` | 「外部完了: <確かめた事実>」の1文。例: `外部完了: PRがマージ済み（gh pr viewで確認）` |
+
+- 推測で閉じるときは、根拠が外の出来事らしくても `"external"` にしない。`"claude"` にし、closed_reasonに推測であることを書く（例: `推測: 前回あと一歩で、その後の言及が無い`）
+- 理由はclosed_reasonに書き、descriptionの先頭には書かない（descriptionの完了記録は手順5のとおり別に残してよい）
+- closed_reasonの中で他の記録を指すときは、内部の番号ではなくタイトルで書く
+- `"auto"` はサーバーの自動クローズ専用で、`update_activity` からは渡せない。goalの判定で閉じたもの（`"goal_judge"`）はサーバーが書くので渡さない
 
 ## 中断する
 

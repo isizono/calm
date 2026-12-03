@@ -75,10 +75,10 @@ snoozedの実態確認も同様に`check_in`を避けるが、`get_activities`�
 
 | 語彙 | 内容 |
 |---|---|
-| completed | 実態が完了していることを機械確認できたもの。`update_activity(status="completed", closed_by="user")` |
+| completed | 実態が完了していることを機械確認できたもの。`update_activity(status="completed", closed_by="external", closed_reason="外部完了: <確かめた事実>")`（closed_by・closed_reasonの書き方は[activity-finish](../../activity-finish/SKILL.md)の「閉じた主体と理由の書き方」節） |
 | shelved + 再開条件 | 上流待ちなど、いま進める意味がなく再開条件が明確に書けるもの。`update_activity(status="shelved", description=<再開条件を明記>)` |
 | description訂正 | 状態は現状のままで正しいが、description・タイトルが実態と食い違っている(誤字含む)もの。`update_activity(description=...)` などで訂正のみ行う |
-| relation+completedで統合 | 同じ目的の重複activityが複数あるもの。情報量が多い方を残し、`add_relation(relation_type="related")`で残す側と紐づけたうえで、重複側を`update_activity(status="completed", closed_by="user")` |
+| relation+completedで統合 | 同じ目的の重複activityが複数あるもの。情報量が多い方を残し、`add_relation(relation_type="related")`で残す側と紐づけたうえで、重複側を`update_activity(status="completed", closed_by="claude", closed_reason="重複: 「<残す側のタイトル>」に統合")` |
 | askで裁定待ち | 実態確認・ユーザーへのその場確認を経てもなお、その場では処遇を決め切れないもの(第三者の判断待ち・将来の外部イベント待ちなど)。`add_ask`で正式に裁定待ちとして記録する |
 | 進行・着手待ちは現状維持 | in_progress/pendingのまま、実態上も特に処遇変更が要らないもの。何もしない |
 

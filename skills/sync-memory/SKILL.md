@@ -201,7 +201,7 @@ docstringを正とする）。
 
 既存アクティビティの完了状態を以下の確信度で判定する:
 
-- **高（自動クローズ）**: エージェントが `update_activity(status="completed", closed_by="claude")` を実行する。ユーザー確認不要
+- **高（自動クローズ）**: エージェントが `update_activity(status="completed", closed_by="claude", closed_reason=...)` を実行する。ユーザー確認不要。closed_by・closed_reasonの書き方は[activity-finish](../activity-finish/SKILL.md)の「閉じた主体と理由の書き方」節に従う（PRのマージを実際に確かめて閉じるなら`closed_by="external"`）
   - PRマージ済み（transcript内でマージ確認済み）
   - フェーズ遷移済み（後続のdesign/implementアクティビティがin_progress以降）
   - セッション内でゴール達成が明確
@@ -267,16 +267,16 @@ description: "「sync-memory改善」トピックで議論中。決定事項の�
 **確信度「中」（完了の可能性が高いがエージェント判断では確定できないもの）:**
 - 前回セッションであと一歩だったもの（残タスクが軽微）
 - 外部で完了した可能性が高いもの（transcript外の状況変化を示唆する情報がある）
-→ `update_activity(status="completed", closed_by="external")` で自動的にcompletedにする（ステップ3の確信度「高」と同様の扱い）
+→ `update_activity(status="completed", closed_by="claude", closed_reason="推測: <根拠>")` で自動的にcompletedにする（推測で閉じるので`"external"`にしない。外での完了を実際の手段で確かめられたときだけ`closed_by="external"`にする）
 
 **確信度「低」（整理・棚卸し対象）:**
-1. **重複**: 同じ目的・内容のアクティビティが複数存在する場合の片方 → `update_activity(status="completed", closed_by="claude")` にする。判定優先順位: まず情報量（description・タグ・関連リレーションの充実度）が少ない方を選ぶ。情報量が同程度の場合のみ `updated_at` が古い方を選ぶ
-2. **放置**: `max(updated_at, last_heartbeat_at)` から7日以上経過しているpendingアクティビティ → 前提が変わらずまだ必要と判断すれば `update_activity(activity_id, status="snoozed")` で寝かせる（snooze期間経過後に自動でpendingに復活する）、状況を見て不要と判断すれば `update_activity(status="completed", closed_by="claude")` にする
-3. **状況変化で不要**: 前提条件が変わり、もうやる意味がないアクティビティ → `update_activity(status="completed", closed_by="claude")` にする。description先頭に理由を追記する（例: 「YYYY-MM-DD sync-memoryで前提変更によりcompleted」）
+1. **重複**: 同じ目的・内容のアクティビティが複数存在する場合の片方 → `update_activity(status="completed", closed_by="claude", closed_reason="重複: 「<残す側のタイトル>」に統合")` にする。判定優先順位: まず情報量（description・タグ・関連リレーションの充実度）が少ない方を選ぶ。情報量が同程度の場合のみ `updated_at` が古い方を選ぶ
+2. **放置**: `max(updated_at, last_heartbeat_at)` から7日以上経過しているpendingアクティビティ → 前提が変わらずまだ必要と判断すれば `update_activity(activity_id, status="snoozed")` で寝かせる（snooze期間経過後に自動でpendingに復活する）、状況を見て不要と判断すれば `update_activity(status="completed", closed_by="claude", closed_reason="放置: <不要と判断した理由>")` にする
+3. **状況変化で不要**: 前提条件が変わり、もうやる意味がないアクティビティ → `update_activity(status="completed", closed_by="claude", closed_reason="不要化: <変わった前提>")` にする。理由はclosed_reasonに書き、description先頭には書かない
 4. **フェーズ移行済み**: in_progressの議論アクティビティ（intent:discuss）で、後続フェーズが既に動いているもの。以下のいずれかで検出する:
    - depends_onで下流アクティビティ（intent:design/implement）がin_progress以降
    - 同トピック内でintent:discussがin_progressかつ、intent:design/implementのアクティビティが存在する
-   → `update_activity(status="completed", closed_by="claude")` にする
+   → `update_activity(status="completed", closed_by="claude", closed_reason="フェーズ移行: 後続の「<タイトル>」が着手済み")` にする
 
 いずれも判断に迷う場合は、より安全な側（消さない・completedにしない、現状のまま残す）に倒す。
 
