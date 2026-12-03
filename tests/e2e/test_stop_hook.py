@@ -433,6 +433,62 @@ class TestActivityCheckinBlock:
         assert result == {}
 
 
+class TestFailedCheckInIsNotCounted:
+    """check_inがエラーで終わったら、Stopはcheck-in済みと数えず生存印も打たない。"""
+
+    def test_failed_check_in_blocks_and_does_not_record_activity(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry(
+                    "tu_0", json.dumps({"error": {"code": "DATABASE_ERROR", "message": "x"}})
+                ),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result.get("decision") == "block"
+        assert not (state_dir / "checked_in_activity_test-session").exists()
+
+    def test_falsification_successful_check_in_is_recorded(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"anchor": {"activity": {"id_raw": 42}}})),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result == {}
+        assert (state_dir / "checked_in_activity_test-session").read_text().strip() == "42"
+
+
 class TestCheckedInAt:
     """check_inした時刻（transcript行のtimestamp）をDBのCURRENT_TIMESTAMPと同じUTC書式で保存する。"""
 
