@@ -28,6 +28,7 @@ last-synced-migration: 0077
 | items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?}` |
 
 **items詳細**:
+- `decision`: 決定内容。題か本文が`[議論中]`で始まる要素は`ITEM_ERROR`になり作られない。未決の論点はdecisionにせず、作業のgoalに人の条件（`actor='human'`）として置き、合意してからdecisionにする（`resolves`でその条件を閉じられる）。この印を持つ既存のdecisionは`pull_precedents`の判例から外れる（2.32）。
 - `reason`: 決定の理由。任意で本文末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:）を書ける。書式・各節の意味はdocs/precedent-format.mdが正本。節はすべて任意で、「該当なし」を埋める空項目・ダミー項目は書かないこと。
 - `title`: 決定の要点を表す1行（35字以内）。check-in・timeline・search等の見出しに使われるため付与を推奨。省略時はdecision本文にfallback。タグに`layer:direction`を含む場合は必須（省略・空文字は当該itemが`errors`に`ITEM_ERROR`として格納され、decision自体は作成されない）。
 - `tags`: 省略時はtopicのタグを継承。内容を表すタグを積極的に追加することが望ましい。namespace規約はdocs/architecture/invariants.mdの「タグnamespace」節を参照。
@@ -112,7 +113,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 **返り値**: `{guarantee, routing, topics, budget, truncated, materials_truncated}`。`guarantee`は`enumerated`（routing成立・全件列挙完了）/ `routing_miss`（近傍topicなし）/ `routing_unavailable`（embeddingサーバー停止）のいずれか。`routing.mode`は`vector`（embedding routingで解決）/ `explicit`（topic_ids指定でrouting skip）/ `unavailable`（embeddingサーバー停止でrouting不能）。`routing.candidates`は各`{topic_id_raw, title, distance, selected}`（topic_ids指定時はdistanceなし。存在しないtopic_idを指定した場合は`{topic_id_raw, error: "not_found"}`）。`topics[].decisions`各要素は`detail="full"`（本文展開）または`detail="index"`（id/title等のみ、`get_by_ids`で本文追補可）。`detail="full"`のdecisionには`archived_tags`（{tag, archived_reason}の配列、該当なしでも空配列で常に付く）が付く。`detail="index"`のdecisionはtags自体を持たないためarchived_tagsも付かない。`budget`は本文予算（`budget_chars`）の配分結果（`limit/used/full/index_only`）に加え、レスポンス全体の実測文字数が実サイズ上限（既定32000字、`CALM_PRECEDENT_RESPONSE_CHARS_MAX`）を超えた場合の追加降格結果を`response_chars`（`{limit, measured, demoted}`）として持つ。full itemは配分順の逆順で`detail="index"`へ`demoted`件数分降格され、それでも超過するときは`topics[].materials`が`{type, id_raw, title}`のみへ縮退し`materials_truncated=true`になる。`response_chars`は`guarantee=enumerated`かつ対象decisionが1件以上のときのみ付与され、`routing_miss`/`routing_unavailable`時や対象topicのdecisionが0件のときは`budget`に`response_chars`キー自体が無い（この場合の状態は`guarantee`が既に開示している）。
 `topics[].decisions`の`material_ids`/`linked_decision_ids`はdecision↔material間の関連付けを表す。
-**動作**: `search`がランクtop-Nの確率的発見であるのに対し、本ツールは選ばれたtopicの非retract decisionを全件（最低でも索引粒度で）応答に含めることを保証する。read-only（statusを更新する副作用なし）。
+**動作**: `search`がランクtop-Nの確率的発見であるのに対し、本ツールは選ばれたtopicの非retract decisionを全件（最低でも索引粒度で）応答に含めることを保証する。ただし題か本文が`[議論中]`で始まるdecision（未決の論点をdecisionとして残していた旧運用の行。今は`add_decisions`が受け付けない）は判例ではないので含めず、`decisions_total`にも数えない。read-only（statusを更新する副作用なし）。
 **関連**: 設計・裁定の前に近傍topicの判例を網羅確認したい場面で`get_decisions`/`check_in`のChoose節から参照される。
 
 ### 2.34 audit_workflow

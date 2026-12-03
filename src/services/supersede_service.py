@@ -2,8 +2,29 @@
 
 decision_supersedes(source_id, target_id): source が target を supersede する。
 source が新しい / target が古い。多対多。
+
+decision が「いまも有効か」を決める判定（未決の印・生きた置き換え）もここに集める。
 """
 import sqlite3
+
+# 未決の論点を decision として残していた旧運用の印。新しくは作らせず（add_decisions が拒否）、
+# 既存のものは判例の配信から外す。未決は goal の人の条件に置く。
+OPEN_QUESTION_PREFIX = "[議論中]"
+
+
+def is_open_question_decision(title: str | None, decision: str | None) -> bool:
+    """題か本文が未決の印（OPEN_QUESTION_PREFIX）で始まるかを返す。"""
+    return (title or "").startswith(OPEN_QUESTION_PREFIX) or (decision or "").startswith(
+        OPEN_QUESTION_PREFIX
+    )
+
+
+def open_question_decision_sql(alias: str) -> str:
+    """is_open_question_decision と同じ判定の SQL 式（alias は decisions の別名）。"""
+    return (
+        f"(COALESCE({alias}.title, '') LIKE '{OPEN_QUESTION_PREFIX}%'"
+        f" OR COALESCE({alias}.decision, '') LIKE '{OPEN_QUESTION_PREFIX}%')"
+    )
 
 
 def _bfs_related(

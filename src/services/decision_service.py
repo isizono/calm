@@ -32,8 +32,10 @@ from src.services.precedent_pure import (
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.relation_service import _add_relation_with_conn
 from src.services.supersede_service import (
+    OPEN_QUESTION_PREFIX,
     compute_destabilization_info_batch,
     compute_supersede_info_batch,
+    is_open_question_decision,
 )
 from src.services.tag_service import (
     _append_tag_notes_with_conn,
@@ -96,6 +98,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               人間の抽象方向性判断であることを明示するタグ（付けた場合はtitle必須）。intent:design を
               含む場合はreasonに「隣接確認:」節（実行時／関連既決との整合の2軸）の記入を推奨する
               （無くてもエラーにはならないsoft validation、warningがcreated要素に付く）
+            題か本文が「[議論中]」で始まるitemはエラー（未決はgoalの人の条件に置く）
             - resolves (list[int], optional): このdecisionが答えになるgoal条件のid。同じitemの中で
               state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がopenのaskなら
               そのaskもansweredにする。条件が無い・openでない・activity/decision/log/materialに
@@ -166,6 +169,15 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 title_err = validate_title(title)
                 if title_err:
                     raise ValueError(title_err["error"]["message"])
+
+                # 未決の論点を decision として残す旧運用は受け付けない（判例として配られてしまう）
+                if is_open_question_decision(title, decision):
+                    raise ValueError(
+                        f"decisions starting with '{OPEN_QUESTION_PREFIX}' are not accepted: "
+                        "an undecided point is not a decision. Put it on the activity's goal "
+                        "as a condition with actor='human' (set_goal / update_goal), and record "
+                        "the decision once it is agreed"
+                    )
 
                 # タグのバリデーション（tagsが指定された場合のみ）
                 parsed_tags: list[tuple[str, str]] | None = None

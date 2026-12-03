@@ -31,6 +31,7 @@ from src.services import ask_service, wait_evidence_service
 from src.services.condition_resolution import VALID_CHECKED_BY
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
+from src.services.supersede_service import is_open_question_decision
 
 HANDLE_MAX_LEN = 40
 _HANDLE_RE = re.compile(r"^[a-z0-9-]+$")
@@ -89,11 +90,10 @@ def _bound_exists(conn: sqlite3.Connection, bound_type: str, bound_id: int) -> b
 def _is_open_question_decision(row: sqlite3.Row) -> bool:
     """decisionの本文かtitleが「[議論中]」で始まるかを判定する。
 
-    未決横断の一覧・完了確認の読み出しでもこの判定を再利用する（別実装を作らない）。
+    判定の正本は supersede_service.is_open_question_decision（add_decisions の拒否・
+    判例の配信の除外と同じ判定）。新しくは作れないので、既存の行だけが当たる。
     """
-    title = row["title"] or ""
-    decision_text = row["decision"] or ""
-    return title.startswith("[議論中]") or decision_text.startswith("[議論中]")
+    return is_open_question_decision(row["title"], row["decision"])
 
 
 def _decision_is_done(conn: sqlite3.Connection, decision_id: int) -> bool:

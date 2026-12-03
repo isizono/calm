@@ -18,6 +18,7 @@ from src.services.activity_service import add_activity, update_activity
 from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
 from src.services.topic_service import add_topic
+from tests.helpers import insert_legacy_open_question_decision
 
 
 def _activity(title: str = "a1") -> int:
@@ -31,6 +32,8 @@ def _decision(title: str = "決定", topic_id: int | None = None) -> int:
         topic_id = add_topic(title=f"topic-{title}-{time.time()}", description="d", tags=["domain:test"])[
             "topic_id"
         ]
+    if title.startswith("[議論中]"):
+        return insert_legacy_open_question_decision(title, topic_id)
     result = add_decisions(
         [{"topic_id": topic_id, "decision": title, "reason": "理由", "tags": ["domain:test"]}]
     )

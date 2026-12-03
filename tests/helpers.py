@@ -185,6 +185,28 @@ def add_decision(
     return result["created"][0]
 
 
+def insert_legacy_open_question_decision(decision: str, topic_id: int) -> int:
+    """「[議論中]」で始まる decision を、旧運用で書かれた既存データとして直接作る。
+
+    add_decisions はこの印の decision を受け付けないので、既存の行に対する読み手の
+    振る舞いを確かめるテストはこれで作る。
+    """
+    from src.services.relation_service import _add_relation_with_conn
+
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "INSERT INTO decisions (decision, reason) VALUES (?, ?)", (decision, "理由")
+        )
+        decision_id = cursor.lastrowid
+        assert decision_id is not None
+        _add_relation_with_conn(conn, "decision", decision_id, [{"type": "topic", "ids": [topic_id]}])
+        conn.commit()
+        return decision_id
+    finally:
+        conn.close()
+
+
 def assert_no_write_errors(result: dict) -> None:
     """一括書き込みAPI(add_logs/add_decisions等)の戻り値にエラーが無いことを検証する。
 

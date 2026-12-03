@@ -385,7 +385,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
 
     items: 決定事項の配列。各要素は
         - topic_id (int, 必須)
-        - decision (str, 必須): 決定内容
+        - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
           docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
