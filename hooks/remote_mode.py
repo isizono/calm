@@ -8,7 +8,9 @@ activity の番号でローカルの無関係な行を書き換えたり（生�
 
 hook をサーバー経由にするまでの当座の手当てとして、リモート接続のときは
 DBを読み書きする処理を飛ばす。判定は launcher と同じ環境変数を見る（hook と
-launcher は同じセッションの環境を受け継ぐ）。
+launcher は同じセッションの環境を受け継ぐ）。そのため CALM_URL は Claude Code
+（Codex）を起動するシェルの環境に置く必要がある。MCPサーバー個別の env にだけ
+書いた構成では hook から見えず、この判定は効かない。
 """
 from __future__ import annotations
 
