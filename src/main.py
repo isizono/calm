@@ -1,5 +1,6 @@
 """MCPサーバーのメインエントリーポイント"""
 import contextlib
+import dataclasses
 import logging
 import os
 import random
@@ -980,7 +981,13 @@ def add_activity(
             # check_inツールと同じ最終化（flavor適用+全体予算）を通す。旧実装は
             # ここが未適用のままで、pin合計の大きいタグでactivityを作ると
             # 予算超過の応答がそのまま返っていた。
-            result["check_in_result"] = _finalize_checkin_result(result["check_in_result"], "internal")
+            # 外側のキー（activity_id等）も応答全体の上限に入るので、その分を空けて測る。
+            outer = {k: v for k, v in result.items() if k != "check_in_result"}
+            outer["check_in_result"] = {}
+            result["check_in_result"] = _finalize_checkin_result(
+                result["check_in_result"], "internal",
+                reserve_chars=response_budget.measure_chars(outer),
+            )
     return result
 
 
@@ -1429,17 +1436,23 @@ def check_in(
     return _finalize_checkin_result(result, flavor)
 
 
-def _finalize_checkin_result(result: dict, flavor: citation_renderer.Flavor) -> dict:
+def _finalize_checkin_result(
+    result: dict, flavor: citation_renderer.Flavor, reserve_chars: int = 0,
+) -> dict:
     """check_in結果の最終化: flavor適用の直後に全体予算を適用する（共通の最終処理）。
 
     check_inツールとadd_activity(check_in=True)の両方から呼ぶ。flavor適用は
     字数を変えるため、必ずその後で予算を測る。raw指定時はflavorを適用しないが
-    予算は必ず適用する。
+    予算は必ず適用する。reserve_charsは、呼び出し側がこの結果の外側に付ける
+    キーの字数（応答全体の上限から追加で空けておく分）。
     """
     if "error" not in result:
         if flavor != "raw":
             _apply_flavor_to_check_in_result(result, flavor)
-        result = response_budget.apply_budget(result, TIER_FORM_BUDGET_POLICY)
+        policy = TIER_FORM_BUDGET_POLICY
+        if reserve_chars:
+            policy = dataclasses.replace(policy, reserve_chars=policy.reserve_chars + reserve_chars)
+        result = response_budget.apply_budget(result, policy)
     return result
 
 

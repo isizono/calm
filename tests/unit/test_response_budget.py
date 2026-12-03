@@ -479,3 +479,51 @@ class TestNonDefaultActivityPath:
         out = rb.apply_budget(response, policy)
         assert "hard_max" not in out.get("truncated", {})
         assert len(out["anchor"]["activity"]["description"]) == 40000
+
+
+class TestHardMaxCountsTruncated:
+    """ハード上限は、truncatedを付けた後の応答全体で見る。"""
+
+    def _pinned_policy(self):
+        return rb.PinnedPolicy(
+            path="pinned", max_items=10,
+            content_field={"materials": "content"},
+            pointer=lambda r, child_key, item_id: [{"tool": "get_material", "args": {"material_id": item_id}}],
+        )
+
+    def _pointer_heavy(self, response):
+        # 削った枠のポインタが長い（topicが多い）状況を模す
+        return [{"tool": "get_logs", "args": {"entity_type": "topic", "entity_id": i}} for i in range(40)]
+
+    def test_whole_response_including_truncated_is_within_hard_max(self):
+        response = {
+            "pinned": {"materials": [{"id_raw": i, "title": "m", "content": "y" * 4000} for i in range(3)]},
+            "list_a": ["z" * 50] * 20,
+            "activity": {"description": "d" * 300},
+        }
+        policy = _policy(
+            budget_chars=200, hard_max_chars=8000, pinned=self._pinned_policy(),
+            cut_steps=(rb.CutStep(path="list_a", mode="tail_list", pointer=self._pointer_heavy),),
+        )
+        out = rb.apply_budget(response, policy)
+        assert rb.measure_chars(out["truncated"]) > 1000, "前提が崩れている: truncatedが小さい"
+        assert rb.measure_chars(out) <= 8000
+
+    def test_reserve_chars_is_left_free(self):
+        response = {
+            "pinned": {"materials": [{"id_raw": i, "title": "m", "content": "y" * 4000} for i in range(3)]},
+            "activity": {"description": "d" * 300},
+        }
+        policy = _policy(budget_chars=100_000, hard_max_chars=10_000, reserve_chars=3000, pinned=self._pinned_policy())
+        out = rb.apply_budget(response, policy)
+        assert rb.measure_chars(out) <= 7000
+        assert any(c.get("hard_max") for c in out["truncated"]["cuts"])
+
+    def test_falsification_no_reserve_keeps_more(self):
+        response = {
+            "pinned": {"materials": [{"id_raw": i, "title": "m", "content": "y" * 4000} for i in range(3)]},
+            "activity": {"description": "d" * 300},
+        }
+        policy = _policy(budget_chars=100_000, hard_max_chars=10_000, pinned=self._pinned_policy())
+        out = rb.apply_budget(response, policy)
+        assert 7000 < rb.measure_chars(out) <= 10_000

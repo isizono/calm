@@ -593,12 +593,17 @@ def _activity_id(response: dict) -> int | None:
     return activity.get("id_raw") if isinstance(activity, dict) else None
 
 
+# 削った枠のポインタに並べるtopicの上限。topicが多いとポインタだけで数千字になり、
+# 応答全体の上限を食うため先頭から絞る（残りのtopicはcontext.topicsにある）。
+_POINTER_TOPICS_MAX = 5
+
+
 def _first_topic_pointer(tool: str):
-    """context.topicsの各topicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
+    """context.topicsの先頭のtopicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
     def _pointer(response: dict) -> list[dict]:
         return [
             {"tool": tool, "args": {"entity_type": "topic", "entity_id": tid}}
-            for tid in _topic_ids(response)
+            for tid in _topic_ids(response)[:_POINTER_TOPICS_MAX]
         ]
     return _pointer
 
@@ -615,6 +620,11 @@ def _materials_pointer(response: dict) -> list[dict]:
 
 def _activity_description_pointer(response: dict) -> list[dict]:
     return [{"tool": "get_by_ids", "args": {"items": [{"type": "activity", "id": _activity_id(response)}]}}]
+
+
+# 予算を当てた後に応答へ足されるもの（destination_middlewareの宛先候補の行と
+# structured_contentの両方）のために、ハード上限から空けておく字数。
+CHECKIN_POST_BUDGET_RESERVE_CHARS = 2000
 
 
 # env.subjects の天井。対象と事実は件数・値の長さを切って出すが、それでも長い値が
@@ -681,7 +691,9 @@ def _fold_tag_notes(response: dict) -> None:
 # controlの天井は超えたことを旗で知らせるだけで畳まない。anchor.pinnedも全体予算に
 # 数えず、本文ごと出す件数の上限だけを持つ（字数では縮めない）。応答全体が
 # CHECKIN_HARD_MAX_CHARSを超えたときだけ、pinnedの大きい要素の先頭を残して切り、
-# それでも超えればanchor.activity.descriptionを切る。
+# それでも超えればanchor.activity.descriptionを切る。この上限はtruncatedを付けた後の
+# 応答全体で見て、予算の後に足されるもの（宛先候補のmiddleware等）の分として
+# CHECKIN_POST_BUDGET_RESERVE_CHARSを空けておく。
 TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     budget_chars=CHECKIN_BUDGET_CHARS,
     hard_max_chars=CHECKIN_HARD_MAX_CHARS,
@@ -720,4 +732,5 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
         CutStep(path="context.latest_log", mode="stub_dict", coverage_key="logs", pointer=_first_topic_pointer("get_logs")),
     ),
     hard_max_pointer=_activity_description_pointer,
+    reserve_chars=CHECKIN_POST_BUDGET_RESERVE_CHARS,
 )

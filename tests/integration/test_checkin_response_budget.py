@@ -11,10 +11,14 @@ from src.main import check_in as tool_check_in
 from src.main import get_material as tool_get_material
 from src.services.activity_service import add_activity
 from src.services.checkin_queries import checkin_scope
-from src.services.checkin_tier_service import CHECKIN_BUDGET_CHARS
+from src.services.checkin_tier_service import (
+    CHECKIN_BUDGET_CHARS,
+    TIER_FORM_BUDGET_POLICY,
+)
 from src.services.material_service import add_material
 from src.services.pin_service import add_pin
 from src.services.relation_service import add_relation
+from src.services.response_budget import measure_chars
 from src.services.topic_service import add_topic
 from tests.helpers import add_log
 
@@ -276,6 +280,21 @@ class TestAddActivityFinalization:
         assert "truncated" in check_in_result
         item = check_in_result["anchor"]["pinned"]["materials"][0]
         assert len(item["content"]) < len(big_content)
+
+    def test_whole_add_activity_response_stays_within_hard_max(self, temp_db):
+        """外側のキー（activity_id等）を含めた応答全体が、宛先候補の分を空けた
+        ハード上限に収まる。"""
+        mats = [
+            add_material(title=f"big{i}", content="x" * 40_000, tags=DEFAULT_TAGS, source="t")["material_id"]
+            for i in range(3)
+        ]
+        result = tool_add_activity(
+            title="New Activity Big Pins", description="d", tags=DEFAULT_TAGS,
+            pins=[{"type": "material", "ref": m} for m in mats],
+        )
+        limit = TIER_FORM_BUDGET_POLICY.hard_max_chars - TIER_FORM_BUDGET_POLICY.reserve_chars
+        assert "truncated" in result["check_in_result"]
+        assert measure_chars(result) <= limit
 
     def test_falsification_check_in_false_skips_finalization(self, temp_db):
         """check_in=Falseの経路はcheck_in_result自体を持たない

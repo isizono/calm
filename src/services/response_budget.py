@@ -129,6 +129,10 @@ class BudgetPolicy:
     protected_pathsに載っているパスが将来のcut_steps追加でうっかり削られる、
     という事故をこの検証で防ぐ）。
 
+    reserve_chars: 予算を当てた後で応答に足されるもの（middlewareが同梱する宛先候補、
+        呼び出し側が外側に付けるキー等）のために、hard_max_charsから空けておく字数。
+        truncatedを付けた後の応答全体を hard_max_chars − reserve_chars 以内に収める。
+
     coverage_path・activity_pathはそれぞれcoverage dict・activity dictの
     置き場をドット区切りで指定する（フラットな形はどちらもトップレベルの
     キー名なのでデフォルトのままでよい）。
@@ -140,6 +144,7 @@ class BudgetPolicy:
     pinned: PinnedPolicy | None
     cut_steps: tuple[CutStep, ...]
     hard_max_pointer: Callable[[dict], list[dict]] | None = None
+    reserve_chars: int = 0
     coverage_path: str = "coverage"
     activity_path: str = "activity"
 
@@ -242,6 +247,8 @@ def _apply_cut_step(
 # hard_max超過時にpinnedを縮めるときの余裕（JSONの区切り・スタブ・枠をまたぐ要素の
 # 本文以外の欄の分）。
 _PINNED_HARD_MAX_MARGIN_CHARS = 1000
+# 縮めた結果を測り直して、まだ超えていたら枠を狭めてやり直す回数の上限。
+_PINNED_HARD_MAX_PASSES = 4
 
 
 def _pinned_stub(response: dict, pinned_policy: PinnedPolicy, child_key: str, item: dict) -> dict:
@@ -335,15 +342,17 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
     return {"section": pinned_policy.path, "kept": kept_count, "cut": len(flat) - kept_count}
 
 
-def _apply_hard_max(response: dict, policy: BudgetPolicy) -> bool:
-    """ハード上限超過時の最後の手段: activity.descriptionの先頭を残して切る。"""
+def _apply_hard_max(response: dict, policy: BudgetPolicy, overflow: int) -> bool:
+    """ハード上限超過時の最後の手段: activity.descriptionの先頭を残して切る。
+
+    overflowは、truncatedを付けた後の応答全体が上限を超えている字数。
+    """
     activity = get_path(response, policy.activity_path)
     if not isinstance(activity, dict):
         return False
     desc = activity.get("description")
     if not isinstance(desc, str) or not desc:
         return False
-    overflow = measure_chars(response) - policy.hard_max_chars
     keep = max(len(desc) - overflow - 200, 200)
     if keep >= len(desc):
         return False
@@ -354,6 +363,31 @@ def _apply_hard_max(response: dict, policy: BudgetPolicy) -> bool:
     return True
 
 
+def _build_truncated(
+    policy: BudgetPolicy,
+    before: int,
+    after: int,
+    control_flags: dict[str, bool],
+    cuts: list[dict],
+    hard_over: bool,
+) -> dict[str, Any] | None:
+    """truncatedキーの中身を組み立てる。どの手順も働いていなければNone。"""
+    if before <= policy.budget_chars and not control_flags and not cuts and not hard_over:
+        return None
+    truncated: dict[str, Any] = {
+        "budget": policy.budget_chars,
+        "before": before,
+        "after": after,
+        "over_budget": after > policy.budget_chars,
+        **control_flags,
+    }
+    if cuts:
+        truncated["cuts"] = cuts
+    if hard_over:
+        truncated["hard_max"] = True
+    return truncated
+
+
 def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
     """policyに従いresponseを予算内へ切り詰める（non-mutating、新しいdictを返す）。
 
@@ -362,8 +396,11 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
     2. capped_sectionsを天井で畳む（全体予算には数えない）。
     3. 総字数（capped_sectionsとpinnedを除く）がbudget_charsを超えていれば、
        cut_stepsの順に削る。
-    4. 応答全体がhard_max_charsを超えていれば、pinnedを大きい要素から先頭を残して
-       切り、それでも超えていればactivity.descriptionを切る（最後の防波堤）。
+    4. truncatedを付けた後の応答全体が hard_max_chars − reserve_chars を超えていれば、
+       pinnedを小さい要素から丸ごと残す形で縮め（枠をまたぐ要素は先頭を残して切る）、
+       それでも超えていればcut_stepsを超過分だけ狭めた予算でもう一度回し、
+       なお超えていればactivity.descriptionを切る（最後の防波堤）。
+       この段で働いたcutには "hard_max": True が付く。
     どの手順も働かなければtruncatedキーは付けない。
     """
     if not isinstance(response, dict) or "error" in response:
@@ -400,41 +437,68 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
         if cut:
             cuts.append(cut)
 
-    after = total
+    limit = policy.hard_max_chars - policy.reserve_chars
     hard_over = False
-    overflow = measure_chars(response) - policy.hard_max_chars
-    if overflow > 0:
-        if policy.pinned is not None:
-            pinned = get_path(response, policy.pinned.path)
-            if isinstance(pinned, dict) and pinned:
-                # 残す要素の字数を足し合わせて枠と比べるので、JSONの区切りやスタブの
-                # 分だけ実際は枠を少し超える。その分の余裕を見ておく
-                slot = max(measure_chars(pinned) - overflow - _PINNED_HARD_MAX_MARGIN_CHARS, 0)
-                cut = _shrink_pinned(response, policy.pinned, slot)
+
+    def _final_overflow(extra_cuts: list[dict], hard: bool) -> int:
+        # truncatedを付けた後の応答全体で上限を測る。これから足すcutの記録・
+        # hard_maxの旗も見込みに入れる
+        truncated = _build_truncated(
+            policy, before, _total_chars(response, uncounted), control_flags,
+            cuts + extra_cuts, hard,
+        )
+        whole = response if truncated is None else {**response, "truncated": truncated}
+        return measure_chars(whole) - limit
+
+    overflow = _final_overflow([], False)
+    if overflow > 0 and policy.pinned is not None:
+        pinned = get_path(response, policy.pinned.path)
+        if isinstance(pinned, dict) and pinned:
+            original = copy.deepcopy(pinned)
+            # 縮めた後に足すcutの記録の分を見込んでから枠を決める。残す要素の字数を
+            # 足し合わせて枠と比べるので、JSONの区切り・スタブ・枠をまたぐ要素の
+            # 本文以外の欄の分だけ実際は枠を少し超える。測り直して超えていれば、
+            # 元のpinnedから枠を狭めてやり直す（縮めたものをさらに縮めると
+            # 件数の記録が狂うため）
+            placeholder = {"section": policy.pinned.path, "kept": 0, "cut": 0, "hard_max": True}
+            slot = measure_chars(pinned) - _final_overflow([placeholder], False) - _PINNED_HARD_MAX_MARGIN_CHARS
+            cut = None
+            for _ in range(_PINNED_HARD_MAX_PASSES):
+                pinned.clear()
+                pinned.update(copy.deepcopy(original))
+                cut = _shrink_pinned(response, policy.pinned, max(slot, 0))
                 if cut:
                     cut["hard_max"] = True
-                    cuts.append(cut)
-        if measure_chars(response) > policy.hard_max_chars:
-            hard_over = _apply_hard_max(response, policy)
-        # activity.descriptionはprotected（総字数に数える）なので、切った分だけ
-        # after/over_budgetも実際の最終サイズへ合わせ直す
-        after = _total_chars(response, uncounted)
-    over_budget = after > policy.budget_chars
+                over = _final_overflow([cut] if cut else [], False)
+                if over <= 0 or slot <= 0:
+                    break
+                slot -= over + _PINNED_HARD_MAX_MARGIN_CHARS
+            if cut:
+                cuts.append(cut)
+        overflow = _final_overflow([], False)
+    if overflow > 0:
+        # pinnedを縮めても収まらない（controlが大きい等）ときは、全体予算に数える枠を
+        # 超過分だけ狭めた予算でもう一度削る
+        total = _total_chars(response, uncounted)
+        narrowed = max(total - overflow - _PINNED_HARD_MAX_MARGIN_CHARS, 0)
+        for step in policy.cut_steps:
+            if total <= narrowed:
+                break
+            cut, total = _apply_cut_step(
+                response, step, narrowed, uncounted, total, policy.coverage_path
+            )
+            if cut:
+                cut["hard_max"] = True
+                cuts.append(cut)
+        overflow = _final_overflow([], False)
+    if overflow > 0:
+        hard_over = _apply_hard_max(response, policy, _final_overflow([], True))
+    # activity.descriptionはprotected（総字数に数える）なので、切った分だけ
+    # after/over_budgetも実際の最終サイズへ合わせ直す
+    after = _total_chars(response, uncounted)
 
-    if before <= policy.budget_chars and not control_flags and not cuts and not hard_over:
+    truncated = _build_truncated(policy, before, after, control_flags, cuts, hard_over)
+    if truncated is None:
         return response
-
-    truncated: dict[str, Any] = {
-        "budget": policy.budget_chars,
-        "before": before,
-        "after": after,
-        "over_budget": over_budget,
-        **control_flags,
-    }
-    if cuts:
-        truncated["cuts"] = cuts
-    if hard_over:
-        truncated["hard_max"] = True
-
     response["truncated"] = truncated
     return response
