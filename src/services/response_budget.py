@@ -400,7 +400,8 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
        pinnedを小さい要素から丸ごと残す形で縮め（枠をまたぐ要素は先頭を残して切る）、
        それでも超えていればcut_stepsを超過分だけ狭めた予算でもう一度回し、
        なお超えていればactivity.descriptionを切る（最後の防波堤）。
-       この段で働いたcutには "hard_max": True が付く。
+       この段で働いたcutには "hard_max": True が付く。それでも上限を超えていれば
+       truncated.hard_max_unmet を立てる。
     どの手順も働かなければtruncatedキーは付けない。
     """
     if not isinstance(response, dict) or "error" in response:
@@ -498,6 +499,14 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
     after = _total_chars(response, uncounted)
 
     truncated = _build_truncated(policy, before, after, control_flags, cuts, hard_over)
+    if _final_overflow([], hard_over) > 0:
+        # 縮める手段を使い切っても上限を超えている。黙って返さず旗で知らせる
+        if truncated is None:
+            truncated = {
+                "budget": policy.budget_chars, "before": before, "after": after,
+                "over_budget": after > policy.budget_chars,
+            }
+        truncated["hard_max_unmet"] = True
     if truncated is None:
         return response
     response["truncated"] = truncated

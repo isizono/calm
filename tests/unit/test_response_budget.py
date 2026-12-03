@@ -527,3 +527,20 @@ class TestHardMaxCountsTruncated:
         policy = _policy(budget_chars=100_000, hard_max_chars=10_000, pinned=self._pinned_policy())
         out = rb.apply_budget(response, policy)
         assert 7000 < rb.measure_chars(out) <= 10_000
+
+
+class TestHardMaxUnmet:
+    def test_flag_set_when_nothing_can_be_shrunk(self):
+        """pinnedもdescriptionも無く、削る枠も無いのに上限を超えるときは旗を立てる。"""
+        response = {"kept": "k" * 2000}
+        policy = _policy(budget_chars=100_000, hard_max_chars=1000)
+        out = rb.apply_budget(response, policy)
+        assert out["truncated"]["hard_max_unmet"] is True
+        assert out["kept"] == response["kept"]
+
+    def test_falsification_flag_absent_when_within_hard_max(self):
+        response = {"activity": {"description": "d" * 40000}, "list_a": []}
+        policy = _policy(budget_chars=100, hard_max_chars=1000)
+        out = rb.apply_budget(response, policy)
+        assert out["truncated"]["hard_max"] is True
+        assert "hard_max_unmet" not in out["truncated"]
