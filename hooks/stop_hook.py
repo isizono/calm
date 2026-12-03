@@ -6,7 +6,7 @@
 3. transcript差分読み → イベント抽出 → events.jsonl追記
 4. events.jsonl全読み
 5. Skill Span判定 → Span中なら即approve（安全弁: MAX_SKILL_SPAN_TURNS）
-6. check-in判定（e:toolでcheck_in/add_activityが1件でもあるか、猶予あり）
+6. check-in判定（e:toolでcheck_in/add_activityが1件でもあるか。猶予ターン以降で未発火なら1回block）
 7. nudge判定 + 状態更新 → approve
 """
 import os
@@ -35,10 +35,10 @@ from hooks.signal_capture import try_capture_signal
 from src.harness import Harness, select_harness
 
 _BLOCK_LIMIT = 1
-# ユーザー発言がちょうどこのturn数に達した瞬間にcheck-in強制blockを1回発火する
-# (one-shot等値判定、下記143行目参照)。2だと「hi」→「continue」のような2発言で
-# 終わる軽量セッションが境界値そのものに一致してしまいほぼ確実にblockされていた。
-# 3に引き上げることで2発言以内のセッションはblockを経験しない。
+# ユーザー発言がこのturn数以上になってもcheck-inが無ければcheck-in強制blockを
+# 1セッション1回だけ発火する(発火済みはHookStateの永続フラグで判定)。2だと
+# 「hi」→「continue」のような2発言で終わる軽量セッションがほぼ確実にblockされて
+# いた。3に引き上げることで2発言以内のセッションはblockを経験しない。
 _CHECKIN_DEFER_TURNS = 3
 _MAX_SKILL_SPAN_TURNS = 20
 _NUDGE_INTERVAL = 2
@@ -137,8 +137,12 @@ def main() -> None:
             _update_checked_in_activity(state, all_events, transcript_path, harness)
 
         if not has_checkin:
-            if current_turn == _CHECKIN_DEFER_TURNS:
-                # one-shot block: 正確にdefer turnで1回だけblock
+            if current_turn >= _CHECKIN_DEFER_TURNS and not state.get_checkin_block_fired():
+                # one-shot block: defer turn以降で未発火なら1回だけblockする。
+                # 等値判定だと、1回のStopの間にturnが飛んだとき(人の発話以外の
+                # userエントリ、resumeでの読み直し、defer turnがskill span中だった)
+                # に二度と発火しない
+                state.set_checkin_block_fired()
                 state.increment_block_count()
                 harness.emit_block(
                     "アクティビティにcheck-inしてください。"

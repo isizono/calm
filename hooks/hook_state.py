@@ -108,6 +108,20 @@ class HookState:
     def set_recording_obligation_fired(self) -> None:
         self._write(self._path("recording_obligation_fired"), "1")
 
+    # --- checkin_block_fired ---
+    #
+    # check-in強制block(猶予ターンを過ぎてもcheck_in/add_activityが無いときのblock)
+    # の発火済みフラグ。猶予ターン「ちょうど」で判定すると、1回のStopの間に
+    # 人の発話以外のuserエントリが入ってターン数が飛んだときや、resumeで
+    # transcriptを先頭から読み直したときに一度も発火しない。「猶予ターン以降で
+    # 未発火」で判定し、1セッション1回をこのフラグで保証する。
+
+    def get_checkin_block_fired(self) -> bool:
+        return self._path("checkin_block_fired").exists()
+
+    def set_checkin_block_fired(self) -> None:
+        self._write(self._path("checkin_block_fired"), "1")
+
     # --- current_turn ---
 
     def get_current_turn(self) -> int:
