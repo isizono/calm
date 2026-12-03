@@ -27,6 +27,7 @@ if str(_project_root) not in sys.path:
 
 from hooks.hook_state import HookState
 from hooks.readable_id_format import format_readable_id
+from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src import config
 from src.db import get_connection, get_db_path
@@ -284,7 +285,8 @@ def _classify_children(
 
 _DETERMINISTIC_RENDER_NOTICE = (
     "この一覧は CALM hook が決定論的に組み立てた表示用 markdown です。"
-    "再フォーマットや優先順の再評価をせず、必要時はそのまま提示してください。"
+    "再フォーマットや優先順の再評価をせず、並び・階層・状態記号を保ったまま使ってください。"
+    "ユーザーに示すときは行頭の#NNNを外し、タイトルだけを示してください。"
 )
 
 
@@ -1211,6 +1213,13 @@ _SECTIONS: list[Section] = [
     Section("transcript_path", _build_transcript_path_section, config.INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS, priority=60),
 ]
 
+# リモート接続（CALM_URL）のときに組み立てるセクション。DBを使わないものだけ。
+_REMOTE_SECTIONS: list[Section] = [s for s in _SECTIONS if s.name == "transcript_path"]
+_REMOTE_NOTICE = (
+    "CALMにリモート接続しているため、起動時の作業・askの一覧は出していない。"
+    "get_overviewとcheck_inで取得する。\n"
+)
+
 
 def _build_session_context(
     session_id: str | None = None, source: str | None = None, transcript_path: str | None = None
@@ -1228,6 +1237,11 @@ def _build_session_context(
     各セクションの組み立て・予算管理はinjection_compositor.composeへ委譲する
     （セクション単位try/except・宣言予算超過時の縮退はcompose側の責務）。
     """
+    if is_remote_connection():
+        # リモート接続ではローカルDBを開かない（作業一覧・ask・自動クローズ・
+        # スナップショット等はどれもローカルDBの中身で、リモートの記録ではない）。
+        # DBを使わないセクションだけを組み立てる。
+        return _REMOTE_NOTICE + compose(None, session_id, source, transcript_path, _REMOTE_SECTIONS)
     conn = get_connection()
     try:
         return compose(conn, session_id, source, transcript_path, _SECTIONS)

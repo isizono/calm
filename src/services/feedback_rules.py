@@ -66,7 +66,7 @@ def maintenance_hint(delivered_n: int, pending_stumbles: int) -> str:
     if pending_stumbles >= PROMOTE_AT:
         lines.append(
             f"  未処理の躓き{pending_stumbles}件: "
-            "条件修正・block化・rules/habits格上げ(要承認)を検討し、結果をnoteに残す"
+            "条件修正・block化・rules/habits格上げを検討し、結果をnoteに残す(blockを外す・弱める変更だけは人に聞く)"
         )
     return "\n".join(lines)
 

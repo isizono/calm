@@ -5,8 +5,11 @@ MCPクライアント側で2,048字を超えると切り詰められる実態が
 
 tests/unit/test_tool_docstring_budget.pyと同じ設計思想で、安全マージン
 1,900字も別テストで追跡する。
+
+上限がかかるのはクライアントに届く指示文の全体（build_instructions()の戻り値）。
+RULESの後ろに節を足す場合も、足した後の全体を測る。
 """
-from src.main import RULES
+from src.main import RULES, build_instructions
 
 RULES_HARD_LIMIT = 2048
 RULES_SAFE_BUDGET = 1900
@@ -16,6 +19,14 @@ def test_rules_within_budget():
     """RULES全文がハードリミット2,048字以内である"""
     assert len(RULES) <= RULES_HARD_LIMIT, (
         f"RULESが{RULES_HARD_LIMIT}字を超えている（実測{len(RULES)}字）"
+    )
+
+
+def test_delivered_instructions_within_budget():
+    """配る指示文の全体（RULESに足した節も含む）がハードリミット2,048字以内である"""
+    instructions = build_instructions()
+    assert len(instructions) <= RULES_HARD_LIMIT, (
+        f"MCP指示文が{RULES_HARD_LIMIT}字を超えている（実測{len(instructions)}字）"
     )
 
 

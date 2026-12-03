@@ -298,3 +298,72 @@ class TestAnchorProtectedAndHardMax:
 
         assert out["truncated"].get("cuts"), "前提が崩れている: 削る手順が一度も走っていない"
         assert out["env"]["hints"] == ["recomposeをおすすめします"]
+
+
+class TestWholeResponseStaysUnderHardMax:
+    """truncated（cutごとのnextポインタを含む）を付けた後の応答全体が、ハード上限から
+    予算後に足されるものの分を空けた字数に収まる。pinを予算の外に出したので、
+    大きなpinでハード上限の手前まで埋まるのは普通の経路になる。"""
+
+    LIMIT = cts.TIER_FORM_BUDGET_POLICY.hard_max_chars - cts.TIER_FORM_BUDGET_POLICY.reserve_chars
+
+    def _with_pins(self, count: int, body_chars: int) -> dict:
+        response = _base_response()
+        response["anchor"]["pinned"] = {
+            "materials": [
+                {"id_raw": 100 + i, "title": f"資材{i}", "content": "m" * body_chars}
+                for i in range(count)
+            ],
+        }
+        return response
+
+    def _with_many_topics_and_logs(self, response: dict, topics: int) -> dict:
+        response["context"] = {
+            "topics": [{"id_raw": 1000 + i, "title": f"トピック{i:02d}の議題"} for i in range(topics)],
+            "decisions": _long_decisions(DECISIONS_FULL_LIMIT, 300),
+        }
+        response["catalog"] = {
+            "logs": [
+                {"id_raw": 5000 + i, "title": f"ログ{i:02d}の見出し" + "l" * 60, "topic_id_raw": 1000 + i % topics}
+                for i in range(30)
+            ],
+        }
+        return response
+
+    def test_ten_pins_of_five_thousand_chars(self):
+        response = self._with_pins(10, 5000)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_three_huge_pins_with_thirty_topics(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert out["truncated"]["cuts"], "前提が崩れている: 削る手順が働いていない"
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_huge_control_with_huge_pins(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        response["control"]["asks"] = {
+            "awaiting_answer": [
+                {"id_raw": i, "question": "問い" + "q" * 4000, "last_seen_at": "2026-01-01"}
+                for i in range(5)
+            ],
+            "awaiting_triage": [],
+        }
+        assert rb.measure_chars(response["control"]) > 20_000
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_topic_pointers_in_cuts_are_capped(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        logs_cut = next(c for c in out["truncated"]["cuts"] if c["section"] == "catalog.logs")
+        assert 0 < len(logs_cut["next"]) <= cts._POINTER_TOPICS_MAX
+
+    def test_falsification_without_reserve_and_final_check_would_exceed(self):
+        """truncatedを数えずに本文だけで測っていた頃の形（本文が上限ぎりぎり）だと、
+        truncatedを足した全体は上限を超える、という裏取り。"""
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        body = {k: v for k, v in out.items() if k != "truncated"}
+        assert rb.measure_chars(out) - rb.measure_chars(body) > 0

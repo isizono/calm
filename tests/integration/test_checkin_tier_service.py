@@ -1622,6 +1622,28 @@ class TestCheckInSessionLedger:
         assert "activity" in result["anchor"]
 
 
+    def test_subagent_check_in_does_not_overwrite_parent_ledger_row(self, activity_id, monkeypatch):
+        """サブエージェントのcheck_inは、親の台帳行の「持っている作業」を書き換えない。"""
+        parent_activity = add_activity(
+            title="親の作業", description="親が持っている作業", tags=DEFAULT_TAGS, check_in=False,
+        )["activity_id"]
+        session_ledger_service.register(
+            "bridge-1", id_kind="bridge", harness=None, host="h", mode="interactive",
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-1")
+        collect_and_assemble(parent_activity)
+
+        token = session_identity.set_current_agent_id("agent-xyz")
+        try:
+            result = collect_and_assemble(activity_id)
+        finally:
+            session_identity.reset_current_agent_id(token)
+
+        assert "error" not in result
+        assert result["env"]["session"] == {"registered": False, "reason": "subagent"}
+        assert self._fetch_session("bridge-1")["last_checkin_activity_id"] == parent_activity
+
+
 class TestCheckInGoalBlock:
     """checkin_tier_service.collect_and_assembleのgoalブロック配線の統合テスト。
 
@@ -2037,6 +2059,161 @@ class TestStatusTransition:
         assert result["anchor"]["activity"]["status"] == "in_progress"
         assert "asks" in result["control"]
         assert len(result["control"]["asks"]["awaiting_answer"]) == 1
+
+
+class TestFailedCheckInRestoresMarks:
+    """check_inが応答の組み立て中に例外で終わったら、先にコミットしたstatusの
+    遷移とheartbeatを元に戻す（呼び手に失敗を返すのに作業中のまま残さない）。"""
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id, closed_by "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, monkeypatch):
+        def boom(conn, activity_id):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", boom)
+
+    def test_pending_activity_stays_pending(self, activity_id, monkeypatch):
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_completed_activity_is_not_reopened(self, activity_id, monkeypatch):
+        update_activity(activity_id, status="completed", closed_by="claude")
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_in_progress_activity_keeps_previous_heartbeat(self, activity_id, monkeypatch):
+        collect_and_assemble(activity_id, session_id="sess-0")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE activities SET last_heartbeat_at = '2000-01-01 00:00:00' WHERE id = ?",
+                (activity_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert self._row(activity_id) == before
+
+    def test_heartbeat_written_by_another_writer_meanwhile_is_kept(self, activity_id, monkeypatch):
+        # check_inの書いた後・失敗の前に、別の書き手（Stop hookの鼓動など）が生存印を
+        # 打ったら、check_in前の値で上書きせずそちらを残す
+        def heartbeat_then_boom(conn, aid):
+            other = get_connection()
+            try:
+                other.execute(
+                    "UPDATE activities SET last_heartbeat_at = '2099-01-01 00:00:00', "
+                    "last_heartbeat_session_id = 'sess-other' WHERE id = ?",
+                    (aid,),
+                )
+                other.commit()
+            finally:
+                other.close()
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", heartbeat_then_boom)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        row = self._row(activity_id)
+        assert row["status"] == "in_progress"
+        assert row["last_heartbeat_at"] == "2099-01-01 00:00:00"
+        assert row["last_heartbeat_session_id"] == "sess-other"
+
+
+class TestFailedFinalizeRestoresMarks:
+    """組み立ての後の最終化（flavorの展開・全体予算）で例外が出ても、statusの遷移・
+    heartbeat・別名レジストリの行をcheck_in前へ戻し、台帳にも記録しない。"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_registry_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(session_registry_service.REGISTRY_PATH_ENV, str(tmp_path / "session_aliases.json"))
+
+    def _stub_world(self, monkeypatch):
+        info = {"cli_pid": 300, "cli_session_id": "cli-f", "name": "ws-f", "cwd": None, "cli_status": None}
+        monkeypatch.setattr(
+            session_identity, "resolve_cli_session", lambda bsid: info if bsid == "bridge-f" else None
+        )
+        monkeypatch.setattr(session_registry_service, "is_process_alive", lambda pid: pid == 300)
+        monkeypatch.setattr(
+            session_registry_service.cli_session, "read_cli_session", lambda pid: info if pid == 300 else None
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-f")
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, result):
+        raise RuntimeError("boom")
+
+    def test_finalize_failure_restores_marks_and_registry(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        recorded = []
+        monkeypatch.setattr(
+            session_ledger_service, "record_checkin", lambda *a, **k: recorded.append(a)
+        )
+        before = self._row(activity_id)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+        assert session_registry_service.list_sessions() == []
+        assert recorded == []
+
+    def test_previous_registry_row_is_put_back(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        other = add_activity(title="前の作業", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+        collect_and_assemble(other, session_id="bridge-f")
+        rows_before = session_registry_service.list_sessions()
+
+        collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert session_registry_service.list_sessions() == rows_before
+
+    def test_falsification_successful_finalize_keeps_the_new_row(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=lambda r: r)
+
+        assert "error" not in result
+        assert self._row(activity_id)["status"] == "in_progress"
+        assert [s["activity_id"] for s in session_registry_service.list_sessions()] == [activity_id]
 
 
 class TestSessionAlias:

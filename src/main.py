@@ -1,5 +1,6 @@
 """MCPサーバーのメインエントリーポイント"""
 import contextlib
+import dataclasses
 import logging
 import os
 import random
@@ -975,18 +976,25 @@ def add_activity(
         return err
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
+        check_in_finalize=_finalize_nested_checkin_result,
     )
-    if "error" not in result:
+    if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
         # _maybe_inject_tag_notesは不要（二重注入防止）
-        if not check_in:
-            _maybe_inject_tag_notes(result, tags)
-        elif "check_in_result" in result:
-            # check_inツールと同じ最終化（flavor適用+全体予算）を通す。旧実装は
-            # ここが未適用のままで、pin合計の大きいタグでactivityを作ると
-            # 予算超過の応答がそのまま返っていた。
-            result["check_in_result"] = _finalize_checkin_result(result["check_in_result"], "internal")
+        _maybe_inject_tag_notes(result, tags)
     return result
+
+
+def _finalize_nested_checkin_result(check_in_result: dict, outer: dict) -> dict:
+    """add_activity(check_in=True)のcheck_in_resultに、check_inツールと同じ最終化
+    （flavor適用+全体予算）を通す。外側のキー（activity_id等）も応答全体の上限に
+    入るので、その分を空けて測る。check_inの巻き戻しの範囲の中で呼ばれる。
+    """
+    wrapper = {k: v for k, v in outer.items() if k != "check_in_result"}
+    wrapper["check_in_result"] = {}
+    return _finalize_checkin_result(
+        check_in_result, "internal", reserve_chars=response_budget.measure_chars(wrapper),
+    )
 
 
 @mcp.tool()
@@ -1436,21 +1444,30 @@ def check_in(
     """
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()
-    result = _check_in(activity_id, session_id=session_id)
-    return _finalize_checkin_result(result, flavor)
+    # 最終化（flavor適用+全体予算）もcheck_inの巻き戻しの範囲に入れる
+    return _check_in(
+        activity_id, session_id=session_id,
+        finalize=lambda result: _finalize_checkin_result(result, flavor),
+    )
 
 
-def _finalize_checkin_result(result: dict, flavor: citation_renderer.Flavor) -> dict:
+def _finalize_checkin_result(
+    result: dict, flavor: citation_renderer.Flavor, reserve_chars: int = 0,
+) -> dict:
     """check_in結果の最終化: flavor適用の直後に全体予算を適用する（共通の最終処理）。
 
     check_inツールとadd_activity(check_in=True)の両方から呼ぶ。flavor適用は
     字数を変えるため、必ずその後で予算を測る。raw指定時はflavorを適用しないが
-    予算は必ず適用する。
+    予算は必ず適用する。reserve_charsは、呼び出し側がこの結果の外側に付ける
+    キーの字数（応答全体の上限から追加で空けておく分）。
     """
     if "error" not in result:
         if flavor != "raw":
             _apply_flavor_to_check_in_result(result, flavor)
-        result = response_budget.apply_budget(result, TIER_FORM_BUDGET_POLICY)
+        policy = TIER_FORM_BUDGET_POLICY
+        if reserve_chars:
+            policy = dataclasses.replace(policy, reserve_chars=policy.reserve_chars + reserve_chars)
+        result = response_budget.apply_budget(result, policy)
     return result
 
 
@@ -3051,6 +3068,11 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+
+    from src.config import removed_settings_in_use
+
+    for _name, _note in removed_settings_in_use():
+        logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     if args.transport == "http":
         from src.infra.lock_file import acquire, release

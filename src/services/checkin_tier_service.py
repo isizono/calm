@@ -17,12 +17,13 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 
 from src.config import (
     CHECKIN_BUDGET_CHARS,
     CHECKIN_CONTROL_CAP_CHARS,
     CHECKIN_HARD_MAX_CHARS,
-    CHECKIN_PINNED_SLOT_CHARS,
+    CHECKIN_PINNED_MAX_ITEMS,
     CHECKIN_TAG_NOTES_CAP_CHARS,
 )
 from src.db import get_connection, row_to_dict
@@ -343,6 +344,60 @@ def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str
         logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
 
 
+_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id")
+
+
+def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    """check_inが書き換える列（status・updated_at・heartbeat）の今の値を読む。
+
+    statusの遷移とheartbeatは応答の組み立てより先にコミットする（再オープンした
+    activityのブロックaskを拾うため）。組み立てが例外で終わったときに元へ戻す
+    ための控え。読めなければNone（戻さない）。
+    """
+    try:
+        row = conn.execute(
+            f"SELECT {', '.join(_CHECKIN_MARK_COLUMNS)} FROM activities WHERE id = ?",
+            (activity_id,),
+        ).fetchone()
+    except Exception:
+        logger.warning("Failed to read check-in marks of activity %d", activity_id, exc_info=True)
+        return None
+    return dict(row) if row is not None else None
+
+
+def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: dict, after: dict) -> None:
+    """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
+
+    呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
+    残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
+    前に読んだ値(before)へ書き戻す。戻すのは4列がcheck_inの書いた直後の値(after)の
+    ままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
+    そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
+    """
+    if before == after:
+        return
+    try:
+        conn.execute(
+            f"""
+            UPDATE activities
+            SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
+            WHERE id = ? AND {" AND ".join(f"{c} IS ?" for c in _CHECKIN_MARK_COLUMNS)}
+            """,
+            (
+                before["status"],
+                before["updated_at"],
+                before["last_heartbeat_at"],
+                before["last_heartbeat_session_id"],
+                activity_id,
+                *(after[c] for c in _CHECKIN_MARK_COLUMNS),
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.warning("Failed to restore check-in marks of activity %d", activity_id, exc_info=True)
+
+
 def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict:
     """goalブロックの組み立てを本体と別のtryで囲む。失敗しても他のキーは失わず、
 
@@ -365,23 +420,30 @@ def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: st
         return {"error": {"code": "DATABASE_ERROR", "message": "goal ブロックを組み立てられなかった"}}
 
 
-def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | None]:
+def _register_session(
+    activity_id: int, activity: dict,
+) -> tuple[dict, str | None, tuple[str, dict | None] | None]:
     """セッション別名レジストリを更新する。呼び出し元識別子を解決できない場合や
 
     予期せぬ例外が起きた場合もcheck_in本体は失敗させない。
 
-    Returns: (env.session block, bridge_id)
+    Returns: (env.session block, bridge_id, 書き換える前の行の控え)。サブエージェント
+        からの呼び出しではbridge_idをNoneにする（呼び出し側が台帳に親の作業として
+        書かないため）。控えは、check_inが後で失敗したときに行を戻すのに使う
     """
     bridge_id = None
     reg = None
+    snapshot = None
     try:
         from src.services import session_registry_service
 
         bridge_id = session_identity.get_caller_session_id()
         if session_identity.current_agent_id() is not None:
-            # サブエージェントは親の別名行を書き換えない（別名は親のセッションに紐づく）
-            return {"registered": False, "reason": "subagent"}, bridge_id
+            # サブエージェントは親の別名行も台帳の「持っている作業」も書き換えない
+            # （どちらも親のセッションに紐づく）。台帳へ書かせないためbridge_idを返さない
+            return {"registered": False, "reason": "subagent"}, None, None
         if bridge_id:
+            snapshot = session_registry_service.snapshot_checkin_entry(bridge_id)
             reg = session_registry_service.register_checkin(
                 bridge_session_id=bridge_id,
                 activity_id=activity_id,
@@ -393,11 +455,23 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
         reg = None
 
     if reg is None:
-        return {"registered": False, "reason": "cli_unresolved"}, bridge_id
+        return {"registered": False, "reason": "cli_unresolved"}, bridge_id, None
     return (
         {"name": reg["name"], "alias": reg["alias"], "alias_collision": reg["collided"]},
         bridge_id,
+        snapshot,
     )
+
+
+def _restore_session(activity_id: int, snapshot: tuple[str, dict | None]) -> None:
+    """check_inが失敗したとき、別名レジストリの行を書き換える前へ戻す。失敗しても
+    エラー応答は変えない。"""
+    try:
+        from src.services import session_registry_service
+
+        session_registry_service.restore_checkin_entry(snapshot, activity_id=activity_id)
+    except Exception:
+        logger.warning("Failed to restore session registry of activity %d", activity_id, exc_info=True)
 
 
 def _drop_empty(d: dict) -> dict:
@@ -405,13 +479,23 @@ def _drop_empty(d: dict) -> dict:
     return {k: v for k, v in d.items() if v not in (None, [], {})}
 
 
-def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dict:
+def collect_and_assemble(
+    activity_id: int,
+    session_id: str | None = None,
+    finalize: Callable[[dict], dict] | None = None,
+) -> dict:
     """アクティビティにcheck-inし、tier形（anchor/control/context/catalog/env）の
 
-    応答を組み立てる。全体予算の適用は行わない。
+    応答を組み立てる。全体予算の適用は行わない（finalizeに任せる）。
+
+    statusの遷移とheartbeatは組み立てより先にコミットする。組み立て・finalize
+    のどこかで例外が出たら、それらと別名レジストリの行をcheck_in前へ戻して
+    エラーを返す。台帳への記録はfinalizeが通った後に行う。
 
     Args:
         activity_id: アクティビティID
+        finalize: 組み立てた応答に最後に当てる処理（flavorの展開・全体予算）。
+            例外は他の失敗と同じく巻き戻してエラーにする
 
     Returns:
         tier形のcheck-in結果。中身が空の枠・キーは省く（anchor.activity・
@@ -422,15 +506,20 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
     if session_id is None:
         session_id = session_identity.get_caller_session_id()
     conn = get_connection()
+    marks_before: dict | None = None
+    marks_after: dict | None = None
+    registry_before: tuple[str, dict | None] | None = None
     try:
         static = _collect_static(conn, activity_id, session_id)
         if static is None:
             return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
 
         activity = static["activity"]
+        marks_before = _read_checkin_marks(conn, activity_id)
         _transition_status(activity_id, activity)
         if activity["status"] == "in_progress":
             _touch_heartbeat(conn, activity_id, session_id)
+        marks_after = _read_checkin_marks(conn, activity_id)
 
         immediate_hints = _get_immediate_hints(conn, activity_id)
         pending_asks = get_pending_asks_with_conn(conn, activity_id)
@@ -441,7 +530,7 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
             *ask_handover_service.get_recent_settled_asks(conn, activity_id, HANDOVER_ASKS_MAX)
         )
         goal_block = _build_goal_block(conn, activity_id, session_id)
-        session_block, bridge_id = _register_session(activity_id, activity)
+        session_block, bridge_id, registry_before = _register_session(activity_id, activity)
         flow_guide = _FLOW_GUIDE_COMPACT if _consume_first_call_flag(session_id) else None
 
         activity_block = {
@@ -506,6 +595,9 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
         conn.commit()
 
+        if finalize is not None:
+            result = finalize(result)
+
         try:
             session_ledger_service.record_checkin(bridge_id, activity_id)
         except Exception:
@@ -515,6 +607,10 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
     except Exception as e:
         conn.rollback()
+        if marks_before is not None and marks_after is not None:
+            _restore_checkin_marks(conn, activity_id, marks_before, marks_after)
+        if registry_before is not None:
+            _restore_session(activity_id, registry_before)
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
         conn.close()
@@ -537,12 +633,17 @@ def _activity_id(response: dict) -> int | None:
     return activity.get("id_raw") if isinstance(activity, dict) else None
 
 
+# 削った枠のポインタに並べるtopicの上限。topicが多いとポインタだけで数千字になり、
+# 応答全体の上限を食うため先頭から絞る（残りのtopicはcontext.topicsにある）。
+_POINTER_TOPICS_MAX = 5
+
+
 def _first_topic_pointer(tool: str):
-    """context.topicsの各topicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
+    """context.topicsの先頭のtopicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
     def _pointer(response: dict) -> list[dict]:
         return [
             {"tool": tool, "args": {"entity_type": "topic", "entity_id": tid}}
-            for tid in _topic_ids(response)
+            for tid in _topic_ids(response)[:_POINTER_TOPICS_MAX]
         ]
     return _pointer
 
@@ -559,6 +660,11 @@ def _materials_pointer(response: dict) -> list[dict]:
 
 def _activity_description_pointer(response: dict) -> list[dict]:
     return [{"tool": "get_by_ids", "args": {"items": [{"type": "activity", "id": _activity_id(response)}]}}]
+
+
+# 予算を当てた後に応答へ足されるもの（destination_middlewareの宛先候補の行と
+# structured_contentの両方）のために、ハード上限から空けておく字数。
+CHECKIN_POST_BUDGET_RESERVE_CHARS = 2000
 
 
 # env.subjects の天井。対象と事実は件数・値の長さを切って出すが、それでも長い値が
@@ -620,8 +726,14 @@ def _fold_tag_notes(response: dict) -> None:
 
 # tier形のcheck_in応答に対する予算方針。保護パス（予算に数えるが削らない）は
 # anchor.activity・context.topics・env.hints・env.session・env.coverage・
-# env.flow_guideの6つ。control全体とenv.tag_notesは全体予算10,000字には
-# 数えず、それぞれ独立の天井（3,000字・6,000字）を持つ。
+# env.flow_guideの6つ。control全体・env.tag_notes・env.subjectsは全体予算
+# 10,000字には数えず、それぞれ独立の天井（3,000字・6,000字・2,000字）を持つ。
+# controlの天井は超えたことを旗で知らせるだけで畳まない。anchor.pinnedも全体予算に
+# 数えず、本文ごと出す件数の上限だけを持つ（字数では縮めない）。応答全体が
+# CHECKIN_HARD_MAX_CHARSを超えたときだけ、pinnedの大きい要素の先頭を残して切り、
+# それでも超えればanchor.activity.descriptionを切る。この上限はtruncatedを付けた後の
+# 応答全体で見て、予算の後に足されるもの（宛先候補のmiddleware等）の分として
+# CHECKIN_POST_BUDGET_RESERVE_CHARSを空けておく。
 TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     budget_chars=CHECKIN_BUDGET_CHARS,
     hard_max_chars=CHECKIN_HARD_MAX_CHARS,
@@ -647,7 +759,7 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     ),
     pinned=PinnedPolicy(
         path="anchor.pinned",
-        slot_chars=CHECKIN_PINNED_SLOT_CHARS,
+        max_items=CHECKIN_PINNED_MAX_ITEMS,
         content_field={"decisions": "reason", "logs": "content", "materials": "content"},
         pointer=_pinned_item_pointer,
     ),
@@ -660,4 +772,5 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
         CutStep(path="context.latest_log", mode="stub_dict", coverage_key="logs", pointer=_first_topic_pointer("get_logs")),
     ),
     hard_max_pointer=_activity_description_pointer,
+    reserve_chars=CHECKIN_POST_BUDGET_RESERVE_CHARS,
 )

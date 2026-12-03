@@ -11,6 +11,10 @@ from typing import Literal
 from src.db import get_connection
 from src.infra.session_identity import resolve_cli_session
 
+# heartbeatが届かないという推測で閉じた終了理由。同じsession_idのheartbeatが
+# 届けば復活させる(register参照)。unregister・supersededは事実で閉じたので戻さない。
+_REVIVABLE_REASONS = frozenset({"stale_on_startup", "ttl"})
+
 
 def register(
     session_id: str,
@@ -34,6 +38,13 @@ def register(
     ended_at IS NULL` によりno-op)。復活を許すと、supersededで閉じた旧世代の
     行に遅延したheartbeatが届いた際、新世代の生存行とcli_session_idが重複して
     部分一意索引違反になる。
+
+    例外は、生死を推測で閉じた行(stale_on_startup・ttl)。どちらも「heartbeatが
+    一定時間届かなかった」という推測で閉じたもので、同じsession_idのheartbeatが
+    届いた時点で生きていたと分かるため復活させる。生死が判定できない間は死と
+    扱い、生存の申告が届いたら生に戻す。ttlで閉じた後に同じ会話識別子の
+    別行が生存行として立っている場合は、そちらが新しい世代(ttlの後に登録
+    された)なので復活させず、閉じたままにする。
 
     resolve_cli_session() は解決不能な状況を推定せずNoneを返す(fail-close)
     設計のため、一度解決できた会話識別子が後続のheartbeatで一時的に解決失敗
@@ -63,12 +74,10 @@ def register(
             "FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
-        # stale_on_startupで閉じた行は、同じsession_idのheartbeatが届いた時点で
-        # 生きていたと分かるため復活させる(下のON CONFLICT参照)。
-        already_ended = (
-            existing is not None
-            and existing["ended_at"] is not None
-            and existing["ended_reason"] != "stale_on_startup"
+        ended_reason = (
+            existing["ended_reason"]
+            if existing is not None and existing["ended_at"] is not None
+            else None
         )
 
         if entry is not None and entry.get("cli_session_id") is not None:
@@ -95,6 +104,24 @@ def register(
             cli_pid = None
             cwd = None
             cli_resolve_status = "not_found"
+
+        # 推測で閉じた行(stale_on_startup・ttl)は、同じsession_idのheartbeatが
+        # 届いた時点で生きていたと分かるため復活させる(下のON CONFLICT参照)。
+        # ttlの行は、閉じている間に同じ会話識別子の新しい世代が立っていれば
+        # そちらを生かし、この行は閉じたままにする。
+        revive = ended_reason in _REVIVABLE_REASONS
+        if revive and cli_session_id is None and existing is not None and existing["cli_session_id"] is not None:
+            # 今回は会話識別子を解決できなかった(stale)。戻す行の識別子は既知の値の
+            # ままにし、下の「新しい世代が生きているか」もその値で見る
+            cli_session_id = existing["cli_session_id"]
+        if revive and ended_reason == "ttl" and cli_session_id is not None:
+            newer_live = conn.execute(
+                "SELECT 1 FROM sessions WHERE cli_session_id = ? AND harness IS ? "
+                "AND session_id != ? AND ended_at IS NULL",
+                (cli_session_id, harness, session_id),
+            ).fetchone()
+            revive = newer_live is None
+        already_ended = ended_reason is not None and not revive
 
         if cli_session_id is not None and not already_ended:
             # 世代交代: 新しい行を立てる前に、同じharness・同じ会話識別子を
@@ -130,9 +157,12 @@ def register(
                 last_heartbeat_at = excluded.last_heartbeat_at,
                 ended_at = NULL,
                 ended_reason = NULL
-            WHERE ended_at IS NULL OR ended_reason = 'stale_on_startup'
+            WHERE ended_at IS NULL OR ? = 1
             """,
-            (session_id, id_kind, harness, host, cwd, cli_session_id, cli_pid, cli_resolve_status, mode),
+            (
+                session_id, id_kind, harness, host, cwd, cli_session_id, cli_pid,
+                cli_resolve_status, mode, 1 if revive else 0,
+            ),
         )
         conn.commit()
     except Exception:

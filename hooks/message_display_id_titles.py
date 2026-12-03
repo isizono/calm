@@ -39,6 +39,7 @@ _PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from hooks.remote_mode import is_remote_connection  # noqa: E402
 from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
 from src.services.internal_id_patterns import FULLWORD_TO_CODE  # noqa: E402
@@ -313,6 +314,9 @@ def main() -> None:
     if not isinstance(message, str) or not message:
         sys.exit(0)
 
+    if is_remote_connection():
+        # 番号はリモートのDBのもの。ローカルDBの題名を添えると別の記録の題になる
+        sys.exit(0)
     db_path = _db_path()
     if not pathlib.Path(db_path).exists():
         sys.exit(0)
