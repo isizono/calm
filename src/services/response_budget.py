@@ -396,6 +396,24 @@ def _build_truncated(
     return truncated
 
 
+def _merge_cut(cuts: list[dict], cut: dict) -> None:
+    """hard_max段で同じsectionをもう一度削ったとき、先の記録へ畳み込む。
+
+    記録を2つ並べると先の記録のkeptが古いまま残り、呼び出し側が最初の記録を
+    読むと実際の件数と食い違う。cutは足し合わせ、keptとnextは後の値で上書きする。
+    """
+    cut["hard_max"] = True
+    for prev in cuts:
+        if prev.get("section") == cut["section"]:
+            prev["cut"] = prev.get("cut", 0) + cut.get("cut", 0)
+            prev["kept"] = cut["kept"]
+            if "next" in cut:
+                prev["next"] = cut["next"]
+            prev["hard_max"] = True
+            return
+    cuts.append(cut)
+
+
 def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
     """policyに従いresponseを予算内へ切り詰める（non-mutating、新しいdictを返す）。
 
@@ -497,8 +515,7 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
                 response, step, narrowed, uncounted, total, policy.coverage_path
             )
             if cut:
-                cut["hard_max"] = True
-                cuts.append(cut)
+                _merge_cut(cuts, cut)
         overflow = _final_overflow([], False)
     if overflow > 0:
         hard_over = _apply_hard_max(response, policy, _final_overflow([], True))
