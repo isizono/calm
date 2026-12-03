@@ -5,7 +5,7 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_handover_service, goal_service
+from src.services import ask_handover_service, goal_service, subject_service
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     apply_raw_to_cite_conversion,
@@ -313,6 +313,7 @@ def add_activity(
             for target_type, target_id in seen_targets:
                 bump_updated_at_with_conn(conn, target_type, target_id)
 
+        subject_service.autolink_in_write_with_conn(conn, [("activity", activity_id)])
         conn.commit()
 
         # タグを取得

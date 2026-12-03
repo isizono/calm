@@ -10,7 +10,7 @@ anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
     control: goal, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
-    env:     tag_notes, hints, coverage, session, flow_guide
+    env:     tag_notes, subjects, hints, coverage, session, flow_guide
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from src.services import (
     hint_service,
     response_budget,
     session_ledger_service,
+    subject_service,
 )
 from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
@@ -275,11 +276,14 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     total_logs = (1 if latest_log else 0) + len(logs_catalog_full)
 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
+    # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
+    subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
 
     return {
         "activity": activity,
         "tags": tags,
         "tag_notes": tag_notes,
+        "subjects": subjects,
         "related_topics": related_topics,
         "related_activities": related_activities[:RELATED_ACTIVITIES_MAX],
         "dependencies": dependencies,
@@ -485,6 +489,7 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         env = _drop_empty(
             {
                 "tag_notes": static["tag_notes"],
+                "subjects": static["subjects"],
                 "hints": immediate_hints[:HINTS_MAX],
                 "coverage": static["coverage"],
                 "session": session_block,
@@ -556,6 +561,33 @@ def _activity_description_pointer(response: dict) -> list[dict]:
     return [{"tool": "get_by_ids", "args": {"items": [{"type": "activity", "id": _activity_id(response)}]}}]
 
 
+# env.subjects の天井。対象と事実は件数・値の長さを切って出すが、それでも長い値が
+# 重なったときに context を削らせないよう、全体予算の外で独自に抑える
+CHECKIN_SUBJECTS_CAP_CHARS = 2000
+
+
+def _fold_subjects(response: dict) -> None:
+    """env.subjects が天井を超えたら、事実の多い対象の末尾から事実を more_facts へ、
+    事実が尽きたら末尾の対象を more へ畳む（全部は get_subject で引ける）。"""
+    block = response.get("env", {}).get("subjects")
+    if not isinstance(block, dict):
+        return
+    items = block.get("items") or []
+    while items and response_budget.measure_chars(block) > CHECKIN_SUBJECTS_CAP_CHARS:
+        target = max(items, key=lambda i: len(i.get("facts") or []))
+        if target.get("facts"):
+            target["facts"].pop()
+            target["more_facts"] = target.get("more_facts", 0) + 1
+            if not target["facts"]:
+                del target["facts"]
+        else:
+            items.pop()
+            block["more"] = block.get("more", 0) + 1
+    if not items:
+        # 全部畳んだら items を残さず、対象がいくつあったかだけを出す
+        block.pop("items", None)
+
+
 def _fold_tag_notes(response: dict) -> None:
     """env.tag_notesの天井超過分を、大きいnotesから順に1行ポインタへ縮退させる。
 
@@ -607,6 +639,10 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
         CappedSection(
             name="tag_notes", paths=("env.tag_notes",),
             cap_chars=CHECKIN_TAG_NOTES_CAP_CHARS, fold=_fold_tag_notes,
+        ),
+        CappedSection(
+            name="subjects", paths=("env.subjects",),
+            cap_chars=CHECKIN_SUBJECTS_CAP_CHARS, fold=_fold_subjects,
         ),
     ),
     pinned=PinnedPolicy(

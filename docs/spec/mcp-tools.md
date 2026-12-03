@@ -60,7 +60,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 **返り値**: `{tag, material_id, material_title, material_created, demoted_sections, pointers_added, notes_length: {before, after, ceiling, over_budget}, citations_converted}`。`notes_length.over_budget` は縮小後もなお天井を超えているかを示す（ラチェット則により、超えている間は縮む更新以外のあらゆる追記が拒否され続ける）。`citations_converted` は退避先資材の本文中で生ID参照が `{{cite:...}}` へ自動変換された件数。
 
-**tag notes 記述規約**: notesに全文で置いてよいのは行動を変える取扱注意（教訓・落とし穴、環境知識）のみで、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行（書くこと自体を禁止）とする。規約全文はツールdocstring（`demote_tag_notes`）が正典。
+**tag notes 記述規約**: notesに全文で置いてよいのは行動を変える取扱注意（教訓・落とし穴、環境知識）のみで（特定の機械・repoの事実は `set_subject` の facts に置く）、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行（書くこと自体を禁止）とする。規約全文はツールdocstring（`demote_tag_notes`）が正典。
 
 ### 2.18 check_in
 
@@ -74,7 +74,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 - `control`: `{goal, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
-- `env`: `{tag_notes, hints, coverage, session, flow_guide}`。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
+- `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide}`。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
@@ -86,6 +86,16 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 応答全体が10,000字を超えるときは`truncated`キーが付く（`{budget, before, after, over_budget, cuts: [{section, kept, cut, next?}, ...]}`）。`section`はドット区切りの入れ子パス（例: `anchor.pinned`、`catalog.map`）。`catalog.map`/`catalog.logs`/`context.materials`/`context.activities`/`context.decisions`/`context.latest_log`/`anchor.pinned`の順に切り詰められる。`control`（goal/asks/dependencies）と`env.tag_notes`はこの10,000字には数えず、それぞれ3,000字・6,000字の天井を別に持つ（超過時は`truncated.control_over`/`tag_notes_over`が立つ。`tag_notes_over`は、2回目以降に畳んだ項目を出さなくなった呼び出しでも立ったままになる）。
 **副作用**: statusがin_progress以外なら自動的にin_progressに更新。
 **呼び出し基準**: 既存アクティビティに関連する作業を始めるとき。
+
+### 2.19 対象への自動リンク（add_activity / add_decisions / add_logs / add_material）
+
+記録を新しく書くと、本文に対象（`set_subject`で登録した機械・repo）の別名が出ていれば、その記録と対象を`about`でつなぐ（`get_subject`の`recent_links`と`check_in`の`env.subjects`に出る）。
+
+- 使うのは`auto_link`がtrueの別名（3文字以上）だけ。handleは使わない。本文で拾いたい名前は別名として登録する
+- 見る列: activity=title・description、decision=title・decision（reasonは見ない。却下案で別の対象に触れることが多いため）、log=title・content、material=title・content
+- 大文字小文字は区別しない。別名の端と同じ種類の文字（英数字・漢字・カタカナ）が隣にあれば別の語とみなす（`calm`は`calmly`に、`Linux機`は`Linux機能`に当たらない）
+- 書き込みと同じトランザクションの中で行い、失敗しても記録の書き込みは巻き込まない（自動リンクだけが無くなる）
+- 新しく書いたときだけ。更新（`update_activity`・`update_material`）やimport_bundleでは張らない。張り直し・外すのは`set_subject`の`link`/`unlink`
 
 ### 2.32 pull_precedents
 

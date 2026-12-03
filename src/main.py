@@ -865,7 +865,8 @@ def demote_tag_notes(
     | 状態・進行ジャーナル(「〜時点で〜中」等) | 0行。書かない | activity / topic / log |
     | 運用手順 | 1行ポインタ | docs配下、または資材 |
     | 歴史記録 | 1行ポインタ、または0行 | 資材 |
-    | 環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
+    | 特定の機械・repoの事実(IP・入っている道具等) | 0行 | set_subjectのfacts(check_inに出る) |
+    | その他の環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
     既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
     1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。
@@ -1412,7 +1413,7 @@ def check_in(
     Returns:
         anchor: {activity, pinned} / control: {goal, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
-        env: {tag_notes, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
+        env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
