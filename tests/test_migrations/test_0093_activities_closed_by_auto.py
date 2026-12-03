@@ -8,8 +8,11 @@
 import sqlite3
 
 import pytest
+from yoyo import default_migration_table, read_migrations
+from yoyo.connections import parse_uri
+from yoyo.migrations import MigrationList
 
-from src.db import _apply_migrations, get_connection
+from src.db import MIGRATIONS_DIR, _VecSQLiteBackend, get_connection
 from test_migrations.conftest import db_before_migration, get_column_names
 
 _COLUMNS = (
@@ -77,6 +80,17 @@ _SEEDED_CHILDREN = (
 )
 
 
+def _apply_migration_0093(db_path: str) -> None:
+    # 後続のmigrationがスキーマを変えても比較が崩れないよう、0093だけを当てる
+    backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{db_path}"), default_migration_table)
+    only_0093 = MigrationList(
+        [m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0093")]
+    )
+    with backend.lock():
+        backend.apply_migrations(only_0093)
+    backend.connection.close()
+
+
 def _snapshot(conn: sqlite3.Connection) -> dict:
     # FTSの影のテーブル（_data/_idx等）は、行を書き直すと区切り方だけが変わるので比べない。
     # 版管理の台帳（yoyo・migration_ledger）は適用した分だけ増える
@@ -135,7 +149,7 @@ def test_rows_children_triggers_and_search_are_unchanged(db_before_0093):
     assert [before["counts"][t] for t in _SEEDED_CHILDREN] == [1, 1, 1, 1, 1, 1, 1, 5]
     assert before["search_hits"] == [1, 2, 3, 4, 5]
 
-    _apply_migrations()
+    _apply_migration_0093(db_before_0093)
 
     conn = get_connection()
     try:
