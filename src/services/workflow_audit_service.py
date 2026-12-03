@@ -242,7 +242,8 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
     """open ask と、未判定goalの人担当のopen条件を、待ち始めの古い順に1列で並べる。
 
     askは初出時刻、条件は最終更新時刻から数える（条件には開いた時刻の列が無い。
-    get_overviewの経過日数と同じ近似）。判定済みgoalの条件は closed_goal_leftover で数える。
+    get_overviewの経過日数と同じ近似）。紐づく作業が無いgoalの条件も数える（get_overviewの
+    goal_human_staleと同じ集合）。判定済みgoalの条件は closed_goal_leftover で数える。
     """
     rows = conn.execute(
         """
@@ -255,7 +256,6 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
         FROM goal_conditions gc
         JOIN goals g ON g.id = gc.goal_id
         WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
-          AND EXISTS (SELECT 1 FROM goal_activities ga WHERE ga.goal_id = g.id)
         ORDER BY since ASC, type ASC, id ASC
         """
     ).fetchall()

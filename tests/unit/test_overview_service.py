@@ -301,6 +301,25 @@ class TestAwaitingHumanGoalConditions:
         assert section["goal_human_waiting"]["items"] == []
         assert [i["statement"] for i in section["goal_human_stale"]["items"]] == ["閉じ忘れ"]
 
+    def test_open_human_condition_of_goal_without_activities_is_stale(self, temp_db):
+        """activityの削除（CASCADE）でgoal_activitiesが空になっても、人の条件は窓から消えない。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-orphan", [{"statement": "作業の無いgoalの待ち", "actor": "human"}])
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM activities WHERE id = ?", (act,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert section["goal_human_waiting"]["items"] == []
+        stale = section["goal_human_stale"]["items"]
+        assert [(i["statement"], i["goal_handle"], i["activity"]) for i in stale] == [
+            ("作業の無いgoalの待ち", "g-orphan", None)
+        ]
+
     def test_satisfied_human_condition_is_not_listed(self, temp_db):
         act = _make_activity(status="in_progress")
         self._goal(act, "g-done", [{"statement": "済み", "actor": "human", "state": "satisfied"}])

@@ -405,8 +405,10 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
 
     goalには複数activityが属しうるため、条件単位に集約する。未完了
     （completed・shelved以外）のactivityが1件でもあればwaiting、属するactivityが
-    全てcompleted・shelvedならstale（閉じ忘れ）。activityは1件だけ添える
-    （waitingは未完了のうち最小id、staleは最小id）。経過日数は条件のupdated_at
+    全てcompleted・shelvedか、属するactivityが1件も無い（activityの削除で
+    goal_activitiesが空になった）ならstale（作業は閉じたのにgoalが未判定）。
+    activityは1件だけ添える（waitingは未完了のうち最小id、staleは最小id、
+    属するactivityが無ければNone）。経過日数は条件のupdated_at
     から数える（条件に開いた時刻の列が無く、最後に動いた時刻での近似。条件の
     編集でリセットされる）。どちらも古い順。total_countはlimitに依らない。
     """
@@ -417,8 +419,8 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
                a.id AS act_id, a.title, a.status
         FROM goal_conditions gc
         JOIN goals g ON g.id = gc.goal_id
-        JOIN goal_activities ga ON ga.goal_id = gc.goal_id
-        JOIN activities a ON a.id = ga.activity_id
+        LEFT JOIN goal_activities ga ON ga.goal_id = gc.goal_id
+        LEFT JOIN activities a ON a.id = ga.activity_id
         WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
         ORDER BY gc.updated_at ASC, gc.id ASC, a.id ASC
         """
@@ -431,19 +433,22 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
 
     sections: dict[str, list[dict]] = {"waiting": [], "stale": []}
     for group in by_cond.values():  # dictは挿入順 = 古い順
-        live = [r for r in group if r["status"] not in finished]
+        live = [r for r in group if r["act_id"] is not None and r["status"] not in finished]
         r = (live or group)[0]
+        activity = None
+        if r["act_id"] is not None:
+            activity = {"id": r["act_id"], "title": r["title"], "status": r["status"]}
+            strip_entity_id_inplace(activity)
         item = {
             "id": r["cond_id"],
             "statement": r["statement"],
             "goal_handle": r["goal_handle"],
             "days_open": _days_since(r["updated_at"], now),
-            "activity": {"id": r["act_id"], "title": r["title"], "status": r["status"]},
+            "activity": activity,
         }
         if r["cond_id"] in later:
             item["later_records"] = later[r["cond_id"]]
         strip_entity_id_inplace(item)
-        strip_entity_id_inplace(item["activity"])
         sections["waiting" if live else "stale"].append(item)
 
     return {

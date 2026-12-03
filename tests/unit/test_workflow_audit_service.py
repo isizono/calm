@@ -290,6 +290,16 @@ class TestHumanWaitAge:
 
         assert _audit("human_wait_age")["findings"] == []
 
+    def test_counts_condition_of_goal_without_activities(self, temp_db):
+        """activityの削除でgoal_activitiesが空になっても待ちは消えない（get_overviewと同じ集合）。"""
+        act = _activity("消える作業")
+        _, (cond,) = _goal(act, "orphan-goal", ("人の条件", "human"))
+        _execute("DELETE FROM activities WHERE id = ?", (act,))
+
+        finding = _only(_audit("human_wait_age"))
+
+        assert [e["id_raw"] for e in finding["examples"]] == [cond]
+
     def test_fix_hint_points_to_goal_when_the_oldest_is_a_condition(self, temp_db):
         goal_id, (cond,) = _goal(_activity("g"), "old-goal", ("人の条件", "human"))
         _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=20), cond))
