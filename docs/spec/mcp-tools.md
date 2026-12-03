@@ -164,7 +164,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から4�
 
 - `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が`days`日以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
-- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。担い手がhumanでopenのgoal条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（completed・shelvedのactivityに残った閉じ忘れ）に、条件文・goalのhandle・activity・経過日数（条件の更新日時から）つきで古い順に返す。
+- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（completed・shelvedのactivityに残った閉じ忘れ）に、条件文・goalのhandle・activity・経過日数（条件の更新日時から）つきで古い順に返す。
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は「in_progressと宣言されているが`days`日動いていない」件数。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
 
 `working`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らないopen ask全体の件数なので`count`と一致しないことがある。

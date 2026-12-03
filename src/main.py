@@ -1123,9 +1123,10 @@ def update_goal(
         担い手・束縛を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる。同じ条件に同じopを2回はVALIDATION_ERROR。
 
-    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、goal_judgeで閉じたactivityを
-    pendingに戻し、signal_events(kind=goal_rollback)に1行積んでから、changes/statement
-    を適用する。changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
+    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、判定時に自動でwaivedにした条件を
+    openに(noteも元に)戻し、goal_judgeで閉じたactivityをpendingに戻し、
+    signal_events(kind=goal_rollback)に1行積んでから、changes/statementを適用する。
+    changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
 
     Args:
         goal_id: 対象goal
@@ -1155,7 +1156,8 @@ def judge_goal(
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
     残っている・satisfiedが0件・崩れた条件があるといずれも拒否するので、先に
-    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられる。
+    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
+    残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
     Args:
         goal_id: 対象goal
@@ -1219,7 +1221,7 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)がdays日以内
     - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
     - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
-      （kind="meta"はlimitに関わらず必ず含む）、人担当のopenなgoal条件（goal_human_waiting と、閉じた
+      （kind="meta"はlimitに関わらず必ず含む）、未判定goalの人担当のopenな条件（goal_human_waiting と、閉じた
       activityに残ったgoal_human_stale）
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
@@ -2738,7 +2740,8 @@ def write_feedback_entry(
             同じセッションで同じエントリは5ターンに1回まで。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
             (all は0〜3要素、dictまたはJSON文字列)。timingごとのfield予約名は
-            get_feedback_entriesで既存エントリを見て確認すること
+            get_feedback_entriesで既存エントリを見て確認すること。pre_tool・tool_failでは
+            "$cwd"(作業ディレクトリ)と"$repo"(先頭のcd先かcwdのorigin。owner/name)も使える
         read_mark: update/delete/復活のときは対象エントリの最新read_mark必須
 
     Returns:
