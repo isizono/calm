@@ -305,17 +305,19 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
     kept_keys: set[tuple[str, int]] = set()
     used = 0
     crossing_key: tuple[str, int] | None = None
-    for child_key, idx, _item, isize in flat:
+    for child_key, idx, item, isize in flat:
         if used + isize <= slot_chars:
             kept_keys.add((child_key, idx))
             used += isize
-        elif crossing_key is None:
+            continue
+        field = pinned_policy.content_field.get(child_key)
+        if field and isinstance(item.get(field), str):
+            # 枠をまたぐのは、先頭を残して切れる本文を持つ要素に限る
             crossing_key = (child_key, idx)
-            break
-        else:
             break
 
     new_pinned: dict[str, list] = {}
+    kept_small = 0
     for child_key, idx, item, isize in flat:
         key = (child_key, idx)
         if key in kept_keys:
@@ -334,11 +336,17 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
             stub = {"id_raw": _item_id(item), "title": item.get("title"), "chars": isize}
             if pinned_policy.pointer is not None:
                 stub["next"] = pinned_policy.pointer(response, child_key, _item_id(item))
+            if measure_chars(stub) >= isize:
+                # topic・activityのpinのように元が小さい要素は、スタブにすると
+                # かえって大きくなるのでそのまま残す
+                new_pinned.setdefault(child_key, []).append(item)
+                kept_small += 1
+                continue
             new_pinned.setdefault(child_key, []).append(stub)
 
     pinned.clear()
     pinned.update(new_pinned)
-    kept_count = len(kept_keys)
+    kept_count = len(kept_keys) + kept_small
     return {"section": pinned_policy.path, "kept": kept_count, "cut": len(flat) - kept_count}
 
 

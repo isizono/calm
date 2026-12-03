@@ -544,3 +544,22 @@ class TestHardMaxUnmet:
         out = rb.apply_budget(response, policy)
         assert out["truncated"]["hard_max"] is True
         assert "hard_max_unmet" not in out["truncated"]
+
+
+class TestShrinkPinnedKeepsSmallItems:
+    def test_item_smaller_than_its_stub_is_kept_whole(self):
+        pinned_policy = rb.PinnedPolicy(
+            path="pinned", max_items=10,
+            content_field={"materials": "content"},
+            pointer=lambda r, child_key, item_id: [{"tool": "get_material", "args": {"material_id": item_id}}],
+        )
+        response = {
+            "pinned": {
+                "materials": [{"id_raw": 1, "title": "big", "content": "y" * 5000}],
+                "topics": [{"id_raw": 9, "title": "t"}],
+            },
+        }
+        cut = rb._shrink_pinned(response, pinned_policy, 0)
+        assert response["pinned"]["topics"] == [{"id_raw": 9, "title": "t"}]
+        assert "content" not in response["pinned"]["materials"][0] or response["pinned"]["materials"][0]["content"] == ""
+        assert cut["kept"] == 1 and cut["cut"] == 1
