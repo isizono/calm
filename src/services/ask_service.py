@@ -60,8 +60,9 @@ def _validation_error(message: str) -> dict:
 
 
 _GOAL_UNLINKED_HINT = (
-    "goal_unlinkedの作業はgoalが無い（未定義か不要印）ため、この答え待ちが人の条件に載っていない。"
-    "人の返事を待つならset_goalでgoalを作り、actor='human'・bound={type:'ask', id:このask}の条件を置く"
+    "goal_unlinkedの作業はgoalが無い（未定義か不要印）か判定済みのため、この答え待ちが人の条件に載っていない。"
+    "人の返事を待つならset_goalでgoalを作り（判定済みならupdate_goal(reopen_reason=...)で差し戻し）、"
+    "actor='human'・bound={type:'ask', id:このask}の条件を置く"
 )
 
 
@@ -97,7 +98,8 @@ def _link_goal_conditions_with_conn(
       足さない）。足した条件の note には LINKED_CONDITION_NOTE の印を入れる。戻すときは
       update_goal でその条件を waived にする
     ask が閉じるとき、結んだ条件は close_ask_conditions_with_conn で一緒に閉じる。
-    goal の無い（未定義・不要印の）completed でない作業は goal_unlinked として返す。
+    goal の無い（未定義・不要印の）か goal が判定済みの、completed でない作業は goal_unlinked
+    として返す（判定済みの goal には条件を足さないため）。
 
     Returns:
         {"goal_conditions": [{condition_id_raw, goal_handle, created}], "goal_unlinked": [activity_id]}
@@ -159,7 +161,11 @@ def _link_goal_conditions_with_conn(
             if row["status"] != "completed":
                 unlinked.append(row["activity_id"])
             continue
-        if row["closed"] == 1 or goal_id in seen_goals:
+        if row["closed"] == 1:
+            if row["status"] != "completed":
+                unlinked.append(row["activity_id"])
+            continue
+        if goal_id in seen_goals:
             continue
         seen_goals.add(goal_id)
         existing = conn.execute(

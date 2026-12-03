@@ -1297,6 +1297,19 @@ class TestAddAskLinksGoalHumanCondition:
         finally:
             conn.close()
 
+    def test_activity_under_judged_goal_is_reported_unlinked(self, temp_db):
+        from src.services import goal_service as gs
+
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-judged")
+        gs.judge_goal(goal_id, "failed", note="やめた")
+        update_activity(act, status="in_progress")
+
+        result = ak.add_ask("判定後の問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert result["goal_conditions"] == []
+        assert result["goal_unlinked"] == [act]
+
     def test_activity_without_goal_is_reported_unlinked(self, temp_db):
         act = _make_activity()
 
