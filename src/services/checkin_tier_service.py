@@ -343,6 +343,56 @@ def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str
         logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
 
 
+_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id")
+
+
+def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    """check_inが書き換える列（status・updated_at・heartbeat）の今の値を読む。
+
+    statusの遷移とheartbeatは応答の組み立てより先にコミットする（再オープンした
+    activityのブロックaskを拾うため）。組み立てが例外で終わったときに元へ戻す
+    ための控え。読めなければNone（戻さない）。
+    """
+    try:
+        row = conn.execute(
+            f"SELECT {', '.join(_CHECKIN_MARK_COLUMNS)} FROM activities WHERE id = ?",
+            (activity_id,),
+        ).fetchone()
+    except Exception:
+        logger.warning("Failed to read check-in marks of activity %d", activity_id, exc_info=True)
+        return None
+    return dict(row) if row is not None else None
+
+
+def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: dict) -> None:
+    """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
+
+    呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
+    残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
+    前に読んだ値へ書き戻す。その間に別の書き込みでstatusがin_progress以外へ
+    変わっていれば、そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
+    """
+    try:
+        conn.execute(
+            """
+            UPDATE activities
+            SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
+            WHERE id = ? AND status = 'in_progress'
+            """,
+            (
+                before["status"],
+                before["updated_at"],
+                before["last_heartbeat_at"],
+                before["last_heartbeat_session_id"],
+                activity_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.warning("Failed to restore check-in marks of activity %d", activity_id, exc_info=True)
+
+
 def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict:
     """goalブロックの組み立てを本体と別のtryで囲む。失敗しても他のキーは失わず、
 
@@ -424,12 +474,14 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
     if session_id is None:
         session_id = session_identity.get_caller_session_id()
     conn = get_connection()
+    marks_before: dict | None = None
     try:
         static = _collect_static(conn, activity_id, session_id)
         if static is None:
             return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
 
         activity = static["activity"]
+        marks_before = _read_checkin_marks(conn, activity_id)
         _transition_status(activity_id, activity)
         if activity["status"] == "in_progress":
             _touch_heartbeat(conn, activity_id, session_id)
@@ -517,6 +569,8 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
     except Exception as e:
         conn.rollback()
+        if marks_before is not None:
+            _restore_checkin_marks(conn, activity_id, marks_before)
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
         conn.close()

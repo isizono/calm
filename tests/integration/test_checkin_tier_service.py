@@ -2061,6 +2061,66 @@ class TestStatusTransition:
         assert len(result["control"]["asks"]["awaiting_answer"]) == 1
 
 
+class TestFailedCheckInRestoresMarks:
+    """check_inが応答の組み立て中に例外で終わったら、先にコミットしたstatusの
+    遷移とheartbeatを元に戻す（呼び手に失敗を返すのに作業中のまま残さない）。"""
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id, closed_by "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, monkeypatch):
+        def boom(conn, activity_id):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", boom)
+
+    def test_pending_activity_stays_pending(self, activity_id, monkeypatch):
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_completed_activity_is_not_reopened(self, activity_id, monkeypatch):
+        update_activity(activity_id, status="completed", closed_by="claude")
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_in_progress_activity_keeps_previous_heartbeat(self, activity_id, monkeypatch):
+        collect_and_assemble(activity_id, session_id="sess-0")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE activities SET last_heartbeat_at = '2000-01-01 00:00:00' WHERE id = ?",
+                (activity_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert self._row(activity_id) == before
+
+
 class TestSessionAlias:
     """セッション別名レジストリへの登録を検証する。"""
 
