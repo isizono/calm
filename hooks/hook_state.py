@@ -114,7 +114,8 @@ class HookState:
     # の発火済みフラグ。猶予ターン「ちょうど」で判定すると、1回のStopの間に
     # 人の発話以外のuserエントリが入ってターン数が飛んだときや、resumeで
     # transcriptを先頭から読み直したときに一度も発火しない。「猶予ターン以降で
-    # 未発火」で判定し、1セッション1回をこのフラグで保証する。
+    # 未発火」で判定し、1セッション1回をこのフラグで保証する（compactをまたいで
+    # 残す。resume・clear・startupでは消える）。
 
     def get_checkin_block_fired(self) -> bool:
         return self._path("checkin_block_fired").exists()
@@ -329,7 +330,13 @@ if __name__ == "__main__":
     # sanitize_offset / sanitize_failure_count も同様にセッション単位の進行状態
     # であり、compactで消すとsanitize_backfill_hookの冪等な再開とループ防止
     # ガードがcompactごとにリセットされてしまうため保持する。
-    _COMPACT_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "sanitize_offset", "sanitize_failure_count"}
+    # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
+    # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
+    # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    _COMPACT_PRESERVE = {
+        "tracked_ask_ids", "notified_ask_ids", "sanitize_offset", "sanitize_failure_count",
+        "checkin_block_fired",
+    }
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
         data = json.loads(read_stdin_text())
