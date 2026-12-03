@@ -94,6 +94,71 @@ def validate_and_parse_tags(
     return parsed
 
 
+_DOMAIN_TAG_ENTITY_JUNCTIONS = {
+    "activity": ("activity_tags", "activity_id"),
+    "material": ("material_tags", "material_id"),
+}
+
+
+def require_domain_tag(
+    tags: list[str] | None,
+    *,
+    replacing: tuple[str, int] | None = None,
+) -> dict | None:
+    """記録を書くツールのタグに `domain:` が1つ以上あるかを確かめる。無ければエラーdictを返す。
+
+    ツールの入口（src.main）で呼ぶ。サーバーが自分で作る記録（点検の資材、tag notes の
+    退避など）はここを通らない。
+
+    判定は別名を解決した後で行う（domain タグの別名になっている素タグも domain と数える）。
+    replacing=(entity_type, id) はタグの全置換を表す。置換前の記録にも domain が無ければ、
+    domain の無い置換を通す（domain を持つ記録から domain を外す置換だけを拒否する）。
+    domain を持たない古い記録の、domain と関係の無いタグの付け替えを止めないため。
+    空の全置換（tags=[] など）はここでは止めず、各サービスのタグ検証（TAGS_REQUIRED）が拒否する。
+    """
+    for tag_str in tags or []:
+        namespace, name = parse_tag(tag_str.strip())
+        if namespace.strip().lower() == "domain" and name.strip():
+            return None
+
+    parsed = [parse_tag(t.strip()) for t in tags or [] if t.strip()]
+    if not parsed and replacing is None:
+        return _domain_tag_required_error()
+    conn = get_connection()
+    try:
+        tag_ids = resolve_tag_ids(conn, parsed)
+        if tag_ids:
+            placeholders = ",".join("?" * len(tag_ids))
+            if conn.execute(
+                f"SELECT 1 FROM tags WHERE id IN ({placeholders}) AND namespace = 'domain' LIMIT 1",
+                tag_ids,
+            ).fetchone():
+                return None
+        if replacing is not None:
+            entity_type, entity_id = replacing
+            table, column = _DOMAIN_TAG_ENTITY_JUNCTIONS[entity_type]
+            had_domain = conn.execute(
+                f"SELECT 1 FROM {table} x JOIN tags t ON t.id = x.tag_id "
+                "LEFT JOIN tags c ON c.id = t.canonical_id "
+                f"WHERE x.{column} = ? AND COALESCE(c.namespace, t.namespace) = 'domain' LIMIT 1",
+                (entity_id,),
+            ).fetchone()
+            if not had_domain:
+                return None
+    finally:
+        conn.close()
+    return _domain_tag_required_error()
+
+
+def _domain_tag_required_error() -> dict:
+    return {
+        "error": {
+            "code": "DOMAIN_TAG_REQUIRED",
+            "message": "tags must include at least one 'domain:' tag (e.g. 'domain:calm')",
+        }
+    }
+
+
 def resolve_tag_ids(conn: sqlite3.Connection, parsed_tags: list[tuple[str, str]]) -> list[int]:
     """既存タグのIDのみを返す（INSERT しない）。
 
@@ -778,6 +843,42 @@ JUNCTION_TABLES = [
     ("material_tags", "material_id"),
 ]
 
+# タグを指す列の一覧。別名に統合するとき、ここに並ぶ列をすべて canonical 側へ付け替える。
+# (表, タグIDの列, 対象行を絞る条件, 同じ行とみなす列)。条件の {t} は表の別名に置き換える。
+# 同じ行とみなす列があれば、付け替えで主キーが重なる行（canonical 側に既にある行）を先に消す。
+# subjects.tag_id は一意でないので、付け替えるだけ。
+TAG_REFERENCES: list[tuple[str, str, str | None, tuple[str, ...]]] = [
+    *[(table, "tag_id", None, (entity_col,)) for table, entity_col in JUNCTION_TABLES],
+    ("ask_tags", "tag_id", None, ("ask_id",)),
+    ("pins", "source_id", "{t}.source_type = 'tag'", ("target_type", "target_id")),
+    ("pins", "target_id", "{t}.target_type = 'tag'", ("source_type", "source_id")),
+    ("subjects", "tag_id", None, ()),
+]
+
+
+def _repoint_tag_references_with_conn(conn: sqlite3.Connection, from_id: int, to_id: int) -> None:
+    """from_id のタグを指す行を、TAG_REFERENCES に並ぶ列すべてで to_id へ付け替える。"""
+    for table, tag_col, cond, key_cols in TAG_REFERENCES:
+        scope_a = f" AND {cond.format(t='a')}" if cond else ""
+        scope_b = f" AND {cond.format(t='b')}" if cond else ""
+        if key_cols:
+            same_row = " AND ".join(f"b.{c} = a.{c}" for c in key_cols)
+            conn.execute(
+                f"DELETE FROM {table} AS a WHERE a.{tag_col} = ?{scope_a} AND EXISTS ("
+                f"SELECT 1 FROM {table} AS b WHERE b.{tag_col} = ?{scope_b} AND {same_row})",
+                (from_id, to_id),
+            )
+        conn.execute(
+            f"UPDATE {table} AS a SET {tag_col} = ? WHERE a.{tag_col} = ?{scope_a}",
+            (to_id, from_id),
+        )
+    # 別名→canonical のタグ同士の pin は、付け替えると自分自身への pin になるので消す
+    conn.execute(
+        "DELETE FROM pins WHERE source_type = 'tag' AND target_type = 'tag' "
+        "AND source_id = ? AND target_id = ?",
+        (to_id, to_id),
+    )
+
 
 def update_tag(
     tag: str,
@@ -802,7 +903,7 @@ def update_tag(
         notes: 教訓・運用ルールのテキスト（全文置換）
         canonical: エイリアス先タグ文字列。設定するとtagがcanonicalのエイリアスになる。
                    ""（空文字、空白のみも同じ）でエイリアス解除。上書き可能だが、旧canonical先に
-                   付け替え済みの紐付けは戻らない。
+                   付け替え済みの紐付けは戻らない。付け替える列は TAG_REFERENCES の一覧。
         rename: 新しいタグ名。namespace変更も可能（例: "hooks" → "domain:hooks"）。
                 新名が既存タグと衝突する場合はエラー。
         description: タグの短い説明文（最大100文字）。空文字はNULLに正規化される。
@@ -1132,26 +1233,9 @@ def update_tag(
                 for r in rows:
                     affected_entities.append((etype, r[entity_col]))
 
-        # 紐付け付け替え: 中間テーブル4つ
-        for table, entity_col in JUNCTION_TABLES:
-            # 1. 重複する行を削除（canonical側IDが既に存在する場合）
-            conn.execute(
-                f"""
-                DELETE FROM {table} WHERE {entity_col} IN (
-                    SELECT a.{entity_col} FROM {table} a
-                    INNER JOIN {table} b ON a.{entity_col} = b.{entity_col}
-                    WHERE a.tag_id = ? AND b.tag_id = ?
-                ) AND tag_id = ?
-                """,
-                (tag_id, canonical_id, tag_id),
-            )
-            # 2. 残りを付け替え
-            conn.execute(
-                f"UPDATE {table} SET tag_id = ? WHERE tag_id = ?",
-                (canonical_id, tag_id),
-            )
-        # 対象（subjects）の対応タグもcanonical側へ。残すとcheck_inのタグ一致で対象が出なくなる
-        conn.execute("UPDATE subjects SET tag_id = ? WHERE tag_id = ?", (canonical_id, tag_id))
+        # 紐付け付け替え: 記録・ask のタグ、tag の pin、対象（subjects）の対応タグ。
+        # 残すと ask のタグ絞り込み・tag の pin・check_in の対象のタグ一致から外れる
+        _repoint_tag_references_with_conn(conn, tag_id, canonical_id)
 
         conn.commit()
 

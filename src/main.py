@@ -66,6 +66,7 @@ from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
     get_archived_tags_for_strings,
+    require_domain_tag,
 )
 from src.services.tag_service import (
     demote_tag_notes as _demote_tag_notes,
@@ -336,6 +337,8 @@ def add_topic(
     related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式。複数エンティティを配列で同時紐付け可能。例: [{"type": "topic", "ids": [1, 2]}, {"type": "decision", "ids": [10]}]。作成と同時にリレーションを張る
 
     レスポンスに類似トピック(similar_topics)が含まれる場合がある。重複トピックの防止やリレーション追加の参考にすること。"""
+    if err := require_domain_tag(tags):
+        return err
     result = topic_service.add_topic(title, description, tags, related=related)
     if "error" not in result:
         _maybe_inject_tag_notes(result, tags)
@@ -822,7 +825,7 @@ def update_tag(
         notes: そのタグの文脈で作業するときAIに自動注入される教訓・運用ルール（全文置換）。全文で置いて
             よいのは行動を変える取扱注意のみで、仕様・状態・手順・歴史は正典に置き1行ポインタにする
             （規約は demote_tag_notes のdocstring）。文字数上限超過時は先に demote_tag_notes で退避して縮める
-        canonical: エイリアス先タグ。設定時に既存の紐付け（topic_tags等4テーブル）をcanonical側へ付け替える
+        canonical: エイリアス先タグ。設定時に記録・ask・pin・対象が持つこのタグをcanonical側へ付け替える
             （設定時の1回のみ。上書きしても戻らない）。""（空白のみも同じ）で解除。連鎖不可、notes付き
             タグはエイリアスにできない。archivedタグとの組み合わせはARCHIVED_CANONICAL_INVALID
         rename: 新しいタグ名（namespace変更可。例: "hooks"→"domain:hooks"）。紐付けは維持、既存名と衝突はエラー
@@ -968,6 +971,8 @@ def add_activity(
     Returns:
         作成されたアクティビティ。check_in=Trueならcheck_in_result（check_inツールと同じ最終化を通す）を含む
     """
+    if err := require_domain_tag(tags):
+        return err
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
     )
@@ -1055,7 +1060,7 @@ def update_activity(
         title: 新しいタイトル（35字以内）
         description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
             無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
-        tags: 新しいタグ配列（全置換、1個以上）
+        tags: 新しいタグ配列（全置換、domain:必須）
         closed_by: 閉じた意思の主体（"user"|"claude"|"external"、"auto"は不可）。status="completed"と同時のときだけ
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
         move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
@@ -1067,6 +1072,8 @@ def update_activity(
         （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
         止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
     """
+    if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
+        return err
     return activity_service.update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
@@ -1261,7 +1268,7 @@ def add_material(
     Args:
         title: 資材のタイトル（35字以内）
         content: 資材の本文（マークダウン形式推奨）。先頭1-2文は内容の説明・要約を書くこと（check-in時にsnippetとして表示される）
-        tags: タグ配列（必須、1個以上）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
+        tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
         source: データの出自。典型的なソース種類: ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事、チーム議事録など
         related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式
 
@@ -1269,6 +1276,8 @@ def add_material(
         作成された資材情報。related_records（類似する既存記録上位3件
         [{type, id, title, snippet}]、topicを除く全種別が対象）を含む。
     """
+    if err := require_domain_tag(tags):
+        return err
     return material_service.add_material(
         title, content, tags, source, related=related,
         caller_session_id=get_caller_session_id(),
@@ -1306,13 +1315,15 @@ def update_material(
         material_id: 資材のID
         content: 新しい本文（optional）。先頭1-2文は内容の説明・要約を書くこと（check-inやsearchのsnippetに使われるため）
         title: 新しいタイトル（optional、35字以内）
-        tags: 新しいタグ配列（指定時は全置換。1個以上必須。optional）
+        tags: 新しいタグ配列（指定時は全置換。domain:必須。optional）
         source: 新しいソース（optional）
         mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+"\n\n"+既存、"append"=既存+"\n\n"+新
 
     Returns:
         更新された資材情報
     """
+    if tags is not None and (err := require_domain_tag(tags, replacing=("material", material_id))):
+        return err
     return material_service.update_material(material_id, content=content, title=title, tags=tags, source=source, mode=mode)
 
 
@@ -1608,8 +1619,8 @@ def remove_relation(
 
     depends_on/supersedes以外（relation_type="related"を含む）を指定した場合、
     relation_typeの値に関わらずsource/targetが一致する行を削除する。子→topicの関連は
-    実際にはbelongs_toで書き込まれているため、relation_type="related"を指定して
-    削除しても該当ペアの帰属関係ごと削除される。
+    belongs_toで書かれているので、related指定でも帰属ごと消える（decision/logの唯一の
+    帰属は消せずLAST_TOPIC_MEMBERSHIP）。
 
     Args:
         source_type: 起点エンティティのタイプ（"topic", "activity", "material", "decision", or "log"）
@@ -1841,12 +1852,12 @@ def import_bundle(
     resolutions: dict | None = None,
     skip_duplicate_check: bool = False,
 ) -> dict:
-    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"（既定、DB無変更）でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を呼ぶと1トランザクションで書き込む（失敗時は全巻き戻し）。
+    """Choose: 他インスタンスのバンドルを取り込みたいとき（import a bundle）。まずmode="dry_run"（既定、DB無変更）でレポートを確認し、裁定をresolutionsに畳んでmode="apply"を呼ぶと1トランザクションで書き込む。
 
-    dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは既定skip+
+    dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは常にskip+
     警告）・ネイティブ重複の疑い（embedding未起動ならdegraded=True）・タグ衝突（domainタグ・notes持ちは
     review_required）を判定する。applyは参照を解決し、解決不能な本文citationは「{title}」に置換、エッジは
-    張らず件数だけ数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
+    張らずに数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
     タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
@@ -1855,7 +1866,7 @@ def import_bundle(
         mode: "dry_run"（既定）|"apply"
         resolutions: apply向けの裁定（dry_runでは無視）。{"tag_renames": {incoming_tag: local_tag},
             "on_upstream_change": {entity_type: "overwrite"|"skip"},
-            "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}}}
+            "entity_overrides": {composite_key: "skip"|{"action": "skip"|"import"}}}（decision/logには効かない）
         skip_duplicate_check: Trueで重複疑い検知を省く（dry_run限定）
 
     Returns:
@@ -1913,12 +1924,12 @@ def update_habit(
     のいずれか。'intelligently'から
     'always'への昇格には検査を課す: contentが100字未満であること、かつ昇格後の
     alwaysプール合計文字数が昇格前の合計以下または定員（既定1,500字）以下の
-    いずれかを満たすこと。違反時はVALIDATION_ERRORで拒否し、content圧縮または
-    既存always振る舞いの降格を提案するメッセージを返す。降格・無効化は無条件で
+    いずれかを満たすこと。違反時はVALIDATION_ERROR（content圧縮か既存alwaysの降格を
+    案内）。降格・無効化は無条件で
     許可される。descriptionはintelligentlyのマニフェスト表示に使う要旨（100文字以内）。
     importance_scoreは1(critical)/2(important)/3(default)のいずれかでマニフェスト
     表示順に使われる。statusは'active'/'archived'のいずれかで、'archived'は
-    マニフェストから除外される"""
+    マニフェストからも常時配信からも外れる"""
     return habit_service.update_habit(
         habit_id,
         content=content,

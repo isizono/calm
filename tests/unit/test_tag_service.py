@@ -16,6 +16,7 @@ from src.services.tag_service import (
     get_entity_tags,
     link_tags,
     parse_tag,
+    require_domain_tag,
     resolve_tag_ids,
     resolve_tags,
     update_tag,
@@ -82,6 +83,72 @@ class TestParseTag:
 # ========================================
 # validate_and_parse_tags テスト
 # ========================================
+
+
+class TestRequireDomainTag:
+    @pytest.mark.parametrize("tags", [["domain:calm"], ["foo", "domain:x"], [" domain:calm "]])
+    def test_accepts_tags_with_domain(self, tags):
+        assert require_domain_tag(tags) is None
+
+    @pytest.mark.parametrize("tags", [[], None, ["foo"], ["intent:design"], ["domain:"], ["domain:  "]])
+    def test_rejects_tags_without_domain(self, temp_db, tags):
+        result = require_domain_tag(tags)
+        assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"
+
+    @staticmethod
+    def _make_alias(alias: str, canonical: str) -> None:
+        conn = get_connection()
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO tags (namespace, name) VALUES (?, ?)",
+                [parse_tag(alias), parse_tag(canonical)],
+            )
+            canonical_id = conn.execute(
+                "SELECT id FROM tags WHERE namespace = ? AND name = ?", parse_tag(canonical)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE tags SET canonical_id = ? WHERE namespace = ? AND name = ?",
+                (canonical_id, *parse_tag(alias)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_accepts_alias_resolving_to_domain_tag(self, temp_db):
+        """domain タグの別名になっている素タグは、解決後の domain として通す"""
+        self._make_alias("cc-memory-alias", "domain:calm")
+        assert require_domain_tag(["cc-memory-alias"]) is None
+
+    def test_rejects_alias_resolving_to_non_domain_tag(self, temp_db):
+        self._make_alias("alias-of-plain", "plain-target")
+        assert require_domain_tag(["alias-of-plain"])["error"]["code"] == "DOMAIN_TAG_REQUIRED"
+
+    def test_replacing_tags_of_record_without_domain_is_allowed(self, temp_db):
+        """domain の無い既存の記録では、domain の無い全置換を通す（読んだタグの付け替え）"""
+        conn = get_connection()
+        try:
+            activity_id = conn.execute(
+                "INSERT INTO activities (title, description) VALUES ('legacy', 'no domain')"
+            ).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        assert require_domain_tag(["orch", "intent:discuss"], replacing=("activity", activity_id)) is None
+        assert require_domain_tag(["foo"], replacing=("material", 999999)) is None
+
+    def test_replacing_tags_dropping_domain_is_rejected(self, temp_db):
+        """domain を持つ記録から domain を外す全置換は拒否する。別名経由で持っている domain も数える"""
+        from src.services.activity_service import add_activity
+        from src.services.material_service import add_material
+
+        activity_id = add_activity("a", "d", ["domain:test", "intent:design"])["activity_id"]
+        result = require_domain_tag(["intent:design"], replacing=("activity", activity_id))
+        assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"
+
+        material_id = add_material("m", "body", ["domain:test"], "test")["material_id"]
+        result = require_domain_tag(["foo"], replacing=("material", material_id))
+        assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"
+        assert require_domain_tag(["domain:other"], replacing=("material", material_id)) is None
 
 
 class TestValidateAndParseTags:
@@ -1173,3 +1240,56 @@ class TestDemoteTagNotes:
         assert result["notes_length"]["after"] > _TAG_NOTES_RATCHET_CEILING
         assert result["notes_length"]["over_budget"] is True
         assert "ちいさい" not in _get_tag_notes("domain:test")
+
+
+class TestDomainTagAtToolEntry:
+    """ツールの入口（src.main）での domain: 必須の判定"""
+
+    def test_add_material_with_alias_of_domain_tag_is_saved_as_canonical(self, temp_db):
+        from src.main import add_material as add_material_tool
+
+        TestRequireDomainTag._make_alias("calm-alias", "domain:calm")
+        result = add_material_tool(title="m", content="body", tags=["calm-alias"], source="test")
+
+        assert "error" not in result
+        assert "domain:calm" in get_material(result["material_id"])["tags"]
+
+    def test_update_activity_tag_swap_on_legacy_activity_without_domain(self, temp_db):
+        """domain の無い古いアクティビティで、読んだタグに orch を足して渡す全置換は通る"""
+        from src.main import update_activity as update_activity_tool
+
+        conn = get_connection()
+        try:
+            activity_id = conn.execute(
+                "INSERT INTO activities (title, description) VALUES ('legacy', 'no domain')"
+            ).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = update_activity_tool(activity_id=activity_id, tags=["orch", "intent:discuss"])
+
+        assert "error" not in result
+        conn = get_connection()
+        try:
+            stored = {
+                (r["namespace"], r["name"])
+                for r in conn.execute(
+                    "SELECT t.namespace, t.name FROM activity_tags x JOIN tags t ON t.id = x.tag_id "
+                    "WHERE x.activity_id = ?",
+                    (activity_id,),
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+        assert stored == {("", "orch"), ("intent", "discuss")}
+
+    def test_update_activity_dropping_domain_is_rejected(self, temp_db):
+        from src.main import update_activity as update_activity_tool
+        from src.services.activity_service import add_activity
+
+        activity_id = add_activity("a", "d", ["domain:test", "intent:design"])["activity_id"]
+
+        result = update_activity_tool(activity_id=activity_id, tags=["orch", "intent:discuss"])
+
+        assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"

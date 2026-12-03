@@ -16,7 +16,7 @@ description: 【必須】他のcalmインスタンスが書き出したexportバ
 5. **レポート提示**: 機械判定分から順に、裁定が要るものへ分割提示する
    1. `summary`(new/unchanged/updatable等の型別件数)を1行で要約
    2. **タグレビュー**(下記「タグレビュー手順」参照)
-   3. `upstream_changed`(上流で変更されたdecision/log): 1件ずつ中身を展開し、`overwrite`/`skip`を個別裁定する(既定skip)
+   3. `upstream_changed`(上流で変更されたdecision/log): decision/logは本文を書き換えないので取り込まれない。1件ずつ中身を展開して知らせ、上流の新しい内容を採るなら取り込み後に新しいdecision/logとして書いて置き換える
    4. `duplicates_suspected`(ネイティブ重複疑い): 各要素は`{key, title, similar: [{type, id_raw, title, score}]}`(snippetは含まれない)。持ち込み側・ローカル側それぞれのタイトルを並べて提示し、タイトルだけで同一性が判断できない場合は`get_by_ids`でローカル側の本文を取得してから個別裁定する(「そのままimport」「importしてrelatedを張る」「skip」)。**保存した+要約だけで裁定を求めない**
    5. `dangling_refs`: 件数と代表例を提示する。「送り手に該当エンティティの追加exportを頼む」選択肢があることも伝える
 6. 裁定結果を`resolutions`(`tag_renames` / `on_upstream_change` / `entity_overrides`)に畳んで`import_bundle(mode="apply")`を1回呼ぶ
@@ -64,7 +64,7 @@ description: 【必須】他のcalmインスタンスが書き出したexportバ
 
 ## 判断に迷ったときの既定
 
-- 上流変更されたdecision/log: 既定skip(受け側で既にそのdecisionに依存した記録が育っている可能性があるため)
+- 上流変更されたdecision/log: 常にskip(本文は書き換えない。受け側で既にそのdecisionに依存した記録が育っている可能性もある)
 - ネイティブ重複疑い: 機械判定ではなく必ずユーザー裁定(embedding類似検索は支援情報にすぎない)
 - 参照解決不能: applyが自動でタイトル置換(「「{title}」(未取り込みの外部記録)」)する。ここはユーザー裁定を挟まない機械規則
 

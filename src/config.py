@@ -41,6 +41,7 @@ RECENCY_DECAY_FLOOR: float = float(env_get("CALM_RECENCY_DECAY_FLOOR", "0.15"))
 RECENCY_DECAY_FLOOR_DECISION_LIVE: float = float(env_get("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7"))
 
 # --- Snapshot ---
+# SessionStart の検索の健全性チェックが全文索引を照合する間隔にも使う（search_health_service）
 SNAPSHOT_INTERVAL_HOURS: int = int(env_get("CALM_SNAPSHOT_INTERVAL", "12"))
 SNAPSHOT_MAX_COUNT: int = int(env_get("CALM_SNAPSHOT_MAX_COUNT", "5"))
 SNAPSHOT_ANOMALY_THRESHOLD: int = int(env_get("CALM_SNAPSHOT_ANOMALY_THRESHOLD", "100"))
@@ -67,7 +68,7 @@ SYNC_DISABLE_RETROSPECTIVE: bool = env_get("CALM_SYNC_DISABLE_RETROSPECTIVE", "f
 # 昇格する際、昇格後のプール合計文字数がこの値と昇格前合計の大きい方を超えると
 # 拒否する（プールが定員超過中でも、合計を増やさない変更は許可するラチェット）
 #
-# 注意: DB側にも独立したハード天井（2000字固定、migrations/0065、環境変数では
+# 注意: DB側にも独立したハード天井（2000字固定、migrations/0065・0098、環境変数では
 # 変更不可）がある。本値を2000以上に設定すると、このアプリ層ゲートは通過するが
 # DBトリガー側で拒否され、生のSQLiteメッセージがDATABASE_ERRORとして露出する。
 # 2000未満に収めること。

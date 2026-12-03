@@ -53,7 +53,12 @@ from src.services.habit_service import (
     list_intelligently_habit_manifest_with_conn,
 )
 from src.services.injection_compositor import Section, compose
-from src.services.search_health_service import check_search_health
+from src.services.search_health_service import (
+    check_search_health,
+    record_search_index_check,
+    search_index_check_due,
+    search_index_check_state_path,
+)
 
 _RECENT_CREATED_HOURS = 24
 _PIN_MARK = "\U0001f4cc"
@@ -1056,21 +1061,37 @@ def _build_snapshot_section(conn, session_id: str | None = None, source: str | N
 
 
 def _build_search_health_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # conn, session_id, source, **_kwargs: 全セクション共通シグネチャ
-    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を検知する。
+    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を、全文索引から不整合を検知する。
 
     閾値超過時のみ1行の注意を返し、signal_eventsにmachine_errorとして記録する
     （summaryは数値を含まない固定文のため、同じ異常が続く間はfingerprint dedupで
     1行に集約される。閾値を下回った後に再発したときは新規行になる）。
+
+    全文索引の照合は全件走査なので、search_index_check_due が真の回だけ行い、結果を状態
+    ファイルに残す（スナップショットと同じ間隔。前回不整合があった間は毎回）。
     """
-    result = check_search_health(conn)
+    state_path = search_index_check_state_path(get_db_path())
+    check_index = search_index_check_due(state_path)
+    result = check_search_health(conn, check_index=check_index)
+    if result.index_checked:
+        record_search_index_check(state_path, result.fts_orphan_count, result.retracted_indexed_count)
     if result.is_healthy:
         return ""
 
     parts = [w.lstrip("- ") for w in result.warnings]
-    line = (
-        "⚠️ 検索品質の劣化を検知: " + "、".join(parts)
-        + "。search_telemetryのdiagnostics_jsonを集計して確認してください。"
-    )
+    hints = []
+    if result.degraded_unhealthy or result.qe_unhealthy:
+        hints.append("search_telemetryのdiagnostics_jsonを集計して確認してください。")
+    if result.fts_orphan_count:
+        hints.append("対応行の無い行はscripts/rebuild_search_index_fts.pyで作り直すと消えます。")
+    if result.retracted_indexed_count:
+        refs = "、".join(result.retracted_indexed_refs)
+        more = "ほか" if result.retracted_indexed_count > len(result.retracted_indexed_refs) else ""
+        hints.append(
+            f"取り下げ済みの残りはその記録をもう一度retractすると消えます（{refs}{more}）。"
+        )
+    # 3種が同時に出ても予算（INJECTION_BUDGET_SEARCH_HEALTH_CHARS）に収まる長さに保つ
+    line = "⚠️ 検索品質の劣化を検知: " + "、".join(parts) + "。" + "".join(hints)
 
     if result.degraded_unhealthy:
         try_capture_signal(
@@ -1090,6 +1111,16 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
             detail=(
                 f"qe_fired_ratio={result.qe_fired_ratio:.3f} "
                 f"({result.qe_fired_count}/{result.qe_sample_count})"
+            ),
+        )
+    if result.index_unhealthy:
+        try_capture_signal(
+            kind="machine_error",
+            summary="全文索引にsearch_indexと合わない行がある",
+            source="hook:search_health",
+            detail=(
+                f"fts_orphan={result.fts_orphan_count} "
+                f"retracted_indexed={result.retracted_indexed_count}"
             ),
         )
 

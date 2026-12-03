@@ -345,6 +345,81 @@ class TestUpdateTagRelinking:
             conn.close()
 
 
+    def test_relink_ask_tags(self, temp_db):
+        """askのタグもcanonical側へ移り、canonical側に既にあれば重複しない"""
+        from src.services.ask_service import add_ask
+
+        conn = get_connection()
+        try:
+            for namespace, name in (("", "prm"), ("domain", "be"), ("domain", "other")):
+                _create_tag(conn, namespace, name)
+            conn.commit()
+        finally:
+            conn.close()
+        act = add_activity(title="A", description="D", tags=["domain:be"], check_in=False)
+        only_alias = add_ask("q1?", blocks=[act["activity_id"]], tags=["domain:other", "prm"], notify=False)
+        both = add_ask("q2?", blocks=[act["activity_id"]], tags=["prm", "domain:be"], notify=False)
+        assert "error" not in only_alias and "error" not in both
+
+        result = update_tag("prm", canonical="domain:be")
+        assert "error" not in result
+
+        conn = get_connection()
+        try:
+            prm_id = conn.execute("SELECT id FROM tags WHERE namespace = '' AND name = 'prm'").fetchone()["id"]
+            be_id = conn.execute("SELECT id FROM tags WHERE namespace = 'domain' AND name = 'be'").fetchone()["id"]
+            for ask in (only_alias, both):
+                tag_ids = [
+                    r["tag_id"]
+                    for r in conn.execute("SELECT tag_id FROM ask_tags WHERE ask_id = ?", (ask["id"],))
+                ]
+                assert prm_id not in tag_ids
+                assert tag_ids.count(be_id) == 1
+        finally:
+            conn.close()
+
+    def test_relink_tag_pins(self, temp_db):
+        """tagが起点・終点のpinもcanonical側へ移る。重複と自分自身へのpinは残さない"""
+        from src.services.pin_service import add_pin
+
+        topic = add_topic(title="T", description="D", tags=["domain:BE"])
+        other = add_topic(title="T2", description="D", tags=["domain:BE"])
+        conn = get_connection()
+        try:
+            _create_tag(conn, "", "prm")
+            _create_tag(conn, "domain", "BE")
+            _create_tag(conn, "", "other")
+            conn.commit()
+        finally:
+            conn.close()
+        assert "error" not in add_pin("tag", "prm", "topic", topic["topic_id"])
+        assert "error" not in add_pin("tag", "domain:BE", "topic", topic["topic_id"])
+        assert "error" not in add_pin("tag", "prm", "topic", other["topic_id"])
+        assert "error" not in add_pin("tag", "other", "tag", "prm")
+        assert "error" not in add_pin("tag", "prm", "tag", "domain:BE")
+
+        result = update_tag("prm", canonical="domain:BE")
+        assert "error" not in result
+
+        conn = get_connection()
+        try:
+            ids = {
+                r["name"]: r["id"]
+                for r in conn.execute("SELECT id, name FROM tags WHERE name IN ('prm', 'BE', 'other')")
+            }
+            rows = {
+                (r["source_type"], r["source_id"], r["target_type"], r["target_id"])
+                for r in conn.execute("SELECT source_type, source_id, target_type, target_id FROM pins")
+            }
+        finally:
+            conn.close()
+        assert rows == {
+            ("tag", ids["BE"], "topic", topic["topic_id"]),
+            ("tag", ids["BE"], "topic", other["topic_id"]),
+            ("tag", ids["other"], "tag", ids["BE"]),
+        }
+
+
 # ========================================
 # update_tag — バリデーション テスト
 # ========================================

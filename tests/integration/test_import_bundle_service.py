@@ -965,7 +965,16 @@ class TestApplyReimport:
         assert second["skip_reasons"].get("unchanged") == 1
         assert _count_rows("materials") == materials_after_first
 
-    def test_apply_on_upstream_change_overwrite_updates_decision(self, dbs, mock_embedding_server):
+    @pytest.mark.parametrize(
+        "resolutions_for",
+        [
+            lambda key: {"on_upstream_change": {"decision": "overwrite"}},
+            lambda key: {"entity_overrides": {key: {"action": "import"}}},
+        ],
+        ids=["on_upstream_change_overwrite", "entity_override_import"],
+    )
+    def test_apply_never_overwrites_decision_body(self, dbs, mock_embedding_server, resolutions_for):
+        """決定は本文を書き換えない。上流で変わったものに上書きを求めても更新せず、警告を返す。"""
         db_a, db_b = dbs
         _switch_db(db_a)
         _set_instance("team-a")
@@ -989,17 +998,100 @@ class TestApplyReimport:
         finally:
             conn.close()
 
-        result = import_bundle(
-            bundle["path"],
-            mode="apply",
-            resolutions={"on_upstream_change": {"decision": "overwrite"}},
-        )
+        key = f"team-a:D{d1}"
+        result = import_bundle(bundle["path"], mode="apply", resolutions=resolutions_for(key))
         assert "error" not in result
-        assert result["updated"]["decision"] == 1
+        assert result["updated"] == {}
+        assert result["skip_reasons"].get("upstream_changed_skip") == 1
+        refused = [w for w in result["warnings"] if w["kind"] == "append_only_not_overwritten"]
+        assert [(w["key"], w["type"], w["local_entity_id"]) for w in refused] == [(key, "decision", local_d)]
 
         row = _fetch_row("decisions", local_d)
-        assert row["decision"] == "Original decision"
-        assert row["reason"] == "Original reason"
+        assert row["decision"] == "Local decision"
+        assert row["reason"] == "Local reason"
+
+    def test_apply_never_overwrites_log_body(self, dbs, mock_embedding_server):
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Topic")
+        l1 = _log(t1, content="Original log")
+        bundle = export_bundle(items=[{"type": "log", "ids": [l1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        t_local = _topic("Local Topic")
+        local_l = _log(t_local, content="Local log")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('log', ?, 'team-a', ?, 'stale-hash-does-not-match', 'prior-bundle')",
+                (local_l, l1),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = import_bundle(
+            bundle["path"], mode="apply", resolutions={"on_upstream_change": {"log": "overwrite"}}
+        )
+        assert "error" not in result
+        assert result["updated"] == {}
+        assert [w["kind"] for w in result["warnings"]] == ["append_only_not_overwritten"]
+        assert _fetch_row("discussion_logs", local_l)["content"] == "Local log"
+
+    def test_apply_skips_update_of_locally_retracted_material(self, dbs, mock_embedding_server):
+        """ローカルで取り下げた資材は、上流で中身が変わっていても更新しない。
+        取り下げ済みの行は検索索引から外れているので、更新すると全文索引に
+        孤立行ができ、後から作った別の記録が取り下げた資材の語で当たっていた。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(title="Upstream Material", content="xkqmarker upstream body")
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        local_m = _material(title="Local Material", content="local body")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('material', ?, 'team-a', ?, 'stale-hash-does-not-match', 'prior-bundle')",
+                (local_m, m1),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        retract("material", [local_m])
+
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+        assert result["updated"] == {}
+        assert result["skip_reasons"] == {"locally_retracted": 1}
+
+        row = _fetch_row("materials", local_m)
+        assert row["title"] == "Local Material"
+        assert row["content"] == "local body"
+
+        _material(title="Later Material", content="later body")
+        conn = get_connection(load_vec=False)
+        try:
+            orphan_fts_rowids = conn.execute(
+                "SELECT search_index_fts.rowid FROM search_index_fts "
+                "LEFT JOIN search_index ON search_index.id = search_index_fts.rowid "
+                "WHERE search_index.id IS NULL"
+            ).fetchall()
+            hits = conn.execute(
+                "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH 'xkqmarker'"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert orphan_fts_rowids == []
+        assert hits == []
 
     def test_apply_on_upstream_change_overwrite_bumps_activity_updated_at(self, dbs, mock_embedding_server):
         db_a, db_b = dbs
@@ -1067,6 +1159,69 @@ class TestApplyEntityOverrides:
         finally:
             conn.close()
         assert row is None
+
+    def test_apply_warns_when_decision_gets_no_topic(self, dbs, mock_embedding_server):
+        """親topicを取り込まないと所属を張れない。決定は作るが、所属が無いことを警告する"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Parent Topic")
+        d1 = _decision(t1, decision="Orphan decision", reason="Reason")
+        bundle = export_bundle(items=[{"type": "decision", "ids": [d1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        result = import_bundle(
+            bundle["path"],
+            mode="apply",
+            resolutions={"entity_overrides": {f"team-a:T{t1}": "skip"}},
+        )
+        assert "error" not in result
+        assert result["created"].get("decision") == 1
+        assert result["dropped_edges"] == 1
+        no_topic = [w for w in result["warnings"] if w["kind"] == "no_topic_membership"]
+        assert [(w["key"], w["type"]) for w in no_topic] == [(f"team-a:D{d1}", "decision")]
+
+    def test_apply_drops_edge_to_missing_local_record(self, dbs, mock_embedding_server):
+        """出自記録が指すローカルの相手が存在しなければ、関係を張らずにdropped_edgesに数える"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Parent Topic")
+        d1 = _decision(t1, decision="Decision with stale parent", reason="Reason")
+        bundle = export_bundle(items=[{"type": "decision", "ids": [d1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('topic', 99999, 'team-a', ?, 'whatever-hash', 'prior-bundle')",
+                (t1,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = import_bundle(
+            bundle["path"],
+            mode="apply",
+            resolutions={"entity_overrides": {f"team-a:T{t1}": "skip"}},
+        )
+        assert "error" not in result
+        assert result["created"].get("decision") == 1
+        assert result["dropped_edges"] == 1
+        assert any(w["kind"] == "no_topic_membership" for w in result["warnings"])
+        conn = get_connection(load_vec=False)
+        try:
+            dangling = conn.execute(
+                "SELECT COUNT(*) FROM relations WHERE target_type = 'topic' AND target_id = 99999"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert dangling == 0
 
 
 class TestApplyRetractedNewEntity:
