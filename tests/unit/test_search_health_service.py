@@ -10,12 +10,15 @@
 7. max_sample を超える行数があるとき、timestamp降順で新しい側だけが対象になる
 8. degraded/qe_expansionsキーが欠けた行はサンプルから除外される
 9. degraded=Trueの行はクエリ拡張側の母集団から除外される（embedding停止との二重検知を避ける）
+10. 全文索引に search_index と合わない行（対応行の無い FTS の行、取り下げ済みなのに
+    search_index に残る行）があれば、サンプル数に関係なく異常判定（index_unhealthy）
 """
 import json
 from datetime import UTC, datetime, timedelta
 
 from src import config
 from src.db import get_connection
+from src.services.material_service import add_material
 from src.services.search_health_service import check_search_health
 
 _DEFAULTS = dict(
@@ -256,3 +259,40 @@ def test_rows_missing_expected_keys_are_excluded_from_sample(temp_db):
     # missing_keys行は除外され、残り20件のみがサンプルになる
     assert result.degraded_sample_count == 20
     assert result.qe_sample_count == 20
+
+
+def test_consistent_index_is_healthy(temp_db):
+    add_material(title="m1", content="body one", tags=["domain:test"], source="test")
+    conn = get_connection()
+    try:
+        result = check_search_health(conn, **_DEFAULTS)
+    finally:
+        conn.close()
+
+    assert result.fts_orphan_count == 0
+    assert result.retracted_indexed_count == 0
+    assert result.index_unhealthy is False
+    assert result.is_healthy is True
+
+
+def test_index_inconsistencies_are_counted_and_unhealthy(temp_db):
+    m1 = add_material(title="m1", content="body one", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        # 対応する search_index の行が無い FTS の行（孤立行）
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        # search_index から外さずに取り下げだけ立てた行
+        conn.execute("UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id = ?", (m1,))
+        conn.commit()
+        result = check_search_health(conn, **_DEFAULTS)
+    finally:
+        conn.close()
+
+    assert result.fts_orphan_count == 1
+    assert result.retracted_indexed_count == 1
+    assert result.index_unhealthy is True
+    assert result.is_healthy is False
+    assert result.warnings == ["- 全文索引の不整合: 対応行の無い行1件、取り下げ済みで残る行1件"]

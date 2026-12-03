@@ -5,6 +5,10 @@
 を手で集計しないと気づけない。本モジュールはSessionStart起動時にその集計を
 代わりに行い、閾値超過時のみ結果を返す。
 
+あわせて全文索引の整合（search_index に対応行の無い FTS5 の行、取り下げ済みなのに
+search_index に残っている行）を数える。どちらも検索の戻り値には現れにくく、
+数えないと誰も気づけない。
+
 DBの行数急減検知（backup_service.health_check/should_take_snapshot）と同じ
 運用（呼び出し元が閾値超過時のみ注意を表示する、通常時は空扱い）に揃える。
 """
@@ -14,6 +18,8 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+
+from src.services.citations_pure import TYPE_TO_TABLE, TYPES_WITH_RETRACT
 
 
 @dataclass
@@ -34,6 +40,36 @@ class SearchHealthResult:
     qe_fired_count: int = 0
     qe_fired_ratio: float | None = None
     qe_unhealthy: bool = False
+    fts_orphan_count: int = 0
+    retracted_indexed_count: int = 0
+    index_unhealthy: bool = False
+
+
+def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, int]:
+    """全文索引の不整合を数える。
+
+    Returns:
+        (fts_orphan_count, retracted_indexed_count)
+        fts_orphan_count: search_index_fts にあって search_index に対応行の無い行の数
+        retracted_indexed_count: 取り下げ済みの記録なのに search_index に残っている行の数
+    表が無いとき（古いスキーマ）は (0, 0)。
+    """
+    try:
+        fts_orphan = conn.execute(
+            "SELECT COUNT(*) FROM search_index_fts f "
+            "WHERE NOT EXISTS (SELECT 1 FROM search_index s WHERE s.id = f.rowid)"
+        ).fetchone()[0]
+        retracted = 0
+        for etype in sorted(TYPES_WITH_RETRACT):
+            table = TYPE_TO_TABLE[etype]
+            retracted += conn.execute(
+                f"SELECT COUNT(*) FROM search_index s JOIN {table} e ON e.id = s.source_id "
+                "WHERE s.source_type = ? AND e.retracted_at IS NOT NULL",
+                (etype,),
+            ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0, 0
+    return fts_orphan, retracted
 
 
 def _usable_diagnostics(raw: str | None) -> dict | None:
@@ -64,7 +100,8 @@ def check_search_health(
     degraded_threshold: float | None = None,
     qe_fire_floor: float | None = None,
 ) -> SearchHealthResult:
-    """直近search_telemetryのdiagnostics_jsonから縮退率・クエリ拡張発火率を集計する。
+    """直近search_telemetryのdiagnostics_jsonから縮退率・クエリ拡張発火率を集計し、
+    全文索引の不整合を数える（count_search_index_inconsistencies）。
 
     window_days以内かつ最大max_sample件（timestamp降順）を対象にする。
     各比率はサンプル数がmin_sample未満のときは評価せず常に健全扱いにする
@@ -93,8 +130,9 @@ def check_search_health(
             (cutoff, max_sample),
         ).fetchall()
     except sqlite3.OperationalError:
-        # search_telemetryテーブル自体が無い等。計測不能なだけで異常ではない。
-        return SearchHealthResult()
+        # search_telemetryテーブル自体が無い等。計測不能なだけで異常ではない
+        # （索引の整合は下で別に数える）。
+        rows = []
 
     degraded_sample = 0
     degraded_count = 0
@@ -142,5 +180,14 @@ def check_search_health(
                 f"（直近{qe_sample}件中{qe_fired_count}件、閾値{qe_fire_floor:.0%}以下）"
             )
 
-    result.is_healthy = not (result.degraded_unhealthy or result.qe_unhealthy)
+    fts_orphan, retracted_indexed = count_search_index_inconsistencies(conn)
+    result.fts_orphan_count = fts_orphan
+    result.retracted_indexed_count = retracted_indexed
+    if fts_orphan or retracted_indexed:
+        result.index_unhealthy = True
+        result.warnings.append(
+            f"- 全文索引の不整合: 対応行の無い行{fts_orphan}件、取り下げ済みで残る行{retracted_indexed}件"
+        )
+
+    result.is_healthy = not (result.degraded_unhealthy or result.qe_unhealthy or result.index_unhealthy)
     return result

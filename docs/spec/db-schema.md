@@ -2,8 +2,8 @@
 watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
-last-synced: 2026-12-02
-last-synced-migration: 0095
+last-synced: 2026-12-03
+last-synced-migration: 0097
 -->
 
 # CALM DBスキーマ v0
@@ -377,8 +377,9 @@ contentless FTS5 仮想テーブル。`search_index.id` を rowid に持ち、`t
 補足:
 - contentless のため `snippet()` は本文を保持しない（先頭 N 字を返すのみ、FTS マッチ位置から抽出されない）
 - 全エンティティのトリガー（`trg_search_*_insert/update/delete`）が search_index と並行に FTS5 を更新する
+- 0072 / 0097 で全量を作り直した（孤立行・rowid の衝突・削除値の食い違いの後始末。contentless のため `rebuild` が使えず、`delete-all` のあと search_index から入れ直す）
 
-関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）
+関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）/ 0072 / 0096（UPDATE トリガーを本文の列に絞る）/ 0097
 
 カラム一覧・インデックス: `db-schema-tables.md` の `search_index_fts` 節参照。
 
@@ -761,6 +762,12 @@ sqlite-vec の vec0 仮想テーブル、384次元の埋め込みを保持する
 ### 5.4 同期トリガー
 
 各エンティティテーブルに INSERT / UPDATE / DELETE トリガーが定義され、search_index と search_index_fts へ同時書き込みする。テーブル定義変更（カラム追加・CHECK 制約変更）のたびにトリガーは DROP → 再 CREATE される（migration を遡ると 0002 / 0003 / 0005 / 0006 / 0007 / 0010 / 0011 / 0026 / 0027 / 0030 / 0037 / 0046（decisions/discussion_logs のtopic_id NULLABLE化に伴う再作成）と多数回再出現）。
+
+UPDATE トリガーは 0096 から、FTS に入れる列と search_index.title を作る列（topic・activity は title / description、decision は title / decision / reason、log・material は title / content）の UPDATE でだけ、しかも search_index に行があるときだけ発火する（`AFTER UPDATE OF ... WHEN EXISTS (...)`）。それまでは列を問わず発火し、取り下げで search_index の行が消えた記録に UPDATE が走ると rowid=NULL で FTS5 に書き込み、後から作られる別の記録と rowid が衝突する孤立行を作っていた。
+
+FTS5 の行は contentless なので、消すときは挿入時と同じ値を渡す。decision は FTS の title に本文（`decision`）を入れ、search_index.title には表示用の `COALESCE(title, decision)` を入れるので、削除では search_index.title でなく本文を渡す（`retract_service._FTS_TITLE_QUERY`）。
+
+索引の整合は起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。
 
 retract 時は search_index / search_index_fts / vec_index（embedding_service経由）から該当エントリを同一SAVEPOINT内で物理削除する（`retract_service._delete_search_index_entry` + `embedding_service.delete_embedding_with_conn`）。§8 課題6(b) の「retractしてもsearch_indexの物理削除がない」という記述は古く、現在は物理削除される。
 

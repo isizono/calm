@@ -193,7 +193,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 **import_bundle**:
 - dry_run: (a) 再importの冪等性（hash一致は変化なし、不一致はtopic/activity/materialなら上書き候補・decision/logなら既定skip+警告） (b) ネイティブ重複の疑い（新規分のembedding類似検索。サーバー未起動時は`degraded=True`で継続） (c) タグ衝突（merge/create/archived_hit/alias_hitの4区分。domainタグ・notes持ちは`review_required`）を判定する。
-- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。タグ紐付けは追加のみ（外れたタグは削除しない）。
+- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。ローカルで取り下げ済みの記録は更新しない（`skip_reasons.locally_retracted`に数える）。タグ紐付けは追加のみ（外れたタグは削除しない）。
 
 ---
 

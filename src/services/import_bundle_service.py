@@ -830,6 +830,27 @@ def _determine_action(
     return "skip"
 
 
+def _find_locally_retracted_update_keys_with_conn(
+    conn: sqlite3.Connection, classifications: dict[str, dict], actions: dict[str, str]
+) -> set[str]:
+    """update予定のうち、ローカルの行が取り下げ済み(retracted_atあり)のキーを返す。"""
+    keys: set[str] = set()
+    for key, action in actions.items():
+        if action != "update":
+            continue
+        cls = classifications[key]
+        etype = cls.get("type")
+        local_id = cls.get("local_entity_id")
+        if etype not in TYPES_WITH_RETRACT or local_id is None:
+            continue
+        row = conn.execute(
+            f"SELECT retracted_at FROM {TYPE_TO_TABLE[etype]} WHERE id = ?", (local_id,)
+        ).fetchone()
+        if row is not None and row["retracted_at"] is not None:
+            keys.add(key)
+    return keys
+
+
 def _create_entity_row_with_conn(
     conn: sqlite3.Connection, etype: str, fm: dict, fields: dict[str, str], title_raw: str
 ) -> int:
@@ -878,7 +899,8 @@ def _update_entity_row_with_conn(
 
     retracted_atとactivity.statusはローカルの運用状態として扱い、ここでは触らない。
     ローカルでretract/un-retractやstatus遷移が別途行われている場合に、再importが
-    それを無警告で巻き戻すのを避けるため。
+    それを無警告で巻き戻すのを避けるため。ローカルで取り下げ済みの行はそもそも
+    ここへ来ない(_find_locally_retracted_update_keys_with_connでskipに倒す)。
     """
     if etype == "topic":
         conn.execute(
@@ -1005,6 +1027,12 @@ def _apply_bundle_with_conn(
         key: _determine_action(key, cls, on_upstream_change, entity_overrides)
         for key, cls in classifications.items()
     }
+    # ローカルで取り下げ済みの行は更新しない。取り下げ済みの行は検索索引から外れて
+    # いるので、本文を書き換えても索引に戻らないうえ、ローカルの取り下げを上流の
+    # 本文で黙って上書きすることになる。
+    locally_retracted_keys = _find_locally_retracted_update_keys_with_conn(conn, classifications, actions)
+    for key in locally_retracted_keys:
+        actions[key] = "skip"
     skipped_counts: dict[str, int] = defaultdict(int)
     skip_reason_counts: dict[str, int] = defaultdict(int)
     for key, cls in classifications.items():
@@ -1015,7 +1043,12 @@ def _apply_bundle_with_conn(
         override_action = override if isinstance(override, str) else (
             override.get("action") if isinstance(override, dict) else None
         )
-        reason = "explicit_override" if override_action == "skip" else cls["status"]
+        if override_action == "skip":
+            reason = "explicit_override"
+        elif key in locally_retracted_keys:
+            reason = "locally_retracted"
+        else:
+            reason = cls["status"]
         skip_reason_counts[reason] += 1
 
     # --- フェーズA〜C: topic → activity/material → decision/log の順でcreate/update ---

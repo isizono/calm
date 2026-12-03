@@ -159,3 +159,24 @@ def test_degraded_warning_survives_full_compose_pipeline(temp_db):
     finally:
         conn.close()
     assert len(rows) == 1
+
+
+def test_index_inconsistency_yields_one_line_warning_and_signal(temp_db):
+    """全文索引に孤立行があれば、telemetryのサンプルが無くても1行の注意とsignalが出る"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert text.count("\n") == 1
+        assert "全文索引の不整合" in text
+        assert "diagnostics_json" not in text
+        rows = _signal_rows(conn, "hook:search_health")
+        assert [r["summary"] for r in rows] == ["全文索引にsearch_indexと合わない行がある"]
+    finally:
+        conn.close()

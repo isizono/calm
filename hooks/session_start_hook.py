@@ -1056,7 +1056,7 @@ def _build_snapshot_section(conn, session_id: str | None = None, source: str | N
 
 
 def _build_search_health_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # conn, session_id, source, **_kwargs: 全セクション共通シグネチャ
-    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を検知する。
+    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を、全文索引から不整合を検知する。
 
     閾値超過時のみ1行の注意を返し、signal_eventsにmachine_errorとして記録する
     （summaryは数値を含まない固定文のため、同じ異常が続く間はfingerprint dedupで
@@ -1067,10 +1067,12 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
         return ""
 
     parts = [w.lstrip("- ") for w in result.warnings]
-    line = (
-        "⚠️ 検索品質の劣化を検知: " + "、".join(parts)
-        + "。search_telemetryのdiagnostics_jsonを集計して確認してください。"
-    )
+    hints = []
+    if result.degraded_unhealthy or result.qe_unhealthy:
+        hints.append("search_telemetryのdiagnostics_jsonを集計して確認してください。")
+    if result.index_unhealthy:
+        hints.append("全文索引（search_index_fts）をsearch_indexから全量で作り直すと直ります。")
+    line = "⚠️ 検索品質の劣化を検知: " + "、".join(parts) + "。" + "".join(hints)
 
     if result.degraded_unhealthy:
         try_capture_signal(
@@ -1090,6 +1092,16 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
             detail=(
                 f"qe_fired_ratio={result.qe_fired_ratio:.3f} "
                 f"({result.qe_fired_count}/{result.qe_sample_count})"
+            ),
+        )
+    if result.index_unhealthy:
+        try_capture_signal(
+            kind="machine_error",
+            summary="全文索引にsearch_indexと合わない行がある",
+            source="hook:search_health",
+            detail=(
+                f"fts_orphan={result.fts_orphan_count} "
+                f"retracted_indexed={result.retracted_indexed_count}"
             ),
         )
 

@@ -1001,6 +1001,57 @@ class TestApplyReimport:
         assert row["decision"] == "Original decision"
         assert row["reason"] == "Original reason"
 
+    def test_apply_skips_update_of_locally_retracted_material(self, dbs, mock_embedding_server):
+        """ローカルで取り下げた資材は、上流で中身が変わっていても更新しない。
+        取り下げ済みの行は検索索引から外れているので、更新すると全文索引に
+        孤立行ができ、後から作った別の記録が取り下げた資材の語で当たっていた。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(title="Upstream Material", content="xkqmarker upstream body")
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        local_m = _material(title="Local Material", content="local body")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('material', ?, 'team-a', ?, 'stale-hash-does-not-match', 'prior-bundle')",
+                (local_m, m1),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        retract("material", [local_m])
+
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+        assert result["updated"] == {}
+        assert result["skip_reasons"] == {"locally_retracted": 1}
+
+        row = _fetch_row("materials", local_m)
+        assert row["title"] == "Local Material"
+        assert row["content"] == "local body"
+
+        _material(title="Later Material", content="later body")
+        conn = get_connection(load_vec=False)
+        try:
+            orphan_fts_rowids = conn.execute(
+                "SELECT search_index_fts.rowid FROM search_index_fts "
+                "LEFT JOIN search_index ON search_index.id = search_index_fts.rowid "
+                "WHERE search_index.id IS NULL"
+            ).fetchall()
+            hits = conn.execute(
+                "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH 'xkqmarker'"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert orphan_fts_rowids == []
+        assert hits == []
+
     def test_apply_on_upstream_change_overwrite_bumps_activity_updated_at(self, dbs, mock_embedding_server):
         db_a, db_b = dbs
         _switch_db(db_a)
