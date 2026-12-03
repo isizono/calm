@@ -120,8 +120,9 @@ _AGENTS_TIMEOUT_SECONDS = 5
 _DENY_REASON = (
     "This is a background (bg) session, and bg sessions cannot spawn another "
     "`claude --bg` (no nested bg sessions allowed). Subagents (Agent tool) "
-    "and Workflow are fine to use from here. If you need more hands, ask the "
-    "orch (interactive) session to spawn a new bg."
+    "are fine to use from here. Use Workflow only when the user has attached "
+    "to this bg session and asked for it in their own words. If you need more "
+    "hands, ask the orch (interactive) session to spawn a new bg."
 )
 
 

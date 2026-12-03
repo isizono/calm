@@ -2,6 +2,7 @@
 import logging
 import re
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
@@ -18,7 +19,11 @@ from src.services.embedding_service import (
 from src.services.pin_service import ENTITY_TABLE_MAP as PIN_ENTITY_TABLE_MAP
 from src.services.pin_service import _add_pin_with_conn, bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.signal_service import capture_signal_safe
 from src.services.tag_service import (
     ensure_tag_ids,
@@ -201,6 +206,7 @@ def add_activity(
     related: list[dict] | None = None,
     pins: list[dict] | None = None,
     check_in: bool = True,
+    check_in_finalize: Callable[[dict, dict], dict] | None = None,
 ) -> dict:
     """
     アクティビティを作成してIDを返す
@@ -222,6 +228,8 @@ def add_activity(
             いずれかの pin が解決できない・存在しない場合、activity 自体の作成も含めて
             全体が失敗する（部分成功はしない）。
         check_in: 作成後にcheck_inを実行するか（デフォルト: True）
+        check_in_finalize: check_inの応答に最後に当てる処理。(check_in結果, 外側の結果)
+            を受け取る。check_inの巻き戻しの範囲に入る
 
     Returns:
         作成されたアクティビティ情報（check_in=Trueの場合はcheck_in_resultを含む）
@@ -331,6 +339,9 @@ def add_activity(
             except Exception:
                 result["available_intents"] = []
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {
@@ -355,7 +366,14 @@ def add_activity(
         from src.services.checkin_tier_service import (
             collect_and_assemble as do_check_in,
         )
-        check_in_result = do_check_in(activity_id)
+        finalize = None
+        if check_in_finalize is not None:
+            outer = dict(result)
+
+            def finalize(check_in_result: dict) -> dict:
+                return check_in_finalize(check_in_result, outer)
+
+        check_in_result = do_check_in(activity_id, finalize=finalize)
         result["check_in_result"] = check_in_result
 
     return result

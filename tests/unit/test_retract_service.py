@@ -482,6 +482,48 @@ class TestUnretractSearchIndexReregistration:
         assert material_id in result["success"]
         assert result["errors"] == []
 
+    def test_retract_again_removes_leftover_index_of_already_retracted(self, temp_db):
+        """取り下げ済みなのにsearch_indexに残っている記録（物理削除を始める前の取り下げ）は、
+        もう一度retractすると索引から消え、retracted_atは変わらない"""
+        from src.services.search_health_service import (
+            count_search_index_inconsistencies,
+        )
+
+        m = add_material(
+            title="m1", content="leftovermarker body", tags=DEFAULT_TAGS, source="test"
+        )
+        material_id = m["material_id"]
+
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE materials SET retracted_at = '2020-01-01 00:00:00' WHERE id = ?",
+                (material_id,),
+            )
+            conn.commit()
+            assert count_search_index_inconsistencies(conn) == (0, 1)
+        finally:
+            conn.close()
+
+        result = retract("material", [material_id])
+        assert material_id in result["success"]
+
+        conn = get_connection()
+        try:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM search_index WHERE source_type='material' AND source_id=?",
+                (material_id,),
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM search_index_fts WHERE search_index_fts MATCH 'leftovermarker'"
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT retracted_at FROM materials WHERE id = ?", (material_id,)
+            ).fetchone()[0] == "2020-01-01 00:00:00"
+            assert count_search_index_inconsistencies(conn) == (0, 0)
+        finally:
+            conn.close()
+
     def test_undo_reregisters_vec_index(self, temp_db, mock_embedding_server):
         """un-retract後、vec_indexにも再登録される（embedding再生成、commit後ベストエフォート）"""
         m = add_material(title="m1", content="m1 body", tags=DEFAULT_TAGS, source="test")

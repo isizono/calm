@@ -295,7 +295,7 @@ class TestActivityCheckinBlock:
     """activity check-in チェック"""
 
     def test_no_checkin_after_defer_turns_blocks(self, env_setup):
-        """猶予期間後（turn==3）でcheck-in未呼出 → block"""
+        """猶予期間後（turn>=3）でcheck-in未呼出 → block"""
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -315,6 +315,41 @@ class TestActivityCheckinBlock:
         )
         assert result["decision"] == "block"
         assert "check-in" in result["reason"]
+
+    def test_turn_jumping_past_defer_turn_still_blocks(self, env_setup):
+        """1回のStopの間にturnが3を飛び越えても（resumeでの読み直し等）、未発火ならblockする"""
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        entries = []
+        for i in range(5):
+            entries.append(_make_user_entry(f"msg{i}"))
+            entries.append(_make_assistant_entry(text=f"response {i}"))
+        _write_transcript(entries, transcript)
+
+        result = _run_stop_hook(
+            str(transcript), "test-session", env_setup["env_override"],
+        )
+        assert result["decision"] == "block"
+        assert "check-in" in result["reason"]
+
+    def test_checkin_block_fires_only_once_per_session(self, env_setup):
+        """一度発火したら、check-inが無いまま後のturnが進んでも再びblockしない"""
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        entries = []
+        for i in range(3):
+            entries.append(_make_user_entry(f"msg{i}"))
+            entries.append(_make_assistant_entry(text=f"response {i}"))
+        _write_transcript(entries, transcript)
+        first = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert first["decision"] == "block"
+        # block上限による強制approveを経て、block_countはリセットされる
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert not (state_dir / "block_count_test-session").exists()
+
+        entries += [_make_user_entry("msg3"), _make_assistant_entry(text="response 3")]
+        _write_transcript(entries, transcript)
+        later = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert later == {}
 
     def test_two_turn_session_never_blocks(self, env_setup):
         """2件のユーザー発言で終わるセッション（軽量セッション）はcheck-in未呼出でもblockされない"""
@@ -396,6 +431,62 @@ class TestActivityCheckinBlock:
             str(transcript), "test-session", env_setup["env_override"],
         )
         assert result == {}
+
+
+class TestFailedCheckInIsNotCounted:
+    """check_inがエラーで終わったら、Stopはcheck-in済みと数えず生存印も打たない。"""
+
+    def test_failed_check_in_blocks_and_does_not_record_activity(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry(
+                    "tu_0", json.dumps({"error": {"code": "DATABASE_ERROR", "message": "x"}})
+                ),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result.get("decision") == "block"
+        assert not (state_dir / "checked_in_activity_test-session").exists()
+
+    def test_falsification_successful_check_in_is_recorded(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"anchor": {"activity": {"id_raw": 42}}})),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result == {}
+        assert (state_dir / "checked_in_activity_test-session").read_text().strip() == "42"
 
 
 class TestCheckedInAt:

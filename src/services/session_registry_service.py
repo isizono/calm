@@ -19,6 +19,7 @@ tmp→``os.replace`` で更新するため inode が入れ替わり、data file 
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import unicodedata
@@ -204,6 +205,43 @@ def _gc(sessions: dict) -> bool:
     return changed
 
 
+def snapshot_checkin_entry(bridge_session_id: str | None) -> tuple[str, dict | None] | None:
+    """register_checkinが書き換える前の、呼び出し元セッションの行を控える。
+
+    check_inが後で失敗したときにrestore_checkin_entryで元へ戻すための控え。
+    CLIを解決できなければNone（register_checkinも何も書かない）。
+    """
+    if not bridge_session_id:
+        return None
+    cli = session_identity.resolve_cli_session(bridge_session_id)
+    if cli is None or not cli.get("cli_session_id"):
+        return None
+    cli_session_id = cli["cli_session_id"]
+    with _locked():
+        entry = _load()["sessions"].get(cli_session_id)
+    return cli_session_id, (copy.deepcopy(entry) if isinstance(entry, dict) else None)
+
+
+def restore_checkin_entry(snapshot: tuple[str, dict | None], *, activity_id: int) -> None:
+    """check_inが失敗したとき、register_checkinが書いた行を控えの値へ戻す。
+
+    今の行がこのcheck_in（activity_id）の書いたものでなければ、その後の別の
+    check_inの書き込みなので触らない。控えが無い（行が無かった）なら行を消す。
+    """
+    cli_session_id, previous = snapshot
+    with _locked():
+        data = _load()
+        sessions = data["sessions"]
+        current = sessions.get(cli_session_id)
+        if not isinstance(current, dict) or current.get("alias_activity_id") != activity_id:
+            return
+        if previous is None:
+            del sessions[cli_session_id]
+        else:
+            sessions[cli_session_id] = previous
+        _save(data)
+
+
 def register_checkin(
     *,
     bridge_session_id: str | None,
@@ -373,6 +411,8 @@ __all__ = [
     "registry_path",
     "derive_alias",
     "register_checkin",
+    "restore_checkin_entry",
+    "snapshot_checkin_entry",
     "list_sessions",
     "set_alias",
     "is_session_alive",

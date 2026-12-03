@@ -2,8 +2,8 @@
 watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
-last-synced: 2026-12-02
-last-synced-migration: 0095
+last-synced: 2026-12-03
+last-synced-migration: 0098
 -->
 
 # CALM DBスキーマ v0
@@ -228,6 +228,8 @@ erDiagram
 - タグ・リレーション・検索インデックス・embedding のいずれにも接続しない。事実上「設定/ポリシー」として独立
 - 0058 で description / trigger_mode / importance_score / last_recalled_at を追加し、SessionStart全件全文注入からalways/intelligently分割注入に変更
 - 0059 で status を追加し、intelligently層マニフェストのソートに importance_score（昇順、1が最優先）を使うよう変更
+- 無効の印は `active` と `status` の2列ある。どちらを正にするかは未決のため、配信（always全文・
+  intelligentlyマニフェスト）とアプリ層のalwaysプール合計は、`active=1` かつ `status='active'` だけを数える
 - 0060 で、0058時点の既定値1.0が新しい意味づけ（1=critical）と衝突しないよう
   trigger_mode='intelligently'かつimportance_score=1.0（未設定）のhabitを3（default）に
   補正したうえで、importance_scoreにCHECK(IN (1, 2, 3))を追加（テーブル再構築）
@@ -237,9 +239,12 @@ erDiagram
 - 0065 で、`trigger_mode='always'` かつ `active=1` な habit の content 合計文字数が
   2000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否するDBトリガー
   （ラチェット型天井、縮む変更は天井超過中でも常に許可）を追加。アプリ層
-  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険
+  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険。
+- 0098 で、この2トリガーを `status='active'` のものだけで数えるよう差し替えた（アプリ層のゲート・配信と
+  同じ集合。UPDATE トリガーの対象列に `status` を加え、archived→active の復帰も見張る）。
+  archived の always habit は天井の合計に入らない
 
-関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）
+関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）/ 0098（天井トリガーを status='active' だけで数える）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `habits` 節参照。
 
@@ -251,6 +256,10 @@ namespace + name による分類タグ。
 - 0009 で新設。当初 namespace CHECK は `('', 'domain', 'scope', 'mode')`
 - 0014 で `scope` を素タグに降格、`mode` → `intent` リネーム、CHECK = `('', 'domain', 'intent')`
 - 0012 で notes、0015（重複番号片方）で canonical_id、0024 で description 追加
+- canonical_id を設定する（別名に統合する）と、`tag_service.TAG_REFERENCES` に並ぶ列をすべて
+  canonical 側へ付け替える。記録の5つの中間表・`ask_tags`・tag が起点か終点の `pins`・`subjects.tag_id`。
+  主キーが重なる行は先に消し、tag 同士の pin が自分自身を指すようになったものも消す。
+  `hint_cooldowns` は一時的な抑止の状態なので付け替えない
 - 0039（重複番号片方 `extend_tag_namespace`）で namespace CHECK 制約自体を撤廃し、任意 TEXT を受け付ける形に再構築（妥当性は Python 層で検証）
 - 0061 で archived_at / archived_reason 追加。tag notes の自動注入からは除外しつつ、
   search 等の取得系では削除せずラベル付きで下位表示するための退役フラグ
@@ -377,8 +386,9 @@ contentless FTS5 仮想テーブル。`search_index.id` を rowid に持ち、`t
 補足:
 - contentless のため `snippet()` は本文を保持しない（先頭 N 字を返すのみ、FTS マッチ位置から抽出されない）
 - 全エンティティのトリガー（`trg_search_*_insert/update/delete`）が search_index と並行に FTS5 を更新する
+- 0072 / 0097 で全量を作り直した（孤立行・rowid の衝突・削除値の食い違いの後始末。contentless のため `rebuild` が使えず、`delete-all` のあと search_index から入れ直す。0097 と保守スクリプトの作り直しは、元の行が無い search_index の行を入れない）
 
-関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）
+関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）/ 0072 / 0096（UPDATE トリガーを本文の列に絞る）/ 0097
 
 カラム一覧・インデックス: `db-schema-tables.md` の `search_index_fts` 節参照。
 
@@ -761,6 +771,12 @@ sqlite-vec の vec0 仮想テーブル、384次元の埋め込みを保持する
 ### 5.4 同期トリガー
 
 各エンティティテーブルに INSERT / UPDATE / DELETE トリガーが定義され、search_index と search_index_fts へ同時書き込みする。テーブル定義変更（カラム追加・CHECK 制約変更）のたびにトリガーは DROP → 再 CREATE される（migration を遡ると 0002 / 0003 / 0005 / 0006 / 0007 / 0010 / 0011 / 0026 / 0027 / 0030 / 0037 / 0046（decisions/discussion_logs のtopic_id NULLABLE化に伴う再作成）と多数回再出現）。
+
+UPDATE トリガーは 0096 から、FTS に入れる列と search_index.title を作る列（topic・activity は title / description、decision は title / decision / reason、log・material は title / content）の UPDATE でだけ、しかも search_index に行があるときだけ発火する（`AFTER UPDATE OF ... WHEN EXISTS (...)`）。それまでは列を問わず発火し、取り下げで search_index の行が消えた記録に UPDATE が走ると rowid=NULL で FTS5 に書き込み、後から作られる別の記録と rowid が衝突する孤立行を作っていた。
+
+FTS5 の行は contentless なので、消すときは挿入時と同じ値を渡す。decision は FTS の title に本文（`decision`）を入れ、search_index.title には表示用の `COALESCE(title, decision)` を入れるので、削除では search_index.title でなく本文を渡す（`retract_service._FTS_TITLE_QUERY`）。
+
+索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。照合は FTS5 の全件走査なので起動ごとには行わず、スナップショットと同じ間隔（`CALM_SNAPSHOT_INTERVAL`）で1回にする。前回の結果は DB と同じ階層の `search_index_check.json` に残し、前回不整合があった間は直ったかを見るため毎回照合する。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意の直し方は種類で分ける。取り下げ済みで残る行は、その記録をもう一度 retract すれば消える（retract は取り下げ済みの記録でも索引に残った行を消す。注意に対象の記録を最大3件出す）。対応行の無い行はツールからは直せず、保守スクリプト `scripts/rebuild_search_index_fts.py`（実装は `search_health_service.rebuild_search_index_fts_with_conn`）で 0097 と同じ全量の作り直しをする（作り直す前に manual のスナップショットを取る）。
 
 retract 時は search_index / search_index_fts / vec_index（embedding_service経由）から該当エントリを同一SAVEPOINT内で物理削除する（`retract_service._delete_search_index_entry` + `embedding_service.delete_embedding_with_conn`）。§8 課題6(b) の「retractしてもsearch_indexの物理削除がない」という記述は古く、現在は物理削除される。
 

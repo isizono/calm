@@ -86,8 +86,8 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 `control.neighbor_asks`は、このactivityと隣の作業（goalの親子関係にある作業、`depends_on`でつながる作業。向きは問わない）を止めている、未決（open）または回答済み未トリアージのaskのうち、このactivity自身は止めていないもの。`{items: [{id_raw, question, status, activity}], more?, next?}`で、`activity`はどの作業のaskかを示す作業の題。回答本文は載せない。`control.recent_settled_asks`は、このactivityと隣の作業を止めていたaskのうちトリアージから7日以内のもの。`{items: [{id_raw, question, activity, outcome, detail}], more?, next?}`で、`outcome`は`promoted`|`dismissed`、`detail`はpromoteなら昇格先decisionの見出し、dismissなら却下理由。どちらも新しい順に最大3件、超過分は`more`（件数）と`next`（超過したaskを止めている作業ごとの`get_asks(blocking_activity_id=<その作業>, status=null)`へのポインタ。最大3件）に畳み、該当が無ければキー自体を省く。`control`は10,000字の予算に数えない枠なので、予算の切り詰め対象は変わらない。
 `control.decision_candidates`は、記録役が決定事項の候補として退避したmaterial（素タグ`recorder-decision-candidate`）のうち、閉じていないものを新しい順に出す。対象は、このactivityに直接つながる候補と、このactivityの関連topicに属する候補。閉じているとは、retractされている、またはdecisionとの関係（`add_relation`）を持つこと。`{items: [{id_raw, title}], guide, more?}`で、`items`は最大3件（titleは60字で切る）、超過分は`more`（残りの件数）に畳む（ポインタは付けない。閉じると残りが次のcheck_inで出る）。`guide`は閉じ方の案内で、本文に明示的な承認があれば`add_decisions`で決定事項にして候補と`add_relation`で結ぶ（同じ決定事項が既にあればそれと結ぶ）、合意でなかったなら`retract`、曖昧ならユーザーに確かめる、という内容。該当が無ければキー自体を省く。`control`の3,000字の天井の中に収まるよう件数とtitleの長さを絞っている。
 `env.session`は呼び出し元のClaude Code CLIプロセスを解決できた場合`{"name": str, "alias": str, "alias_collision": bool}`、解決できない場合（非CLIクライアント、launcher登録が間に合っていない起動直後等）は`{"registered": false, "reason": "cli_unresolved"}`。このセッション別名レジストリ更新はベストエフォートであり、失敗してもcheck_in本体は成功応答を返す。`alias_collision`がtrueの場合にユーザーへ伝えるかどうかは呼び出し側（check-inスキル等）の責務であり、`env.hints`には重複させない。詳細は2.42bを参照。
-応答全体が10,000字を超えるときは`truncated`キーが付く（`{budget, before, after, over_budget, cuts: [{section, kept, cut, next?}, ...]}`）。`section`はドット区切りの入れ子パス（例: `anchor.pinned`、`catalog.map`）。`catalog.map`/`catalog.logs`/`context.materials`/`context.activities`/`context.decisions`/`context.latest_log`/`anchor.pinned`の順に切り詰められる。`control`（goal/asks/dependencies）と`env.tag_notes`はこの10,000字には数えず、それぞれ3,000字・6,000字の天井を別に持つ（超過時は`truncated.control_over`/`tag_notes_over`が立つ。`tag_notes_over`は、2回目以降に畳んだ項目を出さなくなった呼び出しでも立ったままになる）。
-**副作用**: statusがin_progress以外なら自動的にin_progressに更新。
+応答全体が10,000字を超えるときは`truncated`キーが付く（`{budget, before, after, over_budget, cuts: [{section, kept, cut, next?}, ...]}`）。`section`はドット区切りの入れ子パス（例: `anchor.pinned`、`catalog.map`）。`catalog.map`/`catalog.logs`/`context.materials`/`context.activities`/`context.decisions`/`context.latest_log`の順に切り詰められる。次の4つはこの10,000字に数えない。`control`（goal/asks/dependencies等）は3,000字の天井を持つが、超えても`truncated.control_over`を立てるだけで畳まない。`env.tag_notes`は6,000字、`env.subjects`は2,000字の天井を持ち、超えると畳んで`truncated.tag_notes_over`/`subjects_over`を立てる（`tag_notes_over`は、2回目以降に畳んだ項目を出さなくなった呼び出しでも立ったままになる）。`anchor.pinned`は字数の天井を持たず、本文を持つ種類（decision・log・material）を合わせて10件（`CALM_CHECKIN_PINNED_MAX_ITEMS`）まで全文で出し、超えた分は`{id_raw, title, chars, next}`のスタブにする（`cuts`に`anchor.pinned`の行が付く）。したがって応答の実質の上限は「10,000字＋control＋tag_notes 6,000字＋subjects 2,000字＋pinned」で、最後の防波堤として応答全体を32,000字に抑える。この32,000字は`truncated`を付けた後の全体で測り、予算の後に足されるもの（宛先候補、add_activityの外側のキー）の分を空けておく。これを超えたときだけ、pinnedの大きい要素の先頭を残して切り（`content_truncated`とポインタが付き、`cuts`の行に`hard_max: true`）、それでも超えれば削る枠を超過分だけ狭めてもう一度削り（その`cuts`の行にも`hard_max: true`）、なお超えれば`anchor.activity.description`を切る（`truncated.hard_max`）。手段を使い切っても超えるときは`truncated.hard_max_unmet: true`を立てる。`cuts[].next`のtopicごとのポインタは先頭5件まで。
+**副作用**: statusがin_progress以外なら自動的にin_progressに更新し、in_progressにできたらheartbeatを今にする（どちらも応答の組み立てより先にコミットする。再オープンしたactivityを止めているaskを拾うため）。応答の組み立てや、その後の最終化（flavorの展開・全体予算）が例外で終わり`DATABASE_ERROR`を返すときは、status・更新日時・heartbeatと、セッション別名レジストリの行をcheck_in前の値に戻す（その間に別の書き込みでstatusや行が変わっていれば戻さない）。add_activity(check_in=True)の中のcheck_inも同じ。
 **呼び出し基準**: 既存アクティビティに関連する作業を始めるとき。
 
 ### 2.19 対象への自動リンク（add_activity / add_decisions / add_logs / add_material）
@@ -192,8 +192,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `selection`は`manifest.yaml`の`selection`フィールドにそのまま書き込まれるだけで、読み取り側の実装は無い。
 
 **import_bundle**:
-- dry_run: (a) 再importの冪等性（hash一致は変化なし、不一致はtopic/activity/materialなら上書き候補・decision/logなら既定skip+警告） (b) ネイティブ重複の疑い（新規分のembedding類似検索。サーバー未起動時は`degraded=True`で継続） (c) タグ衝突（merge/create/archived_hit/alias_hitの4区分。domainタグ・notes持ちは`review_required`）を判定する。
-- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。タグ紐付けは追加のみ（外れたタグは削除しない）。
+- dry_run: (a) 再importの冪等性（hash一致は変化なし、不一致はtopic/activity/materialなら上書き候補・decision/logは本文を書き換えないので常にskip+警告） (b) ネイティブ重複の疑い（新規分のembedding類似検索。サーバー未起動時は`degraded=True`で継続） (c) タグ衝突（merge/create/archived_hit/alias_hitの4区分。domainタグ・notes持ちは`review_required`）を判定する。
+- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。ローカルで取り下げ済みの記録は更新しない（`skip_reasons.locally_retracted`に数える）。decision/logは`resolutions`の`on_upstream_change: "overwrite"`や`entity_overrides`の`import`を指定しても更新せず、`warnings`に`append_only_not_overwritten`を返す。タグ紐付けは追加のみ（外れたタグは削除しない）。
 
 ---
 
@@ -235,6 +235,12 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 ### 4.1c ユーザーに質問する前の確かめ（find_answers・add_askのanswer_candidates）
 `find_answers(question)`は、項目に結び付かない自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順（活動・資材は最終更新、ほかは作成時刻）に最大5件返す。返り値は`{concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}`。照合の規則は4.1bと同じで、待ち始め・スレッド・主題による絞り込みは無い。質問から使える語が1つしか無ければ1語の一致でよい。`add_ask`の応答にも、起票した問いについて同じ結果が`answer_candidates`として付く（見つかったときだけ。読み方は`answer_candidates_hint`）。
+
+### 4.1d 記録の形の検査
+- `add_topic` / `add_activity` / `add_material`、およびタグを全置換する`update_activity(tags=)` / `update_material(tags=)`は、タグに`domain:`が1つも無ければ`DOMAIN_TAG_REQUIRED`で拒否する（ツールの入口で見る。サーバー自身が作る記録＝点検の資材・tag notesの退避は対象外）。判定は別名を解決した後で行い、domainタグの別名になっている素タグも数える。タグの全置換では、置換前の記録にもdomainが無ければdomainの無い置換を通す（domainを持つ記録からdomainを外す置換だけを拒否する。domainの無い古い記録で、読んだタグを付け替える呼び出しを止めないため）。decision/logは所属topicのタグを継承するので、明示タグには求めない。
+- `add_logs`は`add_decisions`と同じく`topic_id`必須（無ければitemエラー）。
+- `remove_relation`は、decision/logの唯一のtopic所属を外す削除を何も消さずに`LAST_TOPIC_MEMBERSHIP`で拒否する。付け替えは新しいtopicを足してから古いtopicを外す。
+- `add_relation`（すべてのrelation_type）と、作成時の`related`は、両端のどちらかが存在しなければ何も書かずに`NOT_FOUND`を返す。インポートでは張らずに`dropped_edges`に数え、所属topicを1つも張れなかったdecision/logは作ったうえで`warnings`に`no_topic_membership`を返す。`set_subject`の`link`は以前から相手の実在を確かめる。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

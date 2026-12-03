@@ -35,6 +35,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
 from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
@@ -68,7 +69,13 @@ def _resolve_db_path() -> str:
 
 
 def _connect() -> sqlite3.Connection | None:
-    """DB接続を試みる。失敗したらNone（呼び出し側でfail-open扱いする）。"""
+    """DB接続を試みる。失敗したらNone（呼び出し側でfail-open扱いする）。
+
+    リモート接続（CALM_URL）のときもNone。feedbackの規則はリモートのDBにあり、
+    ローカルDBの規則で判定すると別の記録に従って止めてしまう。
+    """
+    if is_remote_connection():
+        return None
     try:
         conn = sqlite3.connect(_resolve_db_path(), timeout=5.0)
         conn.row_factory = sqlite3.Row
