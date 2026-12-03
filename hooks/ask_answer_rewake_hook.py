@@ -66,7 +66,7 @@ _RESOLVED_STATUSES = ("answered", "promoted", "dismissed")
 _ANSWERED_TEMPLATE = (
     "CALM: ask #{id} に回答がありました(status: answered)。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
-    "読んだら早めに triage_ask で処理済みにしてください"
+    "読んだら早めに resolve_ask(action='triage', verdict=...) で処理済みにしてください"
     "(決定として残す内容なら promote、そうでなければ dismiss)。"
 )
 _OTHER_RESOLVED_TEMPLATE = (

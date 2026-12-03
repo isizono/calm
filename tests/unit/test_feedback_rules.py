@@ -357,3 +357,77 @@ class TestOutputTiming:
         assert evaluate_condition(self._TEXT_COND, timing="output", output_text="これは既に記録済み")
         assert not evaluate_condition(self._TEXT_COND, timing="output", output_text="無関係")
         assert not evaluate_condition(self._TEXT_COND, timing="output", prompt_text="既に記録")
+
+
+# 予約名を使わない既存の書式の条件。(condition, timing, 評価の引数, 期待値)
+_LEGACY_CASES = [
+    ({"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "git push"}]},
+     "pre_tool", {"tool_name": "Bash", "tool_input": {"command": "git push"}}, True),
+    ({"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "git push"}]},
+     "pre_tool", {"tool_name": "Bash", "tool_input": {"command": "ls"}}, False),
+    ({"tool": None, "all": [{"field": "content", "op": "len_gt", "value": 3}]},
+     "pre_tool", {"tool_name": "Write", "tool_input": {"content": "abcd"}}, True),
+    ({"tool": None, "all": [{"field": "error", "op": "regex", "value": "timeout"}]},
+     "tool_fail", {"tool_input": {}, "error_text": "read timeout"}, True),
+    ({"tool": "Bash", "all": []}, "pre_tool", {"tool_name": "Bash", "tool_input": {}}, True),
+    ({"tool": "Bash", "all": []}, "pre_tool", {"tool_name": "Read", "tool_input": {}}, False),
+    ({"tool": None, "all": []}, "tool_fail", {}, True),
+    ({"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "覚えて"}]},
+     "utterance", {"prompt_text": "これ覚えて"}, True),
+    ({"tool": None, "all": [{"field": "text", "op": "regex", "value": "記録済み"}]},
+     "output", {"output_text": "記録済み"}, True),
+    ({"tool": None, "all": [{"field": "cwd", "op": "regex", "value": "^/in-input$"}]},
+     "pre_tool", {"tool_input": {"cwd": "/in-input"}}, True),
+    ({"tool": None, "all": [{"field": "repo", "op": "regex", "value": "^in/input$"}]},
+     "pre_tool", {"tool_input": {"repo": "in/input"}}, True),
+    ({"tool": None, "all": [{"field": "a.cwd", "op": "regex", "value": "^/nested$"}]},
+     "tool_fail", {"tool_input": {"a": {"cwd": "/nested"}}}, True),
+    ({"tool": None, "all": [{"field": "cwd", "op": "regex", "value": "from-hook"}]},
+     "pre_tool", {"tool_input": {}}, False),
+]
+
+
+@pytest.mark.parametrize("cwd", [None, "/from-hook"])
+@pytest.mark.parametrize("condition,timing,kwargs,expected", _LEGACY_CASES)
+def test_conditions_without_reserved_fields_ignore_cwd(condition, timing, kwargs, expected, cwd):
+    extra = {} if cwd is None else {"cwd": cwd}
+    assert evaluate_condition(condition, timing=timing, **kwargs, **extra) is expected
+
+
+def _field_cond(field: str, value: str = "calm") -> dict:
+    return {"tool": None, "all": [{"field": field, "op": "regex", "value": value}]}
+
+
+class TestReservedFields:
+    @pytest.mark.parametrize("timing", ["pre_tool", "tool_fail"])
+    def test_cwd_match_and_mismatch(self, timing):
+        assert evaluate_condition(_field_cond("$cwd"), timing=timing, cwd="/w/calm")
+        assert not evaluate_condition(_field_cond("$cwd"), timing=timing, cwd="/w/other")
+
+    @pytest.mark.parametrize("field", ["$cwd", "$repo"])
+    @pytest.mark.parametrize("cwd", [None, "", 123, ["/w/calm"]])
+    def test_unusable_cwd_never_matches(self, field, cwd):
+        assert not evaluate_condition(_field_cond(field, ".*"), timing="pre_tool", cwd=cwd)
+
+    def test_cwd_does_not_read_tool_input_key(self):
+        assert not evaluate_condition(_field_cond("$cwd"), timing="pre_tool", tool_input={"$cwd": "calm"})
+
+    def test_stored_unknown_dollar_field_is_a_dot_path(self):
+        assert evaluate_condition(_field_cond("$foo"), timing="pre_tool", tool_input={"$foo": "calm"})
+
+    @pytest.mark.parametrize("field", ["$cwd", "$repo"])
+    @pytest.mark.parametrize("timing", ["pre_tool", "tool_fail"])
+    def test_validate_accepts_reserved_fields(self, field, timing):
+        cond = _field_cond(field)
+        assert validate_condition(cond, strength="notify", timing=timing) == cond
+
+    @pytest.mark.parametrize("field", ["$cwd", "$repo"])
+    @pytest.mark.parametrize("timing", ["utterance", "output"])
+    def test_validate_rejects_reserved_fields_on_text_timings(self, field, timing):
+        with pytest.raises(ConditionError):
+            validate_condition(_field_cond(field), strength="notify", timing=timing)
+
+    @pytest.mark.parametrize("field", ["$foo", "$cwd.x", "$"])
+    def test_validate_rejects_unknown_dollar_field(self, field):
+        with pytest.raises(ConditionError, match="field"):
+            validate_condition(_field_cond(field), strength="notify", timing="pre_tool")
