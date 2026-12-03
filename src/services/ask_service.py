@@ -895,8 +895,9 @@ def settle_by_record_with_conn(
     呼び出し側のトランザクションの中で使う。open なら answered にしてから、answered で
     未振り分けなら、decision の記録は promoted（promoted_decision_id にその decision）、
     log の記録は dismissed（理由に答えの記録）にする。答えはもう記録にあるので、
-    振り分け待ちに残して同じ内容の decision をもう1件作らせないため。回答本文と理由は
-    記録の題で書き、内部番号は書かない。振り分けたら、同じ ask に束縛された別の条件
+    振り分け待ちに残して同じ内容の decision をもう1件作らせないため。回答本文と理由
+    （triage_reason。promote でも書き、resolves で自動で振り分けたことを残す）は記録の題で
+    書き、内部番号は書かない。振り分けたら、同じ ask に束縛された別の条件
     （ask が二つ以上の goal の作業を止めていたときの、ほかの goal の条件）も
     close_ask_conditions_with_conn で satisfied にし、束縛をその記録に向ける。resolves で
     閉じる条件そのものは、呼び出し側が先に束縛を記録へ向けておく。
@@ -923,15 +924,16 @@ def settle_by_record_with_conn(
     elif row["status"] != "answered" or row["triage"] is not None:
         return {"answered": False, "_notify_wanted": False}
 
+    auto_reason = f"答えは{label}「{title}」に記録済み（resolvesで閉じた）"
     if record_type == "decision":
         conn.execute(
             """
             UPDATE asks
             SET status = 'promoted', triage = 'promote', triaged_at = CURRENT_TIMESTAMP,
-                triaged_session_id = ?, promoted_decision_id = ?
+                triaged_session_id = ?, promoted_decision_id = ?, triage_reason = ?
             WHERE id = ? AND status = 'answered' AND triage IS NULL
             """,
-            (session_id, record_id, ask_id),
+            (session_id, record_id, auto_reason, ask_id),
         )
     else:
         conn.execute(
@@ -941,7 +943,7 @@ def settle_by_record_with_conn(
                 triaged_session_id = ?, triage_reason = ?
             WHERE id = ? AND status = 'answered' AND triage IS NULL
             """,
-            (session_id, f"答えは{label}「{title}」に記録済み（resolvesで閉じた）", ask_id),
+            (session_id, auto_reason, ask_id),
         )
     close_ask_conditions_with_conn(
         conn, ask_id, state="satisfied",

@@ -227,6 +227,9 @@ class TestResolvesOnAddDecisions:
         # 答えの decision がもうあるので、同じ内容の decision をもう1件作らせない
         assert (ask["status"], ask["triage"], ask["promoted_decision_id"]) == ("promoted", "promote", decision_id)
         assert ak.get_asks(status="answered")["asks"] == []
+        # 人やAIがtriageで振り分けたもの（理由なし）と、resolvesで自動で振り分けたものを見分けられる
+        assert ask["triage_reason"]
+        assert f"D#{decision_id}" not in ask["triage_reason"]
 
     def test_satisfied_condition_is_item_error_and_decision_not_created(self, temp_db):
         goal_id, (cond_id,) = _goal_with([HUMAN])
