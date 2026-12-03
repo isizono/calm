@@ -160,14 +160,15 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 ### 2.36 get_overview
 
-DBの現状（アクティビティのstatus/heartbeat、askのstatus）から4節を1回で集計する。読み取り専用で、DBを一切書き換えない。
+DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5節を1回で集計する。読み取り専用で、DBを一切書き換えない。
 
-- `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が`days`日以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
+- `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
+- `stalled`: in_progressのまま、heartbeatが生きておらず12時間以上触られていないもの。止まっている時間（`hours_idle`）と、最後に触ったセッションが終わったか（`session_ended`、不明はnull）つきで新しく止まった順に返す。止まった作業はここで拾い直す。
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
-- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。担い手がhumanでopenのgoal条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（completed・shelvedのactivityに残った閉じ忘れ）に、条件文・goalのhandle・activity・経過日数（条件の更新日時から）つきで古い順に返す。
-- `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は「in_progressと宣言されているが`days`日動いていない」件数。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
+- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（completed・shelvedのactivityに残った閉じ忘れ）に、条件文・goalのhandle・activity・経過日数（条件の更新日時から）つきで古い順に返す。
+- `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
 
-`working`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らないopen ask全体の件数なので`count`と一致しないことがある。
+`working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らないopen ask全体の件数なので`count`と一致しないことがある。
 
 ### 2.37 export_bundle / import_bundle
 
@@ -205,6 +206,22 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から4�
 ### 4.1 check-in 先行が前提のツール
 - `check_in` の hints は `hint_service` 経由で生成される（recompose_bootstrap/recompose_delta/logs_sparse/direction_overflow/activity_cleanup/notes_over_budget等、詳細は`docs/architecture/components.md`の該当節を参照）。`check_in` を経由せず `update_activity` 等を直接呼ぶ運用では、これらのhintsによる示唆（整理・確認の推奨）を受け取れない。
 - `check_in` を経由しないアクティビティへの操作（`update_activity` 等）は可能だが、その場合 tag_notes の自動注入は行われない。habitsのうち`trigger_mode='always'`のものは`~/.claude/rules`配下の自動生成ファイル経由でセッション起動時に配信されるため、check_inの有無に関係なく反映される（`'intelligently'`はタイトルのみのマニフェスト表示にとどまる）。
+
+### 4.1b 人に聞く項目の「その後の記録」（later_records）
+`get_goal`（人担当のopen条件の各項目）・`check_in`（goalブロックの`later_records`。条件の一覧が畳まれても残る。check_inした活動自身が人の返事で止まっていれば`control.later_records`）・`get_activities`（人の返事で止まっている活動）・`get_asks`（openのask）・`get_overview`（`awaiting_human`のaskと`goal_human_*`の条件）は、待ち始めより後に作られた別の記録のうち、項目と同じ語を含むものを`later_records`（最大5件、各`{type, id_raw, title, created_at, matched}`）として添える。1件でも付いた応答には、読み方を書いた`later_records_hint`が1回だけ付く。人に聞く前に読み、もう済んでいないか確かめるための知らせで、呼び出しを止めはしない。
+
+突き合わせは決定論的で、埋め込みは使わない（`src/services/wait_evidence_service.py`）。
+- 語: 項目の文（askの問い・条件の文）と文脈（goalの一文・活動の題名）から、3字以上のカタカナ・漢字の連なりと英数字の語を取り出す。同義語表の語（サスペンド/スリープ/suspend、再起動/reboot、Wi-Fi/無線LAN など）は1つの語にまとめ、どの書き方の記録も同じ語として引く。全記録の20%を超える記録に出る語は捨て、5%（最低20件）を超える語はありふれた語として扱う
+- 記録: 待ち始めから6時間より後に作られ、取り消されておらず、同じスレッドに属さないもの。同じスレッドは、項目の活動と、goalの条件でそれを束ねる親の活動から、relationsで2段以内の記録と、その中のtopicに属する記録
+- 合う条件: 2語以上が合い、1語以上は項目の文から、1語以上はありふれていない語であること。goal条件では、文脈にだけある珍しい語（どの機械・どの話か）も1語以上含むこと
+- 待ちの報告は除く: 項目の文の語の8割以上（最低3語）を含み、かつ待ちを表す語（待ち・未確認・未検証・残り・まだ など）を含む記録
+- 並び: 合った語の珍しさ（IDF）の合計の大きい順、同点は新しい順。`matched`は項目側の言い方で、項目の文の語を先に並べる
+- 判定済みgoalの条件と、open以外のaskには付けない。hookが使う`get_asks_with_conn`は計算しない
+- 人の返事で止まっている活動: statusがpendingかin_progressで、題名の頭が`[未合意]`・`[確認]`・`[承認待ち]`などか、説明に「未合意」「承認待ち」「返事待ち」「聞いたが未回答」「ブロッカー: ユーザー」などがあるもの（実データではpendingで作られていた）。待ち始めは作成時刻（最終更新はcheck_inのたびに今へ進むため使わない）。語は題名と説明の先頭600字から取る
+- 捨てる語・ありふれた語には件数の下限（50件・20件）がある。記録が少ないうちに、どの語も捨てられて照合が働かなくなるのを防ぐ
+
+### 4.1c ユーザーに質問する前の確かめ（find_answers・add_askのanswer_candidates）
+`find_answers(question)`は、項目に結び付かない自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順（活動・資材は最終更新、ほかは作成時刻）に最大5件返す。返り値は`{concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}`。照合の規則は4.1bと同じで、待ち始め・スレッド・主題による絞り込みは無い。質問から使える語が1つしか無ければ1語の一致でよい。`add_ask`の応答にも、起票した問いについて同じ結果が`answer_candidates`として付く（見つかったときだけ。読み方は`answer_candidates_hint`）。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

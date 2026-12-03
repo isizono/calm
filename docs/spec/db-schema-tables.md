@@ -25,8 +25,8 @@
 | last_heartbeat_at | TEXT | YES | — | — |
 | last_heartbeat_session_id | TEXT | YES | — | — |
 | closed_at | TIMESTAMP | YES | `NULL` | — |
-| closed_by | TEXT | YES | `NULL` | — |
 | closed_reason | TEXT | YES | `NULL` | — |
+| closed_by | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -42,9 +42,9 @@ CREATE TABLE "activities" (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_heartbeat_at TEXT
-, last_heartbeat_session_id TEXT, closed_at TIMESTAMP DEFAULT NULL, closed_by TEXT DEFAULT NULL
+, last_heartbeat_session_id TEXT, closed_at TIMESTAMP DEFAULT NULL, closed_reason TEXT DEFAULT NULL, closed_by TEXT DEFAULT NULL
     CHECK (closed_by IS NULL
-           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external') AND closed_at IS NOT NULL)), closed_reason TEXT DEFAULT NULL)
+           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)))
 ```
 
 </details>

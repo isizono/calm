@@ -1,6 +1,6 @@
 -- Migration 0094: 対象（subject）エンティティの新設と、relations への 'about' リンク追加
 --
--- depends: 0092_feedback_output_timing
+-- depends: 0093_activities_closed_by_auto
 -- destructive: relations の型CHECKに 'subject' と relation_type 'about' を足すため、新テーブルへ全行を写したうえで旧テーブルを DROP TABLE する（行は全件保たれる）
 --
 -- 背景 (D#4776, D#4783, D#4784):

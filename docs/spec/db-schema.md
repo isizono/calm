@@ -167,8 +167,9 @@ erDiagram
 - orch_managed カラムは 0045 で追加されたが、0080 で削除された。従来の素タグ `orch-managed` の存在/不在で表現していた属性を構造的カラムへ昇格したものだった（同migrationで既存タグ付きactivityへの一括反映も実施）。カラム化のもとになった複数 Claude Code セッション運用体系自体が解体され、新規に orch_managed=1 で作成される activity が出なくなった一方、hint抑制等の判定箇所には参照が残り続け「死んだカラム」と誤読されていたため撤去した
 - caller_session_id カラムは 0048 で追加されたが、0057 で削除された（§6）
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
+- closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -780,7 +781,7 @@ tags テーブル用の独立 vec0 仮想テーブル。新規タグ作成時の
 | `retracted_at` | decisions / discussion_logs / materials | activities / discussion_topics / habits | 論理削除（取消し）時刻、NULL=有効 |
 | `last_heartbeat_at` | activities | 他全テーブル | 最終ハートビート時刻 |
 | `status` | activities | 他全テーブル | pending / in_progress / completed / snoozed / shelved |
-| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external、不明ならNULL。completedでないactivityをcompletedにする書き込みでだけ更新し、既にcompletedのactivityでは書き換えない（0077、goal機構§3.28-3.30） |
+| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external/auto、不明ならNULL。completedでないactivityをcompletedにする書き込みと、自動クローズ（auto。completedまたはshelvedにする）でだけ更新し、既にcompletedのactivityでは書き換えない（0077・0093、goal機構§3.28-3.30） |
 | `active` | habits | 他全テーブル | 有効/無効フラグ（数値） |
 | `caller_session_id`（廃止） | — | 全テーブル | 0048 で decisions/discussion_logs/discussion_topics/activities/materials に追加 → 0057 でcapability gating機構撤去に伴い削除済み |
 | `pinned`（廃止） | — | 全テーブル | 0029 で decisions/logs/materials に追加 → 0035 で pins テーブル化により撤去済み |

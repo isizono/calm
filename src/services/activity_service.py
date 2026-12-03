@@ -49,7 +49,7 @@ REAL_STATUSES = {"pending", "in_progress", "completed", "snoozed", "shelved"}
 ACTIVE_STATUSES = ("in_progress", "pending")
 # get_activities用（エイリアス含む）
 VALID_STATUSES = REAL_STATUSES | {"active"}
-# update_activityのclosed_by引数が受け付ける値（'goal_judge'はサーバー専用で引数としては受けない）
+# update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
 
 # 期限切れsnoozed（updated_atがSNOOZE_DURATION_DAYSを超過）をpending相当として扱うための
@@ -538,7 +538,9 @@ def get_activities(
             strip_entity_id_inplace(item)
             activities.append(item)
 
-        return {"activities": activities, "total_count": total_count}
+        result: dict = {"activities": activities, "total_count": total_count}
+        _attach_later_records(conn, result)
+        return result
 
     except Exception as e:
         return {
@@ -549,6 +551,21 @@ def get_activities(
         }
     finally:
         conn.close()
+
+
+def _attach_later_records(conn, result: dict) -> None:
+    """人の返事で止まっている活動に、待ち始めより後の別の記録があれば足す（in-place）。"""
+    from src.services import wait_evidence_service
+
+    found = wait_evidence_service.later_records_for_activities(
+        conn, [a["id_raw"] for a in result["activities"]]
+    )
+    if not found:
+        return
+    for activity in result["activities"]:
+        if activity["id_raw"] in found:
+            activity["later_records"] = found[activity["id_raw"]]
+    result["later_records_hint"] = wait_evidence_service.HINT
 
 
 def get_active_domains_with_conn(conn) -> list[dict]:
@@ -698,8 +715,8 @@ def update_activity(
         tags: 新しいタグ配列（optional、指定時は全置換。1個以上必須）
         closed_by: activityを閉じた意思の主体（"user"|"claude"|"external"）。
             status="completed"と同時のときだけ受け付ける。省略時、紐づくgoalが
-            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'自体は
-            引数として渡せない）
+            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'と、自動で
+            閉じたことを示す'auto'は引数として渡せない）
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
             受け付ける
         move_asks_to: このactivityを止めている未決着ask（openまたは回答済み未triage）の

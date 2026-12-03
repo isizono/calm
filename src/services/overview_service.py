@@ -1,4 +1,4 @@
-"""進行状況の窓 — 4節の集計を1回で返す読み取り専用サービス。
+"""進行状況の窓 — 5節の集計を1回で返す読み取り専用サービス。
 
 読み取り専用であり、DB への書き込みを一切行わない。特に
 activity_service.get_activities が持つ「期限切れ snoozed の自動復活」は
@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES, SNOOZE_DURATION_DAYS
 from src.db import get_connection, row_to_dict
-from src.services import ask_service
+from src.services import ask_service, wait_evidence_service
 from src.services.activity_service import REAL_STATUSES
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import get_entity_tags_batch
@@ -38,6 +38,10 @@ _MAX_LIMIT = 100
 # heartbeat を一度も打っていないアクティビティの last_touch_at が NULL になる。
 _LAST_TOUCH = "MAX(a.updated_at, COALESCE(a.last_heartbeat_at, ''))"
 
+# 最終接触からの経過時間（時間、切り捨て）。秒の整数で引いてから割る。juliandayの
+# 浮動小数で掛け算すると、ちょうど10時間が9.999…になり9に切り捨てられることがある。
+_HOURS_SINCE_TOUCH = f"((strftime('%s', :now) - strftime('%s', {_LAST_TOUCH})) / 3600)"
+
 # 'now'リテラルではなく:nowバインドパラメータを使う。呼び出し元がPythonの
 # datetime.now(timezone.utc)から作った文字列をここへ流し込むことで、テストが
 # 基準時刻をモックで固定できる（SQLiteの'now'はシステム時計を直接読むため
@@ -47,10 +51,35 @@ _LAST_TOUCH = "MAX(a.updated_at, COALESCE(a.last_heartbeat_at, ''))"
 # 第4節の NOT (_HOT) が NULL となって行が両方の節から消える。
 _IS_LIVE = "(COALESCE(a.last_heartbeat_at, '') > datetime(:now, '-' || :hb_min || ' minutes'))"
 
+# in_progressを「今動いている」とみなす最終接触からの時間。これより前に触られたきりの
+# in_progressはstalled節に出す。日数の窓（days）では、数時間〜数日止まった作業が
+# 最大days日「進行中」と出続け、止まったことが見えなかった（2026-12-02、D#4777）。
+# 12時間は確認待ちまとめの間隔（1日2回）に揃えた。
+STALLED_AFTER_HOURS = 12
+
 _HOT = f"""(
     {_IS_LIVE}
     OR (a.status = 'in_progress'
-        AND {_LAST_TOUCH} >= datetime(:now, '-' || :days || ' days'))
+        AND {_LAST_TOUCH} >= datetime(:now, '-' || :stalled_hours || ' hours'))
+)"""
+
+# stalled節の母集団。in_progressと宣言されたまま、heartbeatも無く
+# STALLED_AFTER_HOURS時間触られていないもの。backlog.stale_in_progress_countと同じ集合。
+_STALLED_WHERE = f"""
+    a.status = 'in_progress'
+    AND NOT {_HOT}
+"""
+
+# 最後にheartbeatを打ったセッションが終わっているか。stop hookはCLIの会話識別子を、
+# check_inは起動器の識別子を書くので両方の列で引く。台帳に行が無ければNULL（不明）。
+# 同じ会話を再開すると1つのcli_session_idに複数の行が付くので、一致した行が全部
+# 終わっているときだけ終了済みとする（1行でも生きていれば、作業はまだ続いている）。
+_SESSION_ENDED = """(
+    SELECT MIN(CASE WHEN s.ended_at IS NOT NULL THEN 1 ELSE 0 END)
+    FROM sessions s
+    WHERE a.last_heartbeat_session_id IS NOT NULL
+      AND (s.session_id = a.last_heartbeat_session_id
+           OR s.cli_session_id = a.last_heartbeat_session_id)
 )"""
 
 
@@ -145,14 +174,18 @@ def _rows_to_items(conn: sqlite3.Connection, rows: list[sqlite3.Row], *, bool_fi
     return items
 
 
-def _collect_working_with_conn(conn: sqlite3.Connection, *, days: int, limit: int, hb_min: int, now: str) -> dict:
+def _hot_params(hb_min: int, now: str) -> dict:
+    return {"hb_min": hb_min, "now": now, "stalled_hours": STALLED_AFTER_HOURS}
+
+
+def _collect_working_with_conn(conn: sqlite3.Connection, *, limit: int, hb_min: int, now: str) -> dict:
     """working節（今動いているもの）を集計する。
 
     heartbeat が生きているか、in_progress かつ max(updated_at, heartbeat) が
-    days 日以内のアクティビティを対象にする。status='in_progress' は宣言で
-    あって実態ではないため、鮮度を掛けたものだけを載せる。
+    STALLED_AFTER_HOURS 時間以内のアクティビティを対象にする。status='in_progress'
+    は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
     """
-    params = {"days": days, "hb_min": hb_min, "now": now}
+    params = _hot_params(hb_min, now)
 
     total_count = conn.execute(
         f"SELECT COUNT(*) FROM activities a WHERE {_WORKING_WHERE}", params
@@ -163,7 +196,7 @@ def _collect_working_with_conn(conn: sqlite3.Connection, *, days: int, limit: in
         SELECT a.id, a.title, a.status,
                {_LAST_TOUCH} AS last_touch_at,
                CASE WHEN {_IS_LIVE} THEN 1 ELSE 0 END AS is_live,
-               CAST(julianday(:now) - julianday({_LAST_TOUCH}) AS INTEGER) AS days_since_touch,
+               {_HOURS_SINCE_TOUCH} AS hours_since_touch,
                (SELECT COUNT(*) FROM ask_blocks ab
                  JOIN asks k ON k.id = ab.ask_id
                 WHERE ab.activity_id = a.id AND k.status = 'open') AS open_ask_count
@@ -176,6 +209,45 @@ def _collect_working_with_conn(conn: sqlite3.Connection, *, days: int, limit: in
     ).fetchall()
 
     items = _rows_to_items(conn, rows, bool_fields=("is_live",))
+
+    return {"items": items, "count": len(items), "total_count": total_count}
+
+
+def _collect_stalled_with_conn(conn: sqlite3.Connection, *, limit: int, hb_min: int, now: str) -> dict:
+    """stalled節（進行中と宣言されたまま止まっているもの）を集計する。
+
+    in_progressで、heartbeatが無く、STALLED_AFTER_HOURS時間触られていないもの。
+    担い手のセッションが入れ替わると「誰かがやっている」という宣言だけが残るため、
+    止まった時間と、最後に触ったセッションが終わっているかを添えて見せる。
+    新しく止まった順（今日止まった作業が先）。statusは変えない（D#4506）。
+    """
+    params = _hot_params(hb_min, now)
+
+    total_count = conn.execute(
+        f"SELECT COUNT(*) FROM activities a WHERE {_STALLED_WHERE}", params
+    ).fetchone()[0]
+
+    rows = conn.execute(
+        f"""
+        SELECT a.id, a.title, a.status,
+               {_LAST_TOUCH} AS last_touch_at,
+               {_HOURS_SINCE_TOUCH} AS hours_idle,
+               {_SESSION_ENDED} AS session_ended,
+               (SELECT COUNT(*) FROM ask_blocks ab
+                 JOIN asks k ON k.id = ab.ask_id
+                WHERE ab.activity_id = a.id AND k.status = 'open') AS open_ask_count
+        FROM activities a
+        WHERE {_STALLED_WHERE}
+        ORDER BY last_touch_at DESC, a.id DESC
+        LIMIT :limit
+        """,
+        {**params, "limit": limit},
+    ).fetchall()
+
+    items = _rows_to_items(conn, rows)
+    for item in items:
+        if item["session_ended"] is not None:
+            item["session_ended"] = bool(item["session_ended"])
 
     return {"items": items, "count": len(items), "total_count": total_count}
 
@@ -214,14 +286,14 @@ def _collect_recently_done_with_conn(conn: sqlite3.Connection, *, days: int, lim
     return {"items": items, "count": len(items), "total_count": total_count}
 
 
-def _collect_backlog_with_conn(conn: sqlite3.Connection, *, days: int, hb_min: int, now: str) -> dict:
+def _collect_backlog_with_conn(conn: sqlite3.Connection, *, hb_min: int, now: str) -> dict:
     """backlog節（それ以外の残り）を集計する。件数と内訳のみで個別アクティビティは返さない。
 
     集計軸はdomain:タグ。tag-cleanupでdomainタグを統合すると別名と正規名に票が
     割れるため、canonical解決してから数える（get_active_domains_with_connは
     canonical解決していないが、本ツールだけ意図的に解決する）。
     """
-    params = {"days": days, "hb_min": hb_min, "now": now}
+    params = _hot_params(hb_min, now)
 
     total_count = conn.execute(
         f"SELECT COUNT(*) FROM activities a WHERE {_BACKLOG_WHERE}", params
@@ -323,11 +395,13 @@ def _format_ask_item(ask: dict, now: datetime) -> dict:
         "days_open": _days_since(first_seen_at, now),
         "domains": _extract_domains(ask.get("tags", [])),
         "blocks": ask.get("blocks", []),
+        **({"later_records": ask["later_records"]} if "later_records" in ask else {}),
     }
 
 
 def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now: datetime) -> dict:
-    """担い手がhumanでopenのgoal条件を、条件1件につき1行で列挙する。
+    """担い手がhumanでopenのgoal条件を、条件1件につき1行で列挙する。判定済み
+    goalの条件は数えない。
 
     goalには複数activityが属しうるため、条件単位に集約する。未完了
     （completed・shelved以外）のactivityが1件でもあればwaiting、属するactivityが
@@ -345,7 +419,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
         JOIN goals g ON g.id = gc.goal_id
         JOIN goal_activities ga ON ga.goal_id = gc.goal_id
         JOIN activities a ON a.id = ga.activity_id
-        WHERE gc.actor = 'human' AND gc.state = 'open'
+        WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
         ORDER BY gc.updated_at ASC, gc.id ASC, a.id ASC
         """
     ).fetchall()
@@ -353,6 +427,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
     by_cond: dict[int, list[sqlite3.Row]] = {}
     for r in rows:
         by_cond.setdefault(r["cond_id"], []).append(r)
+    later = wait_evidence_service.later_records_for_conditions(conn, list(by_cond))
 
     sections: dict[str, list[dict]] = {"waiting": [], "stale": []}
     for group in by_cond.values():  # dictは挿入順 = 古い順
@@ -365,6 +440,8 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
             "days_open": _days_since(r["updated_at"], now),
             "activity": {"id": r["act_id"], "title": r["title"], "status": r["status"]},
         }
+        if r["cond_id"] in later:
+            item["later_records"] = later[r["cond_id"]]
         strip_entity_id_inplace(item)
         strip_entity_id_inplace(item["activity"])
         sections["waiting" if live else "stale"].append(item)
@@ -410,7 +487,7 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     finally:
         conn.close()
 
-    return {
+    section = {
         "items": items,
         "count": len(items),
         "total_count": raw["total_count"],
@@ -419,10 +496,17 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
         "goal_human_waiting": goal_human["waiting"],
         "goal_human_stale": goal_human["stale"],
     }
+    has_later = any(
+        "later_records" in item
+        for item in [*items, *goal_human["waiting"]["items"], *goal_human["stale"]["items"]]
+    )
+    if has_later:
+        section["later_records_hint"] = wait_evidence_service.HINT
+    return section
 
 
 def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
-    """4節（working / recently_done / awaiting_human / backlog）を集計して返す。
+    """5節（working / stalled / recently_done / awaiting_human / backlog）を集計して返す。
 
     副作用ゼロ。activity_service.get_activitiesが持つ「期限切れsnoozedの
     自動復活」は行わない。
@@ -434,7 +518,7 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
     src.config.HEARTBEAT_TIMEOUT_MINUTESの実効値をそのまま使う。
 
     Returns:
-        成功時: {"generated_at", "params", "working", "recently_done",
+        成功時: {"generated_at", "params", "working", "stalled", "recently_done",
                  "awaiting_human", "backlog"}
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
@@ -454,9 +538,10 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
 
     conn = get_connection()
     try:
-        working = _collect_working_with_conn(conn, days=days, limit=limit, hb_min=hb_min, now=now_str)
+        working = _collect_working_with_conn(conn, limit=limit, hb_min=hb_min, now=now_str)
+        stalled = _collect_stalled_with_conn(conn, limit=limit, hb_min=hb_min, now=now_str)
         recently_done = _collect_recently_done_with_conn(conn, days=days, limit=limit, now=now_str)
-        backlog = _collect_backlog_with_conn(conn, days=days, hb_min=hb_min, now=now_str)
+        backlog = _collect_backlog_with_conn(conn, hb_min=hb_min, now=now_str)
     except Exception as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
@@ -471,8 +556,14 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
 
     return {
         "generated_at": now_str,
-        "params": {"days": days, "limit": limit, "heartbeat_timeout_minutes": hb_min},
+        "params": {
+            "days": days,
+            "limit": limit,
+            "heartbeat_timeout_minutes": hb_min,
+            "stalled_after_hours": STALLED_AFTER_HOURS,
+        },
         "working": working,
+        "stalled": stalled,
         "recently_done": recently_done,
         "awaiting_human": awaiting_human,
         "backlog": backlog,
