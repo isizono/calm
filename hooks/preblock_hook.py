@@ -53,6 +53,13 @@ _TYPE_CODES: frozenset[str] = frozenset("MDLAT")
 # サーバーキー改名後も、プラグインキャッシュ再生成と各セッションの再接続が
 # 済むまでは同じ形が生き続ける。
 #
+# プラグインを通さずサーバーを直接登録した場合（Codex の MCP 設定、Claude Code の
+# `claude mcp add`）は `mcp__<サーバーキー>__` の形になる。これも CALM 自身の
+# tool なので素通しする。
+#
+# claude.ai のコネクタ名は表示名がそのまま入るため、`CALM` のように大文字で
+# 付けると `mcp__claude_ai_CALM__` になる。前方一致は大文字小文字を区別しない。
+#
 # hook_transcript.py はマーカーの部分一致で同じ問題を吸収しているが、こちらは
 # 内部 ID の漏出を止める security hook なので、素通しする対象を既知の識別子の
 # 組み合わせだけに限る前方一致を維持する。
@@ -66,6 +73,7 @@ ALLOWLIST_PREFIXES: tuple[str, ...] = (
         for server in _SERVER_KEYS
     ),
     *(f"mcp__claude_ai_{server}__" for server in _SERVER_KEYS),
+    *(f"mcp__{server}__" for server in _SERVER_KEYS),
 )
 
 ALLOWLIST_EXACT: frozenset[str] = frozenset(
@@ -106,7 +114,8 @@ _PROJECT_NAMES: tuple[str, ...] = ("cc-memory", "claude-code-memory", "calm")
 def _is_allowed(tool_name: str) -> bool:
     if tool_name in ALLOWLIST_EXACT:
         return True
-    return any(tool_name.startswith(p) for p in ALLOWLIST_PREFIXES)
+    lowered = tool_name.lower()
+    return any(lowered.startswith(p) for p in ALLOWLIST_PREFIXES)
 
 
 def _scan_text_for_literals(text: str) -> list[str]:

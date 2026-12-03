@@ -274,11 +274,27 @@ class TestIsAllowed:
     @pytest.mark.parametrize(
         "tool_name",
         [
+            # プラグインを通さず直接登録したサーバー（Codex の MCP 設定、
+            # Claude Code の claude mcp add）からの tool 名
+            "mcp__calm__add_decisions",
+            "mcp__cc-memory__add_logs",
+            # claude.ai のコネクタ名を大文字で付けた場合
+            "mcp__claude_ai_CALM__add_decisions",
+        ],
+    )
+    def test_direct_server_and_uppercase_connector_allowed(self, tool_name):
+        assert preblock_hook._is_allowed(tool_name) is True
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
             # 名前に calm / cc-memory を含むだけの別サーバーは素通ししない。
             # 前方一致を保つことで、素通し対象を既知の識別子の組み合わせに限る
             "mcp__other_calm__search",
             "mcp__plugin_other_calm-fork__search",
             "mcp__claude_ai_calm-fork__search",
+            "mcp__calm-fork__search",
+            "mcp__calmx__search",
         ],
     )
     def test_lookalike_server_names_not_allowed(self, tool_name):
