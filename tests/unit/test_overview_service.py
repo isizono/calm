@@ -290,6 +290,20 @@ class TestAwaitingHumanGoalConditions:
         assert item["activity"] == {"id_raw": act, "title": "w", "status": "in_progress"}
         assert section["goal_human_stale"]["items"] == []
 
+    def test_condition_bound_to_an_unclosed_ask_is_shown_once_as_the_ask(self, temp_db):
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-ask", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+
+        opened = ov.get_overview()["awaiting_human"]
+        ask_service.answer_ask(ask_id, "Aで")
+        answered = ov.get_overview()["awaiting_human"]
+
+        assert [i["id_raw"] for i in opened["items"]] == [ask_id]
+        assert opened["goal_human_waiting"]["total_count"] == 0
+        assert [i["id_raw"] for i in answered["triage_pending_items"]] == [ask_id]
+        assert answered["goal_human_waiting"]["total_count"] == 0
+
     @pytest.mark.parametrize("status", ["completed", "shelved"])
     def test_open_human_condition_left_on_finished_activity_is_stale(self, temp_db, status):
         act = _make_activity(status="in_progress")

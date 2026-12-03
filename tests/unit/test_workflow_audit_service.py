@@ -530,6 +530,16 @@ class TestSeverity:
 
         assert _only(_audit("human_wait_age"))["severity"] == severity
 
+    def test_ask_and_its_goal_condition_count_as_one_wait(self, temp_db):
+        activity = _activity("待つ", status="pending")
+        _goal(activity, "one-wait", ("作業を終える", "claude"))
+        ask_id = _ask("AとBどっち", activity)
+
+        finding = _only(_audit("human_wait_age"))
+
+        assert finding["count"] == 1
+        assert [(e["type"], e["id_raw"]) for e in finding["examples"]] == [("ask", ask_id)]
+
     @pytest.mark.parametrize(("times", "severity"), [(2, "low"), (3, "medium"), (10, "high")])
     def test_tool_misuse_by_increase_since_the_record(self, temp_db, times, severity):
         _arg_error("search", "topic_id", times=50)

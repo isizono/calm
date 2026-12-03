@@ -473,6 +473,19 @@ def ask_items(conn: sqlite3.Connection, ask_ids: list[int]) -> list[WaitItem]:
     return items
 
 
+# 人待ちとして数える goal の人の条件（別名 gc・g の WHERE 句）。未判定の goal の、担い手が human で
+# open の条件のうち、束縛先の ask がまだ閉じていない（open か、回答済みで未振り分け）ものは除く。
+# その待ちは ask の側（open の ask と振り分け待ち）で数え、同じ待ちを二度数えないため。
+HUMAN_WAIT_CONDITION_WHERE = """
+    gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
+    AND NOT EXISTS (
+        SELECT 1 FROM asks bk
+        WHERE gc.bound_type = 'ask' AND bk.id = gc.bound_id
+          AND (bk.status = 'open' OR (bk.status = 'answered' AND bk.triage IS NULL))
+    )
+"""
+
+
 # 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
 # この種の活動は status=pending で作られていた（in_progressだけを見ると取りこぼす）。
 _WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|回答待ち|承認待ち|保留)\]")
@@ -662,8 +675,9 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 
 
 def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
-    """openのask、未判定goalの人担当のopen条件、印で人待ちを示すが待ちがaskにも条件にも
-    無い活動を全部突き合わせ、後の記録がある項目を返す。
+    """openのask、未判定goalの人担当のopen条件（閉じていないaskに束縛されたものはaskの側で
+    数えるので除く）、印で人待ちを示すが待ちがaskにも条件にも無い活動を全部突き合わせ、
+    後の記録がある項目を返す。
 
     定期の点検（audit_workflowの検出器など）から呼ぶ。待ち始めの古い順に
     {type, id_raw, title, since, later_records} を返す。
@@ -673,8 +687,7 @@ def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
         r[0] for r in conn.execute(
             """
             SELECT gc.id FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
-            WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
-            """
+            WHERE """ + HUMAN_WAIT_CONDITION_WHERE
         )
     ]
     activity_ids = [

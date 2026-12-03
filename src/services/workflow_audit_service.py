@@ -23,6 +23,7 @@ from src.middleware.arg_alias_middleware import is_known_alias
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
 from src.services.tag_service import resolve_tag_ids
+from src.services.wait_evidence_service import HUMAN_WAIT_CONDITION_WHERE
 
 DEFAULT_DAYS = 7
 MAX_DAYS = 3650
@@ -247,6 +248,7 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
     askは初出時刻、条件は最終更新時刻から数える（条件には開いた時刻の列が無い。
     get_overviewの経過日数と同じ近似）。紐づく作業が無いgoalの条件も数える（get_overviewの
     goal_human_staleと同じ集合）。判定済みgoalの条件は closed_goal_leftover で数える。
+    閉じていないaskに束縛された条件は、同じ待ちをaskの行で数えるので並べない。
     """
     rows = conn.execute(
         """
@@ -258,7 +260,7 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
         SELECT 'goal_condition', gc.id, gc.statement, gc.updated_at, g.id
         FROM goal_conditions gc
         JOIN goals g ON g.id = gc.goal_id
-        WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
+        WHERE """ + HUMAN_WAIT_CONDITION_WHERE + """
         ORDER BY since ASC, type ASC, id ASC
         """
     ).fetchall()

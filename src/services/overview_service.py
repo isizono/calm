@@ -401,7 +401,8 @@ def _format_ask_item(ask: dict, now: datetime) -> dict:
 
 def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now: datetime) -> dict:
     """担い手がhumanでopenのgoal条件を、条件1件につき1行で列挙する。判定済み
-    goalの条件は数えない。
+    goalの条件は数えない。閉じていない（openか振り分け待ちの）askに束縛された条件も、
+    同じ待ちをitems・triage_pending_itemsのaskの側で出すので数えない。
 
     goalには複数activityが属しうるため、条件単位に集約する。未完了
     （completed・shelved以外）のactivityが1件でもあればwaiting、属するactivityが
@@ -421,7 +422,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
         JOIN goals g ON g.id = gc.goal_id
         LEFT JOIN goal_activities ga ON ga.goal_id = gc.goal_id
         LEFT JOIN activities a ON a.id = ga.activity_id
-        WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
+        WHERE """ + wait_evidence_service.HUMAN_WAIT_CONDITION_WHERE + """
         ORDER BY gc.updated_at ASC, gc.id ASC, a.id ASC
         """
     ).fetchall()
