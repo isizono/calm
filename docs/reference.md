@@ -49,7 +49,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | `/remember` | 「覚えて」等の依頼を受けて、情報の保存先を判定します |
 | `/forget` | 現状と矛盾・陳腐化した過去の記録を撤回します |
 | `/rule-placement` | 一般化ルールの配置先（habit・tag notes・CLAUDE.md等）をfull評価で判定します |
-| `/tag-cleanup` | タグの共起分析を実行し、整理提案をユーザーに提示します |
+| `/tag-cleanup` | タグの共起分析を実行し、整理を実行して結果を報告します |
 | `/sync-memory` | 終わり際にAIが自分で回し、transcriptを解析してトピック・決定事項・ログ・アクティビティの取りこぼしを一括で記録・更新します |
 | `/digest` | 直近の記録を期間横断で俯瞰するダイジェストを生成します |
 | `/postmortem` | completedアクティビティを振り返り、教訓を永続化します |

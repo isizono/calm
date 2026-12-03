@@ -6,7 +6,7 @@ user-invocable: false
 
 # audit
 
-過去判断の正当性を疑い、一次資料 + 経緯 log で全体像を再構成し、文脈不足を分析した上で、再発防止の知識を正しい場所に pin する 1 サイクル。retract / supersede の直接実行は audit 範囲外で、decision 改訂提案として material に書き、ユーザー裁定経路へ降ろす。
+過去判断の正当性を疑い、一次資料 + 経緯 log で全体像を再構成し、文脈不足を分析した上で、再発防止の知識を正しい場所に pin する 1 サイクル。記録の取り下げ（retract）は [forget](../forget/SKILL.md) の「撤回の権限」に従って audit の中で実行してよい。新しい中身の合意が要る改訂（既存の decision を別の結論で置き換える）だけは、ユーザーとの合意を経る。
 
 「長いけどここまでしないと一生同じところでグルグルする」が本 skill の存在理由。各ステップは「飛ばさない」ことを優先する。
 
@@ -26,7 +26,11 @@ user-invocable: false
 
 ただし「同主題 24h 以内 audit 済」(T-C2) を確認したうえで、重複 audit は走らせず前回 material を参照する。判定方法は § 重複防止 を参照。
 
-decisionのretract / supersedeは、本スキルを経由せずに直接提案しない。改訂はdecision改訂提案としてmaterialに書き、ユーザー裁定の経路へ降ろす。
+decisionの扱いは次の3つに分ける。
+
+- **retract**（記録が誤り・陳腐化している）: forgetの「撤回の権限」に従い、聞かずに実行して報告する（自分の歯止めを緩めるものだけ聞く）
+- **置き換えの印**（すでに記録にある新しい合意が古い合意を覆している）: AIが`add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")`で張る。`remove_relation`で外せるので聞かない
+- **改訂**（古い合意を別の結論で置き換えたいが、その結論はまだ合意されていない）: 新しい結論は合意の記録なので、ユーザーと合意してから記録する。ユーザーがいなければ、改訂提案をaudit materialに書き、続きのactivityのgoalに人の条件（`actor="human"`）として置く
 
 ## トリガー
 
@@ -62,21 +66,16 @@ decisionのretract / supersedeは、本スキルを経由せずに直接提案�
 
 ### 自発発動時 (T-A 系)
 
-冒頭で以下を必ず提示し、**ユーザー承認を取ってから本体プロセスへ入る**:
+承認は取らない。冒頭で以下を宣言して、そのまま本体プロセスへ入る:
 
 ```
-[audit] 過去判断の正当性を疑う状況を観察:
+[audit] 過去判断の正当性を疑う状況を観察したので、audit に入る:
 - 発端: (T-A1〜T-A5 のどれが立ったか + 観察内容を 1-2 行)
-- 想定対象: (audit 対象の decision / 設計テーマ / 同一 tag の方針推移の要約)
-- 想定所要: 本セッション内で約 N ターン
-
-audit を始めていい?
-- A: 始める
-- B: 後で / 今は不要
-- C: スコープ調整して (対象を絞る・広げる)
+- 対象: (audit 対象の decision / 設計テーマ / 同一 tag の方針推移の要約)
+- 所要: 本セッション内で約 N ターン
 ```
 
-A/B/C 形式で明示。B 選択時は何も記録せず終了 (空 audit 抑制)。C 選択時はスコープ調整→再確認→A。
+ユーザーが止めた・後回しにした (T-C3) なら何も記録せず終了する (空 audit 抑制)。対象の範囲を直されたら、直された範囲で続ける。
 
 ### ユーザー起点 (T-B 系)
 
@@ -165,8 +164,9 @@ audit する**主題** (decision 1 件 / 設計テーマ / 同 tag の方針推�
 
 Step 5-c で出た「次回ブレないための知識」を、§ pin 先判定マトリクス に従って配置する。
 
-- 自律実行 OK: `add_pin` / tag note `update_tag` / material `add_material` / habit `add_habit` の追加系
-- ユーザー裁定経由: 既存 tag note の **書き換え** (削除側) / habit の **書き換え** / decision の retract 提案
+- 自律実行: `add_pin` / `remove_pin` / tag note の追記・書き換え / material `add_material` / habit の追加・書き換え / decision の retract (forget の権限に従う) / 置き換えの印
+- 人に聞く: 自分の歯止めを緩める変更だけ (block のエントリを消す・弱める、確認・停止の手順を減らす・外す。線引きは remember の「確認の規定」)
+- ユーザーとの合意を経る: 新しい結論で decision を改訂するとき (上の「decision の扱い」)
 
 実行後、変更内容を audit material の `## 知識の pin 先選定` セクションに記録する (どこに何を pin したかの台帳)。
 
@@ -241,7 +241,7 @@ skill 経由で生成されたことを明示。後で audit material を集計�
 |---|---|---|---|
 | D#X | 維持 | ... | なし |
 | D#Y | 文脈不足のため再表記推奨 | ... | retract→新規 / 本文加筆 / anchor 設定 |
-| D#Z | 撤回候補 | ... | retract 提案 (ユーザー裁定) |
+| D#Z | 撤回 | ... | retract 実行済 (forget の権限) |
 
 ## 知識の pin 先選定
 - tag note `domain:calm` に追記: ...
@@ -283,7 +283,7 @@ Step 7 の核となる判定。「正しい場所」とは、**知識を再利�
 | 永続化先 | 適用範囲 | 注入契機 | 更新コスト | 容量 |
 |---|---|---|---|---|
 | **tag note** | 特定 tag を持つ entity に遭遇したとき | tag が活きるセッションで自動注入 | `update_tag` で上書き | 中 |
-| **habit** | 全セッション横断、tag 非依存 | `~/.claude/rules`配下の自動生成ファイルで配信（`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェスト） | `update_habit` で上書き、ユーザー承認必要 | 小 (件数制限) |
+| **habit** | 全セッション横断、tag 非依存 | `~/.claude/rules`配下の自動生成ファイルで配信（`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェスト） | `update_habit` で上書き (歯止めを緩める変更だけ人に聞く) | 小 (件数制限) |
 | **anchor (material 内)** | 特定合意の真偽判定先 | recompose-context 経由 or 個別 audit で参照 | recompose-context で再生成・更新 | 大 (material 単位) |
 | **material (新規 audit 結果)** | 経緯・調査結果そのもの | search hit / 関連 entity 経由 | `update_material` で上書き | 大 |
 | (参考) decision | 単発の合意事項 | get_decisions / search hit | 直接更新不可 (新規 + supersedes) | 小 |
@@ -295,8 +295,10 @@ Q1: その知識は特定 tag に紐づくか?
   YES → Q2 へ
   NO  → Q3 へ
 Q2: その tag の note は既に類似ルールを持つか?
-  YES (類似ルール改訂) → tag note (update_tag)、ただし削除/書き換えはユーザー確認
-  NO  (純粋追加)         → tag note (update_tag)、自律実行可
+  YES (類似ルール改訂) → tag note (update_tag)、自律実行。書き換え前の notes を
+                           audit material の `## 知識の pin 先選定` に写して戻せるようにする。
+                           書き換えが確認・停止の手順を外す・弱めるときだけ人に聞く
+  NO  (純粋追加)         → tag note (update_tag)、自律実行
 
   ※ Q2 のどちらの分岐も、書き込み前に「追記後（マージ後）の notes が天井 (4,000字)
     を超えるか」を見積もる。天井は「新しい長さが4,000字を超え、かつ既存より増加して
@@ -307,33 +309,40 @@ Q2: その tag の note は既に類似ルールを持つか?
     マーカー (`#audited-YYYY-MM-DD`) にも同様にかかる (マーカーの追記も notes を
     伸ばす書き込みのため)。
 Q3: その知識はセッション横断で常時想起されるべきか?
-  YES → habit、ただし新規 habit はユーザー承認必須
+  YES → habit (自律実行。自分の確認を減らす habit だけ人に聞く)
   NO  → Q4 へ
 Q4: その知識は「合意の真偽判定先」(anchor) か?
   YES → anchor (recompose-context 連携)
   NO  → Q5 へ
 Q5: その知識は経緯・調査結果そのものか?
   YES → material (audit material 自体に収まる、別途追加 material 不要)
-  NO  → 単発合意 → decision 改訂提案 (ユーザー裁定経由)
+  NO  → 単発合意 → decision (retract・置き換えの印は自律、新しい結論での改訂は合意を経る)
 ```
 
-### 自律実行レーン vs ユーザー確認レーン
+### 自律実行レーン vs 人に聞くレーン
+
+| アクション | レーン |
+|---|---|
+レーンを分けるのは「戻せるか」と「自分の歯止めを緩めるか」で、置き場の種類ではない。
 
 | アクション | レーン |
 |---|---|
 | tag note への純粋追記 (既存削除なし) | 自律 |
-| tag note の書き換え / 削除 | ユーザー確認 |
-| `demote_tag_notes` (天井超過タグのnotes縮小、`mode="pointer"`) | 自律 (退避+ポインタ残しのため) |
-| `demote_tag_notes` (`mode="drop"`、ポインタも残さない) | ユーザー確認 |
-| 新規 habit | ユーザー確認 |
-| 既存 habit の更新 | ユーザー確認 |
+| tag note の書き換え / 削除 | 自律 (書き換え前の notes を audit material に写す)。確認・停止の手順を外す・弱めるものだけ人に聞く |
+| `demote_tag_notes` (`mode="pointer"` / `mode="drop"`) | 自律 (どちらも資材へ逐語退避されるため戻せる) |
+| 新規 habit | 自律。自分の確認を減らす habit だけ人に聞く |
+| 既存 habit の更新 | 自律。確認・停止の手順を減らす・外す更新だけ人に聞く |
 | material 新規 (audit material 自体) | 自律 |
 | material 更新 (anchor 対応表追加など) | 確証あれば自律 |
 | anchor 新規/更新 | recompose-context の anchor確定手順 |
-| decision retract / supersede 提案 | ユーザー裁定経由 (audit material に「提案」として記載のみ) |
-| `add_pin` | 自律 (純粋追加のため) |
-| `remove_pin` | ユーザー確認 |
+| decision retract | 自律 (forget の「撤回の権限」に従う) |
+| 置き換えの印 (すでに記録にある新しい合意が古い合意を覆している) | 自律 (`add_relation` の supersedes) |
+| 新しい結論での decision の改訂 | ユーザーとの合意を経る (不在なら goal の人の条件に置く) |
+| block のフィードバックエントリの削除・弱化 | 人に聞く (自分の歯止めを緩めるため) |
+| `add_pin` / `remove_pin` | 自律 (`add_pin` で戻せる) |
 | 完了マーカー (`#audited-YYYY-MM-DD` の追記) | 自律 (純粋追加のため) |
+
+人に聞くときの聞き方は remember の「確認の規定」に従う (ユーザーがいればその場で、いなければメタ ask)。
 
 ## 生成成果物
 
@@ -351,8 +360,8 @@ Q5: その知識は経緯・調査結果そのものか?
 |---|---|---|
 | pin (tag → material) | 主題の代表 tag が決まり、anchor 化が必要な場合 | `add_pin(source_type="tag", ...)` |
 | tag note 更新 | tag note に書くべき横断ルールが新たに見えた場合 | `update_tag(notes=...)` |
-| habit 追加 | tag 非依存の行動ルールが見えた場合 | `add_habit(...)` (ユーザー承認後) |
-| decision 改訂提案 | 既存 decision を retract / supersede すべきと判断した場合 | audit material 内 `## 検証結果` テーブルに「改訂提案」として記載 (直接 retract はしない)。頻繁に参照されるのに定型節（書式は本スキル同梱の `references/precedent-format.md`）が無い decision に遭遇した場合は、supersede 再記録時に定型節（特に却下案・検証）付きの reason で書き直すことを提案に含める。単純な retract は却下理由・射程の情報を失うため、頻出参照の decision は supersede を優先する |
+| habit 追加 | tag 非依存の行動ルールが見えた場合 | `add_habit(...)` (自分の確認を減らす habit だけ人に聞く) |
+| decision の撤回・置き換え・改訂 | 既存 decision を取り下げる・置き換えるべきと判断した場合 | retract と置き換えの印は audit の中で実行し、`## 検証結果` テーブルに実行済みと記す。新しい結論での改訂はユーザーと合意してから記録し、不在なら改訂提案として記載して続きの activity の goal に人の条件を置く。頻繁に参照されるのに定型節（書式は本スキル同梱の `references/precedent-format.md`）が無い decision に遭遇した場合は、置き換えの新しい decision を定型節（特に却下案・検証）付きの reason で書く。単純な retract は却下理由・射程の情報を失うため、頻出参照の decision は置き換えを優先する |
 | 新規 activity 起票 | フォローアップ作業が必要な場合 | `add_activity(intent:implement / discuss)` |
 
 ## 関連 skill との境界
@@ -375,7 +384,7 @@ Q5: その知識は経緯・調査結果そのものか?
 | anchor 設定 | recompose-context | audit が anchor 不在を発見したら recompose-context の anchor確定手順を使う |
 | 経緯 log 整理 | recompose-context / postmortem | audit は経緯を「ブレの原因分析」目的で読む (postmortem は「行動ステップごとの教訓抽出」) |
 | 知識の pin (tag note / habit / anchor) | audit (固有) | recompose-context は anchor 対応表のみ更新、その他 pin 先選定は audit が担う |
-| decision 改訂提案 | audit (固有) | retract/supersede は audit からの「提案」止まりで、決定はユーザー裁定 |
+| decision の撤回・置き換え | audit (固有) | retract は forget の権限、置き換えの印は audit が張る。新しい結論での改訂だけユーザーと合意する |
 
 ### 起動順序 (典型シナリオ)
 

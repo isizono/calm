@@ -39,8 +39,8 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - `judge_goal` で閉じた場合は、閉じた後に `status` を渡さない `update_activity(activity_id, description=...)` で追記する（既に `completed` のactivityへ再度 `status="completed"` を渡しても、サーバー側のガードにより閉じ方の記録は書き換わらない仕様のため、statusは省略すれば足りる）
    - ログは残さない（軽量にサクッと終わらせる）
 6. 完了したことをユーザーに一言伝える。goalを判定した場合は判定したこと（達成／未達）も一言添える
-   - 閉じたアクティビティが `[議論]` または `[設計]` で、次フェーズ（`[設計]` / `[作業]`）が自然に続く内容の場合、「次のactivityを作るか」を一言だけ提案する（勝手に作成はしない）
-   - 承認された場合、`add_activity` を直接呼ばず [activity-start](../activity-start/SKILL.md) skillに委譲する（重複チェック・related候補特定・`IMPLEMENT_WORKFLOW_GUARD`先回りをスキップしないため）
+   - 閉じたアクティビティが `[議論]` または `[設計]` で、次フェーズ（`[設計]` / `[作業]`）に進むことが会話で決まっている、または会話から明らかな場合は、次のactivityを作り、作ったことをタイトルで一言伝える（聞かない。要らなければ閉じればよい）。次に進むかが会話から読み取れないときは作らない
+   - 作るときは `add_activity` を直接呼ばず [activity-start](../activity-start/SKILL.md) skillに委譲する（重複チェック・related候補特定・`IMPLEMENT_WORKFLOW_GUARD`先回りをスキップしないため）
 
 ## 中断する
 
@@ -72,10 +72,10 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - 近く（同じ日〜数日以内）に再開する見込み: `status="pending"`に戻す
    - 明確な再開時期が読めずしばらく寝かせる: `status="snoozed"`にする。snoozedは既定3日（環境変数で変更可）経過後、次に`get_activities`が呼ばれたタイミングで`pending`へ復活する（バックグラウンドタイマーではなく呼び出し時にまとめて反映されるため、`get_activities`が呼ばれるまでは3日経過後も`snoozed`のままになりうる）
    - 期限を決めず長期棚上げする: `status="shelved"`にする。shelvedは自動復活せず、明示的にstatusを変更するまで`active`一覧に出てこない
-   - 判断に迷う場合はユーザーに選んでもらう
+   - 判断に迷う場合は`snoozed`にする（期限が来れば自動でpendingに戻るので、寝かせすぎにならない）。どれにしたかは手順4で伝える
    - 手順1の`description`更新とこのstatus変更は、`update_activity`の同一呼び出しにまとめて渡す（snoozed状態のアクティビティはstatusを指定せず他フィールドのみ更新すると自動的に`pending`へ復活するため、呼び出しを分けると意図しないstatus遷移が起きうる）
 
-4. 中断したことと、再開は`check-in`から行える旨を一言伝える
+4. 中断したこと（どのstatusにしたか）と、再開は`check-in`から行える旨を一言伝える
 
 中断ではgoalに触れない（手順2のask束縛を除く）。ログも残さない。
 

@@ -32,11 +32,11 @@ anchorの新規作成・更新の対話手順は [references/anchor-setup.md](re
 
 引数で entity_type + entity_id が指定されていればそのまま使う。指定されていなければ、文脈（check-in済みactivity・直近の話題・ナッジhintの対象tag）からエージェントが自律判断で決める。activity/topic/decisionどれでも可。
 
-エージェントがスコープを切ったら、**実行前にユーザーへ一行で規模感を提示してOK確認を取る**。背景: CALMの記録内容はユーザー自身も把握していない前提なので、スコープの中身を見せる代わりに作業規模だけ示す。
+エージェントがスコープを切ったら、ユーザーへ一行で規模感を伝えて、そのまま進める（OKは待たない）。背景: CALMの記録内容はユーザー自身も把握していない前提なので、スコープの中身を見せても判断材料にならない。作業規模だけ示し、ユーザーが止めたら止める。
 
-提示フォーマット例:
-> 「ざっと N activities + M decisions ぶん、SA X 人で並列整理する。これで進める？」
-> 「整理単位が大きいので 2 cluster に分けて並走させる。SA Y 人。これで進める？」
+伝え方の例:
+> 「ざっと N activities + M decisions ぶん、SA X 人で並列整理する」
+> 「整理単位が大きいので 2 cluster に分けて並走させる。SA Y 人」
 
 提示する内容:
 - 関連エンティティの概数（activities + decisions + materials の合計件数感）
@@ -47,7 +47,7 @@ anchorの新規作成・更新の対話手順は [references/anchor-setup.md](re
 - どの activity/decision がどの cluster に入るかの内訳（ユーザーは記録を把握していない）
 - 関連エンティティの個別 ID 一覧
 
-OK が出たら自走モードに入り、以降ステップ2-8はユーザーへの追加確認なしで進める。OK が出るまでは記録 read のみで write はしない。
+伝えたら自走モードに入り、以降ステップ2-8はユーザーへの追加確認なしで進める。
 
 判断材料が本当にないとき（入口候補がゼロ）だけ「どこから整理する？」を聞く。
 
@@ -114,7 +114,7 @@ tagスコープとmaterialは原則1対1。1つのtagに複数のmaterialが必�
 
 #### 3-b. anchor確定の対話
 
-buffer が空でなければ [references/anchor-setup.md](references/anchor-setup.md) の手順で、ユーザーと対話してanchor確定する。結果（mode=created）は anchor対応表 に merge する。
+buffer が空でなければ [references/anchor-setup.md](references/anchor-setup.md) の手順で anchor を確定する。エージェントが探しても検証先が見つからないものだけユーザーに聞く。結果（mode=created）は anchor対応表 に merge する。
 
 #### 3-c. anchor対応表の統合
 
@@ -140,7 +140,7 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
 
 #### 無効化・再編アクション（種別別）
 
-- decision/log → `retract`
+- decision/log → `retract`（権限は [forget](../forget/SKILL.md) の「撤回の権限」に従う。聞かずに実行して報告し、確信が持てないものは撤回しない）
   - 頻繁に参照される decision を無効化する場合は、単純な `retract` より定型節
     （書式は本スキル同梱の `references/precedent-format.md`）付きの新 decision で `supersede` し直すことを検討する。
     retract は却下理由・射程の情報を残さないため、頻出参照の decision ほど supersede の価値が高い
@@ -168,9 +168,11 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
 
 | ゾーン | アクション例 |
 |---|---|
-| 🟢 自律 | relation張り / status・title調整 / material上書き / アクティビティのメンテ（推せたgoalの作成・親goalへの条件追加） |
-| 🟡 確証あれば自律 | decision/log retract / activity合流 |
-| 🔴 確認 | 新規entity作成（material・アクティビティのメンテで作るgoalを除く）|
+| 🟢 自律 | relation張り / status・title調整 / material上書き / 新規entity作成（topic・activity・material） / アクティビティのメンテ（推せたgoalの作成・親goalへの条件追加） |
+| 🟡 確証あれば自律 | decision/log retract（forgetの「撤回の権限」） / activity合流 |
+| 🔴 確認 | 中身の判断がつかないもの（下の「怪しき発火条件」）と、自分の歯止めを緩める変更（blockのエントリを消す・弱める、確認・停止の手順を外す。線引きは [remember](../remember/SKILL.md) の「確認の規定」） |
+
+🔴の確認は運用の承認ではない。記録のどちらが正しいかはユーザーにしか分からない、という中身の問いである。
 
 #### 怪しき発火条件（全レーン共通で🔴に格上げ）
 
