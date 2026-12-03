@@ -49,7 +49,7 @@ check-in結果に `env.hints` フィールド（文字列リスト）がある�
 
 ## control.asksフィールドの扱い
 
-check-in結果に `control.asks` フィールドがある場合、対象アクティビティをblockしているaskが1件以上ある。`awaiting_answer`は回答待ち、`awaiting_triage`は回答済みだが未トリアージのask一覧である。`awaiting_triage`が1件以上あれば、`triage_ask`でpromote/dismissへ振り分けること。`more`と`next`が付いていれば、件数分はまだ未取得なので`next`のツール呼び出しで残りを取得できる。
+check-in結果に `control.asks` フィールドがある場合、対象アクティビティをblockしているaskが1件以上ある。`awaiting_answer`は回答待ち、`awaiting_triage`は回答済みだが未トリアージのask一覧である。`awaiting_triage`が1件以上あれば、`resolve_ask(action="triage")`でpromote/dismissへ振り分けること。`more`と`next`が付いていれば、件数分はまだ未取得なので`next`のツール呼び出しで残りを取得できる。
 
 ## env.sessionフィールドの扱い
 

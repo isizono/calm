@@ -1084,6 +1084,28 @@ class TestAskRegistrationTracking:
 
         assert tracked_file.read_text().strip() == "7"
 
+    def test_resolve_ask_unsubscribe_removes_from_tracked_ask_ids(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        tracked_file = state_dir / "tracked_ask_ids_test-session"
+        tracked_file.write_text("42\n7\n")
+
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__resolve_ask"],
+                    tool_inputs=[{"ask_id": 42, "action": "unsubscribe"}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"id": 42, "notify_wanted": False})),
+            ],
+            transcript,
+        )
+
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert tracked_file.read_text().strip() == "7"
+
     def test_unsubscribe_ask_rejected_by_server_does_not_remove_from_tracked_ask_ids(self, env_setup):
         """unsubscribe_askの呼び出し自体は成立していても、対象askの要求元セッション
         が2件以上でサーバー側がVALIDATION_ERRORを返した場合はnotify_wantedが

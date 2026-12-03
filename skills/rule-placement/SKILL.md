@@ -15,7 +15,7 @@ user-invocable: false
 
 以下で発動する。
 
-- メタask（kind="meta"）の裁定をtriage_askでpromoteする直前（必須）
+- メタask（kind="meta"）の裁定をresolve_ask(action="triage")でpromoteする直前（必須）
 - remember skillの判定木の末端で迷った場合
 - 1つの裁定・依頼に性質の異なる複数ルールが混ざっている場合
 - forget/audit中に既存配置の再配置を検討する場合
@@ -147,13 +147,13 @@ user-invocable: false
 2. 承認が要らない配置は、各配置の実行前に配置先の既存内容に同趣旨の記述が無いか確認したうえで（あれば合流。この確認が中断からの再実行時の冪等性も兼ねる）、先に実行する。実行し終えたら、まとめて1行で報告する
 3. 承認が要る配置だけを配置計画表（ルール要約 × 配置先 × 根拠となる軸の値）にまとめ、ユーザーに提示して確認を取る
 4. 確認が取れた配置を、既存内容の合流確認を経て実行する。即時反映経路（habits / tag-notes / pin / 判例decision / rules / CLAUDE.md / フィードバックエントリ）はその場で実行する。PR経路（skill / docstring / server instructions）が結論になった場合は、その場で書かず実装タスクとして切り出しユーザーに委ねる
-5. メタask裁定の発効の場合は、配置完了後にtriage_askのpromoteで締める（次節）。promote自体は、個々の配置の承認要否によらず必ずユーザーの確認を挟む
+5. メタask裁定の発効の場合は、配置完了後にresolve_ask(action="triage", verdict="promote")で締める（次節）。promote自体は、個々の配置の承認要否によらず必ずユーザーの確認を挟む
 
-## メタask発効時のtriage_ask接続
+## メタask発効時のresolve_ask(triage)接続
 
 kind="meta"のaskをpromoteする場合:
 
-- 配置の実行を**先に**済ませ、`triage_ask(action="promote")`を最後に呼ぶ。promoteが発効のコミットに相当する（先にpromoteすると、中断時に配置漏れがpromoted表示の裏に沈黙する）
+- 配置の実行を**先に**済ませ、`resolve_ask(action="triage", verdict="promote")`を最後に呼ぶ。promoteが発効のコミットに相当する（先にpromoteすると、中断時に配置漏れがpromoted表示の裏に沈黙する）
 - promoteで生成するdecisionは「発効の裁定記録」1件とする
   - decision: 発効した一般化ルールの型（「◯◯型の問いは今後、判例に従って自己裁定してよい」等）
   - reason: 裁定の根拠（判例N件の一貫性等）に続けて配置台帳を書き、そのあとに定型節（適用条件:等）を置く。**台帳は定型節より前に置く**（定型節の後ろに置くと箇条書きが直前の節の項目として解釈される）

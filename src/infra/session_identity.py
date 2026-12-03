@@ -1,7 +1,7 @@
 """呼び出し元セッションの安定 identity 解決。
 
 fastmcp の `ctx.session_id` は ephemeral な値であり、calm server の再起動の
-たびに（stateless HTTP ではリクエストごとに）切り替わる。add_ask/answer_ask/triage_ask/withdraw_ask（要求元の
+たびに（stateless HTTP ではリクエストごとに）切り替わる。add_ask/resolve_ask（要求元の
 記録）、get_sessions/set_session_alias（並行セッション表示）、check_in
 （セッション別名レジストリ更新）はいずれも server 再起動をまたいで安定した
 識別子を必要とする。
