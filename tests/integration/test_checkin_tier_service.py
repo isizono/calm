@@ -2121,6 +2121,75 @@ class TestFailedCheckInRestoresMarks:
         assert self._row(activity_id) == before
 
 
+class TestFailedFinalizeRestoresMarks:
+    """組み立ての後の最終化（flavorの展開・全体予算）で例外が出ても、statusの遷移・
+    heartbeat・別名レジストリの行をcheck_in前へ戻し、台帳にも記録しない。"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_registry_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(session_registry_service.REGISTRY_PATH_ENV, str(tmp_path / "session_aliases.json"))
+
+    def _stub_world(self, monkeypatch):
+        info = {"cli_pid": 300, "cli_session_id": "cli-f", "name": "ws-f", "cwd": None, "cli_status": None}
+        monkeypatch.setattr(
+            session_identity, "resolve_cli_session", lambda bsid: info if bsid == "bridge-f" else None
+        )
+        monkeypatch.setattr(session_registry_service, "is_process_alive", lambda pid: pid == 300)
+        monkeypatch.setattr(
+            session_registry_service.cli_session, "read_cli_session", lambda pid: info if pid == 300 else None
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-f")
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, result):
+        raise RuntimeError("boom")
+
+    def test_finalize_failure_restores_marks_and_registry(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        recorded = []
+        monkeypatch.setattr(
+            session_ledger_service, "record_checkin", lambda *a, **k: recorded.append(a)
+        )
+        before = self._row(activity_id)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+        assert session_registry_service.list_sessions() == []
+        assert recorded == []
+
+    def test_previous_registry_row_is_put_back(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        other = add_activity(title="前の作業", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+        collect_and_assemble(other, session_id="bridge-f")
+        rows_before = session_registry_service.list_sessions()
+
+        collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert session_registry_service.list_sessions() == rows_before
+
+    def test_falsification_successful_finalize_keeps_the_new_row(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=lambda r: r)
+
+        assert "error" not in result
+        assert self._row(activity_id)["status"] == "in_progress"
+        assert [s["activity_id"] for s in session_registry_service.list_sessions()] == [activity_id]
+
+
 class TestSessionAlias:
     """セッション別名レジストリへの登録を検証する。"""
 

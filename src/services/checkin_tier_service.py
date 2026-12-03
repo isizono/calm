@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 
 from src.config import (
     CHECKIN_BUDGET_CHARS,
@@ -415,16 +416,20 @@ def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: st
         return {"error": {"code": "DATABASE_ERROR", "message": "goal ブロックを組み立てられなかった"}}
 
 
-def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | None]:
+def _register_session(
+    activity_id: int, activity: dict,
+) -> tuple[dict, str | None, tuple[str, dict | None] | None]:
     """セッション別名レジストリを更新する。呼び出し元識別子を解決できない場合や
 
     予期せぬ例外が起きた場合もcheck_in本体は失敗させない。
 
-    Returns: (env.session block, bridge_id)。サブエージェントからの呼び出しでは
-        bridge_idをNoneにする（呼び出し側が台帳に親の作業として書かないため）
+    Returns: (env.session block, bridge_id, 書き換える前の行の控え)。サブエージェント
+        からの呼び出しではbridge_idをNoneにする（呼び出し側が台帳に親の作業として
+        書かないため）。控えは、check_inが後で失敗したときに行を戻すのに使う
     """
     bridge_id = None
     reg = None
+    snapshot = None
     try:
         from src.services import session_registry_service
 
@@ -432,8 +437,9 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
         if session_identity.current_agent_id() is not None:
             # サブエージェントは親の別名行も台帳の「持っている作業」も書き換えない
             # （どちらも親のセッションに紐づく）。台帳へ書かせないためbridge_idを返さない
-            return {"registered": False, "reason": "subagent"}, None
+            return {"registered": False, "reason": "subagent"}, None, None
         if bridge_id:
+            snapshot = session_registry_service.snapshot_checkin_entry(bridge_id)
             reg = session_registry_service.register_checkin(
                 bridge_session_id=bridge_id,
                 activity_id=activity_id,
@@ -445,11 +451,23 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
         reg = None
 
     if reg is None:
-        return {"registered": False, "reason": "cli_unresolved"}, bridge_id
+        return {"registered": False, "reason": "cli_unresolved"}, bridge_id, None
     return (
         {"name": reg["name"], "alias": reg["alias"], "alias_collision": reg["collided"]},
         bridge_id,
+        snapshot,
     )
+
+
+def _restore_session(activity_id: int, snapshot: tuple[str, dict | None]) -> None:
+    """check_inが失敗したとき、別名レジストリの行を書き換える前へ戻す。失敗しても
+    エラー応答は変えない。"""
+    try:
+        from src.services import session_registry_service
+
+        session_registry_service.restore_checkin_entry(snapshot, activity_id=activity_id)
+    except Exception:
+        logger.warning("Failed to restore session registry of activity %d", activity_id, exc_info=True)
 
 
 def _drop_empty(d: dict) -> dict:
@@ -457,13 +475,23 @@ def _drop_empty(d: dict) -> dict:
     return {k: v for k, v in d.items() if v not in (None, [], {})}
 
 
-def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dict:
+def collect_and_assemble(
+    activity_id: int,
+    session_id: str | None = None,
+    finalize: Callable[[dict], dict] | None = None,
+) -> dict:
     """アクティビティにcheck-inし、tier形（anchor/control/context/catalog/env）の
 
-    応答を組み立てる。全体予算の適用は行わない。
+    応答を組み立てる。全体予算の適用は行わない（finalizeに任せる）。
+
+    statusの遷移とheartbeatは組み立てより先にコミットする。組み立て・finalize
+    のどこかで例外が出たら、それらと別名レジストリの行をcheck_in前へ戻して
+    エラーを返す。台帳への記録はfinalizeが通った後に行う。
 
     Args:
         activity_id: アクティビティID
+        finalize: 組み立てた応答に最後に当てる処理（flavorの展開・全体予算）。
+            例外は他の失敗と同じく巻き戻してエラーにする
 
     Returns:
         tier形のcheck-in結果。中身が空の枠・キーは省く（anchor.activity・
@@ -475,6 +503,7 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         session_id = session_identity.get_caller_session_id()
     conn = get_connection()
     marks_before: dict | None = None
+    registry_before: tuple[str, dict | None] | None = None
     try:
         static = _collect_static(conn, activity_id, session_id)
         if static is None:
@@ -495,7 +524,7 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
             *ask_handover_service.get_recent_settled_asks(conn, activity_id, HANDOVER_ASKS_MAX)
         )
         goal_block = _build_goal_block(conn, activity_id, session_id)
-        session_block, bridge_id = _register_session(activity_id, activity)
+        session_block, bridge_id, registry_before = _register_session(activity_id, activity)
         flow_guide = _FLOW_GUIDE_COMPACT if _consume_first_call_flag(session_id) else None
 
         activity_block = {
@@ -560,6 +589,9 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
         conn.commit()
 
+        if finalize is not None:
+            result = finalize(result)
+
         try:
             session_ledger_service.record_checkin(bridge_id, activity_id)
         except Exception:
@@ -571,6 +603,8 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         conn.rollback()
         if marks_before is not None:
             _restore_checkin_marks(conn, activity_id, marks_before)
+        if registry_before is not None:
+            _restore_session(activity_id, registry_before)
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
         conn.close()

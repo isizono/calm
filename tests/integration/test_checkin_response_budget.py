@@ -303,3 +303,48 @@ class TestAddActivityFinalization:
             title="No Checkin Activity", description="d", tags=DEFAULT_TAGS, check_in=False,
         )
         assert "check_in_result" not in result
+
+
+class TestFinalizeFailureIsRolledBack:
+    """check_inツール・add_activity(check_in=True)の最終化（flavor・全体予算）で例外が
+    出たら、statusの遷移を戻してエラーを返す。"""
+
+    def _status(self, activity_id: int) -> str:
+        from src.db import get_connection
+
+        conn = get_connection()
+        try:
+            return conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()["status"]
+        finally:
+            conn.close()
+
+    def _boom(self, monkeypatch):
+        import src.main as main_module
+
+        def boom(result, flavor):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(main_module, "_apply_flavor_to_check_in_result", boom)
+
+    def test_check_in_tool(self, temp_db, activity_id, monkeypatch):
+        before = self._status(activity_id)
+        assert before != "in_progress"
+        self._boom(monkeypatch)
+
+        result = tool_check_in(activity_id)
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._status(activity_id) == before
+
+    def test_add_activity_tool(self, temp_db, monkeypatch):
+        self._boom(monkeypatch)
+
+        result = tool_add_activity(title="Finalize Fails", description="d", tags=DEFAULT_TAGS)
+
+        assert result["check_in_result"]["error"]["code"] == "DATABASE_ERROR"
+        assert self._status(result["activity_id"]) != "in_progress"
+
+    def test_falsification_check_in_tool_succeeds_without_failure(self, temp_db, activity_id):
+        result = tool_check_in(activity_id)
+        assert "error" not in result
+        assert self._status(activity_id) == "in_progress"
