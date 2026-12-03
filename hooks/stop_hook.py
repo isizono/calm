@@ -31,6 +31,7 @@ from hooks.hook_transcript import (
     extract_last_activity_id,
 )
 from hooks.recorder_marker import is_recorder_attached
+from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src.harness import Harness, select_harness
 
@@ -409,7 +410,12 @@ def _collect_logs_sparse_nudges(
     """直近turnのadd_decisions topic_idからlogs_sparse判定を行う。
 
     HintService経由でtopic scopeの遅延hint (logs_sparse) を抽出する。
+
+    リモート接続（CALM_URL）のときは判定しない。topic_idはリモートのDBの番号で、
+    ローカルDBの同じ番号のtopicは別物であり、get_hintsはcooldownも書く。
     """
+    if is_remote_connection():
+        return []
     topic_ids: list[int] = []
     seen: set[int] = set()
     for e in decision_events:

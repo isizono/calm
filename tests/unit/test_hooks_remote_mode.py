@@ -115,3 +115,61 @@ def test_signal_capture_does_not_write_local_db(temp_db, remote):
         assert conn.execute("SELECT COUNT(*) FROM signal_events").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_stop_hook_logs_sparse_does_not_read_local_hints(remote, monkeypatch):
+    from hooks import stop_hook
+    from src.services import hint_service
+
+    called = []
+    monkeypatch.setattr(hint_service, "get_hints", lambda *a, **k: called.append(a) or [])
+    decision_events = [{"e": "tool", "name": "add_decisions", "turn": 3, "topic_ids": [12]}]
+
+    assert stop_hook._collect_logs_sparse_nudges(decision_events, 3) == []
+    assert called == []
+
+
+def test_falsification_stop_hook_logs_sparse_reads_hints_locally(monkeypatch):
+    from hooks import stop_hook
+    from src.services import hint_service
+
+    for name in ("CALM_URL", "CCM_URL", "CC_MEMORY_URL"):
+        monkeypatch.delenv(name, raising=False)
+    called = []
+    monkeypatch.setattr(hint_service, "get_hints", lambda *a, **k: called.append(a) or [])
+    decision_events = [{"e": "tool", "name": "add_decisions", "turn": 3, "topic_ids": [12]}]
+
+    stop_hook._collect_logs_sparse_nudges(decision_events, 3)
+    assert called == [("topic", 12)]
+
+
+# hooks配下でローカルDBに触る書き方。新しくDBに触るhookを足したら、リモート接続の
+# 判定（is_remote_connection）を通すこと。
+_DB_ACCESS_PATTERNS = (
+    r"sqlite3\.connect\(",
+    r"\bget_connection\(",
+    r"from src\.services import",
+    r"from src\.services\.(?!internal_id_patterns|citations_pure|feedback_rules|injection_compositor)\w+ import",
+)
+# 判定を自分では持たないが、呼び出し元が判定を通してから呼ぶもの（理由つき）
+_DB_ACCESS_ALLOWED_WITHOUT_GUARD = {
+    # sanitize_tool_result_hook・sanitize_backfill_hookからだけ呼ばれ、両者が先に判定する
+    "citation_event_log.py",
+    # 判定そのものを定義するモジュール
+    "remote_mode.py",
+}
+
+
+def test_every_hook_that_touches_the_db_checks_remote_mode():
+    import re
+    from pathlib import Path
+
+    hooks_dir = Path(__file__).resolve().parents[2] / "hooks"
+    missing = []
+    for path in sorted(hooks_dir.glob("*.py")):
+        if path.name in _DB_ACCESS_ALLOWED_WITHOUT_GUARD:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if any(re.search(p, text) for p in _DB_ACCESS_PATTERNS) and "is_remote_connection" not in text:
+            missing.append(path.name)
+    assert missing == []
