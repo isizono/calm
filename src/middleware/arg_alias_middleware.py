@@ -179,6 +179,13 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
                 del args[k]
 
 
+def is_known_alias(tool: str, arg: str) -> bool:
+    """このミドルウェアが既に書き換えている引数名か。"""
+    if arg in _RENAMES.get(tool, {}):
+        return True
+    return tool in _ENTITY_TOOLS and arg in {"topic_id", "activity_id"}
+
+
 class ArgAliasMiddleware(Middleware):
     """観測済みの引数名の取り違えを書き換え、直せないものは例つきエラーで返す。"""
 

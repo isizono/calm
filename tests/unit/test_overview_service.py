@@ -363,6 +363,28 @@ class TestAwaitingHumanGoalConditions:
         assert waiting["items"][0]["activity"]["title"] == "live one"
         assert section["goal_human_stale"]["total_count"] == 0
 
+    @pytest.mark.parametrize("status", ["completed", "in_progress"])
+    def test_open_human_condition_of_judged_goal_is_not_listed(self, temp_db, status):
+        from src.services.goal_service import judge_goal
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-judged", [{"statement": "人が見る", "actor": "human"}])
+        conn = get_connection()
+        try:
+            goal_id = conn.execute("SELECT id FROM goals WHERE handle='g-judged'").fetchone()["id"]
+            assert "error" not in judge_goal(goal_id, "failed", note="やめる")
+            # 判定時に条件が閉じられずopenのまま残ったDBを再現する
+            conn.execute("UPDATE goal_conditions SET state = 'open', note = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+        update_activity(act, status=status)
+        assert _get_status(act) == status
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert section["goal_human_waiting"]["total_count"] == 0
+        assert section["goal_human_stale"]["total_count"] == 0
+
 
 class TestAwaitingHumanMetaVisibility:
     """kind="meta"のask常時表示・回答済み未捌きのtriage_pending_itemsを検証する。"""

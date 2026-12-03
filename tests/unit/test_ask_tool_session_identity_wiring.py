@@ -1,6 +1,6 @@
-"""ask系4ツール（main.py）のsession_id解決 配線のunit test。
+"""ask系ツール（main.py）のsession_id解決 配線のunit test。
 
-add_ask/answer_ask/triage_ask/withdraw_askのツール関数が、caller_session_idの
+add_askと、resolve_askのanswer/triage/withdrawが、caller_session_idの
 解決を`_current_session_id()`（MCP接続単位のephemeral ID）ではなく
 `get_caller_session_id()`（server再起動をまたいで安定な恒久ID）に
 委ねていることを検証する。ask_service自体のロジックはtests/unit/test_ask_service.pyが
@@ -33,7 +33,7 @@ class TestAnswerAskUsesStableSessionIdentity:
         stub = MagicMock(return_value={"id": 1, "status": "answered"})
         monkeypatch.setattr(main_module.ask_service, "answer_ask", stub)
 
-        main_module.answer_ask(1, "answer body")
+        main_module.resolve_ask(1, "answer", answer_body="answer body")
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"
 
@@ -43,7 +43,7 @@ class TestTriageAskUsesStableSessionIdentity:
         stub = MagicMock(return_value={"id": 1, "status": "dismissed"})
         monkeypatch.setattr(main_module.ask_service, "triage_ask", stub)
 
-        main_module.triage_ask(1, "dismiss", dismiss_reason="not needed")
+        main_module.resolve_ask(1, "triage", verdict="dismiss", dismiss_reason="not needed")
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"
 
@@ -53,6 +53,6 @@ class TestWithdrawAskUsesStableSessionIdentity:
         stub = MagicMock(return_value={"id": 1, "status": "withdrawn"})
         monkeypatch.setattr(main_module.ask_service, "withdraw_ask", stub)
 
-        main_module.withdraw_ask(1, "mistake")
+        main_module.resolve_ask(1, "withdraw", reason="mistake")
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"

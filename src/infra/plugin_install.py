@@ -43,8 +43,8 @@ def _plugin_key(bundled_root: Path) -> str | None:
 def resolve_installed_plugin_root(bundled_root: Path) -> Path | None:
     """`bundled_root`から導出したプラグインエントリの、現在のインストール先を返す。
 
-    解決できない場合（キー導出不能・ファイル欠落・パース失敗・エントリ無し・
-    installPathが存在しない）はNoneを返す。エントリが複数（マルチスコープ）の
+    解決できない場合（キー導出不能・ファイル欠落・デコードやパースの失敗・
+    想定外の構造・エントリ無し・installPathが存在しない）はNoneを返す。エントリが複数（マルチスコープ）の
     場合はscope=="user"を優先し、無ければ先頭を使う。
     """
     key = _plugin_key(bundled_root)
@@ -53,10 +53,13 @@ def resolve_installed_plugin_root(bundled_root: Path) -> Path | None:
 
     try:
         data = json.loads(installed_plugins_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
-    entries = data.get("plugins", {}).get(key)
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return None
+    entries = plugins.get(key)
     if not isinstance(entries, list) or not entries:
         return None
 

@@ -643,7 +643,7 @@ def answer_ask_with_conn(
         "status": "answered",
         "triage_pending": True,
         "blocked_activities": blocked_activities,
-        "next_step": "triage_askでpromote/dismissへ振り分けてください。",
+        "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。",
         "_notify_wanted": notify_wanted,
     }
 

@@ -96,7 +96,7 @@ def main() -> None:
 
         new_events, current_turn = extract_events(new_entries, current_turn)
 
-        # add_ask/unsubscribe_askの追跡state反映。add_tracked_ask_ids/
+        # add_ask/通知解除（resolve_ask unsubscribe、旧unsubscribe_ask）の追跡state反映。add_tracked_ask_ids/
         # remove_tracked_ask_idsは冪等な集合操作のため、登録済みask_id自体が
         # 重複して増えることはない。ただし、tracked_ask_idsはcompact時にも
         # 温存される（_COMPACT_PRESERVE）ため、offset_was_resetでtranscript

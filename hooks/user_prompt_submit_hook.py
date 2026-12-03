@@ -14,7 +14,7 @@ Stop hookでnudge判定とevents.jsonl追記を行い、本hookで消費して�
 
 add_ask通知（手順3.5）はidentity解決には一切触れない。追跡対象ask_id一覧は
 Stop hook（hooks/hook_transcript.py extract_ask_registrations）がこのセッション
-自身のadd_ask/unsubscribe_ask呼び出しから直接HookStateへ書き足したものを使う
+自身のadd_ask/resolve_ask(unsubscribe)呼び出しから直接HookStateへ書き足したものを使う
 （詳細はhooks/ask_notify_section.py）。
 """
 import json

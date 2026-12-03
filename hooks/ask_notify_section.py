@@ -3,7 +3,7 @@
 add_ask後の回答待ちhookが無いハーネス（Codex）や、待機が途切れた場合でも、毎ターン
 確実に発火するhook（SessionStart/UserPromptSubmit）が拾えるようにするための
 共有ロジック。追跡対象ask_id一覧（HookState.tracked_ask_ids）は、そのセッション
-自身がadd_ask/unsubscribe_askを呼んだ事実からStop hook（hooks/hook_transcript.py
+自身がadd_ask/resolve_ask(unsubscribe)を呼んだ事実からStop hook（hooks/hook_transcript.py
 extract_ask_registrations）が書き足したものであり、本モジュールはそれを
 get_asksで直接照会するだけで、identity解決（resolve_identity_by_ancestry等）
 には一切触れない。

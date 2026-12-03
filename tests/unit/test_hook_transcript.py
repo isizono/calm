@@ -603,7 +603,7 @@ def _tool_result_entry(tool_use_id: str, content) -> dict:
 
 
 class TestExtractAskRegistrations:
-    """add_ask/unsubscribe_askの呼び出し検出（extract_ask_registrations）"""
+    """add_askと通知解除（resolve_ask unsubscribe・旧unsubscribe_ask）の呼び出し検出（extract_ask_registrations）"""
 
     def test_add_ask_result_registers_ask_id(self):
         entries = [
@@ -691,6 +691,29 @@ class TestExtractAskRegistrations:
         成功が確認できないため追加しない。"""
         entries = [
             _tool_use_entry(f"{_LOCAL_PREFIX}unsubscribe_ask", "use-1", {"ask_id": 7}),
+        ]
+        _, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
+        assert unsubscribed == []
+
+    def test_resolve_ask_unsubscribe_is_detected_like_legacy_unsubscribe_ask(self):
+        """統合後のresolve_ask(action="unsubscribe")も旧unsubscribe_askと同じく、
+        成功応答を確認してから通知解除として拾う。"""
+        entries = [
+            _tool_use_entry(
+                f"{_LOCAL_PREFIX}resolve_ask", "use-1", {"ask_id": 7, "action": "unsubscribe"}
+            ),
+            _tool_result_entry("use-1", json.dumps({"id": 7, "notify_wanted": False})),
+        ]
+        registered, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
+        assert registered == []
+        assert unsubscribed == [7]
+
+    def test_resolve_ask_other_actions_are_not_unsubscribe(self):
+        entries = [
+            _tool_use_entry(
+                f"{_LOCAL_PREFIX}resolve_ask", "use-1", {"ask_id": 7, "action": "withdraw"}
+            ),
+            _tool_result_entry("use-1", json.dumps({"id": 7, "status": "withdrawn"})),
         ]
         _, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
         assert unsubscribed == []

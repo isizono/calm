@@ -40,6 +40,11 @@ VALID_BOUND_TYPES = {"activity", "decision", "ask"}
 VALID_VERDICTS = {"achieved", "failed"}
 VALID_JUDGED_BY = {"session", "human"}
 
+# 判定時に自動でwaivedにした条件の目印。差し戻しはこの文と一致する（または
+# この文+改行で始まる）noteを持つ条件だけをopenに戻すため、文を変えると
+# 判定済みのgoalの条件が戻らなくなる。
+_AUTO_WAIVE_NOTE = "goal判定時に自動で閉じた"
+
 _BOUND_TABLE = {
     "activity": "activities",
     "decision": "decisions",
@@ -592,6 +597,17 @@ def update_goal_with_conn(
             "judge_note": goal_row["judge_note"],
         }
         conn.execute("UPDATE goals SET closed = 0 WHERE id = ? AND closed = 1", (goal_id,))
+        conn.execute(
+            """
+            UPDATE goal_conditions
+            SET state = 'open',
+                note = CASE WHEN note = :auto THEN NULL ELSE substr(note, length(:auto) + 2) END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE goal_id = :goal_id AND state = 'waived'
+              AND (note = :auto OR substr(note, 1, length(:auto) + 1) = :auto || char(10))
+            """,
+            {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id},
+        )
         linked_activity_rows = conn.execute(
             "SELECT activity_id FROM goal_activities WHERE goal_id = ?", (goal_id,)
         ).fetchall()
@@ -750,6 +766,18 @@ def judge_goal_with_conn(
         strip_entity_id_inplace(goal_ref, "goal_id")
         return {"info": "GOAL_ALREADY_CLOSED", "goal": goal_ref}
 
+    conn.execute(
+        """
+        UPDATE goal_conditions
+        SET state = 'waived',
+            note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :auto
+                        ELSE :auto || char(10) || note END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE goal_id = :goal_id AND state = 'open'
+        """,
+        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id},
+    )
+
     to_close = conn.execute(
         """
         SELECT a.id AS id, a.title AS title
@@ -787,7 +815,8 @@ def judge_goal(
     note: str | None = None,
     judged_by: str = "session",
 ) -> dict:
-    """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じる。
+    """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じ、
+    openのまま残る条件はwaivedにする。
 
     成功時・GOAL_ALREADY_CLOSEDのいずれも、このgoal自身のブロック
     （label=closed。規則5〜14から評価）を添える。エラー
@@ -1172,7 +1201,7 @@ def _activity_scope_next(pending_asks: dict | None) -> dict | None:
         return {"rule": 1, "what": f"人間の回答待ち: {answer[0]['question']}", "actor": "human"}
     triage = pending_asks.get("awaiting_triage") or []
     if triage:
-        return {"rule": 2, "what": f"triage_askで振り分ける: {triage[0]['question']}", "actor": "claude"}
+        return {"rule": 2, "what": f"resolve_ask(action=\"triage\")で振り分ける: {triage[0]['question']}", "actor": "claude"}
     return None
 
 

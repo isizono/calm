@@ -396,7 +396,10 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
         entries = _fetch_entries(conn, strength="notify", timing="tool_fail")
         matched = [
             e for e in entries
-            if _matches(e, timing="tool_fail", tool_name=tool_name, tool_input=tool_input, error_text=error_text)
+            if _matches(
+                e, timing="tool_fail", tool_name=tool_name, tool_input=tool_input,
+                error_text=error_text, cwd=event.get("cwd"),
+            )
         ]
 
         if not matched:
@@ -481,7 +484,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
         entries = _fetch_entries(conn, strength="block", timing="pre_tool")
         hit = [
             e for e in entries
-            if _matches(e, timing="pre_tool", tool_name=tool_name, tool_input=tool_input)
+            if _matches(e, timing="pre_tool", tool_name=tool_name, tool_input=tool_input, cwd=event.get("cwd"))
         ]
         if not hit:
             harness.emit_empty()
