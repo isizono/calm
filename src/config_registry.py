@@ -88,7 +88,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_PRECEDENT_ROUTING_MISS_DISTANCE", "0.19", "pull_precedentsのrouting_miss判定のcosine距離閾値", "internal"),
     EnvVar("CALM_PRECEDENT_RESPONSE_CHARS_MAX", "32000", "pull_precedents応答全体の文字数上限", "internal"),
     EnvVar("CALM_CHECKIN_BUDGET_CHARS", "10000", "check_in応答全体の予算（文字数）", "internal"),
-    EnvVar("CALM_CHECKIN_PINNED_SLOT_CHARS", "3000", "check_inのpinned専用枠（文字数）", "internal"),
+    EnvVar("CALM_CHECKIN_PINNED_MAX_ITEMS", "10", "check_inのpinnedで本文ごと出す件数の上限（decision・log・material合計）。pinnedは全体予算に数えない", "internal"),
     EnvVar("CALM_CHECKIN_CONTROL_CAP_CHARS", "3000", "check_inの制御信号枠の天井（文字数）", "internal"),
     EnvVar("CALM_CHECKIN_TAG_NOTES_CAP_CHARS", "6000", "check_inのtag notes枠の天井（文字数）", "internal"),
     EnvVar("CALM_CHECKIN_HARD_MAX_CHARS", "32000", "check_in応答の実用上限（文字数）", "internal"),

@@ -2,7 +2,7 @@
 
 応答dictと方針(BudgetPolicy)だけを入力に取る、DBに触れない純粋なモジュールを
 対象にする。ここでは check_in の実際の形に依存しない合成のpolicyを使い、
-削る手順・pinnedの縮小・capped_sections・ハード上限の各契約を検証する。
+削る手順・pinnedの件数上限・capped_sections・ハード上限の各契約を検証する。
 check_inの実際の応答形（coverage書き換えの対応表等）に対する検証は
 tests/integration/test_checkin_tier_service.py 側で行う。
 """
@@ -178,65 +178,84 @@ class TestCappedSections:
 
 
 class TestPinned:
-    def _pinned_policy(self, slot_chars):
+    """pinnedは全体予算に数えず、本文ごと出す件数の上限だけを持つ。字数で縮むのは
+    応答全体がhard_max_charsを超えたときだけ。"""
+
+    def _pinned_policy(self, max_items=10):
         return rb.PinnedPolicy(
-            path="pinned", slot_chars=slot_chars,
+            path="pinned", max_items=max_items,
             content_field={"materials": "content"},
             pointer=lambda r, child_key, item_id: [{"tool": "get_material", "args": {"material_id": item_id}}],
         )
 
-    def test_small_items_kept_whole_large_item_stubbed(self):
+    def test_pinned_is_not_counted_in_budget_and_kept_whole(self):
+        response = {
+            "pinned": {"materials": [{"id_raw": 1, "title": "big", "content": "y" * 5000}]},
+            "list_a": ["z" * 20] * 3,
+        }
+        policy = _policy(budget_chars=300, pinned=self._pinned_policy())
+        out = rb.apply_budget(response, policy)
+        assert out["pinned"] == response["pinned"]
+        # pinnedを除けば予算内なので、他の枠も削られずtruncatedも付かない
+        assert out["list_a"] == response["list_a"]
+        assert "truncated" not in out
+
+    def test_list_steps_cut_before_pinned_is_touched(self):
+        """予算超過は削る手順の側で吸収し、pinnedには手を付けない。"""
+        response = {
+            "pinned": {"materials": [{"id_raw": 1, "title": "t", "content": "x" * 2000}]},
+            "list_a": ["y" * 20] * 30,
+        }
+        policy = _policy(budget_chars=300, pinned=self._pinned_policy())
+        out = rb.apply_budget(response, policy)
+        assert out["pinned"] == response["pinned"]
+        assert len(out["list_a"]) < 30
+        assert [c["section"] for c in out["truncated"]["cuts"]] == ["list_a"]
+
+    def test_items_over_max_items_become_stubs_with_pointer(self):
+        response = {
+            "pinned": {
+                "materials": [
+                    {"id_raw": i, "title": f"m{i}", "content": "x" * 10} for i in range(1, 5)
+                ],
+                "topics": [{"id_raw": 9, "title": "topic"}],
+            }
+        }
+        policy = _policy(budget_chars=100_000, pinned=self._pinned_policy(max_items=2))
+        out = rb.apply_budget(response, policy)
+        items = out["pinned"]["materials"]
+        assert [i.get("content") for i in items[:2]] == ["x" * 10, "x" * 10]
+        assert items[2] == {
+            "id_raw": 3, "title": "m3", "chars": rb.measure_chars(response["pinned"]["materials"][2]),
+            "next": [{"tool": "get_material", "args": {"material_id": 3}}],
+        }
+        assert "content" not in items[3]
+        # 本文を持たない種類は数えず、そのまま出す
+        assert out["pinned"]["topics"] == response["pinned"]["topics"]
+        assert out["truncated"]["cuts"] == [{"section": "pinned", "kept": 2, "cut": 2}]
+
+    def test_pinned_shrinks_only_when_hard_max_is_exceeded(self):
         response = {
             "pinned": {
                 "materials": [
                     {"id_raw": 1, "title": "small", "content": "x" * 10},
-                    {"id_raw": 2, "title": "big", "content": "y" * 500},
+                    {"id_raw": 2, "title": "big", "content": "y" * 5000},
                 ]
-            }
+            },
+            "activity": {"description": "d" * 300},
         }
-        # pinned自体（実測631字）が全体予算を超えるように budget_chars を小さくする
-        # （pinnedの枠は総字数が全体予算を超えたときにしか働かない、という仕様どおりの
-        # 前提）。ただし小さすぎると枠内シュリンク後もなお予算超過のままとなり、末尾の
-        # 「pinnedの枠内分をさらに0へ向けて縮める」手順まで走ってしまうため、
-        # 1回目の枠(60字)シュリンク後のサイズより大きい値にする。
-        policy = _policy(budget_chars=300, pinned=self._pinned_policy(slot_chars=60))
+        policy = _policy(budget_chars=100, hard_max_chars=3000, pinned=self._pinned_policy())
         out = rb.apply_budget(response, policy)
-        items = out["pinned"]["materials"]
-        small = next(i for i in items if i["id_raw"] == 1)
-        big = next(i for i in items if i["id_raw"] == 2)
-        assert small["content"] == "x" * 10  # 小さい方は丸ごと残る
-        assert "content" not in big or len(big.get("content", "")) < 500  # 大きい方はスタブ化/切り詰め
-        assert big.get("next") == [{"tool": "get_material", "args": {"material_id": 2}}]
-
-    def test_crossing_item_gets_prefix_and_content_truncated_flag(self):
-        response = {
-            "pinned": {
-                "materials": [
-                    {"id_raw": 1, "title": "only", "content": "z" * 200},
-                ]
-            }
-        }
-        policy = _policy(budget_chars=100, pinned=self._pinned_policy(slot_chars=60))
-        out = rb.apply_budget(response, policy)
-        item = out["pinned"]["materials"][0]
-        assert item["content_truncated"] is True
-        assert item["content"] == ("z" * 200)[: len(item["content"])]
-        assert len(item["content"]) < 200
-
-    def test_within_slot_pinned_not_touched_even_if_total_over_budget(self):
-        """全体予算は超えているが、pinned自体は枠(3000字)以内なら削らない
-        （pinnedはリスト系(cut_steps)より先に処理され、枠内なら手を付けない）。
-        """
-        response = {
-            "pinned": {"materials": [{"id_raw": 1, "title": "t", "content": "x" * 10}]},
-            "list_a": ["y" * 20] * 10,
-        }
-        # 実測: pinned単体81字、list_a込みで333字。budget_chars=300なら、list_aを
-        # 数件削るだけで予算内に収まり、pinnedの0へ向けたシュリンクまでは走らない。
-        policy = _policy(budget_chars=300, pinned=self._pinned_policy(slot_chars=3000))
-        out = rb.apply_budget(response, policy)
-        assert out["pinned"] == response["pinned"]
-        assert out["truncated"]["over_budget"] is False
+        items = {i["id_raw"]: i for i in out["pinned"]["materials"]}
+        assert items[1]["content"] == "x" * 10  # 小さい方は丸ごと残る
+        big = items[2]
+        assert big["content_truncated"] is True
+        assert big["content"] == ("y" * 5000)[: len(big["content"])]
+        assert big["next"] == [{"tool": "get_material", "args": {"material_id": 2}}]
+        # pinnedを縮めるだけで収まり、activity.descriptionには届かない
+        assert out["activity"]["description"] == "d" * 300
+        assert rb.measure_chars({k: v for k, v in out.items() if k != "truncated"}) <= 3000
+        assert "hard_max" not in out["truncated"]
 
 
 class TestHardMax:
@@ -301,7 +320,7 @@ class TestBudgetPolicyValidation:
                 budget_chars=100, hard_max_chars=1000,
                 protected_paths=frozenset({"pinned"}),
                 capped_sections=(),
-                pinned=rb.PinnedPolicy(path="pinned", slot_chars=10, content_field={}),
+                pinned=rb.PinnedPolicy(path="pinned", max_items=10, content_field={}),
                 cut_steps=(),
             )
 

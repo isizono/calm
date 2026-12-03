@@ -22,7 +22,7 @@ from src.config import (
     CHECKIN_BUDGET_CHARS,
     CHECKIN_CONTROL_CAP_CHARS,
     CHECKIN_HARD_MAX_CHARS,
-    CHECKIN_PINNED_SLOT_CHARS,
+    CHECKIN_PINNED_MAX_ITEMS,
     CHECKIN_TAG_NOTES_CAP_CHARS,
 )
 from src.db import get_connection, row_to_dict
@@ -676,8 +676,12 @@ def _fold_tag_notes(response: dict) -> None:
 
 # tier形のcheck_in応答に対する予算方針。保護パス（予算に数えるが削らない）は
 # anchor.activity・context.topics・env.hints・env.session・env.coverage・
-# env.flow_guideの6つ。control全体とenv.tag_notesは全体予算10,000字には
-# 数えず、それぞれ独立の天井（3,000字・6,000字）を持つ。
+# env.flow_guideの6つ。control全体・env.tag_notes・env.subjectsは全体予算
+# 10,000字には数えず、それぞれ独立の天井（3,000字・6,000字・2,000字）を持つ。
+# controlの天井は超えたことを旗で知らせるだけで畳まない。anchor.pinnedも全体予算に
+# 数えず、本文ごと出す件数の上限だけを持つ（字数では縮めない）。応答全体が
+# CHECKIN_HARD_MAX_CHARSを超えたときだけ、pinnedの大きい要素の先頭を残して切り、
+# それでも超えればanchor.activity.descriptionを切る。
 TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     budget_chars=CHECKIN_BUDGET_CHARS,
     hard_max_chars=CHECKIN_HARD_MAX_CHARS,
@@ -703,7 +707,7 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     ),
     pinned=PinnedPolicy(
         path="anchor.pinned",
-        slot_chars=CHECKIN_PINNED_SLOT_CHARS,
+        max_items=CHECKIN_PINNED_MAX_ITEMS,
         content_field={"decisions": "reason", "logs": "content", "materials": "content"},
         pointer=_pinned_item_pointer,
     ),
