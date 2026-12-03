@@ -426,8 +426,9 @@ class TestUpdateActivityGoalHint:
         sibling_id = add_activity(
             title="兄弟activity", description="desc", tags=["domain:test"], check_in=False
         )["activity_id"]
-        gs.set_goal(sibling_id, {"goal_id": goal_id})
+        # goalに紐づける前に積んだaskは人の条件に結ばれないので、未決として残る
         ak.add_ask("残ってる問い", tags=["domain:test"], blocks=[sibling_id], notify=False)
+        gs.set_goal(sibling_id, {"goal_id": goal_id})
 
         result = update_activity(activity_id, status="completed", closed_by="user")
 

@@ -153,6 +153,13 @@ paths:
                 notify:
                   default: true
                   type: boolean
+                condition_ids:
+                  anyOf:
+                  - items:
+                      type: integer
+                    type: array
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags

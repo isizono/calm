@@ -59,6 +59,119 @@ def _validation_error(message: str) -> dict:
 # ========================================
 
 
+_GOAL_UNLINKED_HINT = (
+    "goal_unlinkedの作業はgoalが無い（未定義か不要印）ため、この答え待ちが人の条件に載っていない。"
+    "人の返事を待つならset_goalでgoalを作り、actor='human'・bound={type:'ask', id:このask}の条件を置く"
+)
+
+
+def _parse_condition_ids(value: object) -> list[int] | dict:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in value
+    ):
+        return _validation_error("condition_ids must be a list of goal condition ids (integers)")
+    return list(dict.fromkeys(value))
+
+
+def _link_goal_conditions_with_conn(
+    conn: sqlite3.Connection,
+    ask_id: int,
+    question: str,
+    block_ids: list[int],
+    condition_ids: list[int],
+) -> dict:
+    """この ask の答え待ちを goal の人の条件（actor='human'）に結ぶ。
+
+    人を待つ状態の正本は goal の人の条件なので、ask は必ずどれかの人の条件の束縛先になる。
+    - condition_ids を渡したら、それらの条件をこの ask に束縛する。open・actor='human'・
+      未判定の goal で、まだ何にも束縛されていない（かこの ask に束縛済みの）条件に限る
+    - 渡さなければ、blocks の作業が紐づく未判定の goal ごとに、この ask に束縛した条件が
+      まだ無ければ、問いを文にした open の人の条件を足して束縛する（同じ問いの再投稿では
+      足さない）。戻すときは update_goal でその条件を waived にする
+    goal の無い（未定義・不要印の）completed でない作業は goal_unlinked として返す。
+
+    Returns:
+        {"goal_conditions": [{condition_id_raw, goal_handle, created}], "goal_unlinked": [activity_id]}
+        または検証エラーの dict
+    """
+    linked: list[dict] = []
+    if condition_ids:
+        for cond_id in condition_ids:
+            row = conn.execute(
+                """
+                SELECT gc.actor, gc.state, gc.bound_type, gc.bound_id, g.closed, g.handle
+                FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+                WHERE gc.id = ?
+                """,
+                (cond_id,),
+            ).fetchone()
+            if row is None:
+                return _validation_error(f"condition_ids: condition {cond_id} not found")
+            if row["closed"] == 1:
+                return _validation_error(f"condition_ids: condition {cond_id} belongs to a judged (closed) goal")
+            if row["actor"] != "human" or row["state"] != "open":
+                return _validation_error(
+                    f"condition_ids: condition {cond_id} must be an open condition with actor='human'"
+                )
+            already_this = row["bound_type"] == "ask" and row["bound_id"] == ask_id
+            if row["bound_type"] is not None and not already_this:
+                return _validation_error(
+                    f"condition_ids: condition {cond_id} is already bound to "
+                    f"{row['bound_type']} {row['bound_id']}"
+                )
+            if not already_this:
+                conn.execute(
+                    "UPDATE goal_conditions SET bound_type = 'ask', bound_id = ?, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (ask_id, cond_id),
+                )
+            linked.append({"condition_id_raw": cond_id, "goal_handle": row["handle"], "created": False})
+        return {"goal_conditions": linked, "goal_unlinked": []}
+
+    if not block_ids:
+        return {"goal_conditions": [], "goal_unlinked": []}
+    placeholders = ",".join("?" * len(block_ids))
+    rows = conn.execute(
+        f"""
+        SELECT a.id AS activity_id, a.status, ga.goal_id, g.closed, g.handle
+        FROM activities a
+        LEFT JOIN goal_activities ga ON ga.activity_id = a.id
+        LEFT JOIN goals g ON g.id = ga.goal_id
+        WHERE a.id IN ({placeholders})
+        ORDER BY a.id
+        """,
+        tuple(block_ids),
+    ).fetchall()
+    unlinked: list[int] = []
+    seen_goals: set[int] = set()
+    for row in rows:
+        goal_id = row["goal_id"]
+        if goal_id is None:
+            if row["status"] != "completed":
+                unlinked.append(row["activity_id"])
+            continue
+        if row["closed"] == 1 or goal_id in seen_goals:
+            continue
+        seen_goals.add(goal_id)
+        existing = conn.execute(
+            "SELECT id FROM goal_conditions WHERE goal_id = ? AND bound_type = 'ask' AND bound_id = ? "
+            "ORDER BY id LIMIT 1",
+            (goal_id, ask_id),
+        ).fetchone()
+        if existing is not None:
+            linked.append({"condition_id_raw": existing["id"], "goal_handle": row["handle"], "created": False})
+            continue
+        cursor = conn.execute(
+            "INSERT INTO goal_conditions (goal_id, statement, actor, state, bound_type, bound_id) "
+            "VALUES (?, ?, 'human', 'open', 'ask', ?)",
+            (goal_id, question, ask_id),
+        )
+        linked.append({"condition_id_raw": cursor.lastrowid, "goal_handle": row["handle"], "created": True})
+    return {"goal_conditions": linked, "goal_unlinked": unlinked}
+
+
 def add_ask_with_conn(
     conn: sqlite3.Connection,
     question: str,
@@ -69,6 +182,7 @@ def add_ask_with_conn(
     choices: list[str] | None = None,
     session_id: str | None = None,
     notify: bool = True,
+    condition_ids: list[int] | None = None,
 ) -> dict:
     """検証 + upsert + ask_blocks/ask_requestersのUNION追記をconn上で行う。
 
@@ -89,10 +203,18 @@ def add_ask_with_conn(
     ことを防ぐ）。tagsの扱いは呼び出し元（add_ask）がask_tagsの実在で判定する
     （本関数の責務外、add_askのdocstring参照）。
 
+    ask の行を書いた後、同じトランザクションで答え待ちを goal の人の条件に結ぶ
+    （_link_goal_conditions_with_conn）。結べない条件を condition_ids に渡すと
+    VALIDATION_ERROR になり、呼び出し側が ask ごと巻き戻す。
+
     Returns:
-        成功時: {"id": int, "deduped": bool, "occurrence_count": int}
+        成功時: {"id": int, "deduped": bool, "occurrence_count": int,
+            "goal_conditions": [...], "goal_unlinked": [...]}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
+    parsed_condition_ids = _parse_condition_ids(condition_ids)
+    if isinstance(parsed_condition_ids, dict):
+        return parsed_condition_ids
     question = (question or "").strip()
     if not question:
         return _validation_error("question must not be empty")
@@ -200,7 +322,16 @@ def add_ask_with_conn(
             (ask_id, session_id),
         )
 
-    return {"id": ask_id, "deduped": occurrence_count > 1, "occurrence_count": occurrence_count}
+    link = _link_goal_conditions_with_conn(conn, ask_id, question, block_ids, parsed_condition_ids)
+    if "error" in link:
+        return link
+
+    return {
+        "id": ask_id,
+        "deduped": occurrence_count > 1,
+        "occurrence_count": occurrence_count,
+        **link,
+    }
 
 
 def add_ask(
@@ -212,6 +343,7 @@ def add_ask(
     choices: list[str] | None = None,
     session_id: str | None = None,
     notify: bool = True,
+    condition_ids: list[int] | None = None,
 ) -> dict:
     """MCPツール本体。add_ask_with_connで書き込みcommit後、タグ解決・紐付け、
     embedding生成と近傍検索（similar_precedents/similar_asks）を行う。
@@ -240,8 +372,10 @@ def add_ask(
     存在を把握できるようにする。
 
     Returns:
-        成功時: {"id", "deduped", "occurrence_count", "notify_path",
-            "similar_precedents", "similar_asks"}（notify_pathは、answer_ask/
+        成功時: {"id", "deduped", "occurrence_count", "goal_conditions", "notify_path",
+            "similar_precedents", "similar_asks"}（goal_conditionsはこのaskに結んだgoalの人の条件
+            [{condition_id_raw, goal_handle, created}]。goalの無い作業がblocksにあれば
+            goal_unlinked（作業のid）とgoal_hintも付く。notify_pathは、answer_ask/
             triage_ask(dismiss)完了時に追記されうるファイルの絶対パス文字列。
             Claude Codeでは通常CALMのhookが検知して呼び出し元セッションを
             起こすため、直接tailする必要はない。
@@ -261,6 +395,7 @@ def add_ask(
             choices=choices,
             session_id=session_id,
             notify=notify,
+            condition_ids=condition_ids,
         )
         if "error" in result:
             conn.rollback()
@@ -268,6 +403,10 @@ def add_ask(
         conn.commit()
 
         ask_id = result["id"]
+        if not result["goal_unlinked"]:
+            result.pop("goal_unlinked")
+        else:
+            result["goal_hint"] = _GOAL_UNLINKED_HINT
         result["notify_path"] = str(ask_notify.notify_path(ask_id))
 
         has_tags = conn.execute(

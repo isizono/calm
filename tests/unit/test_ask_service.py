@@ -1205,3 +1205,102 @@ class TestNotifySubscription:
         finally:
             conn.close()
         assert row["status"] == "answered"
+
+
+def _set_goal(activity_id: int, handle: str, conditions: list[dict] | None = None) -> int:
+    from src.services import goal_service as gs
+
+    result = gs.set_goal(
+        activity_id,
+        {"new": {"handle": handle, "statement": "s", "conditions": conditions or [{"statement": "c", "actor": "claude"}]}},
+    )
+    return result["goal"]["goal_id_raw"]
+
+
+def _conditions(goal_id: int) -> list[dict]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, statement, actor, state, bound_type, bound_id FROM goal_conditions "
+            "WHERE goal_id = ? ORDER BY id",
+            (goal_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+class TestAddAskLinksGoalHumanCondition:
+    """askは答え待ちの正本であるgoalの人の条件に結ばれる。"""
+
+    def test_adds_human_condition_bound_to_the_ask(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-link")
+
+        result = ak.add_ask("キャッシュはLRUでよい？", tags=["domain:test"], blocks=[act], notify=False)
+
+        added = [c for c in _conditions(goal_id) if c["bound_type"] == "ask"]
+        assert added == [
+            {
+                "id": added[0]["id"],
+                "statement": "キャッシュはLRUでよい？",
+                "actor": "human",
+                "state": "open",
+                "bound_type": "ask",
+                "bound_id": result["id"],
+            }
+        ]
+        assert result["goal_conditions"] == [
+            {"condition_id_raw": added[0]["id"], "goal_handle": "ask-link", "created": True}
+        ]
+        assert "goal_unlinked" not in result
+
+    def test_repost_does_not_add_a_second_condition(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-repost")
+        ak.add_ask("同じ問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        again = ak.add_ask("同じ問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert again["deduped"] is True
+        assert [c["created"] for c in again["goal_conditions"]] == [False]
+        assert len([c for c in _conditions(goal_id) if c["bound_type"] == "ask"]) == 1
+
+    def test_condition_ids_bind_existing_condition_without_adding(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-existing", [{"statement": "ユーザーが方針を決める", "actor": "human"}])
+        (existing,) = _conditions(goal_id)
+
+        result = ak.add_ask(
+            "方針はAとBのどちら？", tags=["domain:test"], blocks=[act], notify=False,
+            condition_ids=[existing["id"]],
+        )
+
+        assert _conditions(goal_id) == [{**existing, "bound_type": "ask", "bound_id": result["id"]}]
+        assert result["goal_conditions"] == [
+            {"condition_id_raw": existing["id"], "goal_handle": "ask-existing", "created": False}
+        ]
+
+    def test_condition_ids_with_claude_condition_rejects_and_creates_no_ask(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-bad-cond")
+        (claude_cond,) = _conditions(goal_id)
+
+        result = ak.add_ask(
+            "問い", tags=["domain:test"], blocks=[act], notify=False, condition_ids=[claude_cond["id"]]
+        )
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        conn = get_connection()
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_activity_without_goal_is_reported_unlinked(self, temp_db):
+        act = _make_activity()
+
+        result = ak.add_ask("問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert result["goal_conditions"] == []
+        assert result["goal_unlinked"] == [act]

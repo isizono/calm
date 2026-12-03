@@ -2364,6 +2364,7 @@ def add_ask(
     context: str | None = None,
     choices: list[str] | None = None,
     notify: bool = True,
+    condition_ids: list[int] | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
@@ -2387,10 +2388,13 @@ def add_ask(
         context: 背景（8000字以内）
         choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
+        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
+            このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
 
     Returns:
-        成功時: {id, deduped, occurrence_count, notify_path, similar_precedents, similar_asks}
-        （notify_pathは未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
+        成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。notify_pathは
+        未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
@@ -2403,6 +2407,7 @@ def add_ask(
         choices=choices,
         session_id=get_caller_session_id(),
         notify=notify,
+        condition_ids=condition_ids,
     )
 
 
