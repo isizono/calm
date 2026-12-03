@@ -3,7 +3,7 @@ watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
 last-synced: 2026-12-03
-last-synced-migration: 0097
+last-synced-migration: 0098
 -->
 
 # CALM DBスキーマ v0
@@ -240,9 +240,11 @@ erDiagram
   2000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否するDBトリガー
   （ラチェット型天井、縮む変更は天井超過中でも常に許可）を追加。アプリ層
   （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険。
-  このトリガーは `status` を見ないので、archived の always habit も天井の合計に入る（DB側が厳しい向きのずれ）
+- 0098 で、この2トリガーを `status='active'` のものだけで数えるよう差し替えた（アプリ層のゲート・配信と
+  同じ集合。UPDATE トリガーの対象列に `status` を加え、archived→active の復帰も見張る）。
+  archived の always habit は天井の合計に入らない
 
-関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）
+関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）/ 0098（天井トリガーを status='active' だけで数える）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `habits` 節参照。
 

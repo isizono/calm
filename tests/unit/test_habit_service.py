@@ -1,4 +1,6 @@
 """habit_serviceのユニットテスト"""
+import sqlite3
+
 import pytest
 
 from src.config import ALWAYS_POOL_CAPACITY
@@ -954,6 +956,43 @@ class TestArchivedAlwaysHabit:
 
         assert "error" not in result
         assert result["trigger_mode"] == "always"
+
+    def test_archived_always_habits_do_not_trip_db_ceiling_on_promotion(self, temp_db):
+        """アプリのゲートとDBの天井トリガーは同じ集合（有効なものだけ）を数える。
+
+        有効1300字・archived 700字の状態で90字を昇格すると、アプリは1390字で通す。
+        DBの天井（2000字）も archived を数えないので、DATABASE_ERRORにならず保存される。
+        """
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            for i in range(13):
+                _make_always(conn, f"{i:02d}" + "あ" * 98)
+            to_archive = [_make_always(conn, f"{i:02d}" + "い" * 98) for i in range(7)]
+        finally:
+            conn.close()
+        for habit_id in to_archive:
+            assert "error" not in update_habit(habit_id, status="archived")
+
+        habit_id = add_habit("う" * 90)["habit_id"]
+        result = update_habit(habit_id, trigger_mode="always")
+
+        assert "error" not in result
+        assert result["trigger_mode"] == "always"
+
+        # archived を戻すと有効の合計が2000字を超えて増えるので、DBの天井も拒否する
+        conn = get_connection()
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "UPDATE habits SET status = 'active' WHERE id IN ({})".format(
+                        ",".join("?" * len(to_archive))
+                    ),
+                    to_archive,
+                )
+        finally:
+            conn.rollback()
+            conn.close()
 
     def test_unarchiving_always_habit_is_checked_against_pool(self, temp_db):
         """archivedのalways habitを戻すと合計に入るので、定員を超えるなら拒否する"""
