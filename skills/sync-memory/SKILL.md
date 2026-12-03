@@ -69,6 +69,15 @@ transcriptを解析し、議論されたテーマを特定する。
 **アクション:**
 - セッション中の生データを洗い出し、`add_material` でタグ付きで保存する（タグ必須）
 - 既存 material（ガイド・設計仕様・一覧表など、更新されうる素材）の内容と矛盾・古い情報がある場合は、`search()` で対象 material を特定してから `update_material(material_id, ...)` で更新する
+- `update_material` で content を上書き（`mode="overwrite"`、既定）するときは、上書きの前に旧版を退避する。資材の版の履歴がサーバーに無いあいだの当座の手当てで、上書きのたびに前の版が消えるのを防ぐ。追記（`append`・`prepend`）は旧版が残るので退避しない
+  1. `get_material` で今の全文を取る
+  2. `add_logs` で1件のログにする。形は決まった形にそろえる（後で版の履歴へまとめて移せるように）
+     - title: `資材の旧版: <資材のtitle>`
+     - content: 取った全文を要約せずそのまま
+     - tags: 素タグ `material-prior-version` と、資材の `domain:` タグ
+     - topic_id: 資材がつながっているtopic（無ければこのセッションで記録しているtopic）
+  3. `add_relation(source_type="log", source_id=<退避したログ>, targets=[{"type": "material", "ids": [<資材>]}])` で資材と結ぶ
+  4. そのあと `update_material` で上書きする
 - `related` で関連するアクティビティやトピックとリレーションを張る
 - 保存した material ID は決定事項・ログの記録で参照する
 
