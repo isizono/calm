@@ -64,10 +64,11 @@ def resolve_conditions_with_conn(
         ).fetchone()
         if row is None:
             raise ValueError(f"resolves: condition {cond_id} not found")
-        if row["state"] != "open":
-            raise ValueError(f"resolves: condition {cond_id} is {row['state']}, not open")
+        # 判定済みgoalの条件は判定時にwaivedへ倒れていることがあるので、closedを先に見る
         if row["closed"] == 1:
             raise ValueError(f"resolves: condition {cond_id} belongs to a judged (closed) goal")
+        if row["state"] != "open":
+            raise ValueError(f"resolves: condition {cond_id} is {row['state']}, not open")
         if row["bound_type"] not in (None, "ask"):
             raise ValueError(
                 f"resolves: condition {cond_id} is bound to {row['bound_type']} {row['bound_id']}; "
