@@ -1622,6 +1622,28 @@ class TestCheckInSessionLedger:
         assert "activity" in result["anchor"]
 
 
+    def test_subagent_check_in_does_not_overwrite_parent_ledger_row(self, activity_id, monkeypatch):
+        """サブエージェントのcheck_inは、親の台帳行の「持っている作業」を書き換えない。"""
+        parent_activity = add_activity(
+            title="親の作業", description="親が持っている作業", tags=DEFAULT_TAGS, check_in=False,
+        )["activity_id"]
+        session_ledger_service.register(
+            "bridge-1", id_kind="bridge", harness=None, host="h", mode="interactive",
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-1")
+        collect_and_assemble(parent_activity)
+
+        token = session_identity.set_current_agent_id("agent-xyz")
+        try:
+            result = collect_and_assemble(activity_id)
+        finally:
+            session_identity.reset_current_agent_id(token)
+
+        assert "error" not in result
+        assert result["env"]["session"] == {"registered": False, "reason": "subagent"}
+        assert self._fetch_session("bridge-1")["last_checkin_activity_id"] == parent_activity
+
+
 class TestCheckInGoalBlock:
     """checkin_tier_service.collect_and_assembleのgoalブロック配線の統合テスト。
 

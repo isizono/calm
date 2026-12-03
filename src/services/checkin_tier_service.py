@@ -370,7 +370,8 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
 
     予期せぬ例外が起きた場合もcheck_in本体は失敗させない。
 
-    Returns: (env.session block, bridge_id)
+    Returns: (env.session block, bridge_id)。サブエージェントからの呼び出しでは
+        bridge_idをNoneにする（呼び出し側が台帳に親の作業として書かないため）
     """
     bridge_id = None
     reg = None
@@ -379,8 +380,9 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
 
         bridge_id = session_identity.get_caller_session_id()
         if session_identity.current_agent_id() is not None:
-            # サブエージェントは親の別名行を書き換えない（別名は親のセッションに紐づく）
-            return {"registered": False, "reason": "subagent"}, bridge_id
+            # サブエージェントは親の別名行も台帳の「持っている作業」も書き換えない
+            # （どちらも親のセッションに紐づく）。台帳へ書かせないためbridge_idを返さない
+            return {"registered": False, "reason": "subagent"}, None
         if bridge_id:
             reg = session_registry_service.register_checkin(
                 bridge_session_id=bridge_id,
