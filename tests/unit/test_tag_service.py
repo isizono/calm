@@ -16,6 +16,7 @@ from src.services.tag_service import (
     get_entity_tags,
     link_tags,
     parse_tag,
+    require_domain_tag,
     resolve_tag_ids,
     resolve_tags,
     update_tag,
@@ -82,6 +83,17 @@ class TestParseTag:
 # ========================================
 # validate_and_parse_tags テスト
 # ========================================
+
+
+class TestRequireDomainTag:
+    @pytest.mark.parametrize("tags", [["domain:calm"], ["foo", "domain:x"], [" domain:calm "]])
+    def test_accepts_tags_with_domain(self, tags):
+        assert require_domain_tag(tags) is None
+
+    @pytest.mark.parametrize("tags", [[], None, ["foo"], ["intent:design"], ["domain:"], ["domain:  "]])
+    def test_rejects_tags_without_domain(self, tags):
+        result = require_domain_tag(tags)
+        assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"
 
 
 class TestValidateAndParseTags:

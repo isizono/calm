@@ -1160,6 +1160,69 @@ class TestApplyEntityOverrides:
             conn.close()
         assert row is None
 
+    def test_apply_warns_when_decision_gets_no_topic(self, dbs, mock_embedding_server):
+        """親topicを取り込まないと所属を張れない。決定は作るが、所属が無いことを警告する"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Parent Topic")
+        d1 = _decision(t1, decision="Orphan decision", reason="Reason")
+        bundle = export_bundle(items=[{"type": "decision", "ids": [d1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        result = import_bundle(
+            bundle["path"],
+            mode="apply",
+            resolutions={"entity_overrides": {f"team-a:T{t1}": "skip"}},
+        )
+        assert "error" not in result
+        assert result["created"].get("decision") == 1
+        assert result["dropped_edges"] == 1
+        no_topic = [w for w in result["warnings"] if w["kind"] == "no_topic_membership"]
+        assert [(w["key"], w["type"]) for w in no_topic] == [(f"team-a:D{d1}", "decision")]
+
+    def test_apply_drops_edge_to_missing_local_record(self, dbs, mock_embedding_server):
+        """出自記録が指すローカルの相手が存在しなければ、関係を張らずにdropped_edgesに数える"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t1 = _topic("Parent Topic")
+        d1 = _decision(t1, decision="Decision with stale parent", reason="Reason")
+        bundle = export_bundle(items=[{"type": "decision", "ids": [d1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "INSERT INTO import_provenance "
+                "(entity_type, entity_id, origin_instance, origin_id, content_hash, bundle_id) "
+                "VALUES ('topic', 99999, 'team-a', ?, 'whatever-hash', 'prior-bundle')",
+                (t1,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = import_bundle(
+            bundle["path"],
+            mode="apply",
+            resolutions={"entity_overrides": {f"team-a:T{t1}": "skip"}},
+        )
+        assert "error" not in result
+        assert result["created"].get("decision") == 1
+        assert result["dropped_edges"] == 1
+        assert any(w["kind"] == "no_topic_membership" for w in result["warnings"])
+        conn = get_connection(load_vec=False)
+        try:
+            dangling = conn.execute(
+                "SELECT COUNT(*) FROM relations WHERE target_type = 'topic' AND target_id = 99999"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert dangling == 0
+
 
 class TestApplyRetractedNewEntity:
     def test_apply_creates_retracted_material_without_orphan_fts_row(self, dbs, mock_embedding_server):

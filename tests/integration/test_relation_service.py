@@ -172,13 +172,26 @@ class TestAddRelation:
         assert "error" in result
         assert result["error"]["code"] == "VALIDATION_ERROR"
 
-    def test_add_relation_nonexistent_id_succeeds(self, sample_entities):
-        """存在しないIDへのリレーション追加はrelationsテーブルでは成功する（FK制約なし）"""
+    def test_add_relation_nonexistent_target_is_rejected(self, sample_entities):
+        """存在しないIDへのリレーション追加はNOT_FOUNDで、何も書かれない"""
         e = sample_entities
-        result = add_relation("topic", e["t1"], [{"type": "topic", "ids": [99999]}])
+        result = add_relation("topic", e["t1"], [{"type": "topic", "ids": [e["t2"], 99999]}])
 
-        assert "error" not in result
-        assert result["added"] == 1
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM relations").fetchone()[0]
+        finally:
+            conn.close()
+        # 実在するt2の分も含め、1行も書かれない
+        assert count == 0
+
+    def test_add_relation_nonexistent_source_is_rejected(self, sample_entities):
+        """存在しない起点からのリレーション追加はNOT_FOUND"""
+        e = sample_entities
+        result = add_relation("material", 99999, [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert result["error"]["code"] == "NOT_FOUND"
 
     def test_add_relation_normalizes_order(self, sample_entities):
         """topic_id_1 < topic_id_2に正規化される"""
@@ -1686,8 +1699,18 @@ class TestFKLossImpact:
     def test_nonexistent_id_relation_excluded_from_get_map(self, entities_with_decision_log):
         """存在しないIDへのリレーション追加後、get_mapで正しく除外される"""
         e = entities_with_decision_log
-        # 存在するtopicと存在しないtopicの両方にリレーションを追加
-        add_relation("topic", e["t1"], [{"type": "topic", "ids": [99999, e["t2"]]}])
+        # 存在しない相手への関係はadd_relationでは書けないので、過去に残った行を直接置く
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type) "
+                "VALUES ('topic', ?, 'topic', 99999, 'related')",
+                (e["t1"],),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        add_relation("topic", e["t1"], [{"type": "topic", "ids": [e["t2"]]}])
 
         result = get_map("topic", e["t1"], min_depth=1, max_depth=1)
 
@@ -1697,3 +1720,137 @@ class TestFKLossImpact:
         assert ("topic", 99999) not in ids_in_result
         # 存在するt2は含まれる
         assert ("topic", e["t2"]) in ids_in_result
+
+
+class TestRecordShapeChecks:
+    """記録の形の検査: 唯一の所属の削除拒否・存在しない相手への関係拒否"""
+
+    def _belongs_to_count(self, child_type, child_id):
+        conn = get_connection()
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM relations WHERE source_type = ? AND source_id = ? "
+                "AND target_type = 'topic' AND relation_type = 'belongs_to'",
+                (child_type, child_id),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("child", ["d1", "l1"])
+    def test_removing_only_membership_is_rejected(self, entities_with_decision_log, child):
+        """decision/logの唯一のtopic所属は外せず、行も残る"""
+        e = entities_with_decision_log
+        child_type = "decision" if child.startswith("d") else "log"
+        result = remove_relation(child_type, e[child], [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count(child_type, e[child]) == 1
+
+    def test_removing_only_membership_from_topic_side_is_rejected(self, entities_with_decision_log):
+        """topic側から指定しても唯一の所属は外せない"""
+        e = entities_with_decision_log
+        result = remove_relation("topic", e["t2"], [{"type": "decision", "ids": [e["d3"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count("decision", e["d3"]) == 1
+
+    def test_moving_membership_add_then_remove_succeeds(self, entities_with_decision_log):
+        """新しいtopicを足してから古いtopicを外す付け替えはできる"""
+        e = entities_with_decision_log
+        added = add_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t2"]]}])
+        assert added["added"] == 1
+
+        result = remove_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert "error" not in result
+        assert result["removed"] == 1
+        assert self._belongs_to_count("decision", e["d1"]) == 1
+
+    def test_removing_all_memberships_at_once_is_rejected(self, entities_with_decision_log):
+        """2つの所属を1回で両方外す削除も拒否され、どちらも残る"""
+        e = entities_with_decision_log
+        add_relation("log", e["l1"], [{"type": "topic", "ids": [e["t2"]]}])
+
+        result = remove_relation("log", e["l1"], [{"type": "topic", "ids": [e["t1"], e["t2"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count("log", e["l1"]) == 2
+
+    def test_supersedes_to_nonexistent_decision_is_rejected(self, entities_with_decision_log):
+        """存在しないdecisionへのsupersedesはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "decision", e["d1"], [{"type": "decision", "ids": [99999]}], relation_type="supersedes"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM decision_supersedes").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+
+    def test_destabilizes_to_nonexistent_decision_is_rejected(self, entities_with_decision_log):
+        """存在しないdecisionへのdestabilizesはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "decision", e["d1"], [{"type": "decision", "ids": [99999]}], relation_type="destabilizes"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+
+    def test_depends_on_nonexistent_activity_is_rejected(self, entities_with_decision_log):
+        """存在しないactivityへのdepends_onはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "activity", e["a1"], [{"type": "activity", "ids": [99999]}], relation_type="depends_on"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM activity_dependencies").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+
+    def test_relation_to_retracted_record_is_still_allowed(self, entities_with_decision_log):
+        """取り下げ済みでも行が実在すれば関係は張れる（存在の検査だけ）"""
+        e = entities_with_decision_log
+        retract_decision(e["d2"])
+        result = add_relation("topic", e["t2"], [{"type": "decision", "ids": [e["d2"]]}])
+
+        assert "error" not in result
+
+    @pytest.mark.parametrize("kind", ["topic", "activity", "material"])
+    def test_create_with_related_to_missing_record_is_rejected(self, entities_with_decision_log, kind):
+        """作成時のrelatedに存在しない相手があればNOT_FOUNDで、記録自体も作られない"""
+        from src.services.activity_service import add_activity
+        from src.services.material_service import add_material
+        from src.services.topic_service import add_topic
+
+        related = [{"type": "decision", "ids": [99999]}]
+        tables = {"topic": "discussion_topics", "activity": "activities", "material": "materials"}
+        conn = get_connection()
+        try:
+            before = conn.execute(f"SELECT COUNT(*) FROM {tables[kind]}").fetchone()[0]
+        finally:
+            conn.close()
+
+        if kind == "topic":
+            result = add_topic("New topic", "desc", ["domain:test"], related=related)
+        elif kind == "activity":
+            result = add_activity(
+                "New activity", "desc", ["domain:test", "intent:design"], related=related, check_in=False
+            )
+        else:
+            result = add_material("New material", "content", ["domain:test"], "test", related=related)
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            after = conn.execute(f"SELECT COUNT(*) FROM {tables[kind]}").fetchone()[0]
+        finally:
+            conn.close()
+        assert after == before

@@ -63,6 +63,7 @@ from src.services.export_candidate_service import _JUNCTION
 from src.services.instance_service import get_instance_id_with_conn
 from src.services.material_service import _is_within_export_dir
 from src.services.relation_service import (
+    RelationEndpointNotFoundError,
     _add_depends_on_with_conn,
     _add_relation_with_conn,
     _add_supersedes_with_conn,
@@ -1119,6 +1120,7 @@ def _apply_bundle_with_conn(
     dropped_edges = 0
     warnings: list[dict] = _refused_overwrite_warnings(classifications, on_upstream_change, entity_overrides)
 
+    # 出自記録が指すローカルの相手が消えているなど、端が存在しない関係は張らずに数える
     for key, (etype, local_id) in created_local_id.items():
         fm = parsed_entities[key]["fm"]
 
@@ -1128,9 +1130,12 @@ def _apply_bundle_with_conn(
                 if resolved is None or resolved[0] != "topic":
                     dropped_edges += 1
                     continue
-                created_edges += _add_relation_with_conn(
-                    conn, etype, local_id, [{"type": "topic", "ids": [resolved[1]]}], relation_type="belongs_to"
-                )
+                try:
+                    created_edges += _add_relation_with_conn(
+                        conn, etype, local_id, [{"type": "topic", "ids": [resolved[1]]}], relation_type="belongs_to"
+                    )
+                except RelationEndpointNotFoundError:
+                    dropped_edges += 1
 
         for target_key in fm.get("related") or []:
             resolved = _resolve(target_key)
@@ -1138,9 +1143,12 @@ def _apply_bundle_with_conn(
                 dropped_edges += 1
                 continue
             target_type, target_id = resolved
-            created_edges += _add_relation_with_conn(
-                conn, etype, local_id, [{"type": target_type, "ids": [target_id]}], relation_type="related"
-            )
+            try:
+                created_edges += _add_relation_with_conn(
+                    conn, etype, local_id, [{"type": target_type, "ids": [target_id]}], relation_type="related"
+                )
+            except RelationEndpointNotFoundError:
+                dropped_edges += 1
 
         if etype == "decision":
             for entry in fm.get("supersedes") or []:
@@ -1153,6 +1161,8 @@ def _apply_bundle_with_conn(
                 try:
                     added, _pins = _add_supersedes_with_conn(conn, local_id, [resolved[1]])
                     created_edges += added
+                except RelationEndpointNotFoundError:
+                    dropped_edges += 1
                 except ValueError as e:
                     warnings.append(
                         {"kind": "circular_supersedes", "key": key, "target": entry["key"], "message": str(e)}
@@ -1166,10 +1176,32 @@ def _apply_bundle_with_conn(
                     continue
                 try:
                     created_edges += _add_depends_on_with_conn(conn, local_id, [resolved[1]])
+                except RelationEndpointNotFoundError:
+                    dropped_edges += 1
                 except ValueError as e:
                     warnings.append(
                         {"kind": "circular_depends_on", "key": key, "target": target_key, "message": str(e)}
                     )
+
+    # 所属を解決できなかった decision/log は topic に属さない記録になる。作成は止めず警告に上げる
+    for key, (etype, local_id) in created_local_id.items():
+        if etype not in APPEND_ONLY_TYPES:
+            continue
+        has_topic = conn.execute(
+            "SELECT 1 FROM relations WHERE source_type = ? AND source_id = ? "
+            "AND target_type = 'topic' AND relation_type = 'belongs_to' LIMIT 1",
+            (etype, local_id),
+        ).fetchone()
+        if has_topic is None:
+            warnings.append(
+                {
+                    "kind": "no_topic_membership",
+                    "key": key,
+                    "type": etype,
+                    "local_entity_id": local_id,
+                    "message": f"{etype} was imported without a topic; add one with add_relation",
+                }
+            )
 
     # --- フェーズE: 本文citation書き換え + citations永続化 ---
     title_by_key = _build_title_lookup(parsed_entities, manifest)

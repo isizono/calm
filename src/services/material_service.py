@@ -18,7 +18,11 @@ from src.services.embedding_service import (
     generate_and_store_embedding,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.tag_service import (
     ensure_tag_ids,
     get_entity_tags,
@@ -244,6 +248,9 @@ def add_material(
 
         return {"material_id": material_id, "related_records": related_records}
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {

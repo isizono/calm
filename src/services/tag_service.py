@@ -94,6 +94,24 @@ def validate_and_parse_tags(
     return parsed
 
 
+def require_domain_tag(tags: list[str] | None) -> dict | None:
+    """記録を書くツールのタグに `domain:` が1つ以上あるかを確かめる。無ければエラーdictを返す。
+
+    ツールの入口（src.main）で呼ぶ。サーバーが自分で作る記録（点検の資材、tag notes の
+    退避など）はここを通らない。
+    """
+    for tag_str in tags or []:
+        namespace, name = parse_tag(tag_str.strip())
+        if namespace.strip().lower() == "domain" and name.strip():
+            return None
+    return {
+        "error": {
+            "code": "DOMAIN_TAG_REQUIRED",
+            "message": "tags must include at least one 'domain:' tag (e.g. 'domain:calm')",
+        }
+    }
+
+
 def resolve_tag_ids(conn: sqlite3.Connection, parsed_tags: list[tuple[str, str]]) -> list[int]:
     """既存タグのIDのみを返す（INSERT しない）。
 
