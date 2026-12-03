@@ -3,6 +3,8 @@
 サービス層経由でDBからデータを取得し、セッション開始時のコンテキストを注入する。
 - アクティビティ一覧（作業中・優先を個別表示、goal束縛の親には未完了の子を
   ツリーでぶら下げる。末尾にdomain別内訳の未表示節+凡例+固定ナビ）
+- 一回きりの相談・調査の自動クローズ（一覧の前に閉じ、閉じたものがあるときだけ
+  題名と閉じ方を1回出す）
 - 振る舞い（正は~/.claude/rules配下の自動生成ファイル。本hookは投影ファイルの
   鮮度検証と、読み込めていないセッションへの縮退フォールバックのみを担う）
 - open ask・回答済み未捌きaskの件数とタイトル一覧（メタaskは表示上限に関わらず
@@ -30,7 +32,12 @@ from src import config
 from src.db import get_connection, get_db_path
 from src.harness import select_harness
 from src.infra.plugin_install import resolve_installed_plugin_root
-from src.services import ask_service, habit_projection, session_registry_service
+from src.services import (
+    ask_service,
+    habit_projection,
+    oneoff_autoclose_service,
+    session_registry_service,
+)
 from src.services.activity_service import (
     get_active_activities_by_tag_with_conn,
     get_active_domains_with_conn,
@@ -1130,6 +1137,33 @@ def _build_version_check_section(conn, session_id: str | None = None, source: st
     return "⚠ CALMサーバーが古い版で動いている。/restart で最新版に切り替えられる\n"
 
 
+_AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じた。check_inで再開できる"
+
+
+def _build_oneoff_autoclose_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # session_id, source, **_kwargs: 全セクション共通シグネチャ
+    """動きの無い一回きりの相談・調査を閉じ、閉じたものの題名と閉じ方を返す。
+
+    アクティビティ一覧より前に動かす（閉じたものを一覧に出さないため）。閉じた
+    ものは次回以降の判定に掛からないので、表示は閉じた回の1回だけになる。
+    宣言予算に収まらない分は件数だけを出す。
+    """
+    closed = oneoff_autoclose_service.close_stale_oneoffs_with_conn(
+        conn, datetime.now(UTC), config.ONEOFF_AUTOCLOSE_DAYS
+    )
+    if not closed:
+        return ""
+
+    lines = ["# 自動で閉じたアクティビティ", _AUTOCLOSE_NOTE]
+    budget = config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS - len(f"他{len(closed)}件") - 1
+    for i, c in enumerate(closed):
+        line = f"- {format_readable_id(c['id'], c['title'])}（{c['status']}）"
+        if _section_text_len([*lines, line]) > budget:
+            lines.append(f"他{len(closed) - i}件")
+            break
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 # セクション登録レジストリ。priorityは既存builders順（出力順）をそのまま踏襲する。
 # budget_charsは各セクションの宣言予算（文字数）で、実出力がこれを超えた場合
 # compose()側でハード切り詰めされる（詳細はinjection_compositor.pyのdocstring参照）。
@@ -1137,6 +1171,7 @@ _SECTIONS: list[Section] = [
     Section("snapshot", _build_snapshot_section, config.INJECTION_BUDGET_SNAPSHOT_CHARS, priority=0),
     Section("version_check", _build_version_check_section, config.INJECTION_BUDGET_VERSION_CHECK_CHARS, priority=5),
     Section("search_health", _build_search_health_section, config.INJECTION_BUDGET_SEARCH_HEALTH_CHARS, priority=5),
+    Section("oneoff_autoclose", _build_oneoff_autoclose_section, config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS, priority=7),
     Section("activities", _build_activities_section, config.INJECTION_BUDGET_ACTIVITIES_CHARS, priority=10),
     Section("habits", _build_habits_section, config.INJECTION_BUDGET_HABITS_CHARS, priority=20),
     Section("signals", _build_signals_section, config.INJECTION_BUDGET_SIGNALS_CHARS, priority=40),

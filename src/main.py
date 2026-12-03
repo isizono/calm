@@ -52,6 +52,7 @@ from src.services import (
     subject_service,
     timeline_service,
     topic_service,
+    wait_evidence_service,
     workflow_audit_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
@@ -86,7 +87,7 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 最初に取得する
 
-最初の応答を組み立てる前に、関連する記録を検索してください。入力が単純でも、ユーザーに意図を聞く前でも省略しません。これがCALMの最も重要な使い方です。
+最初の応答を組み立てる前に、関連する記録を検索してください。入力が単純でも、ユーザーに意図を聞く前でも省略しません。これがCALMの最も重要な使い方です。ユーザーに質問する前は、質問の文を`find_answers`に渡し、記録で答えが分からないか確かめてください。
 
 ## 作業はアクティビティで
 
@@ -1051,7 +1052,7 @@ def update_activity(
         description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
             無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、1個以上）
-        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"、"auto"は不可）。status="completed"と同時のときだけ
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
         move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
@@ -1125,9 +1126,10 @@ def update_goal(
         担い手・束縛を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる。同じ条件に同じopを2回はVALIDATION_ERROR。
 
-    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、goal_judgeで閉じたactivityを
-    pendingに戻し、signal_events(kind=goal_rollback)に1行積んでから、changes/statement
-    を適用する。changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
+    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、判定時に自動でwaivedにした条件を
+    openに(noteも元に)戻し、goal_judgeで閉じたactivityをpendingに戻し、
+    signal_events(kind=goal_rollback)に1行積んでから、changes/statementを適用する。
+    changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
 
     Args:
         goal_id: 対象goal
@@ -1157,7 +1159,8 @@ def judge_goal(
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
     残っている・satisfiedが0件・崩れた条件があるといずれも拒否するので、先に
-    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられる。
+    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
+    残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
     Args:
         goal_id: 対象goal
@@ -1217,21 +1220,23 @@ def get_goal(
 def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
-    DBの現状から4節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
-    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)がdays日以内
+    DBの現状から5節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
+    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内
+    - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
+      （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
     - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
     - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
-      （kind="meta"はlimitに関わらず必ず含む）、人担当のopenなgoal条件（goal_human_waiting と、閉じた
+      （kind="meta"はlimitに関わらず必ず含む）、未判定goalの人担当のopenな条件（goal_human_waiting と、閉じた
       activityに残ったgoal_human_stale）
-    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count
+    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
     Args:
-        days: 鮮度窓・遡り窓の日数（既定7）
+        days: recently_doneの遡り窓の日数（既定7）
         limit: 各節の要素数上限（既定20、100超は100。実効値はparams.limit）
 
     Returns:
-        {"generated_at", "params", "working", "recently_done", "awaiting_human", "backlog"}
+        {"generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog"}
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
     return overview_service.get_overview(days=days, limit=limit)
@@ -2293,6 +2298,24 @@ def audit_workflow(
     )
 
 
+@mcp.tool()
+def find_answers(question: str) -> dict:
+    """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
+
+    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件返す。
+    語の一致で決定論的に引く（同義語をまとめ、ありふれた語と、待ちを言い直しただけの記録は除く）。
+    答えが分かれば聞かずに進める。
+
+    Returns:
+        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}
+    """
+    conn = get_connection()
+    try:
+        return wait_evidence_service.find_answers(conn, question)
+    finally:
+        conn.close()
+
+
 # ----------------------------
 # asks（判断委譲の受け皿）
 # ----------------------------
@@ -2781,7 +2804,8 @@ def write_feedback_entry(
             同じセッションで同じエントリは5ターンに1回まで。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
             (all は0〜3要素、dictまたはJSON文字列)。timingごとのfield予約名は
-            get_feedback_entriesで既存エントリを見て確認すること
+            get_feedback_entriesで既存エントリを見て確認すること。pre_tool・tool_failでは
+            "$cwd"(作業ディレクトリ)と"$repo"(先頭のcd先かcwdのorigin。owner/name)も使える
         read_mark: update/delete/復活のときは対象エントリの最新read_mark必須
 
     Returns:
