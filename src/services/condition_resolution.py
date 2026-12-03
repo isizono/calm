@@ -49,7 +49,7 @@ def resolve_conditions_with_conn(
     同じ ask に束縛された別の条件を resolves で閉じたときに一緒に閉じた条件が、別の item や後の
     呼び出しで渡されたら、エラーにせず already_resolved: true を付けて返す。見分けは note の1行目の
     印（ask_service.SETTLED_BY_RESOLVES_NOTE）で行うので、そのあと update_goal の set で note を
-    書き換えた条件は見分けられず、従来どおり「open でない」のエラーになる（印を列で持つのは第3段）。
+    書き換えた条件は見分けられず、従来どおり「open でない」のエラーになる（印を note でなく列で持てば見分けられるが、表の変更が要る）。
 
     Returns: [{"id_raw": 条件id, "goal_handle": str, "already_resolved"?: True}, ...]
     """
