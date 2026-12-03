@@ -30,7 +30,10 @@ from src.services.precedent_pure import (
     summarize_precedent,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn
+from src.services.relation_service import (
+    _add_relation_with_conn,
+    supersede_decisions_with_conn,
+)
 from src.services.supersede_service import (
     OPEN_QUESTION_PREFIX,
     compute_destabilization_info_batch,
@@ -80,6 +83,17 @@ def _apply_adjacent_check_warning(item: dict, tags: list[str]) -> None:
     item.setdefault("precedent_warnings", []).append(_ADJACENT_CHECK_WARNING)
 
 
+def _parse_supersedes(value: object) -> list[int]:
+    """items[].supersedes を検証し、重複を除いた decision id の列を返す。不正なら ValueError。"""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in value
+    ):
+        raise ValueError("supersedes must be a list of decision ids (integers)")
+    return list(dict.fromkeys(value))
+
+
 def add_decisions(items: list[dict], caller_session_id: str | None = None) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -99,6 +113,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               含む場合はreasonに「隣接確認:」節（実行時／関連既決との整合の2軸）の記入を推奨する
               （無くてもエラーにはならないsoft validation、warningがcreated要素に付く）
             題か本文が「[議論中]」で始まるitemはエラー（未決はgoalの人の条件に置く）
+            - supersedes (list[int], optional): この決定が置き換える古いdecisionのid。同じitemの中で
+              置き換えの辺を張る（add_relation(relation_type="supersedes")と同じく pin も移る）。
+              無いidを含むとitemエラー（decisionも作られない）。created要素に supersedes と、
+              pinが移ったときは pins_transferred が付く
             - resolves (list[int], optional): このdecisionが答えになるgoal条件のid。同じitemの中で
               state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がopenのaskなら
               そのaskもansweredにする。条件が無い・openでない・activity/decision/log/materialに
@@ -164,6 +182,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 title = (item.get("title") or "").strip() or None
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
+                supersedes = _parse_supersedes(item.get("supersedes"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -226,6 +245,12 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 if parsed_tags:
                     tag_ids = ensure_tag_ids(conn, parsed_tags)
                     link_tags(conn, "decision_tags", "decision_id", decision_id, tag_ids)
+
+                # この決定が置き換える古い decision への辺を同じ SAVEPOINT の中で張る
+                # （無い id を指すと item ごと巻き戻る）
+                pins_transferred = 0
+                if supersedes:
+                    _, pins_transferred = supersede_decisions_with_conn(conn, decision_id, supersedes)
 
                 # 生 ID リテラルを {{cite:...}} に変換し、書き換わった本文を DB に書き戻す
                 converted = apply_and_writeback_conversions(
@@ -306,6 +331,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if supersedes:
+                    created_item["supersedes"] = supersedes
+                    if pins_transferred:
+                        created_item["pins_transferred"] = pins_transferred
                 if propagation_result:
                     created_item["propagation"] = propagation_result
                 if resolved:
@@ -383,8 +412,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     )
                     c["direction_note"] = (
                         f"{scope_label}有効な方向性decisionが{len(existing)}件あります。"
-                        "この決定が置き換えるものにはadd_relation(relation_type='supersedes')"
-                        "を張ってください。併存する場合は、併存理由をreasonに明記してください。"
+                        "この決定が置き換えるものは、add_decisionsのsupersedesに指定するか"
+                        "（作成済みならadd_relation(relation_type='supersedes')）で置き換えの印を"
+                        "張ってください。併存する場合は、併存理由をreasonに明記してください。"
                     )
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去

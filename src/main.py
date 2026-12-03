@@ -394,12 +394,15 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
+        - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
+          （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
         layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
         precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions。形状の詳細は
+        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions、supersedes指定の
+        要素にはsupersedes（とpinが移ればpins_transferred）。形状の詳細は
         docs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())

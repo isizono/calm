@@ -439,6 +439,24 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     return added, pins_transferred
 
 
+def supersede_decisions_with_conn(
+    conn: sqlite3.Connection, source_id: int, target_ids: list[int]
+) -> tuple[int, int]:
+    """新しい decision（source）が古い decision 群を置き換える辺を、呼び出し側のトランザクションで張る。
+
+    add_relation(relation_type="supersedes") と同じ副作用（pin の付け替え、増えたときの
+    両端の updated_at）を持つ。add_decisions の supersedes と、揺らぎの「改訂」の解決が使う。
+    端が無ければ RelationEndpointNotFoundError、循環なら ValueError。
+
+    Returns:
+        (追加件数, pin付け替え件数)
+    """
+    added, pins_transferred = _add_supersedes_with_conn(conn, source_id, target_ids)
+    if added > 0:
+        _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
+    return added, pins_transferred
+
+
 def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
     """destabilizesリレーションをdecision_supersedesテーブル（kind='destabilizes'）に追加する。
 
