@@ -13,11 +13,14 @@ about 行と related 行が混ざるため）。
 """
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 
 from src.db import get_connection
 from src.services.tag_service import resolve_tag_ids, validate_and_parse_tags
+
+logger = logging.getLogger(__name__)
 
 # about 行で対象とつなげる記録の種別 → テーブル名・表示用タイトルの式（テーブル別名 t）
 LINKABLE_TYPES: dict[str, tuple[str, str]] = {
@@ -445,3 +448,162 @@ def get_subject(subject: str | int | None = None, kind: str | None = None, histo
         return result
     finally:
         conn.close()
+
+
+# 自動リンクで本文を読む列（記録の種別ごと）
+_TEXT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "activity": ("title", "description"),
+    # reason は却下案などで他の対象に触れることが多いので見ない
+    "decision": ("title", "decision"),
+    "log": ("title", "content"),
+    "material": ("title", "content"),
+}
+def _script(ch: str) -> str | None:
+    """語の続きかどうかを見るための文字の種類。英数字・漢字・カタカナ以外は区切りとみなす。"""
+    if not ch:
+        return None
+    if ch.isascii():
+        return "ascii" if (ch.isalnum() or ch == "_") else None
+    code = ord(ch)
+    if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or ch in "々〆":
+        return "kanji"
+    if 0x30A0 <= code <= 0x30FF or 0x31F0 <= code <= 0x31FF:
+        return "katakana"
+    return None
+
+
+def _fold_case(s: str) -> str:
+    """大文字小文字をそろえる。長さが変わる文字（"İ" など）はそのまま残し、位置をずらさない。"""
+    return "".join(c if len(low := c.lower()) != 1 else low for c in s)
+
+
+def _mentions(low: str, needle: str) -> bool:
+    """本文が別名に触れているか（どちらも _fold_case 済みで渡す）。
+
+    別名の端の文字と、本文で隣り合う文字が同じ種類（英数字・漢字・カタカナ）なら、
+    別の語の一部とみなして一致にしない（"calm" と "calmly"、"Linux機" と "Linux機能"、
+    "ラボ" と "ラボラトリー"）。ひらがな・記号・空白は区切りになる。
+    """
+    head, tail = _script(needle[0]), _script(needle[-1])
+    start = 0
+    while (pos := low.find(needle, start)) >= 0:
+        end = pos + len(needle)
+        before = _script(low[pos - 1]) if pos > 0 else None
+        after = _script(low[end]) if end < len(low) else None
+        if not ((head and before == head) or (tail and after == tail)):
+            return True
+        start = pos + 1
+    return False
+
+
+def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]]) -> list[dict]:
+    """新しく書かれた記録の本文に、自動リンク対象の別名が出ていれば about でつなぐ。
+
+    auto_link=1 の別名（3文字以上）だけを使う。handle は使わない（"oops" のような
+    handle は普通の語と区別できないため。本文で拾いたい名前は別名として登録する）。
+    Returns: 新しく張ったつながり [{type, id, subject}]。
+    """
+    aliases = [
+        {"needle": _fold_case(r["alias"]), "subject_id": r["subject_id"], "handle": r["handle"]}
+        for r in conn.execute(
+            "SELECT a.alias, s.id AS subject_id, s.handle FROM subject_aliases a "
+            "JOIN subjects s ON s.id = a.subject_id WHERE a.auto_link = 1"
+        )
+    ]
+    if not aliases:
+        return []
+    linked = []
+    for etype, eid in records:
+        cols = _TEXT_COLUMNS.get(etype)
+        if cols is None:
+            continue
+        table, _ = LINKABLE_TYPES[etype]
+        row = conn.execute(f"SELECT {', '.join(cols)} FROM {table} WHERE id = ?", (eid,)).fetchone()
+        if row is None:
+            continue
+        text = _fold_case("\n".join(str(v) for v in row if v))
+        done: set[int] = set()
+        for a in aliases:
+            if a["subject_id"] in done or not _mentions(text, a["needle"]):
+                continue
+            done.add(a["subject_id"])
+            if link_with_conn(conn, a["subject_id"], etype, eid):
+                linked.append({"type": etype, "id": eid, "subject": a["handle"]})
+    return linked
+
+
+def autolink_in_write_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]]) -> None:
+    """記録を書くサービスが commit の直前に呼ぶ。失敗しても本来の書き込みは巻き込まない。
+
+    サービス層で呼ぶのは、add_activity が同じ呼び出しの中で返す check_in に
+    つながった対象を出すため（ask の回答で add_logs 等を経由する書き込みもここで拾う）。
+    import_bundle は別の実体の記録を写すだけなので対象にしない。更新（update_*）でも
+    張り直さない。つなぎ直したいときは set_subject の link/unlink を使う。
+    """
+    if not records:
+        return
+    conn.execute("SAVEPOINT subject_autolink")
+    try:
+        autolink_with_conn(conn, records)
+    except Exception:
+        logger.warning("subject autolink failed", exc_info=True)
+        conn.execute("ROLLBACK TO SAVEPOINT subject_autolink")
+    conn.execute("RELEASE SAVEPOINT subject_autolink")
+
+
+# check_in で出す対象の上限と、確認からこの日数を過ぎた事実に付ける注意
+CHECKIN_SUBJECTS_MAX = 5
+CHECKIN_FACTS_MAX = 8
+# check_in に出す事実の値の長さ。長い値（入っている道具の一覧など）で応答予算を食わないため
+CHECKIN_VALUE_MAX = 120
+STALE_FACT_DAYS = 30
+
+
+def subjects_for_activity_with_conn(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    """activity に関わる対象と、その現行の事実を返す（check_in 用）。対象が無ければ None。
+
+    関わる対象 = activity と about でつながった対象（先に並べる）＋ activity のタグに
+    tag_id が一致する対象（例: domain:calm の作業なら repo calm）。上限を超えた分は
+    直接つながった対象を残し、タグ一致の対象を kind・handle 順の後ろから落とす
+    （落ちた数は more。どれが落ちたかは get_subject で引く）。
+    Returns: {"items": [...], "more"?: 出しきれなかった対象の数}
+    """
+    rows = conn.execute(
+        "SELECT s.id, s.handle, s.kind, s.name, s.anchor, MIN(m.direct) AS rank FROM subjects s JOIN ("
+        "  SELECT target_id AS id, 0 AS direct FROM relations WHERE source_type = 'activity' AND source_id = ? "
+        "    AND target_type = 'subject' AND relation_type = 'about' "
+        "  UNION ALL SELECT s2.id, 1 FROM subjects s2 JOIN activity_tags at ON at.tag_id = s2.tag_id "
+        "    WHERE at.activity_id = ?"
+        ") m ON m.id = s.id GROUP BY s.id ORDER BY rank, s.kind, s.handle",
+        (activity_id, activity_id),
+    ).fetchall()
+    if not rows:
+        return None
+    shown_rows = rows[:CHECKIN_SUBJECTS_MAX]
+    facts = _current_facts_with_conn(conn, [r["id"] for r in shown_rows])
+    items = []
+    for r in shown_rows:
+        item: dict = {"handle": r["handle"], "kind": r["kind"], "name": r["name"]}
+        if r["anchor"]:
+            item["anchor"] = r["anchor"]
+        shown = []
+        for f in facts[r["id"]][:CHECKIN_FACTS_MAX]:
+            value = f["value"]
+            if len(value) > CHECKIN_VALUE_MAX:
+                value = value[:CHECKIN_VALUE_MAX] + "…（全文は get_subject）"
+            fact = {"key": f["key"], "value": value, "age_days": f["age_days"]}
+            if f.get("source_retracted"):
+                fact["check"] = "出典が取り下げ済み"
+            elif f["age_days"] is not None and f["age_days"] > STALE_FACT_DAYS:
+                fact["check"] = "古い。使う前に確かめる"
+            shown.append(fact)
+        if shown:
+            item["facts"] = shown
+        more = len(facts[r["id"]]) - len(shown)
+        if more > 0:
+            item["more_facts"] = more
+        items.append(item)
+    result: dict = {"items": items}
+    if len(rows) > len(shown_rows):
+        result["more"] = len(rows) - len(shown_rows)
+    return result

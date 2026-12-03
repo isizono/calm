@@ -3,6 +3,7 @@ import sqlite3
 from typing import cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import subject_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_service import (
     apply_and_writeback_conversions,
@@ -290,6 +291,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     "error": {"code": error_code, "message": str(e)},
                 })
 
+        subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
 
         # created分の有効タグを一括取得
