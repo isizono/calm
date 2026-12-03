@@ -163,3 +163,22 @@ def _wrap_verify(mock_verify, provider):
             return None
         return access_token
     return wrapped
+
+
+class TestRemoteInstructions:
+    """リモートサーバーもローカルと同じMCP指示文を配る（mountでは引き継がれない）"""
+
+    def test_remote_server_carries_same_instructions_as_local(self, monkeypatch):
+        from src.main import build_instructions
+        from src.main import mcp as internal_mcp
+        from src.remote import create_remote_server
+
+        monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
+        monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
+        monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
+
+        remote = create_remote_server()
+
+        assert remote.instructions
+        assert remote.instructions == internal_mcp.instructions == build_instructions()
