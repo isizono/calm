@@ -285,7 +285,7 @@ def add_ask_with_conn(
     （本関数の責務外、add_askのdocstring参照）。
 
     ask の行を書いた後、同じトランザクションで答え待ちを goal の人の条件に結ぶ
-    （_link_goal_conditions_with_conn）。結べない条件を condition_ids に渡すと
+    （_link_goal_conditions_with_conn。メタaskは condition_ids を渡したときだけ）。結べない条件を condition_ids に渡すと
     VALIDATION_ERROR になり、呼び出し側が ask ごと巻き戻す。
 
     Returns:
@@ -383,14 +383,14 @@ def add_ask_with_conn(
             last_seen_at = CURRENT_TIMESTAMP,
             context = excluded.context,
             last_seen_session_id = excluded.last_seen_session_id
-        RETURNING id, occurrence_count
+        RETURNING id, occurrence_count, kind
         """,
         (
             question, context, fingerprint, kind, choices_json,
             session_id, session_id, 1 if notify else 0,
         ),
     )
-    ask_id, occurrence_count = cursor.fetchone()
+    ask_id, occurrence_count, stored_kind = cursor.fetchone()
 
     for bid in block_ids:
         conn.execute(
@@ -403,7 +403,10 @@ def add_ask_with_conn(
             (ask_id, session_id),
         )
 
-    link = _link_goal_conditions_with_conn(conn, ask_id, question, block_ids, parsed_condition_ids)
+    # メタaskは作業を止める答え待ちではない（格上げの承認などの裁定依頼）ので、条件を足さない。
+    # condition_ids を明示したときだけ結ぶ
+    link_blocks = [] if stored_kind == "meta" else block_ids
+    link = _link_goal_conditions_with_conn(conn, ask_id, question, link_blocks, parsed_condition_ids)
     if "error" in link:
         return link
 

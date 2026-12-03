@@ -1297,6 +1297,15 @@ class TestAddAskLinksGoalHumanCondition:
         finally:
             conn.close()
 
+    def test_meta_ask_adds_no_condition(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-meta")
+
+        result = ak.add_ask("この方針をruleに格上げしてよい？", tags=["domain:test"], blocks=[act], kind="meta", notify=False)
+
+        assert result["goal_conditions"] == []
+        assert [c for c in _conditions(goal_id) if c["bound_type"] == "ask"] == []
+
     def test_activity_under_judged_goal_is_reported_unlinked(self, temp_db):
         from src.services import goal_service as gs
 

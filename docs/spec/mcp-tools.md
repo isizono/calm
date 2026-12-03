@@ -174,7 +174,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 **goalの人の条件への結びつけ**: 人を待つ状態の正本はgoalの人の条件（`actor='human'`）なので、askはそのどれかの束縛先になる。askの行を書いたのと同じトランザクションで次を行い、結んだ条件を`goal_conditions`（各`{condition_id_raw, goal_handle, created}`）として返す。
 - `condition_ids`を渡したとき: それらの条件をこのaskに束縛する（`bound={type:'ask', id}`）。条件はopen・`actor='human'`・未判定のgoalのもので、まだ何にも束縛されていない（かこのaskに束縛済みの）ものに限り、外れるとVALIDATION_ERRORでask自体も作られない。足す条件は無い
-- 渡さないとき: `blocks`の作業が紐づく未判定のgoalごとに、このaskに束縛した条件がまだ無ければ、問いをそのまま文にしたopenの人の条件を足して束縛する（`created: true`）。同じ問いの再投稿（dedup）では既存の条件を返し、足さない。足した条件を外すときは`update_goal`の`set`で`waived`にする（noteに理由）
+- 渡さないとき（`kind="meta"`のメタaskは作業の答え待ちではないので、渡さなければ何も結ばない）: `blocks`の作業が紐づく未判定のgoalごとに、このaskに束縛した条件がまだ無ければ、問いをそのまま文にしたopenの人の条件を足して束縛する（`created: true`）。同じ問いの再投稿（dedup）では既存の条件を返し、足さない。足した条件を外すときは`update_goal`の`set`で`waived`にする（noteに理由）
 - goalの無い（未定義・不要印の）か、goalが判定済みの、completedでない作業が`blocks`にあれば、その作業のidを`goal_unlinked`に、`set_goal`でgoalと人の条件を作る（判定済みなら差し戻す）よう促す`goal_hint`を付ける
 - 足した条件の`note`には、`add_ask`が自動で足した印（`askの起票で自動で足した`）を入れる
 - askが閉じると、結んだ条件（未判定のgoalのopenのもの）も同じ書き込みで閉じる。閉じた条件の`note`の頭に自動で閉じた印と理由を足し、`checked_by='claude'`にする。戻すときは`update_goal`でopenに戻す
