@@ -156,8 +156,9 @@ goal機構は、アクティビティの終了条件を構造化し、いつ・�
 
 - **起票**（activity-start）: 終了条件を書く／不要印を付ける／何も書かない、の3択にする。雛形で埋めない。条件は真偽の付く1文で書き、Claudeが推した条件も追認を待たずそのまま書く。候補が複数で定まらない、または終わりがあるはずだが何なのか推せないときだけユーザーに聞き、定まれば書く
 - **記録の直後**（recording・decision-record）: 書く記録が条件の答えなら、add_logs/add_decisionsの`resolves`で同じ書き込みのうちに閉じる（束縛がその記録に向く）。使えないときはupdate_goalでsatisfiedにし、根拠の記録を同じ呼び出しで束縛する。それで判定待ちになったら、そのまま判定に続く
+- **未決の論点**（decision-record）: 結論の出ていない論点はdecisionにせず、決着を待つアクティビティのgoalに人の条件として置く。決着したら結論をadd_decisionsで記録し、`resolves`でその条件を閉じる
 - **待ち**（ask-compose・activity-finishの中断）: 会話や記録から満たされたと分かるなら確認せずsatisfiedに書く。分からない人間の判断待ちだけ、その場で聞けるなら聞いてdecisionにする。離席中・セッション跨ぎならaskにして、条件をそのaskに束縛する
-- **判定**（recording・decision-record・check-in・activity-finish・recompose-contextの全体モード）: 全条件が終端になった判定待ちの状態を見たら、そのセッションがその場でjudge_goalを呼ぶ。判定したことの報告はしない。未決（openなask・[議論中]のdecision）があれば、判定の前に畳むか1ターン聞く
+- **判定**（recording・decision-record・check-in・activity-finish・recompose-contextの全体モード）: 全条件が終端になった判定待ちの状態を見たら、そのセッションがその場でjudge_goalを呼ぶ。判定したことの報告はしない。未決（openなask・旧い置き方の`[議論中]`のdecision）があれば、判定の前に畳むか1ターン聞く
 - **整理のついで**（recompose-context）: 整理範囲に出てきた未完了のアクティビティのうち、goalが未定義のものに記録から推せる終了条件を書く（推せなければ書かない。不要印は触らない）。振ったまとめ役が推せるなら、確認なしに親のgoalへ子を束縛先にした条件を足す。推定では条件を満たさず、判定もしない
 - **事後の記録**（sync-memory）: transcriptから推せる終了条件は確認なしで書く。候補が複数で定まらない、または推せないときは書かない（事後の一括処理でユーザーに聞けないため未定義のまま残す）。外部の完了はghなど実際の手段で確かめられればsatisfiedに書き、確かめた結果で終端すればjudge_goalも呼ぶ。確かめられない推測はsatisfiedにも判定にも使わない
 
