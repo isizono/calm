@@ -2139,7 +2139,7 @@ def get_config(env_kind: str | None = "user") -> dict:
 
     env_varsはcalmが読む環境変数の台帳（src/config_registry.py）と現在値
     （name/kind/default/description/value。valueは未設定ならnull）。env_kindで種類を絞る
-    （user=利用者が調整する値、既定。internal/emergency/session/ci、"all"で全種類）。
+    （user=利用者が調整する値、既定。internal/emergency/session/beta/ci、"all"で全種類）。
 
     read_tool_limitsはtool呼び出し前にレスポンスサイズを見積もるための既定上限一覧。
     search/get_logs/get_decisions/get_timelineの上限は各serviceにハードコードされており

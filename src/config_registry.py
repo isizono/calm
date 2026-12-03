@@ -9,6 +9,7 @@ kind:
   internal   内部の調整用・配備用の値。利用者は通常触らない
   emergency  不具合時に機能を止めるための緊急スイッチ
   session    セッションごとにプロセスが立てる値。settings.jsonに書くと全セッションに効いて困る
+  beta       ベータ機能のフラグ。機能ごとのon/offはsrc/beta.pyとdocs/setup.mdの「ベータ機能」節
   ci         CI専用
 """
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import NamedTuple
 
 from src.env_compat import env_get
 
-KINDS = ("user", "internal", "emergency", "session", "ci")
+KINDS = ("user", "internal", "emergency", "session", "beta", "ci")
 
 
 class EnvVar(NamedTuple):
@@ -126,6 +127,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_SANITIZE_DISABLE", None, "1でtool result・transcriptのsanitize hookを止める", "emergency"),
     # --- session ---
     EnvVar("CALM_RECORDER", None, "記録担当セッションに立つ印。settings.jsonのenvに書くと全セッションが記録担当になる", "session"),
+    # --- beta ---
+    EnvVar("CALM_BETA", None, "有効にするベータ機能の名前をカンマ区切りで並べる（例: panes）。未設定ならベータ機能はすべて無効", "beta"),
     # --- ci ---
     EnvVar("CALM_PR_BODY", None, "CIのlintがPR本文を受け取るための値", "ci"),
 )

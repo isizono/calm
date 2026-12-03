@@ -287,6 +287,7 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 - `src/infra/cli_session.py`: Claude Code CLIプロセスが公開するsession fileの読み取り専用アクセサ（セッション別名解決の基盤）
 - `src/infra/git_repo.py`: git worktree配下からmain repoルートを解決する共有ユーティリティ（`launcher.py` / `restart_service.py`が利用）
 - `src/env_compat.py`: 環境変数の新旧名（`CALM_*` / 旧`CCM_*`・`CC_MEMORY_*`）フォールバック解決
+- `src/beta.py`: ベータ機能のフラグ。`CALM_BETA`に並べた機能名だけを有効にする（既定はすべて無効）。hook・scripts・サーバーのどこからでも`is_enabled`で読む
 
 ### 6.2 リモート公開
 
