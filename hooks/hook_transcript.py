@@ -205,7 +205,10 @@ def _drop_failed_checkin_events(
     for block in entry.content:
         if block.get("type") != "tool_result":
             continue
-        event = checkin_events_by_use_id.pop(block.get("tool_use_id"), None)
+        use_id = block.get("tool_use_id")
+        if not isinstance(use_id, str):
+            continue
+        event = checkin_events_by_use_id.pop(use_id, None)
         if event is None:
             continue
         if _is_failed_checkin_result(block):
