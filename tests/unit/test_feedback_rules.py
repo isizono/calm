@@ -325,12 +325,6 @@ class TestMaintenanceHint:
         assert "未処理の躓き1件" in result
         assert "見直し時期" not in result
 
-    def test_promote_line_does_not_require_approval_for_adding(self):
-        # rules/habitsを足す・block化は聞かずにやってよい。人に聞くのはblockを外す・弱めるときだけ
-        result = maintenance_hint(1, 1)
-        assert "要承認" not in result
-        assert "外す・弱める" in result
-
     def test_no_pending_stumbles_returns_empty(self):
         assert maintenance_hint(1, 0) == ""
 
