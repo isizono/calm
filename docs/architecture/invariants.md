@@ -70,7 +70,7 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 |---|---|---|---|---|---|
 | 13 | `src/services/subject_service.py` の `autolink_in_write_with_conn` | 新しく書いた記録と対象（`set_subject` で登録した機械・repo）を `about` でつなぐ | `add_activity` / `add_decisions` / `add_logs` / `add_material` で、本文に対象の自動リンク用の別名が出たとき | `set_subject` の unlink | 無い（手で張ったつながりと区別できない） |
 | 14 | `src/services/destabilization_service.py` の `resolve_destabilization` | 改訂先の決定から元の決定へ置き換え（`replaces`）の辺を張る | `resolve_destabilization(resolution='revised')` | `remove_relation` | 解決の行（`resolution='revised'`・`revised_to_decision_id`） |
-| 15 | `src/services/relation_service.py` の `supersede_decisions_with_conn`（`src/services/pin_service.py` の `_transfer_pins_with_conn`） | 置き換えられた決定に付いていたピンを、置き換えた決定へ移す | 置き換えの辺を張ったとき（`add_relation(supersedes)`、`add_decisions` の `supersedes`、上の 14） | `remove_relation` ではピンは戻らない。`add_pin`・`remove_pin` で付け直す | 無い（移したピンは元のピンの `created_at` を引き継ぐ）。**方針（戻せて、自動と分かる記録が残る）の例外**。移したピンを記録する場所が今の表に無く、置き換えの辺の作り直しと一緒に第3段で扱う |
+| 15 | `src/services/relation_service.py` の `supersede_decisions_with_conn`（`src/services/pin_service.py` の `_transfer_pins_with_conn`） | 置き換えられた決定に付いていたピンを、置き換えた決定へ移す | 置き換えの辺を張ったとき（`add_relation(supersedes)`、`add_decisions` の `supersedes`、上の 14） | `remove_relation` ではピンは戻らない。`add_pin`・`remove_pin` で付け直す | 無い（移したピンは元のピンの `created_at` を引き継ぐ）。**方針（戻せて、自動と分かる記録が残る）の例外**。移したピンを記録する場所が今の表に無く、直すには置き換えの辺の表を作り直す必要がある |
 
 ### セッション
 
