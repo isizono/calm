@@ -17,6 +17,8 @@ user-invocable: false
 
 いずれの場合も、`add_ask`を呼ぶ前に必ず本スキルの手順（テンプレートに沿った構成）を通す。
 
+組み立てる前に、問いの文を`find_answers`に渡し、記録で答えが分からないか確かめる。答えが分かれば起票しない。`add_ask`の応答の`answer_candidates`にも同じ照合の結果が付くので、起票した後に答えが見つかったら`resolve_ask(action="withdraw")`で取り下げる。
+
 ## 対象
 
 - `add_ask`のquestion/context欄の構成

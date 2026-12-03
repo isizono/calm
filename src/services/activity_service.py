@@ -538,7 +538,9 @@ def get_activities(
             strip_entity_id_inplace(item)
             activities.append(item)
 
-        return {"activities": activities, "total_count": total_count}
+        result: dict = {"activities": activities, "total_count": total_count}
+        _attach_later_records(conn, result)
+        return result
 
     except Exception as e:
         return {
@@ -549,6 +551,21 @@ def get_activities(
         }
     finally:
         conn.close()
+
+
+def _attach_later_records(conn, result: dict) -> None:
+    """人の返事で止まっている活動に、待ち始めより後の別の記録があれば足す（in-place）。"""
+    from src.services import wait_evidence_service
+
+    found = wait_evidence_service.later_records_for_activities(
+        conn, [a["id_raw"] for a in result["activities"]]
+    )
+    if not found:
+        return
+    for activity in result["activities"]:
+        if activity["id_raw"] in found:
+            activity["later_records"] = found[activity["id_raw"]]
+    result["later_records_hint"] = wait_evidence_service.HINT
 
 
 def get_active_domains_with_conn(conn) -> list[dict]:

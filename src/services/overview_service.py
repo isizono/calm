@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES, SNOOZE_DURATION_DAYS
 from src.db import get_connection, row_to_dict
-from src.services import ask_service
+from src.services import ask_service, wait_evidence_service
 from src.services.activity_service import REAL_STATUSES
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import get_entity_tags_batch
@@ -323,6 +323,7 @@ def _format_ask_item(ask: dict, now: datetime) -> dict:
         "days_open": _days_since(first_seen_at, now),
         "domains": _extract_domains(ask.get("tags", [])),
         "blocks": ask.get("blocks", []),
+        **({"later_records": ask["later_records"]} if "later_records" in ask else {}),
     }
 
 
@@ -354,6 +355,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
     by_cond: dict[int, list[sqlite3.Row]] = {}
     for r in rows:
         by_cond.setdefault(r["cond_id"], []).append(r)
+    later = wait_evidence_service.later_records_for_conditions(conn, list(by_cond))
 
     sections: dict[str, list[dict]] = {"waiting": [], "stale": []}
     for group in by_cond.values():  # dictは挿入順 = 古い順
@@ -366,6 +368,8 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
             "days_open": _days_since(r["updated_at"], now),
             "activity": {"id": r["act_id"], "title": r["title"], "status": r["status"]},
         }
+        if r["cond_id"] in later:
+            item["later_records"] = later[r["cond_id"]]
         strip_entity_id_inplace(item)
         strip_entity_id_inplace(item["activity"])
         sections["waiting" if live else "stale"].append(item)
@@ -411,7 +415,7 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     finally:
         conn.close()
 
-    return {
+    section = {
         "items": items,
         "count": len(items),
         "total_count": raw["total_count"],
@@ -420,6 +424,13 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
         "goal_human_waiting": goal_human["waiting"],
         "goal_human_stale": goal_human["stale"],
     }
+    has_later = any(
+        "later_records" in item
+        for item in [*items, *goal_human["waiting"]["items"], *goal_human["stale"]["items"]]
+    )
+    if has_later:
+        section["later_records_hint"] = wait_evidence_service.HINT
+    return section
 
 
 def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
