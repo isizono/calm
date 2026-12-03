@@ -20,9 +20,9 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 2. **終了条件（goal）の確認**: 手元に今のgoalブロックが無ければ `get_goal(activity_id=...)` で読み直し、`label` を見る（`get_goal`は`check_in`と違いactivityのstatusを変えない読み取り専用なので、statusを書き換えずに確認できる）。以下の `goal_id` は`get_goal`応答の `goal_id_raw` を指す
 3. **止めているaskの処理**: このactivityを止めている未決着のask（未回答、または回答済みで未triage）を取得する。`get_asks(blocking_activity_id=...)`（未回答）と `get_asks(blocking_activity_id=..., triage_pending_only=true)`（回答済み未triage）で読む。`update_activity(status="completed")` の応答に `pending_asks` が付いたときも同じ一覧である（付いていたら、完了後でも次の判断を行う。完了自体は止められない）。0件なら次へ進む。1件以上あれば、askを1件ずつ次のとおり判断する
    - **続きの残タスクがあるなら、そこへ付け替える（原則）**: 残タスクがすでに別のactivityとして存在するならそのactivityへ、無ければ [activity-start](../activity-start/SKILL.md) skillで先に起こしてから、`update_activity(activity_id, move_asks_to=<新activityのid>, move_ask_ids=[<askのid>])` で付け替える。完了と同じ呼び出しに `move_asks_to` を含めてもよい（`move_ask_ids` を省くと未決着askを全件付け替える）
-   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録してから片付ける。未回答なら `withdraw_ask`、回答済み未triageなら `triage_ask`（決定事項にした内容は `promote`、そうでなければ `dismiss`）
+   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録してから片付ける。未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage")`（決定事項にした内容は `verdict="promote"`、そうでなければ `verdict="dismiss"`）
    - **残タスクが無く、そのaskがまだ必要なら**: それを待つactivityをその場で起こして（[activity-start](../activity-start/SKILL.md)）付け替える
-   - **不要なら取り下げる**: 未回答なら `withdraw_ask`、回答済み未triageなら `triage_ask(action="dismiss")`
+   - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
 
    付け替え・取り下げをせずに完了させると、askは完了済みのactivityにぶら下がったまま、後から作業を引き継ぐ者に届かない
 4. `label` に応じて完了させる

@@ -2,8 +2,8 @@
 watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
-last-synced: 2026-10-07
-last-synced-migration: 0092
+last-synced: 2026-12-02
+last-synced-migration: 0095
 -->
 
 # CALM DBスキーマ v0
@@ -106,7 +106,7 @@ erDiagram
 | `decision_tags` | — | decision ↔ tag junction |
 | `log_tags` | — | log ↔ tag junction |
 | `material_tags` | — | material ↔ tag junction |
-| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属（ポリモーフィック） |
+| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属 + 記録と subject をつなぐ about（ポリモーフィック、about は relations_view に出さない） |
 | `activity_dependencies` | — | activity 間の有向 depends_on |
 | `decision_supersedes` | — | decision 間の有向 supersedes/destabilizes（kind列で区別） |
 | `decision_destabilization_resolutions` | — | destabilizesエッジ単位の解消記録（reaffirmed/revised/retracted） |
@@ -129,6 +129,10 @@ erDiagram
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
+| `subject_kinds` | — | subject の種別（machine / repo）。種別を足すときは行を足す |
+| `subjects` | subject | 機械・repoなど記録の外にある対象（handle で一意） |
+| `subject_aliases` | — | subject の別名（大文字小文字無視で一意、3文字以上は既定で自動リンク対象） |
+| `subject_facts` | — | subject についての事実。key ごとに現行1件（superseded_by IS NULL）、置き換え履歴と確認日時を持つ |
 
 行数感（規模）はランタイム情報のため本ドキュメントでは未記載とする。
 
@@ -163,8 +167,9 @@ erDiagram
 - orch_managed カラムは 0045 で追加されたが、0080 で削除された。従来の素タグ `orch-managed` の存在/不在で表現していた属性を構造的カラムへ昇格したものだった（同migrationで既存タグ付きactivityへの一括反映も実施）。カラム化のもとになった複数 Claude Code セッション運用体系自体が解体され、新規に orch_managed=1 で作成される activity が出なくなった一方、hint抑制等の判定箇所には参照が残り続け「死んだカラム」と誤読されていたため撤去した
 - caller_session_id カラムは 0048 で追加されたが、0057 で削除された（§6）
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
+- closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -489,10 +494,10 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - `status='open'` の行に限り `fingerprint` を UNIQUE とする部分インデックスを張る。同一 fingerprint の open 行が既存なら INSERT は競合し、アプリ層は occurrence_count を加算する（signal_events と同じ dedup パターン、helperは `dedup_helpers` として共有）。トリアージ済み（answered/promoted/dismissed）・取り下げ済み（withdrawn）の同型問い再発は新規行になる
 - CHECK制約で「open/withdrawn 以外は answer_body/answered_at 必須」「triage 設定は answered_at 必須」「promoted は promoted_decision_id 必須・それ以外は NULL 必須」「withdrawn は withdrawn_at 必須・それ以外は NULL 必須」を強制する
 - `kind`（0068 追加）は `'ask'`（通常ask、既定）/`'meta'`（メタask）の2値のみ CHECK制約で固定する。メタaskは、同型の問いが繰り返され裁定が一貫していると判断されたときに `ask-distill` skill 経由で起票される「この型の問いを今後判例に従って自己裁定してよいか」を問う一段上のask。一般化ルールの発効は人間のメタask裁定でのみ行われる
-- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`answer_ask`/`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
+- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
-- `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`answer_ask`/`triage_ask`（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`unsubscribe_ask` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
+- `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
 
 関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）
 
@@ -778,7 +783,7 @@ tags テーブル用の独立 vec0 仮想テーブル。新規タグ作成時の
 | `retracted_at` | decisions / discussion_logs / materials | activities / discussion_topics / habits | 論理削除（取消し）時刻、NULL=有効 |
 | `last_heartbeat_at` | activities | 他全テーブル | 最終ハートビート時刻 |
 | `status` | activities | 他全テーブル | pending / in_progress / completed / snoozed / shelved |
-| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external、不明ならNULL。completedでないactivityをcompletedにする書き込みでだけ更新し、既にcompletedのactivityでは書き換えない（0077、goal機構§3.28-3.30） |
+| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external/auto、不明ならNULL。completedでないactivityをcompletedにする書き込みと、自動クローズ（auto。completedまたはshelvedにする）でだけ更新し、既にcompletedのactivityでは書き換えない（0077・0093、goal機構§3.28-3.30） |
 | `active` | habits | 他全テーブル | 有効/無効フラグ（数値） |
 | `caller_session_id`（廃止） | — | 全テーブル | 0048 で decisions/discussion_logs/discussion_topics/activities/materials に追加 → 0057 でcapability gating機構撤去に伴い削除済み |
 | `pinned`（廃止） | — | 全テーブル | 0029 で decisions/logs/materials に追加 → 0035 で pins テーブル化により撤去済み |

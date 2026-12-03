@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import subject_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_service import (
     apply_and_writeback_conversions,
@@ -181,6 +182,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     "error": {"code": error_code, "message": str(e)},
                 })
 
+        subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
 

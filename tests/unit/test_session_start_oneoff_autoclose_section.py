@@ -1,0 +1,125 @@
+"""hooks/session_start_hook.py の自動クローズセクションのテスト
+
+判定と閉じ方そのものは test_oneoff_autoclose_service.py が見る。ここではhookへの
+組み込み（一覧より前に閉じる・1回だけ出す・予算・無効化・失敗しても起動が続く）を見る。
+"""
+import pytest
+
+import src.services.embedding_service as emb
+from hooks import session_start_hook
+from src import config
+from src.db import get_connection
+from src.services.activity_service import add_activity, update_activity
+
+_HEADING = "# 自動で閉じたアクティビティ"
+_LIST_HEADING = "# アクティビティ一覧"
+
+
+@pytest.fixture(autouse=True)
+def disable_embedding(monkeypatch):
+    monkeypatch.setattr(emb, "_server_initialized", False)
+    monkeypatch.setattr(emb, "_backfill_done", True)
+    monkeypatch.setattr(emb, "_ensure_server_running", lambda: False)
+
+
+def _stale_oneoff(title: str, days: int = 20) -> int:
+    activity_id = add_activity(title, "d", ["domain:chat", "intent:discuss"], check_in=False)[
+        "activity_id"
+    ]
+    assert "error" not in update_activity(activity_id, status="in_progress")
+    _execute(
+        "UPDATE activities SET updated_at = datetime('now', ?) WHERE id = ?",
+        (f"-{days} days", activity_id),
+    )
+    return activity_id
+
+
+def _execute(sql: str, params=()) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _status(activity_id: int) -> str:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            "SELECT status FROM activities WHERE id = ?", (activity_id,)
+        ).fetchone()["status"]
+    finally:
+        conn.close()
+
+
+def test_closed_ones_are_shown_once_before_the_list_and_leave_it(temp_db):
+    stale = _stale_oneoff("観葉植物の相談")
+    _stale_oneoff("まだ動いている相談", days=2)
+
+    first = session_start_hook._build_session_context()
+    second = session_start_hook._build_session_context()
+
+    heading, listing = first.index(_HEADING), first.index(_LIST_HEADING)
+    assert heading < listing
+    assert f"- #{stale} 観葉植物の相談（shelved）" in first[heading:listing]
+    assert "観葉植物の相談" not in first[listing:]
+    assert "まだ動いている相談" in first[listing:]
+    assert _status(stale) == "shelved"
+    assert _HEADING not in second
+
+
+def test_nothing_is_shown_when_nothing_closed(temp_db):
+    _stale_oneoff("新しい相談", days=2)
+
+    assert _HEADING not in session_start_hook._build_session_context()
+
+
+def test_zero_days_disables(temp_db, monkeypatch):
+    stale = _stale_oneoff("観葉植物の相談")
+    monkeypatch.setattr(config, "ONEOFF_AUTOCLOSE_DAYS", 0)
+
+    assert _HEADING not in session_start_hook._build_session_context()
+    assert _status(stale) == "in_progress"
+
+
+def test_many_closed_ones_fit_in_the_budget_with_the_rest_counted(temp_db):
+    ids = [_stale_oneoff(f"{i:02d}" + "長い題の相談" * 5) for i in range(30)]
+
+    conn = get_connection()
+    try:
+        text = session_start_hook._build_oneoff_autoclose_section(conn)
+    finally:
+        conn.close()
+
+    assert len(text) <= config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS
+    shown = text.count("（shelved）")
+    assert 0 < shown < 30
+    assert text.endswith(f"\n他{30 - shown}件\n")
+    assert {_status(i) for i in ids} == {"shelved"}
+
+
+def test_partial_failure_shows_only_the_closed_and_startup_continues(temp_db):
+    broken, ok = _stale_oneoff("閉じられない相談"), _stale_oneoff("閉じられる相談")
+    _execute(
+        f"CREATE TRIGGER fail_one BEFORE UPDATE ON activities WHEN OLD.id = {broken} "
+        "BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+
+    text = session_start_hook._build_session_context()
+
+    section = text[text.index(_HEADING) : text.index(_LIST_HEADING)]
+    assert "閉じられる相談（shelved）" in section
+    assert "閉じられない相談" not in section
+    assert (_status(broken), _status(ok)) == ("in_progress", "shelved")
+
+
+def test_startup_continues_when_selection_itself_fails(temp_db):
+    stale = _stale_oneoff("観葉植物の相談")
+    _execute("ALTER TABLE ask_blocks RENAME TO ask_blocks_gone")
+
+    text = session_start_hook._build_session_context()
+
+    assert _LIST_HEADING in text
+    assert _HEADING not in text
+    assert _status(stale) == "in_progress"

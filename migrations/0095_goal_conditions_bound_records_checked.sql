@@ -1,6 +1,6 @@
 -- Migration 0095: goal条件の束縛先にlog/materialを足し、待ちの最終確認(checked_at/checked_by)を追加
 --
--- depends: 0092_feedback_output_timing
+-- depends: 0094_subjects
 -- destructive: goal_conditionsのCHECK制約更新のため新テーブルへ全行を写したうえで旧テーブルをDROP TABLEする（行・idは保たれ、索引は作り直す）
 --
 -- 背景:

@@ -15,7 +15,7 @@ user-invocable: false
 
 以下で発動する。
 
-- メタask（kind="meta"）の裁定をtriage_askでpromoteする直前（必須）
+- メタask（kind="meta"）の裁定をresolve_ask(action="triage")でpromoteする直前（必須）
 - remember skillの判定木の末端で迷った場合
 - 1つの裁定・依頼に性質の異なる複数ルールが混ざっている場合
 - forget/audit中に既存配置の再配置を検討する場合
@@ -80,7 +80,7 @@ user-invocable: false
 | 軸1＼軸2 | 無条件規範 | 条件付き判断基準 | 手順 | 事実・参照 |
 |---|---|---|---|---|
 | 無契機 | habits always（100字未満なら）/ rules | 矛盾のサイン（エッジ表E1へ） | rules（順序制約だけ切り出す） | habits intelligently / auto-memory（重要度低い）/ ユーザーCLAUDE.md（重要度高い） |
-| タグ文脈 | tag-notes | tag-notes（要旨+参照）＋判例decision（定型節を持てる判例側が正） | tag-notes（1行ポインタ。全文の正典はコード/docs/資材） | tag-notes（1行ポインタが既定。そのタグ固有の環境知識のみ全文可） |
+| タグ文脈 | tag-notes | tag-notes（要旨+参照）＋判例decision（定型節を持てる判例側が正） | tag-notes（1行ポインタ。全文の正典はコード/docs/資材） | tag-notes（1行ポインタが既定。そのタグ固有の環境知識のみ全文可。特定の機械・repoの事実は `set_subject` へ） |
 | ファイル文脈 | rules（パス付き） | rules（パス付き、要旨+参照）＋判例decision（定型節を持てる判例側が正） | rules（パス付き） | rules（パス付き） |
 | 作業単位 | pin | pin（判例decisionをpinで指す） | pin（手順materialをpinで指す） | pin |
 | 字面で照合できる瞬間 | フィードバックエントリ（実行直前ならblock） | フィードバックエントリ（要旨+参照）＋判例decision | フィードバックエントリ（bodyに参照先） | フィードバックエントリ |
@@ -92,7 +92,7 @@ user-invocable: false
 
 条件付き判断基準の複合配置（「X＋判例decision」のセル）はすべて同じ規則の適用である: 全文の正は定型節を持てる判例decision側に置き、契機側の経路には要旨と判例への参照を書く。ファイル文脈のrules配置は、注入自体はセッション起動時の常時pushであり、パスは適用判断のスコープ注記である（発火条件ではない）。
 
-タグ文脈×手順・事実参照のセルは、tag-notes自体には全文を置かない。`demote_tag_notes`が正典として持つ記述規約（教訓・落とし穴と環境知識のみ全文、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行）に従う。
+タグ文脈×手順・事実参照のセルは、tag-notes自体には全文を置かない。`demote_tag_notes`が正典として持つ記述規約（教訓・落とし穴と環境知識のみ全文、特定の機械・repoの事実は `set_subject` のfacts、仕様スナップショット・運用手順・歴史記録は1行ポインタ、状態・進行ジャーナルは0行）に従う。
 
 ## Step 4: 軸3で強度を補正する
 
@@ -122,7 +122,7 @@ user-invocable: false
 | habits always層 | 同上（投影ファイル経由） | 最高（push常時） | ツールで即時 | 無条件規範のみ（1件100字未満） |
 | habits intelligently層 | タイトルのみ投影、全文はon-demand | 低（pull。引かれない実測あり） | ツールで即時 | 弱い行儀 |
 | auto-memory | 索引が文脈に見え、本文はpullで読む | 低（pull） | ファイル編集で即時 | 重要度の低い事実・tips |
-| tag-notes | タグに触れるツール呼び出し時（セッション内初回のみ） | 高（push契機付き） | 全文置換で即時（天井超過時の縮小は`demote_tag_notes`でセクション単位に退避） | 全型（ただし全文可は教訓・落とし穴と環境知識のみ。手順・仕様・歴史は1行ポインタ、状態ジャーナルは不可） |
+| tag-notes | タグに触れるツール呼び出し時（セッション内初回のみ） | 高（push契機付き） | 全文置換で即時（天井超過時の縮小は`demote_tag_notes`でセクション単位に退避） | 全型（ただし全文可は教訓・落とし穴と環境知識のみで、特定の機械・repoの事実は `set_subject` へ。手順・仕様・歴史は1行ポインタ、状態ジャーナルは不可） |
 | pin | pin元へのcheck_inのたび毎回、指す先の本文ごと（ただしpinned合計が全体予算の枠を超えると小さい順に優先され、溢れた分は先頭を残して切られポインタが付く縮退が起きる） | 高（push契機付き） | ツールで即時 | 全型（既存エンティティを指す） |
 | フィードバックエントリ | 人間の発話・ツール失敗・実行直前の字面が一致したとき（実行直前はblockのみ） | 高（契機つきpush）。ただし同時に届くのは最大3件で、idの若い順に打ち切るため、後から作ったものほど落ちやすい | ツールですぐ直せる | 本文だけで意味が通る100字の要旨。どの型でもよい |
 | 判例decision | search / pull_precedents / add_ask時の類似判例同梱 | 中（pull。add_ask同梱は強制発火点） | supersedeで置換 | 条件付き判断基準（定型節の書式は本スキル同梱の `references/precedent-format.md`） |
@@ -147,13 +147,13 @@ user-invocable: false
 2. 承認が要らない配置は、各配置の実行前に配置先の既存内容に同趣旨の記述が無いか確認したうえで（あれば合流。この確認が中断からの再実行時の冪等性も兼ねる）、先に実行する。実行し終えたら、まとめて1行で報告する
 3. 承認が要る配置だけを配置計画表（ルール要約 × 配置先 × 根拠となる軸の値）にまとめ、ユーザーに提示して確認を取る
 4. 確認が取れた配置を、既存内容の合流確認を経て実行する。即時反映経路（habits / tag-notes / pin / 判例decision / rules / CLAUDE.md / フィードバックエントリ）はその場で実行する。PR経路（skill / docstring / server instructions）が結論になった場合は、その場で書かず実装タスクとして切り出しユーザーに委ねる
-5. メタask裁定の発効の場合は、配置完了後にtriage_askのpromoteで締める（次節）。promote自体は、個々の配置の承認要否によらず必ずユーザーの確認を挟む
+5. メタask裁定の発効の場合は、配置完了後にresolve_ask(action="triage", verdict="promote")で締める（次節）。promote自体は、個々の配置の承認要否によらず必ずユーザーの確認を挟む
 
-## メタask発効時のtriage_ask接続
+## メタask発効時のresolve_ask(triage)接続
 
 kind="meta"のaskをpromoteする場合:
 
-- 配置の実行を**先に**済ませ、`triage_ask(action="promote")`を最後に呼ぶ。promoteが発効のコミットに相当する（先にpromoteすると、中断時に配置漏れがpromoted表示の裏に沈黙する）
+- 配置の実行を**先に**済ませ、`resolve_ask(action="triage", verdict="promote")`を最後に呼ぶ。promoteが発効のコミットに相当する（先にpromoteすると、中断時に配置漏れがpromoted表示の裏に沈黙する）
 - promoteで生成するdecisionは「発効の裁定記録」1件とする
   - decision: 発効した一般化ルールの型（「◯◯型の問いは今後、判例に従って自己裁定してよい」等）
   - reason: 裁定の根拠（判例N件の一貫性等）に続けて配置台帳を書き、そのあとに定型節（適用条件:等）を置く。**台帳は定型節より前に置く**（定型節の後ろに置くと箇条書きが直前の節の項目として解釈される）

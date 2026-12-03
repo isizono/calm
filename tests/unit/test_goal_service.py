@@ -754,6 +754,87 @@ class TestJudgeGoal:
         assert after2["closed_reason"] == before2["closed_reason"]
 
 
+class TestAutoWaiveOnJudge:
+    AUTO = "goal判定時に自動で閉じた"
+
+    def _goal(self):
+        """open(human・note無し)、open(claude・note有り)、satisfied、手動waivedの4条件を持つgoal。"""
+        goal = _new_goal(
+            _activity(),
+            conditions=[
+                {"statement": "人の条件", "actor": "human"},
+                {"statement": "Claudeの条件", "actor": "claude", "note": "元のメモ\n2行目"},
+                {"statement": "充足", "actor": "claude", "state": "satisfied"},
+                {"statement": "手で外した", "actor": "human", "state": "waived", "note": "不要になった"},
+            ],
+        )
+        goal_id = goal["goal"]["goal_id_raw"]
+        ids = [c["id_raw"] for c in gs.get_goal(goal_id=goal_id)["conditions"]]
+        return goal_id, ids
+
+    def _states(self, ids):
+        return [(r["state"], r["note"]) for r in map(_condition_row, ids)]
+
+    def _initial(self):
+        return [
+            ("open", None),
+            ("open", "元のメモ\n2行目"),
+            ("satisfied", None),
+            ("waived", "不要になった"),
+        ]
+
+    def _judged(self):
+        return [
+            ("waived", self.AUTO),
+            ("waived", f"{self.AUTO}\n元のメモ\n2行目"),
+            ("satisfied", None),
+            ("waived", "不要になった"),
+        ]
+
+    def test_failed_waives_open_conditions_and_keeps_notes(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる")
+        assert self._states(ids) == self._judged()
+
+    def test_rejected_achieved_leaves_conditions(self, temp_db):
+        goal_id, ids = self._goal()
+        result = gs.judge_goal(goal_id, "achieved")
+        assert result["error"]["code"] == "GOAL_NOT_READY"
+        assert self._states(ids) == self._initial()
+
+    def test_reopen_restores_only_auto_waived(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる")
+        gs.update_goal(goal_id, reopen_reason="早すぎた")
+        assert self._states(ids) == self._initial()
+        assert gs.judge_goal(goal_id, "achieved")["error"]["code"] == "GOAL_NOT_READY"
+
+    def test_changes_in_reopen_call_apply_to_restored_conditions(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる")
+        gs.update_goal(
+            goal_id,
+            reopen_reason="早すぎた",
+            changes=[
+                {"op": "set", "id": ids[0], "state": "satisfied", "note": "口頭で回答"},
+                {"op": "set", "id": ids[1], "state": "waived", "note": "別の理由"},
+            ],
+        )
+        assert self._states(ids)[:2] == [("satisfied", "口頭で回答"), ("waived", "別の理由")]
+
+    def test_failed_changes_roll_back_reopen(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる")
+        result = gs.update_goal(
+            goal_id,
+            reopen_reason="早すぎた",
+            changes=[{"op": "set", "id": ids[0], "state": "waived"}],
+        )
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert _goal_row(goal_id)["closed"] == 1
+        assert self._states(ids) == self._judged()
+
+
 class TestRollback:
     def _achieved_goal_with_two_activities(self):
         act1 = _activity("a1")
