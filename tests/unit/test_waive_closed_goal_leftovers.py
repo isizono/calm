@@ -3,7 +3,8 @@
 judge_goal が残りの条件を見送るようになる前に判定したgoalには、openの条件が残っている。
 その旧データは今の書き込み経路では作れないので、判定したあとで条件をopenに戻して作る。
 スクリプトの main を in-process で呼び、既定では書き換えないこと、--apply で書き換える前に
-スナップショットを取ること、判定時と同じやり方（差し戻しで戻る）で見送ることを確かめる。
+スナップショットを取ること、差し戻しで戻る形で見送り、判定者でなくスクリプトが閉じたと
+分かること（判定時に閉じたものと見分けられること）を確かめる。
 """
 import sqlite3
 
@@ -59,7 +60,7 @@ def test_default_only_lists_and_changes_nothing(temp_db, capsys):
     assert "old-judged" in capsys.readouterr().out
 
 
-def test_apply_takes_snapshot_then_waives_like_judge(temp_db):
+def test_apply_takes_snapshot_then_waives_as_the_script(temp_db):
     _, by_session = _goal("judged-by-session", judged_by="session")
     _, by_human = _goal("judged-by-human", judged_by="human")
     _, unjudged = _goal("still-open")
@@ -76,10 +77,21 @@ def test_apply_takes_snapshot_then_waives_like_judge(temp_db):
         snap.close()
     assert (states[by_session], states[by_human]) == ("open", "open")
 
+    # 判定者が閉じたのではないので、判定者が人でも確認の主体はclaude
     assert [(_cond(c)["state"], _cond(c)["checked_by"]) for c in (by_session, by_human)] == [
-        ("waived", "claude"), ("waived", "human"),
+        ("waived", "claude"), ("waived", "claude"),
     ]
     assert _cond(unjudged)["state"] == "open"
+
+
+def test_script_waive_is_told_apart_from_judge_waive(temp_db):
+    judged_now, judged_cond = _goal("judged-now")
+    gs.judge_goal(judged_now, "failed", note="やめる")
+    _, leftover_cond = _goal("judged-before", judged_by="session")
+
+    main(["--db-path", temp_db, "--apply"])
+
+    assert _cond(judged_cond)["note"] != _cond(leftover_cond)["note"]
 
 
 def test_waived_leftover_returns_to_open_on_reopen(temp_db):

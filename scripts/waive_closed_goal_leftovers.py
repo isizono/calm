@@ -4,8 +4,8 @@
 `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/waive_closed_goal_leftovers.py"`
 として実行する。judge_goal は判定時に残りの条件を waived にするが、そうなる前に判定した
 goal には open の条件が残っている（監査の closed_goal_leftover が数える）。その旧データを
-判定時と同じやり方（差し戻しで open に戻る目印付きの note、確認の主体はそのgoalの判定者）で
-片付ける。
+差し戻しで open に戻る目印付きの note で片付ける（目印は保守スクリプトで閉じたことを示し、
+確認の主体は claude）。
 
 既定は対象の一覧を出すだけで、書き換えない。--apply を付けたときだけ、書き換える前に
 manual のスナップショットを取ってから、1つの書き込みトランザクションで書き換える。
