@@ -1290,9 +1290,10 @@ def update_goal(
         担い手・束縛を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる。同じ条件に同じopを2回はVALIDATION_ERROR。
 
-    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、goal_judgeで閉じたactivityを
-    pendingに戻し、signal_events(kind=goal_rollback)に1行積んでから、changes/statement
-    を適用する。changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
+    reopen_reasonを渡すと、判定済みgoalをclosed=0に戻し、判定時に自動でwaivedにした条件を
+    openに(noteも元に)戻し、goal_judgeで閉じたactivityをpendingに戻し、
+    signal_events(kind=goal_rollback)に1行積んでから、changes/statementを適用する。
+    changes・statementの無い差し戻し(判定のやり直しだけ)も許す。
 
     Args:
         goal_id: 対象goal
@@ -1322,7 +1323,8 @@ def judge_goal(
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
     残っている・satisfiedが0件・崩れた条件があるといずれも拒否するので、先に
-    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられる。
+    update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
+    残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
     Args:
         goal_id: 対象goal
@@ -1397,7 +1399,7 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
       limit に関わらず必ず items に含まれる（非メタのみ limit で切り詰められる）。
       回答済みで未トリアージのものは triage_pending_count として件数を返すのに加え、
       triage_pending_items にタイトル(question)付きで列挙する（meta も同様に limit
-      無視で必ず含まれる）。加えて、担い手が human で open の goal 条件を
+      無視で必ず含まれる）。加えて、未判定の goal の、担い手が human で open の条件を
       goal_human_waiting（未完了 activity に紐づくもの）と goal_human_stale
       （completed・shelved の activity に残った閉じ忘れ）に、条件文・goal の
       handle・activity・経過日数（条件の更新日時から）つきで古い順に返す
