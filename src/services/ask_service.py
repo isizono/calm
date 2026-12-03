@@ -65,6 +65,11 @@ _GOAL_UNLINKED_HINT = (
 )
 
 
+# add_ask が自動で足した人の条件の note に入れる印。人が足した条件と見分け、取り下げのときに
+# 見送る（waived）か束縛を外すだけにするかを決めるのに使う。
+LINKED_CONDITION_NOTE = "askの起票で自動で足した"
+
+
 def _parse_condition_ids(value: object) -> list[int] | dict:
     if value is None:
         return []
@@ -89,7 +94,9 @@ def _link_goal_conditions_with_conn(
       未判定の goal で、まだ何にも束縛されていない（かこの ask に束縛済みの）条件に限る
     - 渡さなければ、blocks の作業が紐づく未判定の goal ごとに、この ask に束縛した条件が
       まだ無ければ、問いを文にした open の人の条件を足して束縛する（同じ問いの再投稿では
-      足さない）。戻すときは update_goal でその条件を waived にする
+      足さない）。足した条件の note には LINKED_CONDITION_NOTE の印を入れる。戻すときは
+      update_goal でその条件を waived にする
+    ask が閉じるとき、結んだ条件は close_ask_conditions_with_conn で一緒に閉じる。
     goal の無い（未定義・不要印の）completed でない作業は goal_unlinked として返す。
 
     Returns:
@@ -164,12 +171,80 @@ def _link_goal_conditions_with_conn(
             linked.append({"condition_id_raw": existing["id"], "goal_handle": row["handle"], "created": False})
             continue
         cursor = conn.execute(
-            "INSERT INTO goal_conditions (goal_id, statement, actor, state, bound_type, bound_id) "
-            "VALUES (?, ?, 'human', 'open', 'ask', ?)",
-            (goal_id, question, ask_id),
+            "INSERT INTO goal_conditions (goal_id, statement, actor, state, note, bound_type, bound_id) "
+            "VALUES (?, ?, 'human', 'open', ?, 'ask', ?)",
+            (goal_id, question, LINKED_CONDITION_NOTE, ask_id),
         )
         linked.append({"condition_id_raw": cursor.lastrowid, "goal_handle": row["handle"], "created": True})
     return {"goal_conditions": linked, "goal_unlinked": unlinked}
+
+
+def close_ask_conditions_with_conn(
+    conn: sqlite3.Connection,
+    ask_id: int,
+    *,
+    state: str,
+    note: str,
+    rebind: tuple[str, int] | None = None,
+) -> list[dict]:
+    """ask が閉じたとき、その ask に束縛された未判定 goal の open の条件を一緒に閉じる。
+
+    ask を閉じる経路（triage の promote/dismiss、withdraw、resolves での振り分け）はすべて
+    ここを通す。ask と条件の片方だけが閉じて、答え済みの問いが人待ちに残るのを防ぐため。
+    - state='satisfied'（答えが出た）: 条件を satisfied にする。rebind を渡せば束縛を
+      その記録（("decision", id) など）に向け替える
+    - state='waived'（取り下げ）: add_ask が自動で足した条件（note に LINKED_CONDITION_NOTE）
+      は waived にする。condition_ids で結んだ既存の条件は、待ちが ask より前からあるので
+      束縛だけ外して open に残す
+    note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。
+    戻すときは update_goal でその条件を open に戻す。
+
+    Returns:
+        [{"condition_id_raw", "goal_handle", "state"}]（state は閉じた後の状態。束縛を外しただけ
+        の条件は "open"）
+    """
+    rows = conn.execute(
+        """
+        SELECT gc.id, gc.note, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+        WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'open' AND g.closed = 0
+        ORDER BY gc.id
+        """,
+        (ask_id,),
+    ).fetchall()
+    closed: list[dict] = []
+    for row in rows:
+        auto_added = LINKED_CONDITION_NOTE in (row["note"] or "")
+        if state == "waived" and not auto_added:
+            conn.execute(
+                "UPDATE goal_conditions SET bound_type = NULL, bound_id = NULL, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (row["id"],),
+            )
+            closed.append({"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": "open"})
+            continue
+        bound_type, bound_id = rebind if rebind is not None else ("ask", ask_id)
+        conn.execute(
+            """
+            UPDATE goal_conditions
+            SET state = :state,
+                note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :note
+                            ELSE :note || char(10) || note END,
+                bound_type = :bound_type, bound_id = :bound_id,
+                last_satisfied_at = CASE WHEN :state = 'satisfied' THEN CURRENT_TIMESTAMP
+                                         ELSE last_satisfied_at END,
+                checked_at = CURRENT_TIMESTAMP, checked_by = 'claude',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = :id
+            """,
+            {"state": state, "note": note, "bound_type": bound_type, "bound_id": bound_id, "id": row["id"]},
+        )
+        closed.append({"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": state})
+    return closed
+
+
+def _close_note(prefix: str, detail: str | None = None) -> str:
+    detail = " ".join((detail or "").split())
+    return f"{prefix}（{detail[:200]}）" if detail else prefix
 
 
 def add_ask_with_conn(
@@ -821,7 +896,10 @@ def settle_by_record_with_conn(
     未振り分けなら、decision の記録は promoted（promoted_decision_id にその decision）、
     log の記録は dismissed（理由に答えの記録）にする。答えはもう記録にあるので、
     振り分け待ちに残して同じ内容の decision をもう1件作らせないため。回答本文と理由は
-    記録の題で書き、内部番号は書かない。
+    記録の題で書き、内部番号は書かない。振り分けたら、同じ ask に束縛された別の条件
+    （ask が二つ以上の goal の作業を止めていたときの、ほかの goal の条件）も
+    close_ask_conditions_with_conn で satisfied にし、束縛をその記録に向ける。resolves で
+    閉じる条件そのものは、呼び出し側が先に束縛を記録へ向けておく。
 
     Returns:
         {"answered": bool, "_notify_wanted": bool}（answered は open から回答したか）
@@ -865,6 +943,11 @@ def settle_by_record_with_conn(
             """,
             (session_id, f"答えは{label}「{title}」に記録済み（resolvesで閉じた）", ask_id),
         )
+    close_ask_conditions_with_conn(
+        conn, ask_id, state="satisfied",
+        note=_close_note("同じaskの答えがresolvesで記録されたため自動で閉じた", f"{label}「{title}」"),
+        rebind=(record_type, record_id),
+    )
     return {"answered": answered, "_notify_wanted": notify_wanted}
 
 
@@ -895,7 +978,9 @@ def triage_ask_with_conn(
     競合時のみ発生し、孤立decision自体は無効なデータではない）。
 
     ask_blocksは削除しない（どの作業を止めていたaskかを決着後も辿れるように残す）。
-    「待ち」の判定はaskのstatusで行う。
+    「待ち」の判定はaskのstatusで行う。このaskに束縛されたgoalの条件は、同じSAVEPOINTで
+    satisfiedにする（promoteは束縛を昇格したdecisionに向け替える。
+    close_ask_conditions_with_conn）。
 
     notify_pathへの通知書き込みはここでは行わない。呼び出し元（triage_ask）が
     commit成功後に行う責務を持つ（answer_ask_with_connと同じ理由。docstring
@@ -907,7 +992,8 @@ def triage_ask_with_conn(
 
     Returns:
         成功時(promote): {"id", "status": "promoted", "promoted_decision_id"}
-            （kind="meta"のaskのみ、配置フローへ誘導する"next_step"を追加で含む）
+            （kind="meta"のaskのみ、配置フローへ誘導する"next_step"を追加で含む。
+            閉じた条件があれば"goal_conditions_closed"も含む。dismissも同じ）
         成功時(dismiss): {"id", "status": "dismissed"}（notify_wanted=trueのときのみ
             "_notify_wanted": Trueを追加で含む。呼び出し元専用の内部フィールドで、
             公開レスポンスには含めない）
@@ -958,9 +1044,16 @@ def triage_ask_with_conn(
             )
             if cursor.rowcount == 0:
                 raise ValueError(f"ask id={ask_id} is no longer awaiting triage")
+            closed = close_ask_conditions_with_conn(
+                conn, ask_id, state="satisfied",
+                note=_close_note("askの振り分け（promote）で自動で閉じた"),
+                rebind=("decision", promoted_decision_id),
+            )
 
             conn.execute("RELEASE SAVEPOINT triage_ask")
             result = {"id": ask_id, "status": "promoted", "promoted_decision_id": promoted_decision_id}
+            if closed:
+                result["goal_conditions_closed"] = closed
             if pre_row["kind"] == "meta":
                 result["next_step"] = (
                     "rule-placement skillの配置計画が実行済みか確認してください。"
@@ -983,9 +1076,15 @@ def triage_ask_with_conn(
         )
         if cursor.rowcount == 0:
             raise ValueError(f"ask id={ask_id} is no longer awaiting triage")
+        closed = close_ask_conditions_with_conn(
+            conn, ask_id, state="satisfied",
+            note=_close_note("askの振り分け（dismiss）で自動で閉じた", dismiss_reason),
+        )
 
         conn.execute("RELEASE SAVEPOINT triage_ask")
         result = {"id": ask_id, "status": "dismissed"}
+        if closed:
+            result["goal_conditions_closed"] = closed
         if pre_row["notify_wanted"]:
             result["_notify_wanted"] = True
         return result
@@ -1055,9 +1154,12 @@ def withdraw_ask_with_conn(
     """openのaskを取り下げる（状態確認とUPDATEを1段クエリに畳む、TOCTOU回避）。
 
     ask_blocksは削除するが、ask_requestersは参照ログとして残す（削除しない）。
+    このaskに束縛されたgoalの条件は、同じSAVEPOINTで閉じる（add_askが自動で足した条件は
+    waived、condition_idsで結んだ既存の条件は束縛を外してopenに残す。
+    close_ask_conditions_with_conn）。
 
     Returns:
-        成功時: {"id", "status": "withdrawn"}
+        成功時: {"id", "status": "withdrawn"}（閉じた条件があれば"goal_conditions_closed"も含む）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
     reason = (reason or "").strip()
@@ -1080,13 +1182,19 @@ def withdraw_ask_with_conn(
             return _validation_error(f"ask id={ask_id} is not in 'open' status")
 
         conn.execute("DELETE FROM ask_blocks WHERE ask_id = ?", (ask_id,))
+        closed = close_ask_conditions_with_conn(
+            conn, ask_id, state="waived", note=_close_note("askの取り下げで自動で見送った", reason)
+        )
         conn.execute("RELEASE SAVEPOINT withdraw_ask")
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT withdraw_ask")
         conn.execute("RELEASE SAVEPOINT withdraw_ask")
         raise
 
-    return {"id": ask_id, "status": "withdrawn"}
+    result: dict = {"id": ask_id, "status": "withdrawn"}
+    if closed:
+        result["goal_conditions_closed"] = closed
+    return result
 
 
 def withdraw_ask(ask_id: int, reason: str, session_id: str | None = None) -> dict:

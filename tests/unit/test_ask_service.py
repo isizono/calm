@@ -1304,3 +1304,103 @@ class TestAddAskLinksGoalHumanCondition:
 
         assert result["goal_conditions"] == []
         assert result["goal_unlinked"] == [act]
+
+
+def _condition_row(cond_id: int) -> dict:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT state, bound_type, bound_id, checked_by FROM goal_conditions WHERE id = ?", (cond_id,)
+        ).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def _auto_condition(goal_id: int) -> int:
+    (cond,) = [c for c in _conditions(goal_id) if c["bound_type"] == "ask"]
+    return cond["id"]
+
+
+class TestClosingAskClosesBoundConditions:
+    """askを閉じるどの経路でも、そのaskに結んだgoalの人の条件が開いたまま残らない。"""
+
+    def _ask_on_goal(self, handle: str, question: str = "AとBどっち？") -> tuple[int, int, int]:
+        act = _make_activity()
+        goal_id = _set_goal(act, handle)
+        ask_id = ak.add_ask(question, tags=["domain:test"], blocks=[act], notify=False)["id"]
+        return act, goal_id, ask_id
+
+    def test_triage_promote_satisfies_condition_and_binds_the_decision(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-promote")
+        cond_id = _auto_condition(goal_id)
+        ak.answer_ask(ask_id, "Aで")
+
+        result = ak.triage_ask(ask_id, "promote", decision="Aで行く", reason="回答", topic_id=_make_topic())
+
+        assert _condition_row(cond_id) == {
+            "state": "satisfied", "bound_type": "decision",
+            "bound_id": result["promoted_decision_id"], "checked_by": "claude",
+        }
+        assert result["goal_conditions_closed"] == [
+            {"condition_id_raw": cond_id, "goal_handle": "close-promote", "state": "satisfied"}
+        ]
+
+    def test_triage_dismiss_satisfies_condition(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-dismiss")
+        cond_id = _auto_condition(goal_id)
+        ak.answer_ask(ask_id, "どちらでもよい")
+
+        ak.triage_ask(ask_id, "dismiss", dismiss_reason="決定にするほどではない")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "ask", ask_id)
+
+    def test_withdraw_waives_condition_added_by_add_ask(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-withdraw")
+        cond_id = _auto_condition(goal_id)
+
+        ak.withdraw_ask(ask_id, "記録に答えがあった")
+
+        assert _condition_row(cond_id)["state"] == "waived"
+
+    def test_withdraw_keeps_existing_condition_open_and_unbinds_it(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "close-existing", [{"statement": "ユーザーが方針を決める", "actor": "human"}])
+        (existing,) = _conditions(goal_id)
+        ask_id = ak.add_ask(
+            "方針はAとBのどちら？", tags=["domain:test"], blocks=[act], notify=False,
+            condition_ids=[existing["id"]],
+        )["id"]
+
+        ak.withdraw_ask(ask_id, "聞き方を変える")
+
+        row = _condition_row(existing["id"])
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", None, None)
+
+    def test_resolves_closes_the_other_goals_condition_bound_to_the_same_ask(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("a1"), _make_activity("a2")
+        goal1, goal2 = _set_goal(act1, "close-g1"), _set_goal(act2, "close-g2")
+        ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond1]}]
+        )
+
+        assert result["errors"] == []
+        decision_id = result["created"][0]["decision_id"]
+        for cond_id in (cond1, cond2):
+            row = _condition_row(cond_id)
+            assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", decision_id)
+
+    def test_closed_ask_no_longer_counts_as_human_waiting(self, temp_db):
+        from src.services.overview_service import get_overview
+
+        _, _, ask_id = self._ask_on_goal("close-overview")
+        ak.withdraw_ask(ask_id, "不要になった")
+
+        waiting = get_overview()["awaiting_human"]["goal_human_waiting"]
+        assert waiting["total_count"] == 0

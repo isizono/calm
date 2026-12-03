@@ -17,7 +17,7 @@ user-invocable: false
 
 いずれの場合も、`add_ask`を呼ぶ前に必ず本スキルの手順（テンプレートに沿った構成）を通す。
 
-組み立てる前に、問いの文を`find_answers`に渡し、記録で答えが分からないか確かめる。答えが分かれば起票しない。`add_ask`の応答の`answer_candidates`にも同じ照合の結果が付くので、起票した後に答えが見つかったら`resolve_ask(action="withdraw")`で取り下げる。
+組み立てる前に、問いの文を`find_answers`に渡し、記録で答えが分からないか確かめる。答えが分かれば起票しない。`add_ask`の応答の`answer_candidates`にも同じ照合の結果が付くので、起票した後に答えが見つかったら、答えの記録に`resolves`で条件を閉じるか（後述）、`resolve_ask(action="withdraw")`で取り下げる。取り下げると、`add_ask`が足した人の条件も同じ書き込みで`waived`になる。
 
 ## 対象
 
@@ -143,6 +143,7 @@ context:
 結び付けは `add_ask` が行う。`blocks` の作業が紐づく未判定のgoalごとに、問いを文にした人の条件（`actor="human"`、束縛先はこのask）を足して結ぶので、条件を手で足さない（足すと同じ待ちの条件が2本になる）。
 
 - 待ちに当たる人の条件がすでにgoalにあるなら、`add_ask` の引数 `condition_ids` にその条件のidを渡す。新しい条件は足されず、その条件がこのaskに結ばれる
+- askが閉じると結んだ条件も一緒に閉じる。triage（promote/dismiss）と`resolves`は `satisfied`、withdrawは `add_ask` が足した条件を `waived` にし、`condition_ids` で結んだ既存の条件は束縛だけを外してopenに残す。askが二つ以上のgoalの作業を止めていれば、どのgoalの条件も閉じる
 - 応答に `goal_unlinked`（goalの無い作業）が出たら、その作業にgoalが無いので結べていない。応答の `goal_hint` を見て、`set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": <このaskで決まることを真偽の付く1文で>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}, ...]}})` でgoalを作る。Claudeが自力で到達できる条件も推せるなら一緒に書く
 
 ask を起票するのは、その場で聞けずユーザーが離席中・セッションをまたぐときに限る（発動契機のとおり）。その場で聞けるなら ask を起票せず、聞いて `decision-record` で決定として記録する。
@@ -157,7 +158,7 @@ Claude Codeでは、`add_ask`を呼んだ直後からCALMのhookが裏で回答�
 2. 回答に沿って作業を続ける
 3. statusが`answered`なら、読んだら早めに処理済みにする。回答済み・未トリアージのまま残すと、check_inでの再配達や外部の作業再開の仕組みが同じaskで二重に動くことがある
    - 答えを決定として残すなら、`add_decisions` で記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける（同じ書き込みで条件が `satisfied` になり、束縛がその決定に向く）。`resolves` で答えたaskは、同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。`verdict="promote"` にはしない（同じ内容の決定がもう1件できる）
-   - 決定として残さないなら、条件を `update_goal` の `{"op": "set", "id": <条件id>, "state": "satisfied", "note": <答えの要約>}` で閉じ、`resolve_ask(action="triage", verdict="dismiss")` にする
+   - 決定として残さないなら、`resolve_ask(action="triage", verdict="dismiss", dismiss_reason=<答えの要約>)` にする。このaskに結んだ条件は同じ書き込みで `satisfied` になるので、`update_goal` で閉じ直さない
 
 その場で待つ必要が無いask（後で気づけば十分な優先度のもの）は`notify=False`で積む。hookは待たず、起こしもしない。積んだ後で待つのをやめたい場合は`resolve_ask(action="unsubscribe")`を呼ぶ（待機中のhookも止まる。ただし複数セッションから積まれた同じ問いのaskには使えない）。
 

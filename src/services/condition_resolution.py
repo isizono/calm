@@ -43,7 +43,7 @@ def resolve_conditions_with_conn(
     そのポインタを失うため、update_goal で扱わせる）とき。束縛先が ask なら、
     ask_service.settle_by_record_with_conn でその ask を振り分け済みまで進める（open なら
     回答者を session_id として answered にし、decision の記録なら promoted・log なら
-    dismissed にする）。通知の書き込みは commit 後に呼び出し側が行うので、通知が要る
+    dismissed にする。同じ ask に束縛されたほかの goal の条件も一緒に閉じる）。通知の書き込みは commit 後に呼び出し側が行うので、通知が要る
     ask の id を notify_asks に積む。
 
     Returns: [{"id_raw": 条件id, "goal_handle": str}, ...]
@@ -75,14 +75,8 @@ def resolve_conditions_with_conn(
                 f"resolves: condition {cond_id} is bound to {row['bound_type']} {row['bound_id']}; "
                 "rebinding would lose it, so close it with update_goal (set + note) instead"
             )
-        if row["bound_type"] == "ask":
-            settled = ask_service.settle_by_record_with_conn(
-                conn, row["bound_id"], record_type, record_id, session_id=session_id
-            )
-            if "error" in settled:
-                raise ValueError(f"resolves: {settled['error']['message']}")
-            if settled["_notify_wanted"]:
-                notify_asks.append(row["bound_id"])
+        # 先にこの条件の束縛を記録へ向ける。そのあと ask を振り分けると、同じ ask に束縛された
+        # ほかの goal の条件だけが ask_service.close_ask_conditions_with_conn で閉じる
         cursor = conn.execute(
             """
             UPDATE goal_conditions
@@ -96,6 +90,14 @@ def resolve_conditions_with_conn(
         )
         if cursor.rowcount != 1:
             raise ValueError(f"resolves: condition {cond_id} is no longer open")
+        if row["bound_type"] == "ask":
+            settled = ask_service.settle_by_record_with_conn(
+                conn, row["bound_id"], record_type, record_id, session_id=session_id
+            )
+            if "error" in settled:
+                raise ValueError(f"resolves: {settled['error']['message']}")
+            if settled["_notify_wanted"]:
+                notify_asks.append(row["bound_id"])
         resolved.append({"id_raw": cond_id, "goal_handle": row["handle"]})
     return resolved
 

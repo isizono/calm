@@ -24,6 +24,8 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - **残タスクが無く、そのaskがまだ必要なら**: それを待つactivityをその場で起こして（[activity-start](../activity-start/SKILL.md)）付け替える
    - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
 
+   askを閉じると、そのaskに結んだgoalの人の条件も同じ書き込みで閉じる（triageは `satisfied`、withdrawは `add_ask` が足した条件を `waived`。`condition_ids` で結んだ既存の条件は束縛だけが外れてopenに残るので、まだ待つのか `update_goal` で決める）。条件を手で閉じ直さない
+
    付け替え・取り下げをせずに完了させると、askは完了済みのactivityにぶら下がったまま、後から作業を引き継ぐ者に届かない
 4. `label` に応じて完了させる
    - `undefined`（goal無し）: `update_activity(status="completed", closed_by="user", closed_reason=...)`。事後にgoalを促すことはしない。ただし、ユーザーがその場で「何をもって終わったか」を条件として言ったときだけ、`set_goal(activity_id, goal={"new": {...条件はstate="satisfied"か理由付きwaivedで作成...}})` で全条件を終端にして作り、続けて `judge_goal` で判定する（`update_activity` は呼ばない。activityの完了はjudge_goal側で行われる）
