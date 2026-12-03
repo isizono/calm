@@ -3083,7 +3083,8 @@ def write_feedback_entry(
             同じセッションで同じエントリは5ターンに1回まで。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
             (all は0〜3要素、dictまたはJSON文字列)。timingごとのfield予約名は
-            get_feedback_entriesで既存エントリを見て確認すること
+            get_feedback_entriesで既存エントリを見て確認すること。pre_tool・tool_failでは
+            "$cwd"(作業ディレクトリ)と"$repo"(先頭のcd先かcwdのorigin。owner/name)も使える
         read_mark: update/delete/復活のときは対象エントリの最新read_mark必須
 
     Returns:
