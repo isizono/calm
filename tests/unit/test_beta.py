@@ -36,6 +36,7 @@ def test_empty_value_turns_nothing_on(monkeypatch):
 def test_setup_doc_feature_table_matches_registry():
     """docs/setup.md の「ベータ機能」表の機能名は BETA_FEATURES と一致する。"""
     text = (_ROOT / "docs" / "setup.md").read_text(encoding="utf-8")
+    assert "### ベータ機能" in text, "docs/setup.md に「### ベータ機能」の見出しが無い"
     section = text.split("### ベータ機能", 1)[1].split("\n#", 1)[0]
     in_table = set(re.findall(r"^\| `([a-z][a-z0-9-]*)` \|", section, re.MULTILINE))
     assert in_table == set(beta.BETA_FEATURES)

@@ -63,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"スナップショット: {snapshot}")
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # 一覧を出してから書き込みの鍵を取るまでに状態が変わりうるので、鍵を取ってから数え直す
+            expected = sum(g["open_conditions"] for g in find_closed_goal_leftovers_with_conn(conn))
             waived = waive_closed_goal_leftovers_with_conn(conn)
         except Exception:
             conn.rollback()
@@ -72,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         conn.close()
 
+    if expected != total:
+        print(f"注意: 一覧を出したあとに状態が変わった（一覧 {total}件、書き込み時 {expected}件）", file=sys.stderr)
     print(f"{waived}件をwaivedにした（差し戻せばopenに戻る）。残り{remaining}件")
     return 0
 
