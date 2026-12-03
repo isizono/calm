@@ -19,7 +19,10 @@ description: セッション終了前にtranscriptを解析し、トピック・
 
 **アクション:**
 - セッション中に使ったトピックの `get_decisions(entity_type="topic", entity_id=...)` と `get_logs(entity_type="topic", entity_id=...)` を実行し、直近の決定事項・ログを取得
-- `get_activities(status="active")` で未完了アクティビティを取得（pending + in_progress）
+- 未完了アクティビティを `get_activities(status="in_progress", limit=20)` と `get_activities(status="pending", limit=20)` に分けて取得する（`limit` の既定は5件なので必ず明示する）。statusごとに次のように続きを取る
+  - 応答に `truncated` が無く、返った `activities` の件数が `total_count`（該当statusの全件数）より少ないときだけ、`limit` を上げて呼び直す
+  - `truncated` が付いていたら、字数の予算で古い側が切られている。`limit` を上げても件数は増えないので、返った中で最も古い `updated_at` を `until` に渡して同じstatusで呼び直し、古い側の続きを取る（境目の1件は重なるのでIDで除く）。`truncated` が付かなくなるか、最も古い `updated_at` が前回と変わらなくなったら止める
+  - 件数が多ければ、このセッションで扱った `domain:` タグを `tags` に渡して絞ってよい
 - 取得した既存データとtranscriptを照合し、まだ記録されていない議論・決定・成果物・アクティビティの範囲を特定する
 
 **重複防止の判定基準:**
@@ -67,7 +70,7 @@ transcriptを解析し、議論されたテーマを特定する。
 - `related` で関連するアクティビティやトピックとリレーションを張る
 - 保存した material ID は決定事項・ログの記録で参照する
 
-#### 決定事項・ログの記録 (add_decision / add_log)
+#### 決定事項・ログの記録 (add_decisions / add_logs)
 
 合意が成立した内容（decision）と、議論の経緯（log）を記録する。
 
@@ -91,8 +94,8 @@ transcriptを解析し、議論されたテーマを特定する。
 - 議論の経緯がlogとして残せているか？
 
 **アクション:**
-- 未記録の決定事項があれば `add_decision` で記録
-- 議論の経緯があれば `add_log` で記録
+- 未記録の決定事項があれば `add_decisions(items=[...])` で記録（1回で最大10件。各要素に `topic_id`・`decision`・`reason`・`title` を渡す）
+- 議論の経緯があれば `add_logs(items=[...])` で記録（1回で最大10件。各要素に `topic_id`・`content`・`title` を渡す）
 - log には保存した material ID を参照として含める（例: 「分析結果（material #NNN）を踏まえてA案を採用」）
 - `topic_id` は関連するトピックを指定
 - `tags` で内容を表すタグを付ける（省略時はtopicのタグを継承）
@@ -113,7 +116,7 @@ docstringを正とする）。
 `add_decisions` はこの節をパースして `precedent` としてレスポンスにechoする。書いたつもりの
 節がechoに現れなければ書式ゆれの可能性がある（`precedent_warnings` を確認する）。
 
-#### 未決定の論点を記録 (add_decision)
+#### 未決定の論点を記録 (add_decisions)
 
 議論が途中で終わった論点・アイデア・検討事項を記録する。**決定していなくても記録する**。
 
@@ -130,7 +133,7 @@ docstringを正とする）。
 - 出てきたアイデアが記録されずに消えていないか？
 
 **アクション:**
-- `add_decision` で記録（決定事項と同じテーブルで管理）
+- `add_decisions(items=[...])` で記録（決定事項と同じテーブルで管理）
 - **プレフィックスをつける**: `[議論中]`（`[未完]` はアクティビティのタイトル用で、decisionには付けない）
 - `tags` で内容を表すタグを付ける
 - フォーマット例:
@@ -390,7 +393,7 @@ bgセッションを止める前、複数のorchの窓口を同時に閉じる�
 
 ## 注意
 
-- **未決定の論点は add_decision で記録する** - プレフィックス `[議論中]` をつけて区別（`[未完]` はアクティビティのタイトル用）
+- **未決定の論点は add_decisions で記録する** - プレフィックス `[議論中]` をつけて区別（`[未完]` はアクティビティのタイトル用）
 - 判断に迷う場合は、記録する方向で進める（後で修正可能）
 - **既に記録済みのものは重複して記録しない** - ステップ1で取得した既存データと照合すること
 - **現在進行中の作業がある場合は `add_activity` で登録し、`update_activity` で `in_progress` にする**
