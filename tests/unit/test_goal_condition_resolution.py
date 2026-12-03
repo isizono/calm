@@ -67,6 +67,14 @@ def _exec(sql: str, params: tuple = ()) -> None:
         conn.close()
 
 
+def _ask(ask_id: int):
+    conn = get_connection()
+    try:
+        return conn.execute("SELECT * FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    finally:
+        conn.close()
+
+
 def _log(content: str = "答え", **extra) -> dict:
     return add_logs([{"topic_id": _topic(), "content": content, **extra}])
 
@@ -128,22 +136,38 @@ class TestResolvesOnAddLogs:
         row = _cond(cond_id)
         assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", "activity", child)
 
-    def test_condition_bound_to_open_ask_answers_the_ask(self, temp_db):
+    def test_condition_bound_to_open_ask_answers_and_settles_the_ask(self, temp_db):
         act = _activity()
         ask_id = ak.add_ask("AとBどっち?", tags=["domain:test"], blocks=[act], notify=False)["id"]
         _, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
-        result = _log("Aで行くと言われた", resolves=[cond_id])
+        result = add_logs(
+            [{"topic_id": _topic(), "content": "Aで行くと言われた", "resolves": [cond_id]}],
+            caller_session_id="sess-resolve",
+        )
         assert result["errors"] == []
         log_id = result["created"][0]["log_id"]
-        conn = get_connection()
-        try:
-            ask = conn.execute("SELECT status, answer_body FROM asks WHERE id = ?", (ask_id,)).fetchone()
-        finally:
-            conn.close()
-        assert ask["status"] == "answered"
-        assert f"L#{log_id}" in ask["answer_body"]
+        ask = _ask(ask_id)
+        # 答えはログにあるので、振り分け待ちに残さず dismissed まで進む
+        assert (ask["status"], ask["triage"]) == ("dismissed", "dismiss")
+        assert ask["answered_session_id"] == "sess-resolve"
+        assert ask["triaged_session_id"] == "sess-resolve"
+        # 回答本文は記録の中身で読め、内部番号を書かない
+        assert "Aで行くと言われた" in ask["answer_body"]
+        assert f"L#{log_id}" not in ask["answer_body"]
         row = _cond(cond_id)
         assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "log", log_id)
+
+    def test_answered_untriaged_ask_is_settled_by_resolves(self, temp_db):
+        act = _activity()
+        ask_id = ak.add_ask("AとBどっち?", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        ak.answer_ask(ask_id, "Aで")
+        _, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        result = _log("Aで行くと言われた", resolves=[cond_id])
+        assert result["errors"] == []
+        ask = _ask(ask_id)
+        assert (ask["status"], ask["triage"]) == ("dismissed", "dismiss")
+        # 人が書いた回答本文は上書きしない
+        assert ask["answer_body"] == "Aで"
 
 
     def test_resolves_notifies_answered_ask_after_commit(self, temp_db, monkeypatch):
@@ -189,6 +213,20 @@ class TestResolvesOnAddDecisions:
             row = _cond(cid)
             assert row["state"] == "satisfied"
             assert (row["bound_type"], row["bound_id"]) == ("decision", created["decision_id"])
+
+    def test_decision_resolving_ask_condition_promotes_the_ask(self, temp_db):
+        act = _activity()
+        ask_id = ak.add_ask("AとBどっち?", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        _, (cond_id,) = _goal_with([{**HUMAN, "bound": {"type": "ask", "id": ask_id}}], activity_id=act)
+        result = add_decisions(
+            [{"topic_id": _topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond_id]}]
+        )
+        assert result["errors"] == []
+        decision_id = result["created"][0]["decision_id"]
+        ask = _ask(ask_id)
+        # 答えの decision がもうあるので、同じ内容の decision をもう1件作らせない
+        assert (ask["status"], ask["triage"], ask["promoted_decision_id"]) == ("promoted", "promote", decision_id)
+        assert ak.get_asks(status="answered")["asks"] == []
 
     def test_satisfied_condition_is_item_error_and_decision_not_created(self, temp_db):
         goal_id, (cond_id,) = _goal_with([HUMAN])

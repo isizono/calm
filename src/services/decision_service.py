@@ -118,8 +118,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               無いidを含むとitemエラー（decisionも作られない）。created要素に supersedes と、
               pinが移ったときは pins_transferred が付く
             - resolves (list[int], optional): このdecisionが答えになるgoal条件のid。同じitemの中で
-              state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がopenのaskなら
-              そのaskもansweredにする。条件が無い・openでない・activity/decision/log/materialに
+              state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がaskなら
+              そのaskを振り分け済み（promoted、promoted_decision_idにこのdecision）まで進める。条件が無い・openでない・activity/decision/log/materialに
               束縛済みのときはitemエラー（decisionも作られない）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
@@ -272,7 +272,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
                 # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
                 item_notify: list[int] = []
-                resolved = resolve_conditions_with_conn(conn, resolves, "decision", decision_id, item_notify)
+                resolved = resolve_conditions_with_conn(
+                    conn, resolves, "decision", decision_id, item_notify, session_id=caller_session_id
+                )
 
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")

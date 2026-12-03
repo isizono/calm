@@ -47,7 +47,8 @@ def test_log_resolves_human_wait_then_goal_can_be_judged(temp_db):
         status = conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()["status"]
     finally:
         conn.close()
-    assert status == "answered"
+    # 答えはログにあるので、askは振り分け待ちに残らない
+    assert status == "dismissed"
 
     judged = judge_goal(goal_id, "achieved")
     assert judged["verdict"] == "achieved"

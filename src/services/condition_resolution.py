@@ -11,8 +11,6 @@ from __future__ import annotations
 import sqlite3
 from typing import Literal
 
-from src.services.internal_id_patterns import FULLWORD_TO_CODE
-
 VALID_CHECKED_BY = ("claude", "human")
 
 
@@ -35,15 +33,18 @@ def resolve_conditions_with_conn(
     record_type: Literal["log", "decision"],
     record_id: int,
     notify_asks: list[int],
+    session_id: str | None = None,
 ) -> list[dict]:
     """open の条件を satisfied にし、束縛を（record_type, record_id）に向ける。
 
     呼び出し側の SAVEPOINT の中で呼ぶ前提で、エラーは ValueError を投げて
     呼び出し側に item ごと巻き戻させる。拒否するのは、条件が無い・open でない・
     goal が判定済み・束縛が activity/decision/log/material を指している（張り替えると
-    そのポインタを失うため、update_goal で扱わせる）とき。束縛先が open の ask なら、
-    既存の回答経路（answer_ask_with_conn）でその ask を answered にする。通知の
-    書き込みは commit 後に呼び出し側が行うので、通知が要る ask の id を notify_asks に積む。
+    そのポインタを失うため、update_goal で扱わせる）とき。束縛先が ask なら、
+    ask_service.settle_by_record_with_conn でその ask を振り分け済みまで進める（open なら
+    回答者を session_id として answered にし、decision の記録なら promoted・log なら
+    dismissed にする）。通知の書き込みは commit 後に呼び出し側が行うので、通知が要る
+    ask の id を notify_asks に積む。
 
     Returns: [{"id_raw": 条件id, "goal_handle": str}, ...]
     """
@@ -75,15 +76,13 @@ def resolve_conditions_with_conn(
                 "rebinding would lose it, so close it with update_goal (set + note) instead"
             )
         if row["bound_type"] == "ask":
-            ask = conn.execute("SELECT status FROM asks WHERE id = ?", (row["bound_id"],)).fetchone()
-            if ask is not None and ask["status"] == "open":
-                answer = ask_service.answer_ask_with_conn(
-                    conn, row["bound_id"], f"{FULLWORD_TO_CODE[record_type]}#{record_id} に記録"
-                )
-                if "error" in answer:
-                    raise ValueError(f"resolves: {answer['error']['message']}")
-                if answer.get("_notify_wanted"):
-                    notify_asks.append(row["bound_id"])
+            settled = ask_service.settle_by_record_with_conn(
+                conn, row["bound_id"], record_type, record_id, session_id=session_id
+            )
+            if "error" in settled:
+                raise ValueError(f"resolves: {settled['error']['message']}")
+            if settled["_notify_wanted"]:
+                notify_asks.append(row["bound_id"])
         cursor = conn.execute(
             """
             UPDATE goal_conditions

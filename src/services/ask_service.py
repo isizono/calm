@@ -808,6 +808,66 @@ def answer_ask(ask_id: int, answer_body: str, session_id: str | None = None) -> 
         conn.close()
 
 
+def settle_by_record_with_conn(
+    conn: sqlite3.Connection,
+    ask_id: int,
+    record_type: str,
+    record_id: int,
+    session_id: str | None = None,
+) -> dict:
+    """答えを書いた記録（add_decisions / add_logs の resolves）で、ask を振り分け済みまで進める。
+
+    呼び出し側のトランザクションの中で使う。open なら answered にしてから、answered で
+    未振り分けなら、decision の記録は promoted（promoted_decision_id にその decision）、
+    log の記録は dismissed（理由に答えの記録）にする。答えはもう記録にあるので、
+    振り分け待ちに残して同じ内容の decision をもう1件作らせないため。回答本文と理由は
+    記録の題で書き、内部番号は書かない。
+
+    Returns:
+        {"answered": bool, "_notify_wanted": bool}（answered は open から回答したか）
+        または {"error": ...}
+    """
+    row = conn.execute("SELECT status, triage FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    if row is None:
+        return {"answered": False, "_notify_wanted": False}
+    table, title_sql = ("decisions", "COALESCE(title, decision)") if record_type == "decision" else ("discussion_logs", "COALESCE(title, content)")
+    title_row = conn.execute(f"SELECT {title_sql} AS t FROM {table} WHERE id = ?", (record_id,)).fetchone()
+    title = " ".join(((title_row["t"] if title_row else "") or "").split())[:60]
+    label = "決定" if record_type == "decision" else "ログ"
+    answered = False
+    notify_wanted = False
+    if row["status"] == "open":
+        result = answer_ask_with_conn(conn, ask_id, f"答えは{label}「{title}」に記録した", session_id=session_id)
+        if "error" in result:
+            return result
+        answered = True
+        notify_wanted = bool(result.get("_notify_wanted"))
+    elif row["status"] != "answered" or row["triage"] is not None:
+        return {"answered": False, "_notify_wanted": False}
+
+    if record_type == "decision":
+        conn.execute(
+            """
+            UPDATE asks
+            SET status = 'promoted', triage = 'promote', triaged_at = CURRENT_TIMESTAMP,
+                triaged_session_id = ?, promoted_decision_id = ?
+            WHERE id = ? AND status = 'answered' AND triage IS NULL
+            """,
+            (session_id, record_id, ask_id),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE asks
+            SET status = 'dismissed', triage = 'dismiss', triaged_at = CURRENT_TIMESTAMP,
+                triaged_session_id = ?, triage_reason = ?
+            WHERE id = ? AND status = 'answered' AND triage IS NULL
+            """,
+            (session_id, f"答えは{label}「{title}」に記録済み（resolvesで閉じた）", ask_id),
+        )
+    return {"answered": answered, "_notify_wanted": notify_wanted}
+
+
 # ========================================
 # triage_ask
 # ========================================

@@ -358,7 +358,7 @@ def add_logs(items: list[dict]) -> dict:
         - title (str, optional): 省略時はcontentの先頭行
         - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
-          satisfied・bound=このログにする（束縛先のopen askはansweredに）。openでない・
+          satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
           activity/decision等に束縛済みならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
