@@ -145,7 +145,7 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
     （書式は本スキル同梱の `references/precedent-format.md`）付きの新 decision で `supersede` し直すことを検討する。
     retract は却下理由・射程の情報を残さないため、頻出参照の decision ほど supersede の価値が高い
   - 新しい合意に覆されているのに印の無い decision は、retract せず置き換えの印を張る（[decision-record](../decision-record/SKILL.md) の「置き換えの印」節。戻せるので🟢自律）
-- material → `update_material` で上書き
+- material → `update_material` で上書き（content を上書きする前に旧版を退避する。手順は下の「6. material の保存と tag pin」の3と同じ）
 - topic/activity → retract非対応のため「直す」: status調整・合流・relation張り・新規作成
 
 #### アクティビティのメンテ
@@ -190,7 +190,10 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
 
 1. 整理単位の代表tagを1つ選ぶ（例: 対象topicのdomainタグ、`recompose-context`, `anchor`, `reconciliation` などその整理単位を表すtag）
 2. 既存material（同じtag + 対象エンティティへのrelation を持つ）を探す
-3. **既存あり**: 上書き前のcontentを `add_logs` で退避してから（履歴保全、バージョニング機構の代わり）、`update_material` でcontent/title/tags/sourceを上書き
+3. **既存あり**: 上書きの前に旧版を退避してから、`update_material` でcontent/title/tags/sourceを上書きする。資材の版の履歴がサーバーに無いあいだの当座の手当てで、形は [sync-memory](../sync-memory/SKILL.md) の「資材の保存」と同じにそろえる（後で版の履歴へまとめて移せるように）
+    1. `get_material` で今の全文を取る
+    2. `add_logs` で1件のログにする。title は `資材の旧版: <資材のtitle>`、content は取った全文を要約せずそのまま、tags は素タグ `material-prior-version` と資材の `domain:` タグ、topic_id は資材がつながっているtopic（無ければ整理対象のtopic）
+    3. `add_relation(source_type="log", source_id=<退避したログ>, targets=[{"type": "material", "ids": [<資材>]}])` で資材と結ぶ
 4. **既存なし**: `add_material` で新規生成
     - タイトル: `recompose: {対象エンティティのtitle}（YYYY-MM-DD）`
     - tags: 代表tag + `recompose-context` を含める
