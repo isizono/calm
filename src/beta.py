@@ -26,6 +26,10 @@ BETA_FEATURES: dict[str, str] = {
         "記録役（別セッションの記録専任プロセス）を scripts/recorder.py start で付けられるようにする。"
         "長い作業の引き継ぎのときだけ使う"
     ),
+    "panes": (
+        "子セッション・相談役を scripts/spawn_pane.py で tmux のペインに対話セッションとして起こせるようにする。"
+        "無効なら子は bg の単発で振る"
+    ),
 }
 
 

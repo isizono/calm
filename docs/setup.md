@@ -66,3 +66,4 @@ SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加�
 | 機能名 | 中身 |
 |---|---|
 | `recorder` | 記録役（別セッションで記録だけをする補助）を `scripts/recorder.py start` で付けられるようにする。記録は話しているセッションがその場で書くのが本筋で、記録役は長い作業を引き継ぐときだけ明示的に付ける。自動では付かない |
+| `panes` | 子セッション・相談役を `scripts/spawn_pane.py` で tmux の新しいウィンドウに対話セッションとして起こせるようにする（窓口が tmux の中で動いているときだけ）。ペインの子は報告のあとも残り、続きを頼める。無効なら子は bg（`claude --bg`）の単発で振り、報告したら終わる |
