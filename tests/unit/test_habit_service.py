@@ -911,3 +911,78 @@ class TestAlwaysPromotionGate:
 
         assert "error" not in result
         assert result["content"] == "あ" * 95
+
+
+class TestArchivedAlwaysHabit:
+    """status='archived'にしたalways habitは配信にも、alwaysプールの合計にも入らない"""
+
+    def test_archived_always_habit_is_not_delivered(self, temp_db):
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            kept = _make_always(conn, "配り続ける振る舞い")
+            archived = _make_always(conn, "アーカイブした振る舞い")
+        finally:
+            conn.close()
+
+        result = update_habit(archived, status="archived")
+        assert "error" not in result
+
+        conn = get_connection()
+        try:
+            contents = get_active_habit_contents_with_conn(conn)
+        finally:
+            conn.close()
+        assert "配り続ける振る舞い" in contents
+        assert "アーカイブした振る舞い" not in contents
+        assert kept != archived
+
+    def test_archived_always_habit_does_not_count_toward_pool(self, temp_db):
+        """archivedのalways habitが定員を超えていても、昇格の邪魔をしない"""
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            big_id = _make_always(conn, "あ" * (ALWAYS_POOL_CAPACITY + 100))
+            conn.execute("UPDATE habits SET status = 'archived' WHERE id = ?", (big_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        habit_id = add_habit("あ" * 50)["habit_id"]
+
+        result = update_habit(habit_id, trigger_mode="always")
+
+        assert "error" not in result
+        assert result["trigger_mode"] == "always"
+
+    def test_unarchiving_always_habit_is_checked_against_pool(self, temp_db):
+        """archivedのalways habitを戻すと合計に入るので、定員を超えるなら拒否する"""
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            _make_always(conn, "あ" * (ALWAYS_POOL_CAPACITY - 30))
+            archived_id = _make_always(conn, "い" * 50)
+            conn.execute("UPDATE habits SET status = 'archived' WHERE id = ?", (archived_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = update_habit(archived_id, status="active")
+
+        assert "error" in result
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert get_habits(habit_id=archived_id)["habits"][0]["status"] == "archived"
+
+    def test_archiving_is_allowed_even_when_pool_over_capacity(self, temp_db):
+        """archivedにするのは合計を減らすだけなので、超過中でも通る"""
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            big_id = _make_always(conn, "あ" * (ALWAYS_POOL_CAPACITY + 100))
+        finally:
+            conn.close()
+
+        result = update_habit(big_id, status="archived")
+
+        assert "error" not in result
+        assert result["status"] == "archived"

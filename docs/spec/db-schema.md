@@ -228,6 +228,8 @@ erDiagram
 - タグ・リレーション・検索インデックス・embedding のいずれにも接続しない。事実上「設定/ポリシー」として独立
 - 0058 で description / trigger_mode / importance_score / last_recalled_at を追加し、SessionStart全件全文注入からalways/intelligently分割注入に変更
 - 0059 で status を追加し、intelligently層マニフェストのソートに importance_score（昇順、1が最優先）を使うよう変更
+- 無効の印は `active` と `status` の2列ある。どちらを正にするかは未決のため、配信（always全文・
+  intelligentlyマニフェスト）とアプリ層のalwaysプール合計は、`active=1` かつ `status='active'` だけを数える
 - 0060 で、0058時点の既定値1.0が新しい意味づけ（1=critical）と衝突しないよう
   trigger_mode='intelligently'かつimportance_score=1.0（未設定）のhabitを3（default）に
   補正したうえで、importance_scoreにCHECK(IN (1, 2, 3))を追加（テーブル再構築）
@@ -237,7 +239,8 @@ erDiagram
 - 0065 で、`trigger_mode='always'` かつ `active=1` な habit の content 合計文字数が
   2000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否するDBトリガー
   （ラチェット型天井、縮む変更は天井超過中でも常に許可）を追加。アプリ層
-  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険
+  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険。
+  このトリガーは `status` を見ないので、archived の always habit も天井の合計に入る（DB側が厳しい向きのずれ）
 
 関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）
 

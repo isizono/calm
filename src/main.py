@@ -1924,12 +1924,12 @@ def update_habit(
     のいずれか。'intelligently'から
     'always'への昇格には検査を課す: contentが100字未満であること、かつ昇格後の
     alwaysプール合計文字数が昇格前の合計以下または定員（既定1,500字）以下の
-    いずれかを満たすこと。違反時はVALIDATION_ERRORで拒否し、content圧縮または
-    既存always振る舞いの降格を提案するメッセージを返す。降格・無効化は無条件で
+    いずれかを満たすこと。違反時はVALIDATION_ERROR（content圧縮か既存alwaysの降格を
+    案内）。降格・無効化は無条件で
     許可される。descriptionはintelligentlyのマニフェスト表示に使う要旨（100文字以内）。
     importance_scoreは1(critical)/2(important)/3(default)のいずれかでマニフェスト
     表示順に使われる。statusは'active'/'archived'のいずれかで、'archived'は
-    マニフェストから除外される"""
+    マニフェストからも常時配信からも外れる"""
     return habit_service.update_habit(
         habit_id,
         content=content,
