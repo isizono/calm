@@ -110,6 +110,10 @@ def register(
         # ttlの行は、閉じている間に同じ会話識別子の新しい世代が立っていれば
         # そちらを生かし、この行は閉じたままにする。
         revive = ended_reason in _REVIVABLE_REASONS
+        if revive and cli_session_id is None and existing is not None and existing["cli_session_id"] is not None:
+            # 今回は会話識別子を解決できなかった(stale)。戻す行の識別子は既知の値の
+            # ままにし、下の「新しい世代が生きているか」もその値で見る
+            cli_session_id = existing["cli_session_id"]
         if revive and ended_reason == "ttl" and cli_session_id is not None:
             newer_live = conn.execute(
                 "SELECT 1 FROM sessions WHERE cli_session_id = ? AND harness IS ? "
