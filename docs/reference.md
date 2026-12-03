@@ -21,7 +21,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | タグ | `search_tags`, `update_tag`, `analyze_tags`, `demote_tag_notes` | タグの検索、notes・エイリアス・退役状態等の更新、タグ共起分析、notesの指定セクションの資材への退避 |
 | ピン | `add_pin`, `remove_pin` | エンティティ間のpin（強調的な関連付け）の追加・削除 |
 | 取り消し | `retract` | 決定事項・ログ・資材の論理削除 |
-| 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/直近完了/裁定待ち/残件の内訳を一望取得 |
+| 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview`, `find_answers` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/直近完了/裁定待ち/残件の内訳を一望取得、ユーザーに質問する前に記録から答えを探す |
 | セッション | `get_sessions`, `set_session_alias` | 稼働中セッションの表示名→別名の対応表取得、自セッションの別名の付け替え |
 | シグナル・計測 | `report_signal`, `get_signals`, `update_signal`, `detect_reask_candidates`, `audit_workflow` | calm自身への故障報告・矛盾検出・聞き返し候補検出・詰まりの点検等の運用計測 |
 | Ask（人間への判断委譲） | `add_ask`, `get_asks`, `resolve_ask` | 離席中・セッション跨ぎの判断待ち問いの起票・取得・回答・振り分け・取り下げ・通知解除 |

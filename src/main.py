@@ -51,6 +51,7 @@ from src.services import (
     signal_service,
     timeline_service,
     topic_service,
+    wait_evidence_service,
     workflow_audit_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
@@ -85,7 +86,7 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 最初に取得する
 
-最初の応答を組み立てる前に、関連する記録を検索してください。入力が単純でも、ユーザーに意図を聞く前でも省略しません。これがCALMの最も重要な使い方です。
+最初の応答を組み立てる前に、関連する記録を検索してください。入力が単純でも、ユーザーに意図を聞く前でも省略しません。これがCALMの最も重要な使い方です。ユーザーに質問する前は、質問の文を`find_answers`に渡し、記録で答えが分からないか確かめてください。
 
 ## 作業はアクティビティで
 
@@ -2250,6 +2251,24 @@ def audit_workflow(
     return workflow_audit_service.audit_workflow(
         days=days, detectors=detectors, record=record, session_id=get_caller_session_id()
     )
+
+
+@mcp.tool()
+def find_answers(question: str) -> dict:
+    """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
+
+    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件返す。
+    語の一致で決定論的に引く（同義語をまとめ、ありふれた語と、待ちを言い直しただけの記録は除く）。
+    答えが分かれば聞かずに進める。
+
+    Returns:
+        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}
+    """
+    conn = get_connection()
+    try:
+        return wait_evidence_service.find_answers(conn, question)
+    finally:
+        conn.close()
 
 
 # ----------------------------
