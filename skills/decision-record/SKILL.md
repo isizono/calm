@@ -41,7 +41,7 @@ user-invocable: false
   - goalが未定義のとき: `set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": ..., "actor": "human", "note": ...}, ...]}})`。人の条件だけにせず、Claudeが自力で到達できる条件（`actor: "claude"`）も推せるなら一緒に書く
 - 議論の経緯（出た案と却下の理由）は `recording` skillでlogに残す
 - 決着したら、結論を合意として `add_decisions` で記録し、その item に `resolves: [<条件id>]` を付ける（同じ書き込みで条件が `satisfied` になる。下の「決定記録の直後にgoalの条件を満たす場合」）
-- 離席中・セッションをまたいでしか答えが出ないなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、この条件に束縛する
+- 離席中・セッションをまたいでしか答えが出ないなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、この条件をaskに結ぶ（`add_ask` の `condition_ids` にこの条件のidを渡す。渡さないと同じ問いの条件がもう1本足される）
 
 作業・話題が途中で終わった状態そのものの追跡は主にアクティビティ側の関心事であり、セッション終了時の一括記録（`sync-memory`）が `[未完]` を含めた整理を扱う。本スキルが扱うのは議論の論点であり、それはgoalの人の条件に置く。
 
@@ -79,7 +79,7 @@ user-invocable: false
 
 ## 決定記録の直後にgoalの条件を満たす場合
 
-記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。回答済みになったaskは振り分け待ちに残るので、続けて `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ内容の決定がもう1件できる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
+記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。そのaskは同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ内容の決定がもう1件できる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
 
 `update_goal` の応答の `goal.label` が `judge_ready`（全条件が終端し判定待ち）になったら、そのまま持ち越さずその場で判定する。`goal.open_questions` に未決があれば畳むか1ターン聞き、そのうえで `goal.terminal` の充足が1件以上あれば `judge_goal(goal_id, verdict="achieved", note=...)`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` を呼ぶ。人間の判断は待たず、判定したことの報告もしない。
 

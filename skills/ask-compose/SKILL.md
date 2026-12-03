@@ -140,11 +140,10 @@ context:
 - `blocks` に渡すactivityを決める。その条件を持つactivityに加え、同じgoalに紐づく兄弟activityのうち、そのactivityへのcheck_inでも回答待ち・振り分け待ちを出したいものを含める
 - 止めたいactivityが不要印（`label` が `not_needed`。常駐の活動など、終わりを持たないもの）なら、そのactivityを直接止めない。このaskの答えを待つ作業を [activity-start](../activity-start/SKILL.md) skillで別のactivityとして起こし、そちらを `blocks` に渡す
 
-`add_ask` の呼び出し後、`blocks` の先頭のactivityについて `get_goal(activity_id=...)` を読み、次のどれかで結ぶ:
+結び付けは `add_ask` が行う。`blocks` の作業が紐づく未判定のgoalごとに、問いを文にした人の条件（`actor="human"`、束縛先はこのask）を足して結ぶので、条件を手で足さない（足すと同じ待ちの条件が2本になる）。
 
-- 待ちに当たる人の条件がすでにある: `update_goal(goal_id, changes=[{"op": "edit", "id": <条件id>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}])`
-- goalはあるが、当たる条件が無い: `update_goal(goal_id, changes=[{"op": "add", "statement": <このaskで決まることを真偽の付く1文で>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}])`
-- goalが未定義: `set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [<上と同じ人の条件>, ...]}})`。Claudeが自力で到達できる条件も推せるなら一緒に書く
+- 待ちに当たる人の条件がすでにgoalにあるなら、`add_ask` の引数 `condition_ids` にその条件のidを渡す。新しい条件は足されず、その条件がこのaskに結ばれる
+- 応答に `goal_unlinked`（goalの無い作業）が出たら、その作業にgoalが無いので結べていない。応答の `goal_hint` を見て、`set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": <このaskで決まることを真偽の付く1文で>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}, ...]}})` でgoalを作る。Claudeが自力で到達できる条件も推せるなら一緒に書く
 
 ask を起票するのは、その場で聞けずユーザーが離席中・セッションをまたぐときに限る（発動契機のとおり）。その場で聞けるなら ask を起票せず、聞いて `decision-record` で決定として記録する。
 
@@ -157,12 +156,12 @@ Claude Codeでは、`add_ask`を呼んだ直後からCALMのhookが裏で回答�
 1. `get_asks(ids=[<番号>], status=null)`で回答を読む（statusを省略すると既定の"open"で絞り込まれ、回答済みのaskが返らない）
 2. 回答に沿って作業を続ける
 3. statusが`answered`なら、読んだら早めに処理済みにする。回答済み・未トリアージのまま残すと、check_inでの再配達や外部の作業再開の仕組みが同じaskで二重に動くことがある
-   - 答えを決定として残すなら、`add_decisions` で記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける（同じ書き込みで条件が `satisfied` になり、束縛がその決定に向く）。続けて `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。ここで `verdict="promote"` にすると、同じ内容の決定がもう1件できる
+   - 答えを決定として残すなら、`add_decisions` で記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける（同じ書き込みで条件が `satisfied` になり、束縛がその決定に向く）。`resolves` で答えたaskは、同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。`verdict="promote"` にはしない（同じ内容の決定がもう1件できる）
    - 決定として残さないなら、条件を `update_goal` の `{"op": "set", "id": <条件id>, "state": "satisfied", "note": <答えの要約>}` で閉じ、`resolve_ask(action="triage", verdict="dismiss")` にする
 
 その場で待つ必要が無いask（後で気づけば十分な優先度のもの）は`notify=False`で積む。hookは待たず、起こしもしない。積んだ後で待つのをやめたい場合は`resolve_ask(action="unsubscribe")`を呼ぶ（待機中のhookも止まる。ただし複数セッションから積まれた同じ問いのaskには使えない）。
 
-積んだaskが、その後の会話の途中で実質決着していると気づいたとき（ユーザーが別の場で同じ件に答えた、議論の中で結論が出た、など）は、その時点で答えを `add_decisions` で決定事項に記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける。未回答のaskは同じ書き込みで回答済みになるので、続けて `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。askを開いたまま残すと、完了したactivityにぶら下がって誰にも届かない待ちになる。
+積んだaskが、その後の会話の途中で実質決着していると気づいたとき（ユーザーが別の場で同じ件に答えた、議論の中で結論が出た、など）は、その時点で答えを `add_decisions` で決定事項に記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける。未回答のaskは同じ書き込みで回答済み・振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。askを開いたまま残すと、完了したactivityにぶら下がって誰にも届かない待ちになる。
 
 hookが待つのは最長で約24時間。それを過ぎた場合や、hookの無いハーネス（Codex等）では、SessionStart/UserPromptSubmit hookがこのセッションの登録したaskの解決状況を毎ターン確認して知らせる。
 

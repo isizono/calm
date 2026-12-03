@@ -20,7 +20,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 2. **終了条件（goal）の確認**: 手元に今のgoalブロックが無ければ `get_goal(activity_id=...)` で読み直し、`label` を見る（`get_goal`は`check_in`と違いactivityのstatusを変えない読み取り専用なので、statusを書き換えずに確認できる）。以下の `goal_id` は`get_goal`応答の `goal_id_raw` を指す
 3. **止めているaskの処理**: このactivityを止めている未決着のask（未回答、または回答済みで未triage）を取得する。`get_asks(blocking_activity_id=...)`（未回答）と `get_asks(blocking_activity_id=..., triage_pending_only=true)`（回答済み未triage）で読む。`update_activity(status="completed")` の応答に `pending_asks` が付いたときも同じ一覧である（付いていたら、完了後でも次の判断を行う。完了自体は止められない）。0件なら次へ進む。1件以上あれば、askを1件ずつ次のとおり判断する
    - **続きの残タスクがあるなら、そこへ付け替える（原則）**: 残タスクがすでに別のactivityとして存在するならそのactivityへ、無ければ [activity-start](../activity-start/SKILL.md) skillで先に起こしてから、`update_activity(activity_id, move_asks_to=<新activityのid>, move_ask_ids=[<askのid>])` で付け替える。完了と同じ呼び出しに `move_asks_to` を含めてもよい（`move_ask_ids` を省くと未決着askを全件付け替える）
-   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録し、itemに `resolves: [<そのaskに結んだ条件のid>]` を付けてから片付ける。askは `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ決定がもう1件できる）。askに結んだ条件が無い古いaskは、未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
+   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録し、itemに `resolves: [<そのaskに結んだ条件のid>]` を付けてから片付ける。askは同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ決定がもう1件できる）。askに結んだ条件が無い古いaskは、未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
    - **残タスクが無く、そのaskがまだ必要なら**: それを待つactivityをその場で起こして（[activity-start](../activity-start/SKILL.md)）付け替える
    - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
 
@@ -79,7 +79,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - 中断→再開→再中断を繰り返すと中断メモが積み重なり、descriptionが肥大化する（`update_activity`はdescription変更のたびにembeddingを再生成する）。過去の中断メモが複数溜まってきたら、直近以外を要約・削減することを検討する
 
 2. **ブロッカーが人間の判断の場合の紐づけ**
-   - 手順1で書いたブロッカーが人間の判断待ちなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、同skillの「askは必ずgoalの人の条件に結ぶ」節のとおり対象アクティビティのgoalの人の条件に結ぶ（goalが未定義なら作り、条件が無ければ足す。不要印のアクティビティは同節の扱いに従う）
+   - 手順1で書いたブロッカーが人間の判断待ちなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、同skillの「askは必ずgoalの人の条件に結ぶ」節のとおり対象アクティビティのgoalの人の条件に結ぶ（結び付けは `add_ask` が行う。既にある人の条件で待つならその条件を指定し、goalが無ければ作る。不要印のアクティビティは同節の扱いに従う）
    - openの条件がそのまま再開条件になるため、これ以外に再開条件を別立てで書く必要はない
 
 3. **statusの変更**
