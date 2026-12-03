@@ -29,7 +29,7 @@ user-invocable: false
 decisionの扱いは次の3つに分ける。
 
 - **retract**（記録が誤り・陳腐化している）: forgetの「撤回の権限」に従い、聞かずに実行して報告する（自分の歯止めを緩めるものだけ聞く）
-- **置き換えの印**（すでに記録にある新しい合意が古い合意を覆している）: AIが`add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")`で張る。`remove_relation`で外せるので聞かない
+- **置き換えの印**（すでに記録にある新しい合意が古い合意を覆している）: AIが張る。張り方はdecision-recordの「置き換えの印」節に従う（記録済みの決定どうしなので`add_relation`の supersedes で張る）。戻せるので聞かない
 - **改訂**（古い合意を別の結論で置き換えたいが、その結論はまだ合意されていない）: 新しい結論は合意の記録なので、ユーザーと合意してから記録する。ユーザーがいなければ、改訂提案をaudit materialに書き、続きのactivityのgoalに人の条件（`actor="human"`）として置く（置き方はdecision-recordの「未決論点」節）
 
 ## トリガー
@@ -336,7 +336,7 @@ Q5: その知識は経緯・調査結果そのものか?
 | material 更新 (anchor 対応表追加など) | 確証あれば自律 |
 | anchor 新規/更新 | recompose-context の anchor確定手順 |
 | decision retract | 自律 (forget の「撤回の権限」に従う) |
-| 置き換えの印 (すでに記録にある新しい合意が古い合意を覆している) | 自律 (`add_relation` の supersedes) |
+| 置き換えの印 (すでに記録にある新しい合意が古い合意を覆している) | 自律 (decision-record の「置き換えの印」) |
 | 新しい結論での decision の改訂 | ユーザーとの合意を経る (不在なら goal の人の条件に置く) |
 | block のフィードバックエントリの削除・弱化 | 人に聞く (自分の歯止めを緩めるため) |
 | `add_pin` / `remove_pin` | 自律 (`add_pin` で戻せる) |

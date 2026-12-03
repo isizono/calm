@@ -144,6 +144,7 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
   - 頻繁に参照される decision を無効化する場合は、単純な `retract` より定型節
     （書式は本スキル同梱の `references/precedent-format.md`）付きの新 decision で `supersede` し直すことを検討する。
     retract は却下理由・射程の情報を残さないため、頻出参照の decision ほど supersede の価値が高い
+  - 新しい合意に覆されているのに印の無い decision は、retract せず置き換えの印を張る（[decision-record](../decision-record/SKILL.md) の「置き換えの印」節。戻せるので🟢自律）
 - material → `update_material` で上書き
 - topic/activity → retract非対応のため「直す」: status調整・合流・relation張り・新規作成
 

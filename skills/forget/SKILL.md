@@ -16,13 +16,14 @@ user-invocable: false
 
 | # | 状況 | 発動タイミング |
 |---|---|---|
-| a | 新しいdecisionを記録した直後、過去のdecision/habit/tag-notesと矛盾すると気づいた | add_decisions直後 |
+| a | 新しいdecisionを記録した直後、過去のhabit/tag-notes/rulesと矛盾すると気づいた（過去のdecisionを覆したのなら撤回でなく置き換えの印。下の「発動しない状況」） | add_decisions直後 |
 | b | ユーザー発話に方針転換のニュアンス（「やっぱり」「もう要らない」「あれはナシで」「今のは撤回」等）が読み取れる | 発話直後 |
 | c | 作業・棚卸し中に古いhabits/rules/tag-notesと現状のズレに気づいた | 気づいた時点 |
 | d | 議論クローズ（/af前後）で整理すべき撤回対象が見えた | クローズ操作の前後 |
 
 ### 発動しない状況
 
+- 新しい合意が古いdecisionを覆した場合（retractせず、`decision-record` skillの「置き換えの印」で古いdecisionに印を張る。decisionと矛盾したhabit・tag-notes・rulesなどの撤回は本スキルの担当）
 - 新規の記憶・保存依頼（[remember](../remember/SKILL.md) skillの担当）
 - 議論中でまだ結論が出ていない論点（撤回ではなくgoalの人の条件に置く。`decision-record` skillの「未決論点」節の担当）
 - ユーザーが直前に「forgetはいい」等、発動を明示的に拒否した直後

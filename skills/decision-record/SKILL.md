@@ -87,11 +87,21 @@ user-invocable: false
 
 旧い置き方の `[議論中]` decisionが条件の束縛先になっているときだけは書き方が違う。結論の decision から問いの decision へ `add_relation(relation_type="supersedes")` で置き換えの関係を張るだけでよく、`update_goal` は呼ばない（したがって上記の判定待ちの確認も発生しない）。この置き換えが張られた時点で、束縛した条件は次の読み出しから済と読まれる。決着前に条件を `satisfied` に書き換えると、束縛先がまだ済でないため崩れとして扱われる。
 
+## 新しい合意が古い合意を覆したとき（置き換えの印）
+
+記録する決定が既存の決定を覆す（同じ問いに別の結論を出した、前の決定の前提を外した）と分かったら、その場で置き換えの印を張る。古い決定は書き換えず、retractもしない（いつ・なぜ方針が変わったかを後から辿れるように残す）。印が無いと、古い決定は生きた合意として判例や一覧に出続ける。印が張られれば、置き換え済みで置き換え先がどれかが読み手に分かる。
+
+- **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる
+- **記録した後に分かったとき**（応答の `related_decisions` や `existing_direction_decisions` を見て気づいた、など）: `add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")` で張る
+- 印を張るのに人の確認は要らない（`remove_relation` で外せる、戻せる変更なので）
+- 覆したのが古い決定の一部だけ、または新旧のどちらが今の合意か決めきれないときは印を張らない。その場で `report_signal(kind="contradiction")` を呼び、どちらが今の合意かをユーザーと確かめる（中身の問いであり、運用の承認ではない）
+- 古い決定が覆されたのではなく、最初から誤りだった・前提ごと無くなったのなら、置き換えではなく撤回である。[forget](../forget/SKILL.md) skillに従う
+
 ## 矛盾・重複への対処
 
-`add_decisions` のレスポンストップレベルには `related_decisions`（呼び出し全体で同 topic 内の類似 decision 上位3件）が付く。既存 decision と矛盾する、または同一内容の重複だと気づいたら、その場で `report_signal(kind="contradiction")` を呼んで報告する。retract や supersede の判断そのものは本スキルの対象外。
+`add_decisions` のレスポンストップレベルには `related_decisions`（呼び出し全体で同 topic 内の類似 decision 上位3件）が付く。既存 decision を覆すと分かったら上の「置き換えの印」に従う。同一内容の重複だと気づいたら、その場で `report_signal(kind="contradiction")` を呼んで報告する。
 
-`tags` に `layer:direction` を含めた場合はレスポンスに `existing_direction_decisions`（同 domain の有効な方向性 decision 全件）と `direction_note` も付く。既存の方向性判断と食い違う場合は、そのまま並存させるかの判断が必要になる。
+`tags` に `layer:direction` を含めた場合はレスポンスに `existing_direction_decisions`（同 domain の有効な方向性 decision 全件）と `direction_note` も付く。既存の方向性判断を覆す合意なら上の「置き換えの印」で古い方に印を張る。覆さずに並存させるなら、適用範囲の違いを reason の 適用条件:/適用外: 節に書く。
 
 ## recording との境界
 
