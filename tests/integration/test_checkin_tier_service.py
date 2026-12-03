@@ -2120,6 +2120,32 @@ class TestFailedCheckInRestoresMarks:
 
         assert self._row(activity_id) == before
 
+    def test_heartbeat_written_by_another_writer_meanwhile_is_kept(self, activity_id, monkeypatch):
+        # check_inの書いた後・失敗の前に、別の書き手（Stop hookの鼓動など）が生存印を
+        # 打ったら、check_in前の値で上書きせずそちらを残す
+        def heartbeat_then_boom(conn, aid):
+            other = get_connection()
+            try:
+                other.execute(
+                    "UPDATE activities SET last_heartbeat_at = '2099-01-01 00:00:00', "
+                    "last_heartbeat_session_id = 'sess-other' WHERE id = ?",
+                    (aid,),
+                )
+                other.commit()
+            finally:
+                other.close()
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", heartbeat_then_boom)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        row = self._row(activity_id)
+        assert row["status"] == "in_progress"
+        assert row["last_heartbeat_at"] == "2099-01-01 00:00:00"
+        assert row["last_heartbeat_session_id"] == "sess-other"
+
 
 class TestFailedFinalizeRestoresMarks:
     """組み立ての後の最終化（flavorの展開・全体予算）で例外が出ても、statusの遷移・

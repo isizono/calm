@@ -365,20 +365,23 @@ def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | No
     return dict(row) if row is not None else None
 
 
-def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: dict) -> None:
+def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: dict, after: dict) -> None:
     """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
 
     呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
     残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
-    前に読んだ値へ書き戻す。その間に別の書き込みでstatusがin_progress以外へ
-    変わっていれば、そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
+    前に読んだ値(before)へ書き戻す。戻すのは4列がcheck_inの書いた直後の値(after)の
+    ままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
+    そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
     """
+    if before == after:
+        return
     try:
         conn.execute(
-            """
+            f"""
             UPDATE activities
             SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
-            WHERE id = ? AND status = 'in_progress'
+            WHERE id = ? AND {" AND ".join(f"{c} IS ?" for c in _CHECKIN_MARK_COLUMNS)}
             """,
             (
                 before["status"],
@@ -386,6 +389,7 @@ def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: d
                 before["last_heartbeat_at"],
                 before["last_heartbeat_session_id"],
                 activity_id,
+                *(after[c] for c in _CHECKIN_MARK_COLUMNS),
             ),
         )
         conn.commit()
@@ -503,6 +507,7 @@ def collect_and_assemble(
         session_id = session_identity.get_caller_session_id()
     conn = get_connection()
     marks_before: dict | None = None
+    marks_after: dict | None = None
     registry_before: tuple[str, dict | None] | None = None
     try:
         static = _collect_static(conn, activity_id, session_id)
@@ -514,6 +519,7 @@ def collect_and_assemble(
         _transition_status(activity_id, activity)
         if activity["status"] == "in_progress":
             _touch_heartbeat(conn, activity_id, session_id)
+        marks_after = _read_checkin_marks(conn, activity_id)
 
         immediate_hints = _get_immediate_hints(conn, activity_id)
         pending_asks = get_pending_asks_with_conn(conn, activity_id)
@@ -601,8 +607,8 @@ def collect_and_assemble(
 
     except Exception as e:
         conn.rollback()
-        if marks_before is not None:
-            _restore_checkin_marks(conn, activity_id, marks_before)
+        if marks_before is not None and marks_after is not None:
+            _restore_checkin_marks(conn, activity_id, marks_before, marks_after)
         if registry_before is not None:
             _restore_session(activity_id, registry_before)
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
