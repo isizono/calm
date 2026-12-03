@@ -104,3 +104,40 @@ def test_update_material_rejects_dropping_domain_at_entry():
 
     assert result["error"]["code"] == "DOMAIN_TAG_REQUIRED"
     assert _tag_names("material_tags", "material_id", material_id) == {"domain:test"}
+
+
+@pytest.mark.parametrize("empty_tags", [[], ["  "]])
+def test_update_activity_empty_replacement_on_legacy_record_is_rejected(empty_tags):
+    """domain の無い古い記録への空の全置換は、入口の domain 検査を通っても下流の TAGS_REQUIRED で拒否される"""
+    from src.main import update_activity
+
+    # サービスを直接呼んで domain の無い古い記録を作る（入口の検査より前に作られた記録を模す）
+    activity_id = _svc_add_activity(
+        title="domainの無い古いact", description="説明", tags=["intent:discuss", "legacy"], check_in=False
+    )["activity_id"]
+
+    result = update_activity(activity_id, tags=empty_tags, title="題を変える")
+
+    assert result["error"]["code"] == "TAGS_REQUIRED"
+    assert _tag_names("activity_tags", "activity_id", activity_id) == {"intent:discuss", "legacy"}
+    assert _count("activities", "題を変える") == 0
+
+
+@pytest.mark.parametrize("empty_tags", [[], ["  "]])
+def test_update_material_empty_replacement_on_legacy_record_is_rejected(empty_tags):
+    """domain の無い古い資材への空の全置換も、下流の TAGS_REQUIRED で拒否され、タグも本文も変わらない"""
+    from src.main import update_material
+
+    material_id = _svc_add_material(
+        title="domainの無い古いmat", content="本文", tags=["legacy"], source="test"
+    )["material_id"]
+
+    result = update_material(material_id, tags=empty_tags, content="書き換え")
+
+    assert result["error"]["code"] == "TAGS_REQUIRED"
+    assert _tag_names("material_tags", "material_id", material_id) == {"legacy"}
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT content FROM materials WHERE id = ?", (material_id,)).fetchone()[0] == "本文"
+    finally:
+        conn.close()

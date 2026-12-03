@@ -114,6 +114,7 @@ def require_domain_tag(
     replacing=(entity_type, id) はタグの全置換を表す。置換前の記録にも domain が無ければ、
     domain の無い置換を通す（domain を持つ記録から domain を外す置換だけを拒否する）。
     domain を持たない古い記録の、domain と関係の無いタグの付け替えを止めないため。
+    空の全置換（tags=[] など）はここでは止めず、各サービスのタグ検証（TAGS_REQUIRED）が拒否する。
     """
     for tag_str in tags or []:
         namespace, name = parse_tag(tag_str.strip())
