@@ -142,7 +142,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | --- | --- | --- |
 | `stale_in_progress` | 最終更新とheartbeatの新しい方が`days`日より古い、in_progressのアクティビティ | 同じ`days`の記録 |
 | `closed_goal_leftover` | 判定済み（`closed=1`）のgoalに残ったopenの条件。`judge_goal`は判定時に残りをwaivedにするので、出るのは判定で見送るようになる前の旧データ（保守スクリプト`scripts/waive_closed_goal_leftovers.py`の`--apply`で一度だけ片付ける。書き換える前にmanualのスナップショットを取る）。判定時に見送らない古い版のサーバーが同じDBに書いている間は、新しく判定したgoalでも出続ける | 直近の記録 |
-| `human_wait_age` | openのaskと、未判定goalの人担当のopen条件（紐づく作業が無いgoalも含む。閉じていないaskに束縛された条件は、同じ待ちをaskの行で数えるので除く）。待ち始めの古い順 | 直近の記録 |
+| `human_wait_age` | 未判定goalの人担当のopen条件（紐づく作業が無いgoalも含む）と、その条件に束縛されていないopenのask（条件に束縛されたaskは条件の行で数える）。待ち始めの古い順 | 直近の記録 |
 | `auto_ask_noise` | 期間内に作られた自動ask（`stop-escalation`タグ）。割合と取り下げ率は`why`に書く | 同じ`days`の記録 |
 | `tool_misuse` | 期間内に発生があった、dismissed以外のツール引数エラー。findingはツールごとに1件。既知の別名でも前回の記録でもない引数名は、`type="arg_alias_candidate"`の実例と`why`に出す | 直近の記録との累計の差 |
 | `handback_friction` | 内部IDガードが`SubagentHandback`を止めた回数 | 同じ`days`の記録 |
@@ -194,10 +194,10 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
 - `stalled`: in_progressのまま、heartbeatが生きておらず12時間以上触られていないもの。止まっている時間（`hours_idle`）と、最後に触ったセッションが終わったか（`session_ended`、不明はnull）つきで新しく止まった順に返す。止まった作業はここで拾い直す。
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
-- `awaiting_human`: openのaskを`items`に返す。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件の更新日時から）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。閉じていない（openか回答済み未トリアージの）askに束縛された条件も、同じ待ちを`items`・`triage_pending_items`のaskで出すのでどちらにも出さない（同じ待ちを二度数えない）。
+- `awaiting_human`: 人待ちの正本はgoalの人の条件なので、openのaskのうち人待ちの条件に束縛されていないもの（メタask・goalの無い作業のask）だけを`items`に返す。条件に束縛されたaskの待ちは、条件として下の`goal_human_*`に出し、項目に答えるためのaskのid（`ask.id_raw`）を添える。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件の更新日時から）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。同じ待ちを`items`のaskと二度数えない（上のとおり、条件に束縛されたaskは`items`に出さない）。
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
 
-`working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らないopen ask全体の件数なので`count`と一致しないことがある。
+`working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らない、条件に束縛されていないopen askの件数なので`count`と一致しないことがある。
 
 ### 2.37 export_bundle / import_bundle
 
@@ -247,7 +247,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 待ちの報告は除く: 項目の文の語の8割以上（最低3語）を含み、かつ待ちを表す語（待ち・未確認・未検証・残り・まだ など）を含む記録
 - 並び: 合った語の珍しさ（IDF）の合計の大きい順、同点は新しい順。`matched`は項目側の言い方で、項目の文の語を先に並べる
 - 判定済みgoalの条件と、open以外のaskには付けない。hookが使う`get_asks_with_conn`は計算しない
-- 定期の突き合わせ（`scan_open_waits`）は、閉じていないaskに束縛された条件をaskの側で数え、条件としては並べない
+- 定期の突き合わせ（`scan_open_waits`）は、人待ちの条件に束縛されたaskを条件の側で数え、askとしては並べない
 - 印だけの人待ちの活動: statusがpendingかin_progressで、題名の頭が`[未合意]`・`[確認]`・`[承認待ち]`などか、説明に「未合意」「承認待ち」「返事待ち」「聞いたが未回答」「ブロッカー: ユーザー」などがあり（実データではpendingで作られていた）、かつその待ちがaskにもgoalの人の条件にも記録されていないもの（openのaskが止めている・その活動の未判定goalに人担当のopen条件がある・未判定goalの人担当のopen条件がその活動に束縛されている、のどれも無い）。記録されていれば、そのaskか条件の側で突き合わせ、活動では数えない（待ちの源を二重にしない）。印は条件に移し終えるまでの経過措置で、check_inは`control.unrecorded_wait`で条件にするよう案内する。待ち始めは作成時刻（最終更新はcheck_inのたびに今へ進むため使わない）。語は題名と説明の先頭600字から取る
 - 捨てる語・ありふれた語には件数の下限（50件・20件）がある。記録が少ないうちに、どの語も捨てられて照合が働かなくなるのを防ぐ
 

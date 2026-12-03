@@ -401,8 +401,9 @@ def _format_ask_item(ask: dict, now: datetime) -> dict:
 
 def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now: datetime) -> dict:
     """担い手がhumanでopenのgoal条件を、条件1件につき1行で列挙する。判定済み
-    goalの条件は数えない。閉じていない（openか振り分け待ちの）askに束縛された条件も、
-    同じ待ちをitems・triage_pending_itemsのaskの側で出すので数えない。
+    goalの条件は数えない。人待ちの正本はこの条件で、条件に束縛されたopenのaskは
+    itemsに出さない（_collect_awaiting_human）。条件がaskに束縛されていれば、答えるための
+    askのidをaskに添える。
 
     goalには複数activityが属しうるため、条件単位に集約する。未完了
     （completed・shelved以外）のactivityが1件でもあればwaiting、属するactivityが
@@ -416,7 +417,8 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
     finished = {"completed", "shelved"}
     rows = conn.execute(
         """
-        SELECT gc.id AS cond_id, gc.statement, gc.updated_at, g.handle AS goal_handle,
+        SELECT gc.id AS cond_id, gc.statement, gc.updated_at, gc.bound_type, gc.bound_id,
+               g.handle AS goal_handle,
                a.id AS act_id, a.title, a.status
         FROM goal_conditions gc
         JOIN goals g ON g.id = gc.goal_id
@@ -447,6 +449,10 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
             "days_open": _days_since(r["updated_at"], now),
             "activity": activity,
         }
+        if r["bound_type"] == "ask":
+            ask_ref = {"id": r["bound_id"]}
+            strip_entity_id_inplace(ask_ref)
+            item["ask"] = ask_ref
         if r["cond_id"] in later:
             item["later_records"] = later[r["cond_id"]]
         strip_entity_id_inplace(item)
@@ -461,7 +467,8 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
 def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     """awaiting_human節（人間の裁定待ちで止まっているもの）を集計する。
 
-    抽出条件はstatus='open'。status='answered' AND triage IS NULL
+    itemsの抽出条件はstatus='open'で、人待ちとして数えるgoalの人の条件に束縛されていないもの
+    （束縛されたaskの待ちは、条件としてgoal_human_waiting/staleに出す）。status='answered' AND triage IS NULL
     （トリアージ未了）はtriage_pending_countとして件数を返すのに加え、
     triage_pending_itemsとしてタイトル（question）付きの一覧も返す
     （件数だけでは何を捌くべきか分からず、人間が既に答えた内容を思い出す
@@ -475,7 +482,9 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     kindフィールドは"ask"/"meta"の固定enumとして型付けしない（将来"decision"
     が増える設計変更を型定義の変更なしに受け入れるため）。
     """
-    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open")
+    # 人待ちの正本はgoalの人の条件。条件に束縛されたopenのaskはgoal_human_waiting/staleの側で
+    # 出すので、itemsには条件に束縛されていないaskだけを出す
+    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open", unbound_only=True)
     if "error" in raw:
         return raw
     pending = _fetch_asks_with_guaranteed_meta(

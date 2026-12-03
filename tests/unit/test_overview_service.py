@@ -290,19 +290,27 @@ class TestAwaitingHumanGoalConditions:
         assert item["activity"] == {"id_raw": act, "title": "w", "status": "in_progress"}
         assert section["goal_human_stale"]["items"] == []
 
-    def test_condition_bound_to_an_unclosed_ask_is_shown_once_as_the_ask(self, temp_db):
+    def test_ask_bound_to_a_human_condition_is_shown_once_as_the_condition(self, temp_db):
         act = _make_activity(status="in_progress")
         self._goal(act, "g-ask", [{"statement": "claudeがやる", "actor": "claude"}])
         ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
 
-        opened = ov.get_overview()["awaiting_human"]
-        ask_service.answer_ask(ask_id, "Aで")
-        answered = ov.get_overview()["awaiting_human"]
+        section = ov.get_overview()["awaiting_human"]
 
-        assert [i["id_raw"] for i in opened["items"]] == [ask_id]
-        assert opened["goal_human_waiting"]["total_count"] == 0
-        assert [i["id_raw"] for i in answered["triage_pending_items"]] == [ask_id]
-        assert answered["goal_human_waiting"]["total_count"] == 0
+        # 人待ちの正本は条件。askは条件の側に添えて、itemsには出さない
+        assert (section["items"], section["total_count"]) == ([], 0)
+        (item,) = section["goal_human_waiting"]["items"]
+        assert (item["statement"], item["ask"]) == ("AとBどっち", {"id_raw": ask_id})
+
+    def test_ask_bound_to_no_condition_is_shown_as_an_ask(self, temp_db):
+        act = _make_activity(status="in_progress")
+        ask_id = ask_service.add_ask("goalの無い作業の問い", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        meta_id = ask_service.add_ask("この方針をruleにしてよい？", tags=["domain:test"], blocks=[act], kind="meta", notify=False)["id"]
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert sorted(i["id_raw"] for i in section["items"]) == sorted([ask_id, meta_id])
+        assert section["total_count"] == 2
 
     @pytest.mark.parametrize("status", ["completed", "shelved"])
     def test_open_human_condition_left_on_finished_activity_is_stale(self, temp_db, status):

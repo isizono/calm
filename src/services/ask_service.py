@@ -594,6 +594,7 @@ def get_asks_with_conn(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
+    unbound_only: bool = False,
 ) -> dict:
     """askを一覧・集計する（conn共有版）。呼び出し元のconnをそのまま使い、
     自前でget_connection()を呼ばない・commit/closeもしない（read-onlyのため
@@ -618,6 +619,8 @@ def get_asks_with_conn(
         limit: 取得件数上限（最大100件）
         offset: 取得開始位置
         include_stats: Trueのときstatus別クロス集計と直近30日サマリを付与
+        unbound_only: Trueで、人待ちとして数えるgoalの人の条件に束縛されていないaskだけに絞る
+            （get_overviewが、条件の側で数えた待ちをaskとして二度出さないために使う。ツールには出さない）
 
     Returns:
         {"asks": [...], "total_count": int, "stats": {...}(include_stats時)}
@@ -697,6 +700,10 @@ def get_asks_with_conn(
             ids_placeholders = ",".join("?" * len(ids))
             where_parts.append(f"a.id IN ({ids_placeholders})")
             params.extend(ids)
+        if unbound_only:
+            from src.services import wait_evidence_service
+
+            where_parts.append(f"NOT {wait_evidence_service.ask_bound_to_human_wait_sql('a')}")
         if matched_ask_ids is not None:
             id_placeholders = ",".join("?" * len(matched_ask_ids))
             where_parts.append(f"a.id IN ({id_placeholders})")
@@ -741,6 +748,7 @@ def get_asks(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
+    unbound_only: bool = False,
 ) -> dict:
     """askを一覧・集計する（get_asks_with_connのdocstring参照）。自前でconnを
     開いて閉じるだけの薄いラッパー。"""
@@ -757,6 +765,7 @@ def get_asks(
             limit=limit,
             offset=offset,
             include_stats=include_stats,
+            unbound_only=unbound_only,
         )
         _attach_later_records(conn, result)
         return result

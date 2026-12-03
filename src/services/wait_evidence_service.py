@@ -473,17 +473,21 @@ def ask_items(conn: sqlite3.Connection, ask_ids: list[int]) -> list[WaitItem]:
     return items
 
 
-# 人待ちとして数える goal の人の条件（別名 gc・g の WHERE 句）。未判定の goal の、担い手が human で
-# open の条件のうち、束縛先の ask がまだ閉じていない（open か、回答済みで未振り分け）ものは除く。
-# その待ちは ask の側（open の ask と振り分け待ち）で数え、同じ待ちを二度数えないため。
+# 人待ちの正本は goal の人の条件（actor='human'）。人待ちとして数える条件（別名 gc・g の WHERE 句）は、
+# 未判定の goal の、担い手が human で open の条件すべて。ask はその条件に束縛された問いかけ役なので、
+# 人待ちの条件に束縛された open の ask は ask の側では数えない（ask_bound_to_human_wait_sql）。
+# 条件に束縛されていない ask（メタ ask・goal の無い作業の ask）だけを ask として数える。
 HUMAN_WAIT_CONDITION_WHERE = """
     gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
-    AND NOT EXISTS (
-        SELECT 1 FROM asks bk
-        WHERE gc.bound_type = 'ask' AND bk.id = gc.bound_id
-          AND (bk.status = 'open' OR (bk.status = 'answered' AND bk.triage IS NULL))
-    )
 """
+
+
+def ask_bound_to_human_wait_sql(alias: str) -> str:
+    """alias の ask が、人待ちとして数える条件（HUMAN_WAIT_CONDITION_WHERE）に束縛されているかの SQL 式。"""
+    return (
+        "EXISTS (SELECT 1 FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id"
+        f" WHERE gc.bound_type = 'ask' AND gc.bound_id = {alias}.id AND {HUMAN_WAIT_CONDITION_WHERE})"
+    )
 
 
 # 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
@@ -675,14 +679,18 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 
 
 def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
-    """openのask、未判定goalの人担当のopen条件（閉じていないaskに束縛されたものはaskの側で
-    数えるので除く）、印で人待ちを示すが待ちがaskにも条件にも無い活動を全部突き合わせ、
+    """未判定goalの人担当のopen条件、その条件に束縛されていないopenのask（束縛されたaskは
+    条件の側で数える）、印で人待ちを示すが待ちがaskにも条件にも無い活動を全部突き合わせ、
     後の記録がある項目を返す。
 
     定期の点検（audit_workflowの検出器など）から呼ぶ。待ち始めの古い順に
     {type, id_raw, title, since, later_records} を返す。
     """
-    ask_ids = [r[0] for r in conn.execute("SELECT id FROM asks WHERE status = 'open'")]
+    ask_ids = [
+        r[0] for r in conn.execute(
+            f"SELECT k.id FROM asks k WHERE k.status = 'open' AND NOT {ask_bound_to_human_wait_sql('k')}"
+        )
+    ]
     condition_ids = [
         r[0] for r in conn.execute(
             """

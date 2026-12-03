@@ -1246,9 +1246,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
       （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
     - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
-    - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
-      （kind="meta"はlimitに関わらず必ず含む）、未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
-      閉じたがgoalが未判定のgoal_human_stale）
+    - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
+      閉じたがgoalが未判定のgoal_human_stale。束縛したaskのidを添える）。itemsは条件に束縛されないopen ask、
+      回答済み未トリアージのtriage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず必ず含む）
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
