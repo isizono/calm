@@ -10,6 +10,8 @@ signal 記録、並行書き込みの直列化を検証する。
 import threading
 import time
 
+import pytest
+
 from src.db import get_connection
 from src.services import ask_service as ak
 from src.services import goal_service as gs
@@ -798,6 +800,15 @@ class TestAutoWaiveOnJudge:
         goal_id, ids = self._goal()
         gs.judge_goal(goal_id, "failed", note="やめる")
         assert self._states(ids) == self._judged()
+
+    @pytest.mark.parametrize(("judged_by", "checked_by"), [("session", "claude"), ("human", "human")])
+    def test_auto_waive_records_who_checked(self, temp_db, judged_by, checked_by):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる", judged_by=judged_by)
+        rows = list(map(_condition_row, ids))
+        # 判定で状態を変えた2件だけに確認の主体と時刻が入り、元から閉じていた2件は触らない
+        assert [r["checked_by"] for r in rows] == [checked_by, checked_by, None, None]
+        assert [r["checked_at"] is not None for r in rows] == [True, True, False, False]
 
     def test_rejected_achieved_leaves_conditions(self, temp_db):
         goal_id, ids = self._goal()

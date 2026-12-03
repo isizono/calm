@@ -49,6 +49,7 @@ VALID_JUDGED_BY = {"session", "human"}
 # この文+改行で始まる）noteを持つ条件だけをopenに戻すため、文を変えると
 # 判定済みのgoalの条件が戻らなくなる。
 _AUTO_WAIVE_NOTE = "goal判定時に自動で閉じた"
+_JUDGED_BY_TO_CHECKED_BY = {"session": "claude", "human": "human"}
 
 _BOUND_TABLE = {
     "activity": "activities",
@@ -822,10 +823,12 @@ def judge_goal_with_conn(
         SET state = 'waived',
             note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :auto
                         ELSE :auto || char(10) || note END,
-            updated_at = CURRENT_TIMESTAMP
+            updated_at = CURRENT_TIMESTAMP,
+            checked_at = CURRENT_TIMESTAMP, checked_by = :checked_by
         WHERE goal_id = :goal_id AND state = 'open'
         """,
-        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id},
+        # 状態を変えた書き込みは確認の主体も残す。判定者（session/human）をそのまま当てる
+        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id, "checked_by": _JUDGED_BY_TO_CHECKED_BY[judged_by]},
     )
 
     to_close = conn.execute(
@@ -866,7 +869,8 @@ def judge_goal(
     judged_by: str = "session",
 ) -> dict:
     """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じ、
-    openのまま残る条件はwaivedにする。
+    openのまま残る条件はwaivedにする（checked_at=今、checked_byは判定者。
+    sessionならclaude、humanならhuman）。
 
     成功時・GOAL_ALREADY_CLOSEDのいずれも、このgoal自身のブロック
     （label=closed。規則5〜14から評価）を添える。エラー
