@@ -89,6 +89,9 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             conn.execute(f"SAVEPOINT item_{i}")
             try:
                 topic_id = item.get("topic_id")
+                if topic_id is None:
+                    # 所属の無いログは判例の経路やtopicのタグの継承から漏れる
+                    raise ValueError("topic_id is required")
                 content = item.get("content", "")
                 title = item.get("title")
                 tags = item.get("tags")
@@ -109,15 +112,14 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     parsed_tags = parsed
 
                 # 親 topic の存在チェック (旧 FK 制約相当の不変条件を維持)
-                if topic_id is not None:
-                    exists = conn.execute(
-                        "SELECT 1 FROM discussion_topics WHERE id = ?",
-                        (topic_id,),
-                    ).fetchone()
-                    if not exists:
-                        raise sqlite3.IntegrityError(
-                            f"topic_id {topic_id} does not exist in discussion_topics"
-                        )
+                exists = conn.execute(
+                    "SELECT 1 FROM discussion_topics WHERE id = ?",
+                    (topic_id,),
+                ).fetchone()
+                if not exists:
+                    raise sqlite3.IntegrityError(
+                        f"topic_id {topic_id} does not exist in discussion_topics"
+                    )
 
                 # ログをINSERT (親 topic は relations.belongs_to で表現するため topic_id は持たせない)
                 cursor = conn.execute(
@@ -127,11 +129,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 log_id = inserted_row_id(cursor)
 
                 # 親 topic との belongs_to リレーションを記録
-                if topic_id is not None:
-                    _add_relation_with_conn(
-                        conn, "log", log_id,
-                        [{"type": "topic", "ids": [topic_id]}],
-                    )
+                _add_relation_with_conn(
+                    conn, "log", log_id,
+                    [{"type": "topic", "ids": [topic_id]}],
+                )
 
                 # タグをリンク（指定された場合のみ）
                 if parsed_tags:

@@ -5,10 +5,14 @@ tests/unit/test_search_health_service.py が check_search_health() 自体の閾�
 再起動しても重複しないdedup）をin-process importで検証する。
 """
 import json
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from hooks import session_start_hook
 from src.db import get_connection
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _seed_many(conn, count: int, *, degraded: bool, qe_expansions: list, start_days_ago: float = 0.1,
@@ -159,3 +163,137 @@ def test_degraded_warning_survives_full_compose_pipeline(temp_db):
     finally:
         conn.close()
     assert len(rows) == 1
+
+
+def test_index_inconsistency_yields_one_line_warning_and_signal(temp_db):
+    """全文索引に孤立行があれば、telemetryのサンプルが無くても1行の注意とsignalが出る"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert text.count("\n") == 1
+        assert "全文索引の不整合" in text
+        assert "diagnostics_json" not in text
+        # 案内が名指す作り直しのスクリプトが実在する（案内と保守スクリプトの食い違いで落ちる）
+        scripts = re.findall(r"scripts/[A-Za-z0-9_]+\.py", text)
+        assert scripts == ["scripts/rebuild_search_index_fts.py"]
+        assert all((_REPO_ROOT / s).is_file() for s in scripts)
+        assert "retract" not in text
+        rows = _signal_rows(conn, "hook:search_health")
+        assert [r["summary"] for r in rows] == ["全文索引にsearch_indexと合わない行がある"]
+    finally:
+        conn.close()
+
+
+def test_retracted_leftover_hint_names_records_and_retract_again(temp_db):
+    """取り下げ済みで索引に残る記録があれば、もう一度retractする案内と対象を出す"""
+    from src.services.material_service import add_material
+
+    m = add_material(title="m1", content="body", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id = ?", (m,))
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert text.count("\n") == 1
+        assert "もう一度retract" in text
+        assert f"material {m}" in text
+        assert "rebuild_search_index_fts" not in text
+    finally:
+        conn.close()
+
+
+def test_all_unhealthy_line_fits_section_budget(temp_db):
+    """縮退・クエリ拡張停止・索引の2種の不整合が同時に出ても、注意は予算に収まり切り詰められない"""
+    from src import config
+    from src.services.material_service import add_material
+
+    conn = get_connection()
+    try:
+        _seed_many(conn, 10, degraded=True, qe_expansions=[], start_days_ago=0.1)
+        _seed_many(conn, 20, degraded=False, qe_expansions=[], start_days_ago=0.2)
+        # 記録のidを5桁にして、対象の列挙が長い場合を作る
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'materials'")
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('materials', 99990)")
+        conn.commit()
+        ids = [
+            add_material(title=f"m{i}", content="body", tags=["domain:test"], source="test")["material_id"]
+            for i in range(5)
+        ]
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.execute(
+            "UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id IN ({})".format(
+                ",".join("?" * len(ids))
+            ),
+            ids,
+        )
+        conn.commit()
+
+        text = session_start_hook._build_search_health_section(conn)
+
+        assert ids[0] > 99990
+        assert f"material {ids[0]}" in text
+        assert "diagnostics_json" in text
+        assert len(text) <= config.INJECTION_BUDGET_SEARCH_HEALTH_CHARS
+        assert "ほか" in text
+    finally:
+        conn.close()
+
+
+def _plant_fts_orphan(conn) -> None:
+    conn.execute(
+        "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+        (987654, "orphan title", "orphan body"),
+    )
+    conn.commit()
+
+
+def test_index_scan_is_skipped_within_interval_after_clean_check(temp_db):
+    """前回の照合が0件なら、間隔内の次の起動では索引を照合しない（全件走査を起動のたびにしない）"""
+    from src.services.search_health_service import search_index_check_state_path
+
+    conn = get_connection()
+    try:
+        assert session_start_hook._build_search_health_section(conn) == ""
+        state_path = search_index_check_state_path(temp_db)
+        assert json.loads(state_path.read_text(encoding="utf-8"))["fts_orphan"] == 0
+
+        _plant_fts_orphan(conn)
+        assert session_start_hook._build_search_health_section(conn) == ""
+
+        # 前回の照合を間隔より前にずらすと、次の起動で照合して注意を出す
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["checked_at"] = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        text = session_start_hook._build_search_health_section(conn)
+        assert "対応行の無い行1件" in text
+    finally:
+        conn.close()
+
+
+def test_index_is_rechecked_every_start_while_unhealthy(temp_db):
+    """不整合を見つけた後は毎回照合し、直せば次の起動で注意が消える"""
+    from src.services.search_health_service import rebuild_search_index_fts_with_conn
+
+    conn = get_connection()
+    try:
+        _plant_fts_orphan(conn)
+        assert "対応行の無い行1件" in session_start_hook._build_search_health_section(conn)
+        assert "対応行の無い行1件" in session_start_hook._build_search_health_section(conn)
+
+        rebuild_search_index_fts_with_conn(conn)
+        conn.commit()
+        assert session_start_hook._build_search_health_section(conn) == ""
+    finally:
+        conn.close()

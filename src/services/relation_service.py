@@ -4,6 +4,7 @@ import sqlite3
 from collections import defaultdict
 
 from src.db import get_connection
+from src.services.citations_pure import check_target_exists
 from src.services.pin_service import bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import (
@@ -18,6 +19,29 @@ VALID_RELATION_TYPES = {"related", "depends_on", "supersedes", "belongs_to", "de
 # 親帰属パターン: 子→親 (decision/log/material/activity → topic) を表す relations 行は
 # 自動的に 'belongs_to' で書き込む。正規化制約により親が必ず target 側に来る
 _PARENT_CHILD_TYPES = {"activity", "material", "decision", "log"}
+
+# 必ず1つ以上の topic に属する種別。所属を0件にする削除は拒否する。
+_MEMBERSHIP_REQUIRED_TYPES = {"decision", "log"}
+
+
+class RelationEndpointNotFoundError(LookupError):
+    """関係の両端のどちらかが存在しない。"""
+
+    def __init__(self, entity_type: str, entity_id: int):
+        super().__init__(f"{entity_type} with id {entity_id} not found")
+        self.entity_type = entity_type
+        self.entity_id = entity_id
+
+
+class LastMembershipError(ValueError):
+    """decision/log の唯一の topic 所属を外そうとした。"""
+
+
+def _ensure_exists_with_conn(conn: sqlite3.Connection, entity_type: str, entity_ids) -> None:
+    """関係の端が実在することを確かめる。無ければ RelationEndpointNotFoundError。"""
+    for entity_id in entity_ids:
+        if not check_target_exists(conn, entity_type, entity_id):
+            raise RelationEndpointNotFoundError(entity_type, entity_id)
 
 
 def _resolve_relation_type(n_stype: str, n_ttype: str, requested: str) -> str:
@@ -135,6 +159,7 @@ def _add_depends_on_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     Raises:
         ValueError: 循環依存が検出された場合
     """
+    _ensure_exists_with_conn(conn, "activity", [source_id, *target_ids])
     added = 0
     for target_id in target_ids:
         # 自己参照はCHECK制約で弾かれるが、明示的にスキップ
@@ -168,7 +193,11 @@ def _add_relation_with_conn(
 
     親帰属パターン (子 → topic) は自動的に 'belongs_to' に格上げされる。
     それ以外は relation_type 引数の値 (default: 'related') で書き込む。
+    両端のどちらかが存在しなければ何も書かずに RelationEndpointNotFoundError を送出する。
     """
+    _ensure_exists_with_conn(conn, source_type, [source_id])
+    for target in targets:
+        _ensure_exists_with_conn(conn, target["type"], target["ids"])
     added = 0
     for target in targets:
         target_type = target["type"]
@@ -214,8 +243,14 @@ def _remove_depends_on_with_conn(conn: sqlite3.Connection, source_id: int, targe
 
 
 def _remove_relation_with_conn(conn: sqlite3.Connection, source_type: str, source_id: int, targets: list[dict]) -> int:
-    """conn共有版: リレーションを削除する。削除件数を返す。"""
+    """conn共有版: リレーションを削除する。削除件数を返す。
+
+    消した結果 decision/log の topic への所属が0件になるときは LastMembershipError を
+    送出する（呼び出し元がロールバックする）。付け替えは新しい topic を足してから
+    古い topic を外す。
+    """
     removed = 0
+    membership_touched: set[tuple[str, int]] = set()
     for target in targets:
         target_type = target["type"]
         for target_id in target["ids"]:
@@ -227,7 +262,21 @@ def _remove_relation_with_conn(conn: sqlite3.Connection, source_type: str, sourc
                 "DELETE FROM relations WHERE source_type = ? AND source_id = ? AND target_type = ? AND target_id = ?",
                 (n_stype, n_sid, n_ttype, n_tid),
             )
-            removed += conn.execute("SELECT changes()").fetchone()[0]
+            changed = conn.execute("SELECT changes()").fetchone()[0]
+            removed += changed
+            if changed and n_ttype == "topic" and n_stype in _MEMBERSHIP_REQUIRED_TYPES:
+                membership_touched.add((n_stype, n_sid))
+    for child_type, child_id in sorted(membership_touched):
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM relations WHERE source_type = ? AND source_id = ? "
+            "AND target_type = 'topic' AND relation_type = 'belongs_to'",
+            (child_type, child_id),
+        ).fetchone()[0]
+        if remaining == 0:
+            raise LastMembershipError(
+                f"{child_type} {child_id} would belong to no topic; "
+                "add the new topic first, then remove the old one"
+            )
     return removed
 
 
@@ -364,6 +413,7 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     # pin_service との循環import回避のためローカルimport
     from src.services.pin_service import _transfer_pins_with_conn
 
+    _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
     added = 0
     pins_transferred = 0
     for target_id in target_ids:
@@ -407,6 +457,7 @@ def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target
     Raises:
         ValueError: 循環が検出された場合
     """
+    _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
     added = 0
     for target_id in target_ids:
         # 自己参照はCHECK制約で弾かれるが、明示的にスキップ
@@ -494,6 +545,7 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
             再検証が必要とマークする。"supersedes" と違いpin transferは行わず、targetの
             結論そのものは維持される。循環禁止は"supersedes"と合算して判定する
             （循環を検出した場合はCIRCULAR_DESTABILIZESエラーを返す）。
+            source・targetのどれかが存在しなければ何も書かずNOT_FOUNDを返す。
 
     Returns:
         成功時: {"added": int}
@@ -576,6 +628,9 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
                 _bump_endpoints_with_conn(conn, source_type, source_id, targets)
         conn.commit()
         return {"added": added}
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": str(e)}}
     except ValueError as e:
         conn.rollback()
         logger.warning(f"add_relation rejected: {e}")
@@ -611,7 +666,8 @@ def remove_relation(source_type: str, source_id: int, targets: list[dict], relat
             "destabilizes" は削除不可（下記参照）。
             それ以外（"related" / "belongs_to"）は、relation_typeの値に関わらず
             source/targetが一致するrelations行を削除する（belongs_toで書き込まれた
-            行もrelated指定で削除される）。
+            行もrelated指定で削除される）。decision/logの唯一のtopic所属を外す
+            削除は何も消さずLAST_TOPIC_MEMBERSHIPを返す。
 
     Returns:
         成功時: {"removed": int}
@@ -666,6 +722,9 @@ def remove_relation(source_type: str, source_id: int, targets: list[dict], relat
             _bump_endpoints_with_conn(conn, source_type, source_id, targets)
         conn.commit()
         return {"removed": removed}
+    except LastMembershipError as e:
+        conn.rollback()
+        return {"error": {"code": "LAST_TOPIC_MEMBERSHIP", "message": str(e)}}
     except Exception as e:
         conn.rollback()
         logger.error(f"remove_relation failed: {e}")

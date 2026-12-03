@@ -14,7 +14,11 @@ from src.services.embedding_service import (
     insert_topic_embedding_with_conn,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.search_service import find_similar_topics
 from src.services.tag_service import (
     ensure_tag_ids,
@@ -234,6 +238,9 @@ def add_topic(
             result["similar_topics"] = similar
         return result
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {
