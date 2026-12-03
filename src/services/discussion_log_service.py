@@ -10,6 +10,11 @@ from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
 )
+from src.services.condition_resolution import (
+    notify_answered_asks,
+    parse_resolves,
+    resolve_conditions_with_conn,
+)
 from src.services.embedding_service import (
     build_embedding_text,
     generate_and_store_embedding,
@@ -45,6 +50,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             - content (str, 必須): 議論内容（マークダウン可）
             - title (str, optional): ログのタイトル。省略時はcontentの先頭行から自動生成
             - tags (list[str], optional): 追加タグ。省略時はtopicのタグを継承
+            - resolves (list[int], optional): このログが答えになるgoal条件のid。同じitemの中で
+              state='satisfied'・bound=(log, 新id)・checked_at=now にする。束縛先がopenのaskなら
+              そのaskもansweredにする。条件が無い・openでない・activity/decision/log/materialに
+              束縛済みのときはitemエラー（ログも作られない）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -72,6 +81,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
 
     created: list[dict[str, Any]] = []
     errors = []
+    notify_asks: list[int] = []
 
     conn = get_connection()
     try:
@@ -82,6 +92,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 content = item.get("content", "")
                 title = item.get("title")
                 tags = item.get("tags")
+                resolves = parse_resolves(item.get("resolves"))
 
                 # title自動生成
                 if not title or not title.strip():
@@ -144,15 +155,23 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     conn, "log", log_id, content=content
                 )
 
+                # このログが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
+                item_notify: list[int] = []
+                resolved = resolve_conditions_with_conn(conn, resolves, "log", log_id, item_notify)
+
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                notify_asks.extend(item_notify)
                 # topic_id は API 互換のため返す (DB カラムは 0047 で物理削除済み、
                 # 親 topic 情報は relations.belongs_to が正)
-                created.append({
+                created_item: dict[str, Any] = {
                     "log_id": log_id,
                     "topic_id": topic_id,
                     "title": title,
                     "content": content,
-                })
+                }
+                if resolved:
+                    created_item["resolved_conditions"] = resolved
+                created.append(created_item)
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
@@ -165,6 +184,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
 
         subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
+        notify_answered_asks(notify_asks)
 
         # created分の有効タグを一括取得
         if created:
