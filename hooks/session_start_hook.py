@@ -53,7 +53,12 @@ from src.services.habit_service import (
     list_intelligently_habit_manifest_with_conn,
 )
 from src.services.injection_compositor import Section, compose
-from src.services.search_health_service import check_search_health
+from src.services.search_health_service import (
+    check_search_health,
+    record_search_index_check,
+    search_index_check_due,
+    search_index_check_state_path,
+)
 
 _RECENT_CREATED_HOURS = 24
 _PIN_MARK = "\U0001f4cc"
@@ -1061,8 +1066,15 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
     閾値超過時のみ1行の注意を返し、signal_eventsにmachine_errorとして記録する
     （summaryは数値を含まない固定文のため、同じ異常が続く間はfingerprint dedupで
     1行に集約される。閾値を下回った後に再発したときは新規行になる）。
+
+    全文索引の照合は全件走査なので、search_index_check_due が真の回だけ行い、結果を状態
+    ファイルに残す（スナップショットと同じ間隔。前回不整合があった間は毎回）。
     """
-    result = check_search_health(conn)
+    state_path = search_index_check_state_path(get_db_path())
+    check_index = search_index_check_due(state_path)
+    result = check_search_health(conn, check_index=check_index)
+    if result.index_checked:
+        record_search_index_check(state_path, result.fts_orphan_count, result.retracted_indexed_count)
     if result.is_healthy:
         return ""
 

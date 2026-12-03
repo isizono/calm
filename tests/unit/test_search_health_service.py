@@ -13,6 +13,8 @@
 10. 全文索引に search_index と合わない行（対応行の無い FTS の行、取り下げ済みなのに
     search_index に残る行）があれば、サンプル数に関係なく異常判定（index_unhealthy）
 11. 全量の作り直し（rebuild_search_index_fts_with_conn）で孤立行が消え、生きている記録は残る
+12. check_index=False なら索引を照合しない。照合はスナップショットと同じ間隔で、前回不整合が
+    あった間は毎回（search_index_check_due）
 """
 import json
 from datetime import UTC, datetime, timedelta
@@ -24,6 +26,8 @@ from src.services.search_health_service import (
     check_search_health,
     count_search_index_inconsistencies,
     rebuild_search_index_fts_with_conn,
+    record_search_index_check,
+    search_index_check_due,
 )
 
 _DEFAULTS = dict(
@@ -345,3 +349,65 @@ def test_rebuild_removes_orphans_and_keeps_live_rows(temp_db):
         assert count_search_index_inconsistencies(conn) == (0, 0)
     finally:
         conn.close()
+
+
+def test_check_index_false_skips_index_scan(temp_db):
+    """check_index=False なら孤立行があっても索引は照合しない（数えず、不健全にもしない）"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.commit()
+        result = check_search_health(conn, **_DEFAULTS, check_index=False)
+    finally:
+        conn.close()
+
+    assert result.index_checked is False
+    assert result.fts_orphan_count == 0
+    assert result.index_unhealthy is False
+    assert result.is_healthy is True
+    assert result.warnings == []
+
+
+class TestSearchIndexCheckDue:
+    """全文索引の照合の間引き（search_index_check_due / record_search_index_check）"""
+
+    _NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    def test_no_state_file_is_due(self, tmp_path):
+        assert search_index_check_due(tmp_path / "state.json", now=self._NOW, interval_hours=12) is True
+
+    def test_clean_result_within_interval_is_not_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=self._NOW - timedelta(hours=11))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is False
+
+    def test_clean_result_after_interval_is_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=self._NOW - timedelta(hours=12))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_unhealthy_result_is_due_every_time(self, tmp_path):
+        """前回不整合があれば、間隔内でも毎回照合する（直したあと注意が消えるのを待たせない）"""
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 1, 0, now=self._NOW - timedelta(minutes=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+        record_search_index_check(path, 0, 2, now=self._NOW - timedelta(minutes=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_broken_or_future_state_is_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_text("{not json", encoding="utf-8")
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+        record_search_index_check(path, 0, 0, now=self._NOW + timedelta(hours=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_omitted_interval_falls_back_to_snapshot_interval(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "SNAPSHOT_INTERVAL_HOURS", 2)
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=datetime.now(UTC) - timedelta(hours=3))
+        assert search_index_check_due(path) is True
+        record_search_index_check(path, 0, 0, now=datetime.now(UTC) - timedelta(hours=1))
+        assert search_index_check_due(path) is False

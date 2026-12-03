@@ -249,3 +249,51 @@ def test_all_unhealthy_line_fits_section_budget(temp_db):
         assert "ほか" in text
     finally:
         conn.close()
+
+
+def _plant_fts_orphan(conn) -> None:
+    conn.execute(
+        "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+        (987654, "orphan title", "orphan body"),
+    )
+    conn.commit()
+
+
+def test_index_scan_is_skipped_within_interval_after_clean_check(temp_db):
+    """前回の照合が0件なら、間隔内の次の起動では索引を照合しない（全件走査を起動のたびにしない）"""
+    from src.services.search_health_service import search_index_check_state_path
+
+    conn = get_connection()
+    try:
+        assert session_start_hook._build_search_health_section(conn) == ""
+        state_path = search_index_check_state_path(temp_db)
+        assert json.loads(state_path.read_text(encoding="utf-8"))["fts_orphan"] == 0
+
+        _plant_fts_orphan(conn)
+        assert session_start_hook._build_search_health_section(conn) == ""
+
+        # 前回の照合を間隔より前にずらすと、次の起動で照合して注意を出す
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["checked_at"] = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        text = session_start_hook._build_search_health_section(conn)
+        assert "対応行の無い行1件" in text
+    finally:
+        conn.close()
+
+
+def test_index_is_rechecked_every_start_while_unhealthy(temp_db):
+    """不整合を見つけた後は毎回照合し、直せば次の起動で注意が消える"""
+    from src.services.search_health_service import rebuild_search_index_fts_with_conn
+
+    conn = get_connection()
+    try:
+        _plant_fts_orphan(conn)
+        assert "対応行の無い行1件" in session_start_hook._build_search_health_section(conn)
+        assert "対応行の無い行1件" in session_start_hook._build_search_health_section(conn)
+
+        rebuild_search_index_fts_with_conn(conn)
+        conn.commit()
+        assert session_start_hook._build_search_health_section(conn) == ""
+    finally:
+        conn.close()

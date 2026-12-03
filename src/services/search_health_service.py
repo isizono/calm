@@ -9,6 +9,9 @@
 行、取り下げ済みなのに search_index に残っている行）を数える。どちらも検索の戻り値には
 現れにくく、数えないと誰も気づけない。数えられない壊れ方もある
 （count_search_index_inconsistencies の docstring 参照）ので、0件は整合の保証ではない。
+索引の照合は全文索引を全件走査するので、SessionStart ごとには行わない。スナップショットと
+同じ間隔（SNAPSHOT_INTERVAL_HOURS）で1回にし、前回の結果を DB と同じ階層の状態ファイルに
+残す（search_index_check_due）。前回不整合があったときは、直ったかを見るため毎回照合する。
 
 DBの行数急減検知（backup_service.health_check/should_take_snapshot）と同じ
 運用（呼び出し元が閾値超過時のみ注意を表示する、通常時は空扱い）に揃える。
@@ -16,9 +19,11 @@ DBの行数急減検知（backup_service.health_check/should_take_snapshot）と
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from src.services.citations_pure import TYPE_TO_TABLE, TYPES_WITH_RETRACT
 
@@ -45,6 +50,7 @@ class SearchHealthResult:
     retracted_indexed_count: int = 0
     retracted_indexed_refs: list[str] = field(default_factory=list)
     index_unhealthy: bool = False
+    index_checked: bool = False
 
 
 def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -125,6 +131,62 @@ def rebuild_search_index_fts_with_conn(conn: sqlite3.Connection) -> int:
     return cur.rowcount
 
 
+SEARCH_INDEX_CHECK_STATE_FILENAME = "search_index_check.json"
+
+
+def search_index_check_state_path(db_path: str) -> Path:
+    """索引の照合の前回結果を置く状態ファイルのパス（DB と同じ階層。スナップショットと同じ置き方）。"""
+    return Path(db_path).parent / SEARCH_INDEX_CHECK_STATE_FILENAME
+
+
+def search_index_check_due(
+    state_path: Path,
+    *,
+    now: datetime | None = None,
+    interval_hours: int | None = None,
+) -> bool:
+    """全文索引の照合（count_search_index_inconsistencies）を今回行うべきならTrue。
+
+    前回の照合から interval_hours（既定は SNAPSHOT_INTERVAL_HOURS）経っていない、かつ前回
+    不整合が0件だったときだけ False。状態ファイルが無い・読めない・時刻が先にあるときと、
+    前回不整合があったとき（直ったかを毎回見る）は True。
+    """
+    from src.config import SNAPSHOT_INTERVAL_HOURS
+
+    interval_hours = SNAPSHOT_INTERVAL_HOURS if interval_hours is None else interval_hours
+    now = datetime.now(UTC) if now is None else now
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        checked_at = datetime.fromisoformat(state["checked_at"])
+        clean = state["fts_orphan"] == 0 and state["retracted_indexed"] == 0
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+    if checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=UTC)
+    elapsed = now - checked_at
+    if not clean or elapsed < timedelta(0):
+        return True
+    return elapsed >= timedelta(hours=interval_hours)
+
+
+def record_search_index_check(
+    state_path: Path,
+    fts_orphan: int,
+    retracted_indexed: int,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """照合の結果を状態ファイルに残す。書けなくても例外にしない（次回また照合するだけ）。"""
+    now = datetime.now(UTC) if now is None else now
+    payload = {"checked_at": now.isoformat(), "fts_orphan": fts_orphan, "retracted_indexed": retracted_indexed}
+    tmp = state_path.with_name(state_path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, state_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
 _RETRACTED_INDEXED_REF_LIMIT = 3
 
 
@@ -177,9 +239,12 @@ def check_search_health(
     min_sample: int | None = None,
     degraded_threshold: float | None = None,
     qe_fire_floor: float | None = None,
+    check_index: bool = True,
 ) -> SearchHealthResult:
     """直近search_telemetryのdiagnostics_jsonから縮退率・クエリ拡張発火率を集計し、
     全文索引の不整合を数える（count_search_index_inconsistencies）。
+
+    check_index=False のときは索引を照合しない（全件走査を省く。index_checked=False で返る）。
 
     window_days以内かつ最大max_sample件（timestamp降順）を対象にする。
     各比率はサンプル数がmin_sample未満のときは評価せず常に健全扱いにする
@@ -258,6 +323,11 @@ def check_search_health(
                 f"（直近{qe_sample}件中{qe_fired_count}件、閾値{qe_fire_floor:.0%}以下）"
             )
 
+    if not check_index:
+        result.is_healthy = not (result.degraded_unhealthy or result.qe_unhealthy)
+        return result
+
+    result.index_checked = True
     fts_orphan, retracted_indexed = count_search_index_inconsistencies(conn)
     result.fts_orphan_count = fts_orphan
     result.retracted_indexed_count = retracted_indexed
