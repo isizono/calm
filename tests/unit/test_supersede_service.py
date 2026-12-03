@@ -470,3 +470,58 @@ class TestSupersedeKindFilterIgnoresDestabilizes:
         assert supersede_result[target["decision_id"]]["is_superseded"] is True
         assert target["decision_id"] in destab_result
         assert destab_result[target["decision_id"]]["unresolved_count"] == 1
+
+
+class TestLivingReplacement:
+    """置き換え済みの判定は、取り下げられていない後継からの辺だけで決まる。"""
+
+    def test_retracted_successor_does_not_supersede(self, topic_id):
+        old = add_decision(decision="旧", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った後継", reason="r", topic_id=topic_id)["decision_id"]
+        _link_supersede(wrong, old)
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            single = compute_supersede_info(conn, old)
+            batch = compute_supersede_info_batch(conn, [old])[old]
+            superseded_by = get_superseded_by_batch(conn, [old])[old]
+        finally:
+            conn.close()
+
+        assert single["is_superseded"] is False
+        assert batch["is_superseded"] is False
+        assert superseded_by is None
+        # chain は取り下げ済みの後継も含めて辿る（経緯の表示）
+        assert single["supersede_chain"] == [old, wrong]
+        assert batch["supersede_chain"] == [old, wrong]
+
+    def test_living_successor_wins_over_retracted_newer_one(self, topic_id):
+        """後継が2つあり新しい方が取り下げられたら、superseded_by は生きている方を指す"""
+        old = add_decision(decision="旧", reason="r", topic_id=topic_id)["decision_id"]
+        kept = add_decision(decision="生きた後継", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った後継", reason="r", topic_id=topic_id)["decision_id"]
+        _link_supersede(kept, old)
+        _link_supersede(wrong, old)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE decision_supersedes SET created_at = datetime('now', '+1 minute') "
+                "WHERE source_id = ? AND target_id = ?",
+                (wrong, old),
+            )
+            conn.commit()
+            assert get_superseded_by_batch(conn, [old])[old] == wrong
+        finally:
+            conn.close()
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            superseded_by = get_superseded_by_batch(conn, [old])[old]
+            is_superseded = compute_supersede_info_batch(conn, [old])[old]["is_superseded"]
+        finally:
+            conn.close()
+
+        assert superseded_by == kept
+        assert is_superseded is True

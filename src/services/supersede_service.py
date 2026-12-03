@@ -11,6 +11,8 @@ import sqlite3
 # 既存のものは判例の配信から外す。未決は goal の人の条件に置く。
 OPEN_QUESTION_PREFIX = "[議論中]"
 
+_IN_CHUNK = 500
+
 
 def is_open_question_decision(title: str | None, decision: str | None) -> bool:
     """題か本文が未決の印（OPEN_QUESTION_PREFIX）で始まるかを返す。"""
@@ -24,6 +26,20 @@ def open_question_decision_sql(alias: str) -> str:
     return (
         f"(COALESCE({alias}.title, '') LIKE '{OPEN_QUESTION_PREFIX}%'"
         f" OR COALESCE({alias}.decision, '') LIKE '{OPEN_QUESTION_PREFIX}%')"
+    )
+
+
+# 「生きた置き換え」: kind='replaces' の辺のうち、置き換えた側（source）が取り下げられて
+# いないもの。decision が置き換え済みか（is_superseded・superseded_by・方向性の件数・goal の
+# 束縛先の判定）は、すべてこの辺だけで決める。誤りとして取り下げた後継は古い decision を
+# 置き換えていない扱いになる（古い方がまた有効に戻る）。chain の表示は取り下げ済みも含めて辿る。
+def living_replacement_exists_sql(target_expr: str) -> str:
+    """target_expr の decision に生きた置き換えがあるかの SQL 式（EXISTS 句）を返す。"""
+    return (
+        "EXISTS (SELECT 1 FROM decision_supersedes lrs"
+        " JOIN decisions lrn ON lrn.id = lrs.source_id"
+        f" WHERE lrs.target_id = {target_expr} AND lrs.kind = 'replaces'"
+        " AND lrn.retracted_at IS NULL)"
     )
 
 
@@ -73,13 +89,14 @@ def compute_supersede_info(
     到達できる decision の全体を、created_at 昇順 (同時刻は id 昇順) で並べた id 配列。
     未 supersede でかつ何も supersede していない場合は [decision_id] のみを返す。
 
-    is_superseded は「新しい方向」に少なくとも1件到達可能かで判定する。retract の
-    有無は分岐しない (retract 済み decision も chain には含める)。
+    is_superseded は生きた置き換え（取り下げられていない後継からの replaces の辺）が
+    あるかで判定する（get_superseded_by_batch と同じ規則）。chain は取り下げ済みの
+    decision も含めて辿る。
     """
     older = _bfs_related(conn, decision_id, direction="older")
     newer = _bfs_related(conn, decision_id, direction="newer")
 
-    is_superseded = bool(newer)
+    is_superseded = get_superseded_by_batch(conn, [decision_id])[decision_id] is not None
 
     all_ids = older | newer | {decision_id}
     if len(all_ids) == 1:
@@ -127,11 +144,14 @@ def compute_supersede_info_batch(
     数に比例した追加クエリ (N+1) を避けられる。chain 内 id の created_at も1クエリで一括取得
     してソートに使う。
 
+    is_superseded は compute_supersede_info と同じく生きた置き換えの有無で決める。
+
     Returns:
         {decision_id: {"is_superseded": bool, "supersede_chain": [ids...]}}
     """
     if not decision_ids:
         return {}
+    superseded_by_map = get_superseded_by_batch(conn, decision_ids)
 
     # source が target を supersede する。older 方向は source→target、newer 方向は target→source。
     # kind='replaces' のみを辿る（kind='destabilizes' は別関数 compute_destabilization_info_batch の管轄）。
@@ -152,7 +172,7 @@ def compute_supersede_info_batch(
         newer = _reach_in_memory(did, newer_adj)
         chain_ids = older | newer | {did}
         chain_ids_by_decision[did] = chain_ids
-        is_superseded_by_decision[did] = bool(newer)
+        is_superseded_by_decision[did] = superseded_by_map[did] is not None
         all_chain_ids |= chain_ids
 
     # chain を created_at 昇順 (同時刻は id 昇順) に並べるためのソートキーを一括取得する
@@ -270,27 +290,31 @@ def get_superseded_by_batch(
     conn: sqlite3.Connection,
     decision_ids: list[int],
 ) -> dict[int, int | None]:
-    """各 decision_id について、それを supersede している最新の source_id を返す。
+    """各 decision_id について、それを生きた置き換えで supersede している最新の source_id を返す。
 
-    複数 superseder が存在する場合は decision_supersedes.created_at が最新の1件を採用する
-    (pin_service._is_decision_superseded と同じ規則)。superseder が無ければ None。
+    「置き換え済みか」の判定の正本（is_superseded はこれが None でないこと）。取り下げ
+    られた後継からの辺は数えない。複数 superseder が存在する場合は
+    decision_supersedes.created_at が最新の1件を採用する。superseder が無ければ None。
 
     Returns:
         {decision_id: latest_superseder_id or None}
     """
     result: dict[int, int | None] = {did: None for did in decision_ids}
-    if not decision_ids:
-        return result
-
-    placeholders = ",".join("?" * len(decision_ids))
-    rows = conn.execute(
-        f"SELECT target_id, source_id FROM decision_supersedes "
-        f"WHERE target_id IN ({placeholders}) AND kind = 'replaces' "
-        f"ORDER BY target_id, created_at DESC, source_id DESC",
-        tuple(decision_ids),
-    ).fetchall()
-    for r in rows:
-        tid = r["target_id"]
-        if result[tid] is None:
-            result[tid] = r["source_id"]
+    unique_ids = list(result)
+    # SQLite のバインド変数の上限に当たらないよう、IN 句を区切って問い合わせる
+    for start in range(0, len(unique_ids), _IN_CHUNK):
+        chunk = unique_ids[start:start + _IN_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT s.target_id, s.source_id FROM decision_supersedes s "
+            f"JOIN decisions n ON n.id = s.source_id "
+            f"WHERE s.target_id IN ({placeholders}) AND s.kind = 'replaces' "
+            f"AND n.retracted_at IS NULL "
+            f"ORDER BY s.target_id, s.created_at DESC, s.source_id DESC",
+            tuple(chunk),
+        ).fetchall()
+        for r in rows:
+            tid = r["target_id"]
+            if result[tid] is None:
+                result[tid] = r["source_id"]
     return result

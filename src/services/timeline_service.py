@@ -158,11 +158,14 @@ def get_timeline(
             # decision_supersedesは多対多のスキーマだが、APIレスポンスのreplaces/replaced_byは
             # {type, id}のスカラーと定義されているため、最新の1件のみ返す。
             # created_atが同一秒で並んだ場合は選択列のid降順で決定的に1件へ絞る
-            # （最新superseder判定を supersede_service 側と一致させる）。
+            # （最新superseder判定を supersede_service 側と一致させる。replaced_byは
+            # get_superseded_by_batchと同じく、取り下げられた後継を数えない）。
             union_parts.append(
                 f"SELECT DISTINCT d.id, 'decision' AS type, COALESCE(d.title, d.decision) AS title, d.created_at,"
                 f" (SELECT target_id FROM decision_supersedes WHERE source_id = d.id AND kind = 'replaces' ORDER BY created_at DESC, target_id DESC LIMIT 1) AS replaces_id,"
-                f" (SELECT source_id FROM decision_supersedes WHERE target_id = d.id AND kind = 'replaces' ORDER BY created_at DESC, source_id DESC LIMIT 1) AS replaced_by_id"
+                f" (SELECT s.source_id FROM decision_supersedes s JOIN decisions n ON n.id = s.source_id"
+                f"  WHERE s.target_id = d.id AND s.kind = 'replaces' AND n.retracted_at IS NULL"
+                f"  ORDER BY s.created_at DESC, s.source_id DESC LIMIT 1) AS replaced_by_id"
                 f" FROM decisions d"
                 f" JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id"
                 f"                 AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'"

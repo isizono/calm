@@ -31,7 +31,10 @@ from src.services import ask_service, wait_evidence_service
 from src.services.condition_resolution import VALID_CHECKED_BY
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
-from src.services.supersede_service import is_open_question_decision
+from src.services.supersede_service import (
+    get_superseded_by_batch,
+    is_open_question_decision,
+)
 
 HANDLE_MAX_LEN = 40
 _HANDLE_RE = re.compile(r"^[a-z0-9-]+$")
@@ -110,18 +113,7 @@ def _decision_is_done(conn: sqlite3.Connection, decision_id: int) -> bool:
     ).fetchone()
     if row is None:
         return False
-    has_living_replacement = (
-        conn.execute(
-            """
-            SELECT 1 FROM decision_supersedes s
-            JOIN decisions n ON n.id = s.source_id
-            WHERE s.target_id = ? AND s.kind = 'replaces' AND n.retracted_at IS NULL
-            LIMIT 1
-            """,
-            (decision_id,),
-        ).fetchone()
-        is not None
-    )
+    has_living_replacement = get_superseded_by_batch(conn, [decision_id])[decision_id] is not None
     if _is_open_question_decision(row):
         return row["retracted_at"] is None and has_living_replacement
     return row["retracted_at"] is None and not has_living_replacement
@@ -912,8 +904,8 @@ def _fetch_bound_states(
     """複数の束縛先の現在状態を、束縛の型（最大5種）ごとに1本の問い合わせで読む。
 
     goalの条件が何件あっても、型の数だけ問い合わせを発行する（条件の数に比例しない）。
-    decisionは、生きた置き換え（retractされていないdecisionからkind='replaces'の辺で
-    直接指されていること）も同じ1本の問い合わせでまとめて読む。
+    decisionは、生きた置き換え（supersede_service.get_superseded_by_batch。retractされて
+    いないdecisionからkind='replaces'の辺で直接指されていること）もまとめて読む。
 
     exclude_goal_idはキーワード専用の必須引数（呼び出し元に自己参照循環を意識
     させるため既定値を持たせない。渡さなければ呼び出し時点でTypeErrorになる）。
@@ -1026,24 +1018,26 @@ def _fetch_bound_states(
                 f"SELECT id, title, decision, retracted_at FROM decisions WHERE id IN ({placeholders})", ids
             ).fetchall()
         }
-        replacement_rows = conn.execute(
-            f"""
-            SELECT s.target_id AS target_id, n.id AS source_id,
-                   n.title AS source_title, n.decision AS source_decision
-            FROM decision_supersedes s
-            JOIN decisions n ON n.id = s.source_id
-            WHERE s.target_id IN ({placeholders}) AND s.kind = 'replaces' AND n.retracted_at IS NULL
-            """,
-            ids,
-        ).fetchall()
-        living_replacement: dict[int, dict] = {}
-        for r in replacement_rows:
-            current = living_replacement.get(r["target_id"])
-            if current is None or r["source_id"] > current["source_id"]:
-                living_replacement[r["target_id"]] = {
-                    "source_id": r["source_id"],
-                    "title": r["source_title"] or r["source_decision"],
-                }
+        superseded_by = {
+            target: source
+            for target, source in get_superseded_by_batch(conn, ids).items()
+            if source is not None
+        }
+        successor_titles: dict[int, str] = {}
+        if superseded_by:
+            successor_ids = sorted(set(superseded_by.values()))
+            successor_marks = ",".join("?" * len(successor_ids))
+            successor_titles = {
+                r["id"]: r["title"] or r["decision"]
+                for r in conn.execute(
+                    f"SELECT id, title, decision FROM decisions WHERE id IN ({successor_marks})",
+                    successor_ids,
+                ).fetchall()
+            }
+        living_replacement: dict[int, dict] = {
+            target: {"source_id": source, "title": successor_titles.get(source)}
+            for target, source in superseded_by.items()
+        }
 
         for i in ids:
             row = found.get(i)

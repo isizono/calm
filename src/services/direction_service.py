@@ -17,7 +17,10 @@ decision を同梱する経路と、hint_service が overflow 閾値を件数判
 import sqlite3
 
 from src.services.staleness_service import annotate_staleness
-from src.services.supersede_service import compute_supersede_info_batch
+from src.services.supersede_service import (
+    compute_supersede_info_batch,
+    living_replacement_exists_sql,
+)
 from src.services.tag_service import get_effective_tags_batch_by_ids
 
 DIRECTION_NAMESPACE = "layer"
@@ -137,9 +140,8 @@ def count_direction_decisions(
     get_direction_decisions と同じ絞り込み条件だが、本文・タグ・staleness の解決や
     supersede chain の構築を一切行わない。件数の閾値判定だけが必要な経路で使う。
 
-    supersede 判定は「その decision を target とする decision_supersedes 行が存在するか」で
-    行う。compute_supersede_info_batch の is_superseded は newer 方向（target→source）へ
-    1 ホップでも到達できれば True になるため、EXISTS による直接判定と等価。
+    supersede 判定は supersede_service の生きた置き換え（取り下げられていない後継からの
+    replaces の辺）で行い、get_direction_decisions の is_superseded と同じ規則になる。
 
     Args:
         conn: DB 接続。
@@ -154,10 +156,8 @@ def count_direction_decisions(
         SELECT COUNT(*) AS n FROM decisions d
         JOIN decision_tags dt ON dt.decision_id = d.id AND dt.tag_id = ?
         WHERE d.retracted_at IS NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM decision_supersedes ds WHERE ds.target_id = d.id AND ds.kind = 'replaces'
-          )
-    """
+          AND NOT {living_replacement}
+    """.format(living_replacement=living_replacement_exists_sql("d.id"))
     params: list = [direction_tag_id]
 
     if domain_tag_ids:

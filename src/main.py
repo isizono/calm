@@ -748,7 +748,7 @@ def get_by_ids(
     Returns:
         取得結果（各アイテムの詳細情報）
         typeが'decision'のとき、is_superseded（bool）とsuperseded_by（最新1hopのsupersede元id、
-        無ければnull）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
+        無ければnull。取り下げ済みの後継は数えない）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
         書式は docs/precedent-format.md）があれば precedent（get_decisionsと同形のコンパクト形）
         が付く。節が無いdecisionにはキー自体が無い
         未resolveなdestabilizesエッジを持つdecisionには destabilization（{destabilized_by,

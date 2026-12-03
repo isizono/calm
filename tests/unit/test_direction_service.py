@@ -234,6 +234,22 @@ class TestCountDirectionDecisions:
         assert scoped == 1
         assert unscoped == 2
 
+    def test_retracted_successor_does_not_hide_old_direction(self, temp_db, topic_id):
+        """取り下げた後継は古い方向性を置き換えていない扱いで、COUNT版とget版が同じ答えを返す"""
+        old = _add_direction_decision(topic_id, "旧方向性", "旧")
+        new = _add_direction_decision(topic_id, "誤った新方向性", "誤")
+        _link_supersede(new["decision_id"], old["decision_id"])
+        retract_decision(new["decision_id"])
+
+        conn = get_connection()
+        try:
+            listed = [d["id"] for d in get_direction_decisions(conn)]
+            counted = count_direction_decisions(conn)
+        finally:
+            conn.close()
+        assert listed == [old["decision_id"]]
+        assert counted == 1
+
     def test_matches_get_direction_decisions_length(self, temp_db, topic_id):
         """COUNT版とget版のactive件数が一致する（supersede除外規則の等価性を保証）"""
         old = _add_direction_decision(topic_id, "旧", "旧")

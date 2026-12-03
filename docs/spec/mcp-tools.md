@@ -207,6 +207,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `tags: list[string]`
 - `related_decisions: [{id, title, distance}]`（add_decisions返り値のみ）
 - `retracted_at: string | null`
+- `is_superseded: bool`、`superseded_by: int | null`（読み出し応答に付く算出フィールド）。置き換え済みかは「生きた置き換え」、つまり取り下げられていない後継からの`supersedes`の辺があるかだけで決める。誤りとして後継を取り下げると、古いdecisionはまた有効に戻る。`get_decisions`・`get_by_ids`・`search`・`pull_precedents`・方向性の一覧と件数・goalの束縛先の判定・pinの表示はすべてこの規則に従う。`supersede_chain`（経緯の表示）は取り下げ済みのdecisionも含めて辿る
 - `destabilization: {destabilized_by: [source_id, ...], unresolved_count: int, latest_source: source_id | null, sources: [{decision_id, title, created_at, kind_reason}, ...]}`
   （`get_decisions`/`get_by_ids`/`check_in`のanchor.pinned.decisions/`pull_precedents`の読み出し応答のみに付く算出フィールド。
   未resolveなdestabilizesエッジ（`add_relation(relation_type="destabilizes")`で登録、`resolve_destabilization`で解消）を
