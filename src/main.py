@@ -1672,8 +1672,8 @@ def resolve_destabilization(
 
     resolution:
     - "reaffirmed": targetの結論を再確認した（揺らぎ解消、結論変更なし）。
-    - "revised": revised_to_decision_id（新結論のdecision ID）を記録する。
-      supersedesエッジ張り（add_relation(relation_type="supersedes")）は別途呼び出し側で行う。
+    - "revised": revised_to_decision_id（新結論のdecision ID）を記録し、新結論がtargetを置き換える
+      supersedesの辺も同時に張る（pinも移る。戻すならremove_relation）。応答にsupersedes_added。
     - "retracted": targetを実際にretractする（decisions.retracted_atを更新、既存のretract経路と統合）。
 
     エッジ自体（decision_supersedes側）は削除しない（履歴保存）。resolution行が存在する
@@ -1690,7 +1690,7 @@ def resolve_destabilization(
         note: 自由記述の注記
 
     Returns:
-        成功時: {"resolved": bool, "already_resolved": bool}
+        成功時: {"resolved": bool, "already_resolved": bool}（revisedならsupersedes_added、pins_transferred）
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     return destabilization_service.resolve_destabilization(

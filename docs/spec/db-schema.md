@@ -337,6 +337,8 @@ decision 間の有向関係。`kind`列で意味論を2つに分ける。`replac
 
 `decision_supersedes`の`kind='destabilizes'`エッジ1本ごとの解消記録。エッジ自体は解消後も`decision_supersedes`から削除しない（履歴保存）。
 
+`resolution='revised'`で解消すると、同じトランザクションで`revised_to_decision_id`が`target_id`を置き換える`decision_supersedes`の`kind='replaces'`の行を張る（既にあれば何もしない）。この行が「改訂の解消でサーバーが張った置き換え」であることは、`decision_supersedes`側には残らず、この解消記録（`target_id`・`revised_to_decision_id`の組）が主体の記録になる。`remove_relation(relation_type="supersedes")`で辺を外しても解消記録は残る。
+
 関連 migration: 0063
 
 カラム一覧・インデックス: `db-schema-tables.md` の `decision_destabilization_resolutions` 節参照。

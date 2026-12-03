@@ -15,6 +15,7 @@ from src.services.destabilization_service import (
     suggest_destabilized_candidates,
 )
 from src.services.relation_service import add_relation
+from src.services.supersede_service import get_superseded_by_batch
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision
 
@@ -178,6 +179,14 @@ class TestResolveDestabilizationReaffirmed:
         assert _get_retracted_at(d["target_id"]) is None
 
 
+def _superseded_by(decision_id: int) -> int | None:
+    conn = get_connection()
+    try:
+        return get_superseded_by_batch(conn, [decision_id])[decision_id]
+    finally:
+        conn.close()
+
+
 class TestResolveDestabilizationRevised:
     """resolution='revised'"""
 
@@ -189,7 +198,7 @@ class TestResolveDestabilizationRevised:
             revised_to_decision_id=d["revised_to_id"],
         )
         assert "error" not in result
-        assert result == {"resolved": True, "already_resolved": False}
+        assert result == {"resolved": True, "already_resolved": False, "supersedes_added": 1}
 
         row = _get_resolution_row(d["source_id"], d["target_id"])
         assert row is not None
@@ -197,6 +206,46 @@ class TestResolveDestabilizationRevised:
         assert row["revised_to_decision_id"] == d["revised_to_id"]
 
         assert _get_retracted_at(d["target_id"]) is None
+
+    def test_revised_marks_target_replaced_by_new_conclusion(self, decisions):
+        """改訂で解消すると、新結論がtargetを置き換えた印が同じ書き込みで張られる"""
+        d = decisions
+        resolve_destabilization(
+            d["source_id"], d["target_id"], "revised",
+            revised_to_decision_id=d["revised_to_id"],
+        )
+
+        assert _superseded_by(d["target_id"]) == d["revised_to_id"]
+
+    def test_revised_with_existing_supersede_edge_adds_nothing(self, decisions):
+        """呼び出し側が先に置き換えの辺を張っていても重複せず、解消は成立する"""
+        d = decisions
+        add_relation(
+            "decision", d["revised_to_id"], [{"type": "decision", "ids": [d["target_id"]]}],
+            relation_type="supersedes",
+        )
+        result = resolve_destabilization(
+            d["source_id"], d["target_id"], "revised",
+            revised_to_decision_id=d["revised_to_id"],
+        )
+
+        assert result == {"resolved": True, "already_resolved": False, "supersedes_added": 0}
+        assert _superseded_by(d["target_id"]) == d["revised_to_id"]
+
+    def test_revised_that_would_cycle_is_rejected_without_resolution_row(self, decisions):
+        """targetが既に新結論を置き換えていると循環になり、解消記録も残さない"""
+        d = decisions
+        add_relation(
+            "decision", d["target_id"], [{"type": "decision", "ids": [d["revised_to_id"]]}],
+            relation_type="supersedes",
+        )
+        result = resolve_destabilization(
+            d["source_id"], d["target_id"], "revised",
+            revised_to_decision_id=d["revised_to_id"],
+        )
+
+        assert result["error"]["code"] == "CIRCULAR_SUPERSEDES"
+        assert _get_resolution_row(d["source_id"], d["target_id"]) is None
 
 
 class TestResolveDestabilizationRetracted:
