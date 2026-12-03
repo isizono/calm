@@ -209,7 +209,10 @@ def _detect_closed_goal_leftover(conn: sqlite3.Connection, window: _Window, _: _
     """判定済みgoalに残ったopen条件。
 
     判定済みは verdict ではなく closed で見る。差し戻したgoalは verdict を残したまま
-    closed=0 に戻り、その条件は生きているため。
+    closed=0 に戻り、その条件は生きているため。judge_goal は判定時に残りの条件を
+    waived にするので、新しく判定したgoalはここに出ない。出るのはそうなる前に判定した
+    旧データと、判定後に直接書き換えられた条件で、旧データは保守スクリプト
+    scripts/waive_closed_goal_leftovers.py で一度だけ片付ける。
     """
     rows = conn.execute(
         """

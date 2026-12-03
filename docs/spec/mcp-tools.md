@@ -140,7 +140,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | 名前 | 数えるもの | 前回比の基準 |
 | --- | --- | --- |
 | `stale_in_progress` | 最終更新とheartbeatの新しい方が`days`日より古い、in_progressのアクティビティ | 同じ`days`の記録 |
-| `closed_goal_leftover` | 判定済み（`closed=1`）のgoalに残ったopenの条件 | 直近の記録 |
+| `closed_goal_leftover` | 判定済み（`closed=1`）のgoalに残ったopenの条件。`judge_goal`は判定時に残りをwaivedにするので、出るのは判定で見送るようになる前の旧データ（保守スクリプト`scripts/waive_closed_goal_leftovers.py`の`--apply`で一度だけ片付ける。書き換える前にmanualのスナップショットを取る） | 直近の記録 |
 | `human_wait_age` | openのaskと、未判定goalの人担当のopen条件（紐づく作業が無いgoalも含む）。待ち始めの古い順 | 直近の記録 |
 | `auto_ask_noise` | 期間内に作られた自動ask（`stop-escalation`タグ）。割合と取り下げ率は`why`に書く | 同じ`days`の記録 |
 | `tool_misuse` | 期間内に発生があった、dismissed以外のツール引数エラー。findingはツールごとに1件。既知の別名でも前回の記録でもない引数名は、`type="arg_alias_candidate"`の実例と`why`に出す | 直近の記録との累計の差 |

@@ -733,6 +733,63 @@ def update_goal(
 # ========================================
 
 
+def _auto_waive_open_conditions(conn: sqlite3.Connection, goal_id: int, judged_by: str) -> int:
+    """判定したgoalのopenの条件を、差し戻しで戻せる目印付きでwaivedにする。件数を返す。
+
+    状態を変えた書き込みは確認の主体も残す。判定者（session/human）を当てる。
+    """
+    cursor = conn.execute(
+        """
+        UPDATE goal_conditions
+        SET state = 'waived',
+            note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :auto
+                        ELSE :auto || char(10) || note END,
+            updated_at = CURRENT_TIMESTAMP,
+            checked_at = CURRENT_TIMESTAMP, checked_by = :checked_by
+        WHERE goal_id = :goal_id AND state = 'open'
+        """,
+        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id, "checked_by": _JUDGED_BY_TO_CHECKED_BY[judged_by]},
+    )
+    return cursor.rowcount
+
+
+def find_closed_goal_leftovers_with_conn(conn: sqlite3.Connection) -> list[dict]:
+    """判定済み（closed=1）なのにopenの条件が残るgoalを、判定の古い順に返す。
+
+    judge_goalは判定時に残りの条件をwaivedにするので、ここに出るのはそうなる前に判定した
+    goalだけ。各要素は {goal_id, handle, judged_by, judged_at, open_conditions}。
+    """
+    rows = conn.execute(
+        """
+        SELECT g.id, g.handle, g.judged_by, g.judged_at, COUNT(gc.id) AS open_conditions
+        FROM goals g JOIN goal_conditions gc ON gc.goal_id = g.id
+        WHERE g.closed = 1 AND gc.state = 'open'
+        GROUP BY g.id
+        ORDER BY g.judged_at ASC, g.id ASC
+        """
+    ).fetchall()
+    return [
+        {
+            "goal_id": r["id"], "handle": r["handle"], "judged_by": r["judged_by"],
+            "judged_at": r["judged_at"], "open_conditions": r["open_conditions"],
+        }
+        for r in rows
+    ]
+
+
+def waive_closed_goal_leftovers_with_conn(conn: sqlite3.Connection) -> int:
+    """判定済みgoalに残ったopenの条件を、判定時と同じやり方でwaivedにする。件数を返す。
+
+    判定で条件を見送るようになる前に判定したgoalの片付け用（一度だけ走らせる保守
+    スクリプトから呼ぶ）。目印付きのnoteにするので、差し戻せばopenに戻る。
+    確認の主体はそのgoalの判定者。トランザクションは呼び出し側が持つ。
+    """
+    return sum(
+        _auto_waive_open_conditions(conn, g["goal_id"], g["judged_by"] or "session")
+        for g in find_closed_goal_leftovers_with_conn(conn)
+    )
+
+
 def judge_goal_with_conn(
     conn: sqlite3.Connection,
     goal_id: int,
@@ -817,19 +874,7 @@ def judge_goal_with_conn(
         strip_entity_id_inplace(goal_ref, "goal_id")
         return {"info": "GOAL_ALREADY_CLOSED", "goal": goal_ref}
 
-    conn.execute(
-        """
-        UPDATE goal_conditions
-        SET state = 'waived',
-            note = CASE WHEN TRIM(COALESCE(note, '')) = '' THEN :auto
-                        ELSE :auto || char(10) || note END,
-            updated_at = CURRENT_TIMESTAMP,
-            checked_at = CURRENT_TIMESTAMP, checked_by = :checked_by
-        WHERE goal_id = :goal_id AND state = 'open'
-        """,
-        # 状態を変えた書き込みは確認の主体も残す。判定者（session/human）をそのまま当てる
-        {"auto": _AUTO_WAIVE_NOTE, "goal_id": goal_id, "checked_by": _JUDGED_BY_TO_CHECKED_BY[judged_by]},
-    )
+    _auto_waive_open_conditions(conn, goal_id, judged_by)
 
     to_close = conn.execute(
         """
