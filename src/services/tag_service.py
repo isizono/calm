@@ -1150,6 +1150,8 @@ def update_tag(
                 f"UPDATE {table} SET tag_id = ? WHERE tag_id = ?",
                 (canonical_id, tag_id),
             )
+        # 対象（subjects）の対応タグもcanonical側へ。残すとcheck_inのタグ一致で対象が出なくなる
+        conn.execute("UPDATE subjects SET tag_id = ? WHERE tag_id = ?", (canonical_id, tag_id))
 
         conn.commit()
 

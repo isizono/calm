@@ -20,6 +20,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | 終了条件（goal） | `set_goal`, `update_goal`, `judge_goal`, `get_goal` | アクティビティの終了条件の設定・条件の追加や状態変更・達成/失敗の判定・全条件と紐づくアクティビティの取得 |
 | タグ | `search_tags`, `update_tag`, `analyze_tags`, `demote_tag_notes` | タグの検索、notes・エイリアス・退役状態等の更新、タグ共起分析、notesの指定セクションの資材への退避 |
 | ピン | `add_pin`, `remove_pin` | エンティティ間のpin（強調的な関連付け）の追加・削除 |
+| 対象 | `set_subject`, `get_subject` | 機械・repoなど対象と、その事実・別名・記録とのつながりの登録・参照 |
 | 取り消し | `retract` | 決定事項・ログ・資材の論理削除 |
 | 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview`, `find_answers` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/止まった作業/直近完了/裁定待ち/残件の内訳を一望取得、ユーザーに質問する前に記録から答えを探す |
 | セッション | `get_sessions`, `set_session_alias` | 稼働中セッションの表示名→別名の対応表取得、自セッションの別名の付け替え |
