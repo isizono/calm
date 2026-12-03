@@ -1218,21 +1218,23 @@ def get_goal(
 def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
-    DBの現状から4節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
-    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)がdays日以内
+    DBの現状から5節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
+    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内
+    - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
+      （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
     - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
     - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
       （kind="meta"はlimitに関わらず必ず含む）、未判定goalの人担当のopenな条件（goal_human_waiting と、閉じた
       activityに残ったgoal_human_stale）
-    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count
+    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
     Args:
-        days: 鮮度窓・遡り窓の日数（既定7）
+        days: recently_doneの遡り窓の日数（既定7）
         limit: 各節の要素数上限（既定20、100超は100。実効値はparams.limit）
 
     Returns:
-        {"generated_at", "params", "working", "recently_done", "awaiting_human", "backlog"}
+        {"generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog"}
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
     return overview_service.get_overview(days=days, limit=limit)

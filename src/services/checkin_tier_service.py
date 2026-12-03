@@ -318,6 +318,27 @@ def _transition_status(activity_id: int, activity: dict) -> None:
         activity["status"] = "in_progress"
 
 
+def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> None:
+    """check_inしたactivityのheartbeatを今にする。
+
+    heartbeatはStop hookが打つが、hookの無い経路（claude.aiのコネクタなど）から
+    作業していると一度も打たれず、get_overviewで「止まっている」と出てしまう
+    （D#4777）。check_inは着手・再開の宣言なので、その時点の生存とみなす。
+    statusをin_progressにできたときだけ呼ぶ（できなかったcompleted等を生きていると
+    見せないため）。書いてすぐcommitする。失敗してもcheck_inは止めず、rollbackも
+    しない（失敗した文はSQLiteが自分で取り消し、connの他の書き込みを巻き込まない）。
+    """
+    try:
+        conn.execute(
+            "UPDATE activities SET last_heartbeat_at = datetime('now'), "
+            "last_heartbeat_session_id = COALESCE(?, last_heartbeat_session_id) WHERE id = ?",
+            (session_id, activity_id),
+        )
+        conn.commit()
+    except Exception:
+        logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
+
+
 def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict:
     """goalブロックの組み立てを本体と別のtryで囲む。失敗しても他のキーは失わず、
 
@@ -404,6 +425,8 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
         activity = static["activity"]
         _transition_status(activity_id, activity)
+        if activity["status"] == "in_progress":
+            _touch_heartbeat(conn, activity_id, session_id)
 
         immediate_hints = _get_immediate_hints(conn, activity_id)
         pending_asks = get_pending_asks_with_conn(conn, activity_id)
