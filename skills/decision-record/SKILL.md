@@ -91,7 +91,7 @@ user-invocable: false
 
 記録する決定が既存の決定を覆す（同じ問いに別の結論を出した、前の決定の前提を外した）と分かったら、その場で置き換えの印を張る。古い決定は書き換えず、retractもしない（いつ・なぜ方針が変わったかを後から辿れるように残す）。印が無いと、古い決定は生きた合意として判例や一覧に出続ける。印が張られれば、置き換え済みで置き換え先がどれかが読み手に分かる。
 
-- **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる
+- **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる。応答の `created` の要素に `supersedes` が返らなければ、つないでいるサーバーがこの引数を知らない古い版で、印は張られていない。下の `add_relation` で張り直す
 - **記録した後に分かったとき**（応答の `related_decisions` や `existing_direction_decisions` を見て気づいた、など）: `add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")` で張る
 - 印を張るのに人の確認は要らない（`remove_relation` で外せる、戻せる変更なので）
 - 覆したのが古い決定の一部だけ、または新旧のどちらが今の合意か決めきれないときは印を張らない。その場で `report_signal(kind="contradiction")` を呼び、どちらが今の合意かをユーザーと確かめる（中身の問いであり、運用の承認ではない）

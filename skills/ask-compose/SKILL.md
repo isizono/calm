@@ -144,6 +144,7 @@ context:
 
 - 待ちに当たる人の条件がすでにgoalにあるなら、`add_ask` の引数 `condition_ids` にその条件のidを渡す。新しい条件は足されず、その条件がこのaskに結ばれる
 - askが閉じると結んだ条件も一緒に閉じる。triage（promote/dismiss）と`resolves`は `satisfied`、withdrawは `add_ask` が足した条件を `waived` にし、`condition_ids` で結んだ既存の条件は束縛だけを外してopenに残す。askが二つ以上のgoalの作業を止めていれば、どのgoalの条件も閉じる
+- 応答に `goal_conditions` が無い（空の配列でなく、キーそのものが無い）ときは、つないでいるサーバーが結び付けを持たない古い版で、待ちはどの条件にも結ばれていない。`condition_ids` も効いていない。ほかの手順へ進む前に、`blocks` の作業のgoalへ `update_goal(goal_id, changes=[{"op": "add", "statement": <問い>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}])` で手で結ぶ（goalが無ければ下の `set_goal`）。古いサーバーではaskを閉じても条件は閉じないので、askを閉じたら `update_goal` で条件も閉じる
 - 応答に `goal_unlinked`（goalの無い作業）が出たら、その作業にgoalが無いので結べていない。応答の `goal_hint` を見て、`set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": <このaskで決まることを真偽の付く1文で>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}, ...]}})` でgoalを作る。Claudeが自力で到達できる条件も推せるなら一緒に書く
 
 ask を起票するのは、その場で聞けずユーザーが離席中・セッションをまたぐときに限る（発動契機のとおり）。その場で聞けるなら ask を起票せず、聞いて `decision-record` で決定として記録する。
