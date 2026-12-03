@@ -573,7 +573,7 @@ def get_activities(
 
 
 def _attach_later_records(conn, result: dict) -> None:
-    """人の返事で止まっている活動に、待ち始めより後の別の記録があれば足す（in-place）。"""
+    """印だけの人待ち（askにも人の条件にも無い）の活動に、待ち始めより後の別の記録があれば足す（in-place）。"""
     from src.services import wait_evidence_service
 
     found = wait_evidence_service.later_records_for_activities(

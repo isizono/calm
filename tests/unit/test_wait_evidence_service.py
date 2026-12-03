@@ -832,6 +832,45 @@ class TestWaitingActivities:
         assert [(w["type"], w["id_raw"]) for w in waits] == [("activity", activity_id)]
         assert waits[0]["title"] == "[未合意] workspaceのsudo pacman許可を外す"
 
+    def test_check_in_asks_to_record_a_wait_shown_only_by_marks(self, temp_db):
+        activity_id = self._waiting()
+
+        control = collect_and_assemble(activity_id)["control"]
+
+        assert control["unrecorded_wait"] == we.UNRECORDED_WAIT_HINT
+
+    def test_wait_recorded_as_open_ask_is_not_counted_on_the_activity(self, temp_db):
+        _filler(30)
+        activity_id = self._waiting()
+        ask_service.add_ask("sudo pacman の許可を外してよいか", tags=["domain:test"], blocks=[activity_id], notify=False)
+        _log(_topic("別"), "Bash(sudo pacman:*) の許可をworkspaceの設定から外した")
+
+        conn = get_connection()
+        try:
+            assert we.unrecorded_waiting_activity_ids(conn, [activity_id]) == []
+            assert we.later_records_for_activities(conn, [activity_id]) == {}
+            types = {w["type"] for w in we.scan_open_waits(conn)}
+        finally:
+            conn.close()
+        control = collect_and_assemble(activity_id)["control"]
+
+        # 待ちはaskの側で突き合わせ、活動は待ちの源として数えない
+        assert "activity" not in types
+        assert "unrecorded_wait" not in control
+
+    def test_wait_recorded_as_goal_human_condition_is_not_counted_on_the_activity(self, temp_db):
+        activity_id = self._waiting()
+        goal_service.set_goal(activity_id, {"new": {
+            "handle": "g-pacman", "statement": "許可の扱いが決まる",
+            "conditions": [{"statement": "いしぞのが許可を外すか決める", "actor": "human"}],
+        }})
+
+        conn = get_connection()
+        try:
+            assert we.unrecorded_waiting_activity_ids(conn, [activity_id]) == []
+        finally:
+            conn.close()
+
 
 class TestFindAnswers:
     """項目に結び付かない自由な質問。実際にあった「Linux機のGPU」の聞き方で作る。"""

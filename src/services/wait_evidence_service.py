@@ -484,18 +484,52 @@ _ACTIVITY_TEXT_MAX = 600
 _WAITING_STATUSES = ("pending", "in_progress")
 
 
+UNRECORDED_WAIT_HINT = (
+    "題名・説明は人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
+    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない"
+)
+
+
 def is_waiting_activity(title: str, description: str) -> bool:
     """人の返事で止まっている活動か（題名の印か、説明の言い回しで判断する）。"""
     return bool(_WAITING_TITLE.match(title) or _WAITING_DESCRIPTION.search(description or ""))
 
 
-def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
-    """人の返事で止まっている活動を待ち項目にする。それ以外の活動とcompleted等は含めない。
+def _activities_with_recorded_wait(conn: sqlite3.Connection, activity_ids: list[int]) -> set[int]:
+    """人待ちがaskかgoalの人の条件として記録されている活動。
 
-    待ち始めは活動の作成時刻。最終更新はcheck_inや状態の変更のたびに今へ進むので、
-    check_inした瞬間に後の記録が見えなくなる。語は題名と説明の先頭から取る（説明は長く、
-    全文から取ると語が多すぎる）。同じスレッドは活動自身とその親から数える。
+    openのaskがその活動を止めている、その活動のgoal（未判定）に人担当のopen条件がある、
+    未判定goalの人担当のopen条件がその活動に束縛されている、のどれか。
     """
+    placeholders = ",".join("?" * len(activity_ids))
+    rows = conn.execute(
+        f"""
+        SELECT a.id FROM activities a
+        WHERE a.id IN ({placeholders}) AND (
+            EXISTS (
+                SELECT 1 FROM ask_blocks ab JOIN asks k ON k.id = ab.ask_id
+                WHERE ab.activity_id = a.id AND k.status = 'open'
+            )
+            OR EXISTS (
+                SELECT 1 FROM goal_activities ga
+                JOIN goals g ON g.id = ga.goal_id
+                JOIN goal_conditions gc ON gc.goal_id = g.id
+                WHERE ga.activity_id = a.id AND g.closed = 0
+                  AND gc.actor = 'human' AND gc.state = 'open'
+            )
+            OR EXISTS (
+                SELECT 1 FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+                WHERE gc.bound_type = 'activity' AND gc.bound_id = a.id AND g.closed = 0
+                  AND gc.actor = 'human' AND gc.state = 'open'
+            )
+        )
+        """,
+        activity_ids,
+    ).fetchall()
+    return {row["id"] for row in rows}
+
+
+def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) -> list[sqlite3.Row]:
     if not activity_ids:
         return []
     placeholders = ",".join("?" * len(activity_ids))
@@ -506,6 +540,32 @@ def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[Wa
         """,
         activity_ids,
     ).fetchall()
+    marked = [row for row in rows if is_waiting_activity(row["title"], row["description"])]
+    if not marked:
+        return []
+    recorded = _activities_with_recorded_wait(conn, [row["id"] for row in marked])
+    return [row for row in marked if row["id"] not in recorded]
+
+
+def unrecorded_waiting_activity_ids(conn: sqlite3.Connection, activity_ids: list[int]) -> list[int]:
+    """印で人待ちを示すのに、待ちがaskにもgoalの人の条件にも記録されていない活動。
+
+    人待ちの真実源はaskとgoalの人の条件で、題名の印は移行前の名残り。印だけの活動は
+    check_inで条件にするよう案内する（UNRECORDED_WAIT_HINT）。
+    """
+    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids)]
+
+
+def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
+    """印で人待ちを示すが、待ちがaskにも人の条件にも無い活動を待ち項目にする。
+
+    askか人の条件があれば、その項目の側で突き合わせるので、活動では数えない（待ちの源を
+    二重にしない）。印だけの活動は条件に移し終えるまでの経過措置として残す。
+    待ち始めは活動の作成時刻。最終更新はcheck_inや状態の変更のたびに今へ進むので、
+    check_inした瞬間に後の記録が見えなくなる。語は題名と説明の先頭から取る（説明は長く、
+    全文から取ると語が多すぎる）。同じスレッドは活動自身とその親から数える。
+    """
+    rows = _unrecorded_waiting_rows(conn, activity_ids)
     return [
         WaitItem(
             key=("activity", row["id"]),
@@ -515,7 +575,6 @@ def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[Wa
             thread_activity_ids=(row["id"],),
         )
         for row in rows
-        if is_waiting_activity(row["title"], row["description"])
     ]
 
 
@@ -603,8 +662,8 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 
 
 def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
-    """openのask、未判定goalの人担当のopen条件、人の返事で止まっている活動を全部突き合わせ、
-    後の記録がある項目を返す。
+    """openのask、未判定goalの人担当のopen条件、印で人待ちを示すが待ちがaskにも条件にも
+    無い活動を全部突き合わせ、後の記録がある項目を返す。
 
     定期の点検（audit_workflowの検出器など）から呼ぶ。待ち始めの古い順に
     {type, id_raw, title, since, later_records} を返す。
