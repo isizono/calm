@@ -825,7 +825,7 @@ def update_tag(
         notes: そのタグの文脈で作業するときAIに自動注入される教訓・運用ルール（全文置換）。全文で置いて
             よいのは行動を変える取扱注意のみで、仕様・状態・手順・歴史は正典に置き1行ポインタにする
             （規約は demote_tag_notes のdocstring）。文字数上限超過時は先に demote_tag_notes で退避して縮める
-        canonical: エイリアス先タグ。設定時に既存の紐付け（topic_tags等4テーブル）をcanonical側へ付け替える
+        canonical: エイリアス先タグ。設定時に記録・ask・pin・対象が持つこのタグをcanonical側へ付け替える
             （設定時の1回のみ。上書きしても戻らない）。""（空白のみも同じ）で解除。連鎖不可、notes付き
             タグはエイリアスにできない。archivedタグとの組み合わせはARCHIVED_CANONICAL_INVALID
         rename: 新しいタグ名（namespace変更可。例: "hooks"→"domain:hooks"）。紐付けは維持、既存名と衝突はエラー

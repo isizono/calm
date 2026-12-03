@@ -251,6 +251,10 @@ namespace + name による分類タグ。
 - 0009 で新設。当初 namespace CHECK は `('', 'domain', 'scope', 'mode')`
 - 0014 で `scope` を素タグに降格、`mode` → `intent` リネーム、CHECK = `('', 'domain', 'intent')`
 - 0012 で notes、0015（重複番号片方）で canonical_id、0024 で description 追加
+- canonical_id を設定する（別名に統合する）と、`tag_service.TAG_REFERENCES` に並ぶ列をすべて
+  canonical 側へ付け替える。記録の5つの中間表・`ask_tags`・tag が起点か終点の `pins`・`subjects.tag_id`。
+  主キーが重なる行は先に消し、tag 同士の pin が自分自身を指すようになったものも消す。
+  `hint_cooldowns` は一時的な抑止の状態なので付け替えない
 - 0039（重複番号片方 `extend_tag_namespace`）で namespace CHECK 制約自体を撤廃し、任意 TEXT を受け付ける形に再構築（妥当性は Python 層で検証）
 - 0061 で archived_at / archived_reason 追加。tag notes の自動注入からは除外しつつ、
   search 等の取得系では削除せずラベル付きで下位表示するための退役フラグ
