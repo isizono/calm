@@ -60,7 +60,8 @@ def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, i
     返さず、語の中身も読めない。そのため、(1) 孤立行の rowid を後から search_index の
     別の記録が使った行（2つの記録の語が1つの rowid に混ざる）は対応行ありに見え、
     (2) 挿入時と違う値で 'delete' された行の残り（docsize は消え、語だけが残る）は
-    走査に現れない。どちらも索引の全量作り直しでしか見つけられず、消せない。
+    走査に現れない。どちらも見つけられず、索引の全量作り直し
+    （rebuild_search_index_fts_with_conn）でしか消せない。
     """
     try:
         fts_orphan = conn.execute(
@@ -78,6 +79,50 @@ def count_search_index_inconsistencies(conn: sqlite3.Connection) -> tuple[int, i
     except sqlite3.OperationalError:
         return 0, 0
     return fts_orphan, retracted
+
+
+# search_index の各行を元の表の現在値から FTS5 に入れ直す SELECT。式は各 INSERT トリガーと
+# 同じ（decision は FTS の title に本文、body に理由）。元の行が無い search_index の行は入れない
+# （title/body が NULL の行を作らない）。手順は migration 0072・0097 と同じ。
+_REBUILD_FTS_SELECT = """
+SELECT
+  si.id,
+  CASE si.source_type
+    WHEN 'decision' THEN d.decision
+    WHEN 'log' THEN l.title
+    WHEN 'material' THEN m.title
+    WHEN 'topic' THEN t.title
+    WHEN 'activity' THEN a.title
+  END,
+  CASE si.source_type
+    WHEN 'decision' THEN d.reason
+    WHEN 'log' THEN l.content
+    WHEN 'material' THEN m.content
+    WHEN 'topic' THEN t.description
+    WHEN 'activity' THEN a.description
+  END
+FROM search_index si
+LEFT JOIN decisions d ON si.source_type = 'decision' AND si.source_id = d.id
+LEFT JOIN discussion_logs l ON si.source_type = 'log' AND si.source_id = l.id
+LEFT JOIN materials m ON si.source_type = 'material' AND si.source_id = m.id
+LEFT JOIN discussion_topics t ON si.source_type = 'topic' AND si.source_id = t.id
+LEFT JOIN activities a ON si.source_type = 'activity' AND si.source_id = a.id
+WHERE COALESCE(d.id, l.id, m.id, t.id, a.id) IS NOT NULL
+"""
+
+
+def rebuild_search_index_fts_with_conn(conn: sqlite3.Connection) -> int:
+    """search_index_fts を全量で作り直し、入れ直した行数を返す。commit は呼び出し側。
+
+    contentless FTS5 は 'rebuild' が使えないので 'delete-all' で全消去し、search_index の
+    各行を元の表の現在値から入れ直す。search_index に対応行の無い孤立行や、rowid の衝突・
+    削除値の食い違いで語が混ざった行もこれで消える。取り下げ済みなのに search_index に
+    残る行はここでは消さない（vec_index と一緒に消すため、その記録をもう一度 retract する）。
+    保守スクリプト scripts/rebuild_search_index_fts.py から呼ぶ。
+    """
+    conn.execute("INSERT INTO search_index_fts(search_index_fts) VALUES('delete-all')")
+    cur = conn.execute("INSERT INTO search_index_fts (rowid, title, body)" + _REBUILD_FTS_SELECT)
+    return cur.rowcount
 
 
 _RETRACTED_INDEXED_REF_LIMIT = 3

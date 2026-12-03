@@ -5,10 +5,14 @@ tests/unit/test_search_health_service.py が check_search_health() 自体の閾�
 再起動しても重複しないdedup）をin-process importで検証する。
 """
 import json
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from hooks import session_start_hook
 from src.db import get_connection
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _seed_many(conn, count: int, *, degraded: bool, qe_expansions: list, start_days_ago: float = 0.1,
@@ -176,7 +180,10 @@ def test_index_inconsistency_yields_one_line_warning_and_signal(temp_db):
         assert text.count("\n") == 1
         assert "全文索引の不整合" in text
         assert "diagnostics_json" not in text
-        assert "全量作り直し" in text
+        # 案内が名指す作り直しのスクリプトが実在する（案内と保守スクリプトの食い違いで落ちる）
+        scripts = re.findall(r"scripts/[A-Za-z0-9_]+\.py", text)
+        assert scripts == ["scripts/rebuild_search_index_fts.py"]
+        assert all((_REPO_ROOT / s).is_file() for s in scripts)
         assert "retract" not in text
         rows = _signal_rows(conn, "hook:search_health")
         assert [r["summary"] for r in rows] == ["全文索引にsearch_indexと合わない行がある"]
@@ -199,7 +206,7 @@ def test_retracted_leftover_hint_names_records_and_retract_again(temp_db):
         assert text.count("\n") == 1
         assert "もう一度retract" in text
         assert f"material {m}" in text
-        assert "全量作り直し" not in text
+        assert "rebuild_search_index_fts" not in text
     finally:
         conn.close()
 

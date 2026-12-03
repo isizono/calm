@@ -776,7 +776,7 @@ UPDATE トリガーは 0096 から、FTS に入れる列と search_index.title �
 
 FTS5 の行は contentless なので、消すときは挿入時と同じ値を渡す。decision は FTS の title に本文（`decision`）を入れ、search_index.title には表示用の `COALESCE(title, decision)` を入れるので、削除では search_index.title でなく本文を渡す（`retract_service._FTS_TITLE_QUERY`）。
 
-索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意の直し方は種類で分ける。取り下げ済みで残る行は、その記録をもう一度 retract すれば消える（retract は取り下げ済みの記録でも索引に残った行を消す。注意に対象の記録を最大3件出す）。対応行の無い行はツールからは直せず、0097 と同じ全量の作り直しを migration で行う。
+索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意の直し方は種類で分ける。取り下げ済みで残る行は、その記録をもう一度 retract すれば消える（retract は取り下げ済みの記録でも索引に残った行を消す。注意に対象の記録を最大3件出す）。対応行の無い行はツールからは直せず、保守スクリプト `scripts/rebuild_search_index_fts.py`（実装は `search_health_service.rebuild_search_index_fts_with_conn`）で 0097 と同じ全量の作り直しをする（作り直す前に manual のスナップショットを取る）。
 
 retract 時は search_index / search_index_fts / vec_index（embedding_service経由）から該当エントリを同一SAVEPOINT内で物理削除する（`retract_service._delete_search_index_entry` + `embedding_service.delete_embedding_with_conn`）。§8 課題6(b) の「retractしてもsearch_indexの物理削除がない」という記述は古く、現在は物理削除される。
 

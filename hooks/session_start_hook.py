@@ -1071,7 +1071,7 @@ def _build_search_health_section(conn, session_id: str | None = None, source: st
     if result.degraded_unhealthy or result.qe_unhealthy:
         hints.append("search_telemetryのdiagnostics_jsonを集計して確認してください。")
     if result.fts_orphan_count:
-        hints.append("対応行の無い行は索引の全量作り直し（migration）で消えます。")
+        hints.append("対応行の無い行はscripts/rebuild_search_index_fts.pyで作り直すと消えます。")
     if result.retracted_indexed_count:
         refs = "、".join(result.retracted_indexed_refs)
         more = "ほか" if result.retracted_indexed_count > len(result.retracted_indexed_refs) else ""

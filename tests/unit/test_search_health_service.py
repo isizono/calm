@@ -12,6 +12,7 @@
 9. degraded=Trueの行はクエリ拡張側の母集団から除外される（embedding停止との二重検知を避ける）
 10. 全文索引に search_index と合わない行（対応行の無い FTS の行、取り下げ済みなのに
     search_index に残る行）があれば、サンプル数に関係なく異常判定（index_unhealthy）
+11. 全量の作り直し（rebuild_search_index_fts_with_conn）で孤立行が消え、生きている記録は残る
 """
 import json
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,11 @@ from datetime import UTC, datetime, timedelta
 from src import config
 from src.db import get_connection
 from src.services.material_service import add_material
-from src.services.search_health_service import check_search_health
+from src.services.search_health_service import (
+    check_search_health,
+    count_search_index_inconsistencies,
+    rebuild_search_index_fts_with_conn,
+)
 
 _DEFAULTS = dict(
     window_days=7,
@@ -297,3 +302,46 @@ def test_index_inconsistencies_are_counted_and_unhealthy(temp_db):
     assert result.index_unhealthy is True
     assert result.is_healthy is False
     assert result.warnings == ["- 全文索引の不整合: 対応行の無い行1件、取り下げ済みで残る行1件"]
+
+
+def _fts_hits(conn, term: str) -> list[int]:
+    return [r[0] for r in conn.execute(
+        "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH ?", (term,)
+    ).fetchall()]
+
+
+def test_rebuild_removes_orphans_and_keeps_live_rows(temp_db):
+    """全量の作り直しで、対応行の無い行と元の行の無い search_index 行の語が消え、生きている記録は当たり続ける"""
+    live = add_material(title="m1", content="livemarker", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        live_si = conn.execute(
+            "SELECT id FROM search_index WHERE source_type = 'material' AND source_id = ?", (live,)
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "孤立", "orphanmarker"),
+        )
+        # 元の行が無い search_index の行（その rowid に語が残っている）
+        conn.execute(
+            "INSERT INTO search_index (id, source_type, source_id, title) VALUES (?, 'material', ?, ?)",
+            (987655, 987655, "ghost"),
+        )
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987655, "ghost", "ghostmarker"),
+        )
+        conn.commit()
+        assert count_search_index_inconsistencies(conn) == (1, 0)
+
+        inserted = rebuild_search_index_fts_with_conn(conn)
+        conn.commit()
+
+        total_si = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
+        assert inserted == total_si - 1  # 元の行の無い1行は入れない
+        assert _fts_hits(conn, "orphanmarker") == []
+        assert _fts_hits(conn, "ghostmarker") == []
+        assert _fts_hits(conn, "livemarker") == [live_si]
+        assert count_search_index_inconsistencies(conn) == (0, 0)
+    finally:
+        conn.close()
