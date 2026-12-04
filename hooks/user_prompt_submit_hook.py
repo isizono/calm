@@ -118,6 +118,14 @@ def main() -> None:
         state = HookState(session_id)
         events = state.read_events()
 
+        # 3.1 ターンが始まったら、放置時の掃除を待っているhookを降ろす
+        # （hooks/idle_sweep_hook.py）。人の発話でないターンでも、作業中に
+        # 起こさないよう降ろす。
+        try:
+            state.clear_idle_sweep_gen()
+        except Exception:
+            pass
+
         # 3.5 add_ask通知の二重網（add_ask後の回答待ちhookが無いハーネスや、
         # 待機が途切れた場合のフォールバック）。identity解決には一切触れない。他のnudgeより優先する
         # （人間の回答が届いた事実は、記録忘れ等の促しより時宜性が高いため）。

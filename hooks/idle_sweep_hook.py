@@ -1,0 +1,168 @@
+"""Stop hook: 人の発話が途絶えたまましばらく経ったら、セッションを起こしてsync-memoryで掃かせる。
+
+終わり際の掃除（sync-memory）は「作業の区切り・窓口を閉じる前・ユーザーが離れる前」に
+AIが自分で回す決まりだが、Remote Controlのように開きっぱなしで終わりの無いセッション
+では、その「終わり際」が来ないまま放置されることが多い。このhookはasyncRewakeで裏に
+残り、CALM_IDLE_SWEEP_MINUTES（既定30分）の間このセッションに次のStopも発話も
+来なければ、stderrに固定文言を書いてexit 2で返し、セッションを起こして
+`sync-memory --minimal` を回させる。
+
+- 最後の人の発話より後にsync-memoryを回していれば待たない（掃くものが無い）
+- 同じ人の発話に対しては1回しか起こさない。起こしたセッションがsync-memoryを
+  回さずに止まっても、次の人の発話までは起こし直さない
+- 次のStop・発話（UserPromptSubmit）・SessionStartのclearで世代（idle_sweep_gen）が
+  変わったら、何もせず抜ける
+- セッションが終わった（CLAUDE_PIDが消えた）ら何もしない
+- 待ち時間0は無効。サブエージェント・無人実行では動かない
+
+DBには触れない（掃除そのものは起こされたセッションがsync-memoryのMCP呼び出しで行う）
+ため、リモート接続でも動く。想定外の例外はすべて握って exit 0 にする（誤って
+起こさないことを優先する）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+_project_root = Path(__file__).resolve().parents[1]
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
+
+from hooks.hook_state import HookState
+from hooks.hook_transcript import _extract_user_content_text, is_user_message
+from hooks.turn_origin import is_nonhuman_turn
+from src.env_compat import env_get
+from src.harness import select_harness
+from src.harness.interface import TranscriptEntry
+from src.infra.lock_file import is_process_alive
+
+DEFAULT_MINUTES = 30
+POLL_INTERVAL_SECONDS = 30
+# ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
+WAIT_LIMIT_SECONDS = 86400 - 300
+
+SKILL_NAME = "sync-memory"
+_SWEEP_COMMAND_RE = re.compile(r"<command-name>/?(?:[\w-]+:)?sync-memory</command-name>")
+# 起こしたときの文言。自分で起こしたターンを人の発話と数えないための目印も兼ねる
+SWEEP_MARKER = "CALM: しばらくやりとりが無いので"
+_SWEEP_TEMPLATE = (
+    SWEEP_MARKER
+    + "（{minutes}分）、ここまでの会話の取りこぼしを掃いてください。"
+    "sync-memory skillを `--minimal` で回し、完了報告を書いたら止まってください。"
+    "ほかの作業は始めず、ユーザーへの質問もしないでください。"
+)
+
+
+def threshold_minutes() -> int:
+    raw = env_get("CALM_IDLE_SWEEP_MINUTES", str(DEFAULT_MINUTES))
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_MINUTES
+
+
+def _is_sweep_call(block: dict) -> bool:
+    if block.get("type") != "tool_use" or block.get("name") != "Skill":
+        return False
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return False
+    return SKILL_NAME in str(tool_input.get("skill", ""))
+
+
+def pending_human_turn(entries: list[TranscriptEntry]) -> str | None:
+    """掃くべき人の発話があれば、その発話を識別する文字列を返す。無ければNone。
+
+    最後の人の発話より後にsync-memoryの呼び出し（Skillツールか `/sync-memory`
+    の入力）があれば、掃くものは無いとみなす。サブエージェントの報告・他セッション
+    からのメッセージ・このhook自身が起こしたターンは人の発話に数えない。
+    """
+    last_human: str | None = None
+    for idx, entry in enumerate(entries):
+        if entry.kind == "assistant":
+            if any(_is_sweep_call(b) for b in entry.content):
+                last_human = None
+            continue
+        if not is_user_message(entry):
+            continue
+        text = _extract_user_content_text(entry)
+        if _SWEEP_COMMAND_RE.search(text):
+            last_human = None
+            continue
+        if SWEEP_MARKER in text or is_nonhuman_turn(text):
+            continue
+        raw = entry.raw or {}
+        last_human = str(raw.get("uuid") or raw.get("timestamp") or f"line-{idx}")
+    return last_human
+
+
+def _read_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _wait(session_id: str, gen: str, key: str, minutes: int, *, sleep, now) -> int:
+    state = HookState(session_id)
+    claude_pid = _read_int_env("CLAUDE_PID")
+    start = now()
+    while True:
+        if state.get_idle_sweep_gen() != gen:
+            return 0
+        if claude_pid is not None and not is_process_alive(claude_pid):
+            return 0
+        elapsed = now() - start
+        if elapsed >= minutes * 60:
+            break
+        if elapsed > WAIT_LIMIT_SECONDS:
+            return 0
+        sleep(POLL_INTERVAL_SECONDS)
+
+    state.clear_idle_sweep_gen()
+    state.set_idle_sweep_fired(key)
+    sys.stderr.write(_SWEEP_TEMPLATE.format(minutes=minutes) + "\n")
+    return 2
+
+
+def main(*, sleep=time.sleep, now=time.time) -> int:
+    try:
+        if os.environ.get("HOOK_STATE_DIR"):
+            HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
+
+        harness = select_harness(hook_event_name="Stop")
+        data = harness.read_hook_input()
+        session_id = data.get("session_id")
+        if not session_id or data.get("agent_type"):
+            return 0
+        if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+            return 0
+        minutes = threshold_minutes()
+        if minutes <= 0:
+            return 0
+
+        state = HookState(session_id)
+        # このStopより前に待っていたhookは、掃除の要否にかかわらずここで降りる
+        gen = uuid.uuid4().hex
+        state.set_idle_sweep_gen(gen)
+
+        transcript_path = data.get("transcript_path")
+        if not transcript_path:
+            return 0
+        key = pending_human_turn(harness.read_transcript_entries(transcript_path))
+        if key is None or state.get_idle_sweep_fired() == key:
+            return 0
+        return _wait(session_id, gen, key, minutes, sleep=sleep, now=now)
+    except Exception:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

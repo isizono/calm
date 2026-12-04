@@ -159,6 +159,27 @@ class HookState:
     def set_checked_in_at(self, ts: str) -> None:
         self._write(self._path("checked_in_at"), ts)
 
+    # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
+    #
+    # idle_sweep_gen: 待っているhookの世代。Stop・発話・clearで変わり、変わったら
+    #   古い世代のhookは何もせず降りる
+    # idle_sweep_fired: 最後に掃除を促した人の発話の識別子。同じ発話で二度起こさない
+
+    def get_idle_sweep_gen(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_gen"))
+
+    def set_idle_sweep_gen(self, gen: str) -> None:
+        self._write(self._path("idle_sweep_gen"), gen)
+
+    def clear_idle_sweep_gen(self) -> None:
+        self._delete(self._path("idle_sweep_gen"))
+
+    def get_idle_sweep_fired(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_fired"))
+
+    def set_idle_sweep_fired(self, key: str) -> None:
+        self._write(self._path("idle_sweep_fired"), key)
+
     # --- notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧） ---
 
     def get_notified_ask_ids(self) -> set[int]:
