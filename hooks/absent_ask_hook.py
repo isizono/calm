@@ -13,7 +13,7 @@ CALM_ABSENT_ASK_MINUTES（既定15分）の間このセッションに人の発�
 
 - 次のStop・発話（人以外のターンも含む）・/clear で世代（absent_ask_gen）が
   変わったら、何もせず抜ける
-- セッションが先に終わった（CLAUDE_PIDが消えた）ら、その時点で通知なしのaskにする。
+- セッションが先に終わった（CLAUDE_PIDが消えた）ら、その時点でaskにする（回答はこの作業で最後に動いた窓が拾う。ask_wake.py）。
   /exit等でhookごと止められた場合は absent_ask_session_end_hook.py が同じことをする
 - 同じセッションが前に自動で作ってまだ開いているaskは、新しいaskを作ったあとで取り下げる
 - 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）
@@ -39,6 +39,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
@@ -252,7 +253,7 @@ def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
     return done
 
 
-def create_auto_ask(session_id: str, gen: str, *, notify: bool) -> int | None:
+def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -> int | None:
     """待っていた依頼（世代genのもの）をaskにする。作ったaskのidを返す。
 
     同じ依頼を二度askにしないよう、ロックの中で保留中の依頼を取り出してから作る
@@ -303,7 +304,7 @@ def create_auto_ask(session_id: str, gen: str, *, notify: bool) -> int | None:
     message = pending.get("message") or ""
     if len(message) > CONTEXT_MESSAGE_MAX_LEN:
         message = "…" + message[-(CONTEXT_MESSAGE_MAX_LEN - 1):]
-    waited = "セッションが終わった" if not notify else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
+    waited = "セッションが終わった" if session_ended else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
     context = (
         f"{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
         f"作業: {activity_title}\n"
@@ -316,7 +317,7 @@ def create_auto_ask(session_id: str, gen: str, *, notify: bool) -> int | None:
         tags=[*tags, AUTO_ASK_TAG],
         context=context,
         session_id=session_id,
-        notify=notify,
+        notify=True,
     )
     if "error" in result:
         # 作れなかった。タグ付けだけ失敗した行（id付き）は、自動askとして見つけられず
@@ -340,7 +341,7 @@ def create_auto_ask(session_id: str, gen: str, *, notify: bool) -> int | None:
     stale = [a for a in previous if a != ask_id]
     if stale:
         state.remove_tracked_ask_ids(_withdraw(stale, SUPERSEDED_REASON, session_id))
-    if notify:
+    if not session_ended:
         # 待っているこのhookが途切れても、次の発話・SessionStartの一覧で知らせられるように
         state.add_tracked_ask_ids([ask_id])
     return ask_id
@@ -396,6 +397,23 @@ def _ask_status(ask_id: int) -> str | None:
         conn.close()
 
 
+def _ask_blocks(ask_id: int) -> list[int]:
+    import sqlite3
+
+    from src.db import get_db_path
+
+    try:
+        conn = sqlite3.connect(f"file:{get_db_path()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        return ask_wake.ask_blocks(conn, ask_id)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
 def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) -> int:
     state = HookState(session_id)
     claude_pid = _read_int_env("CLAUDE_PID")
@@ -406,13 +424,14 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
         if state.get_absent_ask_gen() != gen:
             return 0
         if claude_pid is not None and not is_process_alive(claude_pid):
-            create_auto_ask(session_id, gen, notify=False)
+            # 質問したこの窓はもう起こせないが、同じ作業を続ける窓が拾えるよう通知ありで作る
+            create_auto_ask(session_id, gen, session_ended=True)
             return 0
         if now() - since >= minutes * 60:
             break
         sleep(POLL_INTERVAL_SECONDS)
 
-    ask_id = create_auto_ask(session_id, gen, notify=True)
+    ask_id = create_auto_ask(session_id, gen)
     if ask_id is None:
         return 0
 
@@ -422,14 +441,16 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
             return 0
         status = _ask_status(ask_id)
         if status in ("answered", "promoted", "dismissed"):
-            with _claim_lock(session_id):
-                if ask_id not in state.get_tracked_ask_ids():
-                    # 次の発話の一覧か、同じaskを待つ別のhookが先に知らせた
-                    # （知らせた側が追跡から外す）
-                    return 0
-                state.remove_tracked_ask_ids([ask_id])
-            sys.stderr.write(_ANSWERED_TEMPLATE.format(id=ask_id, status=status) + "\n")
-            return 2
+            if ask_id in state.get_delivered_ask_ids():
+                return 0  # 次の発話の一覧で先に知らせた
+            # 同じ作業で後からターンを終えた窓の待機が生きていれば、そちらが起きる
+            verdict = ask_wake.decide_for_asker(ask_id, _ask_blocks(ask_id), session_id, now())
+            if verdict == "skip":
+                return 0
+            if verdict == "wake":
+                state.mark_asks_delivered([ask_id])
+                sys.stderr.write(_ANSWERED_TEMPLATE.format(id=ask_id, status=status) + "\n")
+                return 2
         if status not in (None, "open"):
             return 0
         if now() - start > WAIT_LIMIT_SECONDS:

@@ -1,0 +1,227 @@
+"""hooks/ask_wake.py / ask_waiter_hook.py / ask_self_action_hook.py の単体テスト。
+
+回答が来たaskで起こす窓を1つに絞る仕組み（この作業で最後にターンを終えた生きた
+待機 → 居なければ質問したセッション）を確かめる。DBは実SQLite（temp_db）。
+"""
+import io
+import json
+from unittest.mock import patch
+
+import pytest
+
+from hooks import ask_self_action_hook as self_hook
+from hooks import ask_waiter_hook as waiter
+from hooks import ask_wake
+from hooks.hook_state import HookState
+from src.services import ask_service
+from src.services.activity_service import add_activity
+
+A = "sess-a"
+B = "sess-b"
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
+    monkeypatch.setenv("HOOK_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CALM_DB_PATH", temp_db)
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
+    monkeypatch.setattr(waiter, "is_remote_connection", lambda: False)
+    original = HookState.BASE_DIR
+    HookState.BASE_DIR = tmp_path / "state"
+    HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
+    yield
+    HookState.BASE_DIR = original
+
+
+def _activity() -> int:
+    return add_activity(title="設定を直す", description="d", tags=["domain:test"], check_in=False)[
+        "activity_id"
+    ]
+
+
+def _ask(act: int, *, notify=True) -> int:
+    return ask_service.add_ask("Aでいい？", blocks=[act], tags=["domain:test"], notify=notify)["id"]
+
+
+class TestDecide:
+    def test_newest_live_waiter_wins_and_only_once(self):
+        ask_wake.register_waiter(1, A, "ga", 100.0)
+        ask_wake.register_waiter(1, B, "gb", 120.0)
+        assert ask_wake.decide_for_waiter(9, [1], A, "ga", 130.0) == "wait"
+        assert ask_wake.decide_for_asker(9, [1], A, 130.0) == "wait"
+        assert ask_wake.decide_for_waiter(9, [1], B, "gb", 130.0) == "wake"
+        # 引き取られたあとは誰も起きない
+        assert ask_wake.decide_for_waiter(9, [1], A, "ga", 130.0) == "skip"
+        assert ask_wake.decide_for_asker(9, [1], A, 130.0) == "skip"
+
+    def test_stale_waiter_falls_back_to_next(self):
+        ask_wake.register_waiter(1, A, "ga", 100.0)
+        ask_wake.register_waiter(1, B, "gb", 140.0)
+        ask_wake.beat(1, A, "ga", 150.0)
+        later = 140.0 + ask_wake.BEAT_STALE_SECONDS + 1
+        ask_wake.beat(1, A, "ga", later)
+        assert ask_wake.decide_for_waiter(9, [1], A, "ga", later) == "wake"
+
+    def test_asker_wakes_when_nobody_waits(self):
+        assert ask_wake.decide_for_asker(9, [1], A, 100.0) == "wake"
+        assert ask_wake.decide_for_asker(9, [1], B, 100.0) == "skip"
+
+    def test_unregister_and_new_gen_replace_entry(self):
+        ask_wake.register_waiter(1, A, "g1", 100.0)
+        ask_wake.register_waiter(1, A, "g2", 150.0)
+        assert [e["gen"] for e in ask_wake.live_waiters([1], 150.0)] == ["g2"]
+        assert ask_wake.beat(1, A, "g1", 160.0) is False
+        ask_wake.unregister_waiter(1, A, "g2")
+        assert ask_wake.live_waiters([1], 160.0) == []
+
+
+def _run_waiter(session: str, *, sleep, now) -> tuple[int, str]:
+    payload = {"session_id": session, "hook_event_name": "Stop"}
+    stderr = io.StringIO()
+    with patch.object(waiter.sys, "stdin", io.StringIO(json.dumps(payload))), \
+         patch.object(waiter.sys, "stderr", stderr):
+        code = waiter.main(sleep=sleep, now=now)
+    return code, stderr.getvalue()
+
+
+def _clock(*effects, start=1000.0, step=15.0):
+    clock = [start]
+    calls = []
+
+    def _sleep(_s):
+        calls.append(_s)
+        i = len(calls) - 1
+        if i < len(effects) and effects[i] is not None:
+            effects[i]()
+        clock[0] += step
+        if len(calls) > 2000:
+            raise RuntimeError("runaway wait")
+
+    return _sleep, (lambda: clock[0])
+
+
+class TestWaiterHook:
+    def test_no_wait_without_blocking_ask(self):
+        HookState(A).set_checked_in_activity(_activity())
+        sleep, now = _clock()
+        assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
+
+    def test_no_wait_for_silent_ask(self):
+        act = _activity()
+        _ask(act, notify=False)
+        HookState(A).set_checked_in_activity(act)
+        sleep, now = _clock()
+        assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
+
+    def test_wakes_on_answer_and_claims(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        sleep, now = _clock(None, lambda: ask_service.answer_ask(ask_id, "それで"))
+        code, stderr = _run_waiter(A, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+        assert ask_id in HookState(A).get_delivered_ask_ids()
+        assert ask_wake.is_claimed(ask_id)
+        assert ask_wake.live_waiters([act], 10**10) == []
+
+    def test_picks_up_answered_ask_nobody_claimed(self):
+        act = _activity()
+        ask_id = _ask(act)
+        ask_service.answer_ask(ask_id, "それで")  # 質問した窓は閉じていた
+        HookState(B).set_checked_in_activity(act)
+        sleep, now = _clock()
+        code, stderr = _run_waiter(B, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+
+    def test_already_claimed_answer_does_not_wake(self):
+        act = _activity()
+        ask_id = _ask(act)
+        ask_service.answer_ask(ask_id, "それで")
+        ask_wake.claim(ask_id, A)
+        HookState(B).set_checked_in_activity(act)
+        sleep, now = _clock()
+        assert _run_waiter(B, sleep=sleep, now=now) == (0, "")
+
+    def test_older_waiter_yields_to_newer(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        # 新しい窓Bが後からターンを終えて待っている
+        ask_wake.register_waiter(act, B, "gb", 10**9)
+
+        def _answer():
+            ask_service.answer_ask(ask_id, "それで")
+            ask_wake.beat(act, B, "gb", 10**9)
+
+        def _b_wakes():
+            assert ask_wake.decide_for_waiter(ask_id, [act], B, "gb", 10**9) == "wake"
+
+        sleep, _ = _clock(_answer, None, _b_wakes)
+        code, _ = _run_waiter(A, sleep=sleep, now=lambda: 10**9)
+        # Aは起きずに待ち続け、Bが引き取ったら降りる
+        assert code == 0
+        assert ask_id not in HookState(A).get_delivered_ask_ids()
+
+    def test_new_stop_ends_previous_wait(self):
+        act = _activity()
+        _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        sleep, now = _clock(None, lambda: HookState(A).set_ask_waiter_gen("newer"))
+        assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
+
+
+def _run_self(session: str, ask_id, *, response=None, agent_type=None) -> int:
+    payload = {
+        "session_id": session,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__plugin_calm_calm__resolve_ask",
+        "tool_input": {"ask_id": ask_id, "action": "answer", "answer_body": "x"},
+        "tool_response": response
+        if response is not None
+        else [{"type": "text", "text": json.dumps({"id": ask_id, "status": "answered"})}],
+    }
+    if agent_type:
+        payload["agent_type"] = agent_type
+    with patch.object(self_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+        return self_hook.main()
+
+
+class TestSelfAction:
+    def test_own_ask_is_delivered_untracked_and_claimed(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).add_tracked_ask_ids([ask_id])
+        assert _run_self(A, ask_id) == 0
+        state = HookState(A)
+        assert ask_id in state.get_delivered_ask_ids()
+        assert ask_id not in state.get_tracked_ask_ids()
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_ask_on_my_activity_is_claimed(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        _run_self(A, ask_id)
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_answering_someone_elses_ask_does_not_claim(self):
+        ask_id = _ask(_activity())
+        HookState(A).set_checked_in_activity(_activity())
+        _run_self(A, ask_id)
+        assert ask_id in HookState(A).get_delivered_ask_ids()
+        assert not ask_wake.is_claimed(ask_id)
+
+    def test_failed_call_changes_nothing(self):
+        ask_id = _ask(_activity())
+        HookState(A).add_tracked_ask_ids([ask_id])
+        _run_self(A, ask_id, response=[{"type": "text", "text": json.dumps({"error": {"code": "X"}})}])
+        assert HookState(A).get_tracked_ask_ids() == [ask_id]
+        assert not ask_wake.is_claimed(ask_id)
+
+    def test_subagent_call_changes_nothing(self):
+        ask_id = _ask(_activity())
+        HookState(A).add_tracked_ask_ids([ask_id])
+        _run_self(A, ask_id, agent_type="general-purpose")
+        assert HookState(A).get_tracked_ask_ids() == [ask_id]
+        assert ask_id not in HookState(A).get_delivered_ask_ids()

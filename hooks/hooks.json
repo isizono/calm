@@ -49,6 +49,18 @@
             "timeout": 86400
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/ask_waiter_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
       }
     ],
     "SessionEnd": [
@@ -147,6 +159,16 @@
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/sanitize_tool_result_hook.py"]
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*calm__resolve_ask",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/ask_self_action_hook.py"]
           }
         ]
       },

@@ -4,6 +4,7 @@ hookが利用する状態ファイル（block_count, transcript_offset, current_
 checked_in_activity）とイベントファイル（events_{session_id}.jsonl）の
 読み書きを一元管理する。標準ライブラリのみに依存。
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -213,6 +214,14 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # --- ask_waiter_gen（Stopで張る回答待ちの世代。hooks/ask_waiter_hook.py） ---
+
+    def get_ask_waiter_gen(self) -> str | None:
+        return self._read_str(self._path("ask_waiter_gen"))
+
+    def set_ask_waiter_gen(self, gen: str) -> None:
+        self._write(self._path("ask_waiter_gen"), gen)
+
     # --- notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧） ---
 
     def get_notified_ask_ids(self) -> set[int]:
@@ -231,8 +240,35 @@ class HookState:
     def add_notified_ask_ids(self, ask_ids: list[int]) -> None:
         if not ask_ids:
             return
-        merged = sorted(self.get_notified_ask_ids() | set(ask_ids))
-        self._write(self._path("notified_ask_ids"), "\n".join(str(a) for a in merged))
+        with self._ask_ids_lock():
+            merged = sorted(self.get_notified_ask_ids() | set(ask_ids))
+            self._write(self._path("notified_ask_ids"), "\n".join(str(a) for a in merged))
+
+    @contextlib.contextmanager
+    def _ask_ids_lock(self):
+        """askのid一覧（追跡・知らせ済み）の読み直し→書き込みを、同じセッションの
+        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。
+
+        取れなければ（10秒）ロック無しで進める（状態ファイルの更新を止めない）。
+        filelockが無い環境でもロック無しで動く（このモジュールは標準ライブラリだけで動く）。
+        """
+        try:
+            import filelock
+        except ImportError:
+            yield
+            return
+        lock_dir = self.BASE_DIR / "locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = filelock.FileLock(str(lock_dir / f"ask_ids_{self._session_id_safe}.lock"), timeout=10)
+        try:
+            lock.acquire()
+        except filelock.Timeout:
+            yield
+            return
+        try:
+            yield
+        finally:
+            lock.release()
 
     # --- tracked_ask_ids（このセッションがadd_askし通知待ちで追跡中のask_id一覧） ---
     #
@@ -267,14 +303,15 @@ class HookState:
         """追跡対象にask_idを追記する（重複は無視、出現順を維持）。"""
         if not ask_ids:
             return
-        existing = self.get_tracked_ask_ids()
-        seen = set(existing)
-        merged = list(existing)
-        for aid in ask_ids:
-            if aid not in seen:
-                merged.append(aid)
-                seen.add(aid)
-        self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in merged))
+        with self._ask_ids_lock():
+            existing = self.get_tracked_ask_ids()
+            seen = set(existing)
+            merged = list(existing)
+            for aid in ask_ids:
+                if aid not in seen:
+                    merged.append(aid)
+                    seen.add(aid)
+            self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in merged))
 
     def remove_tracked_ask_ids(self, ask_ids: list[int]) -> None:
         """指定ask_idを追跡対象から外す（get_asksで消費済みになったもの、
@@ -282,6 +319,10 @@ class HookState:
         """
         if not ask_ids:
             return
+        with self._ask_ids_lock():
+            self._remove_tracked_unlocked(ask_ids)
+
+    def _remove_tracked_unlocked(self, ask_ids: list[int]) -> None:
         remove_set = set(ask_ids)
         remaining = [a for a in self.get_tracked_ask_ids() if a not in remove_set]
         if remaining:
@@ -315,9 +356,10 @@ class HookState:
         """回答を知らせ終えたaskを記録し、追跡対象から外す。"""
         if not ask_ids:
             return
-        merged = sorted(self.get_delivered_ask_ids() | set(ask_ids))
-        self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
-        self.remove_tracked_ask_ids(ask_ids)
+        with self._ask_ids_lock():
+            merged = sorted(self.get_delivered_ask_ids() | set(ask_ids))
+            self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
+            self._remove_tracked_unlocked(ask_ids)
 
     # --- events.jsonl ---
 

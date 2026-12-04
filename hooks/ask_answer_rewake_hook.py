@@ -1,7 +1,9 @@
 """PostToolUse hook: add_askの回答待ちを裏で行い、回答されたらセッションを起こす。
 
 add_ask直後にasyncRewakeで起動し、対象askのstatusが変わるまでDBを定期的に
-ポーリングする。answered/promoted/dismissedになったらstderrに固定文言
+ポーリングする。answered/promoted/dismissedになったら、このaskが止めている作業で
+最後にターンを終えた窓の待機（ask_waiter_hook.py）が生きていればそちらに譲り、
+居なければstderrに固定文言
 （ask番号とstatusのみ、回答本文・質問文は含めない）を書いてexit 2で返し、
 idleセッションを起こす。想定外の例外はすべて握って exit 0 にする（誤って
 起こさないことを優先する）。
@@ -34,6 +36,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.hook_transcript import (
     _extract_short_name,
@@ -198,9 +201,17 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
                 if ask_id in HookState(session_id).get_delivered_ask_ids():
                     # 次の発話・SessionStartの一覧で先に知らせ済み
                     return 0
-                template = _ANSWERED_TEMPLATE if status == "answered" else _OTHER_RESOLVED_TEMPLATE
-                sys.stderr.write(template.format(id=ask_id, status=status) + "\n")
-                return 2
+                # このaskが止めている作業で最後にターンを終えた窓の待機が生きていれば、
+                # そちらが起きる（hooks/ask_wake.py）。ここは譲って、引き取られるまで見守る
+                verdict = ask_wake.decide_for_asker(
+                    ask_id, _read_blocks(db_path, ask_id), session_id, now()
+                )
+                if verdict == "skip":
+                    return 0
+                if verdict == "wake":
+                    template = _ANSWERED_TEMPLATE if status == "answered" else _OTHER_RESOLVED_TEMPLATE
+                    sys.stderr.write(template.format(id=ask_id, status=status) + "\n")
+                    return 2
             if status != "open":
                 return 0
         # db_ok=False（DB未起動・ロック等）は握って次の周期に再試行する
@@ -218,6 +229,19 @@ def _read_int_env(name: str) -> int | None:
         return int(raw)
     except ValueError:
         return None
+
+
+def _read_blocks(db_path: str, ask_id: int) -> list[int]:
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        return ask_wake.ask_blocks(conn, ask_id)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 
 def _read_ask_row(db_path: str, ask_id: int) -> tuple[tuple | None, bool]:
