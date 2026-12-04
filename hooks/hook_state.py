@@ -163,8 +163,10 @@ class HookState:
     #
     # absent_ask_gen: 待っているhookの世代。Stop・人の発話・clearで変わり、変わったら
     #   古い世代のhookは何もせず降りる
-    # absent_ask_pending: askにする前の依頼（JSON。gen・request・message・cwd・minutes）
-    # absent_ask_ids: このセッションのために自動で作って、まだ開いているはずのask
+    # absent_ask_pending: askにする前の依頼（JSON。gen・request・message・cwd・minutes・
+    #   since=待ち始めた時刻）。人以外のターンをはさんでも消さず、次のStopが引き継ぐ
+    # absent_ask_returned: 人が戻ってきたときに取り消した世代
+    # 作ったaskは状態に持たず、stop-escalationタグとfirst_seen_session_idでDBから引く
 
     def get_absent_ask_gen(self) -> str | None:
         return self._read_str(self._path("absent_ask_gen"))
@@ -174,6 +176,13 @@ class HookState:
 
     def clear_absent_ask_gen(self) -> None:
         self._delete(self._path("absent_ask_gen"))
+
+    def get_absent_ask_returned(self) -> str | None:
+        """人が戻ってきたときに取り消した世代（作成中のhookが作ったaskを取り下げる目印）。"""
+        return self._read_str(self._path("absent_ask_returned"))
+
+    def set_absent_ask_returned(self, gen: str) -> None:
+        self._write(self._path("absent_ask_returned"), gen)
 
     def get_absent_ask_pending(self) -> dict | None:
         raw = self._read_str(self._path("absent_ask_pending"))
@@ -190,24 +199,6 @@ class HookState:
 
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
-
-    def get_absent_ask_ids(self) -> list[int]:
-        raw = self._read_str(self._path("absent_ask_ids"))
-        if raw is None:
-            return []
-        ids = []
-        for line in raw.splitlines():
-            try:
-                ids.append(int(line.strip()))
-            except ValueError:
-                continue
-        return ids
-
-    def set_absent_ask_ids(self, ask_ids: list[int]) -> None:
-        if ask_ids:
-            self._write(self._path("absent_ask_ids"), "\n".join(str(a) for a in ask_ids))
-        else:
-            self._delete(self._path("absent_ask_ids"))
 
     # --- notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧） ---
 

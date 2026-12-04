@@ -119,7 +119,8 @@ def main() -> None:
         events = state.read_events()
 
         # 3.1 人が戻ってきたら、返事待ちの依頼をaskにする待ちを止め、作った自動askを
-        # 取り下げる（hooks/absent_ask_hook.py）。人の発話でないターンでは止めない。
+        # 取り下げる（hooks/absent_ask_hook.py）。人の発話でないターン（裏の作業の
+        # 報告等）では何もしない（待っていた依頼は次のStopが待ち始めた時刻ごと引き継ぐ）。
         if not is_nonhuman_turn(data.get("prompt")):
             try:
                 from hooks.absent_ask_hook import on_user_returned
