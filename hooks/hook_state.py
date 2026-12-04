@@ -172,6 +172,47 @@ class HookState:
     def set_checked_in_at(self, ts: str) -> None:
         self._write(self._path("checked_in_at"), ts)
 
+    # --- absent_ask（返事待ちのまま人が戻らない依頼をaskにする仕組み。hooks/absent_ask_hook.py） ---
+    #
+    # absent_ask_gen: 待っているhookの世代。Stop・人の発話・clearで変わり、変わったら
+    #   古い世代のhookは何もせず降りる
+    # absent_ask_pending: askにする前の依頼（JSON。gen・request・message・cwd・minutes・
+    #   since=待ち始めた時刻）。人以外のターンをはさんでも消さず、次のStopが引き継ぐ
+    # absent_ask_returned: 人が戻ってきたときに取り消した世代
+    # 作ったaskは状態に持たず、stop-escalationタグとfirst_seen_session_idでDBから引く
+
+    def get_absent_ask_gen(self) -> str | None:
+        return self._read_str(self._path("absent_ask_gen"))
+
+    def set_absent_ask_gen(self, gen: str) -> None:
+        self._write(self._path("absent_ask_gen"), gen)
+
+    def clear_absent_ask_gen(self) -> None:
+        self._delete(self._path("absent_ask_gen"))
+
+    def get_absent_ask_returned(self) -> str | None:
+        """人が戻ってきたときに取り消した世代（作成中のhookが作ったaskを取り下げる目印）。"""
+        return self._read_str(self._path("absent_ask_returned"))
+
+    def set_absent_ask_returned(self, gen: str) -> None:
+        self._write(self._path("absent_ask_returned"), gen)
+
+    def get_absent_ask_pending(self) -> dict | None:
+        raw = self._read_str(self._path("absent_ask_pending"))
+        if raw is None:
+            return None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def set_absent_ask_pending(self, pending: dict) -> None:
+        self._write(self._path("absent_ask_pending"), json.dumps(pending, ensure_ascii=False))
+
+    def clear_absent_ask_pending(self) -> None:
+        self._delete(self._path("absent_ask_pending"))
+
     # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
     #
     # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、

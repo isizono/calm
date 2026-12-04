@@ -31,6 +31,7 @@ class EnvVar(NamedTuple):
 ENV_VARS: tuple[EnvVar, ...] = (
     # --- user ---
     EnvVar("CALM_DB_PATH", "~/.claude/.claude-code-memory/discussion.db", "データベースファイルのパス", "user"),
+    EnvVar("CALM_ABSENT_ASK_MINUTES", "15", "応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効", "user"),
     EnvVar("CALM_HEARTBEAT_TIMEOUT", "20", "ホットアクティビティ判定の閾値（分）", "user"),
     EnvVar("CALM_GOAL_RECHECK_HOURS", "6", "goalの担い手がhuman/externalのopen条件を「要確認」とみなすまでの時間（時間）", "user"),
     EnvVar("CALM_IDLE_SWEEP_MINUTES", "30", "人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形）で取りこぼしを掃かせる。同じ発話には1回だけ。0で無効", "user"),

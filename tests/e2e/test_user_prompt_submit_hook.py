@@ -603,3 +603,36 @@ class TestIdleSweepCancel:
         assert result.returncode == 0
         assert HookState(_SESSION_ID).get_idle_sweep_gen() is None
         assert HookState("pid555").get_idle_sweep_gen() is None
+
+
+class TestIdleSweepAndAbsentAskTogether:
+    """放置時の掃除と、返事待ちの依頼をaskにする待ちは、発話の種類で降り方が違う。
+
+    人の発話ならどちらも降りる。人以外のターン（裏の作業の報告等）では掃除の待ちだけ
+    降り、askにする依頼は次のStopへ引き継ぐ。
+    """
+
+    def _arm(self):
+        HookState(_SESSION_ID).set_idle_sweep_gen("sweep")
+        HookState(_SESSION_ID).set_absent_ask_gen("absent")
+        HookState(_SESSION_ID).set_absent_ask_pending({"gen": "absent", "request": "Aを決めて"})
+
+    def test_human_prompt_cancels_both(self, state_dir):
+        self._arm()
+        result = _run_hook({"session_id": _SESSION_ID, "prompt": "Aでいいよ"}, state_dir)
+        assert result.returncode == 0
+        state = HookState(_SESSION_ID)
+        assert state.get_idle_sweep_gen() is None
+        assert state.get_absent_ask_gen() is None
+        assert state.get_absent_ask_pending() is None
+
+    def test_nonhuman_turn_cancels_only_idle_sweep(self, state_dir):
+        self._arm()
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "<task-notification>done</task-notification>"}, state_dir
+        )
+        assert result.returncode == 0
+        state = HookState(_SESSION_ID)
+        assert state.get_idle_sweep_gen() is None
+        assert state.get_absent_ask_gen() == "absent"
+        assert state.get_absent_ask_pending() == {"gen": "absent", "request": "Aを決めて"}

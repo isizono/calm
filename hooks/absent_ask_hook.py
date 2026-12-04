@@ -1,0 +1,499 @@
+"""Stop hook: 返事待ちのまま人が戻らないとき、応答の最後で人に頼んだことをaskにする。
+
+応答の最後に人への依頼があれば、asyncRewakeで裏に残って待つ。依頼として拾うのは
+次のどちらかだけで、本文の途中の質問は拾わない（応答の途中の疑問文や状況報告を
+askにすると、人の受け箱が業務報告で埋まるため）。
+- 依頼欄: `## 依頼` 等の見出し、または `依頼:` で始まる行から、次の見出しの手前まで
+- 依頼欄が無いときは、最後の段落が問いかけ・お願いの形のもの（最後の見出しが
+  まとめ・結果・報告のときは拾わない）
+
+CALM_ABSENT_ASK_MINUTES（既定15分）の間このセッションに人の発話が来なければ、拾った
+文をcheck_in中の作業（完了していないもの）を止めるaskとして積み、回答が来たら
+セッションを起こす（exit 2）。
+
+- 次のStop・発話（人以外のターンも含む）・/clear で世代（absent_ask_gen）が
+  変わったら、何もせず抜ける
+- セッションが先に終わった（CLAUDE_PIDが消えた）ら、その時点で通知なしのaskにする。
+  /exit等でhookごと止められた場合は absent_ask_session_end_hook.py が同じことをする
+- 同じセッションが前に自動で作ってまだ開いているaskは、新しいaskを作ったあとで取り下げる
+- 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）
+- 自動で作ったaskは stop-escalation タグと、作ったセッション（first_seen_session_id）で
+  見分ける。状態ファイルに持たないので、compact・resumeをまたいでも取り下げられる
+- 待ち時間0は無効。サブエージェント・無人実行・リモート接続では動かない
+
+想定外の例外はすべて握って exit 0 にする（誤って起こさないことを優先する）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import filelock
+
+_project_root = Path(__file__).resolve().parents[1]
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
+
+from hooks.hook_state import HookState
+from hooks.remote_mode import is_remote_connection
+from src.env_compat import env_get
+from src.harness import select_harness
+from src.infra.lock_file import is_process_alive
+
+DEFAULT_MINUTES = 15
+POLL_INTERVAL_SECONDS = 15
+# ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
+WAIT_LIMIT_SECONDS = 86400 - 300
+
+AUTO_ASK_TAG = "stop-escalation"
+QUESTION_MAX_LEN = 500
+CONTEXT_MESSAGE_MAX_LEN = 6000
+
+_KEYWORDS = (
+    r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
+    r"聞きたいこと|質問|決めてほしいこと|判断してほしいこと|判断待ち|確認事項)"
+)
+# 見出しだけの行: `## 依頼` / `**依頼**` / `【依頼】` / `依頼:`。飾りもコロンも無い
+# 「質問」だけの行は見出しとみなさない
+_HEADING_RE = re.compile(
+    rf"^\s*(?:(?:#{{1,6}}\s*|\*\*|【)\s*{_KEYWORDS}\s*(?:\*\*|】)?\s*[:：]?|"
+    rf"{_KEYWORDS}\s*[:：])\s*(?:\*\*)?\s*$"
+)
+# 見出しと本文が1行: `依頼: ○○` / `**依頼**: ○○` / `- 依頼: ○○`
+_INLINE_RE = re.compile(
+    rf"^\s*(?:[-・*]\s*)?(?:\*\*)?{_KEYWORDS}\s*(?:\*\*)?\s*[:：]\s*(?:\*\*\s*)?(\S.*)$"
+)
+# 「なし」系の書き出し: `なし` / `特にありません` / `今のところなし（このまま進めます）`
+_NONE_RE = re.compile(
+    r"^\s*(?:[-・*]\s*)?(?:特に|今のところ|現時点で|いまは)?\s*"
+    r"(?:なし|無し|ありません|ないです|ない)\s*(?:[（(][^）)]*[）)])?\s*[。.]?\s*$"
+)
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s")
+# 1行形式の依頼欄の本文を切る行（`回答: …` のような別の項目）
+_LABEL_LINE_RE = re.compile(r"^\s*(?:[-・*]\s*)?(?:\*\*)?[^\s:：]{1,12}(?:\*\*)?\s*[:：]")
+# 最後の段落を依頼とみなす文末（問いかけ・お願い）
+_ASKY_END_RE = re.compile(
+    r"(?:[？?]|(?:ください|てほしい|ほしいな|教えて|聞かせて|決めて|選んで|言ってね|でいい(?:か|かな)?"
+    r"|ますか|ですか|でしょうか|かな|どっち|どうする))[。！!）)」]*\s*$"
+)
+_REPORT_HEADING_RE = re.compile(r"^\s*#{1,6}\s.*(?:ふりかえり|振り返り|まとめ|結果|報告)")
+
+
+def _is_none(body: str) -> bool:
+    first = next((line for line in body.splitlines() if line.strip()), "")
+    return bool(_NONE_RE.match(first))
+
+
+def _section_body(lines: list[str], *, inline: bool = False) -> str | None:
+    """依頼欄の本文。空や「なし」はNone。
+
+    見出し形式は次の見出しの手前まで、1行形式（`依頼: …`）は空行か別の項目の手前まで。
+    """
+    body_lines = []
+    for i, line in enumerate(lines):
+        if _MD_HEADING_RE.match(line):
+            break
+        if inline and i > 0 and (not line.strip() or _LABEL_LINE_RE.match(line)):
+            break
+        body_lines.append(line)
+    body = "\n".join(body_lines).strip()
+    if not body or _is_none(body):
+        return None
+    return body
+
+
+def _strip_noise(text: str) -> str:
+    """引用・コード・URLを除く（その中の「？」を問いかけと数えないため）。"""
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    text = re.sub(r"https?://\S+", "", text)
+    return re.sub(r"「[^」]*」|`[^`]*`|\"[^\"]*\"", "", text)
+
+
+_ANSWERED_TEMPLATE = (
+    "CALM: 返事待ちの依頼から自動で作ったask #{id} に回答がありました(status: {status})。"
+    "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
+    "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
+    "を付けて記録し、残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
+)
+
+# 設計上いつも起きる取り下げの理由。workflow_audit_serviceの雑音検出はこの理由の
+# 取り下げを雑音に数えない（文言を変えるときは向こうもそろえる）
+USER_RETURNED_REASON = "ユーザーがセッションに戻って直接やりとりしたため取り下げ"
+SUPERSEDED_REASON = "同じセッションの新しい依頼で置き換えたため取り下げ"
+
+
+def threshold_minutes() -> int:
+    raw = env_get("CALM_ABSENT_ASK_MINUTES", str(DEFAULT_MINUTES))
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_MINUTES
+
+
+def extract_request(message: str | None) -> str | None:
+    """応答の最後で人に頼んだことを返す。無ければNone。
+
+    最後に現れた依頼欄があればその本文、無ければ最後の段落が問いかけ・お願いで
+    終わっているときだけその段落を返す。
+    """
+    if not message:
+        return None
+    lines = message.splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        if _HEADING_RE.match(line):
+            return _section_body(lines[idx + 1:])
+        m = _INLINE_RE.match(line)
+        if m:
+            return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
+    for line in reversed(lines):
+        if _MD_HEADING_RE.match(line):
+            if _REPORT_HEADING_RE.match(line):
+                return None
+            break
+    paras = [p for p in re.split(r"\n\s*\n", message.strip()) if p.strip()]
+    if paras and _ASKY_END_RE.search(_strip_noise(paras[-1]).rstrip()):
+        return paras[-1].strip()
+    return None
+
+
+def last_assistant_text(transcript_path: str | None) -> str | None:
+    """transcriptの末尾から、最後の人の発話より後にある最後のassistantの文を返す。"""
+    if not transcript_path:
+        return None
+    try:
+        raw_lines = Path(transcript_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for raw in reversed(raw_lines):
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        etype = entry.get("type")
+        content = (entry.get("message") or {}).get("content")
+        if etype == "user":
+            is_prompt = isinstance(content, str) or (
+                isinstance(content, list)
+                and any(isinstance(c, dict) and c.get("type") == "text" for c in content)
+            )
+            if is_prompt:
+                return None
+            continue
+        if etype != "assistant":
+            continue
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+            text = "\n".join(p for p in parts if p)
+            if text.strip():
+                return text
+    return None
+
+
+def _claim_lock(session_id: str) -> filelock.BaseFileLock:
+    lock_dir = HookState.BASE_DIR / "absent_ask"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return filelock.FileLock(str(lock_dir / f"{session_id.replace('/', '_')}.lock"), timeout=10)
+
+
+def open_auto_ask_ids(session_id: str) -> list[int]:
+    """このセッションのために自動で作って、まだ開いているaskのid。
+
+    同じ問いを別のセッションも待っている（重複としてまとめられた）askは、
+    そちらの待ちを消さないよう除く。
+    """
+    import sqlite3
+
+    from src.db import get_db_path
+
+    try:
+        conn = sqlite3.connect(f"file:{get_db_path()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT a.id FROM asks a
+            JOIN ask_tags at ON at.ask_id = a.id
+            JOIN tags t ON t.id = at.tag_id
+            WHERE a.status = 'open' AND a.first_seen_session_id = ?
+              AND t.namespace = '' AND t.name = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM ask_requesters r
+                  WHERE r.ask_id = a.id AND r.requester_session_id != ?
+              )
+            ORDER BY a.id
+            """,
+            (session_id, AUTO_ASK_TAG, session_id),
+        ).fetchall()
+        return [r[0] for r in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
+    """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。"""
+    from src.services import ask_service
+
+    done = []
+    for ask_id in ask_ids:
+        result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
+        if "error" not in result:
+            done.append(ask_id)
+    return done
+
+
+def create_auto_ask(session_id: str, gen: str, *, notify: bool) -> int | None:
+    """待っていた依頼（世代genのもの）をaskにする。作ったaskのidを返す。
+
+    同じ依頼を二度askにしないよう、ロックの中で保留中の依頼を取り出してから作る
+    （Stopで待っているhook・SessionEndのhook・人の発話が同時に来ることがある）。
+    """
+    state = HookState(session_id)
+    with _claim_lock(session_id):
+        if state.get_absent_ask_gen() != gen:
+            return None
+        pending = state.get_absent_ask_pending()
+        if not pending or pending.get("gen") != gen:
+            return None
+        state.clear_absent_ask_pending()
+
+    activity_id = state.get_checked_in_activity()
+    if activity_id is None:
+        return None
+
+    from src.db import get_connection
+    from src.services import ask_service
+    from src.services.tag_service import get_entity_tags
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT title, status FROM activities WHERE id = ?", (activity_id,)
+        ).fetchone()
+        if row is None or row["status"] == "completed":
+            return None
+        activity_title = row["title"]
+        tags = [
+            t for t in get_entity_tags(conn, "activity_tags", "activity_id", activity_id)
+            if t.startswith("domain:")
+        ]
+    finally:
+        conn.close()
+    if not tags:
+        return None
+
+    previous = open_auto_ask_ids(session_id)
+
+    # 質問の頭に作業名を付ける。人が受け箱で読んだときに何の話か分かるようにし、
+    # 同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
+    head = f"（{activity_title}）"
+    request = pending["request"]
+    room = QUESTION_MAX_LEN - len(head)
+    question = head + (request if len(request) <= room else request[: room - 1] + "…")
+    message = pending.get("message") or ""
+    if len(message) > CONTEXT_MESSAGE_MAX_LEN:
+        message = "…" + message[-(CONTEXT_MESSAGE_MAX_LEN - 1):]
+    waited = "セッションが終わった" if not notify else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
+    context = (
+        f"{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
+        f"作業: {activity_title}\n"
+        f"作業場所: {pending.get('cwd') or '不明'}\n\n"
+        f"最後の応答:\n{message}"
+    )
+    result = ask_service.add_ask(
+        question,
+        blocks=[activity_id],
+        tags=[*tags, AUTO_ASK_TAG],
+        context=context,
+        session_id=session_id,
+        notify=notify,
+    )
+    if "error" in result:
+        # 作れなかった。タグ付けだけ失敗した行（id付き）は、自動askとして見つけられず
+        # 取り下げもできなくなるので消しておく。人がまだ戻っていなければ、次の機会
+        # （SessionEnd等）に作り直せるよう依頼を戻す
+        if "id" in result:
+            _withdraw([result["id"]], SUPERSEDED_REASON, session_id)
+        with _claim_lock(session_id):
+            if state.get_absent_ask_returned() != gen and state.get_absent_ask_pending() is None:
+                state.set_absent_ask_pending({**pending, "gen": state.get_absent_ask_gen() or gen})
+        return None
+    ask_id = result["id"]
+
+    # 作っている間に人が戻ってきたなら、作ったaskは要らない（重複としてまとめられた
+    # 別セッションのaskは向こうのものなので取り下げない）
+    if state.get_absent_ask_returned() == gen:
+        if not result.get("deduped"):
+            _withdraw([ask_id], USER_RETURNED_REASON, session_id)
+        return None
+
+    stale = [a for a in previous if a != ask_id]
+    if stale:
+        state.remove_tracked_ask_ids(_withdraw(stale, SUPERSEDED_REASON, session_id))
+    if notify:
+        # 待っているこのhookが途切れても、次の発話・SessionStartの一覧で知らせられるように
+        state.add_tracked_ask_ids([ask_id])
+    return ask_id
+
+
+def on_user_returned(session_id: str) -> None:
+    """人がこのセッションで発話したときに呼ぶ（UserPromptSubmit・/clear）。
+
+    待っている依頼を取り消し、すでに作った自動askが開いていれば取り下げる。
+    人以外のターン（裏の作業の報告等）では呼ばない。そのときは依頼も待ち始めた
+    時刻もそのまま残し、次のStopが引き継ぐ。
+    """
+    state = HookState(session_id)
+    with _claim_lock(session_id):
+        gen = state.get_absent_ask_gen()
+        if gen:
+            # 作成中のhookが、作ったaskを取り下げるための目印
+            state.set_absent_ask_returned(gen)
+        state.clear_absent_ask_gen()
+        state.clear_absent_ask_pending()
+    if is_remote_connection():
+        return
+    ids = open_auto_ask_ids(session_id)
+    if ids:
+        HookState(session_id).remove_tracked_ask_ids(_withdraw(ids, USER_RETURNED_REASON, session_id))
+
+
+def _read_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _ask_status(ask_id: int) -> str | None:
+    import sqlite3
+
+    from src.db import get_db_path
+
+    try:
+        conn = sqlite3.connect(f"file:{get_db_path()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()
+        return row[0] if row else "missing"
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) -> int:
+    state = HookState(session_id)
+    claude_pid = _read_int_env("CLAUDE_PID")
+    start = now()
+
+    # 1. 人が戻るのを待つ
+    while True:
+        if state.get_absent_ask_gen() != gen:
+            return 0
+        if claude_pid is not None and not is_process_alive(claude_pid):
+            create_auto_ask(session_id, gen, notify=False)
+            return 0
+        if now() - since >= minutes * 60:
+            break
+        sleep(POLL_INTERVAL_SECONDS)
+
+    ask_id = create_auto_ask(session_id, gen, notify=True)
+    if ask_id is None:
+        return 0
+
+    # 2. 回答を待つ（世代が変わっても待つ。人が戻ればon_user_returnedが取り下げる）
+    while True:
+        if claude_pid is not None and not is_process_alive(claude_pid):
+            return 0
+        status = _ask_status(ask_id)
+        if status in ("answered", "promoted", "dismissed"):
+            with _claim_lock(session_id):
+                if ask_id not in state.get_tracked_ask_ids():
+                    # 次の発話の一覧か、同じaskを待つ別のhookが先に知らせた
+                    # （知らせた側が追跡から外す）
+                    return 0
+                state.remove_tracked_ask_ids([ask_id])
+            sys.stderr.write(_ANSWERED_TEMPLATE.format(id=ask_id, status=status) + "\n")
+            return 2
+        if status not in (None, "open"):
+            return 0
+        if now() - start > WAIT_LIMIT_SECONDS:
+            return 0
+        sleep(POLL_INTERVAL_SECONDS)
+
+
+def main(*, sleep=time.sleep, now=time.time) -> int:
+    try:
+        if os.environ.get("HOOK_STATE_DIR"):
+            HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
+
+        data = select_harness(hook_event_name="Stop").read_hook_input()
+        session_id = data.get("session_id")
+        if not session_id or data.get("agent_type"):
+            return 0
+        if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+            return 0
+        minutes = threshold_minutes()
+        if minutes <= 0:
+            return 0
+        # hooks.jsonのtimeoutより先にaskを作れるよう、待ち時間に上限を置く
+        minutes = min(minutes, WAIT_LIMIT_SECONDS // 60 - 60)
+
+        if is_remote_connection():
+            message = request = None
+        else:
+            message = data.get("last_assistant_message") or last_assistant_text(
+                data.get("transcript_path")
+            )
+            request = extract_request(message)
+
+        state = HookState(session_id)
+        # このStopより前に待っていたhookは、依頼の有無にかかわらずここで降りる。
+        # 人以外のターンをはさんで前の依頼が残っていれば、待ち始めた時刻ごと引き継ぐ
+        gen = uuid.uuid4().hex
+        with _claim_lock(session_id):
+            previous = state.get_absent_ask_pending()
+            state.set_absent_ask_gen(gen)
+            if request:
+                pending = {
+                    "gen": gen,
+                    "request": request,
+                    "message": message or "",
+                    "cwd": data.get("cwd") or os.getcwd(),
+                    "minutes": minutes,
+                    "since": now(),
+                }
+            elif previous and message is not None:
+                pending = {**previous, "gen": gen}
+            else:
+                pending = None
+            if pending:
+                state.set_absent_ask_pending(pending)
+            else:
+                state.clear_absent_ask_pending()
+        if not pending:
+            return 0
+        return _wait(
+            session_id, gen, minutes, float(pending.get("since") or now()), sleep=sleep, now=now
+        )
+    except Exception:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -32,6 +32,8 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # Codexに無いため、Codex側登録の期待値導出から除外するスクリプト。
 # ask_answer_rewake_hook.py: 待機中のhookがidleのセッションを起こす機構
 # (asyncRewake)がCodexに無く、登録しても回答を知らせられない。
+# absent_ask_hook.py / absent_ask_session_end_hook.py: 同じくasyncRewakeで
+# 返事待ちを見張る仕組みで、Codexでは待つことも起こすこともできない。
 # idle_sweep_hook.py: 同じくasyncRewakeで放置を見張ってセッションを起こす
 # 仕組みで、Codexでは待つことも起こすこともできない。
 # sanitize_backfill_hook.py: Codexのrollout recorderは書き込みハンドルを
@@ -45,6 +47,8 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
+    "absent_ask_hook.py",
+    "absent_ask_session_end_hook.py",
     "idle_sweep_hook.py",
     "sanitize_backfill_hook.py",
     "recorder_session_hook.py",
@@ -226,6 +230,8 @@ class TestCodexHooksJsonConsistency:
             for event, scripts in claude.items()
             if event not in _CODEX_UNSUPPORTED_EVENTS
         }
+        # 登録できるスクリプトが1本も残らないイベントは、Codex側にキーごと置かない
+        expected = {event: scripts for event, scripts in expected.items() if scripts}
         assert codex == expected
 
 
