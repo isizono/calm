@@ -93,7 +93,7 @@ open状態のaskに1回だけ回答する。
   "status": "answered",
   "triage_pending": true,
   "blocked_activities": [7],
-  "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。"
+  "next_step": "質問したセッションには回答が届いたことが自動で知らされる。振り分けは回答を読んで作業を続けるセッションが行う: …"
 }
 ```
 

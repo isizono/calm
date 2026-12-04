@@ -235,6 +235,36 @@ class HookState:
         else:
             self._delete(self._path("tracked_ask_ids"))
 
+    # --- delivered_ask_ids（このセッションに回答を知らせ終えたask_id一覧） ---
+    #
+    # 回答の知らせ方は二通りある。add_ask直後から待つhook（ask_answer_rewake_hook）
+    # がセッションを起こす経路と、次の発話・SessionStartで一覧に出す経路
+    # （ask_notify_section）。どちらかで知らせたらここに入れ、もう一方では
+    # 出さない。Stopがtranscriptを読み直した（resume等）ときに、知らせ終えた
+    # askを追跡に戻さないためにも使う。
+
+    def get_delivered_ask_ids(self) -> set[int]:
+        path = self._path("delivered_ask_ids")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        ids: set[int] = set()
+        for line in content.splitlines():
+            try:
+                ids.add(int(line.strip()))
+            except ValueError:
+                continue
+        return ids
+
+    def mark_asks_delivered(self, ask_ids: list[int]) -> None:
+        """回答を知らせ終えたaskを記録し、追跡対象から外す。"""
+        if not ask_ids:
+            return
+        merged = sorted(self.get_delivered_ask_ids() | set(ask_ids))
+        self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
+        self.remove_tracked_ask_ids(ask_ids)
+
     # --- events.jsonl ---
 
     @property
@@ -321,9 +351,7 @@ if __name__ == "__main__":
 
     # compact時にクリア対象から除外するprefix。tracked_ask_ids（このセッションが
     # add_askし通知待ちで追跡中のask_id一覧）はcompactをまたいで生存すべき情報
-    # のため保持する（resume/clear/startupではクリアされる。質問者セッションが
-    # 実質終わった扱いとみなし、以降の回収はpull（check_in/get_asks）に委ねる
-    # 設計）。
+    # のため保持する（resumeでも保持する。下の_RESUME_PRESERVE参照）。
     # notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧）も
     # 保持する。compactで消すと、直後のStopがtranscriptを先頭から読み直して
     # check_in先とcheck_in時刻を元の値で復元し、知らせ済みのaskをもう一度知らせてしまう。
@@ -334,14 +362,25 @@ if __name__ == "__main__":
     # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
     # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
     _COMPACT_PRESERVE = {
-        "tracked_ask_ids", "notified_ask_ids", "sanitize_offset", "sanitize_failure_count",
-        "checkin_block_fired",
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
+        "sanitize_failure_count", "checkin_block_fired",
     }
+
+    # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
+    # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
+    # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
+    # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
+    _RESUME_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"}
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
         data = json.loads(read_stdin_text())
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
-            preserve = _COMPACT_PRESERVE if source == "compact" else None
+            if source == "compact":
+                preserve = _COMPACT_PRESERVE
+            elif source == "resume":
+                preserve = _RESUME_PRESERVE
+            else:
+                preserve = None
             HookState.clear_session(session_id, preserve=preserve)

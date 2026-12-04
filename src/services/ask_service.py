@@ -578,6 +578,22 @@ def _build_ask_item(conn: sqlite3.Connection, ask: dict, tags: list[str]) -> dic
 
     ask["tags"] = tags
 
+    # このaskに結んだgoalの条件。回答を決定として残すとき add_decisions の resolves に
+    # 渡す条件idを、askを積んだときの返り値を覚えていないセッション（compact後・
+    # 別セッション）でもここから引けるようにする。
+    cond_rows = conn.execute(
+        """
+        SELECT gc.id, gc.state, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+        WHERE gc.bound_type = 'ask' AND gc.bound_id = ?
+        ORDER BY gc.id
+        """,
+        (ask_id,),
+    ).fetchall()
+    ask["goal_conditions"] = [
+        {"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": row["state"]}
+        for row in cond_rows
+    ]
+
     strip_entity_id_inplace(ask, id_key="promoted_decision_id")
     strip_entity_id_inplace(ask)
     return ask
@@ -887,7 +903,12 @@ def answer_ask_with_conn(
         "status": "answered",
         "triage_pending": True,
         "blocked_activities": blocked_activities,
-        "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。",
+        "next_step": (
+            "質問したセッションには回答が届いたことが自動で知らされる。"
+            "振り分けは回答を読んで作業を続けるセッションが行う: 答えを決定として残すなら"
+            "add_decisionsのitemにresolves=[このaskのgoal_conditionsの条件id]を付けて記録し、"
+            "残さないならresolve_ask(action=\"triage\", verdict=\"dismiss\")で閉じる。"
+        ),
         "_notify_wanted": notify_wanted,
     }
 

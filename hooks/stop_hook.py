@@ -100,15 +100,15 @@ def main() -> None:
 
         # add_ask/通知解除（resolve_ask unsubscribe、旧unsubscribe_ask）の追跡state反映。add_tracked_ask_ids/
         # remove_tracked_ask_idsは冪等な集合操作のため、登録済みask_id自体が
-        # 重複して増えることはない。ただし、tracked_ask_idsはcompact時にも
-        # 温存される（_COMPACT_PRESERVE）ため、offset_was_resetでtranscript
-        # 冒頭から再読込されると、既に消費済み（表示・追跡除外済み）の
-        # ask_idがnew_entries経由で一度だけ再追跡され、次のSessionStart/
-        # UserPromptSubmitで再表示されることがある（自己修復し無限ループには
-        # ならない）。
+        # 重複して増えることはない。offset_was_reset（compact・resume等）で
+        # transcript冒頭から読み直したときに、回答を知らせ終えたaskを追跡に
+        # 戻して二度知らせないよう、delivered_ask_idsにあるものは足さない。
         # identity解決（resolve_identity_by_ancestry等）には一切触れない
         # （session_idはこのStop hook呼び出し自体が受け取った実session_id）。
         registered_ask_ids, unsubscribed_ask_ids = extract_ask_registrations(new_entries)
+        if registered_ask_ids:
+            delivered = state.get_delivered_ask_ids()
+            registered_ask_ids = [a for a in registered_ask_ids if a not in delivered]
         if registered_ask_ids:
             state.add_tracked_ask_ids(registered_ask_ids)
         if unsubscribed_ask_ids:

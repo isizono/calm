@@ -478,3 +478,54 @@ class TestMainCli:
         )
         assert result.returncode == 0
         assert state.get_tracked_ask_ids() == []
+
+
+class TestDeliveredAskIds:
+    def test_mark_delivered_records_and_untracks(self, hook_state):
+        hook_state.add_tracked_ask_ids([1, 2, 3])
+        hook_state.mark_asks_delivered([2])
+        assert hook_state.get_delivered_ask_ids() == {2}
+        assert hook_state.get_tracked_ask_ids() == [1, 3]
+
+    def test_empty_is_noop(self, hook_state):
+        hook_state.mark_asks_delivered([])
+        assert hook_state.get_delivered_ask_ids() == set()
+
+
+class TestClearCliResumeKeepsAskTracking:
+    def _run_clear(self, tmp_path, session_id, source):
+        project_root = Path(__file__).resolve().parents[2]
+        return subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": session_id, "source": source}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+
+    def test_resume_keeps_tracked_notified_delivered_and_clears_the_rest(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-resume-sess")
+        state.set_current_turn(4)
+        state.add_tracked_ask_ids([1, 2])
+        state.add_notified_ask_ids([5])
+        state.mark_asks_delivered([2])
+
+        assert self._run_clear(tmp_path, "cli-resume-sess", "resume").returncode == 0
+
+        assert state.get_tracked_ask_ids() == [1]
+        assert state.get_notified_ask_ids() == {5}
+        assert state.get_delivered_ask_ids() == {2}
+        assert state.get_current_turn() == 0
+
+    def test_startup_clears_ask_tracking(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-startup-sess")
+        state.add_tracked_ask_ids([1])
+        state.mark_asks_delivered([3])
+
+        assert self._run_clear(tmp_path, "cli-startup-sess", "startup").returncode == 0
+
+        assert state.get_tracked_ask_ids() == []
+        assert state.get_delivered_ask_ids() == set()

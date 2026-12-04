@@ -226,3 +226,48 @@ class TestBuildAskNotifyLinesBudgetAware:
         assert long_question in lines[1]
         assert "the answer" not in lines[1]
         assert state.get_tracked_ask_ids() == []
+
+
+class TestNotifySectionSkipsWhatNeedsNoNotice:
+    def test_notify_false_ask_is_not_reported_and_untracked(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-mute", tags=["domain:test"], blocks=[act], notify=False)
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        assert build_ask_notify_lines(SESSION_ID) == []
+        assert state.get_tracked_ask_ids() == []
+
+    def test_self_withdrawn_ask_is_not_reported_and_untracked(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-self", tags=["domain:test"], blocks=[act], session_id=SESSION_ID)
+        ak.withdraw_ask(r1["id"], "not needed", session_id=SESSION_ID)
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        assert build_ask_notify_lines(SESSION_ID) == []
+        assert state.get_tracked_ask_ids() == []
+
+    def test_withdrawn_by_another_session_is_reported(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-other", tags=["domain:test"], blocks=[act], session_id=SESSION_ID)
+        ak.withdraw_ask(r1["id"], "duplicate", session_id="other-session")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines = build_ask_notify_lines(SESSION_ID)
+
+        assert any("取り下げ済み" in line for line in lines)
+        assert state.get_delivered_ask_ids() == {r1["id"]}
+
+    def test_reported_ask_is_marked_delivered(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-d", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        build_ask_notify_lines(SESSION_ID)
+
+        assert state.get_delivered_ask_ids() == {r1["id"]}

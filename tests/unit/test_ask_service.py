@@ -1255,6 +1255,21 @@ class TestAddAskLinksGoalHumanCondition:
         ]
         assert "goal_unlinked" not in result
 
+    def test_get_asks_returns_bound_conditions(self, temp_db):
+        act = _make_activity()
+        _set_goal(act, "ask-get")
+        result = ak.add_ask("ログの保持は30日でよい？", tags=["domain:test"], blocks=[act], notify=False)
+
+        got = ak.get_asks(ids=[result["id"]], status=None)["asks"][0]
+
+        assert got["goal_conditions"] == [
+            {
+                "condition_id_raw": result["goal_conditions"][0]["condition_id_raw"],
+                "goal_handle": "ask-get",
+                "state": "open",
+            }
+        ]
+
     def test_repost_does_not_add_a_second_condition(self, temp_db):
         act = _make_activity()
         goal_id = _set_goal(act, "ask-repost")
