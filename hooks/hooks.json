@@ -37,6 +37,30 @@
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/stop_hook.py"]
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/absent_ask_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/absent_ask_session_end_hook.py"]
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

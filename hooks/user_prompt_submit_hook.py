@@ -118,6 +118,16 @@ def main() -> None:
         state = HookState(session_id)
         events = state.read_events()
 
+        # 3.1 人が戻ってきたら、返事待ちの依頼をaskにする待ちを止め、作った自動askを
+        # 取り下げる（hooks/absent_ask_hook.py）。人の発話でないターンでは止めない。
+        if not is_nonhuman_turn(data.get("prompt")):
+            try:
+                from hooks.absent_ask_hook import on_user_returned
+
+                on_user_returned(session_id)
+            except Exception:
+                pass
+
         # 3.5 add_ask通知の二重網（add_ask後の回答待ちhookが無いハーネスや、
         # 待機が途切れた場合のフォールバック）。identity解決には一切触れない。他のnudgeより優先する
         # （人間の回答が届いた事実は、記録忘れ等の促しより時宜性が高いため）。
