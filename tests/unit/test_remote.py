@@ -182,3 +182,51 @@ class TestRemoteInstructions:
 
         assert remote.instructions
         assert remote.instructions == internal_mcp.instructions == build_instructions()
+
+
+class TestRemoteHttpRoutes:
+    """リモートは main.py の localhost 向けHTTPルートを公開しない"""
+
+    @pytest.fixture
+    def remote_app(self, monkeypatch):
+        from src.remote import create_remote_server
+
+        monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
+        monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
+        monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
+        return create_remote_server().http_app(transport="streamable-http")
+
+    def test_local_http_routes_are_not_exposed(self, remote_app):
+        """main.py の custom_route は1本もリモートのルートに載らない"""
+        from src.main import mcp as internal_mcp
+
+        local_paths = {r.path for r in internal_mcp._get_additional_http_routes()}
+        assert "/api/asks" in local_paths  # 前提: ローカルには載っている
+        remote_paths = {getattr(r, "path", None) for r in remote_app.routes}
+        assert not (local_paths & remote_paths)
+
+    def test_mcp_endpoint_is_still_exposed(self, remote_app):
+        """MCPの口と認証まわりのルートは残る"""
+        remote_paths = {getattr(r, "path", None) for r in remote_app.routes}
+        for path in (
+            "/mcp",
+            "/authorize",
+            "/token",
+            "/register",
+            "/auth/callback",
+            "/.well-known/oauth-authorization-server",
+        ):
+            assert path in remote_paths
+
+    def test_unauthenticated_requests_are_refused(self, remote_app):
+        """認証なしの要求は、ask の口では 404、MCP の口では 401"""
+        from starlette.testclient import TestClient
+
+        with TestClient(remote_app) as client:
+            assert client.get("/api/asks").status_code == 404
+            assert client.post("/api/asks/1/answer", json={"answer": "x"}).status_code == 404
+            assert client.post("/api/asks/1/withdraw", json={}).status_code == 404
+            assert client.post("/api/asks/1/dismiss", json={}).status_code == 404
+            assert client.post("/session/register", json={}).status_code == 404
+            assert client.post("/mcp", json={}).status_code == 401

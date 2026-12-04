@@ -1,7 +1,8 @@
 """リモートMCPサーバー（GitHub OAuth認証付き）
 
 mount方式でmain.pyのmcpインスタンスを取り込み、
-GitHub OAuth認証付きの別サーバーとして起動する。
+GitHub OAuth認証付きの別サーバーとして起動する。取り込むのはMCPのツール等だけで、
+main.pyのHTTPルート（/api/asks 等、localhost前提で認証なし）は公開しない。
 MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_instructions()で渡す。
 
 環境変数:
@@ -67,6 +68,28 @@ class RestrictedGitHubProvider(GitHubProvider):
         return access_token
 
 
+class _RemoteFastMCP(FastMCP):
+    """mount先のHTTPルートを公開しないリモートサーバー。
+
+    fastmcpはmountした内側サーバーの custom_route（main.pyの /api/asks・
+    /session/register・/health など）も親のHTTPアプリに足す。だが認証が掛かるのは
+    MCPの口（/mcp）だけで、custom_route は素通りになる。main.py のそれらは
+    localhost から認証なしで叩かれる前提で作られており（ローカルでは Host ヘッダを
+    TrustedHost で絞っているが、その仕組みもリモートには付かない）、公開すると
+    ask の閲覧・回答・取り下げを誰でもできてしまう。
+
+    リモートが公開するのは、自分自身に登録したルート（認証まわりを含む）と /mcp だけにする。
+
+    fastmcp 3.2.0 の非公開メソッド `_get_additional_http_routes`（mount先のルートを
+    再帰で集める。server/mixins/transport.py）を上書きしている。名前や挙動が変わると
+    上書きが効かなくなるので、tests/unit/test_remote.py の TestRemoteHttpRoutes が
+    実際のルート一覧と応答コードで確かめる。
+    """
+
+    def _get_additional_http_routes(self):
+        return list(self._additional_http_routes)
+
+
 def create_remote_server() -> FastMCP:
     """認証付きリモートサーバーを作成する"""
     allowed_users = _parse_allowed_users(_require_calm_env("CALM_ALLOWED_USERS"))
@@ -80,7 +103,7 @@ def create_remote_server() -> FastMCP:
 
     # mountはツールを取り込むが、内側のサーバーの指示文は引き継がない。コネクタは
     # hookもrulesファイルも持たないので、ローカルと同じ組み立て関数から渡す
-    remote = FastMCP("calm-remote", auth=auth, instructions=build_instructions())
+    remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions())
     remote.mount(internal_mcp)
     return remote
 
