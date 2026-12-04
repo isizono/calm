@@ -125,19 +125,11 @@ def _is_turn_entry(raw: dict) -> bool:
     return True
 
 
-def _turn_ended(raws) -> bool:
-    """transcriptの最後のターンの記録が、tool_useを含まないassistantの応答か。
-
-    非同期に起動したこのhookが動き出すまでに、待ち行列の次の発話がもう処理され
-    始めていることがある。そのときは最後が人の発話かtool_useなので、待たない。
-    """
-    last = None
-    for raw in raws:
-        if _is_turn_entry(raw):
-            last = raw
-    if last is None or last.get("type") != "assistant":
+def _ends_turn(raw: dict | None) -> bool:
+    """ターンの最後の記録が、tool_useを含まないassistantの応答か。"""
+    if raw is None or raw.get("type") != "assistant":
         return False
-    content = (last.get("message") or {}).get("content")
+    content = (raw.get("message") or {}).get("content")
     if isinstance(content, list):
         return not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
     return True
@@ -153,15 +145,23 @@ def _entry_epoch(raw: dict) -> float | None:
         return None
 
 
-def pending_human_turn(raws) -> str | None:
-    """掃くべき人の発話があれば、その発話を識別する文字列を返す。無ければNone。
+def scan_transcript(raws) -> tuple[str | None, bool]:
+    """transcriptを1回なめて、(掃くべき人の発話の識別子, ターンが終わっているか)を返す。
 
-    最後の人の発話より後にsync-memoryの呼び出し（Skillツールか `/sync-memory`
-    の入力）があれば、掃くものは無いとみなす。サブエージェントの報告・他セッション
-    からのメッセージ・圧縮の要約・このhook自身が起こしたターンは人の発話に数えない。
+    掃くべき発話: 最後の人の発話より後にsync-memoryの呼び出し（Skillツールか
+    `/sync-memory` の入力）があれば、掃くものは無いとみなしNone。サブエージェントの
+    報告・他セッションからのメッセージ・圧縮の要約・このhook自身が起こしたターンは
+    人の発話に数えない。
+
+    ターンが終わっているか: 最後のターンの記録がtool_useを含まないassistantの応答か。
+    非同期に起動したこのhookが動き出すまでに、待ち行列の次の発話がもう処理され
+    始めていることがあり、そのときは最後が人の発話かtool_useになる。
     """
     last_human: str | None = None
+    last_turn: dict | None = None
     for idx, raw in enumerate(raws):
+        if _is_turn_entry(raw):
+            last_turn = raw
         if raw.get("isSidechain"):
             continue
         entry = ClaudeCodeHarness.to_entry(raw)
@@ -178,7 +178,12 @@ def pending_human_turn(raws) -> str | None:
         if raw.get("isCompactSummary") or SWEEP_MARKER in text or is_nonhuman_turn(text):
             continue
         last_human = str(raw.get("uuid") or raw.get("timestamp") or f"line-{idx}")
-    return last_human
+    return last_human, _ends_turn(last_turn)
+
+
+def pending_human_turn(raws) -> str | None:
+    """掃くべき人の発話の識別子（scan_transcriptの前半）。"""
+    return scan_transcript(raws)[0]
 
 
 def _transcript_moved(path: str, offset: int, since: float | None = None) -> bool:
@@ -222,8 +227,6 @@ def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: st
         if gen_state.get_idle_sweep_gen() != gen:
             return 0
         if claude_pid is not None and not is_process_alive(claude_pid):
-            # プロセス単位の世代ファイルはclear_sessionで消えないので、ここで片付ける
-            gen_state.clear_idle_sweep_gen()
             return 0
         # 次の発話がUserPromptSubmitより先に処理された・Stopがblockされて作業が続いた
         # など、世代が変わらないままターンが動くことがある。transcriptが動いたら降りる
@@ -261,24 +264,28 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
 
         # このStopより前に待っていたhookは、掃除の要否にかかわらずここで降りる
         gen = uuid.uuid4().hex
-        HookState(HookState.idle_sweep_owner(session_id)).set_idle_sweep_gen(gen)
-
-        transcript_path = data.get("transcript_path")
-        if not transcript_path:
-            return 0
-        path = Path(transcript_path).expanduser()
-        if not path.exists():
-            return 0
-        since = time.time()
-        offset = path.stat().st_size
-        if not _turn_ended(_iter_raw(transcript_path)):
-            return 0
-        key = pending_human_turn(_iter_raw(transcript_path))
-        if key is None or HookState(session_id).get_idle_sweep_fired() == key:
-            return 0
-        return _wait(
-            session_id, gen, key, minutes, transcript_path, offset, sleep=sleep, now=now, since=since
-        )
+        gen_state = HookState(HookState.idle_sweep_owner(session_id))
+        gen_state.set_idle_sweep_gen(gen)
+        code = 0
+        try:
+            transcript_path = data.get("transcript_path")
+            path = Path(transcript_path).expanduser() if transcript_path else None
+            if path is None or not path.exists():
+                return 0
+            since = time.time()
+            offset = path.stat().st_size
+            key, ended = scan_transcript(_iter_raw(transcript_path))
+            if not ended or key is None or HookState(session_id).get_idle_sweep_fired() == key:
+                return 0
+            code = _wait(
+                session_id, gen, key, minutes, transcript_path, offset, sleep=sleep, now=now, since=since
+            )
+            return code
+        finally:
+            # 待たずに抜けた・待ちを降りたときも、自分の世代が残っていれば消す。
+            # プロセス単位の世代ファイルはclear_sessionの対象外なので、残すと溜まる
+            if gen_state.get_idle_sweep_gen() == gen:
+                gen_state.clear_idle_sweep_gen()
     except Exception:
         return 0
 

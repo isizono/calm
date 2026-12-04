@@ -76,59 +76,55 @@ def _run_stop(transcript_path, *, sleep, now, **extra) -> tuple[int, str]:
     return code, stderr.getvalue()
 
 
-def _entries(tmp_path, raw):
-    return list(raw)
-
-
 class TestPendingHumanTurn:
     def test_human_turn_without_sweep_is_pending(self, tmp_path):
-        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _assistant()])
+        entries = [_user("PRを見て", "u1"), _assistant()]
         assert hook.pending_human_turn(entries) == "u1"
 
     def test_sweep_after_last_human_turn_clears(self, tmp_path):
-        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _assistant(tool_use=_skill_call())])
+        entries = [_user("PRを見て", "u1"), _assistant(tool_use=_skill_call())]
         assert hook.pending_human_turn(entries) is None
 
     def test_typed_sync_memory_command_clears(self, tmp_path):
         text = "<command-name>/calm:sync-memory</command-name><command-args>--minimal</command-args>"
-        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _user(text, "u2")])
+        entries = [_user("PRを見て", "u1"), _user(text, "u2")]
         assert hook.pending_human_turn(entries) is None
 
     def test_human_turn_after_sweep_is_pending_again(self, tmp_path):
-        entries = _entries(tmp_path, [
+        entries = [
             _user("PRを見て", "u1"),
             _assistant(tool_use=_skill_call(), uid="a1"),
             _user("次これ", "u2"),
             _assistant(uid="a2"),
-        ])
+        ]
         assert hook.pending_human_turn(entries) == "u2"
 
     def test_injected_turns_and_own_wake_are_not_human(self, tmp_path):
-        entries = _entries(tmp_path, [
+        entries = [
             _user("<task-notification>done</task-notification>", "u1"),
             _user(hook.SWEEP_MARKER + "（30分）…", "u2"),
             _user("スキル本文", "u3", isMeta=True),
             {"type": "user", "uuid": "u4", "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}},
-        ])
+        ]
         assert hook.pending_human_turn(entries) is None
 
     def test_command_key_variant_clears(self, tmp_path):
         call = {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"command": "sync-memory"}}
-        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _assistant(tool_use=call)])
+        entries = [_user("PRを見て", "u1"), _assistant(tool_use=call)]
         assert hook.pending_human_turn(entries) is None
 
     def test_compact_summary_and_sidechain_are_not_human(self, tmp_path):
-        entries = _entries(tmp_path, [
+        entries = [
             _user("PRを見て", "u1"),
             _assistant(tool_use=_skill_call(), uid="a1"),
             _user("This session is being continued...", "u2", isCompactSummary=True),
             _user("サブエージェントへの指示", "u3", isSidechain=True),
-        ])
+        ]
         assert hook.pending_human_turn(entries) is None
 
     def test_other_skill_does_not_clear(self, tmp_path):
-        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _assistant(tool_use=_skill_call("calm:recording"))])
+        entries = [_user("PRを見て", "u1"), _assistant(tool_use=_skill_call("calm:recording"))]
         assert hook.pending_human_turn(entries) == "u1"
 
 
@@ -195,6 +191,18 @@ class TestMain:
         sleep, now = _clock()
         assert _run_stop(path, sleep=sleep, now=now, **extra) == (0, "")
         assert sleep.calls == []
+
+    def test_no_gen_file_left_when_not_waiting(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CLAUDE_PID", "4242")
+        path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant(tool_use=_skill_call())])
+        sleep, now = _clock()
+        assert _run_stop(path, sleep=sleep, now=now) == (0, "")
+        assert not list(HookState.BASE_DIR.glob("idle_sweep_gen_*"))
+
+    def test_scan_reports_unfinished_turn(self):
+        tool = {"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}
+        assert hook.scan_transcript([_user("PRを見て", "u1"), _assistant(tool_use=tool)]) == ("u1", False)
+        assert hook.scan_transcript([_user("PRを見て", "u1"), _assistant()]) == ("u1", True)
 
     def test_custom_minutes(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CALM_IDLE_SWEEP_MINUTES", "5")
