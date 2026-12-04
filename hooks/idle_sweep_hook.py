@@ -10,10 +10,13 @@ AIが自分で回す決まりだが、Remote Controlのように開きっぱな�
 - 最後の人の発話より後にsync-memoryを回していれば待たない（掃くものが無い）
 - 同じ人の発話に対しては1回しか起こさない。起こしたセッションがsync-memoryを
   回さずに止まっても、次の人の発話までは起こし直さない
-- 次のStop・発話（UserPromptSubmit）・SessionStartのclearで世代（idle_sweep_gen）が
-  変わったら、何もせず抜ける
+- 次のStop・発話（UserPromptSubmit）・SessionStartで世代（idle_sweep_gen）が変わったら、
+  何もせず抜ける。世代はClaude Codeのプロセス（CLAUDE_PID）単位で持つので、/clearで
+  session_idが変わっても古いhookは降りる
+- 世代が変わらないままtranscriptに発話か応答が書き足されたら（ターンが動いた）降りる
 - セッションが終わった（CLAUDE_PIDが消えた）ら何もしない
 - 待ち時間0は無効。サブエージェント・無人実行では動かない
+- transcriptは1行ずつ読み、全体をメモリに載せない（長時間待つプロセスのため）
 
 DBには触れない（掃除そのものは起こされたセッションがsync-memoryのMCP呼び出しで行う）
 ため、リモート接続でも動く。想定外の例外はすべて握って exit 0 にする（誤って
@@ -21,6 +24,7 @@ DBには触れない（掃除そのものは起こされたセッションがsyn
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -37,7 +41,7 @@ from hooks.hook_transcript import _extract_user_content_text, is_user_message
 from hooks.turn_origin import is_nonhuman_turn
 from src.env_compat import env_get
 from src.harness import select_harness
-from src.harness.interface import TranscriptEntry
+from src.harness.claude_code import ClaudeCodeHarness
 from src.infra.lock_file import is_process_alive
 
 DEFAULT_MINUTES = 30
@@ -71,18 +75,46 @@ def _is_sweep_call(block: dict) -> bool:
     tool_input = block.get("input")
     if not isinstance(tool_input, dict):
         return False
-    return SKILL_NAME in str(tool_input.get("skill", ""))
+    # 入力のキー名はClaude Codeの版で skill / command の2通りがある
+    name = tool_input.get("skill") or tool_input.get("command") or ""
+    return SKILL_NAME in str(name)
 
 
-def pending_human_turn(entries: list[TranscriptEntry]) -> str | None:
+def _iter_raw(path: str, offset: int = 0):
+    """transcriptをoffsetから1行ずつJSONで返す（全体をメモリに載せない）。"""
+    with open(Path(path).expanduser(), "rb") as f:
+        f.seek(offset)
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(raw, dict):
+                yield raw
+
+
+def _is_turn_entry(raw: dict) -> bool:
+    """人の発話かassistantの応答か（ターンが動いたしるし）。"""
+    if raw.get("isSidechain") or raw.get("isMeta"):
+        return False
+    return raw.get("type") in ("user", "assistant")
+
+
+def pending_human_turn(raws) -> str | None:
     """掃くべき人の発話があれば、その発話を識別する文字列を返す。無ければNone。
 
     最後の人の発話より後にsync-memoryの呼び出し（Skillツールか `/sync-memory`
     の入力）があれば、掃くものは無いとみなす。サブエージェントの報告・他セッション
-    からのメッセージ・このhook自身が起こしたターンは人の発話に数えない。
+    からのメッセージ・圧縮の要約・このhook自身が起こしたターンは人の発話に数えない。
     """
     last_human: str | None = None
-    for idx, entry in enumerate(entries):
+    for idx, raw in enumerate(raws):
+        if raw.get("isSidechain"):
+            continue
+        entry = ClaudeCodeHarness.to_entry(raw)
         if entry.kind == "assistant":
             if any(_is_sweep_call(b) for b in entry.content):
                 last_human = None
@@ -93,11 +125,20 @@ def pending_human_turn(entries: list[TranscriptEntry]) -> str | None:
         if _SWEEP_COMMAND_RE.search(text):
             last_human = None
             continue
-        if SWEEP_MARKER in text or is_nonhuman_turn(text):
+        if raw.get("isCompactSummary") or SWEEP_MARKER in text or is_nonhuman_turn(text):
             continue
-        raw = entry.raw or {}
         last_human = str(raw.get("uuid") or raw.get("timestamp") or f"line-{idx}")
     return last_human
+
+
+def _transcript_moved(path: str, offset: int) -> bool:
+    """offsetより後に、人の発話かassistantの応答が書き足されたか。"""
+    try:
+        if Path(path).expanduser().stat().st_size <= offset:
+            return False
+        return any(_is_turn_entry(raw) for raw in _iter_raw(path, offset))
+    except OSError:
+        return True
 
 
 def _read_int_env(name: str) -> int | None:
@@ -110,14 +151,20 @@ def _read_int_env(name: str) -> int | None:
         return None
 
 
-def _wait(session_id: str, gen: str, key: str, minutes: int, *, sleep, now) -> int:
+def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: str, offset: int,
+          *, sleep, now) -> int:
     state = HookState(session_id)
+    gen_state = HookState(HookState.idle_sweep_owner(session_id))
     claude_pid = _read_int_env("CLAUDE_PID")
     start = now()
     while True:
-        if state.get_idle_sweep_gen() != gen:
+        if gen_state.get_idle_sweep_gen() != gen:
             return 0
         if claude_pid is not None and not is_process_alive(claude_pid):
+            return 0
+        # 次の発話がUserPromptSubmitより先に処理された・Stopがblockされて作業が続いた
+        # など、世代が変わらないままターンが動くことがある。transcriptが動いたら降りる
+        if _transcript_moved(transcript_path, offset):
             return 0
         elapsed = now() - start
         if elapsed >= minutes * 60:
@@ -126,7 +173,9 @@ def _wait(session_id: str, gen: str, key: str, minutes: int, *, sleep, now) -> i
             return 0
         sleep(POLL_INTERVAL_SECONDS)
 
-    state.clear_idle_sweep_gen()
+    if gen_state.get_idle_sweep_gen() != gen or _transcript_moved(transcript_path, offset):
+        return 0
+    gen_state.clear_idle_sweep_gen()
     state.set_idle_sweep_fired(key)
     sys.stderr.write(_SWEEP_TEMPLATE.format(minutes=minutes) + "\n")
     return 2
@@ -137,8 +186,7 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         if os.environ.get("HOOK_STATE_DIR"):
             HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
 
-        harness = select_harness(hook_event_name="Stop")
-        data = harness.read_hook_input()
+        data = select_harness(hook_event_name="Stop").read_hook_input()
         session_id = data.get("session_id")
         if not session_id or data.get("agent_type"):
             return 0
@@ -148,18 +196,21 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         if minutes <= 0:
             return 0
 
-        state = HookState(session_id)
         # このStopより前に待っていたhookは、掃除の要否にかかわらずここで降りる
         gen = uuid.uuid4().hex
-        state.set_idle_sweep_gen(gen)
+        HookState(HookState.idle_sweep_owner(session_id)).set_idle_sweep_gen(gen)
 
         transcript_path = data.get("transcript_path")
         if not transcript_path:
             return 0
-        key = pending_human_turn(harness.read_transcript_entries(transcript_path))
-        if key is None or state.get_idle_sweep_fired() == key:
+        path = Path(transcript_path).expanduser()
+        if not path.exists():
             return 0
-        return _wait(session_id, gen, key, minutes, sleep=sleep, now=now)
+        offset = path.stat().st_size
+        key = pending_human_turn(_iter_raw(transcript_path))
+        if key is None or HookState(session_id).get_idle_sweep_fired() == key:
+            return 0
+        return _wait(session_id, gen, key, minutes, transcript_path, offset, sleep=sleep, now=now)
     except Exception:
         return 0
 

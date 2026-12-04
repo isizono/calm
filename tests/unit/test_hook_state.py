@@ -478,3 +478,46 @@ class TestMainCli:
         )
         assert result.returncode == 0
         assert state.get_tracked_ask_ids() == []
+
+
+class TestIdleSweepCancel:
+    """放置時の掃除の待ちは、/clearでsession_idが変わっても同じプロセスなら降ろせる。"""
+
+    def test_cli_clear_cancels_waiter_of_previous_session_in_same_process(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        monkeypatch.setenv("CLAUDE_PID", "777")
+        HookState(HookState.idle_sweep_owner("old-sess")).set_idle_sweep_gen("g1")
+        HookState("old-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "new-sess", "source": "clear"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path), "CLAUDE_PID": "777"},
+        )
+        assert result.returncode == 0
+        assert HookState("pid777").get_idle_sweep_gen() is None
+        # 発話の識別子は古いセッションのもので、消さない
+        assert HookState("old-sess").get_idle_sweep_fired() == "u1"
+
+    def test_compact_preserves_idle_sweep_fired(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        HookState("cmp-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "cmp-sess", "source": "compact"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**env, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0
+        assert HookState("cmp-sess").get_idle_sweep_fired() == "u1"
+
+    def test_owner_falls_back_to_session_without_pid(self, monkeypatch):
+        monkeypatch.delenv("CLAUDE_PID", raising=False)
+        assert HookState.idle_sweep_owner("s1") == "s1"

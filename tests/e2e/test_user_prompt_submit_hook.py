@@ -588,3 +588,18 @@ class TestRecorderNotRevived:
         _run_hook({"session_id": _SESSION_ID, "prompt": "続けて", "transcript_path": "/nonexistent"},
                   state_dir, env)
         assert not (state_dir / "recorder_runs").exists()
+
+
+class TestIdleSweepCancel:
+    """発話が来たら、放置時の掃除を待っているhookを降ろす（人の発話でなくても）。"""
+
+    @pytest.mark.parametrize("prompt", ["続きお願い", "<task-notification>done</task-notification>"])
+    def test_prompt_clears_idle_sweep_gen(self, state_dir, prompt):
+        HookState(_SESSION_ID).set_idle_sweep_gen("g1")
+        HookState("pid555").set_idle_sweep_gen("g2")
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": prompt}, state_dir, extra_env={"CLAUDE_PID": "555"}
+        )
+        assert result.returncode == 0
+        assert HookState(_SESSION_ID).get_idle_sweep_gen() is None
+        assert HookState("pid555").get_idle_sweep_gen() is None

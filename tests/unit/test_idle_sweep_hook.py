@@ -77,9 +77,7 @@ def _run_stop(transcript_path, *, sleep, now, **extra) -> tuple[int, str]:
 
 
 def _entries(tmp_path, raw):
-    from src.harness.claude_code import ClaudeCodeHarness
-
-    return [ClaudeCodeHarness.to_entry(e) for e in raw]
+    return list(raw)
 
 
 class TestPendingHumanTurn:
@@ -112,6 +110,20 @@ class TestPendingHumanTurn:
             _user("スキル本文", "u3", isMeta=True),
             {"type": "user", "uuid": "u4", "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}},
+        ])
+        assert hook.pending_human_turn(entries) is None
+
+    def test_command_key_variant_clears(self, tmp_path):
+        call = {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"command": "sync-memory"}}
+        entries = _entries(tmp_path, [_user("PRを見て", "u1"), _assistant(tool_use=call)])
+        assert hook.pending_human_turn(entries) is None
+
+    def test_compact_summary_and_sidechain_are_not_human(self, tmp_path):
+        entries = _entries(tmp_path, [
+            _user("PRを見て", "u1"),
+            _assistant(tool_use=_skill_call(), uid="a1"),
+            _user("This session is being continued...", "u2", isCompactSummary=True),
+            _user("サブエージェントへの指示", "u3", isSidechain=True),
         ])
         assert hook.pending_human_turn(entries) is None
 
@@ -191,6 +203,37 @@ class TestMain:
         code, err = _run_stop(path, sleep=sleep, now=now)
         assert code == 2 and "5分" in err
         assert len(sleep.calls) == 5
+
+    def test_transcript_growth_stops_wait(self, tmp_path):
+        """世代が変わらないままターンが動いた（次の発話が先に処理された等）ら降りる。"""
+        raw = [_user("PRを見て", "u1"), _assistant()]
+        path = _write_transcript(tmp_path, raw)
+
+        def _append():
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(_user("続けて", "u9"), ensure_ascii=False) + "\n")
+
+        sleep, now = _clock(None, _append)
+        assert _run_stop(path, sleep=sleep, now=now) == (0, "")
+        assert HookState(SESSION).get_idle_sweep_fired() is None
+
+    def test_system_entries_after_stop_do_not_stop_wait(self, tmp_path):
+        path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant()])
+
+        def _append():
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+
+        sleep, now = _clock(_append)
+        assert _run_stop(path, sleep=sleep, now=now)[0] == 2
+
+    def test_gen_is_per_process_so_clear_in_new_session_cancels(self, tmp_path, monkeypatch):
+        """/clearでsession_idが変わっても、同じプロセスのSessionStart・発話で古い待ちが降りる。"""
+        monkeypatch.setenv("CLAUDE_PID", "4242")
+        path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant()])
+        sleep, now = _clock(None, lambda: HookState.cancel_idle_sweep("new-session-after-clear"))
+        with patch.object(hook, "is_process_alive", return_value=True):
+            assert _run_stop(path, sleep=sleep, now=now) == (0, "")
 
     def test_missing_transcript_is_quiet(self, tmp_path):
         sleep, now = _clock()

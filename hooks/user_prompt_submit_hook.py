@@ -122,7 +122,7 @@ def main() -> None:
         # （hooks/idle_sweep_hook.py）。人の発話でないターンでも、作業中に
         # 起こさないよう降ろす。
         try:
-            state.clear_idle_sweep_gen()
+            HookState.cancel_idle_sweep(session_id)
         except Exception:
             pass
 
