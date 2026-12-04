@@ -20,6 +20,10 @@ from pathlib import Path
 
 from src.db import get_connection
 from src.middleware.arg_alias_middleware import is_known_alias
+from src.services.auto_ask_constants import (
+    AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
+    AUTO_ASK_TAG,
+)
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
 from src.services.tag_service import resolve_tag_ids
@@ -35,14 +39,6 @@ MAX_EXAMPLES = 5
 AUDIT_TAG = "workflow-audit"
 SMELL_KIND = "custom:workflow_smell"
 SIGNAL_SOURCE = "tool:audit_workflow"
-
-# calm-line のStop hookが、返事待ちのまま止まったセッションの最後の応答から作るaskの目印。
-AUTO_ASK_TAG = "stop-escalation"
-# 自動ask（hooks/absent_ask_hook.py）で設計上いつも起きる取り下げの理由。雑音に数えない
-AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (
-    "ユーザーがセッションに戻って直接やりとりしたため取り下げ",
-    "同じセッションの新しい依頼で置き換えたため取り下げ",
-)
 
 # サブエージェントが親へ結果を返すときにハーネスが呼ぶツールの名前。
 HANDBACK_TOOL = "SubagentHandback"

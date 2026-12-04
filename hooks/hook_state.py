@@ -10,6 +10,22 @@ import os
 from pathlib import Path
 
 
+def _pid_alive(pid: int) -> bool:
+    """pidのプロセスが生きているか。判定できなければ生きているとみなす（消さない側に倒す）。
+
+    Windowsのos.killはシグナル0でも相手を終了させるので使わず、常に生きているとみなす。
+    """
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class HookState:
     BASE_DIR = Path.home() / ".claude" / ".claude-code-memory" / "state"
 
@@ -38,7 +54,10 @@ class HookState:
     def _write(self, path: Path, value: str) -> None:
         # 裏で待つhook（ask_answer_rewake_hook）と表のhookが同じファイルを読み書きするので、
         # 読む側が書きかけの空ファイルを見ないよう、一時ファイルに書いて置き換える。
-        # 置き換えに失敗したら（Windowsで相手が開いている瞬間など）直接書く。
+        # 置き換えに失敗したとき（Windowsで相手がファイルを開いている瞬間の共有違反。
+        # POSIXでは同じディレクトリ内のos.replaceは失敗しない）だけ直接書く。直接書くと
+        # 書きかけを読まれうるが、Windowsでの一瞬の競合に限られる。stderrには出さない
+        # （裏で待つhookはstderrを起床文としてClaudeに渡すので、混ざると読ませてしまう）。
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
             tmp.write_text(value, encoding="utf-8")
@@ -452,6 +471,17 @@ class HookState:
                 continue
             # 他プロセスが開いている瞬間と重なるとOSErrorになりうる
             # （Windowsの共有違反）。1ファイルの失敗で残りの削除を止めない。
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+        # _write の一時ファイル（.{name}.{pid}.tmp）は、置き換える前に書いたプロセスが
+        # 止められると残る。書いたプロセスがもう居ないものだけ消す（書いている最中の
+        # 相手の一時ファイルは消さない）。
+        for f in cls.BASE_DIR.glob(f".*{suffix}.*.tmp"):
+            pid_part = f.name[: -len(".tmp")].rsplit(".", 1)[-1]
+            if not pid_part.isdigit() or _pid_alive(int(pid_part)):
+                continue
             try:
                 f.unlink(missing_ok=True)
             except OSError:

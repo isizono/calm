@@ -21,7 +21,7 @@ CALM_ABSENT_ASK_MINUTES（既定15分）の間このセッションに人の発�
   見分ける。状態ファイルに持たないので、compact・resumeをまたいでも取り下げられる
 - 待ち時間0は無効。サブエージェント・無人実行・リモート接続では動かない
 
-想定外の例外はすべて握って exit 0 にする（誤って起こさないことを優先する）。
+想定外の例外はstderrに1行残して exit 0 にする（誤って起こさないことを優先する）。
 """
 from __future__ import annotations
 
@@ -45,13 +45,17 @@ from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
+from src.services.auto_ask_constants import (
+    AUTO_ASK_TAG,
+    SUPERSEDED_REASON,
+    USER_RETURNED_REASON,
+)
 
 DEFAULT_MINUTES = 15
 POLL_INTERVAL_SECONDS = 15
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
 WAIT_LIMIT_SECONDS = 86400 - 300
 
-AUTO_ASK_TAG = "stop-escalation"
 QUESTION_MAX_LEN = 500
 CONTEXT_MESSAGE_MAX_LEN = 6000
 
@@ -121,11 +125,6 @@ _ANSWERED_TEMPLATE = (
     "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
     "を付けて記録し、残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
-
-# 設計上いつも起きる取り下げの理由。workflow_audit_serviceの雑音検出はこの理由の
-# 取り下げを雑音に数えない（文言を変えるときは向こうもそろえる）
-USER_RETURNED_REASON = "ユーザーがセッションに戻って直接やりとりしたため取り下げ"
-SUPERSEDED_REASON = "同じセッションの新しい依頼で置き換えたため取り下げ"
 
 
 def threshold_minutes() -> int:
@@ -524,7 +523,10 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         return _wait(
             session_id, gen, minutes, float(pending.get("since") or now()), sleep=sleep, now=now
         )
-    except Exception:
+    except Exception as e:
+        # 失敗してもセッションは止めない。ただ、askが作られないまま待ちが消えた
+        # ときに原因を追えるよう、1行残す
+        print(f"absent_ask_hook.py error: {e!r}", file=sys.stderr)
         return 0
 
 
