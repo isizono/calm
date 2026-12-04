@@ -16,7 +16,7 @@ from src.ask_board.server_keeper import ServerKeeper, is_local_server
 
 
 class _Recorder:
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0) -> None:
         self.requests: list[tuple[str, dict]] = []
         recorder = self
 
@@ -32,7 +32,7 @@ class _Recorder:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -100,12 +100,54 @@ def test_keeper_never_starts_a_server_without_an_installed_plugin(monkeypatch, t
     assert calls == []
 
 
-def test_keeper_starts_the_server_from_the_installed_plugin(monkeypatch, tmp_path):
+def test_keeper_starts_the_server_from_the_installed_plugin_and_registers(monkeypatch, tmp_path):
+    """落ちていたら、インストール先の版で起こしてから登録する。"""
     port = _free_port()
     monkeypatch.setattr(keeper_module, "HTTP_PORT", port)
-    calls: list[object] = []
-    monkeypatch.setattr(launcher, "_ensure_server_running", lambda root=None: calls.append(root) or False)
+    started: list[_Recorder] = []
+    roots: list[object] = []
 
+    def fake_start(root=None):
+        roots.append(root)
+        server = _Recorder(port=port)
+        started.append(server)
+        return True
+
+    monkeypatch.setattr(launcher, "_ensure_server_running", fake_start)
     keeper = ServerKeeper(f"http://127.0.0.1:{port}", start_root=tmp_path)
-    assert keeper.ensure() is False
-    assert calls == [(tmp_path, "installed")]
+    try:
+        assert keeper.ensure() is True
+        assert [root[0] for root in roots] == [tmp_path]
+        assert started[0].requests == [("/session/register", {"session_id": keeper.session_id, "ledger": False})]
+    finally:
+        for server in started:
+            server.close()
+
+
+def test_stop_does_not_wait_for_a_server_that_is_still_starting(monkeypatch, tmp_path):
+    """起動待ちの最中に閉じても終了が待たされず、起動後に登録もしない。"""
+    port = _free_port()
+    monkeypatch.setattr(keeper_module, "HTTP_PORT", port)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_start(root=None):
+        entered.set()
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(launcher, "_ensure_server_running", slow_start)
+    keeper = ServerKeeper(f"http://127.0.0.1:{port}", start_root=tmp_path)
+    result: list[bool] = []
+    worker = threading.Thread(target=lambda: result.append(keeper.ensure()))
+    worker.start()
+    assert entered.wait(5)
+
+    stopper = threading.Thread(target=keeper.stop)
+    stopper.start()
+    stopper.join(2)
+    assert not stopper.is_alive()
+
+    release.set()
+    worker.join(5)
+    assert result == [False]

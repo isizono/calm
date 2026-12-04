@@ -72,22 +72,29 @@ class ServerKeeper:
         return self.enabled and self.start_root is not None
 
     def ensure(self) -> bool:
-        """登録する。サーバーが動いていなければ（起こせるなら）起こしてから登録する。"""
+        """登録する。サーバーが動いていなければ（起こせるなら）起こしてから登録する。
+
+        起動待ち（最大30秒ほど）はロックの外でする。ロックは登録と解除のPOSTの
+        順序だけを守る。起動待ちの間に stop() されたら、起こした後でも登録しない。
+        """
         if not self.enabled:
             return False
+        if self._register_unless_stopped():
+            return True
+        if self.start_root is None or self._stop.is_set():
+            return False
+        # 遅延import: launcherは読み込み時に環境変数を読むので、必要になるまで触らない
+        from src import launcher
+
+        if not launcher._ensure_server_running(root=(self.start_root, "installed")):
+            return False
+        return self._register_unless_stopped()
+
+    def _register_unless_stopped(self) -> bool:
         with self._lock:
             if self._stop.is_set():
                 return False
-            if self._register():
-                return True
-            if self.start_root is None:
-                return False
-            # 遅延import: launcherは読み込み時に環境変数を読むので、必要になるまで触らない
-            from src import launcher
-
-            if not launcher._ensure_server_running(root=(self.start_root, "installed")):
-                return False
-            return not self._stop.is_set() and self._register()
+            return self._register()
 
     def start(self) -> None:
         """登録し直しを背後で回し始める。"""
@@ -101,7 +108,7 @@ class ServerKeeper:
         if not self.enabled:
             return
         self._stop.set()
-        # 進行中の登録が解除の後に届かないよう、ensure()が終わるのを待ってから解除する
+        # 進行中の登録が解除の後に届かないよう、登録のPOSTが終わるのを待ってから解除する
         with self._lock:
             self._post("/session/unregister", {"session_id": self.session_id})
 

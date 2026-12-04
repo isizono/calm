@@ -109,6 +109,13 @@ class TestSessionRegisterEndpoint:
         assert json.loads(response.body) == {"registered": True, "active_sessions": 1}
         assert session_manager.session_ids == {"board"}
         assert _fetch_session("board") is None
+        asyncio.run(
+            main_module.session_unregister(
+                _post_request("/session/unregister", {"session_id": "board"})
+            )
+        )
+        assert session_manager.session_ids == set()
+        assert _fetch_session("board") is None
 
     def test_ledger_write_failure_does_not_fail_endpoint(
         self, temp_db, session_manager, monkeypatch

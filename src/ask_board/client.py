@@ -159,12 +159,16 @@ def _describe_http_error(error: urllib.error.HTTPError) -> str:
     except Exception:
         pass
     message = ""
+    from_api = False
     try:
         payload = json.loads(raw.decode("utf-8"))
-        message = str(payload.get("error", {}).get("message", ""))
+        api_error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(api_error, dict):
+            from_api = True
+            message = str(api_error.get("message", ""))
     except Exception:
         message = raw.decode("utf-8", errors="replace").strip()
-    if error.code == 404:
+    if error.code == 404 and not from_api:
         # 取り下げ・見送りのルートが無い古いサーバー
         return "サーバーがこの操作にまだ対応していない（プラグインを更新すると使える）"
     if error.code == 400 and message == "Invalid host header":

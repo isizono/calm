@@ -64,5 +64,9 @@ def test_ask_body_offers_number_keys_only_for_open_asks():
     answered_text = "\n".join(
         render.plain(x) for x in render.ask_body_lines({**base, "status": "answered", "answer_body": "A"}, 60)
     )
-    assert "[1] A" in open_text and "数字キー" in open_text
-    assert "[1] A" in answered_text and "数字キー" not in answered_text
+    def heading_above_choices(text: str) -> str:
+        lines = text.splitlines()
+        return lines[lines.index(next(x for x in lines if "[1] A" in x)) - 1]
+
+    # 答えた後は選択肢を下書きに入れられないので、選択肢の見出しが案内を含まない形に変わる
+    assert heading_above_choices(answered_text) != heading_above_choices(open_text)
