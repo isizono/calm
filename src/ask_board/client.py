@@ -1,0 +1,172 @@
+"""CALMサーバーの /api/asks 系HTTP APIを呼ぶ小さなクライアント。
+
+標準ライブラリ（urllib）だけで書く。接続先は既定で手元のCALMサーバー
+（http://localhost:52837）。環境変数のプロキシ設定は使わない（localhostへの接続が
+プロキシに吸われて届かなくなるため）。
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+
+from src.http_config import HTTP_HOST, HTTP_PORT
+
+DEFAULT_URL = f"http://{HTTP_HOST}:{HTTP_PORT}"
+_TIMEOUT_SECONDS = 10.0
+_MAX_LIMIT = 100
+
+# 表示の切り替え先。名前は画面に出す。
+VIEW_OPEN = "open"
+VIEW_TRIAGE = "triage"
+VIEW_RECENT = "recent"
+VIEWS = (VIEW_OPEN, VIEW_TRIAGE, VIEW_RECENT)
+VIEW_LABELS = {
+    VIEW_OPEN: "回答待ち",
+    VIEW_TRIAGE: "振り分け待ち",
+    VIEW_RECENT: "最近の全件",
+}
+
+
+class AskBoardError(Exception):
+    """サーバーに届かない・サーバーが断った、を表す。messageは画面にそのまま出す。"""
+
+
+class AskClient:
+    def __init__(
+        self,
+        base_url: str = DEFAULT_URL,
+        timeout: float = _TIMEOUT_SECONDS,
+        recover: Callable[[], bool] | None = None,
+    ) -> None:
+        """recoverはサーバーに届かなかったときに一度だけ呼ぶ（サーバーを起こす等）。
+        Trueを返したら同じ問い合わせをもう一度だけ送る。"""
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.recover = recover
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        try:
+            return self._request_once(method, path, body)
+        except _Unreachable as e:
+            if self._try_recover():
+                try:
+                    return self._request_once(method, path, body)
+                except _Unreachable as again:
+                    raise self._unreachable_error(again.reason) from again
+            raise self._unreachable_error(e.reason) from e
+
+    def _try_recover(self) -> bool:
+        if self.recover is None:
+            return False
+        try:
+            return self.recover()
+        except Exception:  # noqa: BLE001 起こせなかっただけ。届かない旨のエラーで返す
+            return False
+
+    def _unreachable_error(self, reason: object) -> AskBoardError:
+        return AskBoardError(f"CALMサーバー（{self.base_url}）に届かない。サーバーが動いているか確かめて: {reason}")
+
+    def _request_once(self, method: str, path: str, body: dict | None) -> dict:
+        data = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise AskBoardError(_describe_http_error(e)) from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            # 届いたかどうか分からない書き込み（タイムアウト）は再送しない
+            if method != "GET" and not _is_refused(e):
+                raise AskBoardError(
+                    f"CALMサーバー（{self.base_url}）から返事が来なかった。"
+                    f"送れたかは分からないので、一覧を読み直して確かめて: {e}"
+                ) from e
+            raise _Unreachable(e) from e
+        except json.JSONDecodeError as e:
+            raise AskBoardError(f"サーバーの応答がJSONでない: {e}") from e
+
+    def list_asks(self, view: str) -> dict:
+        """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
+        if view == VIEW_OPEN:
+            params = {"status": "open", "limit": _MAX_LIMIT}
+        elif view == VIEW_TRIAGE:
+            params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
+        elif view == VIEW_RECENT:
+            params = {"status": "null", "limit": 50}
+        else:
+            raise ValueError(f"unknown view: {view}")
+        result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))
+        if view == VIEW_TRIAGE:
+            _check_triage_supported(result)
+        return result
+
+    def count(self, view: str) -> int:
+        """表示ごとの件数（見出しの数字用）。一覧より軽い問い合わせにする。"""
+        if view == VIEW_OPEN:
+            params = {"status": "open", "limit": 1}
+        elif view == VIEW_TRIAGE:
+            params = {"triage_pending_only": "true", "limit": 1}
+        else:
+            raise ValueError(f"count is not supported for view: {view}")
+        result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))
+        if view == VIEW_TRIAGE:
+            _check_triage_supported(result)
+        return int(result.get("total_count", 0))
+
+    def answer(self, ask_id: int, answer_body: str) -> dict:
+        return self._request("POST", f"/api/asks/{int(ask_id)}/answer", {"answer_body": answer_body})
+
+    def withdraw(self, ask_id: int, reason: str) -> dict:
+        return self._request("POST", f"/api/asks/{int(ask_id)}/withdraw", {"reason": reason})
+
+    def dismiss(self, ask_id: int, dismiss_reason: str) -> dict:
+        return self._request("POST", f"/api/asks/{int(ask_id)}/dismiss", {"dismiss_reason": dismiss_reason})
+
+
+class _Unreachable(Exception):
+    def __init__(self, reason: object) -> None:
+        super().__init__(str(reason))
+        self.reason = reason
+
+
+def _is_refused(error: Exception) -> bool:
+    """接続そのものを断られた（=サーバーに何も届いていない）か。"""
+    if isinstance(error, ConnectionRefusedError):
+        return True
+    reason = getattr(error, "reason", None)
+    return isinstance(reason, ConnectionRefusedError)
+
+
+def _check_triage_supported(result: dict) -> None:
+    """triage_pending_onlyを知らない古いサーバーは黙ってopenの一覧を返すので、中身で見分ける。"""
+    for ask in result.get("asks", []):
+        if ask.get("status") != "answered" or ask.get("triage") is not None:
+            raise AskBoardError("サーバーが振り分け待ちの絞り込みにまだ対応していない（プラグインを更新すると使える）")
+
+
+def _describe_http_error(error: urllib.error.HTTPError) -> str:
+    raw = b""
+    try:
+        raw = error.read()
+    except Exception:
+        pass
+    message = ""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        message = str(payload.get("error", {}).get("message", ""))
+    except Exception:
+        message = raw.decode("utf-8", errors="replace").strip()
+    if error.code == 404:
+        # 取り下げ・見送りのルートが無い古いサーバー
+        return "サーバーがこの操作にまだ対応していない（プラグインを更新すると使える）"
+    if error.code == 400 and message == "Invalid host header":
+        return "サーバーがHostを断った。接続先はlocalhostか127.0.0.1にして"
+    return f"サーバーが断った（{error.code}）: {message or error.reason}"

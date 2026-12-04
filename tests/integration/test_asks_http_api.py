@@ -21,7 +21,9 @@ from src.main import (
     _build_cors_middleware,
     _build_trusted_host_middleware,
     http_answer_ask,
+    http_dismiss_ask,
     http_get_asks,
+    http_withdraw_ask,
 )
 from src.services import ask_service as ak
 from src.services.activity_service import add_activity
@@ -480,3 +482,128 @@ class TestHostCheck:
 
         listed = ak.get_asks(status="open")
         assert listed["asks"][0]["id_raw"] == add_result["id"]
+
+
+def _answered_ask(question: str = "q?") -> int:
+    act = _make_activity()
+    ask_id = ak.add_ask(question, tags=["domain:test"], blocks=[act])["id"]
+    assert "error" not in ak.answer_ask(ask_id, "ok")
+    return ask_id
+
+
+class TestHttpGetAsksBoardFilters:
+    """askボードが使う絞り込み（triage_pending_only・kind）。"""
+
+    def test_triage_pending_only_returns_answered_untriaged_asks_only(self, temp_db):
+        act = _make_activity()
+        open_id = ak.add_ask("still open", tags=["domain:test"], blocks=[act])["id"]
+        pending_id = _answered_ask("answered, not triaged")
+        dismissed_id = _answered_ask("answered and dismissed")
+        assert "error" not in ak.triage_ask(dismissed_id, "dismiss", dismiss_reason="done")
+
+        response = asyncio.run(http_get_asks(_make_get_request(b"triage_pending_only=true")))
+        assert response.status_code == 200
+        ids = [a["id_raw"] for a in json.loads(response.body)["asks"]]
+        assert ids == [pending_id]
+        assert open_id not in ids
+
+    def test_invalid_triage_pending_only_returns_400(self, temp_db):
+        response = asyncio.run(http_get_asks(_make_get_request(b"triage_pending_only=maybe")))
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_kind_filters_meta_asks(self, temp_db):
+        act = _make_activity()
+        ak.add_ask("normal ask", tags=["domain:test"], blocks=[act])
+        meta_id = ak.add_ask("meta ask", tags=["domain:test"], blocks=[act], kind="meta")["id"]
+
+        response = asyncio.run(http_get_asks(_make_get_request(b"kind=meta")))
+        assert response.status_code == 200
+        assert [a["id_raw"] for a in json.loads(response.body)["asks"]] == [meta_id]
+
+
+def _post(route, ask_id, payload: dict | bytes):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return asyncio.run(route(_make_post_request(ask_id, body)))
+
+
+class TestHttpWithdrawAsk:
+    def test_open_ask_is_withdrawn_with_reason(self, temp_db):
+        act = _make_activity()
+        ask_id = ak.add_ask("drop me", tags=["domain:test"], blocks=[act])["id"]
+
+        response = _post(http_withdraw_ask, ask_id, {"reason": "no longer needed"})
+        assert response.status_code == 200
+        assert json.loads(response.body)["status"] == "withdrawn"
+        listed = ak.get_asks(status="withdrawn")["asks"]
+        assert [(a["id_raw"], a["withdraw_reason"]) for a in listed] == [(ask_id, "no longer needed")]
+
+    def test_answered_ask_cannot_be_withdrawn(self, temp_db):
+        ask_id = _answered_ask()
+        response = _post(http_withdraw_ask, ask_id, {"reason": "x"})
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+        assert ak.get_asks(ids=[ask_id], status="null")["asks"][0]["status"] == "answered"
+
+    def test_missing_reason_returns_400(self, temp_db):
+        act = _make_activity()
+        ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[act])["id"]
+        response = _post(http_withdraw_ask, ask_id, {})
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_non_integer_path_id_returns_400(self, temp_db):
+        response = _post(http_withdraw_ask, "abc", {"reason": "x"})
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+
+
+class TestHttpDismissAsk:
+    def test_answered_ask_is_dismissed(self, temp_db):
+        ask_id = _answered_ask()
+        response = _post(http_dismiss_ask, ask_id, {"dismiss_reason": "settled elsewhere"})
+        assert response.status_code == 200
+        ask = ak.get_asks(ids=[ask_id], status="null")["asks"][0]
+        assert (ask["status"], ask["triage"], ask["triage_reason"]) == (
+            "dismissed",
+            "dismiss",
+            "settled elsewhere",
+        )
+
+    def test_open_ask_cannot_be_dismissed(self, temp_db):
+        act = _make_activity()
+        ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[act])["id"]
+        response = _post(http_dismiss_ask, ask_id, {"dismiss_reason": "x"})
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+        assert ak.get_asks(ids=[ask_id], status="null")["asks"][0]["status"] == "open"
+
+    def test_invalid_json_returns_400(self, temp_db):
+        ask_id = _answered_ask()
+        response = _post(http_dismiss_ask, ask_id, b"{not json")
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["code"] == "VALIDATION_ERROR"
+
+
+class TestBoardRoutesOriginCheck:
+    """状態を変える取り下げ・見送りも、許可外のOriginを断って何も変えない。"""
+
+    def test_withdraw_from_disallowed_origin_returns_403_and_keeps_ask_open(self, temp_db):
+        act = _make_activity()
+        ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[act])["id"]
+        request = _make_post_request(ask_id, json.dumps({"reason": "x"}).encode(), origin="http://evil.example.com")
+        response = asyncio.run(http_withdraw_ask(request))
+        assert response.status_code == 403
+        assert json.loads(response.body)["error"]["code"] == "FORBIDDEN"
+        assert ak.get_asks(ids=[ask_id], status="null")["asks"][0]["status"] == "open"
+
+    def test_dismiss_from_disallowed_origin_returns_403_and_keeps_ask_untriaged(self, temp_db):
+        ask_id = _answered_ask()
+        request = _make_post_request(
+            ask_id, json.dumps({"dismiss_reason": "x"}).encode(), origin="http://evil.example.com"
+        )
+        response = asyncio.run(http_dismiss_ask(request))
+        assert response.status_code == 403
+        assert json.loads(response.body)["error"]["code"] == "FORBIDDEN"
+        ask = ak.get_asks(ids=[ask_id], status="null")["asks"][0]
+        assert (ask["status"], ask["triage"]) == ("answered", None)
