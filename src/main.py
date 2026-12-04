@@ -2567,8 +2567,8 @@ def resolve_ask(
 
 # asks ダッシュボード向けHTTP API（MCPプロトコル外の薄いラッパー）。
 # 認証なし（calmはlocalhostに他者がアクセスできる場合を脅威モデルに
-# 含めていないため）。get_asks/answer_askの2呼び出しに限定し、他のMCPツール
-# （add_decisions等の破壊的・機微な操作）には一切触れない。
+# 含めていないため）。askの一覧・回答・取り下げ・見送り（dismiss）に
+# 限定し、decisionを書くpromoteや他のMCPツール（add_decisions等）には触れない。
 # CSRF対策としてOriginヘッダのlocalhost限定チェックを行う（_check_origin）。
 # ブラウザのsame-origin GETはOriginヘッダを付与しないためこのチェックを
 # 素通りしうるが、Hostヘッダのlocalhost限定チェック（TrustedHostMiddleware）を
@@ -2653,6 +2653,50 @@ def _check_origin(request: Request) -> JSONResponse | None:
     )
 
 
+def _validation_response(message: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": "VALIDATION_ERROR", "message": message}}, status_code=400
+    )
+
+
+def _parse_bool_param(raw: str) -> bool | None:
+    """クエリの真偽値を読む。true/1/yes・false/0/no（大小文字不問）以外はNone。"""
+    lowered = raw.strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return True
+    if lowered in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _ask_id_from_path(request: Request) -> int | JSONResponse:
+    try:
+        return int(request.path_params["ask_id"])
+    except (KeyError, ValueError):
+        return _validation_response("ask_id must be an integer")
+
+
+async def _read_string_field(request: Request, field: str) -> str | JSONResponse:
+    """JSONボディを読み、fieldの文字列値を返す。形が違えば400のレスポンスを返す。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return _validation_response("invalid JSON body")
+    if not isinstance(body, dict):
+        return _validation_response("request body must be a JSON object")
+    value = body.get(field)
+    if not isinstance(value, str):
+        return _validation_response(f"{field} must be a string")
+    return value
+
+
+def _ask_result_response(result: dict, context: str) -> JSONResponse:
+    if "error" in result:
+        result = _sanitize_ask_error(result, context)
+        return JSONResponse(result, status_code=_ask_error_status_code(result["error"]))
+    return JSONResponse(result)
+
+
 @mcp.custom_route("/api/asks", methods=["GET"])
 async def http_get_asks(request: Request) -> JSONResponse:
     """ダッシュボード等の外部アプリ向け、MCPプロトコル外の薄いGET API。認証なし（localhost限定運用前提）。"""
@@ -2668,20 +2712,18 @@ async def http_get_asks(request: Request) -> JSONResponse:
         try:
             kwargs[param_name] = int(raw_value)
         except ValueError:
-            return JSONResponse(
-                {
-                    "error": {
-                        "code": "VALIDATION_ERROR",
-                        "message": f"{param_name} must be an integer",
-                    }
-                },
-                status_code=400,
-            )
+            return _validation_response(f"{param_name} must be an integer")
+    kind = request.query_params.get("kind")
+    if kind is not None:
+        kwargs["kind"] = kind
+    raw_triage = request.query_params.get("triage_pending_only")
+    if raw_triage is not None:
+        triage_pending_only = _parse_bool_param(raw_triage)
+        if triage_pending_only is None:
+            return _validation_response("triage_pending_only must be true or false")
+        kwargs["triage_pending_only"] = triage_pending_only
     result = ask_service.get_asks(**kwargs)
-    if "error" in result:
-        result = _sanitize_ask_error(result, "http_get_asks")
-        return JSONResponse(result, status_code=_ask_error_status_code(result["error"]))
-    return JSONResponse(result)
+    return _ask_result_response(result, "http_get_asks")
 
 
 @mcp.custom_route("/api/asks/{ask_id}/answer", methods=["POST"])
@@ -2690,36 +2732,49 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    try:
-        ask_id = int(request.path_params["ask_id"])
-    except (KeyError, ValueError):
-        return JSONResponse(
-            {"error": {"code": "VALIDATION_ERROR", "message": "ask_id must be an integer"}},
-            status_code=400,
-        )
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(
-            {"error": {"code": "VALIDATION_ERROR", "message": "invalid JSON body"}},
-            status_code=400,
-        )
-    if not isinstance(body, dict):
-        return JSONResponse(
-            {"error": {"code": "VALIDATION_ERROR", "message": "request body must be a JSON object"}},
-            status_code=400,
-        )
-    answer_body = body.get("answer_body")
-    if not isinstance(answer_body, str):
-        return JSONResponse(
-            {"error": {"code": "VALIDATION_ERROR", "message": "answer_body must be a string"}},
-            status_code=400,
-        )
+    ask_id = _ask_id_from_path(request)
+    if isinstance(ask_id, JSONResponse):
+        return ask_id
+    answer_body = await _read_string_field(request, "answer_body")
+    if isinstance(answer_body, JSONResponse):
+        return answer_body
     result = ask_service.answer_ask(ask_id, answer_body, session_id="dashboard")
-    if "error" in result:
-        result = _sanitize_ask_error(result, "http_answer_ask")
-        return JSONResponse(result, status_code=_ask_error_status_code(result["error"]))
-    return JSONResponse(result)
+    return _ask_result_response(result, "http_answer_ask")
+
+
+@mcp.custom_route("/api/asks/{ask_id}/withdraw", methods=["POST"])
+async def http_withdraw_ask(request: Request) -> JSONResponse:
+    """open askを取り下げる、MCPプロトコル外の薄いPOST API（resolve_ask(action="withdraw")相当）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    ask_id = _ask_id_from_path(request)
+    if isinstance(ask_id, JSONResponse):
+        return ask_id
+    reason = await _read_string_field(request, "reason")
+    if isinstance(reason, JSONResponse):
+        return reason
+    result = ask_service.withdraw_ask(ask_id, reason, session_id="dashboard")
+    return _ask_result_response(result, "http_withdraw_ask")
+
+
+@mcp.custom_route("/api/asks/{ask_id}/dismiss", methods=["POST"])
+async def http_dismiss_ask(request: Request) -> JSONResponse:
+    """回答済み・未振り分けのaskを見送りにする、MCPプロトコル外の薄いPOST API
+    （resolve_ask(action="triage", verdict="dismiss")相当）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    ask_id = _ask_id_from_path(request)
+    if isinstance(ask_id, JSONResponse):
+        return ask_id
+    dismiss_reason = await _read_string_field(request, "dismiss_reason")
+    if isinstance(dismiss_reason, JSONResponse):
+        return dismiss_reason
+    result = ask_service.triage_ask(
+        ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id="dashboard"
+    )
+    return _ask_result_response(result, "http_dismiss_ask")
 
 
 # ----------------------------
@@ -2922,6 +2977,14 @@ async def session_register(request: Request) -> JSONResponse:
                 status_code=400,
             )
         is_new = mgr.register(session_id)
+        # ledger=false は、エージェントのセッションではないがサーバーを起こして
+        # おきたいクライアント（askボード等）の登録。サーバーの生存管理にだけ
+        # 数え、セッション台帳には行を作らない（エージェントの作業履歴に混ぜない）。
+        if body.get("ledger", True) is False:
+            return JSONResponse({
+                "registered": is_new,
+                "active_sessions": mgr.active_count,
+            })
         # セッション台帳への書き込みはベストエフォート。ここで例外を上げると
         # mgr.register()自体は成功しているのに本エンドポイントが500になり、
         # launcher側(ローカルモード)はこれを致命エラーとしてプロセス終了する。

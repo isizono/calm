@@ -96,6 +96,27 @@ class TestSessionRegisterEndpoint:
         assert row["host"] == socket.gethostname()
         assert row["harness"] is None
 
+    def test_register_with_ledger_false_counts_session_but_writes_no_ledger_row(
+        self, temp_db, session_manager
+    ):
+        """askボード等エージェントでないクライアントは、サーバーの生存にだけ数える。"""
+        response = asyncio.run(
+            main_module.session_register(
+                _post_request("/session/register", {"session_id": "board", "ledger": False})
+            )
+        )
+        assert response.status_code == 200
+        assert json.loads(response.body) == {"registered": True, "active_sessions": 1}
+        assert session_manager.session_ids == {"board"}
+        assert _fetch_session("board") is None
+        asyncio.run(
+            main_module.session_unregister(
+                _post_request("/session/unregister", {"session_id": "board"})
+            )
+        )
+        assert session_manager.session_ids == set()
+        assert _fetch_session("board") is None
+
     def test_ledger_write_failure_does_not_fail_endpoint(
         self, temp_db, session_manager, monkeypatch
     ):
