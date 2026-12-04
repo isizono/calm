@@ -390,6 +390,7 @@ if __name__ == "__main__":
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
+            preserve: set[str] | None
             if source == "compact":
                 preserve = _COMPACT_PRESERVE
             elif source == "resume":
