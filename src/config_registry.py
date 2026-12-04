@@ -113,6 +113,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_SESSION_REGISTRY_PATH", None, "セッション別名対応表のパス", "internal"),
     EnvVar("CALM_CLAUDE_SESSIONS_DIR", None, "Claude Codeのセッションディレクトリの場所", "internal"),
     EnvVar("CALM_ASK_NOTIFY_DIR", None, "ask通知ファイルの置き場", "internal"),
+    EnvVar("CALM_ASK_BOARD_URL", None, "askボード（python -m src.ask_board）がつなぐサーバーのURL。未設定なら手元の既定ポート。手元以外を指すとサーバーを起こさない", "internal"),
     EnvVar("CALM_HARNESS", None, "codexを指定するとCodexハーネス向けの入出力になる", "internal"),
     EnvVar("CALM_URL", None, "指定すると、launcherがローカルではなくこのリモートサーバーへ接続する。hookはローカルのDBを読み書きしなくなる（起動時の作業一覧・生存印・feedback・askの見張りが止まる）。hookから見えるよう、MCPサーバー個別のenvではなくClaude Codeを起動するシェルの環境に置く", "internal"),
     EnvVar("CALM_REMOTE_PORT", "8001", "リモートサーバーのポート", "internal"),

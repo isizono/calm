@@ -7,13 +7,14 @@ ask store（人間の判断待ちの問いのインボックス）に対して�
 - 対象読者: calmのMCPクライアント（Claude Code等）を経由せず、ブラウザ等から直接askを閲覧・回答したい外部アプリ
 - 認証: なし。calmはlocalhost（`127.0.0.1`）に他者がアクセスできる状況を脅威モデルに含めていないため、本APIも同じ前提を継承する。localhost以外からアクセス可能なネットワーク構成で運用する場合は、リバースプロキシ等で別途アクセス制御を行うこと
 - ベースURL: `http://localhost:52837`
-- 対象操作: askの一覧取得（`get_asks`相当）と回答（`resolve_ask(action="answer")`相当）の2つに限定される。decision作成・トリアージ・取り下げ等、破壊的・機微な操作はこのAPIからは行えない
+- 対象操作: askの一覧取得（`get_asks`相当）・回答（`resolve_ask(action="answer")`相当）・取り下げ（`resolve_ask(action="withdraw")`相当）・見送り（`resolve_ask(action="triage", verdict="dismiss")`相当）に限定される。decisionを書くpromoteや、他のMCPツール（`add_decisions`等）にあたる操作はこのAPIからは行えない
+- 手元の端末から使うクライアントとして、askボード（`python -m src.ask_board`、[ask-board.md](ask-board.md)）がある
 
 ## Hostチェック / Originチェック / CORS
 
 サーバー全体のASGIアプリに、`Host`ヘッダを`localhost`または`127.0.0.1`（いずれもポート番号を含めない完全一致）に限定するチェックを適用している。それ以外の`Host`を送るリクエストは`/api/asks`系を含む全エンドポイントで`400`（プレーンテキストの`Invalid host header`）を返す。これはDNS rebinding（攻撃者が自ドメインをブラウザに一時的に`127.0.0.1`へ解決させ、same-origin扱いのリクエストを送らせる手法）対策で、ブラウザのsame-origin GETは次段の`Origin`チェックを素通りしうるため、`Host`側で別途塞いでいる。
 
-2つのエンドポイントとも、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。
+`/api/asks`系のエンドポイントはすべて、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。
 
 ダッシュボードが本APIと別オリジン（別ポート等）で動く構成を想定し、CORSも許可している。許可オリジンはOriginチェックと同じ`http://localhost:*`・`http://127.0.0.1:*`に限定しており、ワイルドカード（`*`）による全許可はしていない。許可メソッドは`GET`/`POST`/`OPTIONS`、許可ヘッダは`Content-Type`のみ、`Access-Control-Allow-Credentials`は付与しない（Cookie等の資格情報を伴うクロスオリジンリクエストは想定しない）。Host検証・CORS設定はいずれもfastmcpの`mcp.run(..., middleware=[...])`経由でStarletteのミドルウェアをサーバー全体のASGIアプリに適用する形で組み込まれており、`/api/asks`系以外のエンドポイントにも同じlocalhost限定の許可範囲が及ぶ。ミドルウェアの適用順はHost検証が外側（先）、CORSが内側（後）で、許可外Hostのリクエストはpreflightを含めCORS層に到達する前に拒否される。
 
@@ -27,7 +28,9 @@ open状態のask一覧を取得する。
 
 | 名前 | 必須 | デフォルト | 説明 |
 | --- | --- | --- | --- |
-| status | no | `open` | `open`/`answered`/`promoted`/`dismissed`/`withdrawn`のいずれか |
+| status | no | `open` | `open`/`answered`/`promoted`/`dismissed`/`withdrawn`のいずれか。文字列`null`で全状態 |
+| triage_pending_only | no | `false` | `true`で回答済みかつ振り分け前（promote/dismiss前）のaskだけを返す。`true`/`false`（`1`/`0`・`yes`/`no`も可）以外は400 |
+| kind | no | なし | `ask`か`meta`で種類を絞る |
 | limit | no | 20 | 取得件数上限（最大100件）。省略時はサービス層のデフォルト値がそのまま適用される |
 | offset | no | 0 | 取得開始位置（ページネーション用） |
 
@@ -105,6 +108,44 @@ open状態のaskに1回だけ回答する。
 ```
 
 `ask_id`が整数でない・リクエストボディが不正なJSON・`answer_body`が文字列でない・対象がopen状態でない、はいずれも400（`VALIDATION_ERROR`）。`Origin`ヘッダが許可外のときは403（`FORBIDDEN`、詳細は上記「Hostチェック / Originチェック / CORS」参照）。DB起因のエラーは500（`DATABASE_ERROR`、`message`は一般化された文言。詳細はサーバー側のログにのみ出力される）。`Host`ヘッダが許可外のときは400（プレーンテキストの`Invalid host header`。JSON形式ではない）を返し、この場合askの状態は変化しない。
+
+### POST /api/asks/{ask_id}/withdraw
+
+open状態のaskを取り下げる（問いそのものが要らなくなったとき）。止めていた作業との紐づけは外れる。
+
+**リクエストボディ**
+
+```json
+{"reason": "別の方法で解決したので不要"}
+```
+
+`reason`は空文字列不可の文字列。
+
+**レスポンス（200）**
+
+```json
+{"id": 42, "status": "withdrawn"}
+```
+
+`ask_id`が整数でない・ボディが不正なJSON・`reason`が文字列でないか空・対象がopenでない、はいずれも400（`VALIDATION_ERROR`）。403・500・Host不一致の扱いは`/answer`と同じ。記録上の取り下げセッションは`"dashboard"`になる。
+
+### POST /api/asks/{ask_id}/dismiss
+
+回答済みで振り分け前のaskを見送り（dismiss）にする。decisionは作らない（decisionにするpromoteはMCPの`resolve_ask(action="triage", verdict="promote")`で行う）。
+
+**リクエストボディ**
+
+```json
+{"dismiss_reason": "一度きりの確認で、記録に残す決定は無い"}
+```
+
+`dismiss_reason`は空文字列不可の文字列。
+
+**レスポンス（200）**
+
+見送りの結果をそのまま返す（`status`は`"dismissed"`）。
+
+`ask_id`が整数でない・ボディが不正・`dismiss_reason`が文字列でないか空・対象が回答済み振り分け前でない、はいずれも400（`VALIDATION_ERROR`）。403・500・Host不一致の扱いは`/answer`と同じ。
 
 ## サンプル
 
