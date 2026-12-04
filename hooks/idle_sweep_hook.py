@@ -12,7 +12,8 @@ AIが自分で回す決まりだが、Remote Controlのように開きっぱな�
   回さずに止まっても、次の人の発話までは起こし直さない
 - 次のStop・発話（UserPromptSubmit）・SessionStartで世代（idle_sweep_gen）が変わったら、
   何もせず抜ける。世代はClaude Codeのプロセス（CLAUDE_PID）単位で持つので、/clearで
-  session_idが変わっても古いhookは降りる
+  session_idが変わっても古いhookは降りる（CLAUDE_PIDが無い環境ではsession_id単位に
+  戻るので、/clear後の古いhookは降りない）
 - 世代が変わらないままtranscriptに発話か応答が書き足されたら（ターンが動いた）降りる
 - セッションが終わった（CLAUDE_PIDが消えた）ら何もしない
 - 待ち時間0は無効。サブエージェント・無人実行では動かない
@@ -30,6 +31,7 @@ import re
 import sys
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 _project_root = Path(__file__).resolve().parents[1]
@@ -96,11 +98,59 @@ def _iter_raw(path: str, offset: int = 0):
                 yield raw
 
 
+_LOCAL_COMMAND_RE = re.compile(r"<command-name>|<local-command-")
+
+
 def _is_turn_entry(raw: dict) -> bool:
-    """人の発話かassistantの応答か（ターンが動いたしるし）。"""
-    if raw.get("isSidechain") or raw.get("isMeta"):
+    """人の発話かassistantの応答か（ターンが動いたしるし）。
+
+    圧縮の要約と、/model・/compactのようにモデルを動かさないローカルコマンドの
+    入出力は数えない（数えると、人が待っている間に打っただけで待ちが降りてしまい、
+    次のStopが来ないため掃除が回らない）。モデルを動かすコマンドはassistantの応答が
+    続くので、そちらで数える。
+    """
+    if raw.get("isSidechain") or raw.get("isMeta") or raw.get("isCompactSummary"):
         return False
-    return raw.get("type") in ("user", "assistant")
+    kind = raw.get("type")
+    if kind == "assistant":
+        return True
+    if kind != "user":
+        return False
+    content = (raw.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return not _LOCAL_COMMAND_RE.search(content)
+    if isinstance(content, list):
+        texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return not any(_LOCAL_COMMAND_RE.search(t) for t in texts)
+    return True
+
+
+def _turn_ended(raws) -> bool:
+    """transcriptの最後のターンの記録が、tool_useを含まないassistantの応答か。
+
+    非同期に起動したこのhookが動き出すまでに、待ち行列の次の発話がもう処理され
+    始めていることがある。そのときは最後が人の発話かtool_useなので、待たない。
+    """
+    last = None
+    for raw in raws:
+        if _is_turn_entry(raw):
+            last = raw
+    if last is None or last.get("type") != "assistant":
+        return False
+    content = (last.get("message") or {}).get("content")
+    if isinstance(content, list):
+        return not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+    return True
+
+
+def _entry_epoch(raw: dict) -> float | None:
+    ts = raw.get("timestamp")
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def pending_human_turn(raws) -> str | None:
@@ -131,12 +181,23 @@ def pending_human_turn(raws) -> str | None:
     return last_human
 
 
-def _transcript_moved(path: str, offset: int) -> bool:
-    """offsetより後に、人の発話かassistantの応答が書き足されたか。"""
+def _transcript_moved(path: str, offset: int, since: float | None = None) -> bool:
+    """offsetより後に、人の発話かassistantの応答が書き足されたか。
+
+    Stopの時点でまだtranscriptに書かれていなかった最後の応答を、ターンが動いた
+    しるしと取り違えないよう、sinceより前の時刻が付いた記録は数えない。
+    """
     try:
         if Path(path).expanduser().stat().st_size <= offset:
             return False
-        return any(_is_turn_entry(raw) for raw in _iter_raw(path, offset))
+        for raw in _iter_raw(path, offset):
+            if not _is_turn_entry(raw):
+                continue
+            epoch = _entry_epoch(raw) if since is not None else None
+            if epoch is not None and epoch < since:
+                continue
+            return True
+        return False
     except OSError:
         return True
 
@@ -152,7 +213,7 @@ def _read_int_env(name: str) -> int | None:
 
 
 def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: str, offset: int,
-          *, sleep, now) -> int:
+          *, sleep, now, since: float | None = None) -> int:
     state = HookState(session_id)
     gen_state = HookState(HookState.idle_sweep_owner(session_id))
     claude_pid = _read_int_env("CLAUDE_PID")
@@ -161,10 +222,12 @@ def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: st
         if gen_state.get_idle_sweep_gen() != gen:
             return 0
         if claude_pid is not None and not is_process_alive(claude_pid):
+            # プロセス単位の世代ファイルはclear_sessionで消えないので、ここで片付ける
+            gen_state.clear_idle_sweep_gen()
             return 0
         # 次の発話がUserPromptSubmitより先に処理された・Stopがblockされて作業が続いた
         # など、世代が変わらないままターンが動くことがある。transcriptが動いたら降りる
-        if _transcript_moved(transcript_path, offset):
+        if _transcript_moved(transcript_path, offset, since):
             return 0
         elapsed = now() - start
         if elapsed >= minutes * 60:
@@ -173,7 +236,7 @@ def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: st
             return 0
         sleep(POLL_INTERVAL_SECONDS)
 
-    if gen_state.get_idle_sweep_gen() != gen or _transcript_moved(transcript_path, offset):
+    if gen_state.get_idle_sweep_gen() != gen or _transcript_moved(transcript_path, offset, since):
         return 0
     gen_state.clear_idle_sweep_gen()
     state.set_idle_sweep_fired(key)
@@ -206,11 +269,16 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         path = Path(transcript_path).expanduser()
         if not path.exists():
             return 0
+        since = time.time()
         offset = path.stat().st_size
+        if not _turn_ended(_iter_raw(transcript_path)):
+            return 0
         key = pending_human_turn(_iter_raw(transcript_path))
         if key is None or HookState(session_id).get_idle_sweep_fired() == key:
             return 0
-        return _wait(session_id, gen, key, minutes, transcript_path, offset, sleep=sleep, now=now)
+        return _wait(
+            session_id, gen, key, minutes, transcript_path, offset, sleep=sleep, now=now, since=since
+        )
     except Exception:
         return 0
 

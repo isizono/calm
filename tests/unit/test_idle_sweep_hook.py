@@ -235,6 +235,35 @@ class TestMain:
         with patch.object(hook, "is_process_alive", return_value=True):
             assert _run_stop(path, sleep=sleep, now=now) == (0, "")
 
+    @pytest.mark.parametrize("tail", [
+        _assistant(tool_use={"type": "tool_use", "id": "t2", "name": "Agent", "input": {}}, uid="a9"),
+        _user("待ち行列の次の発話", "u9"),
+    ])
+    def test_no_wait_when_next_turn_already_started(self, tmp_path, tail):
+        """非同期のhookが動き出す前に次のターンが始まっていたら待たない。"""
+        path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant(), tail])
+        sleep, now = _clock()
+        assert _run_stop(path, sleep=sleep, now=now) == (0, "")
+        assert sleep.calls == []
+
+    @pytest.mark.parametrize("appended", [
+        _user("<command-name>/model</command-name>", "c1"),
+        _user("<local-command-stdout>Set model</local-command-stdout>", "c2"),
+        _user("スキル本文", "m1", isMeta=True),
+        _assistant(uid="side", text="サブエージェント") | {"isSidechain": True},
+        _assistant(uid="late") | {"timestamp": "2000-01-01T00:00:00.000Z"},
+    ])
+    def test_entries_that_do_not_move_the_turn(self, tmp_path, appended):
+        """ローカルコマンド・注入・サイドチェーン・Stop前に書かれた応答では待ちを降りない。"""
+        path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant()])
+
+        def _append():
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(appended, ensure_ascii=False) + "\n")
+
+        sleep, now = _clock(_append)
+        assert _run_stop(path, sleep=sleep, now=now)[0] == 2
+
     def test_missing_transcript_is_quiet(self, tmp_path):
         sleep, now = _clock()
         assert _run_stop(str(tmp_path / "nope.jsonl"), sleep=sleep, now=now) == (0, "")
