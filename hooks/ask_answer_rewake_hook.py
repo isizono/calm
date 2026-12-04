@@ -67,8 +67,10 @@ _RESOLVED_STATUSES = ("answered", "promoted", "dismissed")
 _ANSWERED_TEMPLATE = (
     "CALM: ask #{id} に回答がありました(status: answered)。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
-    "読んだら早めに resolve_ask(action='triage', verdict=...) で処理済みにしてください"
-    "(決定として残す内容なら promote、そうでなければ dismiss)。"
+    "答えを決定として残すなら add_decisions の item に resolves=[goal_conditionsでstateがopenの条件id] "
+    "を付けて記録すると、askも同じ書き込みで処理済みになります"
+    "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
+    "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
 _OTHER_RESOLVED_TEMPLATE = (
     "CALM: ask #{id} は回答・処理済みになりました(status: {status})。"
@@ -158,14 +160,22 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         if lock is None:
             return 0
         try:
-            return _wait_for_resolution(ask_id, sleep=sleep, now=now)
+            code = _wait_for_resolution(ask_id, session_id, sleep=sleep, now=now)
         finally:
             lock.release()
+        if code == 2:
+            # 起こして知らせたので、次の発話・SessionStartの一覧（ask_notify_section）
+            # では同じ回答を出さない。
+            try:
+                HookState(session_id).mark_asks_delivered([ask_id])
+            except OSError:
+                pass
+        return code
     except Exception:
         return 0
 
 
-def _wait_for_resolution(ask_id: int, *, sleep, now) -> int:
+def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
     if is_remote_connection():
         # askの番号はリモートのDBのもの。ローカルDBの同じ番号を見張っても意味が無い
         return 0
@@ -185,6 +195,9 @@ def _wait_for_resolution(ask_id: int, *, sleep, now) -> int:
             if not notify_wanted:
                 return 0
             if status in _RESOLVED_STATUSES:
+                if ask_id in HookState(session_id).get_delivered_ask_ids():
+                    # 次の発話・SessionStartの一覧で先に知らせ済み
+                    return 0
                 template = _ANSWERED_TEMPLATE if status == "answered" else _OTHER_RESOLVED_TEMPLATE
                 sys.stderr.write(template.format(id=ask_id, status=status) + "\n")
                 return 2
