@@ -118,7 +118,14 @@ def main() -> None:
         state = HookState(session_id)
         events = state.read_events()
 
-        # 3.1 人が戻ってきたら、返事待ちの依頼をaskにする待ちを止め、作った自動askを
+        # 3.1 ターンが始まったら、放置時の掃除を待っているhookを降ろす
+        # （hooks/idle_sweep_hook.py）。人の発話でないターンでも、作業中に
+        # 起こさないよう降ろす。
+        try:
+            HookState.cancel_idle_sweep(session_id)
+        except Exception:
+            pass
+        # 3.2 人が戻ってきたら、返事待ちの依頼をaskにする待ちを止め、作った自動askを
         # 取り下げる（hooks/absent_ask_hook.py）。人の発話でないターン（裏の作業の
         # 報告等）では何もしない（待っていた依頼は次のStopが待ち始めた時刻ごと引き継ぐ）。
         if not is_nonhuman_turn(data.get("prompt")):

@@ -34,6 +34,8 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # (asyncRewake)がCodexに無く、登録しても回答を知らせられない。
 # absent_ask_hook.py / absent_ask_session_end_hook.py: 同じくasyncRewakeで
 # 返事待ちを見張る仕組みで、Codexでは待つことも起こすこともできない。
+# idle_sweep_hook.py: 同じくasyncRewakeで放置を見張ってセッションを起こす
+# 仕組みで、Codexでは待つことも起こすこともできない。
 # sanitize_backfill_hook.py: Codexのrollout recorderは書き込みハンドルを
 # 保持しており、セッション中のrename方式書き換えはappend喪失を起こすことを
 # 実機確認済み。登録してもsupports_transcript_rewrite=Falseで即exitする（#613）。
@@ -47,6 +49,7 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
     "absent_ask_hook.py",
     "absent_ask_session_end_hook.py",
+    "idle_sweep_hook.py",
     "ask_waiter_hook.py",
     "ask_self_action_hook.py",
     "sanitize_backfill_hook.py",

@@ -214,6 +214,42 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
+    #
+    # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、
+    #   変わったら古い世代のhookは何もせず降りる。/clearでsession_idが変わっても
+    #   古いhookを降ろせるよう、Claude Codeのプロセス（CLAUDE_PID）単位で持つ
+    #   （idle_sweep_ownerで得た持ち主のHookStateに書く）
+    # idle_sweep_fired: 最後に掃除を促した人の発話の識別子（session_id単位）。
+    #   同じ発話で二度起こさない
+
+    @staticmethod
+    def idle_sweep_owner(session_id: str) -> str:
+        pid = os.environ.get("CLAUDE_PID")
+        return f"pid{pid}" if pid else session_id
+
+    @classmethod
+    def cancel_idle_sweep(cls, session_id: str) -> None:
+        """放置時の掃除を待っているhookを降ろす（このプロセスとこのセッションの両方）。"""
+        for owner in {cls.idle_sweep_owner(session_id), session_id}:
+            if owner:
+                cls(owner).clear_idle_sweep_gen()
+
+    def get_idle_sweep_gen(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_gen"))
+
+    def set_idle_sweep_gen(self, gen: str) -> None:
+        self._write(self._path("idle_sweep_gen"), gen)
+
+    def clear_idle_sweep_gen(self) -> None:
+        self._delete(self._path("idle_sweep_gen"))
+
+    def get_idle_sweep_fired(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_fired"))
+
+    def set_idle_sweep_fired(self, key: str) -> None:
+        self._write(self._path("idle_sweep_fired"), key)
+
     # --- ask_waiter_gen（Stopで張る回答待ちの世代。hooks/ask_waiter_hook.py） ---
 
     def get_ask_waiter_gen(self) -> str | None:
@@ -457,11 +493,14 @@ if __name__ == "__main__":
     # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
     # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
     # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    # idle_sweep_fired（放置時の掃除を促した人の発話）も保持する。消すとcompact後に
+    # 同じ発話でもう一度起こしてしまう。
     # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
     # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
     _COMPACT_PRESERVE = {
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
-        "sanitize_failure_count", "checkin_block_fired", "ask_waiter_gen",
+        "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
+        "ask_waiter_gen",
     }
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -483,3 +522,6 @@ if __name__ == "__main__":
             else:
                 preserve = None
             HookState.clear_session(session_id, preserve=preserve)
+            # /clear・resumeでsession_idが変わっても、同じプロセスで待っている
+            # 放置時の掃除のhookを降ろす（hooks/idle_sweep_hook.py）
+            HookState.cancel_idle_sweep(session_id)
