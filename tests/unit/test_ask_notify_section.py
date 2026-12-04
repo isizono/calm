@@ -239,27 +239,29 @@ class TestNotifySectionSkipsWhatNeedsNoNotice:
         assert build_ask_notify_lines(SESSION_ID) == []
         assert state.get_tracked_ask_ids() == []
 
-    def test_self_withdrawn_ask_is_not_reported_and_untracked(self, temp_db, hook_state_dir):
+    def test_notify_false_ask_shared_with_another_requester_is_still_reported(
+        self, temp_db, hook_state_dir
+    ):
         act = _make_activity()
-        r1 = ak.add_ask("q-self", tags=["domain:test"], blocks=[act], session_id=SESSION_ID)
-        ak.withdraw_ask(r1["id"], "not needed", session_id=SESSION_ID)
-        state = HookState(SESSION_ID)
-        state.add_tracked_ask_ids([r1["id"]])
-
-        assert build_ask_notify_lines(SESSION_ID) == []
-        assert state.get_tracked_ask_ids() == []
-
-    def test_withdrawn_by_another_session_is_reported(self, temp_db, hook_state_dir):
-        act = _make_activity()
-        r1 = ak.add_ask("q-other", tags=["domain:test"], blocks=[act], session_id=SESSION_ID)
-        ak.withdraw_ask(r1["id"], "duplicate", session_id="other-session")
+        r1 = ak.add_ask("q-shared", tags=["domain:test"], blocks=[act], notify=False, session_id="a")
+        ak.add_ask("q-shared", tags=["domain:test"], blocks=[act], notify=True, session_id="b")
+        ak.answer_ask(r1["id"], "a")
         state = HookState(SESSION_ID)
         state.add_tracked_ask_ids([r1["id"]])
 
         lines = build_ask_notify_lines(SESSION_ID)
 
-        assert any("取り下げ済み" in line for line in lines)
-        assert state.get_delivered_ask_ids() == {r1["id"]}
+        assert any("q-shared" in line for line in lines)
+
+    def test_already_delivered_ask_is_not_reported_again(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-del", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.mark_asks_delivered([r1["id"]])
+        state.add_tracked_ask_ids([r1["id"]])  # 書き込みの競合で追跡に戻ってしまった場合
+
+        assert build_ask_notify_lines(SESSION_ID) == []
 
     def test_reported_ask_is_marked_delivered(self, temp_db, hook_state_dir):
         act = _make_activity()

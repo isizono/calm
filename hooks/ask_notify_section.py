@@ -72,30 +72,24 @@ def build_ask_notify_lines(
         return []
 
     asks = result.get("asks", [])
-    # notify=Falseで積んだask、あとから通知を外したask（unsubscribe）は知らせない。
-    # 追跡からは外しておく（以後問い合わせない）。
+    # notify=Falseで積んだask、あとから通知を外したask（unsubscribe）は知らせず、追跡から
+    # 外す。ただし同じ問いを複数のセッションが積んだaskは、通知希望がask単位の1つの
+    # 値で最初に積んだ側の値のままなので、ほかの要求元のために知らせを残す。
     muted_ids = [
         a["id_raw"] for a in asks
-        if not a.get("notify_wanted", True) and isinstance(a.get("id_raw"), int)
+        if not a.get("notify_wanted", True)
+        and len(a.get("requesters") or []) <= 1
+        and isinstance(a.get("id_raw"), int)
     ]
     if muted_ids:
         state.remove_tracked_ask_ids(muted_ids)
-    # このセッション自身が取り下げたaskは知らせる必要が無いので、追跡から外すだけ
-    # にする。同じaskを積んだ別のセッションが取り下げたときは、待っている側が
-    # 知らないままになるので知らせる。
-    self_withdrawn_ids = [
-        a["id_raw"] for a in asks
-        if a.get("status") == "withdrawn"
-        and a.get("withdrawn_session_id") == session_id
-        and isinstance(a.get("id_raw"), int)
-    ]
-    if self_withdrawn_ids:
-        state.remove_tracked_ask_ids(self_withdrawn_ids)
+    # 待っていたhookがすでに起こして知らせた回答は重ねて出さない
+    delivered = state.get_delivered_ask_ids()
     resolved = [
         a for a in asks
         if a.get("status") != "open"
-        and a.get("notify_wanted", True)
-        and a.get("id_raw") not in self_withdrawn_ids
+        and a.get("id_raw") not in muted_ids
+        and a.get("id_raw") not in delivered
     ]
     if not resolved:
         return []

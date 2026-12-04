@@ -5,6 +5,7 @@ checked_in_activity）とイベントファイル（events_{session_id}.jsonl）
 読み書きを一元管理する。標準ライブラリのみに依存。
 """
 import json
+import os
 from pathlib import Path
 
 
@@ -34,7 +35,19 @@ class HookState:
             return None
 
     def _write(self, path: Path, value: str) -> None:
-        path.write_text(value, encoding="utf-8")
+        # 裏で待つhook（ask_answer_rewake_hook）と表のhookが同じファイルを読み書きするので、
+        # 読む側が書きかけの空ファイルを見ないよう、一時ファイルに書いて置き換える。
+        # 置き換えに失敗したら（Windowsで相手が開いている瞬間など）直接書く。
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(value, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            path.write_text(value, encoding="utf-8")
 
     def _delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)

@@ -1,8 +1,7 @@
 """PostToolUse hook: add_askの回答待ちを裏で行い、回答されたらセッションを起こす。
 
 add_ask直後にasyncRewakeで起動し、対象askのstatusが変わるまでDBを定期的に
-ポーリングする。answered/promoted/dismissed（または同じaskを積んだ別セッションに
-よるwithdrawn）になったらstderrに固定文言
+ポーリングする。answered/promoted/dismissedになったらstderrに固定文言
 （ask番号とstatusのみ、回答本文・質問文は含めない）を書いてexit 2で返し、
 idleセッションを起こす。想定外の例外はすべて握って exit 0 にする（誤って
 起こさないことを優先する）。
@@ -68,17 +67,14 @@ _RESOLVED_STATUSES = ("answered", "promoted", "dismissed")
 _ANSWERED_TEMPLATE = (
     "CALM: ask #{id} に回答がありました(status: answered)。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
-    "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
-    "を付けて記録すると、askも同じ書き込みで処理済みになります。"
+    "答えを決定として残すなら add_decisions の item に resolves=[goal_conditionsでstateがopenの条件id] "
+    "を付けて記録すると、askも同じ書き込みで処理済みになります"
+    "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
     "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
 _OTHER_RESOLVED_TEMPLATE = (
     "CALM: ask #{id} は回答・処理済みになりました(status: {status})。"
     "get_asks(ids=[{id}], status=null) で内容を読み、作業を続けてください。"
-)
-_WITHDRAWN_BY_OTHER_TEMPLATE = (
-    "CALM: ask #{id} は同じaskを積んだ別のセッションが取り下げました(status: withdrawn)。"
-    "get_asks(ids=[{id}], status=null) で理由を読み、まだ答えが要るなら add_ask で積み直してください。"
 )
 
 
@@ -195,15 +191,15 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
         if db_ok:
             if row is None:
                 return 0
-            status, notify_wanted, withdrawn_session_id = row
+            status, notify_wanted = row
             if not notify_wanted:
                 return 0
             if status in _RESOLVED_STATUSES:
+                if ask_id in HookState(session_id).get_delivered_ask_ids():
+                    # 次の発話・SessionStartの一覧で先に知らせ済み
+                    return 0
                 template = _ANSWERED_TEMPLATE if status == "answered" else _OTHER_RESOLVED_TEMPLATE
                 sys.stderr.write(template.format(id=ask_id, status=status) + "\n")
-                return 2
-            if status == "withdrawn" and withdrawn_session_id and withdrawn_session_id != session_id:
-                sys.stderr.write(_WITHDRAWN_BY_OTHER_TEMPLATE.format(id=ask_id) + "\n")
                 return 2
             if status != "open":
                 return 0
@@ -232,8 +228,7 @@ def _read_ask_row(db_path: str, ask_id: int) -> tuple[tuple | None, bool]:
         return None, False
     try:
         row = conn.execute(
-            "SELECT status, notify_wanted, withdrawn_session_id FROM asks WHERE id = ?",
-            (ask_id,),
+            "SELECT status, notify_wanted FROM asks WHERE id = ?", (ask_id,)
         ).fetchone()
         return row, True
     except sqlite3.Error:
