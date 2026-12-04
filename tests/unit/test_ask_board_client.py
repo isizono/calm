@@ -141,4 +141,3 @@ def test_a_recover_that_raises_is_reported_as_unreachable():
     url = f"http://127.0.0.1:{_free_port()}"
     with pytest.raises(AskBoardError, match="届かない"):
         AskClient(url, recover=broken_recover).list_asks("open")
-
