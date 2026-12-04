@@ -223,10 +223,10 @@ class TestRemoteHttpRoutes:
         """認証なしの要求は、ask の口では 404、MCP の口では 401"""
         from starlette.testclient import TestClient
 
-        client = TestClient(remote_app)
-        assert client.get("/api/asks").status_code == 404
-        assert client.post("/api/asks/1/answer", json={"answer": "x"}).status_code == 404
-        assert client.post("/api/asks/1/withdraw", json={}).status_code == 404
-        assert client.post("/api/asks/1/dismiss", json={}).status_code == 404
-        assert client.post("/session/register", json={}).status_code == 404
-        assert client.post("/mcp", json={}).status_code == 401
+        with TestClient(remote_app) as client:
+            assert client.get("/api/asks").status_code == 404
+            assert client.post("/api/asks/1/answer", json={"answer": "x"}).status_code == 404
+            assert client.post("/api/asks/1/withdraw", json={}).status_code == 404
+            assert client.post("/api/asks/1/dismiss", json={}).status_code == 404
+            assert client.post("/session/register", json={}).status_code == 404
+            assert client.post("/mcp", json={}).status_code == 401

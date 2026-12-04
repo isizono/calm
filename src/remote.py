@@ -79,6 +79,11 @@ class _RemoteFastMCP(FastMCP):
     ask の閲覧・回答・取り下げを誰でもできてしまう。
 
     リモートが公開するのは、自分自身に登録したルート（認証まわりを含む）と /mcp だけにする。
+
+    fastmcp 3.2.0 の非公開メソッド `_get_additional_http_routes`（mount先のルートを
+    再帰で集める。server/mixins/transport.py）を上書きしている。名前や挙動が変わると
+    上書きが効かなくなるので、tests/unit/test_remote.py の TestRemoteHttpRoutes が
+    実際のルート一覧と応答コードで確かめる。
     """
 
     def _get_additional_http_routes(self):
