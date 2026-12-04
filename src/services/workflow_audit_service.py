@@ -38,6 +38,11 @@ SIGNAL_SOURCE = "tool:audit_workflow"
 
 # calm-line のStop hookが、返事待ちのまま止まったセッションの最後の応答から作るaskの目印。
 AUTO_ASK_TAG = "stop-escalation"
+# 自動ask（hooks/absent_ask_hook.py）で設計上いつも起きる取り下げの理由。雑音に数えない
+AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (
+    "ユーザーがセッションに戻って直接やりとりしたため取り下げ",
+    "同じセッションの新しい依頼で置き換えたため取り下げ",
+)
 
 # サブエージェントが親へ結果を返すときにハーネスが呼ぶツールの名前。
 HANDBACK_TOOL = "SubagentHandback"
@@ -315,9 +320,10 @@ def _detect_auto_ask_noise(conn: sqlite3.Connection, window: _Window, _: _Baseli
         FROM asks k
         JOIN ask_tags at ON at.ask_id = k.id AND at.tag_id = ?
         WHERE k.first_seen_at >= ?
+          AND NOT (k.status = 'withdrawn' AND k.withdraw_reason IN (?, ?))
         ORDER BY (k.status = 'withdrawn') DESC, k.first_seen_at DESC, k.id DESC
         """,
-        (tag_ids[0], window.since_str),
+        (tag_ids[0], window.since_str, *AUTO_ASK_EXPECTED_WITHDRAW_REASONS),
     ).fetchall()
     key = "auto_ask_noise"
     detection = _Detection(values={key: len(rows)})

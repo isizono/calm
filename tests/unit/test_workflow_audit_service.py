@@ -327,6 +327,27 @@ class TestAutoAskNoise:
         assert finding["severity"] == "high"
         assert {e["id_raw"] for e in finding["examples"][:3]} == set(auto[:3])
 
+    def test_expected_withdrawals_are_not_counted(self, temp_db):
+        """人が戻った・新しい依頼で置き換えた取り下げは設計どおりなので雑音に数えない。"""
+        from hooks import absent_ask_hook
+        from src.services.workflow_audit_service import (
+            AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
+        )
+
+        assert AUTO_ASK_EXPECTED_WITHDRAW_REASONS == (
+            absent_ask_hook.USER_RETURNED_REASON,
+            absent_ask_hook.SUPERSEDED_REASON,
+        )
+        activity = _activity()
+        auto = [_ask(f"自動{i}", activity, tags=["domain:test", "stop-escalation"]) for i in range(3)]
+        withdraw_ask(auto[0], absent_ask_hook.USER_RETURNED_REASON)
+        withdraw_ask(auto[1], absent_ask_hook.SUPERSEDED_REASON)
+
+        finding = _only(_audit("auto_ask_noise"))
+
+        assert finding["count"] == 1
+        assert finding["severity"] != "high"
+
     def test_no_auto_ask_in_window_yields_no_finding(self, temp_db):
         _ask("期間外", _activity(), tags=["domain:test", "stop-escalation"], created=_ago(days=8))
 
