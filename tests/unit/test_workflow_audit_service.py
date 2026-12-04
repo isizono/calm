@@ -12,7 +12,7 @@ from hooks import preblock_hook
 from src.db import get_connection
 from src.services import workflow_audit_service as wa
 from src.services.activity_service import add_activity, update_activity
-from src.services.ask_service import add_ask, withdraw_ask
+from src.services.ask_service import add_ask, answer_ask, withdraw_ask
 from src.services.goal_service import judge_goal, set_goal, update_goal
 from src.services.material_service import add_material, get_material
 from src.services.retract_service import retract
@@ -290,6 +290,16 @@ class TestHumanWaitAge:
 
         assert _audit("human_wait_age")["findings"] == []
 
+    def test_counts_condition_of_goal_without_activities(self, temp_db):
+        """activityの削除でgoal_activitiesが空になっても待ちは消えない（get_overviewと同じ集合）。"""
+        act = _activity("消える作業")
+        _, (cond,) = _goal(act, "orphan-goal", ("人の条件", "human"))
+        _execute("DELETE FROM activities WHERE id = ?", (act,))
+
+        finding = _only(_audit("human_wait_age"))
+
+        assert [e["id_raw"] for e in finding["examples"]] == [cond]
+
     def test_fix_hint_points_to_goal_when_the_oldest_is_a_condition(self, temp_db):
         goal_id, (cond,) = _goal(_activity("g"), "old-goal", ("人の条件", "human"))
         _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=20), cond))
@@ -519,6 +529,24 @@ class TestSeverity:
         self._waits(*days)
 
         assert _only(_audit("human_wait_age"))["severity"] == severity
+
+    def test_ask_and_its_goal_condition_count_as_one_wait_on_the_condition(self, temp_db):
+        activity = _activity("待つ", status="pending")
+        _goal(activity, "one-wait", ("作業を終える", "claude"))
+        _ask("AとBどっち", activity)
+        (cond_id,) = [r["id"] for r in _rows("SELECT id FROM goal_conditions WHERE bound_type = 'ask'")]
+
+        finding = _only(_audit("human_wait_age"))
+
+        assert finding["count"] == 1
+        assert [(e["type"], e["id_raw"]) for e in finding["examples"]] == [("goal_condition", cond_id)]
+
+    def test_condition_bound_to_an_answered_ask_is_not_counted(self, temp_db):
+        activity = _activity("待つ", status="pending")
+        _goal(activity, "answered-wait", ("作業を終える", "claude"))
+        answer_ask(_ask("AとBどっち", activity), "A")
+
+        assert _audit("human_wait_age")["findings"] == []
 
     @pytest.mark.parametrize(("times", "severity"), [(2, "low"), (3, "medium"), (10, "high")])
     def test_tool_misuse_by_increase_since_the_record(self, temp_db, times, severity):

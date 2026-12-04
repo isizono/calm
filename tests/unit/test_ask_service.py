@@ -1205,3 +1205,291 @@ class TestNotifySubscription:
         finally:
             conn.close()
         assert row["status"] == "answered"
+
+
+def _set_goal(activity_id: int, handle: str, conditions: list[dict] | None = None) -> int:
+    from src.services import goal_service as gs
+
+    result = gs.set_goal(
+        activity_id,
+        {"new": {"handle": handle, "statement": "s", "conditions": conditions or [{"statement": "c", "actor": "claude"}]}},
+    )
+    return result["goal"]["goal_id_raw"]
+
+
+def _conditions(goal_id: int) -> list[dict]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, statement, actor, state, bound_type, bound_id FROM goal_conditions "
+            "WHERE goal_id = ? ORDER BY id",
+            (goal_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+class TestAddAskLinksGoalHumanCondition:
+    """askは答え待ちの正本であるgoalの人の条件に結ばれる。"""
+
+    def test_adds_human_condition_bound_to_the_ask(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-link")
+
+        result = ak.add_ask("キャッシュはLRUでよい？", tags=["domain:test"], blocks=[act], notify=False)
+
+        added = [c for c in _conditions(goal_id) if c["bound_type"] == "ask"]
+        assert added == [
+            {
+                "id": added[0]["id"],
+                "statement": "キャッシュはLRUでよい？",
+                "actor": "human",
+                "state": "open",
+                "bound_type": "ask",
+                "bound_id": result["id"],
+            }
+        ]
+        assert result["goal_conditions"] == [
+            {"condition_id_raw": added[0]["id"], "goal_handle": "ask-link", "created": True}
+        ]
+        assert "goal_unlinked" not in result
+
+    def test_repost_does_not_add_a_second_condition(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-repost")
+        ak.add_ask("同じ問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        again = ak.add_ask("同じ問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert again["deduped"] is True
+        assert [c["created"] for c in again["goal_conditions"]] == [False]
+        assert len([c for c in _conditions(goal_id) if c["bound_type"] == "ask"]) == 1
+
+    def test_condition_ids_bind_existing_condition_without_adding(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-existing", [{"statement": "ユーザーが方針を決める", "actor": "human"}])
+        (existing,) = _conditions(goal_id)
+
+        result = ak.add_ask(
+            "方針はAとBのどちら？", tags=["domain:test"], blocks=[act], notify=False,
+            condition_ids=[existing["id"]],
+        )
+
+        assert _conditions(goal_id) == [{**existing, "bound_type": "ask", "bound_id": result["id"]}]
+        assert result["goal_conditions"] == [
+            {"condition_id_raw": existing["id"], "goal_handle": "ask-existing", "created": False}
+        ]
+
+    def test_condition_ids_with_claude_condition_rejects_and_creates_no_ask(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-bad-cond")
+        (claude_cond,) = _conditions(goal_id)
+
+        result = ak.add_ask(
+            "問い", tags=["domain:test"], blocks=[act], notify=False, condition_ids=[claude_cond["id"]]
+        )
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        conn = get_connection()
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_meta_ask_adds_no_condition(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-meta")
+
+        result = ak.add_ask("この方針をruleに格上げしてよい？", tags=["domain:test"], blocks=[act], kind="meta", notify=False)
+
+        assert result["goal_conditions"] == []
+        assert [c for c in _conditions(goal_id) if c["bound_type"] == "ask"] == []
+
+    def test_activity_under_judged_goal_is_reported_unlinked(self, temp_db):
+        from src.services import goal_service as gs
+
+        act = _make_activity()
+        goal_id = _set_goal(act, "ask-judged")
+        gs.judge_goal(goal_id, "failed", note="やめた")
+        update_activity(act, status="in_progress")
+
+        result = ak.add_ask("判定後の問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert result["goal_conditions"] == []
+        assert result["goal_unlinked"] == [act]
+
+    def test_activity_without_goal_is_reported_unlinked(self, temp_db):
+        act = _make_activity()
+
+        result = ak.add_ask("問い", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert result["goal_conditions"] == []
+        assert result["goal_unlinked"] == [act]
+
+
+def _condition_row(cond_id: int) -> dict:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT state, bound_type, bound_id, checked_by FROM goal_conditions WHERE id = ?", (cond_id,)
+        ).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def _auto_condition(goal_id: int) -> int:
+    (cond,) = [c for c in _conditions(goal_id) if c["bound_type"] == "ask"]
+    return cond["id"]
+
+
+class TestClosingAskClosesBoundConditions:
+    """askを閉じるどの経路でも、そのaskに結んだgoalの人の条件が開いたまま残らない。"""
+
+    def _ask_on_goal(self, handle: str, question: str = "AとBどっち？") -> tuple[int, int, int]:
+        act = _make_activity()
+        goal_id = _set_goal(act, handle)
+        ask_id = ak.add_ask(question, tags=["domain:test"], blocks=[act], notify=False)["id"]
+        return act, goal_id, ask_id
+
+    def test_triage_promote_satisfies_condition_and_binds_the_decision(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-promote")
+        cond_id = _auto_condition(goal_id)
+        ak.answer_ask(ask_id, "Aで")
+
+        result = ak.triage_ask(ask_id, "promote", decision="Aで行く", reason="回答", topic_id=_make_topic())
+
+        assert _condition_row(cond_id) == {
+            "state": "satisfied", "bound_type": "decision",
+            "bound_id": result["promoted_decision_id"], "checked_by": "claude",
+        }
+        assert result["goal_conditions_closed"] == [
+            {"condition_id_raw": cond_id, "goal_handle": "close-promote", "state": "satisfied"}
+        ]
+
+    def test_triage_dismiss_satisfies_condition(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-dismiss")
+        cond_id = _auto_condition(goal_id)
+        ak.answer_ask(ask_id, "どちらでもよい")
+
+        ak.triage_ask(ask_id, "dismiss", dismiss_reason="決定にするほどではない")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "ask", ask_id)
+
+    def test_withdraw_waives_condition_added_by_add_ask(self, temp_db):
+        _, goal_id, ask_id = self._ask_on_goal("close-withdraw")
+        cond_id = _auto_condition(goal_id)
+
+        ak.withdraw_ask(ask_id, "記録に答えがあった")
+
+        assert _condition_row(cond_id)["state"] == "waived"
+
+    def test_withdraw_keeps_existing_condition_open_and_unbinds_it(self, temp_db):
+        act = _make_activity()
+        goal_id = _set_goal(act, "close-existing", [{"statement": "ユーザーが方針を決める", "actor": "human"}])
+        (existing,) = _conditions(goal_id)
+        ask_id = ak.add_ask(
+            "方針はAとBのどちら？", tags=["domain:test"], blocks=[act], notify=False,
+            condition_ids=[existing["id"]],
+        )["id"]
+
+        ak.withdraw_ask(ask_id, "聞き方を変える")
+
+        row = _condition_row(existing["id"])
+        assert (row["state"], row["bound_type"], row["bound_id"], row["checked_by"]) == ("open", None, None, "claude")
+        conn = get_connection()
+        try:
+            note = conn.execute("SELECT note FROM goal_conditions WHERE id = ?", (existing["id"],)).fetchone()["note"]
+        finally:
+            conn.close()
+        # 誰がなぜ束縛を外したかが残る
+        assert note.startswith("askの取り下げで束縛を外した")
+        assert "聞き方を変える" in note
+
+    def test_resolves_closes_the_other_goals_condition_bound_to_the_same_ask(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("a1"), _make_activity("a2")
+        goal1, goal2 = _set_goal(act1, "close-g1"), _set_goal(act2, "close-g2")
+        ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond1]}]
+        )
+
+        assert result["errors"] == []
+        decision_id = result["created"][0]["decision_id"]
+        for cond_id in (cond1, cond2):
+            row = _condition_row(cond_id)
+            assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", decision_id)
+
+    def test_resolves_accepts_both_goals_conditions_of_one_ask_in_one_item(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("b1"), _make_activity("b2")
+        goal1, goal2 = _set_goal(act1, "both-g1"), _set_goal(act2, "both-g2")
+        ask_id = ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)["id"]
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond1, cond2]}]
+        )
+
+        assert result["errors"] == []
+        decision_id = result["created"][0]["decision_id"]
+        for cond_id in (cond1, cond2):
+            row = _condition_row(cond_id)
+            assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", decision_id)
+        conn = get_connection()
+        try:
+            status = conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()["status"]
+        finally:
+            conn.close()
+        assert status == "promoted"
+
+    def test_resolves_in_a_later_item_reports_condition_closed_with_the_ask(self, temp_db):
+        from src.services.decision_service import add_decisions
+
+        act1, act2 = _make_activity("c1"), _make_activity("c2")
+        goal1, goal2 = _set_goal(act1, "split-g1"), _set_goal(act2, "split-g2")
+        ak.add_ask("両方を止める問い", tags=["domain:test"], blocks=[act1, act2], notify=False)
+        cond1, cond2 = _auto_condition(goal1), _auto_condition(goal2)
+        topic_id = _make_topic()
+
+        result = add_decisions([
+            {"topic_id": topic_id, "decision": "Aで行く", "reason": "合意", "resolves": [cond1]},
+            {"topic_id": topic_id, "decision": "Bも直す", "reason": "合意", "resolves": [cond2]},
+        ])
+
+        assert result["errors"] == []
+        assert len(result["created"]) == 2
+        first_decision = result["created"][0]["decision_id"]
+        row = _condition_row(cond2)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "decision", first_decision)
+
+    def test_resolves_still_rejects_condition_closed_by_hand(self, temp_db):
+        from src.services.decision_service import add_decisions
+        from src.services.goal_service import update_goal
+
+        _, goal_id, _ = self._ask_on_goal("hand-closed")
+        cond_id = _auto_condition(goal_id)
+        update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "waived", "note": "不要になった"}])
+
+        result = add_decisions(
+            [{"topic_id": _make_topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond_id]}]
+        )
+
+        assert result["created"] == []
+        assert "waived, not open" in result["errors"][0]["error"]["message"]
+
+    def test_closed_ask_no_longer_counts_as_human_waiting(self, temp_db):
+        from src.services.overview_service import get_overview
+
+        _, _, ask_id = self._ask_on_goal("close-overview")
+        ak.withdraw_ask(ask_id, "不要になった")
+
+        waiting = get_overview()["awaiting_human"]["goal_human_waiting"]
+        assert waiting["total_count"] == 0

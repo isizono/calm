@@ -622,7 +622,7 @@ def _spawn_detached_restart(
 def _spawn_detached_stop(calm_root: Path, run_dir: Path, main_sid: str) -> None:
     """古い記録役の停止を、切り離したプロセスとして起動する。
 
-    `hooks.recorder_autostart_hook`のSessionStart hookから、/clear・resumeで
+    `hooks.recorder_session_hook`のSessionStart hookから、/clear・resumeで
     不要になった古い記録役を止めるために呼ばれる。tmux kill-sessionの
     タイムアウトでSessionStart自体をブロックしないよう、`_spawn_detached_
     restart`と同じく切り離したプロセス（`scripts/recorder.py stop`）に行わ

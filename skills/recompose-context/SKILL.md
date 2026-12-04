@@ -32,11 +32,11 @@ anchorの新規作成・更新の対話手順は [references/anchor-setup.md](re
 
 引数で entity_type + entity_id が指定されていればそのまま使う。指定されていなければ、文脈（check-in済みactivity・直近の話題・ナッジhintの対象tag）からエージェントが自律判断で決める。activity/topic/decisionどれでも可。
 
-エージェントがスコープを切ったら、**実行前にユーザーへ一行で規模感を提示してOK確認を取る**。背景: CALMの記録内容はユーザー自身も把握していない前提なので、スコープの中身を見せる代わりに作業規模だけ示す。
+エージェントがスコープを切ったら、ユーザーへ一行で規模感を伝えて、そのまま進める（OKは待たない）。背景: CALMの記録内容はユーザー自身も把握していない前提なので、スコープの中身を見せても判断材料にならない。作業規模だけ示し、ユーザーが止めたら止める。
 
-提示フォーマット例:
-> 「ざっと N activities + M decisions ぶん、SA X 人で並列整理する。これで進める？」
-> 「整理単位が大きいので 2 cluster に分けて並走させる。SA Y 人。これで進める？」
+伝え方の例:
+> 「ざっと N activities + M decisions ぶん、SA X 人で並列整理する」
+> 「整理単位が大きいので 2 cluster に分けて並走させる。SA Y 人」
 
 提示する内容:
 - 関連エンティティの概数（activities + decisions + materials の合計件数感）
@@ -47,7 +47,7 @@ anchorの新規作成・更新の対話手順は [references/anchor-setup.md](re
 - どの activity/decision がどの cluster に入るかの内訳（ユーザーは記録を把握していない）
 - 関連エンティティの個別 ID 一覧
 
-OK が出たら自走モードに入り、以降ステップ2-8はユーザーへの追加確認なしで進める。OK が出るまでは記録 read のみで write はしない。
+伝えたら自走モードに入り、以降ステップ2-8はユーザーへの追加確認なしで進める。
 
 判断材料が本当にないとき（入口候補がゼロ）だけ「どこから整理する？」を聞く。
 
@@ -80,7 +80,7 @@ tagスコープとmaterialは原則1対1。1つのtagに複数のmaterialが必�
 
 ## 合意事項
 （有効なdecisionsの要約。各項目はWHAT + WHYで書く。
-  supersedes済みは除外。[議論中]タグのものは「残論点」に分類する。
+  supersedes済みは除外。旧い置き方の[議論中]のdecisionは合意に数えず「残論点」に分類する。
   次のエージェントがget_decisionsしに行かなくても判断の背景を
   理解できる粒度で書く）
 
@@ -94,7 +94,7 @@ tagスコープとmaterialは原則1対1。1つのtagに複数のmaterialが必�
 （検討して却下された代替案、議論中の制約条件、暗黙の関連 など）
 
 ## 残論点
-（未解決の議論、次にやるべきこと、軽照合で見つかったズレ）
+（未解決の議論（goalの人の条件に置かれた未決論点を含む）、次にやるべきこと、軽照合で見つかったズレ）
 ```
 
 #### 3-a. anchor自動推測
@@ -114,7 +114,7 @@ tagスコープとmaterialは原則1対1。1つのtagに複数のmaterialが必�
 
 #### 3-b. anchor確定の対話
 
-buffer が空でなければ [references/anchor-setup.md](references/anchor-setup.md) の手順で、ユーザーと対話してanchor確定する。結果（mode=created）は anchor対応表 に merge する。
+buffer が空でなければ [references/anchor-setup.md](references/anchor-setup.md) の手順で anchor を確定する。エージェントが探しても検証先が見つからないものだけユーザーに聞く。結果（mode=created）は anchor対応表 に merge する。
 
 #### 3-c. anchor対応表の統合
 
@@ -140,11 +140,12 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
 
 #### 無効化・再編アクション（種別別）
 
-- decision/log → `retract`
+- decision/log → `retract`（権限は [forget](../forget/SKILL.md) の「撤回の権限」に従う。聞かずに実行して報告し、確信が持てないものは撤回しない）
   - 頻繁に参照される decision を無効化する場合は、単純な `retract` より定型節
     （書式は本スキル同梱の `references/precedent-format.md`）付きの新 decision で `supersede` し直すことを検討する。
     retract は却下理由・射程の情報を残さないため、頻出参照の decision ほど supersede の価値が高い
-- material → `update_material` で上書き
+  - 新しい合意に覆されているのに印の無い decision は、retract せず置き換えの印を張る（[decision-record](../decision-record/SKILL.md) の「置き換えの印」節。戻せるので🟢自律）
+- material → `update_material` で上書き（content を上書きする前に旧版を退避する。手順は下の「6. material の保存と tag pin」の3と同じ）
 - topic/activity → retract非対応のため「直す」: status調整・合流・relation張り・新規作成
 
 #### アクティビティのメンテ
@@ -162,32 +163,37 @@ SA（run_in_background）で並行実行。結果はマトリクス化して、�
   3. `update_goal(goal_id=<親のgoal_id_raw>, changes=[{"op": "add", "statement": "子「<子のtitle>」のgoalがachievedで閉じた（済にする前にget_goalで判定を確かめる）", "actor": "claude", "bound": {"type": "activity", "id": <子のid>}}])` で条件を足す
 
   誤った結びつけは条件をwaivedにして結び直せるので、ユーザーに確認しない。親が推せないときは何もしない
-- **束ね役の親の提案**（上の「親が推せないときは何もしない」の例外）: どの親にも結べない未完了のアクティビティが、共通する素タグ（`domain:`と`intent:`以外）で見て同じテーマで3本以上溜まっているときは、確認レーンに「常設の領域orchを立てて結ぶ」案を積む（子の候補とテーマを添える）。同じテーマかの判定に迷うものは提案に含めない。先に、そのテーマを束ねるorchが既にあるかを[orch](../orch/SKILL.md) skillの「一覧」と同じ取り方で探す。同じ範囲に空席のorchがあれば新設せず、そこへ結ぶ（上の「親への結びつけ」に戻る）。無いときだけ提案し、了承を得たら、orch skillの「担い手空席の常設orchとして起票する」手順で立てて子を結ぶ。了承なしには立てない
+- **束ね役の親を立てる**（上の「親が推せないときは何もしない」の例外）: どの親にも結べない未完了のアクティビティが、共通する素タグ（`domain:`と`intent:`以外）で見て同じテーマで3本以上溜まっているときは、常設の領域orchを立てて結ぶ。同じテーマかの判定に迷うものは含めない。先に、そのテーマを束ねるorchが既にあるかを[orch](../orch/SKILL.md) skillの「一覧」と同じ取り方で探す。同じ範囲に空席のorchがあれば新設せず、そこへ結ぶ（上の「親への結びつけ」に戻る）。無いときだけ、orch skillの「担い手空席の常設orchとして起票する」手順で立てて子を結び、立てたことと結んだ子を完了報告に書く。記録の中の運用で、外へは出ず、誤りなら閉じて条件をwaivedにすれば戻せるので、了承は取らない
 
 #### 自律度ルール（暫定・運用後見直し前提）
 
 | ゾーン | アクション例 |
 |---|---|
-| 🟢 自律 | relation張り / status・title調整 / material上書き / アクティビティのメンテ（推せたgoalの作成・親goalへの条件追加） |
-| 🟡 確証あれば自律 | decision/log retract / activity合流 |
-| 🔴 確認 | 新規entity作成（material・アクティビティのメンテで作るgoalを除く）|
+| 🟢 自律 | relation張り / status・title調整 / material上書き / 新規entity作成（topic・activity・material） / アクティビティのメンテ（推せたgoalの作成・親goalへの条件追加） |
+| 🟡 確証あれば自律 | decision/log retract（forgetの「撤回の権限」） / activity合流 |
+| 🔴 確認 | 中身の判断がつかないもの（下の「怪しき発火条件」）と、自分の歯止めを緩める変更（blockのエントリを消す・弱める、確認・停止の手順を外す。線引きは [remember](../remember/SKILL.md) の「確認の規定」） |
+
+🔴の確認は運用の承認ではない。記録のどちらが正しいかはユーザーにしか分からない、という中身の問いである。
 
 #### 怪しき発火条件（全レーン共通で🔴に格上げ）
 
 以下のいずれかに該当する場合は確認レーンに格上げする:
 
 - 矛盾で新旧不明
-- [議論中]タグ
+- 旧い置き方の[議論中]のdecision（未決のまま合意の形で残っているもの）
 - log に懸念明記
 - 推測でしか判定不可
 
-確認はバッファに溜めて最後に一括提示・ジャッジ。重大な矛盾だけはその場で確認（ハイブリッド）。アクティビティのメンテで終了条件や親が推せないものは、確認に回さず何もしない（束ね役の親の提案を除く）。
+確認はバッファに溜めて最後に一括提示・ジャッジ。重大な矛盾だけはその場で確認（ハイブリッド）。アクティビティのメンテで終了条件や親が推せないものは、確認に回さず何もしない（束ね役の親を立てる場合を除く。これも確認に回さない）。
 
 ### 6. material の保存と tag pin
 
 1. 整理単位の代表tagを1つ選ぶ（例: 対象topicのdomainタグ、`recompose-context`, `anchor`, `reconciliation` などその整理単位を表すtag）
 2. 既存material（同じtag + 対象エンティティへのrelation を持つ）を探す
-3. **既存あり**: 上書き前のcontentを `add_logs` で退避してから（履歴保全、バージョニング機構の代わり）、`update_material` でcontent/title/tags/sourceを上書き
+3. **既存あり**: 上書きの前に旧版を退避してから、`update_material` でcontent/title/tags/sourceを上書きする。資材の版の履歴がサーバーに無いあいだの当座の手当てで、形は [sync-memory](../sync-memory/SKILL.md) の「資材の保存」と同じにそろえる（後で版の履歴へまとめて移せるように）
+    1. `get_material` で今の全文を取る
+    2. `add_logs` で1件のログにする。title は `資材の旧版: <資材のtitle>`、content は取った全文を要約せずそのまま、tags は素タグ `material-prior-version` と資材の `domain:` タグ、topic_id は資材がつながっているtopic（無ければ整理対象のtopic）
+    3. `add_relation(source_type="log", source_id=<退避したログ>, targets=[{"type": "material", "ids": [<資材>]}])` で資材と結ぶ
 4. **既存なし**: `add_material` で新規生成
     - タイトル: `recompose: {対象エンティティのtitle}（YYYY-MM-DD）`
     - tags: 代表tag + `recompose-context` を含める
@@ -246,7 +252,7 @@ logs・decisionsの中で言及されているが正式relationが張られて�
 
 ## 注意
 
-- **鵜呑み防止ガード**: 確証なく判断できないもの（矛盾で新旧不明 / [議論中] / log懸念 / 推測でしか判定不可）は自律retractせず確認レーンへ。重大な矛盾は手動運用ならその場で確認
+- **鵜呑み防止ガード**: 確証なく判断できないもの（矛盾で新旧不明 / 旧い[議論中]のdecision / log懸念 / 推測でしか判定不可）は自律retractせず確認レーンへ。重大な矛盾は手動運用ならその場で確認
 - **anchor推測の枠**: anchorは「正解を当てる」のではなく「判断ができる場所を指す」だけで十分。「最新decisionを静的参照」は採用しない
 - 情報を要約しすぎない。check-inだけで完結する密度が必要
 - ステップ2〜8ではユーザーへのテキスト出力を最小限にする。最終報告（ステップ9）でまとめて伝える

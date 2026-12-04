@@ -5,6 +5,10 @@ import sqlite3
 from src.config import PRECEDENT_ROUTING_K_MAX, PRECEDENT_ROUTING_MISS_DISTANCE
 from src.db import get_connection
 from src.services.precedent_pull_service import route_topics
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    supersede_decisions_with_conn,
+)
 from src.services.retract_service import retract
 from src.services.tag_service import (
     get_effective_tags_batch_by_ids,
@@ -51,9 +55,11 @@ def resolve_destabilization(
 
     - resolution="reaffirmed": targetの結論を再確認した（揺らぎ解消、結論変更なし）。
       resolution行をINSERTするのみで、他の副作用はない。
-    - resolution="revised": revised_to_decision_idを新結論として記録する。
-      supersedesエッジ張り（新decisionがtargetをsupersedeする）は本関数の責務ではなく、
-      呼び出し側が別途add_relation(relation_type="supersedes")で行う。
+    - resolution="revised": revised_to_decision_idを新結論として記録し、同じトランザクションで
+      新decisionがtargetを置き換える辺（kind='replaces'）を張る（add_relation(supersedes)と
+      同じく pin も移る）。誰がなぜ張ったかは、この resolution 行（revised・revised_to）が
+      記録として残る。戻すときは remove_relation(relation_type="supersedes")。既に辺があれば
+      何もしない。
     - resolution="retracted": targetを実際にretractする（decisions.retracted_atを更新）。
       既存のretract_service.retract経路を再利用する。
 
@@ -70,7 +76,8 @@ def resolve_destabilization(
         note: 自由記述の注記
 
     Returns:
-        成功時: {"resolved": bool, "already_resolved": bool}
+        成功時: {"resolved": bool, "already_resolved": bool}。revisedで解消したときは
+            supersedes_added（張った置き換えの辺の数、0か1）と、pinが移れば pins_transferred も付く
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     if resolution not in VALID_RESOLUTIONS:
@@ -137,15 +144,31 @@ def resolve_destabilization(
                     }
                 }
 
+        result: dict = {"resolved": not already_resolved, "already_resolved": already_resolved}
         if not already_resolved:
             conn.execute(
                 "INSERT INTO decision_destabilization_resolutions "
                 "(source_id, target_id, resolution, revised_to_decision_id, note) VALUES (?, ?, ?, ?, ?)",
                 (source_decision_id, target_decision_id, resolution, revised_to_decision_id, note),
             )
+            if resolution == "revised" and revised_to_decision_id is not None:
+                # 改訂で解消したら、新結論が古い結論を置き換えた印を同じ書き込みで張る
+                added, pins_transferred = supersede_decisions_with_conn(
+                    conn, revised_to_decision_id, [target_decision_id]
+                )
+                result["supersedes_added"] = added
+                if pins_transferred:
+                    result["pins_transferred"] = pins_transferred
 
         conn.commit()
-        return {"resolved": not already_resolved, "already_resolved": already_resolved}
+        return result
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+    except ValueError as e:
+        # 置き換えの辺が循環になる（targetが既に新結論を置き換えている等）
+        conn.rollback()
+        return {"error": {"code": "CIRCULAR_SUPERSEDES", "message": str(e)}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         logger.error(f"resolve_destabilization failed: {e}")

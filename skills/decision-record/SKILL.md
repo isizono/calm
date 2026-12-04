@@ -1,20 +1,21 @@
 ---
 name: decision-record
-description: 【必須】ユーザーとの合意をadd_decisionsで記録する。「OK」「それでいこう」「その方針で」などの承認や、結論未定の論点を残して話題が移るときに発動。このスキルを経由せずにadd_decisionsを呼ばない。
+description: 【必須】ユーザーとの合意をadd_decisionsで記録する。「OK」「それでいこう」「その方針で」などの承認で発動。結論未定の論点を残して話題が移るときも発動し、その論点はdecisionにせずgoalの人の条件に置く。このスキルを経由せずにadd_decisionsを呼ばない。
 user-invocable: false
 ---
 
 # decision-record
 
-セッション中に成立した「合意」と、結論が出ないまま残った「未決論点」を `add_decisions` で記録する。判断基準・品質基準をここに集約しているため、`add_decisions` を呼ぶ前に本スキルの判定を必ず通す。
+セッション中に成立した「合意」を `add_decisions` で記録し、結論が出ないまま残った「未決論点」をgoalの人の条件に置く。判断基準・品質基準をここに集約しているため、`add_decisions` を呼ぶ前に本スキルの判定を必ず通す。
 
 ## 適用範囲
 
-このスキルは初回 load 時に発動するが、判断基準は本セッション内のすべての後続ターンに適用される。以降のターンで下記の合意条件・未決条件に該当する出来事が起きたら、明示的に skill を再発動せずとも `add_decisions` を呼ぶこと。
+このスキルは初回 load 時に発動するが、判断基準は本セッション内のすべての後続ターンに適用される。以降のターンで下記の合意条件に該当する出来事が起きたら、明示的に skill を再発動せずとも `add_decisions` を呼ぶこと。未決条件に該当したら、下の「未決論点」節のとおりgoalの人の条件に置く。
 
 ## 対象
 
-- `add_decisions`（決定事項・未決論点の記録）
+- `add_decisions`（決定事項の記録）
+- 未決論点の置き場（`set_goal` / `update_goal` で置くgoalの人の条件）
 
 `add_logs`（経緯）/ `add_material`（成果物）は本スキルの案内対象外。両者は `recording` skill が担当する。
 
@@ -28,16 +29,23 @@ user-invocable: false
 
 ユーザー合意のないものを decision として記録しない。片方（AI）だけが結論だと思っている内容や、まだ検討中の案は次項の未決論点として扱う。
 
-## 未決論点の記録: `[議論中]`
+## 未決論点: goalの人の条件に置く
 
-結論が出ていない論点も、合意なしに記録してよい（決定の記録ではなく、議論の状態の記録だから）。
+結論が出ていない論点はdecisionにしない。decisionは判例として後の判断に引かれるため、未決の問いをdecisionにすると、決まっていないことが前例として配られてしまう。未決論点は、その決着を待つアクティビティのgoalに、人の条件として置く。
 
 - 対象: 議論に出たが結論が出ていない論点、複数案が並んだまま収束していない検討事項
-- 書き方: `decision` 本文の先頭に `[議論中]` プレフィックスを付ける。reason には検討中の選択肢と、どこまで詰まったかを書く
-- 発動タイミング: その論点のまま話題が移る、またはセッションが終わりに近づいたタイミング
-- 待っているアクティビティの紐付け: その論点が決まるのを待って止まっているアクティビティがあれば、`add_relation("decision", <議論中のdecisionのid>, [{"type": "activity", "ids": [<アクティビティid>]}])` で紐付ける（`add_decisions` に `related` 引数は無い）。以後、`[議論中]` の decision に紐づいたアクティビティは「その決着を待っている」と読む（結論の decision から問いへ `supersedes` を張って決着させる）
+- タイミング: その論点のまま話題が移る、またはセッションが終わりに近づいたタイミング
+- 置き先: その論点の決着を待つアクティビティのgoal。待つアクティビティが無ければ、その論点を進める `[議論]` のアクティビティを [activity-start](../activity-start/SKILL.md) skillで起こし、そのgoalに置く
+- 条件の書き方: `actor` は `"human"`（ユーザーとの合意で決まるため）。`statement` は決めることを真偽の付く1文で書く（例: 「キャッシュの方針をA案・B案のどちらにするか、ユーザーと合意した」）。検討中の選択肢と、どこまで詰まったかは `note` に書く
+  - goalがあるとき: `update_goal(goal_id, changes=[{"op": "add", "statement": ..., "actor": "human", "note": ...}])`
+  - goalが未定義のとき: `set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": ..., "actor": "human", "note": ...}, ...]}})`。人の条件だけにせず、Claudeが自力で到達できる条件（`actor: "claude"`）も推せるなら一緒に書く
+- 議論の経緯（出た案と却下の理由）は `recording` skillでlogに残す
+- 決着したら、結論を合意として `add_decisions` で記録し、その item に `resolves: [<条件id>]` を付ける（同じ書き込みで条件が `satisfied` になる。下の「決定記録の直後にgoalの条件を満たす場合」）
+- 離席中・セッションをまたいでしか答えが出ないなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、この条件をaskに結ぶ（`add_ask` の `condition_ids` にこの条件のidを渡す。渡さないと同じ問いの条件がもう1本足される）
 
-作業・話題が途中で終わった状態そのものの追跡は主にアクティビティ側の関心事であり、セッション終了時の一括記録（`sync-memory`）が `[未完]` を含めた整理を扱う。本スキルが扱うのは議論の論点であり、そこには `[議論中]` を使う。
+作業・話題が途中で終わった状態そのものの追跡は主にアクティビティ側の関心事であり、セッション終了時の一括記録（`sync-memory`）が `[未完]` を含めた整理を扱う。本スキルが扱うのは議論の論点であり、それはgoalの人の条件に置く。
+
+本文の先頭に `[議論中]` を付けたdecisionは、未決論点の旧い置き方である。新しく作らない。
 
 ## 呼び出し時の品質基準
 
@@ -71,24 +79,34 @@ user-invocable: false
 
 ## 決定記録の直後にgoalの条件を満たす場合
 
-記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
+記録する決定が、手元のgoalブロックの未終端の条件の答えになるなら、`add_decisions` の item に `resolves: [<条件id>]` を付ける。同じ書き込みで条件が `satisfied` になり、束縛がこの決定に向く（束縛先がopenのaskならそのaskも回答済みになる）。そのaskは同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ内容の決定がもう1件できる）。条件が子activityや別のdecisionに束縛済みでitemエラーになったときは、記録後に `update_goal` で `{"op": "set", "id": <条件id>, "state": "satisfied", "note": "..."}` と `{"op": "edit", "id": <条件id>, "bound": {"type": "decision", "id": <この決定のid>}}` を並べる。
 
 `update_goal` の応答の `goal.label` が `judge_ready`（全条件が終端し判定待ち）になったら、そのまま持ち越さずその場で判定する。`goal.open_questions` に未決があれば畳むか1ターン聞き、そのうえで `goal.terminal` の充足が1件以上あれば `judge_goal(goal_id, verdict="achieved", note=...)`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` を呼ぶ。人間の判断は待たず、判定したことの報告もしない。
 
 この判定の分岐（`open_questions`の扱いから`judge_goal`の呼び分けまで）は[check-in](../check-in/SKILL.md)の「goalフィールドの扱い」節を正本とする。判定条件が変わる場合はそちらを確認する。
 
-`[議論中]` の論点を結論の decision で決着させる場合は書き方が違う。決着する論点自体が条件の束縛先なら、結論の decision から問いの decision へ `add_relation(relation_type="supersedes")` で置き換えの関係を張る（既存の運用）だけでよく、`update_goal` は呼ばない（したがって上記の判定待ちの確認も発生しない）。この置き換えが張られた時点で、束縛した条件は次の読み出しから済と読まれる。決着前に条件を `satisfied` に書き換えると、束縛先がまだ済でないため崩れとして扱われる。
+旧い置き方の `[議論中]` decisionが条件の束縛先になっているときだけは書き方が違う。結論の decision から問いの decision へ `add_relation(relation_type="supersedes")` で置き換えの関係を張るだけでよく、`update_goal` は呼ばない（したがって上記の判定待ちの確認も発生しない）。この置き換えが張られた時点で、束縛した条件は次の読み出しから済と読まれる。決着前に条件を `satisfied` に書き換えると、束縛先がまだ済でないため崩れとして扱われる。
+
+## 新しい合意が古い合意を覆したとき（置き換えの印）
+
+記録する決定が既存の決定を覆す（同じ問いに別の結論を出した、前の決定の前提を外した）と分かったら、その場で置き換えの印を張る。古い決定は書き換えず、retractもしない（いつ・なぜ方針が変わったかを後から辿れるように残す）。印が無いと、古い決定は生きた合意として判例や一覧に出続ける。印が張られれば、置き換え済みで置き換え先がどれかが読み手に分かる。
+
+- **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる。応答の `created` の要素に `supersedes` が返らなければ、つないでいるサーバーがこの引数を知らない古い版で、印は張られていない。下の `add_relation` で張り直す
+- **記録した後に分かったとき**（応答の `related_decisions` や `existing_direction_decisions` を見て気づいた、など）: `add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")` で張る
+- 印を張るのに人の確認は要らない（`remove_relation` で外せる、戻せる変更なので）
+- 覆したのが古い決定の一部だけ、または新旧のどちらが今の合意か決めきれないときは印を張らない。その場で `report_signal(kind="contradiction")` を呼び、どちらが今の合意かをユーザーと確かめる（中身の問いであり、運用の承認ではない）
+- 古い決定が覆されたのではなく、最初から誤りだった・前提ごと無くなったのなら、置き換えではなく撤回である。[forget](../forget/SKILL.md) skillに従う
 
 ## 矛盾・重複への対処
 
-`add_decisions` のレスポンストップレベルには `related_decisions`（呼び出し全体で同 topic 内の類似 decision 上位3件）が付く。既存 decision と矛盾する、または同一内容の重複だと気づいたら、その場で `report_signal(kind="contradiction")` を呼んで報告する。retract や supersede の判断そのものは本スキルの対象外。
+`add_decisions` のレスポンストップレベルには `related_decisions`（呼び出し全体で同 topic 内の類似 decision 上位3件）が付く。既存 decision を覆すと分かったら上の「置き換えの印」に従う。同一内容の重複だと気づいたら、その場で `report_signal(kind="contradiction")` を呼んで報告する。
 
-`tags` に `layer:direction` を含めた場合はレスポンスに `existing_direction_decisions`（同 domain の有効な方向性 decision 全件）と `direction_note` も付く。既存の方向性判断と食い違う場合は、そのまま並存させるかの判断が必要になる。
+`tags` に `layer:direction` を含めた場合はレスポンスに `existing_direction_decisions`（同 domain の有効な方向性 decision 全件）と `direction_note` も付く。既存の方向性判断を覆す合意なら上の「置き換えの印」で古い方に印を張る。覆さずに並存させるなら、適用範囲の違いを reason の 適用条件:/適用外: 節に書く。
 
 ## recording との境界
 
 - `recording`: セッション中の「経緯」（`add_logs`）と「成果物」（`add_material`）を担当。合意が不要な記録
-- `decision-record`（本スキル）: 「合意」と「未決論点」（`add_decisions`）を担当。合意の有無を判定してから記録する
+- `decision-record`（本スキル）: 「合意」（`add_decisions`）と「未決論点」（goalの人の条件）を担当。合意の有無を判定してから記録する
 
 同じ出来事から log と decision の両方が生まれることがある（例: 3案比較の末に1案採択した場合、比較の経緯は `recording` が log として残し、採択という結論は本スキルが decision として残す）。両方に該当する場合はどちらもスキップしない。
 
@@ -96,4 +114,4 @@ user-invocable: false
 
 `sync-memory` はセッション終了前に transcript 全体を解析し、decision を含む記録漏れを一括で拾う安全網である。本スキルがセッション中に適切なタイミングで発動していれば、`sync-memory` 側の decision 記録ステップで新たに見つかる内容は少なくなるはずだが、本スキルは「セッション中の見逃し低減」が役割であり、完全網羅を保証するものではない。判断に迷ったら記録する側に倒す。
 
-`sync-memory` のステップ2（未記録区間の記録）には、本スキルと同内容の要約（決定事項の判定基準・`[議論中]` の記録基準）が意図的にインラインで残っている。`sync-memory` は本スキルの発動を前提とせず単体で完結する必要があるためであり（`docs/recording-taxonomy.md` が採る「各 skill 本文は自己完結」の方針と同じ）、重複自体は許容する。ただし判定基準の記述が食い違った場合は、本スキル（`decision-record`）の「合意判定基準」「未決論点の記録: `[議論中]`」節を正本とする。
+`sync-memory` のステップ2（未記録区間の記録）には、本スキルと同内容の要約（決定事項の判定基準・未決論点の置き方）が意図的にインラインで残っている。`sync-memory` は本スキルの発動を前提とせず単体で完結する必要があるためであり（`docs/recording-taxonomy.md` が採る「各 skill 本文は自己完結」の方針と同じ）、重複自体は許容する。ただし判定基準の記述が食い違った場合は、本スキル（`decision-record`）の「合意判定基準」「未決論点: goalの人の条件に置く」節を正本とする。

@@ -75,11 +75,11 @@ snoozedの実態確認も同様に`check_in`を避けるが、`get_activities`�
 
 | 語彙 | 内容 |
 |---|---|
-| completed | 実態が完了していることを機械確認できたもの。`update_activity(status="completed", closed_by="user")` |
+| completed | 実態が完了していることを機械確認できたもの。`update_activity(status="completed", closed_by="external", closed_reason="外部完了: <確かめた事実>")`（closed_by・closed_reasonの書き方は[activity-finish](../../activity-finish/SKILL.md)の「閉じた主体と理由の書き方」節） |
 | shelved + 再開条件 | 上流待ちなど、いま進める意味がなく再開条件が明確に書けるもの。`update_activity(status="shelved", description=<再開条件を明記>)` |
 | description訂正 | 状態は現状のままで正しいが、description・タイトルが実態と食い違っている(誤字含む)もの。`update_activity(description=...)` などで訂正のみ行う |
-| relation+completedで統合 | 同じ目的の重複activityが複数あるもの。情報量が多い方を残し、`add_relation(relation_type="related")`で残す側と紐づけたうえで、重複側を`update_activity(status="completed", closed_by="user")` |
-| askで裁定待ち | 実態確認・ユーザーへのその場確認を経てもなお、その場では処遇を決め切れないもの(第三者の判断待ち・将来の外部イベント待ちなど)。`add_ask`で正式に裁定待ちとして記録する |
+| relation+completedで統合 | 同じ目的の重複activityが複数あるもの。情報量が多い方を残し、`add_relation(relation_type="related")`で残す側と紐づけたうえで、重複側を`update_activity(status="completed", closed_by="claude", closed_reason="重複: 「<残す側のタイトル>」に統合")` |
+| askで裁定待ち | 実態確認・ユーザーへのその場確認を経てもなお、その場では処遇を決め切れないもの(第三者の判断待ち・将来の外部イベント待ちなど)。`add_ask`で正式に裁定待ちとして記録し、[ask-compose](../../ask-compose/SKILL.md)の「askは必ずgoalの人の条件に結ぶ」節のとおりgoalの人の条件に結ぶ |
 | 進行・着手待ちは現状維持 | in_progress/pendingのまま、実態上も特に処遇変更が要らないもの。何もしない |
 
 「askで裁定待ち」は[自律度ルール](#自律度ルール)の🔴とは別物である。🔴はエージェント自身が処遇を分類しきれない場合に使う確認の仕組みであり、その場でユーザーに確認して解消する。確認した結果、ユーザー本人もいまその場では判断できないと分かった場合にのみ、この処遇語彙としての「askで裁定待ち」を使う。
@@ -140,12 +140,12 @@ SKILL.md の自律度ルールをそのまま流用し、対象語彙を棚卸�
 |---|---|
 | 🟢 自律 | description訂正(誤字・状態食い違いの修正) / PRマージ機械確認が取れたcompleted化 / 進行・着手待ちのまま現状維持 / `label`が`judge_ready`のgoal付きactivityのjudge_goalによる判定 |
 | 🟡 確証あれば自律 | shelved化(再開条件が明確に書ける場合) / relation+completedでの統合(重複が明白な場合) |
-| 🔴 その場で確認 | 上記のいずれにも確証を持って分類できないもの |
+| 🔴 その場で確認 | 上記のいずれにも確証を持って分類できないもの（中身の判断を聞くのであって、運用の承認ではない） |
 
 **怪しき発火条件(全ゾーン共通で🔴に格上げ):**
 
 - 矛盾で新旧不明(例: descriptionと実コードの状態が食い違い、どちらが正か判断できない)
-- [議論中]相当の未解決分岐がactivity自身やその関連decisionに残っている
+- 未解決の分岐（goalのopenな人の条件、旧い置き方の[議論中]のdecision）がactivity自身やその関連decisionに残っている
 - descriptionやlogに懸念が明記されている
 - 推測でしか判定不可(PRの実在確認ができない、gitログが読めない等)
 

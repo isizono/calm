@@ -16,6 +16,7 @@ last-synced-migration: 0098
 
 - 一次情報は `migrations/` 配下の yoyo マイグレーションファイル全体である
 - 表面化していない（コード読み込みでも確認できない）事項は「未確認」と明記する
+- 呼び出した本人の指定なしにサーバー・hook・保守スクリプトが行を書き換える箇所（自動の状態変更）は、`docs/architecture/invariants.md` の「自動で状態が変わるもの」に一覧がある。そうした書き込みを足す・変えるときは、そちらの表も直す
 - 既知の課題は5次元統合レポートの T1（エンティティモデル & データアーキ）の指摘事実を §8 にまとめる。解消済みの項目は削除せず、取り消し線 + 解消日で残す（詳細は `docs/spec/doc-sync-convention.md` §6）
 
 凡例:
@@ -337,6 +338,8 @@ decision 間の有向関係。`kind`列で意味論を2つに分ける。`replac
 
 `decision_supersedes`の`kind='destabilizes'`エッジ1本ごとの解消記録。エッジ自体は解消後も`decision_supersedes`から削除しない（履歴保存）。
 
+`resolution='revised'`で解消すると、同じトランザクションで`revised_to_decision_id`が`target_id`を置き換える`decision_supersedes`の`kind='replaces'`の行を張る（既にあれば何もしない）。この行が「改訂の解消でサーバーが張った置き換え」であることは、`decision_supersedes`側には残らず、この解消記録（`target_id`・`revised_to_decision_id`の組）が主体の記録になる。`remove_relation(relation_type="supersedes")`で辺を外しても解消記録は残る。
+
 関連 migration: 0063
 
 カラム一覧・インデックス: `db-schema-tables.md` の `decision_destabilization_resolutions` 節参照。
@@ -593,7 +596,7 @@ goalの終わりを判定する材料の1行。真偽が付く文、担い手（
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
 - `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
 - 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）
-- `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
+- `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。judge_goalが判定時に残りのopenの条件をwaivedにするときも、状態を変えた確認として判定の時刻と判定者（session→claude、human→human）を書く。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
 

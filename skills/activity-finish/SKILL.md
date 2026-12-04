@@ -20,9 +20,11 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 2. **終了条件（goal）の確認**: 手元に今のgoalブロックが無ければ `get_goal(activity_id=...)` で読み直し、`label` を見る（`get_goal`は`check_in`と違いactivityのstatusを変えない読み取り専用なので、statusを書き換えずに確認できる）。以下の `goal_id` は`get_goal`応答の `goal_id_raw` を指す
 3. **止めているaskの処理**: このactivityを止めている未決着のask（未回答、または回答済みで未triage）を取得する。`get_asks(blocking_activity_id=...)`（未回答）と `get_asks(blocking_activity_id=..., triage_pending_only=true)`（回答済み未triage）で読む。`update_activity(status="completed")` の応答に `pending_asks` が付いたときも同じ一覧である（付いていたら、完了後でも次の判断を行う。完了自体は止められない）。0件なら次へ進む。1件以上あれば、askを1件ずつ次のとおり判断する
    - **続きの残タスクがあるなら、そこへ付け替える（原則）**: 残タスクがすでに別のactivityとして存在するならそのactivityへ、無ければ [activity-start](../activity-start/SKILL.md) skillで先に起こしてから、`update_activity(activity_id, move_asks_to=<新activityのid>, move_ask_ids=[<askのid>])` で付け替える。完了と同じ呼び出しに `move_asks_to` を含めてもよい（`move_ask_ids` を省くと未決着askを全件付け替える）
-   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録してから片付ける。未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage")`（決定事項にした内容は `verdict="promote"`、そうでなければ `verdict="dismiss"`）
+   - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録し、itemに `resolves: [<そのaskに結んだ条件のid>]` を付けてから片付ける。askは同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ決定がもう1件できる）。askに結んだ条件が無い古いaskは、未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
    - **残タスクが無く、そのaskがまだ必要なら**: それを待つactivityをその場で起こして（[activity-start](../activity-start/SKILL.md)）付け替える
    - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
+
+   askを閉じると、そのaskに結んだgoalの人の条件も同じ書き込みで閉じる（triageは `satisfied`、withdrawは `add_ask` が足した条件を `waived`。`condition_ids` で結んだ既存の条件は束縛だけが外れてopenに残るので、まだ待つのか `update_goal` で決める）。条件を手で閉じ直さない
 
    付け替え・取り下げをせずに完了させると、askは完了済みのactivityにぶら下がったまま、後から作業を引き継ぐ者に届かない
 4. `label` に応じて完了させる
@@ -31,7 +33,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - `active`（openの条件が残る）: 1ターンだけ確認し、ユーザーの選択に応じて次のいずれかにする
      - 残りの条件を理由付きでwaivedにしてから達成扱いにする: `update_goal(goal_id, changes=[{"op":"set","id":<条件id>,"state":"waived","note":理由}, ...])` → `judge_goal(goal_id, verdict="achieved", judged_by="human")`（waivedにするとsatisfiedが0件になる場合はこの選択肢を示さない。全条件のidが要るときは `get_goal(activity_id=...)` で確認する）
      - `judge_goal(goal_id, verdict="failed", note=理由, judged_by="human")` で閉じる
-     - 同じgoalに未完了の兄弟activityが残るなら、このactivityだけ `update_activity(status="completed", closed_by="user")`（goalは未判定のまま残る）
+     - 同じgoalに未完了の兄弟activityが残るなら、このactivityだけ `update_activity(status="completed", closed_by="user", closed_reason=...)`（goalは未判定のまま残る）
    - `judge_ready`（判定待ち）: 手元のgoalブロック（またはget_goalの応答）の`open_questions`に未決があれば畳むか1ターン聞く。そのうえで条件のうちsatisfiedが1件以上あれば `judge_goal(goal_id, verdict="achieved")`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` か条件を足す。`judged_by` は、goalに紐づく未完了activityがこの1件だけなら `"human"`（/afの起動自体をgoal全体の完了明言とみなす）、他にも未完了activityがあれば `"session"`
    - `closed`（判定済み）: `update_activity(status="completed")` だけを呼ぶ。`closed_by` は渡さない（サーバーが `closed_by="goal_judge"` を自動で書く）
 5. **完了記録の追記**: `description` の末尾に完了記録を追記する。日付に加えて、会話から自明な範囲で「何がどうなって終わったか」を一行添える（例: `\n\n## 完了\nYYYY-MM-DD ○○を実装しPRを作成して完了`）。自明でない場合はユーザーへの質問はせず日付のみ記載する
@@ -39,8 +41,23 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - `judge_goal` で閉じた場合は、閉じた後に `status` を渡さない `update_activity(activity_id, description=...)` で追記する（既に `completed` のactivityへ再度 `status="completed"` を渡しても、サーバー側のガードにより閉じ方の記録は書き換わらない仕様のため、statusは省略すれば足りる）
    - ログは残さない（軽量にサクッと終わらせる）
 6. 完了したことをユーザーに一言伝える。goalを判定した場合は判定したこと（達成／未達）も一言添える
-   - 閉じたアクティビティが `[議論]` または `[設計]` で、次フェーズ（`[設計]` / `[作業]`）が自然に続く内容の場合、「次のactivityを作るか」を一言だけ提案する（勝手に作成はしない）
-   - 承認された場合、`add_activity` を直接呼ばず [activity-start](../activity-start/SKILL.md) skillに委譲する（重複チェック・related候補特定・`IMPLEMENT_WORKFLOW_GUARD`先回りをスキップしないため）
+   - 閉じたアクティビティが `[議論]` または `[設計]` で、次フェーズ（`[設計]` / `[作業]`）に進むことが会話で決まっている、または会話から明らかな場合は、次のactivityを作り、作ったことをタイトルで一言伝える（聞かない。要らなければ閉じればよい）。次に進むかが会話から読み取れないときは作らない
+   - 作るときは `add_activity` を直接呼ばず [activity-start](../activity-start/SKILL.md) skillに委譲する（重複チェック・related候補特定・`IMPLEMENT_WORKFLOW_GUARD`先回りをスキップしないため）
+
+## 閉じた主体（closed_by）と理由（closed_reason）の書き方
+
+`update_activity(status="completed")` で閉じるときの `closed_by` と `closed_reason` は、どのskillから閉じるときも本節に従う（sync-memory・recompose-contextの全体モードなどもここを参照する）。
+
+| 誰の意思で閉じたか | closed_by | closed_reason |
+|---|---|---|
+| ユーザーが終わりを言った（/af、「完了」「クローズして」など） | `"user"` | 何をもって終わったかを1文で |
+| AIが自分の判断で閉じた（重複の統合、前提が変わって不要、後続フェーズへ移った、放置で不要と判断、など） | `"claude"` | 「<根拠の種類>: <見たもの>」の1文。例: `重複: 「〈残した方のタイトル〉」に統合`、`不要化: 前提だった〈何〉が無くなった`、`フェーズ移行: 後続の「〈タイトル〉」が着手済み` |
+| 外で完了したことを、AIが実際の手段（`gh pr view` など）で確かめた | `"external"` | 「外部完了: <確かめた事実>」の1文。例: `外部完了: PRがマージ済み（gh pr viewで確認）` |
+
+- 推測で閉じるときは、根拠が外の出来事らしくても `"external"` にしない。`"claude"` にし、closed_reasonに推測であることを書く（例: `推測: 前回あと一歩で、その後の言及が無い`）
+- 理由はclosed_reasonに書き、descriptionの先頭には書かない（descriptionの完了記録は手順5のとおり別に残してよい）
+- closed_reasonの中で他の記録を指すときは、内部の番号ではなくタイトルで書く
+- `"auto"` はサーバーの自動クローズ専用で、`update_activity` からは渡せない。goalの判定で閉じたもの（`"goal_judge"`）はサーバーが書くので渡さない
 
 ## 中断する
 
@@ -64,18 +81,17 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - 中断→再開→再中断を繰り返すと中断メモが積み重なり、descriptionが肥大化する（`update_activity`はdescription変更のたびにembeddingを再生成する）。過去の中断メモが複数溜まってきたら、直近以外を要約・削減することを検討する
 
 2. **ブロッカーが人間の判断の場合の紐づけ**
-   - 手順1で書いたブロッカーが人間の判断待ちなら、`get_goal(activity_id=...)`で対象アクティビティの終了条件を確認する（goalが未定義・不要印なら何もしない）
-   - 対応する条件があれば、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、`update_goal(goal_id, changes=[{"op": "edit", "id": <条件id>, "actor": "human", "bound": {"type": "ask", "id": <ask_id>}}])`で束縛する。対応する条件がまだ無ければ`{"op": "add", "statement": ..., "actor": "human", "bound": {"type": "ask", "id": <ask_id>}}`で新規に足す
+   - 手順1で書いたブロッカーが人間の判断待ちなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、同skillの「askは必ずgoalの人の条件に結ぶ」節のとおり対象アクティビティのgoalの人の条件に結ぶ（結び付けは `add_ask` が行う。既にある人の条件で待つならその条件を指定し、goalが無ければ作る。不要印のアクティビティは同節の扱いに従う）
    - openの条件がそのまま再開条件になるため、これ以外に再開条件を別立てで書く必要はない
 
 3. **statusの変更**
    - 近く（同じ日〜数日以内）に再開する見込み: `status="pending"`に戻す
    - 明確な再開時期が読めずしばらく寝かせる: `status="snoozed"`にする。snoozedは既定3日（環境変数で変更可）経過後、次に`get_activities`が呼ばれたタイミングで`pending`へ復活する（バックグラウンドタイマーではなく呼び出し時にまとめて反映されるため、`get_activities`が呼ばれるまでは3日経過後も`snoozed`のままになりうる）
    - 期限を決めず長期棚上げする: `status="shelved"`にする。shelvedは自動復活せず、明示的にstatusを変更するまで`active`一覧に出てこない
-   - 判断に迷う場合はユーザーに選んでもらう
+   - 判断に迷う場合は`snoozed`にする（期限が来れば自動でpendingに戻るので、寝かせすぎにならない）。どれにしたかは手順4で伝える
    - 手順1の`description`更新とこのstatus変更は、`update_activity`の同一呼び出しにまとめて渡す（snoozed状態のアクティビティはstatusを指定せず他フィールドのみ更新すると自動的に`pending`へ復活するため、呼び出しを分けると意図しないstatus遷移が起きうる）
 
-4. 中断したことと、再開は`check-in`から行える旨を一言伝える
+4. 中断したこと（どのstatusにしたか）と、再開は`check-in`から行える旨を一言伝える
 
 中断ではgoalに触れない（手順2のask束縛を除く）。ログも残さない。
 

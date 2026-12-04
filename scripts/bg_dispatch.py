@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""claude --bg向けの依頼文を生成する。
+"""orchが子セッション（claude --bgの単発か、tmuxのペイン）へ渡す依頼文を生成する。
 
 宛先activity・goal・作業ツリー・完了条件・やらないこと・報告先・sync-memoryの
-範囲を埋めた依頼文をstdoutへ出す。標準ライブラリのみに依存する(DB接続はしない。
+範囲を埋めた依頼文をstdoutへ出す。依頼文は、最後の報告をしたら次の指示を
+待たずに終えるよう指示する(bgは単発で、報告したら終わる。続きは新しい子として
+振り直す。ペインの子は対話セッションとして残るので、続きはそのまま頼める)。
+ペインで起こすときは、この出力をファイルに書いてscripts/spawn_pane.pyへ渡す。標準ライブラリのみに依存する(DB接続はしない。
 条件の詳細はgoal.next/get_goalに委ねる設計のため、activity_id/titleと
 goal handle(あれば)だけ分かれば依頼文は組み立てられる)。
 
@@ -21,7 +24,7 @@ heartbeatが付いてしまい、止まっているかどうかの判定が壊�
 ## 親goalへの結びつけゲートと報告先
 
 --parent-goal-handleと--parent-condition-idは必須の引数で、上記3段目で
-orchが作った束縛条件をこの依頼文の受け手に伝える。依頼文には、受けたbgが
+orchが作った束縛条件をこの依頼文の受け手に伝える。依頼文には、受けた子セッションが
 着手時に親goalをget_goalで読み、指定した条件のboundが自分のアクティビティを
 指しているかを確かめ、外れていたら作業を始めずに親goalのactivitiesの1件目に
 あるアクティビティ(orchアクティビティ)へ返す検査が入る。ラッパー自身はDBに
@@ -42,7 +45,7 @@ orchが作った束縛条件をこの依頼文の受け手に伝える。依頼�
 環境変数CALM_PENDING_DIRを見る。どちらも無ければ、退避先を決めずworktree内に
 残す指示になる)。
 
-依頼文の書き方・起動形・生死の見分け方など、bgを振るorchの手順はcalm:orch
+依頼文の書き方・起動形・生死の見分け方など、子を振るorchの手順はcalm:orch
 skillに置く。ここでは依頼文の生成だけを扱う。
 """
 from __future__ import annotations
@@ -56,10 +59,8 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from hooks.delegate_marker import write_delegate_marker  # noqa: E402
-
-# 「完了したら」節の担い手の生死の規則は、skills/orch/SKILL.mdの窓口の生死の規則と揃える（bgはorch skillを読まずに動くため再掲している）
-_TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の実装担当のbgセッションです。
+# 「完了したら」節の担い手の引き方は、skills/orch/SKILL.mdの窓口の生死の規則と揃える（子セッションはorch skillを読まずに動くため再掲している）
+_TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の実装担当の子セッションです。
 指示を出したのはこのアクティビティを束ねるorchです。報告は常にそのorchアクティビティへadd_logsで書いてください(具体的な宛先は下のステップ3・4で確認します)。
 
 ## 作業場所
@@ -84,7 +85,7 @@ _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の
 
 ## 兄弟との連携
 兄弟とは、3で読んだ親goalのconditionsのうち、boundが自分以外のアクティビティを指す条件のアクティビティ(完了済みは除く)。一覧は着手時に作らず、下の事実を見つけたときに引く。
-- 兄弟の宛先: get_sessionsでそのactivity_idの行を探し、`claude agents --json`でその行のcli_session_idと一致するsessionIdでpidがある行を探す。あれば、その行の今のnameが宛先。行が無い・死んでいるときは空席として扱う
+- 兄弟の宛先: get_sessionsでそのactivity_idの行を探す。あれば、その行の今のnameが宛先。行が無いときは空席として扱う
 - 兄弟の担当に関わる事実(共有ファイル・マイグレーション番号・mainの破損・前提の変化)を見つけたら、報告先へのadd_logsに加えて、その兄弟へもSendMessageで事実を知らせる。空席・送れないときは省く
 - 兄弟へ送るのは上の事実の周知だけ。作業の依頼・質問・進捗の共有は送らない
 
@@ -92,15 +93,15 @@ _TEMPLATE = """あなたはCALMのアクティビティ「{activity_title}」の
 - マージ、--delete-branchの使用{dont_block}
 
 ## 記録
-- 経緯はadd_logsで記録する。完了の合図(update_goalのsatisfiedかSendMessage)があるのに
-  check_in以降にadd_logsが無いと、Stop hookが1回blockする(この依頼文の宛先activityにcheck-inしたセッションだけが対象)
+- 経緯はその場でadd_logsで記録する。完了の合図(update_goalのsatisfiedかSendMessage)があるのに
+  check_in以降にadd_logsが無いと、Stop hookが1回止める(どのセッションにも同じ規則)
 - CALMに書き込めない内容は{pending_line}
 - 最後の報告の前に `{sync_memory_scope}` でsync-memoryを実行する
 
 ## 完了したら
 3・4で控えた親のorchアクティビティへadd_logsで報告を書く。書く内容は、PR番号・CIの状態・自分で判断したこと・残っていること。
-そのあとget_by_idsでそのアクティビティの説明の担い手欄(sessionId)を読み、`claude agents --json`でそのsessionIdが一致しpidがある行を探す（名前は照合に使わない。複数あればstartedAtが最も新しい行）。あれば、その行の今のnameへSendMessageで「orchのログに報告を書いた」と要旨を知らせる。空席・死んでいる・送れないときは知らせを省く。
-報告のあとは次の指示を待ち、自分から終わらない。
+そのあとget_sessionsで、そのorchアクティビティのactivity_idを持つ行を探す（担い手欄の名前は照合に使わない。複数あれば先頭の行）。あれば、その行の今のnameへSendMessageで「orchのログに報告を書いた」と要旨を知らせる。行が無い・送れないときは知らせを省く。
+報告したら、次の指示を待たずにこのターンで終える。続きが要るときはorchが改めて頼む。
 """
 
 
@@ -206,9 +207,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    # 依頼文を出す宛先activityを委譲先として記録する(Stop hookの記録義務block用)。
-    # 依頼文の生成そのものはbuild_requestに閉じ、ファイルを書くのはCLI実行時だけ。
-    write_delegate_marker(args.activity_id)
     print(build_request(
         activity_id=args.activity_id,
         activity_title=args.activity_title,

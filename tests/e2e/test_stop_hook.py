@@ -539,20 +539,13 @@ class TestCheckedInAt:
         assert state_file.read_text().strip() == saved
 
 
-def _mark_delegate(env_setup, activity_id: int = 42) -> None:
-    """bg_dispatch.pyが立てる委譲先の目印を置く。"""
-    d = Path(env_setup["state_dir"]) / "delegate"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / str(activity_id)).write_text("1")
-
-
 class TestRecordingObligationBlock:
-    """完了の合図(update_goalのsatisfiedかSendMessage)があるのに、check_in以降に
-    add_logsが無いとき、1セッション1回だけblockする(記録義務block)。
+    """終わり際のチェックインの(b): 完了の合図(update_goalのsatisfiedかSendMessage)が
+    あるのに、check_in以降にadd_logsが無いとき、1セッション1回だけblockする。
+    委任先かどうか・記録役が付いているかどうかで分けない。
     """
 
     def test_send_message_without_logs_since_checkin_blocks(self, env_setup):
-        _mark_delegate(env_setup)
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -575,7 +568,6 @@ class TestRecordingObligationBlock:
         assert "add_logs" in result["reason"]
 
     def test_update_goal_satisfied_without_logs_since_checkin_blocks(self, env_setup):
-        _mark_delegate(env_setup)
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -596,9 +588,9 @@ class TestRecordingObligationBlock:
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
         assert result["decision"] == "block"
 
-    def test_non_delegate_session_gets_notice_not_block(self, env_setup):
-        """目印の無い窓口セッションは、同じ条件でもblockせず次のプロンプトで
-        注意表示(nudgeイベント)が出る"""
+    def test_dialog_session_is_blocked_like_any_other(self, env_setup):
+        """bgの依頼文で立てたセッションでなくても(人と話している窓口でも)、
+        同じ条件なら同じようにblockする。注意の注入には逃がさない。"""
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -614,13 +606,14 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-        nudges = [e for e in _read_events(env_setup["state_dir"], "test-session") if e["e"] == "nudge" and e["type"] == "record_before_finish"]
-        assert [e["turn"] for e in nudges] == [2]
+        assert result["decision"] == "block"
+        assert "add_logs" in result["reason"]
 
-    def test_marker_for_other_activity_does_not_block(self, env_setup):
-        """目印は別activityのものなら、check-in中のactivityには効かない"""
-        _mark_delegate(env_setup, activity_id=7)
+    def test_fires_even_after_checkin_block_was_used(self, env_setup):
+        """入口のcheck-in強制blockを一度使ったセッションでも、終わり際の記録の
+        抜けは別に1回止める(2つの理由はそれぞれ1回ずつ)。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "checkin_block_fired_test-session").write_text("1")
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -636,7 +629,8 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
+        assert result["decision"] == "block"
+        assert "add_logs" in result["reason"]
 
     def test_completion_signal_with_logs_since_checkin_approves(self, env_setup):
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
@@ -682,7 +676,6 @@ class TestRecordingObligationBlock:
         """記録義務blockは1セッションにつき1回だけ。block_count(2回連続block
         しないための短期カウンタ)がリセットされた後の次のターンでも、既に
         発火済みなら再度blockしない(専用の永続フラグで担保している)。"""
-        _mark_delegate(env_setup)
         state_dir = Path(env_setup["state_dir"])
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
@@ -713,9 +706,8 @@ class TestRecordingObligationBlock:
         second = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
         assert second == {}
 
-    def test_recorder_attached_session_not_blocked(self, env_setup, monkeypatch):
-        """記録役の目印ファイルがあるセッションは、記録の責務が記録役に移っている
-        ため、完了の合図とadd_logs不在が揃っても記録義務blockの対象外になる"""
+    def test_recorder_attached_session_is_still_blocked(self, env_setup, monkeypatch):
+        """記録役が付いていても、記録は本人が書くのが本筋なので同じようにblockする"""
         state_dir = env_setup["state_dir"]
         monkeypatch.setattr(HookState, "BASE_DIR", Path(state_dir))
         write_marker("test-session", os.getpid())
@@ -735,7 +727,7 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
+        assert result["decision"] == "block"
 
     def test_recheckin_after_add_logs_does_not_reset_window(self, env_setup):
         """add_logsの後にgoal.nextを読み直すため同じactivityへcheck_inし直しても、
@@ -941,13 +933,11 @@ class TestNudge:
         assert len(follow_up_nudges) == 0
 
 
-class TestRecorderMarkerSuppressesNudges:
-    """記録役の目印ファイルがあるセッションではrecord_missing nudgeを抑制する。
+class TestRecorderDoesNotSuppressNudges:
+    """記録役が付いていても、本人への記録の催促は止めない(実配線の確認)。
 
-    follow_up_after_decision/logs_sparseの抑制も同一ガード（hooks/stop_hook.py::
-    _handle_nudges冒頭のearly return）で行われるため、種類ごとの生成ロジックは
-    tests/unit/test_stop_hook_recorder_gate.pyで直接検証済み。ここではHOOK_STATE_DIR
-    経由の実配線（目印ファイルの実配置・実psコマンドでの生死判定）を確認する。
+    記録は話している本人がその場で書くのが本筋で、記録役は長い作業の
+    引き継ぎの補助に限るため。
     """
 
     def _write_marker(
@@ -982,8 +972,8 @@ class TestRecorderMarkerSuppressesNudges:
         )
         return transcript
 
-    def test_record_nudge_suppressed_when_recorder_pid_alive(self, env_setup, monkeypatch):
-        """目印ファイルのpidが生存(このテストプロセス自身)+起動時刻一致 → nudgeが出ない"""
+    def test_record_nudge_generated_while_recorder_is_alive(self, env_setup, monkeypatch):
+        """目印ファイルのpidが生存(このテストプロセス自身) → それでもnudgeが出る"""
         state_dir = env_setup["state_dir"]
         self._write_marker(state_dir, "test-session", pid=os.getpid(), monkeypatch=monkeypatch)
         transcript = self._seed_no_recording_for_4_turns(env_setup)
@@ -993,35 +983,7 @@ class TestRecorderMarkerSuppressesNudges:
 
         events = _read_events(state_dir, "test-session")
         record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert record_nudges == []
-
-    def test_record_nudge_generated_when_marker_pid_dead(self, env_setup, monkeypatch):
-        """目印ファイルはあるがpidが死んでいる → 通常どおりnudgeが出る(フェイルセーフ)"""
-        state_dir = env_setup["state_dir"]
-        self._write_marker(state_dir, "test-session", pid=999999999, monkeypatch=monkeypatch)
-        transcript = self._seed_no_recording_for_4_turns(env_setup)
-
-        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-
-        events = _read_events(state_dir, "test-session")
-        record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert len(record_nudges) >= 1
-
-    def test_record_nudge_generated_when_marker_json_is_broken(self, env_setup):
-        """目印ファイルが壊れたJSON → 通常どおりnudgeが出る(フェイルセーフ)"""
-        state_dir = env_setup["state_dir"]
-        marker_dir = Path(state_dir) / "recorder"
-        marker_dir.mkdir(parents=True, exist_ok=True)
-        (marker_dir / "test-session.json").write_text("{not valid json")
-        transcript = self._seed_no_recording_for_4_turns(env_setup)
-
-        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-
-        events = _read_events(state_dir, "test-session")
-        record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert len(record_nudges) >= 1
+        assert [e["turn"] for e in record_nudges] == [4]
 
     def test_checkin_block_unaffected_by_recorder_marker(self, env_setup, monkeypatch):
         """記録役の目印ファイルがあってもcheck-in強制block(a)は普段どおり発火する"""
