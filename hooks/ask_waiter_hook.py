@@ -29,6 +29,8 @@ import time
 import uuid
 from pathlib import Path
 
+import filelock
+
 _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
@@ -42,6 +44,7 @@ from src.infra.lock_file import is_process_alive
 WAIT_LIMIT_SECONDS = 86400 - 300
 PICKUP_DAYS = 7
 START_GRACE_SECONDS = 3
+START_RETRIES = 5
 
 _TEMPLATE = (
     "CALM: この作業を止めていたask {ids} に回答がありました。"
@@ -74,7 +77,9 @@ def _activity_status(db_path: str, activity_id: int) -> str | None:
         conn.close()
 
 
-def _blocking_asks(db_path: str, activity_id: int, since: float) -> list[tuple] | None:
+def _blocking_asks(
+    db_path: str, activity_id: int, since: float, pickup_from: float
+) -> list[tuple] | None:
     """(id, status, fresh) のリスト。開いているもの、直近に回答されたもの、振り分け済みの
     もの。通知希望のものだけ。freshは待ち始め（since）より後に回答されたか。"""
     conn = _connect(db_path)
@@ -89,11 +94,13 @@ def _blocking_asks(db_path: str, activity_id: int, since: float) -> list[tuple] 
             JOIN ask_blocks b ON b.ask_id = a.id
             WHERE b.activity_id = ? AND a.notify_wanted = 1
               AND (a.status = 'open'
-                   OR (a.status = 'answered' AND a.answered_at >= datetime('now', '-{PICKUP_DAYS} days'))
+                   OR (a.status = 'answered'
+                       AND a.answered_at >= datetime('now', '-{PICKUP_DAYS} days')
+                       AND a.answered_at >= datetime(?, 'unixepoch'))
                    OR a.status IN ('promoted', 'dismissed'))
             ORDER BY a.id
             """,
-            (int(since), activity_id),
+            (int(since), activity_id, int(pickup_from)),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -133,6 +140,14 @@ def _candidates(rows: list[tuple], seen_open: set[int], done: set[int]) -> list[
     return out
 
 
+def _register(activity_id: int, session_id: str, gen: str, stopped_at: float) -> None:
+    """名簿に載る。ロックが取れなくても待機は続ける（次の周の生存の印で載り直す）。"""
+    try:
+        ask_wake.register_waiter(activity_id, session_id, gen, stopped_at)
+    except filelock.Timeout:
+        pass
+
+
 def wait_for_answers(
     session_id: str, activity_id: int, gen: str, db_path: str, *, sleep, now
 ) -> int:
@@ -143,7 +158,8 @@ def wait_for_answers(
     seen_open: set[int] = set()
     # 回答・振り分けを見た周。1周おいてから判定する
     resolved_seen: set[int] = set()
-    ask_wake.register_waiter(activity_id, session_id, gen, start)
+    pickup_from = ask_wake.pickup_since(start)
+    _register(activity_id, session_id, gen, start)
     try:
         while True:
             if state.get_ask_waiter_gen() != gen:
@@ -152,18 +168,24 @@ def wait_for_answers(
                 return 0
             t = now()
             current = state.get_checked_in_activity()
-            if current is not None and current != activity_id:
-                # 同じStopでcheck_in先が書き換わった（またはこのターンで別の作業へ移った）
-                if _activity_status(db_path, current) in (None, "completed"):
-                    return 0
+            # 同じStopでcheck_in先が書き換わった（またはこのターンで別の作業へ移った）。
+            # 移った先の状態が読めない周（DBのロック等）は、移らずに次の周で読み直す
+            moved_status = (
+                _activity_status(db_path, current)
+                if current is not None and current != activity_id
+                else None
+            )
+            if moved_status == "completed":
+                return 0
+            if current is not None and moved_status is not None:
                 ask_wake.unregister_waiter(activity_id, session_id, gen)
                 activity_id = current
-                ask_wake.register_waiter(activity_id, session_id, gen, stopped_at)
+                _register(activity_id, session_id, gen, stopped_at)
                 seen_open.clear()
                 resolved_seen.clear()
             if not ask_wake.beat(activity_id, session_id, gen, t, stopped_at):
                 return 0
-            rows = _blocking_asks(db_path, activity_id, start)
+            rows = _blocking_asks(db_path, activity_id, start, pickup_from)
             if rows is not None:
                 seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
                 woke = []
@@ -212,14 +234,17 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             return 0
 
         activity_id = state.get_checked_in_activity()
-        if activity_id is None:
-            # 同じStopで別のhook（stop_hook）がcheck_in先を書くことがあるので、少しおいて読み直す
+        # 同じStopで別のhook（stop_hook）がcheck_in先を書くことがある（大きなtranscriptでは
+        # 数秒かかる）ので、少しずつおいて読み直す
+        for _ in range(START_RETRIES):
+            if activity_id is not None:
+                break
             sleep(START_GRACE_SECONDS)
             if state.get_ask_waiter_gen() != gen:
                 return 0
             activity_id = state.get_checked_in_activity()
-            if activity_id is None:
-                return 0
+        if activity_id is None:
+            return 0
         from src.db import get_db_path
 
         db_path = str(get_db_path())

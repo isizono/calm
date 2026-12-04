@@ -437,6 +437,7 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
 
     # 2. 回答を待つ（世代が変わっても待つ。人が戻ればon_user_returnedが取り下げる）
     resolved_seen = False
+    yielding_since: float | None = None
     while True:
         if claude_pid is not None and not is_process_alive(claude_pid):
             return 0
@@ -446,11 +447,16 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
                 # 自分でresolve_askしたなら、少しの間に知らせ済みになるので待ってから見る
                 resolved_seen = True
                 sleep(ask_wake.SELF_ACTION_GRACE_SECONDS)
+                if claude_pid is not None and not is_process_alive(claude_pid):
+                    return 0
             if ask_id in state.get_delivered_ask_ids():
                 return 0  # 次の発話の一覧で先に知らせた（自分で処理した分も含む）
             # 同じ作業で後からターンを終えた窓の待機が生きていれば、そちらが起きる。
             # 譲った間も、引き取られるかその待機が居なくなるまで見守る
-            verdict = ask_wake.decide_for_asker(ask_id, _ask_blocks(ask_id), session_id, now())
+            t = now()
+            verdict = ask_wake.decide_for_asker(ask_id, _ask_blocks(ask_id), session_id, t, yielding_since)
+            if verdict == "wait" and yielding_since is None:
+                yielding_since = t
             if verdict == "skip":
                 return 0
             if verdict == "wake":

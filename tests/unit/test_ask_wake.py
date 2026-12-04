@@ -63,6 +63,13 @@ class TestDecide:
         ask_wake.beat(1, A, "ga", later, 100.0)
         assert ask_wake.decide_for_waiter(9, [1], A, "ga", later) == "wake"
 
+    def test_asker_stops_yielding_after_limit(self):
+        ask_wake.register_waiter(1, B, "gb", 100.0)
+        assert ask_wake.decide_for_asker(9, [1], A, 110.0, 100.0) == "wait"
+        ask_wake.beat(1, B, "gb", 100.0 + ask_wake.YIELD_LIMIT_SECONDS, 100.0)
+        # 譲り先はまだ生きているが、引き取らないまま上限を過ぎた
+        assert ask_wake.decide_for_asker(9, [1], A, 100.0 + ask_wake.YIELD_LIMIT_SECONDS, 100.0) == "wake"
+
     def test_asker_wakes_when_nobody_waits(self):
         assert ask_wake.decide_for_asker(9, [1], A, 100.0) == "wake"
         assert ask_wake.decide_for_asker(9, [1], B, 100.0) == "skip"
@@ -177,11 +184,26 @@ class TestWaiterHook:
     def test_picks_up_answered_ask_nobody_claimed(self):
         act = _activity()
         ask_id = _ask(act)
+        ask_wake.pickup_since(0.0)  # この仕組みは前から入っている
         ask_service.answer_ask(ask_id, "それで")  # 質問した窓は閉じていた
         HookState(B).set_checked_in_activity(act)
         sleep, now = _clock()
         code, stderr = _run_waiter(B, sleep=sleep, now=now)
         assert code == 2 and f"#{ask_id}" in stderr
+
+    def test_answers_before_the_mechanism_existed_are_not_picked_up(self):
+        import os
+
+        act = _activity()
+        ask_id = _ask(act)
+        ask_service.answer_ask(ask_id, "それで")
+        marker = ask_wake._dir("ask_claims").parent / f"since_{ask_wake._db_key()}"
+        marker.touch()
+        later = marker.stat().st_mtime + 3600
+        os.utime(marker, (later, later))
+        HookState(B).set_checked_in_activity(act)
+        sleep, now = _clock(None, None, lambda: HookState(B).set_ask_waiter_gen("newer"))
+        assert _run_waiter(B, sleep=sleep, now=now) == (0, "")
 
     def test_already_claimed_answer_does_not_wake(self):
         act = _activity()
@@ -296,3 +318,56 @@ class TestPromptListClaims:
         # 同じ作業の別の窓は、この回答で起きない
         assert ask_wake.is_claimed(ask_id)
         assert ask_wake.decide_for_waiter(ask_id, [act], B, "gb", 0.0) == "skip"
+
+
+class TestSelfActionByRecords:
+    def _run(self, session, tool, tool_input, response):
+        payload = {
+            "session_id": session,
+            "hook_event_name": "PostToolUse",
+            "tool_name": f"mcp__plugin_calm_calm__{tool}",
+            "tool_input": tool_input,
+            "tool_response": [{"type": "text", "text": json.dumps(response)}],
+        }
+        with patch.object(self_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            return self_hook.main()
+
+    def _close_with_decision(self, act, ask_id):
+        import sqlite3
+
+        from src.db import get_db_path
+
+        # resolvesで閉じたときと同じ形（回答→振り分けを同じ書き込みで）にする
+        ask_service.answer_ask(ask_id, "答えは決定「d」に記録した")
+        conn = sqlite3.connect(str(get_db_path()))
+        try:
+            conn.execute(
+                "UPDATE asks SET status='promoted', triage='promote',"
+                " triaged_at=CURRENT_TIMESTAMP, promoted_decision_id=? WHERE id=?",
+                (4242, ask_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_decision_with_resolves_marks_closed_ask_and_claims(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        self._close_with_decision(act, ask_id)
+        self._run(
+            A,
+            "add_decisions",
+            {"items": [{"decision": "d", "resolves": [1]}]},
+            {"created": [{"id_raw": 4242, "resolved_conditions": [{"id_raw": 1}]}], "errors": []},
+        )
+        assert ask_id in HookState(A).get_delivered_ask_ids()
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_decision_without_resolves_does_nothing(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        self._close_with_decision(act, ask_id)
+        self._run(A, "add_decisions", {"items": [{"decision": "d"}]}, {"created": [{"id_raw": 4242}]})
+        assert not ask_wake.is_claimed(ask_id)

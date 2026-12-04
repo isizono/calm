@@ -186,6 +186,7 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
     claude_pid = _read_int_env("CLAUDE_PID")
     start = now()
     resolved_seen = False
+    yielding_since: float | None = None
 
     while True:
         if claude_pid is not None and not is_process_alive(claude_pid):
@@ -204,15 +205,20 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
                     # 引き取りの印が付く（hooks/ask_self_action_hook.py）ので待ってから見る
                     resolved_seen = True
                     sleep(ask_wake.SELF_ACTION_GRACE_SECONDS)
+                if claude_pid is not None and not is_process_alive(claude_pid):
+                    return 0
                 if ask_id in HookState(session_id).get_delivered_ask_ids():
                     # 次の発話・SessionStartの一覧で先に知らせ済み（自分で処理した分も含む）
                     return 0
                 # このaskが止めている作業で最後にターンを終えた窓の待機が生きていれば、
                 # そちらが起きる（hooks/ask_wake.py）。譲った間も、引き取られるか
                 # その待機が居なくなるまで見守る
+                t = now()
                 verdict = ask_wake.decide_for_asker(
-                    ask_id, _read_blocks(db_path, ask_id), session_id, now()
+                    ask_id, _read_blocks(db_path, ask_id), session_id, t, yielding_since
                 )
+                if verdict == "wait" and yielding_since is None:
+                    yielding_since = t
                 if verdict == "skip":
                     return 0
                 if verdict == "wake":

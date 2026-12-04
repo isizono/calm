@@ -175,7 +175,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*calm__resolve_ask",
+        "matcher": "mcp__.*calm__(resolve_ask|add_decisions|add_logs)",
         "hooks": [
           {
             "type": "command",

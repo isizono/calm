@@ -31,6 +31,8 @@ POLL_INTERVAL_SECONDS = 15
 SELF_ACTION_GRACE_SECONDS = 5
 # 生存の印がこれより古い待機は、落ちたとみなして名簿から外す
 BEAT_STALE_SECONDS = POLL_INTERVAL_SECONDS * 4
+# 質問したセッションが作業の待機に譲る上限。過ぎても誰も引き取らなければ自分が起きる
+YIELD_LIMIT_SECONDS = POLL_INTERVAL_SECONDS * 4
 # 引き取りの印を残す期間（これより古い印は掃除する）
 CLAIM_KEEP_SECONDS = 14 * 86400
 
@@ -185,13 +187,34 @@ def decide_for_waiter(
     return "wait"
 
 
-def decide_for_asker(ask_id: int, blocks: list[int], session_id: str, now: float) -> str:
-    """質問したセッションの回答待ちから見た判定。生きた作業の待機があれば譲る。"""
+def decide_for_asker(
+    ask_id: int, blocks: list[int], session_id: str, now: float, yielding_since: float | None = None
+) -> str:
+    """質問したセッションの回答待ちから見た判定。生きた作業の待機があれば譲る。
+
+    譲ってからYIELD_LIMIT_SECONDS経っても誰も引き取らなければ、自分が引き取る
+    （譲り先の待機がこのaskを拾えない状態でも、誰も起きないままにしない）。
+    """
     if is_claimed(ask_id):
         return "skip"
     if blocks and live_waiters(blocks, now):
-        return "wait"
+        if yielding_since is None or now - yielding_since < YIELD_LIMIT_SECONDS:
+            return "wait"
     return "wake" if claim(ask_id, session_id) else "skip"
+
+
+def pickup_since(now: float) -> float:
+    """回答済みのまま誰も拾っていないaskを拾い上げる起点。この仕組みを入れる前の回答で
+    窓を起こさないよう、名簿を初めて使った時刻より前には遡らない。"""
+    marker = _dir("ask_claims").parent / f"since_{_db_key()}"
+    try:
+        return marker.stat().st_mtime
+    except FileNotFoundError:
+        try:
+            marker.touch()
+        except OSError:
+            return now
+        return now
 
 
 def ask_blocks(conn, ask_id: int) -> list[int]:
