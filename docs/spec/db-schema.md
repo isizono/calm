@@ -626,7 +626,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `(harness, cli_session_id)`の一意性は「`cli_session_id`がNULLでなく、かつ終了していない」行に限定した部分一意索引(`idx_sessions_cli_live`)で担保する。会話識別子が解決できない行、およびharnessが異なる行同士は複数存在してよい。一意性をharnessでも区切るのは、会話識別子の番号体系がharnessごとに異なり、異なるharness間で同じ`cli_session_id`値が偶然一致しても別の会話として扱う必要があるため
 - 世代交代(同じharness・同じ`cli_session_id`を持つ新しい`session_id`の登録)は、新しい行を立てる前に旧行を`ended_reason='superseded'`で閉じ、閉じる処理と新行の挿入を同一トランザクションで行うことで部分一意索引違反を避ける。この順序はDB制約ではなくサービス層(`session_ledger_service.register`)が保証する
 - 既にended済みの行はheartbeat再送等で復活させない(`ON CONFLICT DO UPDATE ... WHERE ended_at IS NULL`によりno-opにする)。復活を許すと、supersededで閉じた旧世代の行に遅延したheartbeatが届いた際、新世代の生存行と`cli_session_id`が重複して部分一意索引違反になるため
-- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる
+- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(60秒スロットル)をそれぞれ別経路で更新する
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
