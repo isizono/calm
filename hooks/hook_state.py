@@ -5,6 +5,7 @@ checked_in_activity）とイベントファイル（events_{session_id}.jsonl）
 読み書きを一元管理する。標準ライブラリのみに依存。
 """
 import json
+import os
 from pathlib import Path
 
 
@@ -34,7 +35,19 @@ class HookState:
             return None
 
     def _write(self, path: Path, value: str) -> None:
-        path.write_text(value, encoding="utf-8")
+        # 裏で待つhook（ask_answer_rewake_hook）と表のhookが同じファイルを読み書きするので、
+        # 読む側が書きかけの空ファイルを見ないよう、一時ファイルに書いて置き換える。
+        # 置き換えに失敗したら（Windowsで相手が開いている瞬間など）直接書く。
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(value, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            path.write_text(value, encoding="utf-8")
 
     def _delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)
@@ -200,6 +213,42 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
+    #
+    # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、
+    #   変わったら古い世代のhookは何もせず降りる。/clearでsession_idが変わっても
+    #   古いhookを降ろせるよう、Claude Codeのプロセス（CLAUDE_PID）単位で持つ
+    #   （idle_sweep_ownerで得た持ち主のHookStateに書く）
+    # idle_sweep_fired: 最後に掃除を促した人の発話の識別子（session_id単位）。
+    #   同じ発話で二度起こさない
+
+    @staticmethod
+    def idle_sweep_owner(session_id: str) -> str:
+        pid = os.environ.get("CLAUDE_PID")
+        return f"pid{pid}" if pid else session_id
+
+    @classmethod
+    def cancel_idle_sweep(cls, session_id: str) -> None:
+        """放置時の掃除を待っているhookを降ろす（このプロセスとこのセッションの両方）。"""
+        for owner in {cls.idle_sweep_owner(session_id), session_id}:
+            if owner:
+                cls(owner).clear_idle_sweep_gen()
+
+    def get_idle_sweep_gen(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_gen"))
+
+    def set_idle_sweep_gen(self, gen: str) -> None:
+        self._write(self._path("idle_sweep_gen"), gen)
+
+    def clear_idle_sweep_gen(self) -> None:
+        self._delete(self._path("idle_sweep_gen"))
+
+    def get_idle_sweep_fired(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_fired"))
+
+    def set_idle_sweep_fired(self, key: str) -> None:
+        self._write(self._path("idle_sweep_fired"), key)
+
     # --- notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧） ---
 
     def get_notified_ask_ids(self) -> set[int]:
@@ -275,6 +324,36 @@ class HookState:
             self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in remaining))
         else:
             self._delete(self._path("tracked_ask_ids"))
+
+    # --- delivered_ask_ids（このセッションに回答を知らせ終えたask_id一覧） ---
+    #
+    # 回答の知らせ方は二通りある。add_ask直後から待つhook（ask_answer_rewake_hook）
+    # がセッションを起こす経路と、次の発話・SessionStartで一覧に出す経路
+    # （ask_notify_section）。どちらかで知らせたらここに入れ、もう一方では
+    # 出さない。Stopがtranscriptを読み直した（resume等）ときに、知らせ終えた
+    # askを追跡に戻さないためにも使う。
+
+    def get_delivered_ask_ids(self) -> set[int]:
+        path = self._path("delivered_ask_ids")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        ids: set[int] = set()
+        for line in content.splitlines():
+            try:
+                ids.add(int(line.strip()))
+            except ValueError:
+                continue
+        return ids
+
+    def mark_asks_delivered(self, ask_ids: list[int]) -> None:
+        """回答を知らせ終えたaskを記録し、追跡対象から外す。"""
+        if not ask_ids:
+            return
+        merged = sorted(self.get_delivered_ask_ids() | set(ask_ids))
+        self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
+        self.remove_tracked_ask_ids(ask_ids)
 
     # --- events.jsonl ---
 
@@ -362,9 +441,7 @@ if __name__ == "__main__":
 
     # compact時にクリア対象から除外するprefix。tracked_ask_ids（このセッションが
     # add_askし通知待ちで追跡中のask_id一覧）はcompactをまたいで生存すべき情報
-    # のため保持する（resume/clear/startupではクリアされる。質問者セッションが
-    # 実質終わった扱いとみなし、以降の回収はpull（check_in/get_asks）に委ねる
-    # 設計）。
+    # のため保持する（resumeでも保持する。下の_RESUME_PRESERVE参照）。
     # notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧）も
     # 保持する。compactで消すと、直後のStopがtranscriptを先頭から読み直して
     # check_in先とcheck_in時刻を元の値で復元し、知らせ済みのaskをもう一度知らせてしまう。
@@ -374,15 +451,32 @@ if __name__ == "__main__":
     # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
     # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
     # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    # idle_sweep_fired（放置時の掃除を促した人の発話）も保持する。消すとcompact後に
+    # 同じ発話でもう一度起こしてしまう。
     _COMPACT_PRESERVE = {
-        "tracked_ask_ids", "notified_ask_ids", "sanitize_offset", "sanitize_failure_count",
-        "checkin_block_fired",
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
+        "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
     }
+
+    # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
+    # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
+    # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
+    # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
+    _RESUME_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"}
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
         data = json.loads(read_stdin_text())
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
-            preserve = _COMPACT_PRESERVE if source == "compact" else None
+            preserve: set[str] | None
+            if source == "compact":
+                preserve = _COMPACT_PRESERVE
+            elif source == "resume":
+                preserve = _RESUME_PRESERVE
+            else:
+                preserve = None
             HookState.clear_session(session_id, preserve=preserve)
+            # /clear・resumeでsession_idが変わっても、同じプロセスで待っている
+            # 放置時の掃除のhookを降ろす（hooks/idle_sweep_hook.py）
+            HookState.cancel_idle_sweep(session_id)

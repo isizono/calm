@@ -478,3 +478,97 @@ class TestMainCli:
         )
         assert result.returncode == 0
         assert state.get_tracked_ask_ids() == []
+
+
+class TestDeliveredAskIds:
+    def test_mark_delivered_records_and_untracks(self, hook_state):
+        hook_state.add_tracked_ask_ids([1, 2, 3])
+        hook_state.mark_asks_delivered([2])
+        assert hook_state.get_delivered_ask_ids() == {2}
+        assert hook_state.get_tracked_ask_ids() == [1, 3]
+
+    def test_empty_is_noop(self, hook_state):
+        hook_state.mark_asks_delivered([])
+        assert hook_state.get_delivered_ask_ids() == set()
+
+
+class TestClearCliResumeKeepsAskTracking:
+    def _run_clear(self, tmp_path, session_id, source):
+        project_root = Path(__file__).resolve().parents[2]
+        return subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": session_id, "source": source}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+
+    def test_resume_keeps_tracked_notified_delivered_and_clears_the_rest(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-resume-sess")
+        state.set_current_turn(4)
+        state.add_tracked_ask_ids([1, 2])
+        state.add_notified_ask_ids([5])
+        state.mark_asks_delivered([2])
+
+        assert self._run_clear(tmp_path, "cli-resume-sess", "resume").returncode == 0
+
+        assert state.get_tracked_ask_ids() == [1]
+        assert state.get_notified_ask_ids() == {5}
+        assert state.get_delivered_ask_ids() == {2}
+        assert state.get_current_turn() == 0
+
+    def test_startup_clears_ask_tracking(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-startup-sess")
+        state.add_tracked_ask_ids([1])
+        state.mark_asks_delivered([3])
+
+        assert self._run_clear(tmp_path, "cli-startup-sess", "startup").returncode == 0
+
+        assert state.get_tracked_ask_ids() == []
+        assert state.get_delivered_ask_ids() == set()
+
+
+class TestIdleSweepCancel:
+    """放置時の掃除の待ちは、/clearでsession_idが変わっても同じプロセスなら降ろせる。"""
+
+    def test_cli_clear_cancels_waiter_of_previous_session_in_same_process(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        monkeypatch.setenv("CLAUDE_PID", "777")
+        HookState(HookState.idle_sweep_owner("old-sess")).set_idle_sweep_gen("g1")
+        HookState("old-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "new-sess", "source": "clear"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path), "CLAUDE_PID": "777"},
+        )
+        assert result.returncode == 0
+        assert HookState("pid777").get_idle_sweep_gen() is None
+        # 発話の識別子は古いセッションのもので、消さない
+        assert HookState("old-sess").get_idle_sweep_fired() == "u1"
+
+    def test_compact_preserves_idle_sweep_fired(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        HookState("cmp-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "cmp-sess", "source": "compact"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**env, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0
+        assert HookState("cmp-sess").get_idle_sweep_fired() == "u1"
+
+    def test_owner_falls_back_to_session_without_pid(self, monkeypatch):
+        monkeypatch.delenv("CLAUDE_PID", raising=False)
+        assert HookState.idle_sweep_owner("s1") == "s1"

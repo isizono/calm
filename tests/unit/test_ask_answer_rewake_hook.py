@@ -640,3 +640,35 @@ class TestCallerFiltering:
         code, _ = _run_hook(payload, sleep=sleep, now=now)
         assert code == 0
         assert sleep.calls == []
+
+
+class TestDeliveryBookkeeping:
+    def test_wake_marks_ask_delivered_so_fallback_skips_it(self, db, tmp_path):
+        result = _make_ask(session_id="sess-1")
+        ask_id = result["id"]
+        HookState.BASE_DIR = tmp_path / "state"
+        HookState("sess-1").add_tracked_ask_ids([ask_id])
+
+        payload = _stdin_payload(session_id="sess-1", tool_response=json.dumps(result))
+        sleep, now = _stub_sleep_and_clock(lambda: ask_service.answer_ask(ask_id, "a"))
+        code, _ = _run_hook(payload, sleep=sleep, now=now)
+
+        assert code == 2
+        state = HookState("sess-1")
+        assert state.get_delivered_ask_ids() == {ask_id}
+        assert state.get_tracked_ask_ids() == []
+
+    def test_does_not_wake_when_fallback_already_delivered(self, db, tmp_path):
+        result = _make_ask(session_id="sess-1")
+        ask_id = result["id"]
+
+        def _answer_and_deliver():
+            ask_service.answer_ask(ask_id, "a")
+            HookState("sess-1").mark_asks_delivered([ask_id])
+
+        payload = _stdin_payload(session_id="sess-1", tool_response=json.dumps(result))
+        sleep, now = _stub_sleep_and_clock(_answer_and_deliver)
+        code, stderr = _run_hook(payload, sleep=sleep, now=now)
+
+        assert code == 0
+        assert stderr == ""

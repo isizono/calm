@@ -71,7 +71,26 @@ def build_ask_notify_lines(
     if "error" in result:
         return []
 
-    resolved = [a for a in result.get("asks", []) if a.get("status") != "open"]
+    asks = result.get("asks", [])
+    # notify=Falseで積んだask、あとから通知を外したask（unsubscribe）は知らせず、追跡から
+    # 外す。ただし同じ問いを複数のセッションが積んだaskは、通知希望がask単位の1つの
+    # 値で最初に積んだ側の値のままなので、ほかの要求元のために知らせを残す。
+    muted_ids = [
+        a["id_raw"] for a in asks
+        if not a.get("notify_wanted", True)
+        and len(a.get("requesters") or []) <= 1
+        and isinstance(a.get("id_raw"), int)
+    ]
+    if muted_ids:
+        state.remove_tracked_ask_ids(muted_ids)
+    # 待っていたhookがすでに起こして知らせた回答は重ねて出さない
+    delivered = state.get_delivered_ask_ids()
+    resolved = [
+        a for a in asks
+        if a.get("status") != "open"
+        and a.get("id_raw") not in muted_ids
+        and a.get("id_raw") not in delivered
+    ]
     if not resolved:
         return []
 
@@ -81,7 +100,7 @@ def build_ask_notify_lines(
     if budget_chars is None:
         lines = [header, *item_lines]
         resolved_ids = [a["id_raw"] for a in resolved if isinstance(a.get("id_raw"), int)]
-        state.remove_tracked_ask_ids(resolved_ids)
+        state.mark_asks_delivered(resolved_ids)
         state.add_notified_ask_ids(resolved_ids)
         return lines
 
@@ -104,7 +123,7 @@ def build_ask_notify_lines(
         lines[0] = f"askの回答が届いています（{len(consumed)}件）:"
 
     resolved_ids = [a["id_raw"] for a in consumed if isinstance(a.get("id_raw"), int)]
-    state.remove_tracked_ask_ids(resolved_ids)
+    state.mark_asks_delivered(resolved_ids)
     state.add_notified_ask_ids(resolved_ids)
     return lines
 

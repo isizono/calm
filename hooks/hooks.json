@@ -49,6 +49,18 @@
             "timeout": 86400
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/idle_sweep_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
       }
     ],
     "SessionEnd": [

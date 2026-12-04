@@ -1115,6 +1115,27 @@ class TestAskRegistrationTracking:
         assert tracked_file.exists()
         assert tracked_file.read_text().strip() == "42"
 
+    def test_already_delivered_ask_is_not_tracked_again(self, env_setup):
+        """回答を知らせ終えたask（resume等でtranscriptを読み直したとき）は追跡に戻さない。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "delivered_ask_ids_test-session").write_text("42\n")
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__add_ask"],
+                    tool_inputs=[{"question": "q?", "blocks": [1], "tags": ["domain:test"]}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"id": 42, "deduped": False})),
+            ],
+            transcript,
+        )
+
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert not (state_dir / "tracked_ask_ids_test-session").exists()
+
     def test_unsubscribe_ask_removes_from_tracked_ask_ids(self, env_setup):
         state_dir = Path(env_setup["state_dir"])
         tracked_file = state_dir / "tracked_ask_ids_test-session"

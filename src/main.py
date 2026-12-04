@@ -2444,7 +2444,8 @@ def get_asks(
     Returns:
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
-        notify_wanted（0/1）を持つ。
+        notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
+        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、

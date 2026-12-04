@@ -62,7 +62,7 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 | 9b | `src/services/ask_service.py` の `close_ask_conditions_with_conn`（`triage_ask_with_conn`・`withdraw_ask_with_conn`・`settle_by_record_with_conn` から呼ぶ） | ask に束縛された、未判定の goal の open の条件を閉じる。triage の promote は satisfied にして束縛を昇格した決定へ、dismiss は satisfied、withdraw は 9 で足した条件を waived・`condition_ids` で結んだ既存の条件は束縛を外して open のまま、`resolves` は同じ ask に結ばれたほかの goal の条件を satisfied にして束縛をその記録へ | ask を閉じたとき（`resolve_ask` の triage・withdraw、`resolves` での振り分け） | `update_goal` で open に戻す | `note` の頭の目印（どの経路で閉じたかと理由）、`checked_at`、`checked_by='claude'` |
 | 10 | `src/services/ask_service.py` の `settle_by_record_with_conn`（`src/services/condition_resolution.py` から呼ぶ） | ask に束縛された条件を閉じた記録で、その ask を answered にし、続けて promoted（決定の記録）か dismissed（ログの記録）にする。回答済みで未振り分けの ask も同じく閉じる | `add_decisions` / `add_logs` の `resolves` が、ask に束縛された条件を閉じたとき | ask の状態は戻らない（ask の訂正は新しい行という作りのため）。答えを直すときは同じ問いを `add_ask` で起票し直し、条件は `update_goal` で open に戻す | `answered_session_id`・`triaged_session_id`（呼び出したセッション）、回答本文と `triage_reason`（promote でも書く）の「resolvesで閉じた」の文（記録の題を書く） |
 | 11 | `src/services/ask_service.py` の `add_ask_with_conn` | open の同じ問い（同じ fingerprint）の `occurrence_count` を足し、`context` を新しい値で上書きする | 同じ問いの再投稿 | `context` は戻らない | `last_seen_session_id`・`last_seen_at` |
-| 12 | `src/services/ask_service.py` の `withdraw_ask_with_conn` | その ask の `ask_blocks`（止めている作業とのつながり）を消す | `withdraw_ask` | 戻らない | `withdrawn_session_id`・`withdraw_reason`（ask の側） |
+| 12 | `src/services/ask_service.py` の `withdraw_ask_with_conn` | その ask の `ask_blocks`（止めている作業とのつながり）を消す | `resolve_ask` の withdraw | 戻らない | `withdrawn_session_id`・`withdraw_reason`（ask の側） |
 
 ### 記録のつながり
 

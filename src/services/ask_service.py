@@ -542,7 +542,35 @@ def add_ask(
 # ========================================
 
 
-def _build_ask_item(conn: sqlite3.Connection, ask: dict, tags: list[str]) -> dict:
+def _bound_conditions_batch(conn: sqlite3.Connection, ask_ids: list[int]) -> dict[int, list[dict]]:
+    """askごとの、そのaskに結んだgoalの条件（状態を問わない）。
+
+    回答を決定として残すとき add_decisions の resolves に渡す条件idを、askを積んだときの
+    返り値を覚えていないセッション（compact後・別セッション）でも get_asks から引けるようにする。
+    """
+    if not ask_ids:
+        return {}
+    placeholders = ",".join("?" * len(ask_ids))
+    rows = conn.execute(
+        f"""
+        SELECT gc.bound_id, gc.id, gc.state, g.handle FROM goal_conditions gc
+        JOIN goals g ON g.id = gc.goal_id
+        WHERE gc.bound_type = 'ask' AND gc.bound_id IN ({placeholders})
+        ORDER BY gc.id
+        """,
+        ask_ids,
+    ).fetchall()
+    result: dict[int, list[dict]] = {}
+    for row in rows:
+        result.setdefault(row["bound_id"], []).append(
+            {"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": row["state"]}
+        )
+    return result
+
+
+def _build_ask_item(
+    conn: sqlite3.Connection, ask: dict, tags: list[str], conditions: list[dict] | None = None
+) -> dict:
     """ask 1件にblocks/requesters/tagsを合流し、内部専用フィールドを整形する。
 
     tags はタグ文字列のリストのみを合流する（タグnotesは返さない。決定済み仕様）。
@@ -577,6 +605,8 @@ def _build_ask_item(conn: sqlite3.Connection, ask: dict, tags: list[str]) -> dic
     ask["requesters"] = [row["requester_session_id"] for row in requester_rows]
 
     ask["tags"] = tags
+
+    ask["goal_conditions"] = conditions if conditions is not None else []
 
     strip_entity_id_inplace(ask, id_key="promoted_decision_id")
     strip_entity_id_inplace(ask)
@@ -737,8 +767,11 @@ def get_asks_with_conn(
 
         fetched_ids = [row["id"] for row in rows]
         tags_map = get_entity_tags_batch(conn, "ask_tags", "ask_id", fetched_ids)
+        conditions_map = _bound_conditions_batch(conn, fetched_ids)
         asks = [
-            _build_ask_item(conn, row_to_dict(row), tags_map.get(row["id"], []))
+            _build_ask_item(
+                conn, row_to_dict(row), tags_map.get(row["id"], []), conditions_map.get(row["id"], [])
+            )
             for row in rows
         ]
 
@@ -887,7 +920,13 @@ def answer_ask_with_conn(
         "status": "answered",
         "triage_pending": True,
         "blocked_activities": blocked_activities,
-        "next_step": "resolve_ask(action=\"triage\")でpromote/dismissへ振り分けてください。",
+        "next_step": (
+            "質問したセッションには回答が届いたことが自動で知らされる。"
+            "振り分けは回答を読んで作業を続けるセッションが行う: 答えを決定として残すなら"
+            "add_decisionsのitemにresolves=[このaskのgoal_conditionsでstateがopenの条件id]を付けて記録し、"
+            "結んだ条件が無いaskやメタaskはresolve_ask(action=\"triage\")でpromote/dismissへ振り分ける。"
+            "残さないならresolve_ask(action=\"triage\", verdict=\"dismiss\")で閉じる。"
+        ),
         "_notify_wanted": notify_wanted,
     }
 
