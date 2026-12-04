@@ -253,13 +253,29 @@ class TestNotifySectionSkipsWhatNeedsNoNotice:
 
         assert any("q-shared" in line for line in lines)
 
+    def test_ask_shared_by_two_requesters_is_reported_even_if_both_asked_without_notice(
+        self, temp_db, hook_state_dir
+    ):
+        """通知希望はaskに1つしか持たず最初に積んだ側の値なので、2件目の要求元の希望は
+        読めない。要求元が2件以上なら、両方notify=Falseで積んでいても知らせる。"""
+        act = _make_activity()
+        r1 = ak.add_ask("q-both", tags=["domain:test"], blocks=[act], notify=False, session_id="a")
+        ak.add_ask("q-both", tags=["domain:test"], blocks=[act], notify=False, session_id="b")
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines = build_ask_notify_lines(SESSION_ID)
+
+        assert any("q-both" in line for line in lines)
+
     def test_already_delivered_ask_is_not_reported_again(self, temp_db, hook_state_dir):
         act = _make_activity()
         r1 = ak.add_ask("q-del", tags=["domain:test"], blocks=[act])
         ak.answer_ask(r1["id"], "a")
         state = HookState(SESSION_ID)
         state.mark_asks_delivered([r1["id"]])
-        state.add_tracked_ask_ids([r1["id"]])  # 書き込みの競合で追跡に戻ってしまった場合
+        state.add_tracked_ask_ids([r1["id"]])  # 別のhookが追跡に足し直した場合
 
         assert build_ask_notify_lines(SESSION_ID) == []
 

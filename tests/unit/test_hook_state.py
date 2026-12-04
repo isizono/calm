@@ -216,6 +216,24 @@ class TestClearSession:
         assert state.get_checked_in_activity() is None
         assert state.read_events() == []
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windowsでは一時ファイルの持ち主の生死を判定しない")
+    def test_removes_temp_files_left_by_dead_writers_only(self, tmp_path, monkeypatch):
+        """置き換える前に止められたプロセスの一時ファイルは消し、生きているプロセスが
+        書いている最中の一時ファイルは残す。"""
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        HookState("sess-tmp")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        dead = tmp_path / f".block_count_sess-tmp.{proc.pid}.tmp"
+        live = tmp_path / f".transcript_offset_sess-tmp.{os.getpid()}.tmp"
+        dead.write_text("1")
+        live.write_text("2")
+
+        HookState.clear_session("sess-tmp")
+
+        assert not dead.exists()
+        assert live.exists()
+
     def test_clears_events_file(self, tmp_path, monkeypatch):
         monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
         state = HookState("sess-events")

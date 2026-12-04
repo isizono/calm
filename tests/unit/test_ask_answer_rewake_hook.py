@@ -18,6 +18,7 @@ import filelock
 import pytest
 
 from hooks import ask_answer_rewake_hook as hook
+from hooks import ask_wake
 from hooks.hook_state import HookState
 from src.services import ask_service
 from src.services.activity_service import add_activity
@@ -164,7 +165,7 @@ class TestWakesOnResolution:
         assert "q?" not in stderr
         # 1回目のsleep内の回答で即座に検知できたこと（想定より多く回って
         # いないこと）を確認する。
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
     def test_dismissed_wakes(self, db):
         result = _make_ask(session_id="sess-1")
@@ -180,7 +181,7 @@ class TestWakesOnResolution:
 
         assert code == 2
         assert "status: dismissed" in stderr
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
     def test_promoted_wakes(self, db):
         """promoteはtriage_ask_with_connが_notify_wantedを立てない経路(promote
@@ -203,7 +204,7 @@ class TestWakesOnResolution:
 
         assert code == 2
         assert "status: promoted" in stderr
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
 
 class TestDoesNotWake:
@@ -287,7 +288,7 @@ class TestToolResponseShapes:
         # 場合も見逃してしまう)。
         assert code == 2
         assert f"#{ask_id}" in stderr
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
     def test_id_from_dict_content(self, db):
         result = _make_ask(session_id="sess-1")
@@ -299,7 +300,7 @@ class TestToolResponseShapes:
         code, stderr = _run_hook(payload, sleep=sleep, now=now)
         assert code == 2
         assert f"#{ask_id}" in stderr
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
     def test_error_only_does_not_wait(self, db):
         payload = _stdin_payload(
@@ -325,7 +326,7 @@ class TestToolResponseShapes:
         code, stderr = _run_hook(payload, sleep=sleep, now=now)
         assert code == 2
         assert f"#{ask_id}" in stderr
-        assert len(sleep.calls) == 1
+        assert sleep.calls == [hook.POLL_INTERVAL_SECONDS, ask_wake.SELF_ACTION_GRACE_SECONDS]
 
 
 class TestDoubleWaitPrevention:
@@ -672,3 +673,60 @@ class TestDeliveryBookkeeping:
 
         assert code == 0
         assert stderr == ""
+
+
+class TestYieldsToLastWindowOnActivity:
+    """回答が来たaskの作業で後からターンを終えた窓が待っていれば、そちらに譲る。"""
+
+    def _setup(self, tmp_path):
+        HookState.BASE_DIR = tmp_path / "state"
+        act = _make_activity()
+        result = ask_service.add_ask(
+            "q?", blocks=[act], tags=["domain:test"], session_id="sess-1", notify=True
+        )
+        return act, result
+
+    def test_does_not_wake_while_other_window_waits_and_stops_once_claimed(self, db, tmp_path):
+        act, result = self._setup(tmp_path)
+        ask_id = result["id"]
+        ask_wake.register_waiter(act, "sess-2", "g2", 1000.0)
+
+        def _answer():
+            ask_service.answer_ask(ask_id, "a")
+            ask_wake.beat(act, "sess-2", "g2", 1000.0, 1000.0)
+
+        def _other_window_wakes():
+            assert ask_wake.decide_for_waiter(ask_id, [act], "sess-2", "g2", 1000.0) == "wake"
+
+        sleep, now = _stub_sleep_and_clock(_answer, lambda: None, _other_window_wakes)
+        payload = _stdin_payload(session_id="sess-1", tool_response=json.dumps(result))
+        code, stderr = _run_hook(payload, sleep=sleep, now=now)
+        assert (code, stderr) == (0, "")
+
+    def test_wakes_itself_when_other_window_goes_away(self, db, tmp_path):
+        act, result = self._setup(tmp_path)
+        ask_id = result["id"]
+        ask_wake.register_waiter(act, "sess-2", "g2", 1000.0)
+
+        def _answer():
+            ask_service.answer_ask(ask_id, "a")
+            ask_wake.beat(act, "sess-2", "g2", 1000.0, 1000.0)
+
+        # 譲ったあと、その窓は引き取らずに居なくなった（/exit等）
+        sleep, now = _stub_sleep_and_clock(
+            _answer, lambda: None, lambda: ask_wake.unregister_waiter(act, "sess-2", "g2")
+        )
+        payload = _stdin_payload(session_id="sess-1", tool_response=json.dumps(result))
+        code, stderr = _run_hook(payload, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_own_resolve_during_grace_does_not_wake(self, db, tmp_path):
+        _act, result = self._setup(tmp_path)
+        ask_id = result["id"]
+        sleep, now = _stub_sleep_and_clock(
+            lambda: ask_service.answer_ask(ask_id, "a"),
+            lambda: HookState("sess-1").mark_asks_delivered([ask_id]),  # 自分で処理したPostToolUse
+        )
+        payload = _stdin_payload(session_id="sess-1", tool_response=json.dumps(result))
+        assert _run_hook(payload, sleep=sleep, now=now) == (0, "")

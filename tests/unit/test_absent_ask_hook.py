@@ -225,7 +225,7 @@ class TestCreatesAskWhenUserStaysAway:
         def _answer_and_report():
             ask_id = _auto_ids()[0]
             ask_service.answer_ask(ask_id, "変えてよい")
-            HookState(SESSION).remove_tracked_ask_ids([ask_id])  # 一覧で先に知らせた
+            HookState(SESSION).mark_asks_delivered([ask_id])  # 一覧で先に知らせた
 
         sleep, now = _clock(*([None] * 15), _answer_and_report)
         code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
@@ -324,7 +324,7 @@ class TestCreatesAskWhenUserStaysAway:
         monkeypatch.setattr(
             ask_service, "add_ask", lambda *a, **k: {"error": {"code": "DATABASE_ERROR", "message": "x"}}
         )
-        assert hook.create_auto_ask(SESSION, "g1", notify=False) is None
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is None
         assert state.get_absent_ask_pending() == pending
 
     def test_user_returning_during_creation_withdraws(self, temp_db, monkeypatch):
@@ -342,7 +342,7 @@ class TestCreatesAskWhenUserStaysAway:
             return result
 
         monkeypatch.setattr(ask_service, "add_ask", _add_then_user_returns)
-        assert hook.create_auto_ask(SESSION, "g1", notify=True) is None
+        assert hook.create_auto_ask(SESSION, "g1") is None
         assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
 
 
@@ -389,7 +389,7 @@ class TestUserComesBack:
 
 
 class TestSessionEnds:
-    def test_claude_exit_while_waiting_creates_silent_ask(self, temp_db, monkeypatch):
+    def test_claude_exit_while_waiting_creates_notifying_ask(self, temp_db, monkeypatch):
         _checked_in_activity()
         monkeypatch.setenv("CLAUDE_PID", "999999")
         alive = iter([True, True, False])
@@ -399,7 +399,9 @@ class TestSessionEnds:
         assert code == 0
         rows = _asks(temp_db)
         assert len(rows) == 1
-        assert rows[0][2] == "open" and rows[0][3] == 0
+        # 回答はこの作業で最後に動いた窓が拾う（終わった窓は起こせない）ので通知を望む
+        assert rows[0][2] == "open" and rows[0][3] == 1
+        assert HookState(SESSION).get_tracked_ask_ids() == []
 
     def _run_end(self, reason: str) -> int:
         payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": reason}
@@ -413,12 +415,12 @@ class TestSessionEnds:
             {"gen": "g1", "request": "Aを決めて", "message": "m\n## 依頼\nAを決めて", "cwd": "/w", "minutes": 15}
         )
 
-    def test_session_end_turns_pending_request_into_silent_ask(self, temp_db):
+    def test_session_end_turns_pending_request_into_notifying_ask(self, temp_db):
         _checked_in_activity()
         self._leave_pending()
         assert self._run_end("prompt_input_exit") == 0
         rows = _asks(temp_db)
-        assert [(r[1], r[2], r[3]) for r in rows] == [("（設定を直す）Aを決めて", "open", 0)]
+        assert [(r[1], r[2], r[3]) for r in rows] == [("（設定を直す）Aを決めて", "open", 1)]
         ask = ask_service.get_asks(ids=[rows[0][0]], status=None)["asks"][0]
         assert "セッションが終わった" in ask["context"]
         assert HookState(SESSION).get_absent_ask_pending() is None
@@ -433,13 +435,45 @@ class TestSessionEnds:
     def test_clear_withdraws_open_auto_ask(self, temp_db):
         _checked_in_activity()
         self._leave_pending()
-        hook.create_auto_ask(SESSION, "g1", notify=True)
+        hook.create_auto_ask(SESSION, "g1")
         assert self._run_end("clear") == 0
         assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
 
     def test_pending_is_claimed_once(self, temp_db):
         _checked_in_activity()
         self._leave_pending()
-        assert hook.create_auto_ask(SESSION, "g1", notify=False) is not None
-        assert hook.create_auto_ask(SESSION, "g1", notify=False) is None
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is not None
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is None
         assert len(_asks(temp_db)) == 1
+
+
+class TestYieldsToLastWindow:
+    def test_auto_ask_answer_goes_to_newer_window_then_stops(self, temp_db):
+        from hooks import ask_wake
+
+        act = _checked_in_activity()
+        other = {}
+        clock = {}
+
+        def _answer():
+            ask_id = _auto_ids()[0]
+            other["id"] = ask_id
+            ask_wake.register_waiter(act, "sess-other", "go", clock["now"]())
+            ask_service.answer_ask(ask_id, "変えてよい")
+
+        def _other_wakes():
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+            assert ask_wake.decide_for_waiter(other["id"], [act], "sess-other", "go", t) == "wake"
+
+        def _beat():
+            # 時計はこの直後に1周ぶん進むので、その先の時刻で生存の印を付ける
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+
+        effects = [None] * 15 + [_answer, _beat, _other_wakes]
+        sleep, now = _clock(*effects)
+        clock["now"] = now
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert (code, stderr) == (0, "")
+        assert other["id"] not in HookState(SESSION).get_delivered_ask_ids()

@@ -50,6 +50,8 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "absent_ask_hook.py",
     "absent_ask_session_end_hook.py",
     "idle_sweep_hook.py",
+    "ask_waiter_hook.py",
+    "ask_self_action_hook.py",
     "sanitize_backfill_hook.py",
     "recorder_session_hook.py",
     "deny_nested_bg_hook.py",

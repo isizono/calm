@@ -2,12 +2,13 @@
 
 absent_ask_hook.py（Stop）が待っている間にセッションが閉じられると、待っていた
 hookも一緒に止められることがある。その場合に依頼が消えないよう、保留中の依頼が
-あればここでaskにする（質問したセッションはもう起こせないので notify=False）。
+あればここでaskにする。質問したこのセッションはもう起こせないが、同じ作業を
+続ける窓が回答で起きられるよう（hooks/ask_waiter_hook.py）、通知ありで作る。
 
 /clear で終わったとき（人がその場にいて会話を切り替えた）は作らず、このセッションが
 前に自動で作って開いたままのaskも取り下げる（人が戻ってきたのと同じ扱い）。
 サブエージェント・無人実行・リモート接続・待ち時間0の設定では動かない。
-想定外の例外はすべて握って exit 0 にする。
+想定外の例外はstderrに1行残して exit 0 にする。
 """
 from __future__ import annotations
 
@@ -45,9 +46,10 @@ def main() -> int:
         pending = HookState(session_id).get_absent_ask_pending()
         if not pending:
             return 0
-        create_auto_ask(session_id, pending.get("gen", ""), notify=False)
+        create_auto_ask(session_id, pending.get("gen", ""), session_ended=True)
         return 0
-    except Exception:
+    except Exception as e:
+        print(f"absent_ask_session_end_hook.py error: {e!r}", file=sys.stderr)
         return 0
 
 

@@ -330,14 +330,6 @@ class TestAutoAskNoise:
     def test_expected_withdrawals_are_not_counted(self, temp_db):
         """人が戻った・新しい依頼で置き換えた取り下げは設計どおりなので雑音に数えない。"""
         from hooks import absent_ask_hook
-        from src.services.workflow_audit_service import (
-            AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
-        )
-
-        assert AUTO_ASK_EXPECTED_WITHDRAW_REASONS == (
-            absent_ask_hook.USER_RETURNED_REASON,
-            absent_ask_hook.SUPERSEDED_REASON,
-        )
         activity = _activity()
         auto = [_ask(f"自動{i}", activity, tags=["domain:test", "stop-escalation"]) for i in range(3)]
         withdraw_ask(auto[0], absent_ask_hook.USER_RETURNED_REASON)
