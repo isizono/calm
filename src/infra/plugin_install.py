@@ -50,7 +50,32 @@ def resolve_installed_plugin_root(bundled_root: Path) -> Path | None:
     key = _plugin_key(bundled_root)
     if key is None:
         return None
+    return resolve_installed_root_for_key(key)
 
+
+def checkout_plugin_key(repo_root: Path) -> str | None:
+    """gitチェックアウト等、キャッシュ配置でないrepo_rootから`<plugin>@<marketplace>`を導く。
+
+    `.claude-plugin/plugin.json`の`name`と`.claude-plugin/marketplace.json`の`name`を
+    使う。どちらかが読めなければNone。
+    """
+    try:
+        plugin = json.loads((repo_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        marketplace = json.loads((repo_root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    plugin_name = plugin.get("name") if isinstance(plugin, dict) else None
+    marketplace_name = marketplace.get("name") if isinstance(marketplace, dict) else None
+    if not isinstance(plugin_name, str) or not isinstance(marketplace_name, str):
+        return None
+    return f"{plugin_name}@{marketplace_name}"
+
+
+def resolve_installed_root_for_key(key: str) -> Path | None:
+    """`installed_plugins.json`で`key`（`<plugin>@<marketplace>`）の現在のインストール先を返す。
+
+    解決できない場合はNone（条件は`resolve_installed_plugin_root`と同じ）。
+    """
     try:
         data = json.loads(installed_plugins_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):

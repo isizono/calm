@@ -360,7 +360,7 @@ def _resolve_server_stderr_target():
         stderr_log.close()
 
 
-def _start_http_server() -> bool:
+def _start_http_server(root: tuple[Path, str] | None = None) -> bool:
     """HTTPサーバーをデーモンとして起動する。
 
     起動元ルートの解決は`_resolve_server_root()`に委ねる。そのルート配下の
@@ -372,21 +372,24 @@ def _start_http_server() -> bool:
     変更しない）。
     stderrは可能ならDEVNULLではなくファイルへ向ける（肥大しないよう起動のたびに
     上書きする。蓄積した過去ログが必要になるケースは想定していない）。
+
+    rootを渡すと、そのルート（とsource）から起動する（askボードがプラグインの
+    インストール先を自分で解決して起動するとき用）。
     """
-    root, source = _resolve_server_root()
-    logger.info(f"Starting HTTP server from {source} root: {root}")
-    python = str(root / ".venv" / "bin" / "python") if source == "installed" else sys.executable
+    root_dir, source = root if root is not None else _resolve_server_root()
+    logger.info(f"Starting HTTP server from {source} root: {root_dir}")
+    python = str(root_dir / ".venv" / "bin" / "python") if source == "installed" else sys.executable
     env = os.environ.copy()
     for name in env_names("CALM_PROJECT_ROOT"):
         env.pop(name, None)
-    env["CALM_PROJECT_ROOT"] = str(root)
+    env["CALM_PROJECT_ROOT"] = str(root_dir)
     try:
         with _resolve_server_stderr_target() as stderr_target:
             popen_detached(
                 [python, "-m", "src.main", "--transport", "http"],
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_target,
-                cwd=str(root),
+                cwd=str(root_dir),
                 env=env,
             )
     except OSError as e:
@@ -396,8 +399,11 @@ def _start_http_server() -> bool:
     return True
 
 
-def _ensure_server_running() -> bool:
-    """ヘルスチェック -> 起動 -> 待機のフロー。成功でTrue、タイムアウトでFalse。"""
+def _ensure_server_running(root: tuple[Path, str] | None = None) -> bool:
+    """ヘルスチェック -> 起動 -> 待機のフロー。成功でTrue、タイムアウトでFalse。
+
+    rootは`_start_http_server`にそのまま渡す（省略時は`_resolve_server_root()`）。
+    """
     if _is_server_running():
         return True
     # ロックファイルが存在する場合、別のランチャーが起動中の可能性がある。
@@ -418,7 +424,8 @@ def _ensure_server_running() -> bool:
             logger.warning(f"Failed to remove stale lock file: {e}")
         lock_info = None
     if lock_info is None:
-        if not _start_http_server():
+        started = _start_http_server(root) if root is not None else _start_http_server()
+        if not started:
             return False
     # 最大30秒待機（0.5秒間隔 x 60回）
     for _ in range(60):
