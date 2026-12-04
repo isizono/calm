@@ -58,9 +58,9 @@ class TestDecide:
     def test_stale_waiter_falls_back_to_next(self):
         ask_wake.register_waiter(1, A, "ga", 100.0)
         ask_wake.register_waiter(1, B, "gb", 140.0)
-        ask_wake.beat(1, A, "ga", 150.0)
+        ask_wake.beat(1, A, "ga", 150.0, 100.0)
         later = 140.0 + ask_wake.BEAT_STALE_SECONDS + 1
-        ask_wake.beat(1, A, "ga", later)
+        ask_wake.beat(1, A, "ga", later, 100.0)
         assert ask_wake.decide_for_waiter(9, [1], A, "ga", later) == "wake"
 
     def test_asker_wakes_when_nobody_waits(self):
@@ -71,7 +71,7 @@ class TestDecide:
         ask_wake.register_waiter(1, A, "g1", 100.0)
         ask_wake.register_waiter(1, A, "g2", 150.0)
         assert [e["gen"] for e in ask_wake.live_waiters([1], 150.0)] == ["g2"]
-        assert ask_wake.beat(1, A, "g1", 160.0) is False
+        assert ask_wake.beat(1, A, "g1", 160.0, 100.0) is False
         ask_wake.unregister_waiter(1, A, "g2")
         assert ask_wake.live_waiters([1], 160.0) == []
 
@@ -102,16 +102,53 @@ def _clock(*effects, start=1000.0, step=15.0):
 
 
 class TestWaiterHook:
-    def test_no_wait_without_blocking_ask(self):
-        HookState(A).set_checked_in_activity(_activity())
+    def test_no_wait_without_check_in(self):
         sleep, now = _clock()
         assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
 
-    def test_no_wait_for_silent_ask(self):
+    def test_no_wait_on_completed_activity(self):
+        from src.services.activity_service import update_activity
+
         act = _activity()
-        _ask(act, notify=False)
+        update_activity(act, status="completed")
         HookState(A).set_checked_in_activity(act)
         sleep, now = _clock()
+        assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
+
+    def test_reads_check_in_written_by_parallel_stop_hook(self):
+        act = _activity()
+        ask_id = _ask(act)
+        state = HookState(A)
+        sleep, now = _clock(
+            lambda: state.set_checked_in_activity(act),  # 同じStopのstop_hookが後から書く
+            lambda: ask_service.answer_ask(ask_id, "それで"),
+        )
+        code, stderr = _run_waiter(A, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+
+    def test_waits_without_ask_and_picks_up_ask_made_later(self):
+        act = _activity()
+        HookState(A).set_checked_in_activity(act)
+        made = {}
+
+        def _make_and_answer():
+            made["id"] = _ask(act)
+            ask_service.answer_ask(made["id"], "それで")
+
+        sleep, now = _clock(None, _make_and_answer)
+        code, stderr = _run_waiter(A, sleep=sleep, now=now)
+        assert code == 2 and f"#{made['id']}" in stderr
+
+    def test_silent_ask_never_wakes(self):
+        act = _activity()
+        ask_id = _ask(act, notify=False)
+        HookState(A).set_checked_in_activity(act)
+        sleep, now = _clock(
+            lambda: ask_service.answer_ask(ask_id, "それで"),
+            None,
+            None,
+            lambda: HookState(A).set_ask_waiter_gen("newer"),
+        )
         assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
 
     def test_wakes_on_answer_and_claims(self):
@@ -124,6 +161,18 @@ class TestWaiterHook:
         assert ask_id in HookState(A).get_delivered_ask_ids()
         assert ask_wake.is_claimed(ask_id)
         assert ask_wake.live_waiters([act], 10**10) == []
+
+    def test_waits_one_poll_before_deciding(self):
+        """自分でresolve_askしたなら、その1周の間に印が付いて起きない。"""
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        sleep, now = _clock(
+            lambda: ask_service.answer_ask(ask_id, "それで"),
+            lambda: ask_wake.claim(ask_id, A),  # PostToolUseが少し遅れて印を取る
+            lambda: HookState(A).set_ask_waiter_gen("newer"),
+        )
+        assert _run_waiter(A, sleep=sleep, now=now) == (0, "")
 
     def test_picks_up_answered_ask_nobody_claimed(self):
         act = _activity()
@@ -140,7 +189,7 @@ class TestWaiterHook:
         ask_service.answer_ask(ask_id, "それで")
         ask_wake.claim(ask_id, A)
         HookState(B).set_checked_in_activity(act)
-        sleep, now = _clock()
+        sleep, now = _clock(None, None, lambda: HookState(B).set_ask_waiter_gen("newer"))
         assert _run_waiter(B, sleep=sleep, now=now) == (0, "")
 
     def test_older_waiter_yields_to_newer(self):
@@ -152,16 +201,22 @@ class TestWaiterHook:
 
         def _answer():
             ask_service.answer_ask(ask_id, "それで")
-            ask_wake.beat(act, B, "gb", 10**9)
+            ask_wake.beat(act, B, "gb", 10**9, 10**9)
 
         def _b_wakes():
             assert ask_wake.decide_for_waiter(ask_id, [act], B, "gb", 10**9) == "wake"
 
-        sleep, _ = _clock(_answer, None, _b_wakes)
+        sleep, _ = _clock(_answer, None, _b_wakes, None, lambda: HookState(A).set_ask_waiter_gen("x"))
         code, _ = _run_waiter(A, sleep=sleep, now=lambda: 10**9)
-        # Aは起きずに待ち続け、Bが引き取ったら降りる
         assert code == 0
         assert ask_id not in HookState(A).get_delivered_ask_ids()
+
+    def test_waiter_removed_by_sweep_rejoins(self):
+        ask_wake.register_waiter(1, A, "ga", 100.0)
+        # スリープ明けにBが登録し、古いAの行を掃いた
+        ask_wake.register_waiter(1, B, "gb", 1000.0)
+        assert ask_wake.beat(1, A, "ga", 1001.0, 100.0) is True
+        assert {e["session_id"] for e in ask_wake.live_waiters([1], 1001.0)} == {A, B}
 
     def test_new_stop_ends_previous_wait(self):
         act = _activity()
@@ -225,3 +280,19 @@ class TestSelfAction:
         _run_self(A, ask_id, agent_type="general-purpose")
         assert HookState(A).get_tracked_ask_ids() == [ask_id]
         assert ask_id not in HookState(A).get_delivered_ask_ids()
+
+
+class TestPromptListClaims:
+    def test_answer_shown_in_prompt_list_is_claimed(self, monkeypatch):
+        from hooks import ask_notify_section
+
+        monkeypatch.setattr(ask_notify_section, "is_remote_connection", lambda: False)
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).add_tracked_ask_ids([ask_id])
+        ask_service.answer_ask(ask_id, "それで")
+        lines = ask_notify_section.build_ask_notify_lines(A)
+        assert any(f"#{ask_id}" in line or str(ask_id) in line for line in lines)
+        # 同じ作業の別の窓は、この回答で起きない
+        assert ask_wake.is_claimed(ask_id)
+        assert ask_wake.decide_for_waiter(ask_id, [act], B, "gb", 0.0) == "skip"

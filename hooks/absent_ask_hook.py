@@ -436,14 +436,20 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
         return 0
 
     # 2. 回答を待つ（世代が変わっても待つ。人が戻ればon_user_returnedが取り下げる）
+    resolved_seen = False
     while True:
         if claude_pid is not None and not is_process_alive(claude_pid):
             return 0
         status = _ask_status(ask_id)
         if status in ("answered", "promoted", "dismissed"):
+            if not resolved_seen:
+                # 自分でresolve_askしたなら、少しの間に知らせ済みになるので待ってから見る
+                resolved_seen = True
+                sleep(ask_wake.SELF_ACTION_GRACE_SECONDS)
             if ask_id in state.get_delivered_ask_ids():
-                return 0  # 次の発話の一覧で先に知らせた
-            # 同じ作業で後からターンを終えた窓の待機が生きていれば、そちらが起きる
+                return 0  # 次の発話の一覧で先に知らせた（自分で処理した分も含む）
+            # 同じ作業で後からターンを終えた窓の待機が生きていれば、そちらが起きる。
+            # 譲った間も、引き取られるかその待機が居なくなるまで見守る
             verdict = ask_wake.decide_for_asker(ask_id, _ask_blocks(ask_id), session_id, now())
             if verdict == "skip":
                 return 0
@@ -451,7 +457,7 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
                 state.mark_asks_delivered([ask_id])
                 sys.stderr.write(_ANSWERED_TEMPLATE.format(id=ask_id, status=status) + "\n")
                 return 2
-        if status not in (None, "open"):
+        elif status is not None and status != "open":
             return 0
         if now() - start > WAIT_LIMIT_SECONDS:
             return 0

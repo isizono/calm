@@ -445,3 +445,35 @@ class TestSessionEnds:
         assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is not None
         assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is None
         assert len(_asks(temp_db)) == 1
+
+
+class TestYieldsToLastWindow:
+    def test_auto_ask_answer_goes_to_newer_window_then_stops(self, temp_db):
+        from hooks import ask_wake
+
+        act = _checked_in_activity()
+        other = {}
+        clock = {}
+
+        def _answer():
+            ask_id = _auto_ids()[0]
+            other["id"] = ask_id
+            ask_wake.register_waiter(act, "sess-other", "go", clock["now"]())
+            ask_service.answer_ask(ask_id, "変えてよい")
+
+        def _other_wakes():
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+            assert ask_wake.decide_for_waiter(other["id"], [act], "sess-other", "go", t) == "wake"
+
+        def _beat():
+            # 時計はこの直後に1周ぶん進むので、その先の時刻で生存の印を付ける
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+
+        effects = [None] * 15 + [_answer, _beat, _other_wakes]
+        sleep, now = _clock(*effects)
+        clock["now"] = now
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert (code, stderr) == (0, "")
+        assert other["id"] not in HookState(SESSION).get_delivered_ask_ids()

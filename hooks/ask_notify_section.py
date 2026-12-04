@@ -100,8 +100,7 @@ def build_ask_notify_lines(
     if budget_chars is None:
         lines = [header, *item_lines]
         resolved_ids = [a["id_raw"] for a in resolved if isinstance(a.get("id_raw"), int)]
-        state.mark_asks_delivered(resolved_ids)
-        state.add_notified_ask_ids(resolved_ids)
+        _deliver(state, session_id, resolved_ids)
         return lines
 
     lines = [header]
@@ -123,9 +122,24 @@ def build_ask_notify_lines(
         lines[0] = f"askの回答が届いています（{len(consumed)}件）:"
 
     resolved_ids = [a["id_raw"] for a in consumed if isinstance(a.get("id_raw"), int)]
-    state.mark_asks_delivered(resolved_ids)
-    state.add_notified_ask_ids(resolved_ids)
+    _deliver(state, session_id, resolved_ids)
     return lines
+
+
+def _deliver(state: HookState, session_id: str, ask_ids: list[int]) -> None:
+    """一覧で知らせた回答を、このセッションで知らせ済みにし、引き取りの印も取る。
+
+    印を取らないと、同じ作業の別の窓（hooks/ask_waiter_hook.py）が同じ回答で起きてしまう。
+    """
+    state.mark_asks_delivered(ask_ids)
+    state.add_notified_ask_ids(ask_ids)
+    try:
+        from hooks import ask_wake
+
+        for ask_id in ask_ids:
+            ask_wake.claim(ask_id, session_id)
+    except Exception:
+        pass
 
 
 def _format_ask_line(ask: dict) -> str:

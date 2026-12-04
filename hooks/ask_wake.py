@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -25,6 +26,9 @@ import filelock
 from hooks.hook_state import HookState
 
 POLL_INTERVAL_SECONDS = 15
+# 回答・振り分けを見てから判定するまでの間。そのセッション自身がresolve_askで処理した
+# なら、この間にPostToolUse（hooks/ask_self_action_hook.py）が知らせ済み・印を付ける
+SELF_ACTION_GRACE_SECONDS = 5
 # 生存の印がこれより古い待機は、落ちたとみなして名簿から外す
 BEAT_STALE_SECONDS = POLL_INTERVAL_SECONDS * 4
 # 引き取りの印を残す期間（これより古い印は掃除する）
@@ -33,8 +37,19 @@ CLAIM_KEEP_SECONDS = 14 * 86400
 RESOLVED_STATUSES = ("answered", "promoted", "dismissed")
 
 
+def _db_key() -> str:
+    """名簿・印をDBごとに分けるための短い鍵（開発用DB等と番号が重ならないように）。"""
+    try:
+        from src.db import get_db_path
+
+        raw = str(Path(get_db_path()).resolve())
+    except Exception:
+        raw = "default"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def _dir(name: str) -> Path:
-    path = HookState.BASE_DIR / name
+    path = HookState.BASE_DIR / name / _db_key()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -83,16 +98,27 @@ def register_waiter(activity_id: int, session_id: str, gen: str, now: float) -> 
         _write_entries(activity_id, entries)
 
 
-def beat(activity_id: int, session_id: str, gen: str, now: float) -> bool:
-    """生存の印を更新する。名簿から自分の行が消えていたらFalse（別の待機に置き換えられた）。"""
-    with _registry_lock(activity_id):
-        entries = _read_entries(activity_id)
-        mine = [e for e in entries if _is_me(e, session_id, gen)]
-        if not mine:
-            return False
-        for e in mine:
-            e["beat"] = now
-        _write_entries(activity_id, entries)
+def beat(activity_id: int, session_id: str, gen: str, now: float, stopped_at: float) -> bool:
+    """生存の印を更新する。
+
+    同じセッションの別の世代に置き換えられていたらFalse（新しい待機に任せて降りる）。
+    自分の行が掃除で消されていただけ（スリープ明けに他の窓が古い行を掃いた等）なら
+    行を足し直して続ける。名簿のロックが取れなかった周は、何もせず続ける。
+    """
+    try:
+        with _registry_lock(activity_id):
+            entries = _read_entries(activity_id)
+            if any(e.get("session_id") == session_id and e.get("gen") != gen for e in entries):
+                return False
+            mine = [e for e in entries if _is_me(e, session_id, gen)]
+            if mine:
+                for e in mine:
+                    e["beat"] = now
+            else:
+                entries.append({"session_id": session_id, "gen": gen, "stopped_at": stopped_at, "beat": now})
+            _write_entries(activity_id, entries)
+            return True
+    except filelock.Timeout:
         return True
 
 

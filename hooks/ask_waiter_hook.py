@@ -7,13 +7,18 @@ askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、
 いる窓が回答を拾える。
 
 待つのは次のask（どれも通知希望のもの）:
-- 待っている間に開いていたaskが、回答・振り分けされたとき
+- 待ち始めた後に回答・振り分けされたask（待ち始めた後に積まれたものも含む）
 - 回答済みのまま振り分けされていないask（直近7日に回答されたもの）。質問した
   セッションが閉じていて誰も拾っていないものを、この窓が引き取る
+どの窓かが既に知らせた（引き取りの印がある）ものは待たない。回答・振り分けを
+見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
+印が付く。hooks/ask_self_action_hook.py）。
 
-この作業を止めているaskが1件も無ければ待たない。次のStop（同じセッションの
-新しい待機）・セッションの終了で抜ける。サブエージェント・無人実行・リモート
-接続では動かない。想定外の例外はすべて握って exit 0 にする。
+check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
+積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
+読み直す（同じStopで別のhookが書くので、待ち始めは前の値のことがある）。
+次のStop（同じセッションの新しい待機）・セッションの終了で抜ける。サブエージェント・
+無人実行・リモート接続では動かない。想定外の例外はすべて握って exit 0 にする。
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ from src.infra.lock_file import is_process_alive
 
 WAIT_LIMIT_SECONDS = 86400 - 300
 PICKUP_DAYS = 7
+START_GRACE_SECONDS = 3
 
 _TEMPLATE = (
     "CALM: この作業を止めていたask {ids} に回答がありました。"
@@ -68,16 +74,18 @@ def _activity_status(db_path: str, activity_id: int) -> str | None:
         conn.close()
 
 
-def _blocking_asks(db_path: str, activity_id: int) -> list[tuple] | None:
-    """(id, status) のリスト。開いているものと、直近に回答されて未振り分けのもの、
-    振り分け済みのもの（開いていたものの行き先を見るため）。通知希望のものだけ。"""
+def _blocking_asks(db_path: str, activity_id: int, since: float) -> list[tuple] | None:
+    """(id, status, fresh) のリスト。開いているもの、直近に回答されたもの、振り分け済みの
+    もの。通知希望のものだけ。freshは待ち始め（since）より後に回答されたか。"""
     conn = _connect(db_path)
     if conn is None:
         return None
     try:
         return conn.execute(
             f"""
-            SELECT a.id, a.status FROM asks a
+            SELECT a.id, a.status,
+                   COALESCE(a.answered_at >= datetime(?, 'unixepoch'), 0)
+            FROM asks a
             JOIN ask_blocks b ON b.ask_id = a.id
             WHERE b.activity_id = ? AND a.notify_wanted = 1
               AND (a.status = 'open'
@@ -85,7 +93,7 @@ def _blocking_asks(db_path: str, activity_id: int) -> list[tuple] | None:
                    OR a.status IN ('promoted', 'dismissed'))
             ORDER BY a.id
             """,
-            (activity_id,),
+            (int(since), activity_id),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -113,12 +121,14 @@ def _read_int_env(name: str) -> int | None:
         return None
 
 
-def _candidates(rows: list[tuple], seen_open: set[int], delivered: set[int]) -> list[int]:
+def _candidates(rows: list[tuple], seen_open: set[int], done: set[int]) -> list[int]:
     out = []
-    for ask_id, status in rows:
-        if ask_id in delivered:
+    for ask_id, status, fresh in rows:
+        if ask_id in done:
             continue
-        if status == "answered" or (status in ("promoted", "dismissed") and ask_id in seen_open):
+        if status == "answered" or (
+            status in ("promoted", "dismissed") and (ask_id in seen_open or fresh)
+        ):
             out.append(ask_id)
     return out
 
@@ -129,7 +139,10 @@ def wait_for_answers(
     state = HookState(session_id)
     claude_pid = _read_int_env("CLAUDE_PID")
     start = now()
+    stopped_at = start
     seen_open: set[int] = set()
+    # 回答・振り分けを見た周。1周おいてから判定する
+    resolved_seen: set[int] = set()
     ask_wake.register_waiter(activity_id, session_id, gen, start)
     try:
         while True:
@@ -138,19 +151,33 @@ def wait_for_answers(
             if claude_pid is not None and not is_process_alive(claude_pid):
                 return 0
             t = now()
-            if not ask_wake.beat(activity_id, session_id, gen, t):
+            current = state.get_checked_in_activity()
+            if current is not None and current != activity_id:
+                # 同じStopでcheck_in先が書き換わった（またはこのターンで別の作業へ移った）
+                if _activity_status(db_path, current) in (None, "completed"):
+                    return 0
+                ask_wake.unregister_waiter(activity_id, session_id, gen)
+                activity_id = current
+                ask_wake.register_waiter(activity_id, session_id, gen, stopped_at)
+                seen_open.clear()
+                resolved_seen.clear()
+            if not ask_wake.beat(activity_id, session_id, gen, t, stopped_at):
                 return 0
-            rows = _blocking_asks(db_path, activity_id)
+            rows = _blocking_asks(db_path, activity_id, start)
             if rows is not None:
-                seen_open |= {ask_id for ask_id, status in rows if status == "open"}
+                seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
                 woke = []
-                for ask_id in _candidates(rows, seen_open, state.get_delivered_ask_ids()):
+                skipped = state.get_delivered_ask_ids()
+                for ask_id in _candidates(rows, seen_open, skipped):
+                    if ask_wake.is_claimed(ask_id):
+                        continue
+                    if ask_id not in resolved_seen:
+                        resolved_seen.add(ask_id)
+                        continue
                     blocks = _blocks_of(db_path, ask_id) or [activity_id]
                     verdict = ask_wake.decide_for_waiter(ask_id, blocks, session_id, gen, t)
                     if verdict == "wake":
                         woke.append(ask_id)
-                    elif verdict == "skip":
-                        seen_open.discard(ask_id)
                 if woke:
                     state.mark_asks_delivered(woke)
                     ids = "、".join(f"#{a}" for a in woke)
@@ -186,19 +213,17 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
 
         activity_id = state.get_checked_in_activity()
         if activity_id is None:
-            return 0
+            # 同じStopで別のhook（stop_hook）がcheck_in先を書くことがあるので、少しおいて読み直す
+            sleep(START_GRACE_SECONDS)
+            if state.get_ask_waiter_gen() != gen:
+                return 0
+            activity_id = state.get_checked_in_activity()
+            if activity_id is None:
+                return 0
         from src.db import get_db_path
 
         db_path = str(get_db_path())
         if _activity_status(db_path, activity_id) in (None, "completed"):
-            return 0
-        rows = _blocking_asks(db_path, activity_id)
-        delivered = state.get_delivered_ask_ids()
-        if not rows or not any(
-            status == "open"
-            or (status == "answered" and ask_id not in delivered and not ask_wake.is_claimed(ask_id))
-            for ask_id, status in rows
-        ):
             return 0
         ask_wake.cleanup_claims(now())
         return wait_for_answers(session_id, activity_id, gen, db_path, sleep=sleep, now=now)

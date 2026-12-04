@@ -11,7 +11,7 @@ resolve_askが成功したら:
   別の窓を、自分が片付けた回答で起こさないため。それ以外のask（よその作業のaskに
   代わりに答えた等）は印を取らず、本来の窓が起きるのに任せる
 
-サブエージェントの呼び出しでは何もしない。DBは読み取り専用で開く。想定外の例外はすべて握って exit 0 にする。
+サブエージェントの呼び出し・リモート接続では何もしない。DBは読み取り専用で開く。想定外の例外はすべて握って exit 0 にする。
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ if str(_project_root) not in sys.path:
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.hook_transcript import _extract_short_name, _is_calm_tool
+from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
 
 
@@ -94,6 +95,9 @@ def main() -> int:
         session_id = data.get("session_id")
         ask_id = _ask_id(data.get("tool_input"))
         if not session_id or ask_id is None or _response_failed(data.get("tool_response")):
+            return 0
+        if is_remote_connection():
+            # askの番号はリモートのDBのもの。ローカルの印・状態と突き合わせない
             return 0
 
         state = HookState(session_id)

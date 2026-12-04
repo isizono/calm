@@ -185,6 +185,7 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
     db_path = _resolve_db_path()
     claude_pid = _read_int_env("CLAUDE_PID")
     start = now()
+    resolved_seen = False
 
     while True:
         if claude_pid is not None and not is_process_alive(claude_pid):
@@ -198,11 +199,17 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
             if not notify_wanted:
                 return 0
             if status in _RESOLVED_STATUSES:
+                if not resolved_seen:
+                    # このセッション自身がresolve_askで処理したなら、少しの間に知らせ済み・
+                    # 引き取りの印が付く（hooks/ask_self_action_hook.py）ので待ってから見る
+                    resolved_seen = True
+                    sleep(ask_wake.SELF_ACTION_GRACE_SECONDS)
                 if ask_id in HookState(session_id).get_delivered_ask_ids():
-                    # 次の発話・SessionStartの一覧で先に知らせ済み
+                    # 次の発話・SessionStartの一覧で先に知らせ済み（自分で処理した分も含む）
                     return 0
                 # このaskが止めている作業で最後にターンを終えた窓の待機が生きていれば、
-                # そちらが起きる（hooks/ask_wake.py）。ここは譲って、引き取られるまで見守る
+                # そちらが起きる（hooks/ask_wake.py）。譲った間も、引き取られるか
+                # その待機が居なくなるまで見守る
                 verdict = ask_wake.decide_for_asker(
                     ask_id, _read_blocks(db_path, ask_id), session_id, now()
                 )
@@ -212,7 +219,7 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
                     template = _ANSWERED_TEMPLATE if status == "answered" else _OTHER_RESOLVED_TEMPLATE
                     sys.stderr.write(template.format(id=ask_id, status=status) + "\n")
                     return 2
-            if status != "open":
+            elif status != "open":
                 return 0
         # db_ok=False（DB未起動・ロック等）は握って次の周期に再試行する
 

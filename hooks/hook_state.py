@@ -457,9 +457,11 @@ if __name__ == "__main__":
     # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
     # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
     # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
+    # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
     _COMPACT_PRESERVE = {
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
-        "sanitize_failure_count", "checkin_block_fired",
+        "sanitize_failure_count", "checkin_block_fired", "ask_waiter_gen",
     }
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
