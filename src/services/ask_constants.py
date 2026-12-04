@@ -1,7 +1,6 @@
-"""自動ask（hooks/absent_ask_hook.py）の目印と、設計上いつも起きる取り下げの理由。
+"""askまわりで、サービスとhookの両方が使う文言・目印。
 
-hookと監査（workflow_audit_service）の両方がこの値を使う。hookからも読み込むので、
-このモジュールは標準ライブラリ以外を読み込まない。
+hookからも読み込むので、このモジュールは標準ライブラリ以外を読み込まない。
 """
 from __future__ import annotations
 
@@ -15,3 +14,8 @@ SUPERSEDED_REASON = "同じセッションの新しい依頼で置き換えた�
 
 # 監査の雑音検出が数えない取り下げ理由
 AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (USER_RETURNED_REASON, SUPERSEDED_REASON)
+
+# add_logs の resolves で閉じた ask の振り分け理由に入れる目印（ask_service.settle_by_record_with_conn）。
+# 記録のidを持たないlogの経路では、hooks/ask_self_action_hook.py がこの目印で
+# 自分の書き込みで閉じたaskを引く。
+RESOLVES_CLOSED_MARK = "resolvesで閉じた"

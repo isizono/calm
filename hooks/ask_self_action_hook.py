@@ -33,6 +33,7 @@ from hooks.hook_state import HookState
 from hooks.hook_transcript import _extract_short_name, _is_calm_tool
 from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
+from src.services.ask_constants import RESOLVES_CLOSED_MARK
 
 # add_logsのresolvesで閉じたaskを引くときに、直前とみなす秒数
 RECENT_SECONDS = 120
@@ -112,10 +113,10 @@ def _asks_closed_by_records(kind: str, record_ids: list[int]) -> list[int]:
             rows = conn.execute(
                 """
                 SELECT id FROM asks
-                WHERE status = 'dismissed' AND triage_reason LIKE '%resolvesで閉じた%'
+                WHERE status = 'dismissed' AND triage_reason LIKE ?
                   AND triaged_at >= datetime('now', ?)
                 """,
-                (f"-{RECENT_SECONDS} seconds",),
+                (f"%{RESOLVES_CLOSED_MARK}%", f"-{RECENT_SECONDS} seconds"),
             ).fetchall()
         return [r[0] for r in rows]
     except sqlite3.Error:

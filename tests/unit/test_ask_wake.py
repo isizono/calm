@@ -169,6 +169,48 @@ class TestWaiterHook:
         assert ask_wake.is_claimed(ask_id)
         assert ask_wake.live_waiters([act], 10**10) == []
 
+    def test_wakes_even_if_recording_delivery_fails(self, monkeypatch):
+        """引き取りの印を取ったあとに知らせ済みの記録が落ちても起きる（印だけ残して
+        誰も起きない状態にしない）。"""
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+
+        def _broken(self, ids):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(HookState, "mark_asks_delivered", _broken)
+        sleep, now = _clock(None, lambda: ask_service.answer_ask(ask_id, "それで"))
+        code, stderr = _run_waiter(A, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+        assert "disk full" not in stderr
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_wakes_even_if_leaving_the_registry_times_out(self, monkeypatch):
+        """起こすと決めたあとに名簿から外すロックが取れなくても起きる。"""
+        import filelock
+
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        real_lock = ask_wake._registry_lock
+        calls = {"n": 0}
+
+        def _lock(activity_id):
+            calls["n"] += 1
+            if calls["n"] > 1 and getattr(_lock, "fail", False):
+                raise filelock.Timeout(str(activity_id))
+            return real_lock(activity_id)
+
+        def _answer():
+            ask_service.answer_ask(ask_id, "それで")
+            _lock.fail = True
+
+        monkeypatch.setattr(ask_wake, "_registry_lock", _lock)
+        sleep, now = _clock(None, _answer)
+        code, stderr = _run_waiter(A, sleep=sleep, now=now)
+        assert code == 2 and f"#{ask_id}" in stderr
+
     def test_waits_one_poll_before_deciding(self):
         """自分でresolve_askしたなら、その1周の間に印が付いて起きない。"""
         act = _activity()
@@ -360,6 +402,25 @@ class TestSelfActionByRecords:
             "add_decisions",
             {"items": [{"decision": "d", "resolves": [1]}]},
             {"created": [{"id_raw": 4242, "resolved_conditions": [{"id_raw": 1}]}], "errors": []},
+        )
+        assert ask_id in HookState(A).get_delivered_ask_ids()
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_log_with_resolves_finds_ask_closed_by_the_service(self):
+        """add_logsのresolvesで閉じたaskは、サービスが付けた振り分け理由の目印で引ける。"""
+        from src.db import get_connection
+
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        ask_service.answer_ask(ask_id, "それで")
+        with get_connection() as conn:
+            ask_service.settle_by_record_with_conn(conn, ask_id, "log", 1, session_id="bridge")
+        self._run(
+            A,
+            "add_logs",
+            {"items": [{"title": "t", "content": "c", "resolves": [1]}]},
+            {"created": [{"id_raw": 1, "resolved_conditions": [{"id_raw": 1}]}], "errors": []},
         )
         assert ask_id in HookState(A).get_delivered_ask_ids()
         assert ask_wake.is_claimed(ask_id)

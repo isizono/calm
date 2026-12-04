@@ -196,12 +196,18 @@ def wait_for_answers(
                     if ask_id not in resolved_seen:
                         resolved_seen.add(ask_id)
                         continue
-                    blocks = _blocks_of(db_path, ask_id) or [activity_id]
-                    verdict = ask_wake.decide_for_waiter(ask_id, blocks, session_id, gen, t)
+                    try:
+                        blocks = _blocks_of(db_path, ask_id) or [activity_id]
+                        verdict = ask_wake.decide_for_waiter(ask_id, blocks, session_id, gen, t)
+                    except Exception:  # noqa: BLE001
+                        # 1件の失敗で、先に引き取った分を起こさずに終わらせない
+                        continue
                     if verdict == "wake":
                         woke.append(ask_id)
                 if woke:
-                    state.mark_asks_delivered(woke)
+                    # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
+                    # （起きないと、印だけ残って誰もこの回答で起きなくなる）
+                    ask_wake.mark_delivered_best_effort(state, woke)
                     ids = "、".join(f"#{a}" for a in woke)
                     sys.stderr.write(
                         _TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)) + "\n"

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from src.db import get_connection
 from src.middleware.arg_alias_middleware import is_known_alias
-from src.services.auto_ask_constants import (
+from src.services.ask_constants import (
     AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
     AUTO_ASK_TAG,
 )

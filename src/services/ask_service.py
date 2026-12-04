@@ -15,6 +15,7 @@ import sqlite3
 
 from src.db import get_connection, row_to_dict
 from src.services import ask_notify, search_service
+from src.services.ask_constants import RESOLVES_CLOSED_MARK
 from src.services.decision_service import add_decisions
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 from src.services.embedding_service import (
@@ -993,7 +994,7 @@ def settle_by_record_with_conn(
     elif row["status"] != "answered" or row["triage"] is not None:
         return {"answered": False, "_notify_wanted": False}
 
-    auto_reason = f"答えは{label}「{title}」に記録済み（resolvesで閉じた）"
+    auto_reason = f"答えは{label}「{title}」に記録済み（{RESOLVES_CLOSED_MARK}）"
     if record_type == "decision":
         conn.execute(
             """

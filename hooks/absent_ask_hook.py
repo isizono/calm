@@ -45,7 +45,7 @@ from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
-from src.services.auto_ask_constants import (
+from src.services.ask_constants import (
     AUTO_ASK_TAG,
     SUPERSEDED_REASON,
     USER_RETURNED_REASON,
@@ -459,7 +459,7 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
             if verdict == "skip":
                 return 0
             if verdict == "wake":
-                state.mark_asks_delivered([ask_id])
+                ask_wake.mark_delivered_best_effort(state, [ask_id])
                 sys.stderr.write(_ANSWERED_TEMPLATE.format(id=ask_id, status=status) + "\n")
                 return 2
         elif status is not None and status != "open":

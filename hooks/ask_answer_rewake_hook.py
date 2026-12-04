@@ -165,14 +165,14 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         try:
             code = _wait_for_resolution(ask_id, session_id, sleep=sleep, now=now)
         finally:
-            lock.release()
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001  起こすかどうかを変えない
+                pass
         if code == 2:
             # 起こして知らせたので、次の発話・SessionStartの一覧（ask_notify_section）
-            # では同じ回答を出さない。
-            try:
-                HookState(session_id).mark_asks_delivered([ask_id])
-            except OSError:
-                pass
+            # では同じ回答を出さない。記録に失敗しても起こす（起床文はもう書いた）
+            ask_wake.mark_delivered_best_effort(HookState(session_id), [ask_id])
         return code
     except Exception:
         return 0

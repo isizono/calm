@@ -125,11 +125,16 @@ def beat(activity_id: int, session_id: str, gen: str, now: float, stopped_at: fl
 
 
 def unregister_waiter(activity_id: int, session_id: str, gen: str) -> None:
-    with _registry_lock(activity_id):
-        entries = _read_entries(activity_id)
-        kept = [e for e in entries if not _is_me(e, session_id, gen)]
-        if len(kept) != len(entries):
-            _write_entries(activity_id, kept)
+    """名簿から外す。失敗しても例外を出さない（呼び出し側の起こす・起こさないを変えない。
+    外し損ねた待機は生存の印が古くなれば数えられなくなる）。"""
+    try:
+        with _registry_lock(activity_id):
+            entries = _read_entries(activity_id)
+            kept = [e for e in entries if not _is_me(e, session_id, gen)]
+            if len(kept) != len(entries):
+                _write_entries(activity_id, kept)
+    except (filelock.Timeout, OSError):
+        pass
 
 
 def live_waiters(activity_ids: list[int], now: float) -> list[dict]:
@@ -157,9 +162,27 @@ def claim(ask_id: int, session_id: str) -> bool:
         fd = os.open(_claim_path(ask_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(session_id)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(session_id)
+    except OSError:
+        # 印だけ残して誰も起きない状態にしない
+        _claim_path(ask_id).unlink(missing_ok=True)
+        return False
     return True
+
+
+def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
+    """引き取りの印を取ったあとの「知らせ済み」の記録。失敗しても起こすのを止めない。
+
+    印を取ってから起きずに終わると、印だけが残ってほかの窓もこの回答で起きなくなる。
+    知らせ済みの記録は二重に知らせないためのもので、落ちても重なるだけで済む。
+    stderrには出さない（起こすときのstderrはそのまま起床文になる）。
+    """
+    try:
+        state.mark_asks_delivered(ask_ids)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def cleanup_claims(now: float | None = None) -> None:
