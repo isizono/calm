@@ -31,7 +31,7 @@ _TARGET_MODULES = [
     "src.infra.session_identity",
     "src.infra.process_signature",
     "hooks.recorder_watch",
-    "hooks.recorder_autostart_hook",
+    "hooks.recorder_session_hook",
     "hooks.ask_answer_rewake_hook",
 ]
 

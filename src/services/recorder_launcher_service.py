@@ -33,6 +33,7 @@ from hooks.recorder_watch import (
     run_dir_for,
     tmux_session_name,
 )
+from src.beta import is_enabled as beta_is_enabled
 from src.infra.process_signature import process_start_signature
 
 SUBPROCESS_TIMEOUT_SEC = 10.0
@@ -41,7 +42,7 @@ SUBPROCESS_TIMEOUT_SEC = 10.0
 # フォルダで信頼確認を出して無人のtmuxが止まり、信頼すると~/.claude.jsonの
 # projectsにフォルダごとのエントリが残るため、セッションごとのrun_dirを
 # cwdにするとエントリが際限なく増える。recorder_runs/の下に置くのは、
-# 自動アタッチのhookが「recorder_runs配下のcwdは記録役自身」とみなして
+# SessionStartのhook（recorder_session_hook）が「recorder_runs配下のcwdは記録役自身」とみなして
 # 何もしない判定をそのまま効かせるため。
 RECORDER_CWD_NAME = "_cwd"
 
@@ -70,6 +71,17 @@ _ALLOWED_GET_TOOLS = (
 )
 
 INITIAL_PROMPT = "起動確認。片が届くまで何もせず `READY` とだけ返してターンを終えよ"
+
+# 記録役を付けられるのは、ベータ機能 recorder を有効にしたときだけ（src/beta.py）。
+BETA_FEATURE = "recorder"
+
+# 記録の判断基準は recording skill が正本で、記録役の指示文には起動時に差し込む
+# （話しているセッション・sync-memory・記録役が同じ基準で判定するため）。
+INSTRUCTIONS_TEMPLATE = Path("hooks") / "recorder_instructions.md"
+RECORDING_SKILL = Path("skills") / "recording" / "SKILL.md"
+CRITERIA_PLACEHOLDER = "{{RECORDING_CRITERIA}}"
+_CRITERIA_BEGIN = "<!-- recorder-criteria:begin -->"
+_CRITERIA_END = "<!-- recorder-criteria:end -->"
 
 
 class RecorderLaunchError(Exception):
@@ -282,6 +294,41 @@ def ensure_cursor(run_dir: Path, main_transcript: Path, *, from_start: bool) -> 
 
 
 # ===================================================================
+# 指示文
+# ===================================================================
+
+
+def recording_criteria(calm_root: Path) -> str:
+    """recording skill の判断基準（recorder-criteriaの印の間）を返す。
+
+    見出しは指示文の「記録すべき出来事の判断基準」節の下に入るよう1段下げる。
+    印が無い・ファイルが読めないときは、基準の無い指示文で記録役を起動しない
+    よう RecorderLaunchError にする。
+    """
+    path = calm_root / RECORDING_SKILL
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise RecorderLaunchError(f"recording skillを読めない: {path}: {e}") from e
+    begin = text.find(_CRITERIA_BEGIN)
+    end = text.find(_CRITERIA_END)
+    if begin < 0 or end < begin:
+        raise RecorderLaunchError(f"recording skillに判断基準の印が無い: {path}")
+    block = text[begin + len(_CRITERIA_BEGIN):end].strip()
+    return "\n".join(
+        "#" + line if line.startswith("## ") else line for line in block.splitlines()
+    )
+
+
+def write_instructions(run_dir: Path, calm_root: Path) -> Path:
+    """記録役の指示文に判断基準を差し込み、実行ディレクトリへ書く。"""
+    template = (calm_root / INSTRUCTIONS_TEMPLATE).read_text(encoding="utf-8")
+    path = run_dir / "instructions.md"
+    path.write_text(template.replace(CRITERIA_PLACEHOLDER, recording_criteria(calm_root)), encoding="utf-8")
+    return path
+
+
+# ===================================================================
 # tmux起動
 # ===================================================================
 
@@ -299,7 +346,7 @@ def build_recorder_shell_command(calm_root: Path, run_dir: Path, recorder_sid: s
         "--settings", str(run_dir / "settings.json"),
         "--strict-mcp-config",
         "--mcp-config", str(run_dir / "mcp.json"),
-        "--append-system-prompt-file", str(calm_root / "hooks" / "recorder_instructions.md"),
+        "--append-system-prompt-file", str(run_dir / "instructions.md"),
         "--permission-mode", "dontAsk",
         "--model", "sonnet",
         INITIAL_PROMPT,
@@ -371,6 +418,7 @@ def start(
 
     write_settings_json(run_dir, calm_root)
     write_mcp_json(run_dir, calm_root)
+    write_instructions(run_dir, calm_root)
     ensure_cursor(run_dir, main_transcript, from_start=from_start)
 
     cwd = recorder_cwd()
@@ -476,7 +524,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="記録役セッションの起動・停止・状態確認")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start", help="記録役を起動する(二重起動は無視する)")
+    p_start = sub.add_parser(
+        "start",
+        help="記録役を起動する(二重起動は無視する)。ベータ機能recorderが有効なときだけ使える",
+    )
     p_start.add_argument("--session-id", help="既定: $CLAUDE_CODE_SESSION_ID")
     p_start.add_argument("--pid", type=int, help="既定: $CLAUDE_PID")
     p_start.add_argument("--transcript", help="既定: ~/.claude/projects/*/<session-id>.jsonlをglob")
@@ -500,6 +551,15 @@ def main(argv: list[str] | None = None) -> None:
     p_status.add_argument("--session-id", help="既定: $CLAUDE_CODE_SESSION_ID")
 
     args = parser.parse_args(argv)
+
+    if args.command == "start" and not beta_is_enabled(BETA_FEATURE):
+        # 見張りが立て直す restart は、既に付けた記録役の続きなので止めない。
+        print(
+            "エラー: 記録役はベータ機能です。CALM_BETAにrecorderを入れたときだけ付けられます"
+            "（docs/setup.mdの「ベータ機能」）",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     try:
         if args.command == "start":

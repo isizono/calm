@@ -550,9 +550,11 @@ def collect_and_assemble(
         from src.services import wait_evidence_service
 
         waiting_records = wait_evidence_service.later_records_for_activities(conn, [activity_id]).get(activity_id)
+        unrecorded_wait = wait_evidence_service.unrecorded_waiting_activity_ids(conn, [activity_id])
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
                 "later_records": waiting_records,
                 "later_records_hint": wait_evidence_service.HINT if waiting_records else None,
                 "asks": _cap_asks(pending_asks, activity_id),

@@ -13,7 +13,11 @@ from src.services.direction_service import (
 )
 from src.services.relation_service import add_relation
 from src.services.topic_service import add_topic
-from tests.helpers import add_decision, retract_decision
+from tests.helpers import (
+    add_decision,
+    insert_legacy_open_question_decision,
+    retract_decision,
+)
 
 DIRECTION_TAG = f"{DIRECTION_NAMESPACE}:{DIRECTION_NAME}"
 DOMAIN_TAG = "domain:direction-test"
@@ -95,6 +99,22 @@ class TestGetDirectionDecisions:
             conn.close()
         assert len(results) == 1
         assert results[0]["decision"] == "方向性の決定"
+
+    def test_legacy_open_question_decision_is_neither_listed_nor_counted(self, temp_db, topic_id):
+        live = _add_direction_decision(topic_id, "方向性の決定", "方向性1")
+        legacy_id = insert_legacy_open_question_decision("[議論中] 方向はまだ決めていない", topic_id)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO decision_tags (decision_id, tag_id) VALUES (?, ?)",
+                (legacy_id, get_direction_tag_id(conn)),
+            )
+            conn.commit()
+            listed = [d["id"] for d in get_direction_decisions(conn)]
+            counted = count_direction_decisions(conn)
+        finally:
+            conn.close()
+        assert (listed, counted) == ([live["decision_id"]], 1)
 
     def test_topic_inherited_tag_does_not_count_as_direction(self, temp_db):
         """topicにlayer:directionタグが付いていても、decision自体に直付けしなければ対象外"""
@@ -233,6 +253,22 @@ class TestCountDirectionDecisions:
             conn.close()
         assert scoped == 1
         assert unscoped == 2
+
+    def test_retracted_successor_does_not_hide_old_direction(self, temp_db, topic_id):
+        """取り下げた後継は古い方向性を置き換えていない扱いで、COUNT版とget版が同じ答えを返す"""
+        old = _add_direction_decision(topic_id, "旧方向性", "旧")
+        new = _add_direction_decision(topic_id, "誤った新方向性", "誤")
+        _link_supersede(new["decision_id"], old["decision_id"])
+        retract_decision(new["decision_id"])
+
+        conn = get_connection()
+        try:
+            listed = [d["id"] for d in get_direction_decisions(conn)]
+            counted = count_direction_decisions(conn)
+        finally:
+            conn.close()
+        assert listed == [old["decision_id"]]
+        assert counted == 1
 
     def test_matches_get_direction_decisions_length(self, temp_db, topic_id):
         """COUNT版とget版のactive件数が一致する（supersede除外規則の等価性を保証）"""

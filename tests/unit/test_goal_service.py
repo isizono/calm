@@ -10,12 +10,15 @@ signal 記録、並行書き込みの直列化を検証する。
 import threading
 import time
 
+import pytest
+
 from src.db import get_connection
 from src.services import ask_service as ak
 from src.services import goal_service as gs
 from src.services.activity_service import add_activity, update_activity
 from src.services.decision_service import add_decisions
 from src.services.topic_service import add_topic
+from tests.helpers import insert_legacy_open_question_decision
 
 
 def _activity(title: str = "a1") -> int:
@@ -26,6 +29,8 @@ def _activity(title: str = "a1") -> int:
 
 def _decision(title: str = "決定") -> int:
     topic_id = add_topic(title=f"topic-{title}", description="d", tags=["domain:test"])["topic_id"]
+    if title.startswith("[議論中]"):
+        return insert_legacy_open_question_decision(title, topic_id)
     result = add_decisions(
         [{"topic_id": topic_id, "decision": title, "reason": "理由", "tags": ["domain:test"]}]
     )
@@ -796,6 +801,15 @@ class TestAutoWaiveOnJudge:
         gs.judge_goal(goal_id, "failed", note="やめる")
         assert self._states(ids) == self._judged()
 
+    @pytest.mark.parametrize(("judged_by", "checked_by"), [("session", "claude"), ("human", "human")])
+    def test_auto_waive_records_who_checked(self, temp_db, judged_by, checked_by):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる", judged_by=judged_by)
+        rows = list(map(_condition_row, ids))
+        # 判定で状態を変えた2件だけに確認の主体と時刻が入り、元から閉じていた2件は触らない
+        assert [r["checked_by"] for r in rows] == [checked_by, checked_by, None, None]
+        assert [r["checked_at"] is not None for r in rows] == [True, True, False, False]
+
     def test_rejected_achieved_leaves_conditions(self, temp_db):
         goal_id, ids = self._goal()
         result = gs.judge_goal(goal_id, "achieved")
@@ -808,6 +822,13 @@ class TestAutoWaiveOnJudge:
         gs.update_goal(goal_id, reopen_reason="早すぎた")
         assert self._states(ids) == self._initial()
         assert gs.judge_goal(goal_id, "achieved")["error"]["code"] == "GOAL_NOT_READY"
+
+    def test_reopen_drops_the_check_written_by_the_judgment(self, temp_db):
+        goal_id, ids = self._goal()
+        gs.judge_goal(goal_id, "failed", note="やめる", judged_by="human")
+        gs.update_goal(goal_id, reopen_reason="早すぎた")
+        rows = list(map(_condition_row, ids))
+        assert [(r["checked_by"], r["checked_at"]) for r in rows[:2]] == [(None, None), (None, None)]
 
     def test_changes_in_reopen_call_apply_to_restored_conditions(self, temp_db):
         goal_id, ids = self._goal()

@@ -23,6 +23,10 @@ from src.middleware.arg_alias_middleware import is_known_alias
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
 from src.services.tag_service import resolve_tag_ids
+from src.services.wait_evidence_service import (
+    HUMAN_WAIT_CONDITION_WHERE,
+    ask_bound_to_human_wait_sql,
+)
 
 DEFAULT_DAYS = 7
 MAX_DAYS = 3650
@@ -209,7 +213,10 @@ def _detect_closed_goal_leftover(conn: sqlite3.Connection, window: _Window, _: _
     """判定済みgoalに残ったopen条件。
 
     判定済みは verdict ではなく closed で見る。差し戻したgoalは verdict を残したまま
-    closed=0 に戻り、その条件は生きているため。
+    closed=0 に戻り、その条件は生きているため。judge_goal は判定時に残りの条件を
+    waived にするので、新しく判定したgoalはここに出ない。出るのはそうなる前に判定した
+    旧データと、判定後に直接書き換えられた条件で、旧データは保守スクリプト
+    scripts/waive_closed_goal_leftovers.py で一度だけ片付ける。
     """
     rows = conn.execute(
         """
@@ -242,20 +249,21 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
     """open ask と、未判定goalの人担当のopen条件を、待ち始めの古い順に1列で並べる。
 
     askは初出時刻、条件は最終更新時刻から数える（条件には開いた時刻の列が無い。
-    get_overviewの経過日数と同じ近似）。判定済みgoalの条件は closed_goal_leftover で数える。
+    get_overviewの経過日数と同じ近似）。紐づく作業が無いgoalの条件も数える（get_overviewの
+    goal_human_staleと同じ集合）。判定済みgoalの条件は closed_goal_leftover で数える。
+    人待ちの正本は条件なので、人待ちの条件に束縛されたopenのaskは並べない（条件の行で数える）。
     """
     rows = conn.execute(
         """
         SELECT 'ask' AS type, k.id AS id, k.question AS title, k.first_seen_at AS since,
                NULL AS goal_id
         FROM asks k
-        WHERE k.status = 'open'
+        WHERE k.status = 'open' AND NOT """ + ask_bound_to_human_wait_sql("k") + """
         UNION ALL
         SELECT 'goal_condition', gc.id, gc.statement, gc.updated_at, g.id
         FROM goal_conditions gc
         JOIN goals g ON g.id = gc.goal_id
-        WHERE gc.actor = 'human' AND gc.state = 'open' AND g.closed = 0
-          AND EXISTS (SELECT 1 FROM goal_activities ga WHERE ga.goal_id = g.id)
+        WHERE """ + HUMAN_WAIT_CONDITION_WHERE + """
         ORDER BY since ASC, type ASC, id ASC
         """
     ).fetchall()

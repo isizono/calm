@@ -290,6 +290,41 @@ class TestAwaitingHumanGoalConditions:
         assert item["activity"] == {"id_raw": act, "title": "w", "status": "in_progress"}
         assert section["goal_human_stale"]["items"] == []
 
+    def test_ask_bound_to_a_human_condition_is_shown_once_as_the_condition(self, temp_db):
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-ask", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+
+        section = ov.get_overview()["awaiting_human"]
+
+        # 人待ちの正本は条件。askは条件の側に添えて、itemsには出さない
+        assert (section["items"], section["total_count"]) == ([], 0)
+        (item,) = section["goal_human_waiting"]["items"]
+        assert (item["statement"], item["ask"]) == ("AとBどっち", {"id_raw": ask_id})
+
+    def test_condition_bound_to_an_answered_ask_is_not_a_human_wait(self, temp_db):
+        """人が答えた後、振り分けまでの間は人待ちに出さない（残りはAIの振り分け）。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-answered", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        ask_service.answer_ask(ask_id, "A")
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert (section["items"], section["total_count"]) == ([], 0)
+        assert section["goal_human_waiting"]["items"] == []
+        assert section["goal_human_stale"]["items"] == []
+
+    def test_ask_bound_to_no_condition_is_shown_as_an_ask(self, temp_db):
+        act = _make_activity(status="in_progress")
+        ask_id = ask_service.add_ask("goalの無い作業の問い", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        meta_id = ask_service.add_ask("この方針をruleにしてよい？", tags=["domain:test"], blocks=[act], kind="meta", notify=False)["id"]
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert sorted(i["id_raw"] for i in section["items"]) == sorted([ask_id, meta_id])
+        assert section["total_count"] == 2
+
     @pytest.mark.parametrize("status", ["completed", "shelved"])
     def test_open_human_condition_left_on_finished_activity_is_stale(self, temp_db, status):
         act = _make_activity(status="in_progress")
@@ -300,6 +335,25 @@ class TestAwaitingHumanGoalConditions:
 
         assert section["goal_human_waiting"]["items"] == []
         assert [i["statement"] for i in section["goal_human_stale"]["items"]] == ["閉じ忘れ"]
+
+    def test_open_human_condition_of_goal_without_activities_is_stale(self, temp_db):
+        """activityの削除（CASCADE）でgoal_activitiesが空になっても、人の条件は窓から消えない。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-orphan", [{"statement": "作業の無いgoalの待ち", "actor": "human"}])
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM activities WHERE id = ?", (act,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert section["goal_human_waiting"]["items"] == []
+        stale = section["goal_human_stale"]["items"]
+        assert [(i["statement"], i["goal_handle"], i["activity"]) for i in stale] == [
+            ("作業の無いgoalの待ち", "g-orphan", None)
+        ]
 
     def test_satisfied_human_condition_is_not_listed(self, temp_db):
         act = _make_activity(status="in_progress")

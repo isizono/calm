@@ -36,6 +36,7 @@ from src.services.supersede_service import (
     compute_destabilization_info_batch,
     compute_supersede_info_batch,
     get_superseded_by_batch,
+    open_question_decision_sql,
 )
 from src.services.tag_service import get_effective_tags_batch_by_ids
 
@@ -412,6 +413,9 @@ def collect_precedents_with_conn(
 ) -> dict:
     """topic 群の非 retract decision を全件列挙し、予算配分・構造化して返す。
 
+    旧運用の未決の印（「[議論中]」）で始まる decision は判例ではないので列挙しない
+    （decisions_total にも数えない）。
+
     複数 topic に belongs_to する decision は、選択順で最初に現れた topic 側にのみ
     本文を置く（owner）。他方の topic では detail="index" + also_in 注記になる。
     件数（decisions_total）はこの重複排除より前、topic ごとの実件数で数える。
@@ -459,9 +463,9 @@ def collect_precedents_with_conn(
             JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id
                             AND r.target_type = 'topic' AND r.target_id = ?
                             AND r.relation_type = 'belongs_to'
-            WHERE d.retracted_at IS NULL
+            WHERE d.retracted_at IS NULL AND NOT {open_question}
             ORDER BY d.created_at ASC, d.id ASC
-            """,
+            """.format(open_question=open_question_decision_sql("d")),
             (topic_id,),
         ).fetchall()
         topic_decisions[topic_id] = [row_to_dict(r) for r in dec_rows]

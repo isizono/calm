@@ -358,7 +358,7 @@ def add_logs(items: list[dict]) -> dict:
         - title (str, optional): 省略時はcontentの先頭行
         - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
-          satisfied・bound=このログにする（束縛先のopen askはansweredに）。openでない・
+          satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
           activity/decision等に束縛済みならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
@@ -385,7 +385,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
 
     items: 決定事項の配列。各要素は
         - topic_id (int, 必須)
-        - decision (str, 必須): 決定内容
+        - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
           docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
@@ -394,12 +394,15 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
+        - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
+          （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
         layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
         precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions。形状の詳細は
+        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions、supersedes指定の
+        要素にはsupersedes（とpinが移ればpins_transferred）。形状の詳細は
         docs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
@@ -748,7 +751,7 @@ def get_by_ids(
     Returns:
         取得結果（各アイテムの詳細情報）
         typeが'decision'のとき、is_superseded（bool）とsuperseded_by（最新1hopのsupersede元id、
-        無ければnull）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
+        無ければnull。取り下げ済みの後継は数えない）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
         書式は docs/precedent-format.md）があれば precedent（get_decisionsと同形のコンパクト形）
         が付く。節が無いdecisionにはキー自体が無い
         未resolveなdestabilizesエッジを持つdecisionには destabilization（{destabilized_by,
@@ -1243,9 +1246,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
       （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
     - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
-    - awaiting_human: open askのitems、回答済み未トリアージのtriage_pending_count/triage_pending_items
-      （kind="meta"はlimitに関わらず必ず含む）、未判定goalの人担当のopenな条件（goal_human_waiting と、閉じた
-      activityに残ったgoal_human_stale）
+    - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
+      閉じたがgoalが未判定のgoal_human_stale。束縛したaskのidを添える）。itemsは条件に束縛されないopen ask、
+      回答済み未トリアージのtriage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず必ず含む）
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
@@ -1669,8 +1672,8 @@ def resolve_destabilization(
 
     resolution:
     - "reaffirmed": targetの結論を再確認した（揺らぎ解消、結論変更なし）。
-    - "revised": revised_to_decision_id（新結論のdecision ID）を記録する。
-      supersedesエッジ張り（add_relation(relation_type="supersedes")）は別途呼び出し側で行う。
+    - "revised": revised_to_decision_id（新結論のdecision ID）を記録し、新結論がtargetを置き換える
+      supersedesの辺も同時に張る（pinも移る。戻すならremove_relation）。応答にsupersedes_added。
     - "retracted": targetを実際にretractする（decisions.retracted_atを更新、既存のretract経路と統合）。
 
     エッジ自体（decision_supersedes側）は削除しない（履歴保存）。resolution行が存在する
@@ -1687,7 +1690,7 @@ def resolve_destabilization(
         note: 自由記述の注記
 
     Returns:
-        成功時: {"resolved": bool, "already_resolved": bool}
+        成功時: {"resolved": bool, "already_resolved": bool}（revisedならsupersedes_added、pins_transferred）
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     return destabilization_service.resolve_destabilization(
@@ -2136,7 +2139,7 @@ def get_config(env_kind: str | None = "user") -> dict:
 
     env_varsはcalmが読む環境変数の台帳（src/config_registry.py）と現在値
     （name/kind/default/description/value。valueは未設定ならnull）。env_kindで種類を絞る
-    （user=利用者が調整する値、既定。internal/emergency/session/ci、"all"で全種類）。
+    （user=利用者が調整する値、既定。internal/emergency/session/beta/ci、"all"で全種類）。
 
     read_tool_limitsはtool呼び出し前にレスポンスサイズを見積もるための既定上限一覧。
     search/get_logs/get_decisions/get_timelineの上限は各serviceにハードコードされており
@@ -2361,6 +2364,7 @@ def add_ask(
     context: str | None = None,
     choices: list[str] | None = None,
     notify: bool = True,
+    condition_ids: list[int] | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
@@ -2384,10 +2388,13 @@ def add_ask(
         context: 背景（8000字以内）
         choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
+        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
+            このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
 
     Returns:
-        成功時: {id, deduped, occurrence_count, notify_path, similar_precedents, similar_asks}
-        （notify_pathは未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
+        成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。notify_pathは
+        未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
@@ -2400,6 +2407,7 @@ def add_ask(
         choices=choices,
         session_id=get_caller_session_id(),
         notify=notify,
+        condition_ids=condition_ids,
     )
 
 

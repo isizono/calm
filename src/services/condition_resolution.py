@@ -11,8 +11,6 @@ from __future__ import annotations
 import sqlite3
 from typing import Literal
 
-from src.services.internal_id_patterns import FULLWORD_TO_CODE
-
 VALID_CHECKED_BY = ("claude", "human")
 
 
@@ -35,17 +33,25 @@ def resolve_conditions_with_conn(
     record_type: Literal["log", "decision"],
     record_id: int,
     notify_asks: list[int],
+    session_id: str | None = None,
 ) -> list[dict]:
     """open の条件を satisfied にし、束縛を（record_type, record_id）に向ける。
 
     呼び出し側の SAVEPOINT の中で呼ぶ前提で、エラーは ValueError を投げて
     呼び出し側に item ごと巻き戻させる。拒否するのは、条件が無い・open でない・
     goal が判定済み・束縛が activity/decision/log/material を指している（張り替えると
-    そのポインタを失うため、update_goal で扱わせる）とき。束縛先が open の ask なら、
-    既存の回答経路（answer_ask_with_conn）でその ask を answered にする。通知の
-    書き込みは commit 後に呼び出し側が行うので、通知が要る ask の id を notify_asks に積む。
+    そのポインタを失うため、update_goal で扱わせる）とき。束縛先が ask なら、
+    ask_service.settle_by_record_with_conn でその ask を振り分け済みまで進める（open なら
+    回答者を session_id として answered にし、decision の記録なら promoted・log なら
+    dismissed にする。同じ ask に束縛されたほかの goal の条件も一緒に閉じる）。通知の書き込みは commit 後に呼び出し側が行うので、通知が要る
+    ask の id を notify_asks に積む。
 
-    Returns: [{"id_raw": 条件id, "goal_handle": str}, ...]
+    同じ ask に束縛された別の条件を resolves で閉じたときに一緒に閉じた条件が、別の item や後の
+    呼び出しで渡されたら、エラーにせず already_resolved: true を付けて返す。見分けは note の1行目の
+    印（ask_service.SETTLED_BY_RESOLVES_NOTE）で行うので、そのあと update_goal の set で note を
+    書き換えた条件は見分けられず、従来どおり「open でない」のエラーになる（印を note でなく列で持てば見分けられるが、表の変更が要る）。
+
+    Returns: [{"id_raw": 条件id, "goal_handle": str, "already_resolved"?: True}, ...]
     """
     if record_type not in ("log", "decision"):
         raise ValueError(f"resolves: unsupported record type {record_type!r}")
@@ -53,10 +59,14 @@ def resolve_conditions_with_conn(
     from src.services import ask_service
 
     resolved: list[dict] = []
-    for cond_id in condition_ids:
+    asks_to_settle: list[int] = []
+    # 1段目: 渡された条件を全部確かめて satisfied にし、束縛を記録へ向ける。ask の振り分けは
+    # 2段目でまとめて行う。先に振り分けると、同じ ask に束縛されたほかの goal の条件が
+    # close_ask_conditions_with_conn で閉じ、同じ呼び出しで渡されたその条件が「open でない」で落ちるため
+    for cond_id in dict.fromkeys(condition_ids):
         row = conn.execute(
             """
-            SELECT gc.state, gc.bound_type, gc.bound_id, g.closed, g.handle
+            SELECT gc.state, gc.bound_type, gc.bound_id, gc.note, g.closed, g.handle
             FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
             WHERE gc.id = ?
             """,
@@ -68,22 +78,23 @@ def resolve_conditions_with_conn(
         if row["closed"] == 1:
             raise ValueError(f"resolves: condition {cond_id} belongs to a judged (closed) goal")
         if row["state"] != "open":
+            # 同じ ask に束縛されていた別の条件を resolves で閉じたとき、この条件も一緒に閉じている
+            # （別の item や前の呼び出しで渡した場合）。答えはもう記録にあるので、エラーにせず
+            # 済んだものとして返す
+            first_note_line = (row["note"] or "").split("\n", 1)[0]
+            if (
+                row["state"] == "satisfied"
+                and row["bound_type"] in ("log", "decision")
+                and first_note_line.startswith(ask_service.SETTLED_BY_RESOLVES_NOTE)
+            ):
+                resolved.append({"id_raw": cond_id, "goal_handle": row["handle"], "already_resolved": True})
+                continue
             raise ValueError(f"resolves: condition {cond_id} is {row['state']}, not open")
         if row["bound_type"] not in (None, "ask"):
             raise ValueError(
                 f"resolves: condition {cond_id} is bound to {row['bound_type']} {row['bound_id']}; "
                 "rebinding would lose it, so close it with update_goal (set + note) instead"
             )
-        if row["bound_type"] == "ask":
-            ask = conn.execute("SELECT status FROM asks WHERE id = ?", (row["bound_id"],)).fetchone()
-            if ask is not None and ask["status"] == "open":
-                answer = ask_service.answer_ask_with_conn(
-                    conn, row["bound_id"], f"{FULLWORD_TO_CODE[record_type]}#{record_id} に記録"
-                )
-                if "error" in answer:
-                    raise ValueError(f"resolves: {answer['error']['message']}")
-                if answer.get("_notify_wanted"):
-                    notify_asks.append(row["bound_id"])
         cursor = conn.execute(
             """
             UPDATE goal_conditions
@@ -97,7 +108,19 @@ def resolve_conditions_with_conn(
         )
         if cursor.rowcount != 1:
             raise ValueError(f"resolves: condition {cond_id} is no longer open")
+        if row["bound_type"] == "ask" and row["bound_id"] not in asks_to_settle:
+            asks_to_settle.append(row["bound_id"])
         resolved.append({"id_raw": cond_id, "goal_handle": row["handle"]})
+    # 2段目: 束縛先の ask を1件につき1回だけ振り分ける。渡された条件はもう記録に向いているので、
+    # 閉じるのは同じ ask に束縛されたほかの goal の条件だけになる
+    for ask_id in asks_to_settle:
+        settled = ask_service.settle_by_record_with_conn(
+            conn, ask_id, record_type, record_id, session_id=session_id
+        )
+        if "error" in settled:
+            raise ValueError(f"resolves: {settled['error']['message']}")
+        if settled["_notify_wanted"]:
+            notify_asks.append(ask_id)
     return resolved
 
 
