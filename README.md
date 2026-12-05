@@ -116,6 +116,7 @@ CALMが記録する情報には次の種類があります。
 - [リモートサーバー](docs/remote-server.md) — claude.ai（Web版）から接続するための構成手順
 - [トラブルシューティング](docs/troubleshooting.md) — 動作確認の手順、よくある詰まりとその対処
 - [リファレンス](docs/reference.md) — MCPツール一覧、スキル一覧
+- [利用状況の集計](docs/usage-metrics.md) — transcriptからCALMの使われ方を日ごとに数える
 
 ## ライセンス
 
