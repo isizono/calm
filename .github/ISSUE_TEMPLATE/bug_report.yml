@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        報告ありがとうございます。起票前に README の「よくある詰まり」で解決しないか確認してください。
+        報告ありがとうございます。起票前に [トラブルシューティング](https://github.com/isizono/calm/blob/main/docs/troubleshooting.md) の「よくある詰まり」で解決しないか確認してください。
   - type: textarea
     id: phenomenon
     attributes:
