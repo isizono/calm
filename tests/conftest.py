@@ -78,6 +78,55 @@ def _isolate_claude_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_ask_notify_dir(tmp_path, monkeypatch):
+    """askの通知ファイルの置き場をテストごとの一時パスへ強制する。
+
+    askを回答・見送り・取り下げするテストは<置き場>/<ask_id>.notifyに追記する。
+    既定の置き場は~/.cc-memory/asksで、稼働中のセッションのrewake hookが見張っている。
+    隔離しないと、手元でテストを流すだけで同じ番号の実askに「回答された」という
+    偽の通知が届き、そのaskを待つセッションが起こされうる。
+    """
+    monkeypatch.setenv("CALM_ASK_NOTIFY_DIR", str(tmp_path / "ask-notify"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_db_path(tmp_path, monkeypatch):
+    """temp_dbを使わないテストがsrc.db経由でDBを開いても、実行環境の既定DBに届かないようにする。
+
+    DBのパスの環境変数が無いとsrc.db.get_db_path()は既定の
+    ~/.claude/.claude-code-memory/discussion.dbを返すため、temp_dbを要求しないまま
+    DB接続まで進むテストが、手元の本物のDBを読んだり、無い環境では空のDBファイルを
+    作ったりする。temp_dbはこの値を自分の一時DBで上書きするので、temp_dbを使う
+    テストの挙動は変わらない。
+
+    hooks/配下はCALM_DB_PATHだけを読み、DISCUSSION_DB_PATHを見ないので、この
+    fixtureの対象外。hookのテストはtemp_dbかCALM_DB_PATHを自分で設定すること。
+    また、テスト本体でmonkeypatch.undo()を呼ぶとこのfixtureの差し替えも外れる。
+    """
+    from src.env_compat import env_names
+
+    for key in env_names("CALM_DB_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    # 優先度の低いDISCUSSION_DB_PATHで既定を差し替える。DBのパスを自分で
+    # 設定するテストは、どちらの変数で設定してもこの値より優先される。
+    monkeypatch.setenv("DISCUSSION_DB_PATH", str(tmp_path / "isolated-default.db"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_embedding_stderr_log(tmp_path, monkeypatch):
+    """embeddingサーバー起動時のstderrログの書き先をテストごとの一時パスへ向ける。
+
+    起動処理そのものを検証するテストはPopenを差し替えても、ログファイルは
+    実際に開いて見出しを書く。既定の~/.cache/cc-memory配下に書かせない。
+    """
+    import src.services.embedding_service as emb
+
+    monkeypatch.setattr(
+        emb, "_SERVER_STDERR_LOG_PATH", tmp_path / "embedding-server.stderr.log"
+    )
+
+
+@pytest.fixture(autouse=True)
 def _clear_ow_env(monkeypatch):
     """ow関連の環境変数をテストごとに除去する。
 
