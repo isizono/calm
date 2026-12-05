@@ -28,11 +28,12 @@ def test_get_db_path_with_env():
 def test_get_db_path_default(tmp_path, monkeypatch):
     """環境変数が未設定の場合、デフォルトパスを返す"""
     monkeypatch.delenv("DISCUSSION_DB_PATH", raising=False)
-    # get_db_path()は既定パスの親ディレクトリを作るので、実ホームに作らせない
-    monkeypatch.setenv("HOME", str(tmp_path))
+    # get_db_path()は既定パスの親ディレクトリを作るので、実ホームに作らせない。
+    # WindowsのPath.home()はHOMEでなくUSERPROFILEを見るため、Path.homeごと差し替える
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
     path = get_db_path()
-    assert Path(path).parts[-2:] == (".claude-code-memory", "discussion.db")
+    assert Path(path) == tmp_path / ".claude" / ".claude-code-memory" / "discussion.db"
 
 
 def test_get_db_path_ignores_stale_config_db_path(monkeypatch):
