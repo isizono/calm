@@ -1,16 +1,19 @@
 """MCPサーバーのメインエントリーポイント"""
 import contextlib
 import dataclasses
+import inspect
 import logging
 import os
 import random
 import re
 import socket
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast, get_args
 
+import fastmcp
 from fastmcp import Context, FastMCP
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -79,6 +82,7 @@ from src.services.tag_service import (
 from src.services.tag_service import (
     update_tag as _update_tag,
 )
+from src.skill_catalog import build_skill_provider
 
 logger = logging.getLogger(__name__)
 
@@ -250,8 +254,39 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 )
 
 
+class _FullDocstringMCP(FastMCP):
+    """docstring全文をそのままツールのdescriptionにする。
+
+    FastMCPは既定でdocstringを解析し、Args節を引数スキーマへ移してReturns節以降を
+    descriptionから落とすため、登録の間だけ``__doc__``を外して解析させない。
+    """
+
+    def tool(self, **kwargs):  # type: ignore[override]
+        """``@mcp.tool(...)`` の括弧付きの書き方だけに対応する（装飾子をASTで読む検査がこの書き方を前提にする）。
+
+        ``__doc__`` を一時的に外すため、登録はimport時に単一スレッドで行う前提。
+        """
+        register = super().tool
+
+        def decorator[F: Callable](fn: F) -> F:
+            doc = fn.__doc__
+            description = inspect.getdoc(fn)
+            fn.__doc__ = None
+            try:
+                register(description=description, **kwargs)(fn)
+            finally:
+                fn.__doc__ = doc
+            return fn
+
+        return decorator
+
+
+# ツール一覧は実行中に変わらない。subscriptions/listenを提供すると、開いたままの
+# ストリームが処理中リクエストに数えられ、陳腐化時の自動再起動が進まなくなる。
+fastmcp.settings.enable_subscriptions_listen = False
+
 # MCPサーバーを作成
-mcp = FastMCP("calm", instructions=build_instructions())
+mcp = _FullDocstringMCP("calm", instructions=build_instructions())
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -288,6 +323,9 @@ from src.middleware.destination_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(DestinationCandidateMiddleware())
+
+# MCPサーバーに直接つないだクライアントへskillを配る
+mcp.add_provider(build_skill_provider())
 
 # サーバー再起動後も既存クライアントがMCPセッションを張り直さずに続行できるよう、
 # MCPセッションIDをサーバー側に保持しない（stateless）。呼び出し元の識別は
