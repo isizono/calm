@@ -70,9 +70,18 @@ def _set_caller(monkeypatch, value):
 
 
 def _set_bridge_header(monkeypatch, bridge_id: str | None):
-    """get_caller_session_id()が読みにいく起動器ヘッダを外部境界として差し替える。"""
-    headers = {session_identity.BRIDGE_SESSION_HEADER: bridge_id} if bridge_id else {}
-    monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", lambda: headers)
+    """get_caller_session_id()が読みにいく起動器ヘッダを外部境界として差し替える。
+
+    Noneは起動器を通らない、HTTPの外の接続（ctx.session_idへフォールバックする状態）を表す。
+    """
+    if bridge_id is None:
+        monkeypatch.setattr(session_identity, "_in_http_request", lambda: False)
+        return
+    headers = {session_identity.BRIDGE_SESSION_HEADER: bridge_id}
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
+    monkeypatch.setattr(
+        "fastmcp.server.dependencies.get_http_headers", lambda **_kwargs: headers
+    )
 
 
 def _set_ephemeral_connection(monkeypatch, connection_id: str | None):
