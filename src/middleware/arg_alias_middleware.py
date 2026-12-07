@@ -14,6 +14,8 @@ import mcp.types as mt
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
+from src.services.citations_pure import TYPE_CODE_TO_NAME
+
 # ツール名 -> {取り違えた名前: 正しい名前}。正しい名前が未指定のときだけ書き換える。
 _RENAMES: dict[str, dict[str, str]] = {
     "search": {
@@ -41,8 +43,9 @@ _LIST_ARGS = {"items", "tags", "related", "targets", "changes"}
 # get_by_ids の items に文字列で書かれた要素を dict に直す。"decision:123" / "decision#123"
 # と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
 # （小文字1字+数字は記録の参照とは限らないため）。
-_TYPED_ID = re.compile(r"(?:(?i:(topic|decision|activity|log|material))[:#]|([MDLAT])#?)(\d+)")
-_CODE_TO_TYPE = {"M": "material", "D": "decision", "L": "log", "A": "activity", "T": "topic"}
+_TYPED_ID = re.compile(
+    r"(?:(?i:(topic|decision|activity|log|material))[:#]|([" + "".join(TYPE_CODE_TO_NAME) + r"])#?)(\d+)"
+)
 
 # get_logs / get_decisions は topic_id・activity_id を entity_type + entity_id に直す。
 _ENTITY_TOOLS = {"get_logs", "get_decisions"}
@@ -76,12 +79,12 @@ _WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
         "つながりは get_map(...)、時系列は get_timeline(topic_id=123)",
     ),
     "add_logs": {
-        "related": "add_logs は related を受けません。書いた後に "
+        "related": "書いた後に "
         'add_relation(source_type="log", source_id=<作ったログのid>, '
         'targets=[{"type": "decision", "ids": [123]}]) で結ぶ',
     },
     "add_material": {
-        "topic_id": 'add_material は topic_id を受けません。related=[{"type": "topic", "ids": [123]}] で結ぶ',
+        "topic_id": 'トピックとは related=[{"type": "topic", "ids": [123]}] で結ぶ',
     },
 }
 
@@ -193,7 +196,7 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
 
     if tool == "get_by_ids" and isinstance(args.get("items"), list):
         args["items"] = [
-            {"type": (m[1] or "").lower() or _CODE_TO_TYPE[m[2]], "id": int(m[3])}
+            {"type": (m[1] or "").lower() or TYPE_CODE_TO_NAME[m[2]], "id": int(m[3])}
             if isinstance(v, str) and (m := _TYPED_ID.fullmatch(v.strip()))
             else v
             for v in args["items"]
