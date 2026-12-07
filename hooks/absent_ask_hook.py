@@ -70,6 +70,8 @@ DESCRIPTION_MAX_LEN = 1200
 CHOICES_MAX = 3
 CHOICE_MAX_LEN = 100
 GIT_TIMEOUT_SECONDS = 2
+# 質問の頭に付ける作業名・場所それぞれの上限（依頼の本文が質問から押し出されないように）
+HEAD_PART_MAX_LEN = 80
 
 _KEYWORDS = (
     r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
@@ -101,11 +103,17 @@ _ASKY_END_RE = re.compile(
 _REPORT_HEADING_RE = re.compile(r"^\s*#{1,6}\s.*(?:ふりかえり|振り返り|まとめ|結果|報告)")
 # 依頼欄の選択肢の行: `- A: …` / `**B**：…` / `C) …`
 _CHOICE_RE = re.compile(
-    r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:案\s*)?([A-Z])(?:\*\*)?\s*[:：.)）]\s*(?:\*\*\s*)?(\S.*)$"
+    r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:案\s*)?([A-Z])(?:\*\*)?\s*[:：)）]\s*(?:\*\*\s*)?(\S.*)$"
 )
+_RECOMMEND_RE = re.compile(r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:おすすめ|推奨)")
 # 選択肢の行から見出しだけを残すための区切り（`A: 待つ — 良い点…` の ` — ` 以降を落とす）
-_CHOICE_DETAIL_RE = re.compile(r"\s+(?:[—–]|--|-)\s+|（良い点|\(良い点|[、,]\s*良い点")
-_REMOTE_REPO_RE = re.compile(r"[:/]([^/:\s]+/[^/\s]+?)(?:\.git)?/?$")
+_CHOICE_DETAIL_RE = re.compile(r"\s*(?:—|–|--)\s*|（良い点|\(良い点|[、,]\s*良い点")
+# remoteのURLから owner/name を取る。https://user:token@host/... の認証情報は先に落とす
+_URL_USERINFO_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", re.I)
+_REMOTE_REPO_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://[^/]+/|[^/:@\s]+@[^:/\s]+:)(?:.*/)?([^/:\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.I,
+)
 
 
 def _is_none(body: str) -> bool:
@@ -113,16 +121,27 @@ def _is_none(body: str) -> bool:
     return bool(_NONE_RE.match(first))
 
 
-def _section_body(lines: list[str], *, inline: bool = False) -> str | None:
+def _heading_level(line: str) -> int:
+    m = re.match(r"^\s*(#{1,6})\s", line)
+    return len(m.group(1)) if m else 0
+
+
+def _section_body(lines: list[str], *, inline: bool = False, level: int = 0) -> str | None:
     """依頼欄の本文。空や「なし」はNone。
 
-    見出し形式は次の見出しの手前まで、1行形式（`依頼: …`）は空行か別の項目の手前まで。
+    `## 依頼` のような見出し形式は、同じかより上の階層の見出しの手前まで（`### 選択肢`
+    のような小見出しは欄の中に含める）。`**依頼**` 等の飾りの見出しは次の見出しの手前まで。
+    1行形式（`依頼: …`）は空行か別の項目の手前まで（選択肢・おすすめの行は欄の続きとみなす）。
     """
     body_lines = []
     for i, line in enumerate(lines):
-        if _MD_HEADING_RE.match(line):
+        heading = _heading_level(line)
+        if heading and (level == 0 or heading <= level):
             break
-        if inline and i > 0 and (not line.strip() or _LABEL_LINE_RE.match(line)):
+        if inline and i > 0 and (
+            not line.strip()
+            or (_LABEL_LINE_RE.match(line) and not _CHOICE_RE.match(line) and not _RECOMMEND_RE.match(line))
+        ):
             break
         body_lines.append(line)
     body = "\n".join(body_lines).strip()
@@ -166,7 +185,7 @@ def extract_request(message: str | None) -> str | None:
     for idx in range(len(lines) - 1, -1, -1):
         line = lines[idx]
         if _HEADING_RE.match(line):
-            return _section_body(lines[idx + 1:])
+            return _section_body(lines[idx + 1:], level=_heading_level(line))
         m = _INLINE_RE.match(line)
         if m:
             return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
@@ -184,12 +203,13 @@ def extract_request(message: str | None) -> str | None:
 def extract_choices(request: str) -> list[str] | None:
     """依頼欄の `A: …` の行から、askのchoicesに渡す見出しを返す（2件未満ならNone）。"""
     choices: list[str] = []
-    seen: set[str] = set()
+    expected = "A"
     for line in request.splitlines():
         m = _CHOICE_RE.match(line)
-        if not m or m.group(1) in seen:
+        # A, B, C …と順に並んだ行だけを選択肢とみなす（`Q:`/`A:` の問答などを拾わない）
+        if not m or m.group(1) != expected:
             continue
-        seen.add(m.group(1))
+        expected = chr(ord(expected) + 1)
         body = _CHOICE_DETAIL_RE.split(m.group(2), maxsplit=1)[0].strip().strip("*").strip()
         if not body:
             continue
@@ -225,7 +245,7 @@ def git_location(cwd: str | None) -> tuple[str | None, str | None]:
     repo = None
     url = _git(cwd, "config", "--get", "remote.origin.url")
     if url:
-        m = _REMOTE_REPO_RE.search(url)
+        m = _REMOTE_REPO_RE.match(_URL_USERINFO_RE.sub(r"\1", url))
         if m:
             repo = m.group(1)
     if repo is None:
@@ -379,8 +399,9 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
 
     # 質問の頭に作業名と依頼したときのリポジトリ・ブランチを付ける。人が受け箱で読んだときに
     # 何の話か分かるようにし、同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
-    location = _location_label(pending.get("repo"), pending.get("branch"))
-    head = f"（{activity_title}｜{location}）" if location else f"（{activity_title}）"
+    location = _location_label(pending.get("repo"), pending.get("branch"))[:HEAD_PART_MAX_LEN]
+    title = activity_title[:HEAD_PART_MAX_LEN]
+    head = f"（{title}｜{location}）" if location else f"（{title}）"
     request = pending["request"]
     room = QUESTION_MAX_LEN - len(head)
     question = head + (request if len(request) <= room else request[: room - 1] + "…")
@@ -390,7 +411,7 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
 
     waited = "セッションが終わった" if session_ended else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
     cwd = pending.get("cwd") or "不明"
-    place = f"{location}（{cwd}）" if location else cwd
+    place = f"{location}（{str(cwd)[:HEAD_PART_MAX_LEN * 2]}）" if location else str(cwd)[:HEAD_PART_MAX_LEN * 2]
     if len(description) > DESCRIPTION_MAX_LEN:
         description = description[: DESCRIPTION_MAX_LEN - 1] + "…"
     head_context = (
@@ -407,7 +428,7 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
     room = min(CONTEXT_MESSAGE_MAX_LEN, CONTEXT_MAX_LEN - len(head_context))
     if len(message) > room:
         message = "…" + message[-(room - 1):] if room > 1 else ""
-    context = head_context + message
+    context = (head_context + message)[:CONTEXT_MAX_LEN]
     result = ask_service.add_ask(
         question,
         blocks=[activity_id],
@@ -585,7 +606,8 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         # hooks.jsonのtimeoutより先にaskを作れるよう、待ち時間に上限を置く
         minutes = min(minutes, WAIT_LIMIT_SECONDS // 60 - 60)
 
-        if is_remote_connection():
+        remote = is_remote_connection()
+        if remote:
             message = request = None
         else:
             message = data.get("last_assistant_message") or last_assistant_text(
@@ -594,8 +616,6 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             request = extract_request(message)
 
         cwd = data.get("cwd") or os.getcwd()
-        # 依頼したときのリポジトリ・ブランチ（ロックの外で取る。gitが遅くても他のhookを待たせない）
-        repo, branch = git_location(cwd) if request else (None, None)
 
         state = HookState(session_id)
         # このStopより前に待っていたhookは、依頼の有無にかかわらずここで降りる。
@@ -610,12 +630,12 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                     "request": request,
                     "message": message or "",
                     "cwd": cwd,
-                    "repo": repo,
-                    "branch": branch,
                     "minutes": minutes,
                     "since": now(),
                 }
-            elif previous and message is not None:
+            elif previous and not remote:
+                # 人以外のターン（裏の作業の報告、文章を出さない放置時の掃除など）をはさんだ。
+                # 人が戻ればUserPromptSubmitが先に消しているので、残っていれば引き継ぐ
                 pending = {**previous, "gen": gen}
             else:
                 pending = None
@@ -625,6 +645,15 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                 state.clear_absent_ask_pending()
         if not pending:
             return 0
+        if request:
+            # 依頼したときのリポジトリ・ブランチ。gitは遅いことがあるので、世代を書いて
+            # 前のhookを降ろしてから取り、その間に人が戻っていなければ書き足す
+            repo, branch = git_location(cwd)
+            if repo or branch:
+                with _claim_lock(session_id):
+                    current = state.get_absent_ask_pending()
+                    if state.get_absent_ask_gen() == gen and current and current.get("gen") == gen:
+                        state.set_absent_ask_pending({**current, "repo": repo, "branch": branch})
         return _wait(
             session_id, gen, minutes, float(pending.get("since") or now()), sleep=sleep, now=now
         )
