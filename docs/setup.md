@@ -35,10 +35,10 @@ SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加�
 | 環境変数名 | デフォルト | 説明 |
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
-| `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効 |
+| `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
-| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
+| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11500字で、総予算12000字との差は500字） |
@@ -61,11 +61,13 @@ SessionStart(4スクリプト)・Stop・UserPromptSubmit・MessageDisplayに加�
 
 ### ベータ機能
 
-まだ固まっていない機能は、main に入っていても既定では動かない。使うときは `~/.claude/settings.json` の `env` に `CALM_BETA` を書き、有効にする機能の名前をカンマ区切りで並べる（例: `"CALM_BETA": "panes"`）。未設定ならすべて無効。hook と、Claude が Bash で動かすスクリプトはセッションの環境を受け継ぐので、書いたら新しく開いたセッションから効く。一覧に無い名前は無視される。
+まだ固まっていない機能は、main に入っていても既定では動かない。使うときは `~/.claude/settings.json` の `env` に `CALM_BETA` を書き、有効にする機能の名前をカンマ区切りで並べる（例: `"CALM_BETA": "absent-ask,panes"`）。未設定ならすべて無効。hook と、Claude が Bash で動かすスクリプトはセッションの環境を受け継ぐので、書いたら新しく開いたセッションから効く。一覧に無い名前は無視される。
 
 フラグは `src/beta.py` の `is_enabled` で読む。機能の一覧は同じファイルの `BETA_FEATURES` が正で、下の表はそれと揃える。
 
 | 機能名 | 中身 |
 |---|---|
+| `absent-ask` | 応答の最後の依頼欄（`## 依頼`）に人の返事が無いまましばらく経つと、依頼欄を自動でaskにして受け箱へ回し、回答が来たらセッションを起こす。待ち時間は `CALM_ABSENT_ASK_MINUTES`。無効なら依頼欄は会話の中に残るだけで、askは作られない。作り済みの自動askは、無効にした後も人がそのセッションに戻れば取り下げられる |
+| `idle-sweep` | 人の発話が途絶えてしばらく経ったら、セッションを起こして記録の取りこぼしを無言で掃かせる。待ち時間は `CALM_IDLE_SWEEP_MINUTES` |
 | `recorder` | 記録役（別セッションで記録だけをする補助）を `scripts/recorder.py start` で付けられるようにする。記録は話しているセッションがその場で書くのが本筋で、記録役は長い作業を引き継ぐときだけ明示的に付ける。自動では付かない |
 | `panes` | 子セッション・相談役を `scripts/spawn_pane.py` で tmux の新しいウィンドウに対話セッションとして起こせるようにする（窓口が tmux の中で動いているときだけ）。ペインの子は報告のあとも残り、続きを頼める。無効なら子は bg（`claude --bg`）の単発で振り、報告したら終わる |

@@ -29,6 +29,8 @@ def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
     # 時計を60秒刻みで進めるテストは15分を前提に組んであるので、待ち時間は15分に固定する
     # （既定値は台帳との一致をTestDefaultMinutesで確かめる）
     monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "15")
+    # 依頼欄の自動askはベータ機能。このファイルは機能を有効にした前提で確かめる
+    monkeypatch.setenv("CALM_BETA", "absent-ask")
     original = HookState.BASE_DIR
     HookState.BASE_DIR = tmp_path / "state"
     HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -680,3 +682,14 @@ class TestLongTitle:
         ask = ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
         assert ask["question"].endswith("PRを作ってよいか")
         assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
+
+
+
+class TestBetaSwitch:
+    def test_disabled_unless_listed_in_calm_beta(self, monkeypatch):
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes")
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes, absent-ask")
+        assert hook.threshold_minutes() == 15

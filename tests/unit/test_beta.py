@@ -40,3 +40,15 @@ def test_setup_doc_feature_table_matches_registry():
     section = text.split("### ベータ機能", 1)[1].split("\n#", 1)[0]
     in_table = set(re.findall(r"^\| `([a-z][a-z0-9-]*)` \|", section, re.MULTILINE))
     assert in_table == set(beta.BETA_FEATURES)
+
+
+def test_instructions_mention_auto_ask_only_when_absent_ask_is_enabled(monkeypatch):
+    from src.main import build_instructions
+
+    sentence = "CALMがこの欄をaskにして人の受け箱へ回し"
+    monkeypatch.delenv("CALM_BETA", raising=False)
+    off = build_instructions()
+    assert sentence not in off
+    assert "## 人に返事や作業を頼むとき" in off
+    monkeypatch.setenv("CALM_BETA", "absent-ask")
+    assert sentence in build_instructions()

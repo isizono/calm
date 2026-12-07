@@ -67,7 +67,16 @@ _SWEEP_TEMPLATE = (
 )
 
 
+# この機能のベータ名（src/beta.py の BETA_FEATURES）
+BETA_FEATURE = "idle-sweep"
+
+
 def threshold_minutes() -> int:
+    """掃除に起こすまでの分数。0以下なら起こさない。ベータ機能 idle-sweep が無効なら0。"""
+    from src import beta
+
+    if not beta.is_enabled(BETA_FEATURE):
+        return 0
     raw = env_get("CALM_IDLE_SWEEP_MINUTES", str(DEFAULT_MINUTES))
     try:
         return int(str(raw).strip())

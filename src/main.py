@@ -120,9 +120,17 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 """
 
 
+# 依頼欄を自動でaskにする機能（ベータ absent-ask）の説明。無効なときは指示文から外す
+_ABSENT_ASK_SENTENCE = "返事が無いまましばらく経つと、CALMがこの欄をaskにして人の受け箱へ回し、回答が来たらセッションを起こします。"
+
+
 def build_instructions() -> str:
-    """MCP instructionsを返す"""
-    return RULES
+    """MCP instructionsを返す。ベータ機能 absent-ask が無効なら、依頼欄が自動でaskになる旨の文を外す。"""
+    from src import beta
+
+    if beta.is_enabled("absent-ask"):
+        return RULES
+    return RULES.replace(_ABSENT_ASK_SENTENCE, "")
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:

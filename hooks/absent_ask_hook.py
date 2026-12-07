@@ -74,6 +74,8 @@ GIT_TIMEOUT_SECONDS = 2
 GIT_TOTAL_BUDGET_SECONDS = 3
 # 質問の頭に付ける作業名・場所それぞれの上限（依頼の本文が質問から押し出されないように）
 HEAD_PART_MAX_LEN = 80
+# この機能のベータ名（src/beta.py の BETA_FEATURES）
+BETA_FEATURE = "absent-ask"
 
 _KEYWORDS = (
     r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
@@ -169,6 +171,16 @@ _ANSWERED_TEMPLATE = (
 
 
 def threshold_minutes() -> int:
+    """依頼欄をaskにするまでの分数。0以下なら作らない。
+
+    ベータ機能 absent-ask を有効にしていなければ0（src/beta.py）。作り済みの自動askを
+    人が戻ったときに取り下げる処理（on_user_returned）はこれを見ないので、無効にした後も
+    残っている自動askは片付く。
+    """
+    from src import beta
+
+    if not beta.is_enabled(BETA_FEATURE):
+        return 0
     raw = env_get("CALM_ABSENT_ASK_MINUTES", str(DEFAULT_MINUTES))
     try:
         return int(str(raw).strip())

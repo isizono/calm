@@ -22,6 +22,8 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_PID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
     monkeypatch.delenv("CALM_IDLE_SWEEP_MINUTES", raising=False)
+    # 掃除はベータ機能。このファイルは機能を有効にした前提で確かめる
+    monkeypatch.setenv("CALM_BETA", "idle-sweep")
     original = HookState.BASE_DIR
     HookState.BASE_DIR = tmp_path / "state"
     HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -287,3 +289,11 @@ def test_sweep_flags_are_defined_by_sync_memory():
     defined = set(re.findall(r"^#+ .*`(--[a-z-]+)`", skill, re.MULTILINE))
     used = set(re.findall(r"--[a-z-]+", hook._SWEEP_TEMPLATE))
     assert used and used <= defined
+
+
+
+def test_idle_sweep_is_off_unless_listed_in_calm_beta(monkeypatch):
+    monkeypatch.delenv("CALM_BETA", raising=False)
+    assert hook.threshold_minutes() == 0
+    monkeypatch.setenv("CALM_BETA", "idle-sweep")
+    assert hook.threshold_minutes() == hook.DEFAULT_MINUTES
