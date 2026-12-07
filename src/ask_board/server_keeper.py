@@ -55,13 +55,16 @@ class ServerKeeper:
         base_url: str,
         interval: float = REREGISTER_INTERVAL_SECONDS,
         start_root: Path | None = None,
+        name: str = "ask-board",
     ) -> None:
-        """start_rootはサーバーを起こすときの起動元。省略時はプラグインのインストール先。"""
+        """start_rootはサーバーを起こすときの起動元。省略時はプラグインのインストール先。
+        nameはサーバーに登録するときの識別子の頭（どのボードが開いているか見分ける）。"""
         self.base_url = base_url.rstrip("/")
         self.enabled = is_local_server(self.base_url)
         self.interval = interval
         self.start_root = start_root if start_root is not None else installed_plugin_root(REPO_ROOT)
-        self.session_id = f"ask-board-{uuid.uuid4()}"
+        self.name = name
+        self.session_id = f"{name}-{uuid.uuid4()}"
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -100,7 +103,7 @@ class ServerKeeper:
         """登録し直しを背後で回し始める。"""
         if not self.enabled or self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._loop, name="ask-board-keeper", daemon=True)
+        self._thread = threading.Thread(target=self._loop, name=f"{self.name}-keeper", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
