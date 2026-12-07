@@ -19,6 +19,8 @@ from src.services.search_health_service import (
     purge_retracted_from_search_index_with_conn,
     rebuild_search_index_fts_with_conn,
 )
+from src.services.topic_service import add_topic
+from tests.helpers import add_decision
 
 
 def _plant_orphan() -> None:
@@ -119,10 +121,23 @@ def _search_hits(conn, word: str) -> list[int]:
     ]
 
 
+def _leave_retracted_decision_in_index() -> int:
+    topic = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+    d = add_decision("decisionmarker", "reason", topic)["decision_id"]
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE decisions SET retracted_at = '2026-01-01 00:00:00' WHERE id = ?", (d,))
+        conn.commit()
+    finally:
+        conn.close()
+    return d
+
+
 def test_rebuild_removes_retracted_leftovers_with_their_vectors(temp_db, capsys):
     live = add_material(title="m1", content="keepmarker", tags=["domain:test"], source="test")["material_id"]
     gone = add_material(title="m2", content="gonemarker", tags=["domain:test"], source="test")["material_id"]
     gone_si = _leave_retracted_in_index(gone)
+    _leave_retracted_decision_in_index()
 
     assert main(["--db-path", temp_db, "--no-snapshot"]) == 0
 
@@ -131,12 +146,13 @@ def test_rebuild_removes_retracted_leftovers_with_their_vectors(temp_db, capsys)
         assert count_search_index_inconsistencies(conn) == (0, 0)
         assert conn.execute("SELECT COUNT(*) FROM vec_index WHERE rowid = ?", (gone_si,)).fetchone()[0] == 0
         assert _search_hits(conn, "gonemarker") == []
+        assert _search_hits(conn, "decisionmarker") == []
         assert _search_hits(conn, "keepmarker") == [live]
     finally:
         conn.close()
     out = capsys.readouterr().out
-    assert "作り直し前: 対応行の無い行0件、取り下げ済みで残る行1件" in out
-    assert "取り下げ済みの1行を索引から消し、" in out
+    assert "作り直し前: 対応行の無い行0件、取り下げ済みで残る行2件" in out
+    assert "取り下げ済みの2行を索引から消し、" in out
     assert "作り直し後: 対応行の無い行0件、取り下げ済みで残る行0件" in out
 
 
@@ -171,3 +187,22 @@ def test_purge_then_rebuild_is_a_no_op_on_a_clean_index(temp_db):
         assert len(_search_hits(conn, "cleanmarker")) == 1
     finally:
         conn.close()
+
+
+def test_rebuild_still_runs_when_sqlite_vec_cannot_load(temp_db, capsys, monkeypatch):
+    """sqlite-vec を読み込めない環境では、取り下げ済みの行は残し、孤立行の作り直しだけ行う。"""
+    import scripts.rebuild_search_index_fts as script
+
+    def _fail(conn):
+        raise AttributeError("enable_load_extension")
+
+    monkeypatch.setattr(script, "_load_sqlite_vec", _fail)
+    gone = add_material(title="m2", content="gonemarker", tags=["domain:test"], source="test")["material_id"]
+    _leave_retracted_in_index(gone)
+    _plant_orphan()
+
+    assert main(["--db-path", temp_db, "--no-snapshot"]) == 0
+
+    out = capsys.readouterr().out
+    assert "作り直し後: 対応行の無い行0件、取り下げ済みで残る行1件" in out
+    assert "各記録をもう一度retractすると消えます" in out

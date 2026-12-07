@@ -58,12 +58,17 @@ def main(argv: list[str] | None = None) -> int:
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
-        # vec_index（vec0 仮想表）の行を消すには sqlite-vec の読み込みが要る
-        _load_sqlite_vec(conn)
+        # vec_index（vec0 仮想表）の行を消すには sqlite-vec の読み込みが要る。読み込めない
+        # 環境では取り下げ済みの行は消さず、作り直しだけ行う（ベクトルだけが残るのを避ける）
+        try:
+            _load_sqlite_vec(conn)
+            vec_loaded = True
+        except Exception:
+            vec_loaded = False
         before = count_search_index_inconsistencies(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            purged = purge_retracted_from_search_index_with_conn(conn)
+            purged = purge_retracted_from_search_index_with_conn(conn) if vec_loaded else 0
             inserted = rebuild_search_index_fts_with_conn(conn)
         except Exception:
             conn.rollback()
@@ -76,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"作り直し前: {_format_counts(before)}")
     print(f"取り下げ済みの{purged}行を索引から消し、{inserted}行を入れ直した")
     print(f"作り直し後: {_format_counts(after)}")
+    if after[1] and not vec_loaded:
+        print("sqlite-vec を読み込めないため取り下げ済みの行は消していません。各記録をもう一度retractすると消えます")
     return 0
 
 
