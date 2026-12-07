@@ -684,7 +684,6 @@ class TestLongTitle:
         assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
 
 
-
 class TestBetaSwitch:
     def test_disabled_unless_listed_in_calm_beta(self, monkeypatch):
         monkeypatch.delenv("CALM_BETA", raising=False)
@@ -693,3 +692,30 @@ class TestBetaSwitch:
         assert hook.threshold_minutes() == 0
         monkeypatch.setenv("CALM_BETA", "panes, absent-ask")
         assert hook.threshold_minutes() == 15
+
+    def test_leftover_auto_ask_is_withdrawn_after_turning_it_off(self, temp_db, monkeypatch):
+        """ベータ機能を切った後でも、作り済みの自動askは人が戻れば（発話でも/clearでも）取り下げる。"""
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending(
+            {"gen": "g1", "request": "Aを決めて", "message": "m\n## 依頼\nAを決めて", "cwd": "/w", "minutes": 15}
+        )
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            assert end_hook.main() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_user_return_withdraws_leftover_auto_ask_when_off(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending(
+            {"gen": "g1", "request": "Bを決めて", "message": "m\n## 依頼\nBを決めて", "cwd": "/w", "minutes": 15}
+        )
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        hook.on_user_returned(SESSION)
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]

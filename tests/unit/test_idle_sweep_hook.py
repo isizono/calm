@@ -291,7 +291,6 @@ def test_sweep_flags_are_defined_by_sync_memory():
     assert used and used <= defined
 
 
-
 def test_idle_sweep_is_off_unless_listed_in_calm_beta(monkeypatch):
     monkeypatch.delenv("CALM_BETA", raising=False)
     assert hook.threshold_minutes() == 0

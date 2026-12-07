@@ -42,13 +42,14 @@ def test_setup_doc_feature_table_matches_registry():
     assert in_table == set(beta.BETA_FEATURES)
 
 
-def test_instructions_mention_auto_ask_only_when_absent_ask_is_enabled(monkeypatch):
+def test_instructions_do_not_depend_on_beta_features(monkeypatch):
+    """指示文はMCPサーバーの起動時に一度だけ作られ、各セッションのCALM_BETAとずれうる。
+    だから自動askのようなベータ機能の有無で文面を変えず、機能に触れない書き方にする。"""
     from src.main import build_instructions
 
-    sentence = "CALMがこの欄をaskにして人の受け箱へ回し"
     monkeypatch.delenv("CALM_BETA", raising=False)
     off = build_instructions()
-    assert sentence not in off
-    assert "## 人に返事や作業を頼むとき" in off
-    monkeypatch.setenv("CALM_BETA", "absent-ask")
-    assert sentence in build_instructions()
+    monkeypatch.setenv("CALM_BETA", "absent-ask,idle-sweep")
+    assert build_instructions() == off
+    assert "## 依頼" in off
+    assert "受け箱へ回し" not in off and "拾" not in off
