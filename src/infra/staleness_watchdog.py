@@ -147,8 +147,14 @@ class StalenessWatchdog:
         check_interval_sec: float | None = None,
         debounce_sec: float | None = None,
         shutdown_callback: Callable[[], bool | None] | None = None,
+        require_synced_install: bool = False,
     ):
         self._project_root = project_root
+        # 付け替え先に `.venv/bin/python` が揃うまで付け替えとみなさない。手元の
+        # サーバーはlauncherがsync済みの版しか拾わないため、揃う前に落ちると旧版で
+        # 起き直し、以後は付け替えを追わなくなる。リモートは起動スクリプトが
+        # 自分でsyncするので不要。
+        self._require_synced_install = require_synced_install
         self._check_interval = (
             check_interval_sec if check_interval_sec is not None
             else _read_check_interval_sec()
@@ -191,6 +197,12 @@ class StalenessWatchdog:
         if self._tracks_install_path:
             logger.info(
                 "staleness watchdog also follows the plugin install path: %s",
+                self._project_root,
+            )
+        else:
+            logger.info(
+                "staleness watchdog does not follow the plugin install path "
+                "(not started from the active install, or installed_plugins.json unreadable): %s",
                 self._project_root,
             )
         self._thread = threading.Thread(
@@ -285,7 +297,11 @@ class StalenessWatchdog:
         if not self._tracks_install_path:
             return False
         installed = resolve_installed_plugin_root(self._project_root)
-        return installed is not None and not _same_dir(installed, self._project_root)
+        if installed is None or _same_dir(installed, self._project_root):
+            return False
+        if self._require_synced_install and not (installed / ".venv" / "bin" / "python").exists():
+            return False
+        return True
 
     def _compute_hash(self) -> str:
         """project_root配下のファイルcontentハッシュ(sha256)を計算する。

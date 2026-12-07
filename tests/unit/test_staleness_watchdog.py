@@ -513,3 +513,26 @@ class TestInstallPathMoved:
             assert calls == []
         finally:
             wd.stop()
+
+
+class TestRequireSyncedInstall:
+    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch):
+        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+            require_synced_install=True,
+        )
+        wd.start()
+        try:
+            _point_install_path(tmp_path, monkeypatch, new)
+            assert shutdown_called.wait(timeout=0.6) is False
+            (new / ".venv" / "bin").mkdir(parents=True)
+            (new / ".venv" / "bin" / "python").write_text("")
+            assert shutdown_called.wait(timeout=3) is True
+        finally:
+            wd.stop()

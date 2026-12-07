@@ -201,9 +201,20 @@ def test_start_staleness_watchdog_watches_project_root(monkeypatch):
         def start(self):
             created["started"] = True
 
+    import src.infra.inflight as inflight_mod
+
+    sent = []
+    monkeypatch.setattr(inflight_mod, "shutdown_when_idle", lambda send: sent.append(send) or True)
+    raised = []
+    monkeypatch.setattr(remote_mod.signal, "raise_signal", raised.append)
+
     monkeypatch.setattr(wd_mod, "StalenessWatchdog", FakeWatchdog)
     remote_mod._start_staleness_watchdog()
 
     assert created["started"] is True
     assert created["root"] == Path(remote_mod.__file__).resolve().parent.parent
-    assert callable(created["callback"])
+
+    # コールバックは処理中の呼び出しが捌けるのを待ってからSIGINTを送る
+    assert created["callback"]() is True
+    sent[0]()
+    assert raised == [remote_mod.signal.SIGINT]

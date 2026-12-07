@@ -60,15 +60,46 @@ uv run python -m src.remote
 cloudflared tunnel run cc-memory
 ```
 
-### 新しい版への追従
+### 6. claude.aiから接続
+
+claude.ai → Settings → Integrations → Add Integration からリモートサーバーのURLを追加する。
+
+## 新しい版への追従
 
 リモートサーバーは手元のHTTPサーバーと同じ陳腐化検知（`src/infra/staleness_watchdog.py`）を回し、次のどちらかを検知すると、処理中の呼び出しが捌けてから自分で止まる。確認間隔は `CALM_STALENESS_CHECK_INTERVAL_SEC`（既定1時間、0で無効）。
 
 - 起動元のディレクトリのファイル内容が変わった（gitチェックアウトを `git pull` した等）
 - プラグインのインストール先（`~/.claude/plugins/installed_plugins.json` の `installPath`）から動いていて、プラグイン更新でそれが別の版へ付け替わった
 
-止まったあとの起こし直しは常駐管理に任せる。launchd等で常駐させるときは、落ちたら起こし直す設定（launchdなら `KeepAlive`）にし、起動スクリプトが毎回 `installPath` を読み直して `uv sync --frozen` してから起動するようにしておく。起動スクリプトが特定のディレクトリ（固定したworktree等）を指していると、その場所の内容が変わらない限り新しい版には切り替わらない。
+止まったあとの起こし直しは常駐管理に任せる。`scripts/remote/calm-remote.sh` は起動のたびに `installPath` を読み直し、`uv sync --frozen` してからサーバーをexecする。落ちたら起こし直す常駐設定と組み合わせれば、`claude plugin update` だけでリモートも新しい版に切り替わる（最大で確認間隔ぶん遅れる）。`CALM_REMOTE_DIR` で起動元を固定すると、その場所の内容が変わらない限り新しい版には切り替わらない。
 
-### 6. claude.aiから接続
+### macOSのlaunchdで常駐させる
 
-claude.ai → Settings → Integrations → Add Integration からリモートサーバーのURLを追加する。
+1. `~/.config/calm/remote.env` に `GITHUB_CLIENT_ID`・`GITHUB_CLIENT_SECRET`・`CALM_BASE_URL`・`CALM_ALLOWED_USERS`（必要なら `CALM_REMOTE_PORT`）を `KEY="value"` の形で書き、`chmod 600` する
+2. スクリプトを `~/.local/bin/` にコピーする（launchdはDesktop等の保護フォルダ配下を実行できない）
+
+   ```bash
+   cp scripts/remote/calm-remote.sh ~/.local/bin/calm-remote.sh && chmod +x ~/.local/bin/calm-remote.sh
+   ```
+
+3. `~/Library/LaunchAgents/com.example.calm-remote.plist` を置き、`launchctl bootstrap gui/$(id -u) <plist>` で登録する。cloudflaredは別のLaunchAgentで常駐させる
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>com.example.calm-remote</string>
+     <key>ProgramArguments</key>
+     <array><string>/bin/bash</string><string>/Users/YOU/.local/bin/calm-remote.sh</string></array>
+     <key>EnvironmentVariables</key>
+     <dict><key>PATH</key><string>/Users/YOU/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardOutPath</key><string>/Users/YOU/.calm-remote.log</string>
+     <key>StandardErrorPath</key><string>/Users/YOU/.calm-remote.log</string>
+   </dict>
+   </plist>
+   ```
+
+起動中の版は `~/.calm-remote.current` に書かれる。
