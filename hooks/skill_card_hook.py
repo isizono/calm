@@ -95,16 +95,24 @@ def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int
     }
 
 
-# ハーネスのタグ（system-reminder・task-notification・function_calls など）は名前に - か _ を含む。
-# `git checkout <branch>` や `List<String>` のような普通の書き方は崩さない
-_TAG_START = re.compile(r"<(?=/?[A-Za-z][A-Za-z0-9]*[-_])")
+# タグとして読まれうる「完全なタグ」の始まりを潰す。対象は次のどちらか:
+# - 包みに使っている system-reminder（名前1語でも、閉じ・開きとも）
+# - 名前に - _ : のどれかを含み、> まで書き切ったタグ（system-reminder・task-notification・
+#   function_calls・名前空間付きのタグなど、ハーネスや道具が使う形）。属性は name="..." の形だけ数える
+# 比較（`x<max_len and y>0`）や、名前に区切りの無い `<branch>`・`List<String>` は崩さない。
+# 名前に区切りがある書きかけのプレースホルダ（`<my_var>`）は潰れる（安全側に倒す）
+_TAG_START = re.compile(
+    r"<(?=/?system-reminder\b)"
+    r"|<(?=/?[A-Za-z][\w.]*[-_:][\w.:-]*(?:\s+[\w:-]+=\"[^\"]*\")*\s*/?>)",
+    re.IGNORECASE,
+)
 
 
 def _escape(text: str) -> str:
-    """カードの文字列がハーネスのタグとして読まれないよう、その始まりの < を潰す。
+    """配達文の中で、カードの文字列がタグとして働かないよう、その始まりの < を &lt; にする。
 
-    本文は外部ファイルから取り込めるので、閉じタグに限らず <system-reminder> や
-    <task-notification> のような開きタグも、届ける文の中でタグとして働かせない。
+    本文は外部ファイルから取り込めるので、包みの閉じタグに限らず開きタグも潰す。
+    get_skill_cards で開いた本文には掛けない（配達文だけ）。
     """
     return _TAG_START.sub("&lt;", text)
 

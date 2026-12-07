@@ -603,7 +603,8 @@ def _archive(name: str, reason: str | None) -> dict:
                 return _retire_and_record(name, source, archive=True, reason=reason)
             warning = (
                 f"カードはアーカイブしたが、元のファイルは移さず元の場所に残していて、Claude Code はまだ読み込む（{refusal}）。"
-                "読ませたくないならファイルを手で片付ける"
+                "読ませたくないならファイルを手で片付ける。このカードが元の場所を持ち続けるので、"
+                "同じファイルは別のカードとして取り込み直せない（戻すなら restore）"
             )
 
     conn = get_connection()
