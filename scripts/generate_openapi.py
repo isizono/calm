@@ -92,6 +92,8 @@ TOOL_TAGS: dict[str, str] = {
     "get_feedback_entries": "feedback",
     "write_feedback_entry": "feedback",
     "add_feedback_note": "feedback",
+    "get_skill_cards": "skill_card",
+    "write_skill_card": "skill_card",
 }
 
 TAG_DESCRIPTIONS: dict[str, str] = {
@@ -114,6 +116,7 @@ TAG_DESCRIPTIONS: dict[str, str] = {
     "session": "並行セッションの別名管理",
     "goal": "activityの終了条件（goal）の作成・更新・判定・取得",
     "feedback": "フィードバックエントリの記録・取得・ノート追加",
+    "skill_card": "手順カードの記録・取得・アーカイブ",
     "misc": "設定取得・ユーティリティ",
 }
 

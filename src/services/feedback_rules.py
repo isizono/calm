@@ -227,6 +227,10 @@ def _origin_repo(location: str) -> str | None:
     return _normalize_repo_url(result.stdout.strip())
 
 
+# 他のhook（手順カードの場所の条件）からも使う公開名
+origin_repo = _origin_repo
+
+
 def _resolve_field_text(
     field: str,
     *,
