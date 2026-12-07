@@ -747,9 +747,20 @@ def _build_signals_section(conn, session_id: str | None = None, source: str | No
     return f"未トリアージのシグナル: {total}件 ({breakdown}) → get_signals で確認\n"
 
 
-# 非メタaskの表示上限（件数）。budget_chars（config.INJECTION_BUDGET_OPEN_ASKS_CHARS）内に
-# 収める必要から実装時に決めた固定値で、decisionでは具体的な件数は定められていない。
-_OPEN_ASKS_NON_META_DISPLAY_LIMIT = 5
+# open askの非メタの表示上限（件数）は、人に一度に見せる件数の設定（config.ASK_SHOW_LIMIT、
+# CALM_ASK_SHOW_LIMIT、既定3）に揃える。並びは重要な順（ask_serviceのorder="importance"）。
+# 受け手をオーケストレーターに固定した設定（CALM_ASK_RECEIVER=orchestrator）では、
+# ここでは件数だけ出し、中身はオーケストレーターが人に出す。
+_ORCHESTRATOR_RECEIVER_NOTE = "→ askはオーケストレーターが人に出す設定（CALM_ASK_RECEIVER=orchestrator）"
+
+
+# 回答済み未捌き（トリアージ待ち）はClaude自身の仕事で人に見せるものではないので、
+# 件数・受け手の設定は当てず、従来どおり最後に積まれた順で5件まで出す。
+_PENDING_NON_META_DISPLAY_LIMIT = 5
+
+
+def _open_non_meta_display_limit() -> int:
+    return 0 if config.ASK_RECEIVER == "orchestrator" else config.ASK_SHOW_LIMIT
 
 # ask_service.get_asks_with_connのlimit上限(_MAX_LIMIT)と揃えたページサイズ。
 # metaaskは表示上限を持たず常時全件表示するため、_fetch_asks_with_guaranteed_meta
@@ -759,7 +770,9 @@ _OPEN_ASKS_NON_META_DISPLAY_LIMIT = 5
 _ASK_SERVICE_MAX_LIMIT = 100
 
 
-def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit: int) -> dict:
+def _fetch_asks_with_guaranteed_meta(
+    conn, *, base_kwargs: dict, non_meta_limit: int, order: str = "recent"
+) -> dict:
     """base_kwargs（statusまたはtriage_pending_only等）に合致するaskを取得し、
     kind="meta"のものは非メタの表示上限に関わらず必ず含める。
 
@@ -779,8 +792,9 @@ def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit:
         {"meta": [...], "non_meta": [...], "non_meta_total_count": int}
         取得失敗時: ask_service.get_asks_with_connの{"error": {...}}をそのまま返す
     """
+    # limit=0はget_asks_with_connで1に丸められるので、件数だけ欲しいときも1件取って捨てる
     non_meta_result = ask_service.get_asks_with_conn(
-        conn, kind="ask", limit=non_meta_limit, **base_kwargs
+        conn, kind="ask", limit=max(non_meta_limit, 1), order=order, **base_kwargs
     )
     if "error" in non_meta_result:
         return non_meta_result
@@ -800,7 +814,7 @@ def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit:
 
     return {
         "meta": meta_asks,
-        "non_meta": non_meta_result["asks"],
+        "non_meta": non_meta_result["asks"][:non_meta_limit],
         "non_meta_total_count": non_meta_result["total_count"],
     }
 
@@ -835,7 +849,9 @@ def _ask_blocks_suffix(ask: dict) -> str:
     return f" ［止めている作業: {shown}］"
 
 
-def _render_open_asks_section(open_result: dict, pending_result: dict, budget_chars: int) -> str:
+def _render_open_asks_section(
+    open_result: dict, pending_result: dict, budget_chars: int, receiver_note: str | None = None
+) -> str:
     """open_result/pending_resultから、セクション全体のテキストを組み立てる。
 
     見出し（内容が1件以上あるバケットのみ）・meta行（バケットごとに全件、
@@ -879,7 +895,7 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
     buckets = [
         (label, bucket)
         for label, bucket in (("open ask", open_result), ("回答済み未捌き", pending_result))
-        if bucket["meta"] or bucket["non_meta"]
+        if bucket["meta"] or bucket["non_meta"] or bucket["non_meta_total_count"]
     ]
     if not buckets:
         return ""
@@ -895,6 +911,8 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
         required_by_bucket.append(bucket_lines)
 
     all_required_lines = [line for bucket_lines in required_by_bucket for line in bucket_lines]
+    if receiver_note:
+        all_required_lines.append(receiver_note)
     all_required_lines.append(_OPEN_ASKS_GLOBAL_CTA)
     available = budget_chars - _section_text_len(all_required_lines)
 
@@ -932,7 +950,7 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
         available += reserved  # このバケット自身の予約だけを解放し、実際の残り件数行で判定し直す
         remainder = total_count - shown
         if remainder > 0:
-            candidate = f"他{remainder}件"
+            candidate = f"他{remainder}件" if shown else f"{remainder}件（中身は出さない）"
             cost = len(candidate) + 1
             if cost <= available:
                 bucket_optional.append(candidate)
@@ -944,6 +962,8 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
     for bucket_required, bucket_optional in zip(required_by_bucket, optional_by_bucket, strict=False):
         lines.extend(bucket_required)
         lines.extend(bucket_optional)
+    if receiver_note:
+        lines.append(receiver_note)
     lines.append(_OPEN_ASKS_GLOBAL_CTA)
 
     return "\n".join(lines) + "\n"
@@ -956,7 +976,9 @@ def _build_open_asks_section(conn, session_id: str | None = None, source: str | 
     メタaskはblocks先activityの状態や非メタの表示上限に関わらず常時全件表示する
     （ask_service.get_asks_with_connがblocksでフィルタしないため、blocks状態
     独立性は追加実装なしで自動的に満たされる）。非メタは
-    _OPEN_ASKS_NON_META_DISPLAY_LIMIT件を上限としつつ、実際の表示件数は
+    open askは人に一度に見せる件数（config.ASK_SHOW_LIMIT、重要な順の先頭から。受け手が
+    orchestratorなら0件で件数だけ）、回答済み未捌きは_PENDING_NON_META_DISPLAY_LIMIT件
+    （最後に積まれた順）を上限としつつ、実際の表示件数は
     config.INJECTION_BUDGET_OPEN_ASKS_CHARSの範囲内に収まる件数まで縮退する
     （_render_open_asks_section参照。meta・見出し・CTAはこの予算検査より
     優先して確保される）。open・回答済み未捌きの両バケットとも0件時は
@@ -964,21 +986,33 @@ def _build_open_asks_section(conn, session_id: str | None = None, source: str | 
     {"error": ...}を返す場合）も非表示にフォールバックする。
     """
     open_result = _fetch_asks_with_guaranteed_meta(
-        conn, base_kwargs={"status": "open"}, non_meta_limit=_OPEN_ASKS_NON_META_DISPLAY_LIMIT
+        conn,
+        base_kwargs={"status": "open"},
+        non_meta_limit=_open_non_meta_display_limit(),
+        order="importance",
     )
     if "error" in open_result:
         return ""
 
     pending_result = _fetch_asks_with_guaranteed_meta(
-        conn, base_kwargs={"triage_pending_only": True}, non_meta_limit=_OPEN_ASKS_NON_META_DISPLAY_LIMIT
+        conn, base_kwargs={"triage_pending_only": True}, non_meta_limit=_PENDING_NON_META_DISPLAY_LIMIT
     )
     if "error" in pending_result:
         return ""
 
-    if not (open_result["meta"] or open_result["non_meta"] or pending_result["meta"] or pending_result["non_meta"]):
+    if not any(
+        bucket["meta"] or bucket["non_meta_total_count"] for bucket in (open_result, pending_result)
+    ):
         return ""
 
-    return _render_open_asks_section(open_result, pending_result, config.INJECTION_BUDGET_OPEN_ASKS_CHARS)
+    receiver_note = (
+        _ORCHESTRATOR_RECEIVER_NOTE
+        if config.ASK_RECEIVER == "orchestrator" and open_result["non_meta_total_count"]
+        else None
+    )
+    return _render_open_asks_section(
+        open_result, pending_result, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, receiver_note
+    )
 
 
 def _build_ask_notify_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # source, **_kwargs: 全セクション共通シグネチャ

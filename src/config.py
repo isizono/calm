@@ -127,6 +127,28 @@ RELATED_RECORDS_SIMILARITY_THRESHOLD: float = float(
 # 最終的な上位RELATED_RECORDS_TOP_N件を確保するには候補を広めに取る必要がある。
 RELATED_RECORDS_CANDIDATE_LIMIT: int = int(env_get("CALM_RELATED_RECORDS_CANDIDATE_LIMIT", "10"))
 
+# --- askを人に見せる側の設定（get_configのask_presentationで配る） ---
+# 受け手。auto=オーケストレーターがいればそこが人に出し、いなければ受け箱。
+# orchestrator=オーケストレーターだけが出す。inbox=受け箱だけが出し、オーケストレーターは出さない
+ASK_RECEIVERS: tuple[str, ...] = ("auto", "orchestrator", "inbox")
+
+
+def _parse_ask_receiver(raw: str) -> str:
+    value = raw.strip().lower()
+    return value if value in ASK_RECEIVERS else "auto"
+
+
+def _parse_ask_show_limit(raw: str) -> int:
+    try:
+        return min(max(int(raw), 0), 10)
+    except ValueError:
+        return 3
+
+
+ASK_RECEIVER: str = _parse_ask_receiver(env_get("CALM_ASK_RECEIVER", "auto"))
+# 一度に人に見せるaskの件数（重要な順の先頭から。残りは件数だけ）。0〜10、不正な値は3
+ASK_SHOW_LIMIT: int = _parse_ask_show_limit(env_get("CALM_ASK_SHOW_LIMIT", "3"))
+
 # --- SessionStart injection compositor（各セクションの宣言予算） ---
 INJECTION_BUDGET_SNAPSHOT_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SNAPSHOT", "1500"))
 INJECTION_BUDGET_ACTIVITIES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ACTIVITIES", "4000"))

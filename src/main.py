@@ -2193,6 +2193,12 @@ def get_config(env_kind: str | None = "user") -> dict:
 
     instance_idはexport/importバンドルの複合キー発行に使うインスタンス識別子。未設定なら
     null（skillがこれを見てset_instance_identityを促す判断材料にする）。
+
+    ask_presentationは人にaskを見せる側（オーケストレーター・受け箱）が読む設定。
+    receiverは受け手（auto=オーケストレーターがいればそこが人に出し、いなければ受け箱、
+    orchestrator=オーケストレーターだけが出す、inbox=受け箱だけが出しオーケストレーターは出さない）、
+    show_limitは一度に見せる件数（get_asksのorder="importance"の先頭から。残りは件数だけ）。
+    どちらも不正な値は既定（auto・3）に読み替えた後の値。
     """
     from src import config
     if env_kind not in (None, "all", *config_registry.KINDS):
@@ -2208,6 +2214,7 @@ def get_config(env_kind: str | None = "user") -> dict:
         "snapshot_max_count": config.SNAPSHOT_MAX_COUNT,
         "snapshot_anomaly_threshold": config.SNAPSHOT_ANOMALY_THRESHOLD,
         "precedent_budget_chars": budget_service.BUDGET_DEFAULTS["precedent_budget_chars"],
+        "ask_presentation": {"receiver": config.ASK_RECEIVER, "show_limit": config.ASK_SHOW_LIMIT},
         "env_vars": config_registry.list_env_vars(None if env_kind == "all" else env_kind),
         "budget_defaults": budget_service.BUDGET_DEFAULTS,
         "read_tool_limits": {
@@ -2465,6 +2472,7 @@ def get_asks(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
+    order: str = "recent",
 ) -> dict:
     """add_askで記録されたaskを一覧・集計する（list/get asks）。
 
@@ -2479,6 +2487,9 @@ def get_asks(
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
         include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
+        order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
+            通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
+            ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
 
     Returns:
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
@@ -2500,6 +2511,7 @@ def get_asks(
         limit=limit,
         offset=offset,
         include_stats=include_stats,
+        order=order,
     )
 
 

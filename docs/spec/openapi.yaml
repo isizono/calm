@@ -950,6 +950,9 @@ paths:
                 include_stats:
                   default: false
                   type: boolean
+                order:
+                  default: recent
+                  type: string
               type: object
       responses:
         '200':
