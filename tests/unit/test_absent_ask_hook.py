@@ -26,7 +26,9 @@ def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
     monkeypatch.setenv("CALM_DB_PATH", temp_db)
     monkeypatch.delenv("CLAUDE_PID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
-    monkeypatch.delenv("CALM_ABSENT_ASK_MINUTES", raising=False)
+    # 時計を60秒刻みで進めるテストは15分を前提に組んであるので、待ち時間は15分に固定する
+    # （既定値は台帳との一致をTestDefaultMinutesで確かめる）
+    monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "15")
     original = HookState.BASE_DIR
     HookState.BASE_DIR = tmp_path / "state"
     HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -477,3 +479,204 @@ class TestYieldsToLastWindow:
         code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
         assert (code, stderr) == (0, "")
         assert other["id"] not in HookState(SESSION).get_delivered_ask_ids()
+
+
+class TestDefaultMinutes:
+    def test_default_matches_the_registry(self, monkeypatch):
+        # 台帳（設定一覧・docsの表の元）とフックの既定値がずれていないこと
+        from src.config_registry import ENV_VARS
+
+        registered = next(v.default for v in ENV_VARS if v.name == "CALM_ABSENT_ASK_MINUTES")
+        monkeypatch.delenv("CALM_ABSENT_ASK_MINUTES", raising=False)
+        assert hook.threshold_minutes() == int(registered)
+
+
+class TestExtractChoices:
+    def test_choice_lines_become_labels(self):
+        request = (
+            "PRを作ってよいか決めてください。\n"
+            "- A: このままpushしてPRを作る — 良い点：今日レビューに出せる / 悪い点：diff未確認\n"
+            "- B: diffを見てから作る — 良い点：安全 / 悪い点：半日遅れる\n"
+            "おすすめ: B"
+        )
+        assert hook.extract_choices(request) == [
+            "A: このままpushしてPRを作る",
+            "B: diffを見てから作る",
+        ]
+
+    def test_bold_and_fullwidth_colon(self):
+        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留"
+        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す"]
+
+    def test_single_choice_is_not_choices(self):
+        assert hook.extract_choices("- A: 残す\nどうしますか？") is None
+
+    def test_plain_request_has_no_choices(self):
+        assert hook.extract_choices("- 本番の設定を変えてよいか教えてください") is None
+
+    def test_long_label_is_cut_to_100(self):
+        request = "- A: " + "あ" * 200 + "\n- B: 短い"
+        labels = hook.extract_choices(request)
+        assert labels is not None and len(labels[0]) == 100 and labels[0].endswith("…")
+
+
+class TestRepoNameFromRemote:
+    """実際のgitで場所を取る経路は tests/e2e/test_absent_ask_git_location.py で確かめる。"""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "git@github.com:acme/infra.git",
+            "https://github.com/acme/infra",
+            "https://github.com/acme/infra.git/",
+            "ssh://git@github.com/acme/infra.git",
+        ],
+    )
+    def test_owner_and_name(self, url):
+        assert hook.repo_name_from_remote(url) == "acme/infra"
+
+    def test_credentials_in_url_are_dropped(self):
+        assert hook.repo_name_from_remote("https://user:ghp_SECRET@github.com/acme/infra.git") == "acme/infra"
+
+    def test_unrecognised_url(self):
+        assert hook.repo_name_from_remote("not a url") is None
+
+
+class TestAskBody:
+    """自動askを、その問いだけ読んで判断できる形で組む。"""
+
+    def _create(self, pending_extra: dict, *, description: str = "d") -> dict:
+        act = add_activity(
+            title="設定を直す", description=description, tags=["domain:test"], check_in=False
+        )["activity_id"]
+        state = HookState(SESSION)
+        state.set_checked_in_activity(act)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending(
+            {"gen": "g1", "message": "本文\n## 依頼\n…", "cwd": "/w", "minutes": 10, **pending_extra}
+        )
+        ask_id = hook.create_auto_ask(SESSION, "g1")
+        assert ask_id is not None
+        return ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
+
+    def test_question_head_has_activity_repo_and_branch(self, temp_db):
+        ask = self._create({"request": "PRを作ってよいか", "repo": "acme/infra", "branch": "feat/x"})
+        assert ask["question"] == "（設定を直す｜acme/infra・feat/x）PRを作ってよいか"
+
+    def test_question_head_without_repo(self, temp_db):
+        ask = self._create({"request": "PRを作ってよいか"})
+        assert ask["question"] == "（設定を直す）PRを作ってよいか"
+
+    def test_context_follows_ask_compose_layout(self, temp_db):
+        ask = self._create(
+            {"request": "PRを作ってよいか", "repo": "acme/infra", "branch": "feat/x"},
+            description="## 背景\nstgとprdのロググループを整理する",
+        )
+        context = ask["context"]
+        assert context.startswith("対象activity: 「設定を直す」\n\n## 背景\n")
+        assert "10分返事が無かった" in context
+        assert "- 作業場所：acme/infra・feat/x（/w）" in context
+        assert "「設定を直す」が止まったまま" in context
+        assert "## 作業の説明\n## 背景\nstgとprdのロググループを整理する" in context
+        assert context.endswith("## 最後の応答\n本文\n## 依頼\n…")
+
+    def test_choices_are_passed(self, temp_db):
+        ask = self._create({"request": "どちらにしますか\n- A: 残す\n- B: 消す"})
+        assert ask["choices"] == ["A: 残す", "B: 消す"]
+
+    def test_long_parts_fit_the_limits(self, temp_db):
+        ask = self._create(
+            {"request": "x" * 600, "message": "m" * 9000, "repo": "acme/infra", "branch": "feat/x"},
+            description="y" * 5000,
+        )
+        assert len(ask["question"]) <= hook.QUESTION_MAX_LEN
+        assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
+        assert "y" * 1000 in ask["context"] and "y" * 1300 not in ask["context"]
+
+    def test_stop_records_repo_and_branch(self, temp_db, monkeypatch):
+        monkeypatch.setattr(hook, "git_location", lambda cwd: ("acme/infra", "fix/y"))
+        _checked_in_activity()
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        rows = _asks(temp_db)
+        assert rows and rows[0][1].startswith("（設定を直す｜acme/infra・fix/y）")
+
+
+class TestRequestSectionWithOptions:
+    def test_subheadings_stay_in_the_section(self):
+        message = "本文\n\n## 依頼\nどっちにする？\n### 選択肢\n- A: 残す\n- B: 消す\n### おすすめ\nA\n## まとめ\n済み"
+        assert hook.extract_request(message) == "どっちにする？\n### 選択肢\n- A: 残す\n- B: 消す\n### おすすめ\nA"
+
+    def test_same_level_heading_ends_the_section(self):
+        assert hook.extract_request("本文\n\n## 依頼\n- 決めて\n# 次\nx") == "- 決めて"
+
+    def test_inline_form_keeps_option_and_recommendation_lines(self):
+        message = "本文\n\n依頼: ロググループを残すか決めてください\n- A: 残す\n- B: 消す\nおすすめ: A\n回答: なし"
+        assert hook.extract_request(message) == (
+            "ロググループを残すか決めてください\n- A: 残す\n- B: 消す\nおすすめ: A"
+        )
+
+
+class TestChoicesFalsePositives:
+    def test_question_answer_lines_are_not_choices(self):
+        assert hook.extract_choices("Q: 何を消す？\nA: ロググループ\nB案は無し") is None
+
+    def test_eg_is_not_a_choice(self):
+        assert hook.extract_choices("E.g. 例えば\nF.g. もう一つ") is None
+
+    def test_hyphen_inside_label_is_kept(self):
+        assert hook.extract_choices("- A: stg - prd を揃える\n- B: 揃えない") == [
+            "A: stg - prd を揃える",
+            "B: 揃えない",
+        ]
+
+    def test_command_option_inside_label_is_kept(self):
+        assert hook.extract_choices("A: git push --force-with-lease する\nB: 新しいブランチで出し直す") == [
+            "A: git push --force-with-lease する",
+            "B: 新しいブランチで出し直す",
+        ]
+
+    def test_spaced_double_hyphen_still_separates_the_detail(self):
+        assert hook.extract_choices("A: 残す -- 良い点: 戻せる\nB: 消す") == ["A: 残す", "B: 消す"]
+
+
+class TestCarryOverAndRace:
+    def test_textless_non_human_turn_carries_the_request(self, temp_db):
+        # 文章を出さない放置時の掃除のターン: last_assistant_messageもtranscriptの文も無い
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g0")
+        state.set_absent_ask_pending({"gen": "g0", "request": "Aを決めて", "message": "m", "cwd": "/w",
+                                      "minutes": 15, "since": 1000.0, "repo": "acme/infra", "branch": "feat/x"})
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION), start=1000.0)
+        _run_stop(_stop_payload(message=None), sleep=sleep, now=now)
+        rows = _asks(temp_db)
+        assert rows and rows[0][1] == "（設定を直す｜acme/infra・feat/x）Aを決めて"
+
+    def test_git_result_is_not_written_after_the_user_returned(self, temp_db, monkeypatch):
+        _checked_in_activity()
+
+        def _slow_git(_cwd):
+            hook.on_user_returned(SESSION)  # gitを待っている間に人が戻った
+            return "acme/infra", "feat/x"
+
+        monkeypatch.setattr(hook, "git_location", _slow_git)
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert HookState(SESSION).get_absent_ask_pending() is None
+        assert _asks(temp_db) == []
+
+
+class TestLongTitle:
+    def test_long_title_does_not_push_out_the_request(self, temp_db):
+        act = add_activity(title="t" * 40, description="d", tags=["domain:test"], check_in=False)["activity_id"]
+        state = HookState(SESSION)
+        state.set_checked_in_activity(act)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending({"gen": "g1", "request": "PRを作ってよいか", "message": "m",
+                                      "cwd": "/" + "c" * 9000, "minutes": 10, "repo": "r" * 300, "branch": "b"})
+        ask_id = hook.create_auto_ask(SESSION, "g1")
+        ask = ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
+        assert ask["question"].endswith("PRを作ってよいか")
+        assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN

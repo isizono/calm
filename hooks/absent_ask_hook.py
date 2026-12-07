@@ -7,9 +7,15 @@ askにすると、人の受け箱が業務報告で埋まるため）。
 - 依頼欄が無いときは、最後の段落が問いかけ・お願いの形のもの（最後の見出しが
   まとめ・結果・報告のときは拾わない）
 
-CALM_ABSENT_ASK_MINUTES（既定15分）の間このセッションに人の発話が来なければ、拾った
+CALM_ABSENT_ASK_MINUTES（既定10分）の間このセッションに人の発話が来なければ、拾った
 文をcheck_in中の作業（完了していないもの）を止めるaskとして積み、回答が来たら
 セッションを起こす（exit 2）。
+
+askはその問いだけ読んで判断できるよう、ask-compose skillの形に寄せて組む。
+- 質問の頭に作業名と、依頼したときのリポジトリ・ブランチ（Stopの時点でgitから取る）
+- 依頼欄に `A: …` のような選択肢の行があれば、その見出しを choices に渡す
+- contextの先頭に対象activity、続けて背景（経緯・作業場所・止めている作業）、
+  作業の説明（activityのdescription）、最後の応答
 
 - 次のStop・発話（人以外のターンも含む）・/clear で世代（absent_ask_gen）が
   変わったら、何もせず抜ける
@@ -28,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -51,13 +58,22 @@ from src.services.ask_constants import (
     USER_RETURNED_REASON,
 )
 
-DEFAULT_MINUTES = 15
+DEFAULT_MINUTES = 10
 POLL_INTERVAL_SECONDS = 15
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
 WAIT_LIMIT_SECONDS = 86400 - 300
 
 QUESTION_MAX_LEN = 500
+CONTEXT_MAX_LEN = 8000
 CONTEXT_MESSAGE_MAX_LEN = 6000
+DESCRIPTION_MAX_LEN = 1200
+CHOICES_MAX = 3
+CHOICE_MAX_LEN = 100
+GIT_TIMEOUT_SECONDS = 2
+# git_location 全体でかける時間の上限。待ち始めを遅らせすぎないよう、呼び出しごとの上限とは別に持つ
+GIT_TOTAL_BUDGET_SECONDS = 3
+# 質問の頭に付ける作業名・場所それぞれの上限（依頼の本文が質問から押し出されないように）
+HEAD_PART_MAX_LEN = 80
 
 _KEYWORDS = (
     r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
@@ -87,6 +103,20 @@ _ASKY_END_RE = re.compile(
     r"|ますか|ですか|でしょうか|かな|どっち|どうする))[。！!）)」]*\s*$"
 )
 _REPORT_HEADING_RE = re.compile(r"^\s*#{1,6}\s.*(?:ふりかえり|振り返り|まとめ|結果|報告)")
+# 依頼欄の選択肢の行: `- A: …` / `**B**：…` / `C) …`
+_CHOICE_RE = re.compile(
+    r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:案\s*)?([A-Z])(?:\*\*)?\s*[:：)）]\s*(?:\*\*\s*)?(\S.*)$"
+)
+_RECOMMEND_RE = re.compile(r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:おすすめ|推奨)")
+# 選択肢の行から見出しだけを残すための区切り（`A: 待つ — 良い点…` の ` — ` 以降を落とす）
+# `--` は前後に空白がある時だけ区切りとみなす（`git push --force-with-lease` のようなオプションを切らない）
+_CHOICE_DETAIL_RE = re.compile(r"\s*(?:—|–)\s*|\s+--\s+|（良い点|\(良い点|[、,]\s*良い点")
+# remoteのURLから owner/name を取る。https://user:token@host/... の認証情報は先に落とす
+_URL_USERINFO_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", re.I)
+_REMOTE_REPO_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://[^/]+/|[^/:@\s]+@[^:/\s]+:)(?:.*/)?([^/:\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.I,
+)
 
 
 def _is_none(body: str) -> bool:
@@ -94,16 +124,27 @@ def _is_none(body: str) -> bool:
     return bool(_NONE_RE.match(first))
 
 
-def _section_body(lines: list[str], *, inline: bool = False) -> str | None:
+def _heading_level(line: str) -> int:
+    m = re.match(r"^\s*(#{1,6})\s", line)
+    return len(m.group(1)) if m else 0
+
+
+def _section_body(lines: list[str], *, inline: bool = False, level: int = 0) -> str | None:
     """依頼欄の本文。空や「なし」はNone。
 
-    見出し形式は次の見出しの手前まで、1行形式（`依頼: …`）は空行か別の項目の手前まで。
+    `## 依頼` のような見出し形式は、同じかより上の階層の見出しの手前まで（`### 選択肢`
+    のような小見出しは欄の中に含める）。`**依頼**` 等の飾りの見出しは次の見出しの手前まで。
+    1行形式（`依頼: …`）は空行か別の項目の手前まで（選択肢・おすすめの行は欄の続きとみなす）。
     """
     body_lines = []
     for i, line in enumerate(lines):
-        if _MD_HEADING_RE.match(line):
+        heading = _heading_level(line)
+        if heading and (level == 0 or heading <= level):
             break
-        if inline and i > 0 and (not line.strip() or _LABEL_LINE_RE.match(line)):
+        if inline and i > 0 and (
+            not line.strip()
+            or (_LABEL_LINE_RE.match(line) and not _CHOICE_RE.match(line) and not _RECOMMEND_RE.match(line))
+        ):
             break
         body_lines.append(line)
     body = "\n".join(body_lines).strip()
@@ -147,7 +188,7 @@ def extract_request(message: str | None) -> str | None:
     for idx in range(len(lines) - 1, -1, -1):
         line = lines[idx]
         if _HEADING_RE.match(line):
-            return _section_body(lines[idx + 1:])
+            return _section_body(lines[idx + 1:], level=_heading_level(line))
         m = _INLINE_RE.match(line)
         if m:
             return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
@@ -160,6 +201,76 @@ def extract_request(message: str | None) -> str | None:
     if paras and _ASKY_END_RE.search(_strip_noise(paras[-1]).rstrip()):
         return paras[-1].strip()
     return None
+
+
+def extract_choices(request: str) -> list[str] | None:
+    """依頼欄の `A: …` の行から、askのchoicesに渡す見出しを返す（2件未満ならNone）。"""
+    choices: list[str] = []
+    expected = "A"
+    for line in request.splitlines():
+        m = _CHOICE_RE.match(line)
+        # A, B, C …と順に並んだ行だけを選択肢とみなす（`Q:`/`A:` の問答などを拾わない）
+        if not m or m.group(1) != expected:
+            continue
+        expected = chr(ord(expected) + 1)
+        body = _CHOICE_DETAIL_RE.split(m.group(2), maxsplit=1)[0].strip().strip("*").strip()
+        if not body:
+            continue
+        label = f"{m.group(1)}: {body}"
+        if len(label) > CHOICE_MAX_LEN:
+            label = label[: CHOICE_MAX_LEN - 1] + "…"
+        choices.append(label)
+        if len(choices) >= CHOICES_MAX:
+            break
+    return choices if len(choices) >= 2 else None
+
+
+def _git(cwd: str, *args: str, deadline: float | None = None) -> str | None:
+    timeout: float = GIT_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def repo_name_from_remote(url: str) -> str | None:
+    """remoteのURLからowner/nameを取る。URLに入った認証情報は読まずに捨てる。"""
+    m = _REMOTE_REPO_RE.match(_URL_USERINFO_RE.sub(r"\1", url))
+    return m.group(1) if m else None
+
+
+def git_location(cwd: str | None) -> tuple[str | None, str | None]:
+    """作業場所のリポジトリ名（owner/name。remoteが無ければ最上位のディレクトリ名）とブランチ。"""
+    if not cwd or not Path(cwd).is_dir():
+        return None, None
+    deadline = time.monotonic() + GIT_TOTAL_BUDGET_SECONDS
+    top = _git(cwd, "rev-parse", "--show-toplevel", deadline=deadline)
+    if top is None:
+        return None, None
+    url = _git(cwd, "config", "--get", "remote.origin.url", deadline=deadline)
+    repo = (repo_name_from_remote(url) if url else None) or Path(top).name or None
+    # symbolic-refはコミットの無いブランチでも名前を返す。外れていれば（detached）コミットを書く
+    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD", deadline=deadline)
+    if branch is None:
+        sha = _git(cwd, "rev-parse", "--short", "HEAD", deadline=deadline)
+        branch = f"detached {sha}" if sha else None
+    return repo, branch
+
+
+def _location_label(repo: str | None, branch: str | None) -> str:
+    if repo and branch:
+        return f"{repo}・{branch}"
+    return repo or ""
 
 
 def last_assistant_text(transcript_path: str | None) -> str | None:
@@ -278,11 +389,12 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT title, status FROM activities WHERE id = ?", (activity_id,)
+            "SELECT title, description, status FROM activities WHERE id = ?", (activity_id,)
         ).fetchone()
         if row is None or row["status"] == "completed":
             return None
         activity_title = row["title"]
+        description = (row["description"] or "").strip()
         tags = [
             t for t in get_entity_tags(conn, "activity_tags", "activity_id", activity_id)
             if t.startswith("domain:")
@@ -294,27 +406,44 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
 
     previous = open_auto_ask_ids(session_id)
 
-    # 質問の頭に作業名を付ける。人が受け箱で読んだときに何の話か分かるようにし、
-    # 同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
-    head = f"（{activity_title}）"
+    # 質問の頭に作業名と依頼したときのリポジトリ・ブランチを付ける。人が受け箱で読んだときに
+    # 何の話か分かるようにし、同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
+    location = _location_label(pending.get("repo"), pending.get("branch"))[:HEAD_PART_MAX_LEN]
+    title = activity_title[:HEAD_PART_MAX_LEN]
+    head = f"（{title}｜{location}）" if location else f"（{title}）"
     request = pending["request"]
     room = QUESTION_MAX_LEN - len(head)
     question = head + (request if len(request) <= room else request[: room - 1] + "…")
-    message = pending.get("message") or ""
-    if len(message) > CONTEXT_MESSAGE_MAX_LEN:
-        message = "…" + message[-(CONTEXT_MESSAGE_MAX_LEN - 1):]
+    if len(question) > QUESTION_MAX_LEN:
+        question = question[: QUESTION_MAX_LEN - 1] + "…"
+    choices = extract_choices(request)
+
     waited = "セッションが終わった" if session_ended else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
-    context = (
-        f"{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
-        f"作業: {activity_title}\n"
-        f"作業場所: {pending.get('cwd') or '不明'}\n\n"
-        f"最後の応答:\n{message}"
+    cwd = str(pending.get("cwd") or "不明")[: HEAD_PART_MAX_LEN * 2]
+    place = f"{location}（{cwd}）" if location else cwd
+    if len(description) > DESCRIPTION_MAX_LEN:
+        description = description[: DESCRIPTION_MAX_LEN - 1] + "…"
+    head_context = (
+        f"対象activity: 「{activity_title}」\n\n"
+        "## 背景\n"
+        f"- 経緯：{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
+        f"- 作業場所：{place}\n"
+        f"- 放置するとどうなるか：回答があるまで「{activity_title}」が止まったまま。\n"
     )
+    if description:
+        head_context += f"\n## 作業の説明\n{description}\n"
+    head_context += "\n## 最後の応答\n"
+    message = pending.get("message") or ""
+    room = min(CONTEXT_MESSAGE_MAX_LEN, CONTEXT_MAX_LEN - len(head_context))
+    if len(message) > room:
+        message = "…" + message[-(room - 1):] if room > 1 else ""
+    context = (head_context + message)[:CONTEXT_MAX_LEN]
     result = ask_service.add_ask(
         question,
         blocks=[activity_id],
         tags=[*tags, AUTO_ASK_TAG],
         context=context,
+        choices=choices,
         session_id=session_id,
         notify=True,
     )
@@ -486,13 +615,16 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         # hooks.jsonのtimeoutより先にaskを作れるよう、待ち時間に上限を置く
         minutes = min(minutes, WAIT_LIMIT_SECONDS // 60 - 60)
 
-        if is_remote_connection():
+        remote = is_remote_connection()
+        if remote:
             message = request = None
         else:
             message = data.get("last_assistant_message") or last_assistant_text(
                 data.get("transcript_path")
             )
             request = extract_request(message)
+
+        cwd = data.get("cwd") or os.getcwd()
 
         state = HookState(session_id)
         # このStopより前に待っていたhookは、依頼の有無にかかわらずここで降りる。
@@ -506,11 +638,13 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                     "gen": gen,
                     "request": request,
                     "message": message or "",
-                    "cwd": data.get("cwd") or os.getcwd(),
+                    "cwd": cwd,
                     "minutes": minutes,
                     "since": now(),
                 }
-            elif previous and message is not None:
+            elif previous and not remote:
+                # 人以外のターン（裏の作業の報告、文章を出さない放置時の掃除など）をはさんだ。
+                # 人が戻ればUserPromptSubmitが先に消しているので、残っていれば引き継ぐ
                 pending = {**previous, "gen": gen}
             else:
                 pending = None
@@ -520,6 +654,15 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                 state.clear_absent_ask_pending()
         if not pending:
             return 0
+        if request:
+            # 依頼したときのリポジトリ・ブランチ。gitは遅いことがあるので、世代を書いて
+            # 前のhookを降ろしてから取り、その間に人が戻っていなければ書き足す
+            repo, branch = git_location(cwd)
+            if repo or branch:
+                with _claim_lock(session_id):
+                    current = state.get_absent_ask_pending()
+                    if state.get_absent_ask_gen() == gen and current and current.get("gen") == gen:
+                        state.set_absent_ask_pending({**current, "repo": repo, "branch": branch})
         return _wait(
             session_id, gen, minutes, float(pending.get("since") or now()), sleep=sleep, now=now
         )
