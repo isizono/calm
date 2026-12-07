@@ -134,7 +134,9 @@ class TestMain:
         sleep, now = _clock()
         code, err = _run_stop(path, sleep=sleep, now=now)
         assert code == 2
-        assert "sync-memory" in err and "--minimal" in err and "30分" in err
+        assert "sync-memory" in err and "--minimal --silent" in err and "30分" in err
+        # 人が戻ったときに会話の末尾へ報告が残らないよう、文章を書かずに止まらせる
+        assert "文章は一切書かずに止まってください" in err
         # 30分を60秒刻みで進めるので、30回sleepしてから起こす
         assert len(sleep.calls) == 30
         assert HookState(SESSION).get_idle_sweep_fired() == "u1"

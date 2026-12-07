@@ -7,9 +7,15 @@ askにすると、人の受け箱が業務報告で埋まるため）。
 - 依頼欄が無いときは、最後の段落が問いかけ・お願いの形のもの（最後の見出しが
   まとめ・結果・報告のときは拾わない）
 
-CALM_ABSENT_ASK_MINUTES（既定15分）の間このセッションに人の発話が来なければ、拾った
+CALM_ABSENT_ASK_MINUTES（既定10分）の間このセッションに人の発話が来なければ、拾った
 文をcheck_in中の作業（完了していないもの）を止めるaskとして積み、回答が来たら
 セッションを起こす（exit 2）。
+
+askはその問いだけ読んで判断できるよう、ask-compose skillの形に寄せて組む。
+- 質問の頭に作業名と、依頼したときのリポジトリ・ブランチ（Stopの時点でgitから取る）
+- 依頼欄に `A: …` のような選択肢の行があれば、その見出しを choices に渡す
+- contextの先頭に対象activity、続けて背景（経緯・作業場所・止めている作業）、
+  作業の説明（activityのdescription）、最後の応答
 
 - 次のStop・発話（人以外のターンも含む）・/clear で世代（absent_ask_gen）が
   変わったら、何もせず抜ける
@@ -28,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -51,13 +58,18 @@ from src.services.ask_constants import (
     USER_RETURNED_REASON,
 )
 
-DEFAULT_MINUTES = 15
+DEFAULT_MINUTES = 10
 POLL_INTERVAL_SECONDS = 15
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
 WAIT_LIMIT_SECONDS = 86400 - 300
 
 QUESTION_MAX_LEN = 500
+CONTEXT_MAX_LEN = 8000
 CONTEXT_MESSAGE_MAX_LEN = 6000
+DESCRIPTION_MAX_LEN = 1200
+CHOICES_MAX = 3
+CHOICE_MAX_LEN = 100
+GIT_TIMEOUT_SECONDS = 2
 
 _KEYWORDS = (
     r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
@@ -87,6 +99,13 @@ _ASKY_END_RE = re.compile(
     r"|ますか|ですか|でしょうか|かな|どっち|どうする))[。！!）)」]*\s*$"
 )
 _REPORT_HEADING_RE = re.compile(r"^\s*#{1,6}\s.*(?:ふりかえり|振り返り|まとめ|結果|報告)")
+# 依頼欄の選択肢の行: `- A: …` / `**B**：…` / `C) …`
+_CHOICE_RE = re.compile(
+    r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:案\s*)?([A-Z])(?:\*\*)?\s*[:：.)）]\s*(?:\*\*\s*)?(\S.*)$"
+)
+# 選択肢の行から見出しだけを残すための区切り（`A: 待つ — 良い点…` の ` — ` 以降を落とす）
+_CHOICE_DETAIL_RE = re.compile(r"\s+(?:[—–]|--|-)\s+|（良い点|\(良い点|[、,]\s*良い点")
+_REMOTE_REPO_RE = re.compile(r"[:/]([^/:\s]+/[^/\s]+?)(?:\.git)?/?$")
 
 
 def _is_none(body: str) -> bool:
@@ -160,6 +179,69 @@ def extract_request(message: str | None) -> str | None:
     if paras and _ASKY_END_RE.search(_strip_noise(paras[-1]).rstrip()):
         return paras[-1].strip()
     return None
+
+
+def extract_choices(request: str) -> list[str] | None:
+    """依頼欄の `A: …` の行から、askのchoicesに渡す見出しを返す（2件未満ならNone）。"""
+    choices: list[str] = []
+    seen: set[str] = set()
+    for line in request.splitlines():
+        m = _CHOICE_RE.match(line)
+        if not m or m.group(1) in seen:
+            continue
+        seen.add(m.group(1))
+        body = _CHOICE_DETAIL_RE.split(m.group(2), maxsplit=1)[0].strip().strip("*").strip()
+        if not body:
+            continue
+        label = f"{m.group(1)}: {body}"
+        if len(label) > CHOICE_MAX_LEN:
+            label = label[: CHOICE_MAX_LEN - 1] + "…"
+        choices.append(label)
+        if len(choices) >= CHOICES_MAX:
+            break
+    return choices if len(choices) >= 2 else None
+
+
+def _git(cwd: str, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def git_location(cwd: str | None) -> tuple[str | None, str | None]:
+    """作業場所のリポジトリ名（owner/name。remoteが無ければ最上位のディレクトリ名）とブランチ。"""
+    if not cwd or not Path(cwd).is_dir():
+        return None, None
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    if top is None:
+        return None, None
+    repo = None
+    url = _git(cwd, "config", "--get", "remote.origin.url")
+    if url:
+        m = _REMOTE_REPO_RE.search(url)
+        if m:
+            repo = m.group(1)
+    if repo is None:
+        repo = Path(top).name or None
+    # symbolic-refはコミットの無いブランチでも名前を返す。外れていれば（detached）コミットを書く
+    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+    if branch is None:
+        sha = _git(cwd, "rev-parse", "--short", "HEAD")
+        branch = f"detached {sha}" if sha else None
+    return repo, branch
+
+
+def _location_label(repo: str | None, branch: str | None) -> str:
+    if repo and branch:
+        return f"{repo}・{branch}"
+    return repo or ""
 
 
 def last_assistant_text(transcript_path: str | None) -> str | None:
@@ -278,11 +360,12 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT title, status FROM activities WHERE id = ?", (activity_id,)
+            "SELECT title, description, status FROM activities WHERE id = ?", (activity_id,)
         ).fetchone()
         if row is None or row["status"] == "completed":
             return None
         activity_title = row["title"]
+        description = (row["description"] or "").strip()
         tags = [
             t for t in get_entity_tags(conn, "activity_tags", "activity_id", activity_id)
             if t.startswith("domain:")
@@ -294,27 +377,43 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
 
     previous = open_auto_ask_ids(session_id)
 
-    # 質問の頭に作業名を付ける。人が受け箱で読んだときに何の話か分かるようにし、
-    # 同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
-    head = f"（{activity_title}）"
+    # 質問の頭に作業名と依頼したときのリポジトリ・ブランチを付ける。人が受け箱で読んだときに
+    # 何の話か分かるようにし、同じ文の手動のaskや別セッションのaskに重複としてまとめられないようにする
+    location = _location_label(pending.get("repo"), pending.get("branch"))
+    head = f"（{activity_title}｜{location}）" if location else f"（{activity_title}）"
     request = pending["request"]
     room = QUESTION_MAX_LEN - len(head)
     question = head + (request if len(request) <= room else request[: room - 1] + "…")
-    message = pending.get("message") or ""
-    if len(message) > CONTEXT_MESSAGE_MAX_LEN:
-        message = "…" + message[-(CONTEXT_MESSAGE_MAX_LEN - 1):]
+    if len(question) > QUESTION_MAX_LEN:
+        question = question[: QUESTION_MAX_LEN - 1] + "…"
+    choices = extract_choices(request)
+
     waited = "セッションが終わった" if session_ended else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
-    context = (
-        f"{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
-        f"作業: {activity_title}\n"
-        f"作業場所: {pending.get('cwd') or '不明'}\n\n"
-        f"最後の応答:\n{message}"
+    cwd = pending.get("cwd") or "不明"
+    place = f"{location}（{cwd}）" if location else cwd
+    if len(description) > DESCRIPTION_MAX_LEN:
+        description = description[: DESCRIPTION_MAX_LEN - 1] + "…"
+    head_context = (
+        f"対象activity: 「{activity_title}」\n\n"
+        "## 背景\n"
+        f"- 経緯：{waited}ため、セッションの最後の応答で人に頼んでいたことから自動で作ったask。\n"
+        f"- 作業場所：{place}\n"
+        f"- 放置するとどうなるか：回答があるまで「{activity_title}」が止まったまま。\n"
     )
+    if description:
+        head_context += f"\n## 作業の説明\n{description}\n"
+    head_context += "\n## 最後の応答\n"
+    message = pending.get("message") or ""
+    room = min(CONTEXT_MESSAGE_MAX_LEN, CONTEXT_MAX_LEN - len(head_context))
+    if len(message) > room:
+        message = "…" + message[-(room - 1):] if room > 1 else ""
+    context = head_context + message
     result = ask_service.add_ask(
         question,
         blocks=[activity_id],
         tags=[*tags, AUTO_ASK_TAG],
         context=context,
+        choices=choices,
         session_id=session_id,
         notify=True,
     )
@@ -494,6 +593,10 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             )
             request = extract_request(message)
 
+        cwd = data.get("cwd") or os.getcwd()
+        # 依頼したときのリポジトリ・ブランチ（ロックの外で取る。gitが遅くても他のhookを待たせない）
+        repo, branch = git_location(cwd) if request else (None, None)
+
         state = HookState(session_id)
         # このStopより前に待っていたhookは、依頼の有無にかかわらずここで降りる。
         # 人以外のターンをはさんで前の依頼が残っていれば、待ち始めた時刻ごと引き継ぐ
@@ -506,7 +609,9 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                     "gen": gen,
                     "request": request,
                     "message": message or "",
-                    "cwd": data.get("cwd") or os.getcwd(),
+                    "cwd": cwd,
+                    "repo": repo,
+                    "branch": branch,
                     "minutes": minutes,
                     "since": now(),
                 }
