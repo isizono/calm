@@ -71,6 +71,14 @@ def _fail_card_updates(monkeypatch) -> None:
     monkeypatch.setattr(svc, "get_connection", lambda: _FailingCardWrites(get_connection()))
 
 
+def _count_materials() -> int:
+    conn = get_connection()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM materials").fetchone()[0]
+    finally:
+        conn.close()
+
+
 def _import(name, path, **overrides) -> dict:
     fields = dict(name=name, action="import_file", path=str(path), triggers={"keywords": ["移行"]}, tags=["domain:calm"])
     fields.update(overrides)
@@ -215,6 +223,7 @@ class TestUpdate:
             conn.close()
         result = svc.write_skill_card(name="deploy-steps", action="update", summary="x")
         assert result["error"]["code"] == "CONFLICT"
+        assert "別の name" in result["error"]["fix"]
 
     def test_card_write_failure_after_body_update_says_how_to_recover(self, temp_db, monkeypatch):
         _create()
@@ -405,18 +414,26 @@ class TestImportEdgeCases:
         assert archived.exists()
 
     def test_same_source_path_cannot_back_two_cards(self, temp_db, lone_skill):
-        # 取り込み前の確認をすり抜けた同時呼び出しでも、2枚目は一意制約で止まる
+        # 取り込み前の確認をすり抜けた同時呼び出しでも、2枚目は一意制約で DUPLICATE になり資材も残らない
         assert _import("lone", lone_skill)["ok"]
-        conn = get_connection()
-        try:
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute(
-                    "INSERT INTO skill_cards (name, material_id, summary, kind, triggers_json, origin, source_path) "
-                    "SELECT 'lone-2', material_id, summary, kind, triggers_json, origin, source_path "
-                    "FROM skill_cards WHERE name = 'lone'"
-                )
-        finally:
-            conn.close()
+        before = _count_materials()
+        result = svc._insert_card(
+            name="lone-2", title="二枚目", summary="同じファイル", body="本文", kind="skill",
+            triggers={"keywords": ["移行"]}, tags=["domain:calm"], origin="file", source_path=str(lone_skill),
+        )
+        assert result["error"]["code"] == "DUPLICATE"
+        assert _count_materials() == before
+
+    def test_archive_mid_move_failure_keeps_card_active(self, temp_db, lone_skill, monkeypatch):
+        _import("lone", lone_skill)
+
+        def broken_move(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(svc.shutil, "move", broken_move)
+        result = svc.write_skill_card(name="lone", action="archive")
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert svc.get_skill_cards(name="lone")["cards"][0]["status"] == "active"
 
     def test_query_treats_percent_literally(self, temp_db):
         _create("plain", summary="普通の説明")

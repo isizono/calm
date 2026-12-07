@@ -2994,7 +2994,8 @@ def write_skill_card(
     Args:
         name: 英小文字・数字・ハイフン（64字以内）
         action: "create" | "update"(渡した項目だけ変える) | "archive"(配達を止める。ファイル由来なら
-            元のファイルも退避する) | "restore"(配達に戻す) | "import_file"(skill・ルールのファイルを取り込む)
+            元のファイルも退避する。gitの作業ツリーの中などで移さないときは、カードだけアーカイブして
+            warning を返す) | "restore"(配達に戻す) | "import_file"(skill・ルールのファイルを取り込む)
         title: 35字以内（import_fileでは省略するとfrontmatterのname）
         summary: いつ・何に使うかの一行（120字以内。import_fileでは省略するとdescription）
         body: 手順の本文（create/update）
@@ -3007,13 +3008,13 @@ def write_skill_card(
         path: import_fileの対象。.claude/skills/<名前>/ か .claude/rules/ の下の .md
         retire_file: import_fileで元のファイルを退避し、Claude Codeに読み込ませなくする
             （SKILL.md以外のファイルを持つskillと、gitの作業ツリーの中のファイルは退避しない。
-            archiveで退避できなかったときも、カードのアーカイブは行い warning を返す。
             ファイルを動かすのはCALMサーバーが動いている機械の上）
         restore_file: restoreで退避したファイルを元の場所へ戻す
         reason: archiveの理由（200字以内）
 
     Returns:
-        成功時: {"ok": true, "card": {...}}(get_skill_cardsの1件と同形、本文なし)
+        成功時: {"ok": true, "card": {...}}(get_skill_cardsの1件と同形、本文なし)。
+            import_fileやarchiveでファイルを移さなかったときは "warning" が付く
         失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"DUPLICATE"
             |"CONFLICT"|"FILE_ERROR"|"DATABASE_ERROR", "message", "fix"}}
     """

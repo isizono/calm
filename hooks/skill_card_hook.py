@@ -95,11 +95,13 @@ def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int
     }
 
 
-_TAG_START = re.compile(r"<(?=[/!?A-Za-z])")
+# ハーネスのタグ（system-reminder・task-notification・function_calls など）は名前に - か _ を含む。
+# `git checkout <branch>` や `List<String>` のような普通の書き方は崩さない
+_TAG_START = re.compile(r"<(?=/?[A-Za-z][A-Za-z0-9]*[-_])")
 
 
 def _escape(text: str) -> str:
-    """カードの文字列がタグとして読まれないよう、タグの始まりに見える < をすべて潰す。
+    """カードの文字列がハーネスのタグとして読まれないよう、その始まりの < を潰す。
 
     本文は外部ファイルから取り込めるので、閉じタグに限らず <system-reminder> や
     <task-notification> のような開きタグも、届ける文の中でタグとして働かせない。

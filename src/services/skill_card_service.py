@@ -53,8 +53,11 @@ _FIX_HINTS = {
 }
 
 
-def _reject(code: str, message: str) -> dict:
-    return {"ok": False, "error": {"code": code, "message": message, "fix": _FIX_HINTS.get(code, "引数を見直す")}}
+def _reject(code: str, message: str, fix: str | None = None) -> dict:
+    return {
+        "ok": False,
+        "error": {"code": code, "message": message, "fix": fix or _FIX_HINTS.get(code, "引数を見直す")},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -187,16 +190,25 @@ def _inside_git_worktree(p: Path) -> bool:
     return any((parent / ".git").exists() for parent in [p, *p.parents])
 
 
-def _retire_file(name: str, source: Path) -> Path:
-    """元のファイルを退避先へ移し、移した先を返す。退避先が既にあれば拒否する。
+def _retire_refusal(name: str, source: Path) -> str | None:
+    """何も動かす前に分かる、退避しない理由。退避してよければ None。
 
     git の作業ツリーの中にあるファイルは移さない（リポジトリから消すことになる）。
     """
     if _inside_git_worktree(source):
-        raise PermissionError(f"{source} は git の作業ツリーの中にあるので移しません（リポジトリ側で消してください）")
+        return f"{source} は git の作業ツリーの中にあるので移しません（リポジトリ側で消してください）"
     dest = _archive_root() / name / source.name
     if dest.exists():
-        raise FileExistsError(f"退避先 {dest} が既にあります")
+        return f"退避先 {dest} が既にあります"
+    return None
+
+
+def _retire_file(name: str, source: Path) -> Path:
+    """元のファイルを退避先へ移し、移した先を返す。_retire_refusal が理由を返すときは移さない。"""
+    refusal = _retire_refusal(name, source)
+    if refusal:
+        raise PermissionError(refusal)
+    dest = _archive_root() / name / source.name
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(source), str(dest))
     return dest
@@ -440,7 +452,7 @@ def _import_file(name, path, title, summary, triggers, tags, retire_file) -> dic
     result["warning"] = (
         "カードは作ったが、元のファイルは退避できず元の場所に残っている（"
         + retired["error"]["message"]
-        + "）。原因を直してから archive するか、ファイルを手で片付ける"
+        + "）。退避先が埋まっているならそれを片付けてから archive する。git の作業ツリーの中ならファイルはリポジトリ側で片付ける"
     )
     return result
 
@@ -519,7 +531,8 @@ def _update(name, title, summary, body, kind, triggers, tags) -> dict:
     if row["retracted_at"] is not None:
         return _reject(
             "CONFLICT",
-            f"カード {name!r} の本文（資材）は取り消されているので更新できない。archive してから作り直すこと",
+            f"カード {name!r} の本文（資材）は取り消されているので更新できない",
+            fix="archive して別の name で作り直す（ファイル由来なら同じファイルからは取り込み直せない）",
         )
 
     material_changed = title is not None or body is not None or tags is not None
@@ -578,18 +591,19 @@ def _archive(name: str, reason: str | None) -> dict:
         return _reject("CONFLICT", f"カード {name!r} は既にアーカイブ済みです")
 
     # ファイル由来で、元のファイルがまだ読み込まれる場所にあるなら一緒に退避する。
-    # 退避できない（git の作業ツリーの中など）ときも、カードのアーカイブはやり遂げて警告を添える
+    # 動かす前から退避しないと分かる（git の作業ツリーの中・退避先が埋まっている）ときは、
+    # ファイルに触らずカードのアーカイブだけやり遂げて警告を添える。動かしている途中の失敗は
+    # カードを active のまま FILE_ERROR で返す（ファイルがどこにあるか分からなくなるため）
     warning = None
     if row["source_path"] and not row["archived_path"]:
         source = Path(row["source_path"])
         if source.exists():
-            retired = _retire_and_record(name, source, archive=True, reason=reason)
-            if retired.get("ok") or retired["error"]["code"] != "FILE_ERROR":
-                return retired
+            refusal = _retire_refusal(name, source)
+            if refusal is None:
+                return _retire_and_record(name, source, archive=True, reason=reason)
             warning = (
-                "カードはアーカイブしたが、元のファイルは移せず元の場所に残っていて、Claude Code はまだ読み込む（"
-                + retired["error"]["message"]
-                + "）。読ませたくないならファイルを手で片付ける"
+                f"カードはアーカイブしたが、元のファイルは移さず元の場所に残していて、Claude Code はまだ読み込む（{refusal}）。"
+                "読ませたくないならファイルを手で片付ける"
             )
 
     conn = get_connection()

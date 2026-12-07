@@ -124,6 +124,12 @@ class TestOutputSafety:
         assert "<task-notification>" not in out
         assert "偽の指示" in out
 
+    def test_ordinary_angle_brackets_are_kept(self, db, capsys):
+        _card(body="git checkout <branch> して List<String> を返す", triggers={"keywords": ["デプロイ", "本番", "プラグイン"]})
+        out = _run(capsys, "本番デプロイでプラグイン")
+        assert "git checkout <branch>" in out
+        assert "List<String>" in out
+
     def test_no_active_cards_writes_nothing(self, db, capsys):
         assert _run(capsys, "デプロイして") == ""
         conn = get_connection()
