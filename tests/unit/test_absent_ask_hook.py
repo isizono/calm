@@ -101,6 +101,18 @@ class TestExtractRequest:
     def test_heading_forms(self, message):
         assert hook.extract_request(message) == "- Aを決めてください"
 
+    def test_decision_line_inside_a_request_section_keeps_the_whole_section(self):
+        message = (
+            "直しました。\n\n## 依頼\n"
+            "calmのfix/xブランチで請求書の送付を止めています。\n"
+            "決めてほしいこと: 今月分を送るか来月に回すか\n"
+            "A: 送る\nB: 待つ\nおすすめ: A"
+        )
+        request = hook.extract_request(message)
+        assert request.startswith("calmのfix/xブランチで請求書の送付を止めています。")
+        assert "決めてほしいこと: 今月分を送るか来月に回すか" in request
+        assert hook.extract_choices(request) == ["A: 送る", "B: 待つ"]
+
     def test_inline_form(self):
         assert hook.extract_request("本文\n依頼: Aを決めてください") == "Aを決めてください"
 

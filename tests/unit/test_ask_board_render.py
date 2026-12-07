@@ -80,8 +80,16 @@ def test_summarize_prefers_the_decision_line_of_the_template():
     assert render.summarize(question) == "60分待って続けるか、今日は止めるか"
 
 
-def test_summarize_finds_the_decision_line_after_an_auto_ask_head():
-    question = "（請求書の送付｜calm・main）決めてほしいこと：今月分を送ってよいか\nA: 送る\nB: 待つ"
+def test_summarize_finds_the_decision_line_in_an_auto_ask():
+    question = (
+        "（請求書の送付｜calm・main）calmのmainで請求書の送付を止めています。\n"
+        "決めてほしいこと: 今月分を送ってよいか\nA: 送る\nB: 待つ\nおすすめ: A"
+    )
+    assert render.summarize(question) == "今月分を送ってよいか"
+
+
+def test_summarize_takes_the_next_line_when_the_decision_label_is_alone():
+    question = "## 概要\n- 問題：説明\n- 決めてほしいこと：\n  - 今月分を送ってよいか\n"
     assert render.summarize(question) == "今月分を送ってよいか"
 
 
@@ -130,7 +138,7 @@ def test_list_row_drops_the_auto_ask_head_when_the_work_is_shown():
     assert row.endswith("【請求書の送付】返事をください")
 
 
-def test_open_ask_shows_background_before_later_records():
+def test_open_ask_shows_background_right_after_choices_and_later_records():
     ask = {
         "id_raw": 1,
         "status": "open",
@@ -140,8 +148,40 @@ def test_open_ask_shows_background_before_later_records():
         "first_seen_at": "2026-12-04 03:00:00",
     }
     text = "\n".join(render.plain(x) for x in render.ask_body_lines(ask, 60))
-    assert text.index("背景の本文") < text.index("後の決定")
+    # 回答待ちでは、背景は選択肢・後の記録のすぐ下
+    assert text.index("後の決定") < text.index("背景の本文")
     answered = "\n".join(
-        render.plain(x) for x in render.ask_body_lines({**ask, "status": "answered", "answer_body": "A"}, 60)
+        render.plain(x) for x in render.ask_body_lines({**ask, "status": "answered", "answer_body": "回答の本文"}, 60)
     )
-    assert answered.index("後の決定") < answered.index("背景の本文")
+    # 答えた後は、回答を背景より先に見せる
+    assert answered.index("回答の本文") < answered.index("背景の本文")
+    assert "背景の本文" in text
+
+
+def test_list_row_keeps_a_work_title_with_parentheses_intact():
+    ask = {
+        "id_raw": 4,
+        "first_seen_at": "2026-12-07 00:00:00",
+        "question": "（請求書（12月分）の送付｜calm・main）- 返事をください",
+        "blocks": [{"title": "請求書（12月分）の送付", "status": "in_progress"}],
+    }
+    assert render.list_row(ask, 100).endswith("【請求書（12月分）の送付】返事をください")
+
+
+def test_work_label_keeps_the_count_of_other_live_work():
+    ask = {
+        "blocks": [
+            {"title": "[作業] とても長い作業の名前がここに入ってなかなか終わらない", "status": "in_progress"},
+            {"title": "二つ目", "status": "pending"},
+            {"title": "終わった作業", "status": "completed"},
+            {"title": None, "status": "pending"},
+        ]
+    }
+    label = render.work_label(ask, 24)
+    assert label.endswith(" ほか1件")
+    assert render.text_width(label) <= 24
+
+
+def test_work_label_skips_blocks_without_a_title():
+    ask = {"blocks": [{"title": "", "status": "pending"}, {"title": "名前のある作業", "status": "pending"}]}
+    assert render.work_label(ask) == "名前のある作業"

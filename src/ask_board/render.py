@@ -255,7 +255,10 @@ def render_markdown(text: str, width: int) -> list[Line]:
     return out
 
 
-_DECIDE_RE = re.compile(r"決めてほしいこと\s*[：:]\s*(.+)$")
+_DECIDE_RE = re.compile(r"決めてほしいこと\s*[：:]\s*(\S.*)$")
+_DECIDE_EMPTY_RE = re.compile(r"決めてほしいこと\s*[：:]\s*$")
+# 自動askの問いの頭「（作業名｜場所）」で作業名を切る長さ（hooks/absent_ask_hook.py の HEAD_PART_MAX_LEN）
+_AUTO_HEAD_TITLE_MAX_LEN = 80
 
 
 def _body_lines(question: str) -> list[str]:
@@ -269,19 +272,25 @@ def _body_lines(question: str) -> list[str]:
             continue
         if in_code or not line or _RULE_RE.match(line) or _HEADING_RE.match(line):
             continue
-        for pattern in (_BULLET_RE, _NUMBERED_RE):
-            match = pattern.match(line)
-            if match:
-                line = match.group(3)
-                break
-        quote = _QUOTE_RE.match(line)
-        if quote:
-            line = quote.group(1)
-        line = "".join(seg[0] for seg in parse_inline(line))
-        line = line.lstrip("…").strip(" -")
+        line = _clean_body_line(line)
         if line:
             lines.append(line)
     return lines
+
+
+def _clean_body_line(line: str) -> str:
+    """1行から箇条書き・番号・引用・強調の記号を外す。"""
+    line = line.strip()
+    for pattern in (_BULLET_RE, _NUMBERED_RE):
+        match = pattern.match(line)
+        if match:
+            line = match.group(3)
+            break
+    quote = _QUOTE_RE.match(line)
+    if quote:
+        line = quote.group(1)
+    line = "".join(seg[0] for seg in parse_inline(line))
+    return line.lstrip("…").strip(" -")
 
 
 def summarize(question: str) -> str:
@@ -292,10 +301,13 @@ def summarize(question: str) -> str:
     その行が無ければ、見出しだけの行を飛ばした最初の本文行からMarkdown記号を外して出す。
     """
     lines = _body_lines(question)
-    for line in lines:
+    for index, line in enumerate(lines):
         match = _DECIDE_RE.search(line)
         if match:
             return match.group(1).strip()
+        if _DECIDE_EMPTY_RE.search(line) and index + 1 < len(lines):
+            # 「決めてほしいこと：」の中身を次の行（入れ子の箇条書き等）に書いた形
+            return lines[index + 1]
     if lines:
         return lines[0]
     first = (question or "").strip().split("\n", 1)[0]
@@ -319,24 +331,28 @@ def list_row(ask: dict, width: int, *, selected: bool = False, mark: str = " ", 
         head += f"{status_text(ask)} "
     if (ask.get("occurrence_count") or 1) > 1:
         head += f"×{ask['occurrence_count']} "
-    label = work_label(ask)
+    label = work_label(ask, _WORK_LABEL_MAX_WIDTH)
     if label:
-        head += f"【{truncate(label, _WORK_LABEL_MAX_WIDTH)}】"
+        head += f"【{label}】"
     summary = _drop_work_head(summarize(ask.get("question") or ""), ask) if label else summarize(ask.get("question") or "")
     return truncate(head + truncate(summary, max(width - text_width(head), 4)), width)
 
 
 def _drop_work_head(summary: str, ask: dict) -> str:
-    """自動askの問いの頭に付く「（作業名｜場所）」を、作業名を別に出している一覧では外す。"""
+    """自動askの問いの頭に付く「（作業名｜場所）」を、作業名を別に出している一覧では外す。
+
+    作業名そのものに括弧が入ることがあるので、閉じ括弧は作業名の後ろから探す。
+    """
     if not summary.startswith("（"):
         return summary
-    end = summary.find("）")
-    if end < 0:
-        return summary
-    head_title = summary[1:end].split("｜", 1)[0].rstrip("…")
-    titles = [str(b.get("title") or "") for b in ask.get("blocks") or []]
-    if head_title and any(t.startswith(head_title) for t in titles):
-        rest = summary[end + 1 :].strip()
+    for block in ask.get("blocks") or []:
+        title = str(block.get("title") or "")[:_AUTO_HEAD_TITLE_MAX_LEN]
+        if not title or not summary.startswith("（" + title):
+            continue
+        end = summary.find("）", 1 + len(title))
+        if end < 0:
+            return summary
+        rest = _clean_body_line(summary[end + 1 :])
         return rest or summary
     return summary
 
@@ -399,20 +415,21 @@ def age_text(utc_text: str | None, now=None) -> str:
 _TITLE_PREFIX_RE = re.compile(r"^\s*(\[[^\]]{1,12}\]\s*)+")
 
 
-def work_label(ask: dict) -> str:
-    """一覧に出す「何の作業の話か」。止めている作業のうち終わっていないものの先頭のタイトル。
+def work_label(ask: dict, width: int = 24) -> str:
+    """一覧に出す「何の作業の話か」。止めている作業のうち終わっていないもののタイトル。
 
     タイトル頭の「[作業]」のような種別の印は一覧では読み手に要らないので外す。
+    終わっていない作業が複数あれば、先頭のタイトルを切ったうえで「ほかN件」を必ず残す。
     止めている作業が無い（メタask等）ときは空文字。
     """
     blocks = ask.get("blocks") or []
     live = [b for b in blocks if b.get("status") != "completed"] or blocks
-    if not live:
+    titles = [_TITLE_PREFIX_RE.sub("", str(b.get("title") or "")).strip() for b in live]
+    titles = [t for t in titles if t]
+    if not titles:
         return ""
-    title = _TITLE_PREFIX_RE.sub("", str(live[0].get("title") or "")).strip()
-    if len(blocks) > 1 and title:
-        title += f" ほか{len(blocks) - 1}件"
-    return title
+    suffix = f" ほか{len(titles) - 1}件" if len(titles) > 1 else ""
+    return truncate(titles[0], max(width - text_width(suffix), 4)) + suffix
 
 
 def status_text(ask: dict) -> str:
@@ -429,10 +446,19 @@ def _section(out: list[Line], title: str, width: int) -> None:
     out.append([(label + "─" * max(width - text_width(label), 0), DIM)])
 
 
+def _later_records(out: list[Line], ask: dict, width: int) -> None:
+    later = ask.get("later_records") or []
+    if later:
+        _section(out, "この後にできた関係しそうな記録（もう済んでいないか先に見る）", width)
+        for record in later:
+            line = f"{record.get('type')} {record.get('title')}  {local_time(record.get('created_at'))}"
+            out.extend(wrap_segments([(line, NORMAL)], width, ("• ", ACCENT), ("  ", NORMAL)))
+
+
 def ask_body_lines(ask: dict, width: int) -> list[Line]:
     """askの本文欄の行: 見出し情報 → 問い → 選択肢 → 回答や処理の結果 → 後の記録 → 背景。
 
-    回答待ちのaskだけは、背景を選択肢のすぐ下（回答・後の記録より前）に置く。
+    回答待ちのaskだけは、背景を選択肢・後の記録のすぐ下（回答・振り分け・取り下げより前）に置く。
     """
     out: list[Line] = []
     meta = f"#{ask.get('id_raw')}  {status_text(ask)}"
@@ -463,12 +489,14 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
         for number, choice in enumerate(choices, start=1):
             out.extend(wrap_segments(parse_inline(choice), width, (f" [{number}] ", ACCENT)))
 
-    # まだ答えていないaskでは、答えを決めるのに要る背景を問い・選択肢のすぐ下に置く。
-    # 答えた後は、何と答えたか・どう処理したかのほうを先に見せ、背景は最後に回す
+    # まだ答えていないaskでは、答えを決めるのに要る背景を、選択肢と「この後にできた記録」の
+    # すぐ下に置く。答えた後は、何と答えたか・どう処理したかのほうを先に見せ、背景は最後に回す
     background_first = ask.get("status") == "open"
-    if ask.get("context") and background_first:
-        _section(out, "背景", width)
-        out.extend(render_markdown(ask["context"], width))
+    if background_first:
+        _later_records(out, ask, width)
+        if ask.get("context"):
+            _section(out, "背景", width)
+            out.extend(render_markdown(ask["context"], width))
 
     if ask.get("answer_body"):
         _section(out, f"回答 {local_time(ask.get('answered_at'))}", width)
@@ -481,12 +509,8 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
         _section(out, f"取り下げ {local_time(ask.get('withdrawn_at'))}", width)
         out.extend(render_markdown(ask["withdraw_reason"], width))
 
-    later = ask.get("later_records") or []
-    if later:
-        _section(out, "この後にできた関係しそうな記録（もう済んでいないか先に見る）", width)
-        for record in later:
-            line = f"{record.get('type')} {record.get('title')}  {local_time(record.get('created_at'))}"
-            out.extend(wrap_segments([(line, NORMAL)], width, ("• ", ACCENT), ("  ", NORMAL)))
+    if not background_first:
+        _later_records(out, ask, width)
 
     if ask.get("context") and not background_first:
         _section(out, "背景", width)
