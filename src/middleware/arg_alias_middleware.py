@@ -14,6 +14,8 @@ import mcp.types as mt
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
+from src.services.citations_pure import TYPE_CODE_TO_NAME
+
 # ツール名 -> {取り違えた名前: 正しい名前}。正しい名前が未指定のときだけ書き換える。
 _RENAMES: dict[str, dict[str, str]] = {
     "search": {
@@ -28,6 +30,8 @@ _RENAMES: dict[str, dict[str, str]] = {
     "get_by_ids": {"ids": "items"},
     "add_logs": {"entries": "items", "logs": "items"},
     "add_decisions": {"entries": "items", "decisions": "items"},
+    "get_map": {"depth": "max_depth"},
+    "judge_goal": {"judge_note": "note"},
 }
 
 # 配列を JSON 文字列のまま渡されたときに配列へ戻す引数名。名前だけで判定するので、
@@ -36,8 +40,12 @@ _RENAMES: dict[str, dict[str, str]] = {
 # str | list[str] で、"[abc]" のような文字列が正当な検索語でもありうるため復元しない。
 _LIST_ARGS = {"items", "tags", "related", "targets", "changes"}
 
-# get_by_ids の items に "decision:123" の文字列で書かれた要素を dict に直す。
-_TYPED_ID = re.compile(r"(topic|decision|activity|log|material):(\d+)")
+# get_by_ids の items に文字列で書かれた要素を dict に直す。"decision:123" / "decision#123"
+# と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
+# （小文字1字+数字は記録の参照とは限らないため）。
+_TYPED_ID = re.compile(
+    r"(?:(?i:(topic|decision|activity|log|material))[:#]|([" + re.escape("".join(TYPE_CODE_TO_NAME)) + r"])#?)(\d+)"
+)
 
 # get_logs / get_decisions は topic_id・activity_id を entity_type + entity_id に直す。
 _ENTITY_TOOLS = {"get_logs", "get_decisions"}
@@ -47,6 +55,37 @@ _ENTITY_TOOLS = {"get_logs", "get_decisions"}
 _ITEMS_WRAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "add_logs": (("topic_id", "content"), ("title", "tags")),
     "add_decisions": (("topic_id", "decision", "reason"), ("title", "tags")),
+}
+
+# そのツールが受けない引数で、別のツールを使うべき取り違え。名前だけでは直せないので、
+# 素の検証エラーより先に、正しいツールへの案内つきエラーにする（machine_error で観測済みのもの）。
+_GET_ONE = 'get_by_ids(items=[{{"type": "{kind}", "id": 123}}])'
+_WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
+    "get_activities": dict.fromkeys(
+        ("activity_id", "activity_ids", "ids"),
+        "get_activities は一覧用で、id を指定して取れません。1件の本文は "
+        + _GET_ONE.format(kind="activity")
+        + "、着手・再開なら check_in(activity_id=123)",
+    ),
+    "get_topics": dict.fromkeys(
+        ("topic_id", "topic_ids", "ids"),
+        "get_topics は一覧用で、id を指定して取れません。本文は " + _GET_ONE.format(kind="topic")
+        + '、その下のログは get_logs(entity_type="topic", entity_id=123)',
+    ),
+    "search": dict.fromkeys(
+        ("topic_id", "activity_id"),
+        "search はトピック・アクティビティで絞れません。その下の記録は "
+        'get_logs(entity_type="topic", entity_id=123) や get_decisions(...)、'
+        "つながりは get_map(...)、時系列は get_timeline(topic_id=123)",
+    ),
+    "add_logs": {
+        "related": "書いた後に "
+        'add_relation(source_type="log", source_id=<作ったログのid>, '
+        'targets=[{"type": "decision", "ids": [123]}]) で結ぶ',
+    },
+    "add_material": {
+        "topic_id": 'トピックとは related=[{"type": "topic", "ids": [123]}] で結ぶ',
+    },
 }
 
 # 書き換えでは直せない取り違えに添える、(必須引数の列, 正しい呼び方)。列のうち欠けている
@@ -157,7 +196,7 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
 
     if tool == "get_by_ids" and isinstance(args.get("items"), list):
         args["items"] = [
-            {"type": m[1], "id": int(m[2])}
+            {"type": (m[1] or "").lower() or TYPE_CODE_TO_NAME[m[2]], "id": int(m[3])}
             if isinstance(v, str) and (m := _TYPED_ID.fullmatch(v.strip()))
             else v
             for v in args["items"]
@@ -180,8 +219,8 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
 
 
 def is_known_alias(tool: str, arg: str) -> bool:
-    """このミドルウェアが既に書き換えている引数名か。"""
-    if arg in _RENAMES.get(tool, {}):
+    """このミドルウェアが既に書き換えているか、案内つきエラーにしている引数名か。"""
+    if arg in _RENAMES.get(tool, {}) or arg in _WRONG_TOOL_HINTS.get(tool, {}):
         return True
     return tool in _ENTITY_TOOLS and arg in {"topic_id", "activity_id"}
 
@@ -199,6 +238,13 @@ class ArgAliasMiddleware(Middleware):
         if isinstance(args, dict):
             args.update(_strip_close_tags(args))
             _rewrite(tool, args)
+            hints = _WRONG_TOOL_HINTS.get(tool, {})
+            wrong = [k for k in args if k in hints]
+            if wrong:
+                raise ToolError(
+                    f"{tool}: 引数 {', '.join(wrong)} は受けません。"
+                    + "／".join(dict.fromkeys(hints[k] for k in wrong))
+                )
             usage = _USAGE.get(tool)
             if usage:
                 missing = [k for k in usage[0] if k not in args]
