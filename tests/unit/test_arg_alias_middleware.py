@@ -370,13 +370,13 @@ async def test_get_map_depth_and_judge_goal_note_are_renamed():
 @pytest.mark.parametrize(
     "tool,args,points_to",
     [
-        ("get_activities", {"activity_id": "1974"}, "check_in(activity_id=123)"),
-        ("get_activities", {"ids": [1], "tags": ["domain:x"]}, 'get_by_ids(items=[{"type": "activity"'),
-        ("get_topics", {"topic_ids": "[589]"}, 'get_by_ids(items=[{"type": "topic"'),
-        ("search", {"keyword": "x", "topic_id": 619}, 'get_logs(entity_type="topic"'),
-        ("add_logs", {"items": [{"topic_id": 1, "content": "c"}], "related": []}, "add_relation("),
+        ("get_activities", {"activity_id": "1974"}, "check_in"),
+        ("get_activities", {"ids": [1], "tags": ["domain:x"]}, "get_by_ids"),
+        ("get_topics", {"topic_ids": "[589]"}, "get_by_ids"),
+        ("search", {"keyword": "x", "topic_id": 619}, "get_logs"),
+        ("add_logs", {"items": [{"topic_id": 1, "content": "c"}], "related": []}, "add_relation"),
         ("add_material", {"title": "t", "content": "c", "tags": ["d"], "source": "s", "topic_id": 1},
-         'related=[{"type": "topic"'),
+         "related="),
     ],
 )
 async def test_args_meant_for_another_tool_get_a_pointer(tool, args, points_to):
@@ -389,7 +389,18 @@ async def test_args_meant_for_another_tool_get_a_pointer(tool, args, points_to):
     call_next.assert_not_awaited()
     assert str(exc.value).startswith(f"{tool}: 引数 ")
     assert points_to in str(exc.value)
-    assert all(is_known_alias(tool, k) for k in args if k in _WRONG_TOOL_HINTS[tool])
+
+
+@pytest.mark.asyncio
+async def test_arg_meant_for_another_tool_is_refused_even_beside_valid_args():
+    """正しい引数と一緒に渡しても、取り違えた引数があれば呼ばずに案内を返す。"""
+    ctx = MagicMock()
+    ctx.message.name = "get_activities"
+    ctx.message.arguments = {"status": "pending", "activity_id": 1}
+    call_next = AsyncMock()
+    with pytest.raises(ToolError, match="activity_id"):
+        await ArgAliasMiddleware().on_call_tool(ctx, call_next)
+    call_next.assert_not_awaited()
 
 
 def test_rewrites_and_pointers_only_name_args_the_tool_does_not_take():

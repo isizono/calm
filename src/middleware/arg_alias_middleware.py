@@ -44,7 +44,7 @@ _LIST_ARGS = {"items", "tags", "related", "targets", "changes"}
 # と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
 # （小文字1字+数字は記録の参照とは限らないため）。
 _TYPED_ID = re.compile(
-    r"(?:(?i:(topic|decision|activity|log|material))[:#]|([" + "".join(TYPE_CODE_TO_NAME) + r"])#?)(\d+)"
+    r"(?:(?i:(topic|decision|activity|log|material))[:#]|([" + re.escape("".join(TYPE_CODE_TO_NAME)) + r"])#?)(\d+)"
 )
 
 # get_logs / get_decisions は topic_id・activity_id を entity_type + entity_id に直す。

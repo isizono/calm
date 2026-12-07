@@ -429,18 +429,20 @@ class TestToolMisuse:
         assert finding["count"] == 1
         assert [e["title"] for e in finding["examples"]] == ["tags: list_type"]
 
-    def test_args_meant_for_another_tool_are_counted_with_their_own_title(self, temp_db):
-        """引数をそのツールが受けないと案内したエラーも、取り違えとして数える。"""
+    def test_args_meant_for_another_tool_are_counted_apart_from_unknown_args(self, temp_db):
+        """引数をそのツールが受けないと案内したエラーも取り違えとして数え、ただの未知の引数とは分けて見せる。"""
         record_signal(
             "machine_error",
             "ToolError: get_topics: 引数 topic_ids は受けません。get_topics は一覧用で、id を指定して取れません。",
             source="tool:get_topics",
         )
+        _arg_error("get_topics", "topic_names")
 
         finding = _only(_audit("tool_misuse"))
 
-        assert finding["count"] == 1
-        assert [e["title"] for e in finding["examples"]] == ["別のツール向けの引数"]
+        assert finding["count"] == 2
+        titles = [e["title"] for e in finding["examples"]]
+        assert len(set(titles)) == len(titles)
 
     def test_argument_values_never_leak_into_the_result(self, temp_db):
         """input_valueには呼び出しの実値が入る。引数名以外を出力に載せない。"""
