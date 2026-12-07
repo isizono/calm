@@ -339,6 +339,8 @@ def _insert_card(
         conn.commit()
     except sqlite3.IntegrityError as e:
         conn.rollback()
+        if "skill_cards.source_path" in str(e):
+            return _reject("DUPLICATE", f"{source_path} は既に別のカードとして取り込まれています")
         return _reject("DUPLICATE" if "UNIQUE" in str(e) else "DATABASE_ERROR", str(e))
     except sqlite3.Error as e:
         conn.rollback()
@@ -505,16 +507,28 @@ def _update(name, title, summary, body, kind, triggers, tags) -> dict:
 
     conn = get_connection()
     try:
-        row = conn.execute("SELECT id, material_id FROM skill_cards WHERE name = ?", (name,)).fetchone()
+        row = conn.execute(
+            "SELECT c.id, c.material_id, m.retracted_at FROM skill_cards c "
+            "JOIN materials m ON m.id = c.material_id WHERE c.name = ?",
+            (name,),
+        ).fetchone()
     finally:
         conn.close()
     if row is None:
         return _reject("NOT_FOUND", f"カード {name!r} はありません")
+    if row["retracted_at"] is not None:
+        return _reject(
+            "CONFLICT",
+            f"カード {name!r} の本文（資材）は取り消されているので更新できない。archive してから作り直すこと",
+        )
 
-    if title is not None or body is not None or tags is not None:
+    material_changed = title is not None or body is not None or tags is not None
+    if material_changed:
         updated = update_material(row["material_id"], content=body, title=title, tags=tags)
         if "error" in updated:
             return _reject("VALIDATION_ERROR", updated["error"]["message"])
+    if not (summary is not None or kind is not None or parsed_triggers is not None):
+        return _get_one(name)
 
     sets, params = [], []
     if summary is not None:
@@ -535,6 +549,13 @@ def _update(name, title, summary, body, kind, triggers, tags) -> dict:
         conn.commit()
     except sqlite3.Error as e:
         conn.rollback()
+        if material_changed:
+            # 資材（本文・題・タグ）は先に書けている。同じ引数でもう一度 update すれば揃う
+            return _reject(
+                "DATABASE_ERROR",
+                f"{e}。本文・題・タグは更新済みだが、summary・kind・triggers は古いまま。"
+                "同じ引数でもう一度 update すれば揃う",
+            )
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()
@@ -556,11 +577,20 @@ def _archive(name: str, reason: str | None) -> dict:
     if row["status"] == "archived":
         return _reject("CONFLICT", f"カード {name!r} は既にアーカイブ済みです")
 
-    # ファイル由来で、元のファイルがまだ読み込まれる場所にあるなら一緒に退避する
+    # ファイル由来で、元のファイルがまだ読み込まれる場所にあるなら一緒に退避する。
+    # 退避できない（git の作業ツリーの中など）ときも、カードのアーカイブはやり遂げて警告を添える
+    warning = None
     if row["source_path"] and not row["archived_path"]:
         source = Path(row["source_path"])
         if source.exists():
-            return _retire_and_record(name, source, archive=True, reason=reason)
+            retired = _retire_and_record(name, source, archive=True, reason=reason)
+            if retired.get("ok") or retired["error"]["code"] != "FILE_ERROR":
+                return retired
+            warning = (
+                "カードはアーカイブしたが、元のファイルは移せず元の場所に残っていて、Claude Code はまだ読み込む（"
+                + retired["error"]["message"]
+                + "）。読ませたくないならファイルを手で片付ける"
+            )
 
     conn = get_connection()
     try:
@@ -575,7 +605,10 @@ def _archive(name: str, reason: str | None) -> dict:
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()
-    return _get_one(name)
+    result = _get_one(name)
+    if warning and result.get("ok"):
+        result["warning"] = warning
+    return result
 
 
 def _restore(name: str, restore_file: bool) -> dict:

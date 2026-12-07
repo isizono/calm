@@ -3007,6 +3007,7 @@ def write_skill_card(
         path: import_fileの対象。.claude/skills/<名前>/ か .claude/rules/ の下の .md
         retire_file: import_fileで元のファイルを退避し、Claude Codeに読み込ませなくする
             （SKILL.md以外のファイルを持つskillと、gitの作業ツリーの中のファイルは退避しない。
+            archiveで退避できなかったときも、カードのアーカイブは行い warning を返す。
             ファイルを動かすのはCALMサーバーが動いている機械の上）
         restore_file: restoreで退避したファイルを元の場所へ戻す
         reason: archiveの理由（200字以内）

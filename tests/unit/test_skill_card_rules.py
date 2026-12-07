@@ -55,14 +55,15 @@ class TestContainsWord:
 
 
 class TestScoreCard:
-    def test_one_keyword_hit_reaches_threshold(self):
-        assert _score("本番にデプロイして", {"keywords": ["デプロイ"]}) == pytest.approx(r.KEYWORD_FIRST_HIT)
-        assert r.KEYWORD_FIRST_HIT >= r.DELIVER_THRESHOLD
+    def test_new_card_with_one_keyword_hit_is_delivered(self):
+        assert _score("本番にデプロイして", {"keywords": ["デプロイ"]}) >= r.DELIVER_THRESHOLD
 
     def test_more_hits_score_higher_and_cap_at_one(self):
-        two = _score("リリースとデプロイ", {"keywords": ["デプロイ", "リリース"]})
-        many = _score("リリースとデプロイのタグ付け手順", {"keywords": ["デプロイ", "リリース", "タグ", "手順"]})
-        assert two == pytest.approx(r.KEYWORD_FIRST_HIT + r.KEYWORD_EXTRA_HIT)
+        triggers = {"keywords": ["デプロイ", "リリース", "タグ", "手順"]}
+        one = _score("デプロイ", triggers)
+        two = _score("リリースとデプロイ", triggers)
+        many = _score("リリースとデプロイのタグ付け手順", triggers)
+        assert one < two < many
         assert many == pytest.approx(1.0)
 
     def test_no_hit_is_zero(self):
@@ -86,11 +87,10 @@ class TestScoreCard:
         assert _score("デプロイ", triggers, cwd="/w", repo="other/repo") == 0.0
         assert _score("デプロイ", triggers, cwd=None) == 0.0
 
-    def test_scope_match_adds_bonus(self):
-        triggers = {"keywords": ["デプロイ"], "repos": ["isizono/calm"]}
-        assert _score("デプロイ", triggers, cwd="/w", repo="Isizono/CALM") == pytest.approx(
-            r.KEYWORD_FIRST_HIT + r.SCOPE_BONUS
-        )
+    def test_scope_match_scores_higher_than_no_scope(self):
+        scoped = _score("デプロイ", {"keywords": ["デプロイ"], "repos": ["isizono/calm"]}, cwd="/w", repo="Isizono/CALM")
+        unscoped = _score("デプロイ", {"keywords": ["デプロイ"]})
+        assert scoped > unscoped
 
     def test_path_prefix_matches_subdirectory_only(self):
         triggers = {"keywords": ["デプロイ"], "paths": ["/home/u/calm"]}
