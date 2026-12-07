@@ -23,7 +23,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.db import _load_sqlite_vec, get_db_path  # noqa: E402
+from src.db import get_db_path, load_sqlite_vec  # noqa: E402
 from src.services.backup_service import take_snapshot  # noqa: E402
 from src.services.search_health_service import (  # noqa: E402
     count_search_index_inconsistencies,
@@ -61,10 +61,11 @@ def main(argv: list[str] | None = None) -> int:
         # vec_index（vec0 仮想表）の行を消すには sqlite-vec の読み込みが要る。読み込めない
         # 環境では取り下げ済みの行は消さず、作り直しだけ行う（ベクトルだけが残るのを避ける）
         try:
-            _load_sqlite_vec(conn)
+            load_sqlite_vec(conn)
             vec_loaded = True
-        except Exception:
+        except Exception as e:
             vec_loaded = False
+            print(f"sqlite-vec を読み込めなかった: {e!r}", file=sys.stderr)
         before = count_search_index_inconsistencies(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -82,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"取り下げ済みの{purged}行を索引から消し、{inserted}行を入れ直した")
     print(f"作り直し後: {_format_counts(after)}")
     if after[1] and not vec_loaded:
-        print("sqlite-vec を読み込めないため取り下げ済みの行は消していません。各記録をもう一度retractすると消えます")
+        print("sqlite-vec を読み込めないため取り下げ済みの行は消していません。sqlite-vec を読み込める環境でもう一度実行してください")
     return 0
 
 

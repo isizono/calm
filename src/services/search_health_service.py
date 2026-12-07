@@ -125,8 +125,8 @@ def purge_retracted_from_search_index_with_conn(conn: sqlite3.Connection) -> int
     出てしまう。FTS5 の行はここでは消さない（contentless FTS5 の削除には挿入時の値が要り、
     古い行では合う保証が無い）ので、同じトランザクションで続けて
     rebuild_search_index_fts_with_conn を呼んで全量で作り直す。commit は呼び出し側。
-    vec_index は sqlite-vec を読み込んだ接続でしか消せない。vec_index の表が無い DB では
-    search_index の行だけを消す。
+    vec_index の表が無い DB では search_index の行だけを消す。vec_index があるのに接続が
+    sqlite-vec を読み込んでいないときは、ベクトルだけが残らないよう何も消さずに RuntimeError を出す。
     """
     ids: list[int] = []
     for etype in sorted(TYPES_WITH_RETRACT):
@@ -144,6 +144,11 @@ def purge_retracted_from_search_index_with_conn(conn: sqlite3.Connection) -> int
     has_vec = (
         conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vec_index'").fetchone() is not None
     )
+    if has_vec:
+        try:
+            conn.execute("SELECT vec_version()")
+        except sqlite3.OperationalError as e:
+            raise RuntimeError("vec_index の行を消すには sqlite-vec を読み込んだ接続が要る") from e
     for search_index_id in ids:
         if has_vec:
             conn.execute("DELETE FROM vec_index WHERE rowid = ?", (search_index_id,))

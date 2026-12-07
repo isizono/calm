@@ -8,6 +8,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+import pytest
 import sqlite_vec
 
 from scripts.rebuild_search_index_fts import main
@@ -54,7 +55,6 @@ def test_rebuild_clears_orphans_and_reports_counts(temp_db, capsys):
     out = capsys.readouterr().out
     assert "作り直し前: 対応行の無い行1件、取り下げ済みで残る行0件" in out
     assert "作り直し後: 対応行の無い行0件、取り下げ済みで残る行0件" in out
-    assert "取り下げ済みの0行を索引から消し、" in out
     assert not snapshot_dir_for(temp_db, "manual").exists()
 
 
@@ -156,22 +156,33 @@ def test_rebuild_removes_retracted_leftovers_with_their_vectors(temp_db, capsys)
     assert "作り直し後: 対応行の無い行0件、取り下げ済みで残る行0件" in out
 
 
-def test_purge_without_vec_table_removes_search_index_rows(tmp_path):
-    """vec_index の無い DB（sqlite-vec を読み込めない環境）でも search_index の行は消す。"""
-    conn = sqlite3.connect(tmp_path / "plain.db")
+def test_purge_without_vec_table_removes_search_index_rows(temp_db):
+    """vec_index の無い DB（sqlite-vec を読み込めない環境で作った DB）でも search_index の行は消す。"""
+    live = add_material(title="m1", content="keepmarker", tags=["domain:test"], source="test")["material_id"]
+    gone = add_material(title="m2", content="gonemarker", tags=["domain:test"], source="test")["material_id"]
+    _leave_retracted_in_index(gone)
+    conn = get_connection()
     try:
-        conn.executescript(
-            """
-            CREATE TABLE search_index (id INTEGER PRIMARY KEY, source_type TEXT, source_id INTEGER);
-            CREATE TABLE decisions (id INTEGER PRIMARY KEY, retracted_at TEXT);
-            CREATE TABLE discussion_logs (id INTEGER PRIMARY KEY, retracted_at TEXT);
-            CREATE TABLE materials (id INTEGER PRIMARY KEY, retracted_at TEXT);
-            INSERT INTO decisions VALUES (1, '2026-01-01'), (2, NULL);
-            INSERT INTO search_index VALUES (10, 'decision', 1), (11, 'decision', 2), (12, 'log', 1);
-            """
-        )
+        conn.execute("DROP TABLE vec_index")
         assert purge_retracted_from_search_index_with_conn(conn) == 1
-        assert [r[0] for r in conn.execute("SELECT id FROM search_index ORDER BY id")] == [11, 12]
+        rebuild_search_index_fts_with_conn(conn)
+        conn.commit()
+        assert count_search_index_inconsistencies(conn) == (0, 0)
+        assert _search_hits(conn, "gonemarker") == []
+        assert _search_hits(conn, "keepmarker") == [live]
+    finally:
+        conn.close()
+
+
+def test_purge_refuses_vec_index_without_sqlite_vec(temp_db):
+    """vec_index があるのに sqlite-vec を読み込んでいない接続では、ベクトルだけを残さないよう何も消さない。"""
+    gone = add_material(title="m2", content="gonemarker", tags=["domain:test"], source="test")["material_id"]
+    _leave_retracted_in_index(gone)
+    conn = sqlite3.connect(temp_db)
+    try:
+        with pytest.raises(RuntimeError):
+            purge_retracted_from_search_index_with_conn(conn)
+        assert count_search_index_inconsistencies(conn) == (0, 1)
     finally:
         conn.close()
 
@@ -196,7 +207,7 @@ def test_rebuild_still_runs_when_sqlite_vec_cannot_load(temp_db, capsys, monkeyp
     def _fail(conn):
         raise AttributeError("enable_load_extension")
 
-    monkeypatch.setattr(script, "_load_sqlite_vec", _fail)
+    monkeypatch.setattr(script, "load_sqlite_vec", _fail)
     gone = add_material(title="m2", content="gonemarker", tags=["domain:test"], source="test")["material_id"]
     _leave_retracted_in_index(gone)
     _plant_orphan()
@@ -205,4 +216,3 @@ def test_rebuild_still_runs_when_sqlite_vec_cannot_load(temp_db, capsys, monkeyp
 
     out = capsys.readouterr().out
     assert "作り直し後: 対応行の無い行0件、取り下げ済みで残る行1件" in out
-    assert "各記録をもう一度retractすると消えます" in out

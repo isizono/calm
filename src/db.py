@@ -105,13 +105,13 @@ def get_connection(load_vec: bool = True) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")  # 外部キー制約を有効化
     if load_vec:
         try:
-            _load_sqlite_vec(conn)
+            load_sqlite_vec(conn)
         except Exception:
             logger.warning("sqlite-vec could not be loaded. Vector search will be unavailable.")
     return conn
 
 
-def _load_sqlite_vec(conn: sqlite3.Connection) -> None:
+def load_sqlite_vec(conn: sqlite3.Connection) -> None:
     """sqlite-vec拡張をコネクションにロードする"""
     conn.enable_load_extension(True)
     try:
@@ -130,7 +130,7 @@ class _VecSQLiteBackend(SQLiteBackend):
     def connect(self, dburi) -> sqlite3.Connection:
         conn = super().connect(dburi)
         try:
-            _load_sqlite_vec(conn)
+            load_sqlite_vec(conn)
         except Exception:
             logger.warning("sqlite-vec could not be loaded. Vector search will be unavailable.")
         return conn
