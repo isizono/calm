@@ -3311,6 +3311,7 @@ if __name__ == "__main__":
             _staleness_watchdog = StalenessWatchdog(
                 project_root=_fixed_root,
                 shutdown_callback=_shutdown_server,
+                require_synced_install=True,
             )
             _staleness_watchdog.start()
 
