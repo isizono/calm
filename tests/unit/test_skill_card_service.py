@@ -51,6 +51,12 @@ def _material_tags(material_id: int) -> set[str]:
         conn.close()
 
 
+def _import(name, path, **overrides) -> dict:
+    fields = dict(name=name, action="import_file", path=str(path), triggers={"keywords": ["移行"]}, tags=["domain:calm"])
+    fields.update(overrides)
+    return svc.write_skill_card(**fields)
+
+
 @pytest.fixture
 def skill_dir(tmp_path) -> Path:
     d = tmp_path / ".claude" / "skills" / "old-skill"
@@ -59,6 +65,15 @@ def skill_dir(tmp_path) -> Path:
         "---\nname: old-skill\ndescription: 古い移行のときに使う\n---\n\n手順本文\n", encoding="utf-8"
     )
     (d / "helper.sh").write_text("echo hi\n", encoding="utf-8")
+    return d
+
+
+@pytest.fixture
+def lone_skill(tmp_path) -> Path:
+    """SKILL.md だけのskill（退避できる）。"""
+    d = tmp_path / ".claude" / "skills" / "lone"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: lone\ndescription: 一人で使う\n---\n本文\n", encoding="utf-8")
     return d
 
 
@@ -213,27 +228,21 @@ class TestImportFile:
         assert (skill_dir / "helper.sh").read_text(encoding="utf-8") == "echo hi\n"
         assert not retired.exists()
 
-    def test_restore_without_file_keeps_file_retired(self, temp_db, skill_dir):
-        svc.write_skill_card(
-            name="old-skill", action="import_file", path=str(skill_dir), retire_file=True,
-            triggers={"keywords": ["移行"]}, tags=["domain:calm"],
-        )
-        assert not skill_dir.exists()
-        card = svc.get_skill_cards(name="old-skill")["cards"][0]
+    def test_restore_without_file_keeps_file_retired(self, temp_db, lone_skill):
+        _import("lone", lone_skill, retire_file=True)
+        assert not lone_skill.exists()
+        card = svc.get_skill_cards(name="lone")["cards"][0]
         assert card["status"] == "active" and card["archived_path"]
-        svc.write_skill_card(name="old-skill", action="archive")
-        restored = svc.write_skill_card(name="old-skill", action="restore")["card"]
+        svc.write_skill_card(name="lone", action="archive")
+        restored = svc.write_skill_card(name="lone", action="restore")["card"]
         assert restored["status"] == "active"
         assert restored["archived_path"] == card["archived_path"]
-        assert not skill_dir.exists()
+        assert not lone_skill.exists()
 
-    def test_restore_file_refuses_to_overwrite(self, temp_db, skill_dir):
-        svc.write_skill_card(
-            name="old-skill", action="import_file", path=str(skill_dir), retire_file=True,
-            triggers={"keywords": ["移行"]}, tags=["domain:calm"],
-        )
-        skill_dir.mkdir()
-        result = svc.write_skill_card(name="old-skill", action="restore", restore_file=True)
+    def test_restore_file_refuses_to_overwrite(self, temp_db, lone_skill):
+        _import("lone", lone_skill, retire_file=True)
+        lone_skill.mkdir()
+        result = svc.write_skill_card(name="lone", action="restore", restore_file=True)
         assert result["error"]["code"] == "FILE_ERROR"
 
     def test_import_rule_file(self, temp_db, tmp_path):
@@ -275,3 +284,56 @@ class TestImportFile:
             triggers={"keywords": ["xx"]}, tags=["domain:calm"],
         )
         assert result["error"]["code"] == "FILE_ERROR"
+
+
+class TestImportEdgeCases:
+    def test_block_scalar_description_is_read_as_text(self, temp_db, tmp_path):
+        d = tmp_path / ".claude" / "skills" / "folded"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            "---\nname: folded\ndescription: >-\n  長い説明の\n  続き\n---\n本文\n", encoding="utf-8"
+        )
+        assert _import("folded", d)["card"]["summary"] == "長い説明の 続き"
+
+    def test_retire_refused_when_skill_has_helper_files(self, temp_db, skill_dir):
+        result = _import("old-skill", skill_dir, retire_file=True)
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert "helper.sh" in result["error"]["message"]
+        assert skill_dir.exists()
+        assert svc.get_skill_cards()["cards"] == []
+
+    def test_retire_failure_after_create_returns_card_with_warning(self, temp_db, lone_skill):
+        # 退避先が既に埋まっていて移せない
+        blocker = Path(temp_db).parent / svc.ARCHIVE_DIRNAME / "lone" / "lone"
+        blocker.mkdir(parents=True)
+        result = _import("lone", lone_skill, retire_file=True)
+        assert result["ok"]
+        assert "退避できず" in result["warning"]
+        assert result["card"]["archived_path"] is None
+        assert (lone_skill / "SKILL.md").exists()
+
+    def test_file_inside_git_worktree_is_not_moved(self, temp_db, tmp_path):
+        repo = tmp_path / "repo"
+        rule = repo / ".claude" / "rules" / "team.md"
+        rule.parent.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        rule.write_text("ルール\n", encoding="utf-8")
+        assert _import("team", rule, summary="チームの作業")["ok"]
+        result = svc.write_skill_card(name="team", action="archive")
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert "git" in result["error"]["message"]
+        assert rule.exists()
+        assert svc.get_skill_cards(name="team")["cards"][0]["status"] == "active"
+
+    def test_archive_when_source_already_gone_only_changes_status(self, temp_db, lone_skill):
+        _import("lone", lone_skill)
+        (lone_skill / "SKILL.md").unlink()
+        lone_skill.rmdir()
+        card = svc.write_skill_card(name="lone", action="archive")["card"]
+        assert card["status"] == "archived"
+        assert card["archived_path"] is None
+
+    def test_query_treats_percent_literally(self, temp_db):
+        _create("plain", summary="普通の説明")
+        _create("pct", title="割合の手順", summary="100%出すとき", triggers={"keywords": ["割合"]})
+        assert [c["name"] for c in svc.get_skill_cards(query="%")["cards"]] == ["pct"]

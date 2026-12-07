@@ -8,10 +8,10 @@ hook の起動コストを抑えるため、標準ライブラリ以外は impor
     (語の当たり + 場所の当たり) × 使われ方の重み
 
 - 語の当たり: triggers.keywords のうち発話に含まれる語の数。1語で 0.7、
-  1語増えるごとに 0.2 足し、1.0 で頭打ち。語が1つも無いときは、タイトルの
-  3文字組のうち発話にも出る割合が TITLE_OVERLAP_MIN 以上なら、その割合の半分
+  1語増えるごとに 0.2 足し、1.0 で頭打ち。1語も当たらなければ配達しない
 - 場所の当たり: triggers.repos / triggers.paths を持つカードは、作業場所が
-  合わなければ配達しない。合えば SCOPE_BONUS を足す
+  合わなければ配達しない。合えば SCOPE_BONUS を足す。repos の判定は git を呼ぶので、
+  語が当たったカードについてだけ見る
 - 使われ方の重み: 0.5 + (開いた回数+k)/(見出しだけ届けた回数+2k)（k=PRIOR_STRENGTH）。
   新しいカードは 1.0、届けても開かれないカードは下がり、よく開かれるカードは上がる。
   1語だけで当たるカードは、開かれないまま4回届くと閾値を割って届かなくなる
@@ -33,7 +33,6 @@ SCOPE_ITEMS_MAX = 8
 
 KEYWORD_FIRST_HIT = 0.7
 KEYWORD_EXTRA_HIT = 0.2
-TITLE_OVERLAP_MIN = 0.5
 SCOPE_BONUS = 0.15
 PRIOR_STRENGTH = 4
 DELIVER_THRESHOLD = 0.6
@@ -60,11 +59,6 @@ def contains_word(text_norm: str, word: str) -> bool:
     if _ASCII_WORD.fullmatch(w):
         return re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", text_norm) is not None
     return w in text_norm
-
-
-def _trigrams(text: str) -> set[str]:
-    compact = "".join(text.split())
-    return {compact[i : i + 3] for i in range(len(compact) - 2)}
 
 
 def _str_list(value, key: str, *, max_items: int, min_len: int = 1, max_len: int = 200) -> list[str]:
@@ -150,22 +144,17 @@ def usage_weight(delivered_count: int, opened_count: int) -> float:
     return 0.5 + (opened_count + PRIOR_STRENGTH) / (delivered_count + 2 * PRIOR_STRENGTH)
 
 
-def lexical_score(prompt_norm: str, *, keywords: list[str], title: str) -> float:
+def lexical_score(prompt_norm: str, *, keywords: list[str]) -> float:
     hits = sum(1 for kw in keywords if contains_word(prompt_norm, kw))
-    if hits:
-        return min(1.0, KEYWORD_FIRST_HIT + KEYWORD_EXTRA_HIT * (hits - 1))
-    title_tri = _trigrams(normalize(title))
-    if not title_tri:
+    if not hits:
         return 0.0
-    overlap = len(title_tri & _trigrams(prompt_norm)) / len(title_tri)
-    return overlap / 2 if overlap >= TITLE_OVERLAP_MIN else 0.0
+    return min(1.0, KEYWORD_FIRST_HIT + KEYWORD_EXTRA_HIT * (hits - 1))
 
 
 def score_card(
     prompt_norm: str,
     *,
     triggers: dict,
-    title: str,
     delivered_count: int,
     opened_count: int,
     cwd: str | None,
@@ -174,11 +163,11 @@ def score_card(
     """発話（normalize済み）に対するカードのスコア。配達しないときは 0.0。"""
     if any(contains_word(prompt_norm, word) for word in triggers.get("exclude") or []):
         return 0.0
+    lexical = lexical_score(prompt_norm, keywords=triggers.get("keywords") or [])
+    if lexical == 0.0:
+        return 0.0
     scope = scope_matches(triggers, cwd=cwd, repo_of=repo_of)
     if scope is False:
-        return 0.0
-    lexical = lexical_score(prompt_norm, keywords=triggers.get("keywords") or [], title=title)
-    if lexical == 0.0:
         return 0.0
     bonus = SCOPE_BONUS if scope else 0.0
     return (lexical + bonus) * usage_weight(delivered_count, opened_count)

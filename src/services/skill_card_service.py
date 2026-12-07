@@ -8,7 +8,9 @@ skill_cards に置く。本文が資材なので、検索・埋め込み・取�
 もの）は、元の場所を source_path に持つ。アーカイブ（または取り込み時の退避）で
 元のファイルを CALM のデータディレクトリの下へ移し、Claude Code に読み込まれない
 ようにする。移した先は archived_path に持ち、restore_file で元の場所へ戻せる。
-ファイルの操作はこのサーバーが動いている機械の上で行う。
+ファイルの操作はこのサーバーが動いている機械の上で行う（リモート接続のクライアント
+から呼んでも、動かすのはサーバー側の機械の ~/.claude である）。git の作業ツリーの
+中のファイル（リポジトリに入っている .claude/rules 等）は移さない。
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ import re
 import shutil
 import sqlite3
 from pathlib import Path
+
+import yaml
 
 from src import config
 from src.db import get_connection, get_db_path
@@ -160,22 +164,36 @@ def _read_source_text(p: Path) -> str:
 
 
 def _frontmatter(text: str) -> dict:
-    """先頭の YAML frontmatter から name / description だけを素朴に読む。"""
+    """先頭の YAML frontmatter から name / description を読む（文字列のものだけ）。"""
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
     if end < 0:
         return {}
-    result: dict = {}
-    for line in text[3:end].splitlines():
-        key, sep, value = line.partition(":")
-        if sep and key.strip() in ("name", "description") and value.strip():
-            result[key.strip()] = value.strip().strip("\"'")
-    return result
+    try:
+        data = yaml.safe_load(text[3:end])
+    except yaml.YAMLError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: " ".join(data[key].split())
+        for key in ("name", "description")
+        if isinstance(data.get(key), str) and data[key].strip()
+    }
+
+
+def _inside_git_worktree(p: Path) -> bool:
+    return any((parent / ".git").exists() for parent in [p, *p.parents])
 
 
 def _retire_file(name: str, source: Path) -> Path:
-    """元のファイルを退避先へ移し、移した先を返す。退避先が既にあれば拒否する。"""
+    """元のファイルを退避先へ移し、移した先を返す。退避先が既にあれば拒否する。
+
+    git の作業ツリーの中にあるファイルは移さない（リポジトリから消すことになる）。
+    """
+    if _inside_git_worktree(source):
+        raise PermissionError(f"{source} は git の作業ツリーの中にあるので移しません（リポジトリ側で消してください）")
     dest = _archive_root() / name / source.name
     if dest.exists():
         raise FileExistsError(f"退避先 {dest} が既にあります")
@@ -227,8 +245,12 @@ def get_skill_cards(
         if not include_archived:
             sql += " AND c.status = 'active'"
         if query:
-            like = f"%{query}%"
-            sql += " AND (c.name LIKE ? OR m.title LIKE ? OR c.summary LIKE ? OR c.triggers_json LIKE ?)"
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped}%"
+            sql += (
+                " AND (c.name LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\'"
+                " OR c.summary LIKE ? ESCAPE '\\' OR c.triggers_json LIKE ? ESCAPE '\\')"
+            )
             params += [like, like, like, like]
         sql += " ORDER BY c.status, c.name"
         rows = conn.execute(sql, params).fetchall()
@@ -393,13 +415,30 @@ def _import_file(name, path, title, summary, triggers, tags, retire_file) -> dic
     if dup:
         return _reject("DUPLICATE", f"{source} は既にカード {dup['name']!r} として取り込まれています")
 
+    if retire_file and kind == "skill":
+        extra = sorted(f.name for f in source.iterdir() if f.name != "SKILL.md")
+        if extra:
+            return _reject(
+                "VALIDATION_ERROR",
+                f"{source} には SKILL.md 以外のファイル（{', '.join(extra[:5])}）があり、退避すると本文から"
+                "参照できなくなります。retire_file なしで取り込むか、使い終わったなら archive してください",
+            )
     result = _insert_card(
         name=name, title=title, summary=summary, body=text, kind=kind,
         triggers=parsed_triggers, tags=tags, origin="file", source_path=str(source),
     )
     if not result.get("ok") or not retire_file:
         return result
-    return _retire_and_record(name, source, archive=False, reason=None)
+    retired = _retire_and_record(name, source, archive=False, reason=None)
+    if retired.get("ok"):
+        return retired
+    # カードはできている。ファイルは元の場所に残ったので、その旨を添えて成功で返す
+    result["warning"] = (
+        "カードは作ったが、元のファイルは退避できず元の場所に残っている（"
+        + retired["error"]["message"]
+        + "）。原因を直してから archive するか、ファイルを手で片付ける"
+    )
+    return result
 
 
 def _retire_and_record(name: str, source: Path, *, archive: bool, reason: str | None) -> dict:
@@ -426,8 +465,11 @@ def _retire_and_record(name: str, source: Path, *, archive: bool, reason: str | 
         conn.rollback()
         try:
             _put_file_back(dest, source)
-        except OSError:
-            pass
+        except OSError as back_err:
+            return _reject(
+                "DATABASE_ERROR",
+                f"{e}。退避したファイルを元へ戻せず {dest} に残っている（{back_err}）。手で {source} へ戻すこと",
+            )
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()
@@ -569,8 +611,12 @@ def _restore(name: str, restore_file: bool) -> dict:
         if restore_file:
             try:
                 _retire_file(name, Path(row["source_path"]))
-            except OSError:
-                pass
+            except OSError as back_err:
+                return _reject(
+                    "DATABASE_ERROR",
+                    f"{e}。ファイルは {row['source_path']} へ戻したが、カードの記録は更新できず、"
+                    f"退避先へ移し直すこともできなかった（{back_err}）。カードの archived_path は古い",
+                )
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()

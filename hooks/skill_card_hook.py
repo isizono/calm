@@ -62,16 +62,21 @@ def _connect() -> sqlite3.Connection | None:
         return None
 
 
-def _next_prompt_seq(conn: sqlite3.Connection, session_id: str) -> int:
-    conn.execute(
-        """INSERT INTO skill_card_sessions (session_id, prompt_seq) VALUES (?, 1)
-           ON CONFLICT (session_id) DO UPDATE SET
-               prompt_seq = prompt_seq + 1, updated_at = CURRENT_TIMESTAMP""",
-        (session_id,),
-    )
-    return conn.execute(
+def _current_prompt_seq(conn: sqlite3.Connection, session_id: str) -> int:
+    """この発話の通し番号（まだ書かない）。"""
+    row = conn.execute(
         "SELECT prompt_seq FROM skill_card_sessions WHERE session_id = ?", (session_id,)
-    ).fetchone()["prompt_seq"]
+    ).fetchone()
+    return (row["prompt_seq"] if row else 0) + 1
+
+
+def _bump_prompt_seq(conn: sqlite3.Connection, session_id: str, prompt_seq: int) -> None:
+    conn.execute(
+        """INSERT INTO skill_card_sessions (session_id, prompt_seq) VALUES (?, ?)
+           ON CONFLICT (session_id) DO UPDATE SET
+               prompt_seq = excluded.prompt_seq, updated_at = CURRENT_TIMESTAMP""",
+        (session_id, prompt_seq),
+    )
 
 
 def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int) -> set[int]:
@@ -86,10 +91,15 @@ def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int
     }
 
 
+def _escape(text: str) -> str:
+    # 本文に包みの閉じタグがあっても、届ける文の外へはみ出させない
+    return text.replace("</system-reminder>", "<\\/system-reminder>")
+
+
 def _render(card: sqlite3.Row, inline: bool) -> str:
-    head = f"- 〈{card['title']}〉{card['summary']}"
+    head = f"- 〈{_escape(card['title'])}〉{_escape(card['summary'])}"
     if inline:
-        return f"{head}\n  本文:\n{card['body']}"
+        return f"{head}\n  本文:\n{_escape(card['body'])}"
     return f"{head}（全文は get_skill_cards(name=\"{card['name']}\")）"
 
 
@@ -111,7 +121,6 @@ def select_cards(conn: sqlite3.Connection, prompt: str, *, cwd: str | None, bloc
             score = score_card(
                 prompt_norm,
                 triggers=triggers,
-                title=row["title"],
                 delivered_count=row["delivered_count"],
                 opened_count=row["opened_count"],
                 cwd=cwd,
@@ -180,12 +189,17 @@ def handle(harness, event: dict) -> None:
         harness.emit_empty()
         return
     try:
-        prompt_seq = _next_prompt_seq(conn, session_id)
-        if prompt_seq % 50 == 1:
-            _prune(conn)
+        if conn.execute("SELECT 1 FROM skill_cards WHERE status = 'active' LIMIT 1").fetchone() is None:
+            harness.emit_empty()
+            return
+        # 照合（repos の判定で git を呼ぶことがある）は読むだけで済ませ、書き込みは最後に短く行う
+        prompt_seq = _current_prompt_seq(conn, session_id)
         cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
         shown = select_cards(conn, prompt, cwd=cwd, blocked=_blocked_card_ids(conn, session_id, prompt_seq))
+        _bump_prompt_seq(conn, session_id, prompt_seq)
         _record(conn, session_id, prompt_seq, shown)
+        if prompt_seq % 50 == 1:
+            _prune(conn)
         conn.commit()
         if not shown:
             harness.emit_empty()

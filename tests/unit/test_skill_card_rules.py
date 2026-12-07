@@ -4,11 +4,10 @@ import pytest
 from src.services import skill_card_rules as r
 
 
-def _score(prompt, triggers, *, title="無関係な題", delivered=0, opened=0, cwd=None, repo=None):
+def _score(prompt, triggers, *, delivered=0, opened=0, cwd=None, repo=None):
     return r.score_card(
         r.normalize(prompt),
         triggers=triggers,
-        title=title,
         delivered_count=delivered,
         opened_count=opened,
         cwd=cwd,
@@ -72,11 +71,15 @@ class TestScoreCard:
     def test_exclude_wins(self):
         assert _score("デプロイの話はやめて雑談", {"keywords": ["デプロイ"], "exclude": ["雑談"]}) == 0.0
 
-    def test_title_overlap_fallback_stays_below_threshold_alone(self):
-        # タイトルの3文字組が全部出ても 0.5 止まりで、語の当たり無しでは届かない
-        score = _score("移行手順書を読んで", {"keywords": ["zzzz"]}, title="移行手順書")
-        assert score == pytest.approx(0.5)
-        assert score < r.DELIVER_THRESHOLD
+    def test_repo_not_resolved_when_no_keyword_hits(self):
+        calls = []
+        r.score_card(
+            r.normalize("今日の天気"),
+            triggers={"keywords": ["デプロイ"], "repos": ["a/b"]},
+            delivered_count=0, opened_count=0, cwd="/w",
+            repo_of=lambda cwd: calls.append(cwd),
+        )
+        assert calls == []
 
     def test_scope_mismatch_blocks(self):
         triggers = {"keywords": ["デプロイ"], "repos": ["isizono/calm"]}
