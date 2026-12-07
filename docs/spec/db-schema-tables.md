@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0098）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0099）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1641,6 +1641,116 @@ CREATE TABLE signal_events (
     promoted_type    TEXT,
     promoted_id      INTEGER,
     CHECK ((promoted_type IS NULL) = (promoted_id IS NULL))
+)
+```
+
+</details>
+
+### skill_card_deliveries
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| session_id | TEXT | NO | — | — |
+| card_id | INTEGER | NO | — | — |
+| prompt_seq | INTEGER | NO | — | — |
+| mode | TEXT | NO | — | — |
+| created_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_skill_card_deliveries_created` ON `skill_card_deliveries`(created_at)
+- `idx_skill_card_deliveries_session` ON `skill_card_deliveries`(session_id, card_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_card_deliveries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL,
+    card_id     INTEGER NOT NULL REFERENCES skill_cards(id) ON DELETE CASCADE,
+    prompt_seq  INTEGER NOT NULL,
+    mode        TEXT NOT NULL CHECK (mode IN ('pointer', 'inline')),
+    created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### skill_card_sessions
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| prompt_seq | INTEGER | NO | `0` | — |
+| updated_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_card_sessions (
+    session_id  TEXT PRIMARY KEY,
+    prompt_seq  INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### skill_cards
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| name | TEXT | NO | — | — |
+| material_id | INTEGER | NO | — | — |
+| summary | TEXT | NO | — | — |
+| kind | TEXT | NO | — | — |
+| triggers_json | TEXT | NO | — | — |
+| origin | TEXT | NO | — | — |
+| source_path | TEXT | YES | — | — |
+| archived_path | TEXT | YES | — | — |
+| status | TEXT | NO | `'active'` | — |
+| archived_at | TEXT | YES | — | — |
+| archived_reason | TEXT | YES | — | — |
+| delivered_count | INTEGER | NO | `0` | — |
+| inlined_count | INTEGER | NO | `0` | — |
+| opened_count | INTEGER | NO | `0` | — |
+| last_delivered_at | TEXT | YES | — | — |
+| last_opened_at | TEXT | YES | — | — |
+| created_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+| updated_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_skill_cards_status` ON `skill_cards`(status)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_cards (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE
+                      CHECK (LENGTH(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9-]*'),
+    material_id       INTEGER NOT NULL REFERENCES materials(id),
+    summary           TEXT NOT NULL CHECK (LENGTH(TRIM(summary)) > 0 AND LENGTH(summary) <= 120),
+    kind              TEXT NOT NULL CHECK (kind IN ('skill', 'workflow', 'rule')),
+    -- {"keywords": [str, ...], "exclude": [str, ...], "repos": ["owner/name", ...], "paths": [str, ...]}
+    triggers_json     TEXT NOT NULL,
+    origin            TEXT NOT NULL CHECK (origin IN ('ai', 'human', 'file')),
+    source_path       TEXT,
+    archived_path     TEXT,
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    archived_at       TEXT,
+    archived_reason   TEXT CHECK (archived_reason IS NULL OR LENGTH(archived_reason) <= 200),
+    delivered_count   INTEGER NOT NULL DEFAULT 0,
+    inlined_count     INTEGER NOT NULL DEFAULT 0,
+    opened_count      INTEGER NOT NULL DEFAULT 0,
+    last_delivered_at TEXT,
+    last_opened_at    TEXT,
+    created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((status = 'archived') = (archived_at IS NOT NULL))
 )
 ```
 

@@ -1,0 +1,152 @@
+"""hooks/skill_card_hook.py の単体テスト。
+
+DBは実SQLite（temp_db、全migration適用）。カードは skill_card_service の実関数で作り、
+hook は main() に stdin JSON を流して stdout の JSON を確かめる（test_feedback_hook.py と同じ形）。
+"""
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_HOOKS_DIR = Path(__file__).resolve().parents[2] / "hooks"
+if str(_HOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(_HOOKS_DIR))
+
+import skill_card_hook as hook  # type: ignore  # noqa: E402
+
+from src.db import get_connection  # noqa: E402
+from src.services import skill_card_service as svc  # noqa: E402
+
+
+@pytest.fixture
+def db(monkeypatch, temp_db):
+    monkeypatch.setenv("CALM_DB_PATH", temp_db)
+    monkeypatch.setenv("CALM_BETA", "skill-cards")
+    monkeypatch.delenv("CALM_URL", raising=False)
+    return temp_db
+
+
+def _run(capsys, prompt: str, *, session_id="s1", **extra) -> str:
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": session_id, "prompt": prompt, **extra}
+    sys.stdin = io.StringIO(json.dumps(event))
+    try:
+        hook.main()
+    finally:
+        sys.stdin = sys.__stdin__
+    out = capsys.readouterr().out.strip()
+    if not out or out == "{}":
+        return ""
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+
+def _card(name="deploy-steps", body="1. mainを取り込む\n2. プラグインを更新する", **overrides):
+    fields = {
+        "name": name,
+        "action": "create",
+        "title": "本番デプロイの手順",
+        "summary": "Mac miniの本番へ出すとき",
+        "body": body,
+        "kind": "workflow",
+        "triggers": {"keywords": ["デプロイ"]},
+        "tags": ["domain:calm"],
+    }
+    fields.update(overrides)
+    result = svc.write_skill_card(**fields)
+    assert result["ok"], result
+    return result
+
+
+def _counts(name: str) -> tuple[int, int]:
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT delivered_count, inlined_count FROM skill_cards WHERE name = ?", (name,)).fetchone()
+        return row["delivered_count"], row["inlined_count"]
+    finally:
+        conn.close()
+
+
+class TestDelivery:
+    def test_pointer_when_score_below_inline(self, db, capsys):
+        _card()
+        out = _run(capsys, "本番にデプロイして")
+        assert "〈本番デプロイの手順〉Mac miniの本番へ出すとき" in out
+        assert 'get_skill_cards(name="deploy-steps")' in out
+        assert "mainを取り込む" not in out
+        assert _counts("deploy-steps") == (1, 0)
+
+    def test_inline_when_strong_hit_and_short_body(self, db, capsys):
+        _card(triggers={"keywords": ["デプロイ", "本番", "プラグイン"]})
+        out = _run(capsys, "本番デプロイでプラグインを上げて")
+        assert "本文:\n1. mainを取り込む" in out
+        assert _counts("deploy-steps") == (0, 1)
+
+    def test_long_body_stays_pointer_even_on_strong_hit(self, db, capsys):
+        _card(body="x" * (hook.INLINE_BODY_MAX_CHARS + 1), triggers={"keywords": ["デプロイ", "本番", "プラグイン"]})
+        out = _run(capsys, "本番デプロイでプラグインを上げて")
+        assert "get_skill_cards" in out and "xxxx" not in out
+
+    def test_no_match_outputs_nothing(self, db, capsys):
+        _card()
+        assert _run(capsys, "今日の天気は") == ""
+        assert _counts("deploy-steps") == (0, 0)
+
+    def test_at_most_two_cards_highest_first(self, db, capsys):
+        _card("a", title="手順A", triggers={"keywords": ["デプロイ"]})
+        _card("b", title="手順B", triggers={"keywords": ["デプロイ", "リリース"]})
+        _card("c", title="手順C", triggers={"keywords": ["デプロイ"]})
+        out = _run(capsys, "デプロイとリリース")
+        lines = [line for line in out.splitlines() if line.startswith("- ")]
+        assert len(lines) == hook.MAX_SHOWN
+        assert lines[0].startswith("- 〈手順B〉")
+
+    def test_archived_card_not_delivered(self, db, capsys):
+        _card()
+        svc.write_skill_card(name="deploy-steps", action="archive")
+        assert _run(capsys, "デプロイして") == ""
+
+
+class TestCooldown:
+    def test_pointer_not_redelivered_until_interval(self, db, capsys):
+        _card()
+        assert _run(capsys, "デプロイして") != ""
+        for _ in range(hook.REDELIVER_AFTER_PROMPTS - 1):
+            assert _run(capsys, "デプロイして") == ""
+        assert _run(capsys, "デプロイして") != ""
+
+    def test_other_session_is_independent(self, db, capsys):
+        _card()
+        assert _run(capsys, "デプロイして", session_id="s1") != ""
+        assert _run(capsys, "デプロイして", session_id="s2") != ""
+
+    def test_inlined_card_never_redelivered_in_session(self, db, capsys):
+        _card(triggers={"keywords": ["デプロイ", "本番", "プラグイン"]})
+        assert "本文:" in _run(capsys, "本番デプロイでプラグイン")
+        for _ in range(hook.REDELIVER_AFTER_PROMPTS + 1):
+            assert _run(capsys, "本番デプロイでプラグイン") == ""
+
+
+class TestSkips:
+    def test_beta_off(self, db, capsys, monkeypatch):
+        monkeypatch.delenv("CALM_BETA")
+        _card()
+        assert _run(capsys, "デプロイして") == ""
+
+    def test_subagent(self, db, capsys):
+        _card()
+        assert _run(capsys, "デプロイして", agent_type="Explore") == ""
+
+    def test_nonhuman_turn(self, db, capsys):
+        _card()
+        assert _run(capsys, "<task-notification>デプロイ完了</task-notification>") == ""
+
+    def test_remote_connection(self, db, capsys, monkeypatch):
+        monkeypatch.setenv("CALM_URL", "http://example.invalid:8000")
+        _card()
+        assert _run(capsys, "デプロイして") == ""
+
+    def test_scope_uses_cwd(self, db, capsys, tmp_path):
+        _card(triggers={"keywords": ["デプロイ"], "paths": [str(tmp_path / "calm")]})
+        assert _run(capsys, "デプロイして", cwd=str(tmp_path / "other")) == ""
+        assert _run(capsys, "デプロイして", session_id="s2", cwd=str(tmp_path / "calm" / "src")) != ""

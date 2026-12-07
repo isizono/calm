@@ -50,6 +50,7 @@ from src.services import (
     session_ledger_service,
     session_registry_service,
     signal_service,
+    skill_card_service,
     subject_service,
     timeline_service,
     topic_service,
@@ -2943,6 +2944,91 @@ def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) ->
             |"DATABASE_ERROR", "message", "fix"}}
     """
     return feedback_service.add_feedback_note(name=name, kind=kind, body=body)
+
+
+@mcp.tool()
+def get_skill_cards(
+    name: str | None = None,
+    query: str | None = None,
+    include_archived: bool = False,
+) -> dict:
+    """Choose: 手順カード（手順・ワークフロー・長めのルール）を探す・開くとき（get / open skill cards）。
+
+    発話に関係するカードは見出しだけが届くので、使うときに name で開いて全文を読む。
+
+    Args:
+        name: 完全一致で1枚を開く（本文つき。開いた回数を数える）
+        query: 名前・タイトル・説明・配達条件への部分一致で探す（本文なし）
+        include_archived: Trueでアーカイブ済みも出す
+
+    Returns:
+        {"ok": true, "cards": [{"name", "title", "summary", "kind", "triggers", "origin",
+         "status", "source_path", "archived_path", "archived_at", "archived_reason",
+         "delivered_count", "inlined_count", "opened_count", "body_chars", ...,
+         "body"(nameで開いたときだけ)}]}
+    """
+    return skill_card_service.get_skill_cards(name=name, query=query, include_archived=include_archived)
+
+
+@mcp.tool()
+def write_skill_card(
+    name: str,
+    action: Literal["create", "update", "archive", "restore", "import_file"],
+    title: str | None = None,
+    summary: str | None = None,
+    body: str | None = None,
+    kind: Literal["skill", "workflow", "rule"] | None = None,
+    triggers: dict | str | None = None,
+    tags: list[str] | None = None,
+    origin: Literal["ai", "human"] | None = None,
+    path: str | None = None,
+    retire_file: bool = False,
+    restore_file: bool = False,
+    reason: str | None = None,
+) -> dict:
+    """Choose: 手順カードを作る・直す・アーカイブする・戻す・ファイルから取り込むとき（write a skill card）。
+
+    カードは発話が配達条件に当たったときだけ届く（常時は読み込まれない）。2回以上通した
+    手順、人に教わった手順、使い終わったskill・ルールの置き場に使う。
+
+    Args:
+        name: 英小文字・数字・ハイフン（64字以内）
+        action: "create" | "update"(渡した項目だけ変える) | "archive"(配達を止める。ファイル由来なら
+            元のファイルも退避する) | "restore"(配達に戻す) | "import_file"(skill・ルールのファイルを取り込む)
+        title: 35字以内（import_fileでは省略するとfrontmatterのname）
+        summary: いつ・何に使うかの一行（120字以内。import_fileでは省略するとdescription）
+        body: 手順の本文（create/update）
+        kind: "skill" | "workflow" | "rule"（createで必須）
+        triggers: {"keywords": [発話に出る語, ...](1〜12個、必須), "exclude": [語],
+            "repos": ["owner/name"], "paths": [作業ディレクトリの接頭辞]}。repos/pathsを
+            書くと、そこで作業しているときだけ届く
+        tags: domain: を含むタグ（create/import_fileで必須）
+        origin: "ai"(既定) | "human"(人が書いた・言った手順)
+        path: import_fileの対象。.claude/skills/<名前>/ か .claude/rules/ の下の .md
+        retire_file: import_fileで元のファイルを退避し、Claude Codeに読み込ませなくする
+        restore_file: restoreで退避したファイルを元の場所へ戻す
+        reason: archiveの理由（200字以内）
+
+    Returns:
+        成功時: {"ok": true, "card": {...}}(get_skill_cardsの1件と同形、本文なし)
+        失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"DUPLICATE"
+            |"CONFLICT"|"FILE_ERROR"|"DATABASE_ERROR", "message", "fix"}}
+    """
+    return skill_card_service.write_skill_card(
+        name=name,
+        action=action,
+        title=title,
+        summary=summary,
+        body=body,
+        kind=kind,
+        triggers=triggers,
+        tags=tags,
+        origin=origin,
+        path=path,
+        retire_file=retire_file,
+        restore_file=restore_file,
+        reason=reason,
+    )
 
 
 # ヘルスチェックエンドポイント
