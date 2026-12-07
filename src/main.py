@@ -7,6 +7,7 @@ import os
 import random
 import re
 import socket
+import sqlite3
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -58,6 +59,7 @@ from src.services import (
     timeline_service,
     topic_service,
     wait_evidence_service,
+    work_board_service,
     workflow_audit_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
@@ -2720,11 +2722,11 @@ def _parse_bool_param(raw: str) -> bool | None:
     return None
 
 
-def _ask_id_from_path(request: Request) -> int | JSONResponse:
+def _int_path_param(request: Request, name: str) -> int | JSONResponse:
     try:
-        return int(request.path_params["ask_id"])
+        return int(request.path_params[name])
     except (KeyError, ValueError):
-        return _validation_response("ask_id must be an integer")
+        return _validation_response(f"{name} must be an integer")
 
 
 async def _read_string_field(request: Request, field: str) -> str | JSONResponse:
@@ -2783,7 +2785,7 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     answer_body = await _read_string_field(request, "answer_body")
@@ -2799,7 +2801,7 @@ async def http_withdraw_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     reason = await _read_string_field(request, "reason")
@@ -2816,7 +2818,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     dismiss_reason = await _read_string_field(request, "dismiss_reason")
@@ -2826,6 +2828,126 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
         ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id="dashboard"
     )
     return _ask_result_response(result, "http_dismiss_ask")
+
+
+# ----------------------------
+# 作業ボード（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
+# ----------------------------
+
+# ボードから変えられるstatus。in_progressは、ボードで変えたものを元に戻す（U）ときに使う。
+_BOARD_STATUSES = ("completed", "snoozed", "shelved", "pending", "in_progress")
+
+
+async def _read_json_object(request: Request) -> dict | JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return _validation_response("invalid JSON body")
+    if not isinstance(body, dict):
+        return _validation_response("request body must be a JSON object")
+    return body
+
+
+def _board_result_response(result: dict, context: str) -> JSONResponse:
+    if "error" in result:
+        result = _sanitize_ask_error(result, context)
+        code = result["error"].get("code")
+        if code == "NOT_FOUND":
+            status = 404
+        elif code == "CONFLICT":
+            status = 409
+        else:
+            status = _ask_error_status_code(result["error"])
+        return JSONResponse(result, status_code=status)
+    return JSONResponse(result)
+
+
+@mcp.custom_route("/api/activities/board", methods=["GET"])
+async def http_get_work_board(request: Request) -> JSONResponse:
+    """作業ボード向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    include_resting = False
+    raw = request.query_params.get("resting")
+    if raw is not None:
+        parsed = _parse_bool_param(raw)
+        if parsed is None:
+            return _validation_response("resting must be true or false")
+        include_resting = parsed
+    try:
+        result = work_board_service.get_work_board(include_resting=include_resting)
+    except sqlite3.Error as e:
+        logger.error("http_get_work_board: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
+
+
+@mcp.custom_route("/api/activities/{activity_id}/progress", methods=["GET"])
+async def http_get_activity_progress(request: Request) -> JSONResponse:
+    """作業ボード向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
+    check-inしたセッション・記録に出てくるPRとブランチ）。読み取り専用。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    try:
+        result = work_board_service.get_activity_progress(activity_id)
+    except sqlite3.Error as e:
+        logger.error("http_get_activity_progress: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return _board_result_response(result, "http_get_activity_progress")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/status", methods=["POST"])
+async def http_set_activity_status(request: Request) -> JSONResponse:
+    """作業ボードから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    status = body.get("status")
+    if status not in _BOARD_STATUSES:
+        return _validation_response(f"status must be one of {list(_BOARD_STATUSES)}")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return _validation_response("reason must be a string")
+    if status != "completed" and (reason or "").strip():
+        # 理由を残せるのは完了のときだけ（update_activityが他のstatusの理由を持たない）
+        return _validation_response("reason is only accepted with status completed")
+    kwargs: dict = {"status": status}
+    if status == "completed":
+        kwargs["closed_by"] = "user"
+        kwargs["closed_reason"] = (reason or "").strip() or "作業ボードから完了にした"
+    result = activity_service.update_activity(activity_id, **kwargs)
+    return _board_result_response(result, "http_set_activity_status")
+
+
+@mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
+async def http_resolve_goal_condition(request: Request) -> JSONResponse:
+    """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    condition_id = _int_path_param(request, "condition_id")
+    if isinstance(condition_id, JSONResponse):
+        return condition_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    state = body.get("state")
+    note = body.get("note")
+    if not isinstance(state, str) or not isinstance(note, str):
+        return _validation_response("state and note must be strings")
+    result = work_board_service.resolve_condition(condition_id, state, note)
+    return _board_result_response(result, "http_resolve_goal_condition")
 
 
 # ----------------------------
