@@ -22,9 +22,9 @@ CURRENT_FILE="${CALM_REMOTE_CURRENT_FILE:-$HOME/.calm-remote.current}"
 
 [ -f "$ENV_FILE" ] || { echo "Error: env file not found: $ENV_FILE" >&2; exit 1; }
 if [ "$(uname -s)" = "Darwin" ]; then
-    mode="$(stat -f '%Lp' "$ENV_FILE")"
+    mode="$(stat -L -f '%Lp' "$ENV_FILE")"
 else
-    mode="$(stat -c '%a' "$ENV_FILE")"
+    mode="$(stat -L -c '%a' "$ENV_FILE")"
 fi
 [ "$mode" = "600" ] || { echo "Error: $ENV_FILE must have mode 600 (got $mode)" >&2; exit 1; }
 
@@ -34,20 +34,26 @@ set -a
 set +a
 
 PLUGIN_KEY="${CALM_REMOTE_PLUGIN_KEY:-calm@calm-marketplace}"
+
+# installed_plugins.json から現在のインストール先を読む（user スコープ優先）
+resolve_install_path() {
+    python3 -c '
+import json, os, sys
+key = sys.argv[1]
+path = os.environ.get("CALM_INSTALLED_PLUGINS_PATH") or os.path.expanduser("~/.claude/plugins/installed_plugins.json")
+with open(path, encoding="utf-8") as f:
+    entries = json.load(f)["plugins"][key]
+entry = next((e for e in entries if e.get("scope") == "user"), entries[0])
+print(entry["installPath"])
+' "$1"
+}
 CALM_DIR="${CALM_REMOTE_DIR:-}"
 
 if [ -n "$CALM_DIR" ]; then
     echo "Warning: CALM_REMOTE_DIR is set; serving $CALM_DIR and not following plugin updates" >&2
 else
-    CALM_DIR="$(python3 - "$PLUGIN_KEY" <<'PY' 2>/dev/null || true
-import json, os, sys
-key = sys.argv[1]
-path = os.environ.get("CALM_INSTALLED_PLUGINS_PATH") or os.path.expanduser("~/.claude/plugins/installed_plugins.json")
-entries = json.load(open(path, encoding="utf-8"))["plugins"][key]
-entry = next((e for e in entries if e.get("scope") == "user"), entries[0])
-print(entry["installPath"])
-PY
-)"
+    # 失敗理由をログに残すため標準エラーは捨てない
+    CALM_DIR="$(resolve_install_path "$PLUGIN_KEY" || true)"
 fi
 
 [ -n "$CALM_DIR" ] && [ -d "$CALM_DIR" ] || {
