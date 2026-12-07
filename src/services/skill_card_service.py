@@ -234,8 +234,10 @@ def get_skill_cards(
                 (row["id"],),
             )
             conn.commit()
-            row = _fetch_card(conn, name)
-            return {"ok": True, "cards": [_card_to_dict(row, with_body=True)]}
+            opened = _fetch_card(conn, name)
+            if opened is None:  # 開いた直後に別のセッションが消した
+                return _reject("NOT_FOUND", f"カード {name!r} はありません")
+            return {"ok": True, "cards": [_card_to_dict(opened, with_body=True)]}
 
         sql = (
             "SELECT c.*, m.title AS title, m.content AS body, m.retracted_at AS material_retracted_at "
