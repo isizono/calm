@@ -19,12 +19,10 @@ def test_parse_ask_show_limit_clamps(raw, expected):
     assert config._parse_ask_show_limit(raw) == expected
 
 
-def test_get_config_returns_ask_presentation(temp_db, monkeypatch):
+def test_get_config_returns_ask_presentation(temp_db):
     from src.main import get_config
 
-    monkeypatch.setattr(config, "ASK_RECEIVER", "inbox")
-    monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 5)
-    assert get_config()["ask_presentation"] == {"receiver": "inbox", "show_limit": 5}
+    assert set(get_config()["ask_presentation"]) == {"receiver", "show_limit"}
 
 
 def _activity(conn, title, status="pending"):

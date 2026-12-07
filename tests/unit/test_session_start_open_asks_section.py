@@ -21,6 +21,12 @@ from src.services import ask_service
 from src.services.topic_service import add_topic
 
 
+@pytest.fixture(autouse=True)
+def _default_ask_presentation(monkeypatch):
+    # 手元の環境変数に左右されないよう、受け手と件数を既定値に固定する
+    monkeypatch.setattr(config, "ASK_RECEIVER", "auto")
+    monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 3)
+
 def _seed_activity(conn, title: str, status: str = "pending") -> int:
     cursor = conn.execute(
         "INSERT INTO activities (title, description, status) VALUES (?, ?, ?)",
