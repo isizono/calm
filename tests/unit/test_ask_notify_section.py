@@ -328,3 +328,32 @@ class TestBuildOpenAskReminderLines:
 
         assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
         assert build_open_ask_reminder_lines(None) == ([], [])
+
+    def test_merged_ask_shared_with_another_session_is_not_listed(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+        from src.db import get_connection
+
+        act = _make_activity()
+        r1 = ak.add_ask("q-shared", tags=["domain:test"], blocks=[act])
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO ask_requesters (ask_id, requester_session_id) VALUES (?, ?), (?, ?)",
+                (r1["id"], "sess-a", r1["id"], "sess-b"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        HookState(SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+
+    def test_ask_filed_without_notify_is_still_listed(self, temp_db, hook_state_dir):
+        """通知を外したaskも人の受け箱には残るので知らせる。"""
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+
+        act = _make_activity()
+        r1 = ak.add_ask("q-muted", tags=["domain:test"], blocks=[act], notify=False)
+        HookState(SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]

@@ -174,7 +174,11 @@ def build_open_ask_reminder_lines(session_id: str | None) -> tuple[list[str], li
     人が戻った時点でhooks/absent_ask_hook.py on_user_returnedが取り下げるので、
     ここに残るのは手で積んだaskだけになる。
 
-    一度知らせたaskは二度と出さない（印はHookState.reminded_open_ask_ids）。
+    同じ問いをほかのセッションも積んでいるaskは出さない（閉じるとそちらの待ちも消える）。
+    一度知らせたaskは、このセッションの続きでは二度と出さない（印はHookState.reminded_open_ask_ids。
+    resumeで開き直したときは印を消し、翌日戻ってきた人のためにもう一度知らせる）。
+    通知を外したask（notify=False）も人の受け箱には残るので対象に含める。呼び出し元は
+    build_ask_notify_linesより先に呼ぶ（そちらが通知を外したaskを追跡から外すため）。
     この関数は印を付けない。出力が実際に注入されたことを確認した呼び出し元が、
     返り値のask_idを `mark_open_asks_reminded` に渡す。
     """
@@ -197,9 +201,12 @@ def build_open_ask_reminder_lines(session_id: str | None) -> tuple[list[str], li
         return [], []
     if "error" in result:
         return [], []
+    # 同じ問いをほかのセッションも積んでいるask（重複として合流したもの）は出さない。
+    # 閉じるとほかのセッションの待ちまで消してしまう
     asks = [
         a for a in result.get("asks", [])
         if a.get("status") == "open" and isinstance(a.get("id_raw"), int)
+        and len(a.get("requesters") or []) <= 1
     ][:OPEN_REMINDER_MAX]
     if not asks:
         return [], []

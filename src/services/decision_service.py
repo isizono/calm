@@ -448,7 +448,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         response = {"created": created, "errors": errors, "related_decisions": related_decisions}
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
-        # 回答待ちのaskを添える。resolvesで同じ書き込みで閉じたaskは除く。失敗しても書き込みは済んでいる
+        # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
         if created:
             try:
                 settles = _open_asks_this_may_answer(conn, [c["decision_id"] for c in created])

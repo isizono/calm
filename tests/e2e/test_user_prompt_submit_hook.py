@@ -415,6 +415,20 @@ class TestAskNotify:
         assert json.loads(second.stdout) == {}
         assert state.get_tracked_ask_ids() == [r1["id"]]
 
+    def test_open_ask_filed_without_notify_is_reminded_before_tracking_drops_it(self, state_dir, temp_db):
+        from src.services import ask_service as ak
+
+        act = self._seed_activity()
+        r1 = ak.add_ask("通知なしの問い", tags=["domain:test"], blocks=[act], notify=False)
+        HookState(_SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "戻ったよ"}, state_dir,
+            extra_env={"DISCUSSION_DB_PATH": temp_db},
+        )
+        ctx = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert "通知なしの問い" in ctx
+
     def test_ask_notify_takes_priority_over_record_nudge(self, state_dir, temp_db):
         """record nudgeイベントと解決済みaskが同時に存在する場合、3.5節の
         returnで以降のnudge判定（手順4）がスキップされ、ask通知が優先される。

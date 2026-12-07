@@ -678,58 +678,74 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 
 
 SETTLES_HINT = (
-    "open_asks_this_may_answerは、まだ回答待ちのaskのうち、いま書いた記録と同じ語を多く含むもの。"
+    "open_asks_this_may_answerは、まだ回答待ちのaskのうち、いま書いた記録と珍しい語を2つ以上共有するもの。"
     "別の場で答えが出たaskを開いたままにしないため、問いを読み、この記録が答えになっていれば"
-    "add_decisionsのresolvesでそのaskに結んだ条件を閉じるか、resolve_ask(action=\"withdraw\")で"
-    "取り下げる（理由に、どの記録で答えが出たかを書く）。答えになっていなければ何もしない"
+    "resolve_ask(action=\"answer\", answer_body=決まった中身を1〜2行で)で回答する（積んだセッションが"
+    "回答で起き、振り分けもいつもどおり進む）。askがgoalの条件に結ばれているなら、update_goalで"
+    "その条件の束縛をこの記録に張り替えて閉じてもよい。答えになっていなければ何もしない"
 )
 _SETTLES_MAX_ASKS = 3
+# 自動askの問いの頭に付く「（作業の題名｜場所）」。作業の区域の語で、どの記録にも合ってしまう
+_WORK_HEAD = re.compile(r"^（[^（）]*(?:（[^（）]*）[^（）]*)*）\s*")
 
 
 def open_asks_answered_by(
-    conn: sqlite3.Connection, records: list[tuple[str, int]], exclude_ask_ids: Iterable[int] = ()
+    conn: sqlite3.Connection, records: list[tuple[str, int]]
 ) -> dict[tuple[str, int], list[dict]]:
     """書いたばかりの記録ごとに、その記録が答えになっていそうな回答待ちのaskを返す。
 
-    askの問いから語を引き、find_answersと同じ規則（語が2つ以上合い、そのうち1つは珍しい語、
-    待ちの言い直しでない）でその記録に合うかを見る。別のセッションで答えが出たのに
-    askが開いたまま残るのを、書いた側に気づかせるために使う。exclude_ask_idsは、同じ書き込みで
-    閉じたask等、知らせなくてよいもの。見つからない記録はキーごと含めない。
+    別のセッションで答えが出たのにaskが開いたまま残るのを、書いた側に気づかせるために使う。
+    見るのはaskの問いの1行（「決めてほしいこと」の行、無ければ最初の行。自動askの作業の頭書きは
+    除く）。その語のうち、ありふれていない語が記録と2つ以上重なり、記録が待ちの言い直しで
+    ないものを合ったとみなす。1語しか取れない問いは合わせない（それだけでは答えか判らない）。
+    語の大文字・小文字は区別しない。全文検索を引くのは、記録と語が2つ以上重なるaskの語だけ
+    （開いたaskが何百あっても、書き込みのたびに全部の語を引かない）。
+    見つからない記録はキーごと含めない。
 
     各askは {id_raw, question, matched}。questionは問いの要約1行。
     """
     if not records:
         return {}
-    excluded = set(exclude_ask_ids)
-    ask_ids = [
-        r[0] for r in conn.execute("SELECT id FROM asks WHERE status = 'open' ORDER BY id")
-        if r[0] not in excluded
-    ]
-    if not ask_ids:
+    live = _live(conn, set(records))
+    if not live:
         return {}
+    record_words = {
+        record: {c.lower() for c in _concepts(title + "\n" + text)}
+        for record, (title, text, _) in live.items()
+    }
+    every_word = set().union(*record_words.values())
+
+    candidates: list[tuple[int, str, dict[str, str]]] = []
+    for row in conn.execute("SELECT id, question FROM asks WHERE status = 'open' ORDER BY id"):
+        line = _WORK_HEAD.sub("", _question_line(row[1]))
+        words: dict[str, str] = {}
+        for c in _concepts(line):
+            words.setdefault(c.lower(), c)
+        if len(every_word.intersection(words)) >= _MIN_MATCHED:
+            candidates.append((row[0], line, words))
+    if not candidates:
+        return {}
+
     index = _Index(conn)
     if index.total == 0:
         return {}
-    wanted = set(records)
-    live = _live(conn, wanted)
     result: dict[tuple[str, int], list[dict]] = {}
-    for item in ask_items(conn, ask_ids):
-        plan = _plan(index, item)
-        if not plan.own or not plan.rare:
+    for ask_id, line, words in candidates:
+        own = [c for c in words.values() if not index.is_stop(c)]
+        rare = {c for c in own if not index.is_common(c)}
+        if len(rare) < _MIN_MATCHED:
             continue
-        needed = min(_MIN_MATCHED, len(plan.own))
-        for record in wanted:
-            if record not in live:
-                continue
-            matched = [c for c in plan.own if record in index.hits(c)]
-            if len(matched) < needed or not plan.rare.intersection(matched):
+        plan = _Plan(own=own, subject=[], rare=rare, all_concepts=own)
+        for record, rwords in record_words.items():
+            matched = [c for c in own if c in rare and c.lower() in rwords]
+            if len(matched) < _MIN_MATCHED:
                 continue
             title, text, _ = live[record]
             if _restates_the_wait(index, plan, matched, title + "\n" + text):
                 continue
             result.setdefault(record, []).append({
-                "id_raw": item.key[1],
-                "question": _short(_question_line(item.text)),
+                "id_raw": ask_id,
+                "question": _short(line),
                 "matched": matched,
                 "_score": sum(index.idf(c) for c in matched),
             })

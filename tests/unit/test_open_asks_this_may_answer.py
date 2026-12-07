@@ -64,3 +64,46 @@ def test_closed_asks_are_not_listed(temp_db):
     result = _decide(topic_id, "12月分の請求書は今月Gmailで先方へ送る")
 
     assert "open_asks_this_may_answer" not in result
+
+
+def test_one_shared_word_or_the_work_header_is_not_enough(temp_db):
+    """語が1つしか重ならない問いや、自動askの頭の作業名だけが重なる問いは出さない。"""
+    activity_id, topic_id = _setup()
+    _ask(activity_id, "GPUを買うか")
+    _ask(activity_id, "（CALMのフック改修｜calm/fix-hooks）PRをマージしてよいか")
+
+    result = _decide(topic_id, "CALMのフックはstderrにログを出す。ローカルLLMはLinux機のGPUで動かす")
+
+    assert "open_asks_this_may_answer" not in result
+
+
+def test_words_match_regardless_of_case(temp_db):
+    activity_id, topic_id = _setup()
+    ask_id = _ask(activity_id, "決めてほしいこと: Gmail Invoice を Friday に送るか")
+
+    result = _decide(topic_id, "gmail invoice は friday に送る")
+
+    assert result["open_asks_this_may_answer"][0]["asks"][0]["id_raw"] == ask_id
+
+
+def test_asks_closed_by_resolves_in_the_same_call_are_not_listed(temp_db):
+    from src.services import goal_service
+
+    activity_id, topic_id = _setup()
+    goal_service.set_goal(
+        activity_id,
+        {"new": {"handle": "invoice-goal", "statement": "請求書を送る", "conditions": [
+            {"statement": "送り方を人が決めた", "actor": "claude"},
+        ]}},
+    )
+    added = ak.add_ask(
+        "決めてほしいこと：12月分の請求書をGmailで先方へ送ってよいか",
+        blocks=[activity_id], tags=["domain:test"], notify=False,
+    )
+    condition_ids = [c["condition_id_raw"] for c in added.get("goal_conditions", [])]
+    assert condition_ids
+
+    result = _decide(topic_id, "12月分の請求書は今月Gmailで先方へ送る", resolves=condition_ids)
+
+    assert not result["errors"]
+    assert "open_asks_this_may_answer" not in result

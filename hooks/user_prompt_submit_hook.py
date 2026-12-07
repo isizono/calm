@@ -150,13 +150,9 @@ def main() -> None:
             mark_open_asks_reminded,
         )
 
-        ask_notify_lines = build_ask_notify_lines(session_id)
-        # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の
-        # 出力にまとめる。早期returnは自分のaskの行を出したときだけで、隣の作業の
-        # 行だけのときは下の人間発話判定・nudge判定へ進み、記録の促しを押し出さない。
-        neighbor_lines, neighbor_ids = build_neighbor_ask_lines(session_id)
         # 人が戻ってきたターンだけ、このセッションが積んでまだ開いているaskを一度知らせる
         # （会話の中で片付いていれば閉じてもらう）。隣の作業の行と同じ扱いで出す。
+        # build_ask_notify_linesが通知を外したaskを追跡から外す前に読む。
         open_lines: list[str] = []
         open_ids: list[int] = []
         if not is_nonhuman_turn(data.get("prompt")):
@@ -164,6 +160,12 @@ def main() -> None:
                 open_lines, open_ids = build_open_ask_reminder_lines(session_id)
             except Exception as e:
                 print(f"user_prompt_submit_hook.py open ask reminder error: {e!r}", file=sys.stderr)
+
+        ask_notify_lines = build_ask_notify_lines(session_id)
+        # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の
+        # 出力にまとめる。早期returnは自分のaskの行を出したときだけで、隣の作業の
+        # 行だけのときは下の人間発話判定・nudge判定へ進み、記録の促しを押し出さない。
+        neighbor_lines, neighbor_ids = build_neighbor_ask_lines(session_id)
         side_lines = [*neighbor_lines, *open_lines]
 
         def _mark_side_lines() -> None:
@@ -172,8 +174,8 @@ def main() -> None:
 
         if ask_notify_lines:
             body = "\n".join([*ask_notify_lines, *side_lines])
-            _mark_side_lines()
             harness.emit_additional_context(_wrap_system_reminder(body))
+            _mark_side_lines()
             return
 
         def _emit(message: str | None) -> None:
@@ -181,11 +183,12 @@ def main() -> None:
             parts = []
             if side_lines:
                 parts.append(_wrap_system_reminder("\n".join(side_lines)))
-                _mark_side_lines()
             if message:
                 parts.append(message)
             if parts:
                 harness.emit_additional_context("\n".join(parts))
+                if side_lines:
+                    _mark_side_lines()
             else:
                 harness.emit_empty()
 

@@ -303,7 +303,8 @@ class HookState:
     #
     # このセッションが積んだaskがまだ開いたまま人がこのセッションに戻ってきたら、
     # 会話の中で片付いた可能性があるので一度だけ知らせる（hooks/ask_notify_section.py
-    # build_open_ask_reminder_lines）。同じaskを発話のたびに出さないための印。
+    # build_open_ask_reminder_lines）。同じaskを発話のたびに出さないための印。compactでは残し、
+    # resume（開き直し）では消す。翌日開き直して会話で答えた人のために、もう一度知らせる。
 
     def get_reminded_open_ask_ids(self) -> set[int]:
         try:
@@ -563,9 +564,7 @@ if __name__ == "__main__":
     # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
     # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
     # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
-    _RESUME_PRESERVE = {
-        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "reminded_open_ask_ids",
-    }
+    _RESUME_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"}
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
         data = json.loads(read_stdin_text())
