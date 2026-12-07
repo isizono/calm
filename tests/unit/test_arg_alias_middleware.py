@@ -5,7 +5,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastmcp.exceptions import ToolError
 
-from src.middleware.arg_alias_middleware import ArgAliasMiddleware, is_known_alias
+from src.middleware.arg_alias_middleware import (
+    _RENAMES,
+    _WRONG_TOOL_HINTS,
+    ArgAliasMiddleware,
+    is_known_alias,
+)
+from tests.helpers import all_tool_schemas
 
 
 async def _run(tool, arguments):
@@ -310,9 +316,9 @@ async def test_values_are_normalized(tool, args, expected):
         ("add_logs", "entries"),
         ("get_logs", "topic_id"),
         ("get_decisions", "activity_id"),
-        ("search", "topic_id"),
-        ("get_topics", "topic_ids"),
         ("get_map", "depth"),
+        ("judge_goal", "judge_note"),
+        ("get_activities", "status"),
     ],
 )
 async def test_is_known_alias_agrees_with_what_the_middleware_rewrites(tool, arg):
@@ -320,3 +326,81 @@ async def test_is_known_alias_agrees_with_what_the_middleware_rewrites(tool, arg
     rewritten = await _run(tool, {arg: 1})
 
     assert is_known_alias(tool, arg) == (arg not in rewritten)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item,expected",
+    [
+        ("M#1599", {"type": "material", "id": 1599}),
+        ("M1570", {"type": "material", "id": 1570}),
+        ("D#4745", {"type": "decision", "id": 4745}),
+        ("L#12", {"type": "log", "id": 12}),
+        ("A#1995", {"type": "activity", "id": 1995}),
+        ("T#654", {"type": "topic", "id": 654}),
+        ("decision#7", {"type": "decision", "id": 7}),
+        ("Material:8", {"type": "material", "id": 8}),
+    ],
+)
+async def test_get_by_ids_accepts_record_handles(item, expected):
+    assert await _run("get_by_ids", {"items": [item]}) == {"items": [expected]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item", ["m#3", "X#3", "D#", "decision 3", "M#12a"])
+async def test_get_by_ids_leaves_unrecognized_strings_for_validation(item):
+    assert await _run("get_by_ids", {"items": [item]}) == {"items": [item]}
+
+
+@pytest.mark.asyncio
+async def test_get_map_depth_and_judge_goal_note_are_renamed():
+    assert await _run("get_map", {"entity_type": "topic", "entity_id": 1, "depth": 1}) == {
+        "entity_type": "topic",
+        "entity_id": 1,
+        "max_depth": 1,
+    }
+    assert await _run("judge_goal", {"goal_id": 1, "verdict": "achieved", "judge_note": "n"}) == {
+        "goal_id": 1,
+        "verdict": "achieved",
+        "note": "n",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,args,points_to",
+    [
+        ("get_activities", {"activity_id": "1974"}, "check_in(activity_id=123)"),
+        ("get_activities", {"ids": [1], "tags": ["domain:x"]}, 'get_by_ids(items=[{"type": "activity"'),
+        ("get_topics", {"topic_ids": "[589]"}, 'get_by_ids(items=[{"type": "topic"'),
+        ("search", {"keyword": "x", "topic_id": 619}, 'get_logs(entity_type="topic"'),
+        ("add_logs", {"items": [{"topic_id": 1, "content": "c"}], "related": []}, "add_relation("),
+        ("add_material", {"title": "t", "content": "c", "tags": ["d"], "source": "s", "topic_id": 1},
+         'related=[{"type": "topic"'),
+    ],
+)
+async def test_args_meant_for_another_tool_get_a_pointer(tool, args, points_to):
+    ctx = MagicMock()
+    ctx.message.name = tool
+    ctx.message.arguments = args
+    call_next = AsyncMock()
+    with pytest.raises(ToolError) as exc:
+        await ArgAliasMiddleware().on_call_tool(ctx, call_next)
+    call_next.assert_not_awaited()
+    assert str(exc.value).startswith(f"{tool}: 引数 ")
+    assert points_to in str(exc.value)
+    assert all(is_known_alias(tool, k) for k in args if k in _WRONG_TOOL_HINTS[tool])
+
+
+def test_rewrites_and_pointers_only_name_args_the_tool_does_not_take():
+    """ツールが後から同名の引数を持つと、書き換えや案内つきエラーが正しい呼び出しを潰す。"""
+    schemas = all_tool_schemas()
+    for tool, renames in _RENAMES.items():
+        props = schemas[tool]["properties"]
+        for wrong, right in renames.items():
+            assert wrong not in props, f"{tool}.{wrong} は実在する引数"
+            assert right in props, f"{tool}.{right} は存在しない引数"
+    for tool, hints in _WRONG_TOOL_HINTS.items():
+        props = schemas[tool]["properties"]
+        for arg in hints:
+            assert arg not in props, f"{tool}.{arg} は実在する引数"

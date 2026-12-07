@@ -387,14 +387,14 @@ class TestToolMisuse:
         assert _audit("tool_misuse")["findings"] == []
 
     def test_unknown_argument_becomes_an_alias_candidate(self, temp_db):
-        signal_id = _arg_error("get_topics", "topic_ids")
+        signal_id = _arg_error("get_topics", "topic_names")
 
         finding = _only(_audit("tool_misuse"))
 
         assert finding["examples"][0] == {
-            "type": "arg_alias_candidate", "id_raw": signal_id, "title": "get_topics(topic_ids=…)", "age_days": 0,
+            "type": "arg_alias_candidate", "id_raw": signal_id, "title": "get_topics(topic_names=…)", "age_days": 0,
         }
-        assert "別名の候補: topic_ids" in finding["why"]
+        assert "別名の候補: topic_names" in finding["why"]
 
     def test_all_unexpected_args_of_one_error_are_collected_from_detail(self, temp_db):
         """summaryは200字で切れるため、2つ目以降の引数名はdetailにしか残らない。"""
@@ -728,12 +728,12 @@ class TestRecord:
         assert _only(_audit("tool_misuse"))["delta_vs_last"] == 1
 
     def test_alias_candidates_already_recorded_are_not_repeated(self, temp_db):
-        _arg_error("search", "topic_id")
+        _arg_error("search", "subject_id")
         _audit("tool_misuse", record=True)
-        _arg_error("search", "topic_id", value="2")
-        _arg_error("search", "activity_id")
+        _arg_error("search", "subject_id", value="2")
+        _arg_error("search", "goal_id")
 
-        assert _only(_audit("tool_misuse"))["why"].endswith("別名の候補: activity_id")
+        assert _only(_audit("tool_misuse"))["why"].endswith("別名の候補: goal_id")
 
     def test_partial_record_does_not_break_the_baseline_of_other_detectors(self, temp_db):
         _touch(_activity("a"), _ago(days=10))
