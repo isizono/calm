@@ -576,4 +576,3 @@ def run(client: WorkClient, view: str, include_resting: bool = False, url: str =
         BoardApp(screen, client, view, include_resting, url or client.base_url).run()
 
     curses.wrapper(_main)
-

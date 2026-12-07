@@ -470,7 +470,7 @@ class BoardState:
         elif key == "A":
             return [Effect("ask_board")]
         elif key == "c":
-            if self._can_change(item):
+            if item is not None and self._can_change(item):
                 self._start_input(INPUT_COMPLETE, item["id"], "")
         elif key in ("s", "S", "p"):
             status = {"s": "snoozed", "S": "shelved", "p": "pending"}[key]
