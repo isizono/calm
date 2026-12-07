@@ -316,6 +316,8 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効 |
+| `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。`orchestrator`はオーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（`get_config`の`ask_presentation`）の両方が読むため、`~/.claude/settings.json`の`env`と、サーバーを別に起動しているならその環境の両方に置く |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
