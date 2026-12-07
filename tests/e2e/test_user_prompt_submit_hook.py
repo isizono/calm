@@ -385,6 +385,36 @@ class TestAskNotify:
         # 消費済み: 追跡対象から外れている
         assert state.get_tracked_ask_ids() == []
 
+    def test_open_tracked_ask_is_reminded_once_when_the_human_returns(self, state_dir, temp_db):
+        """人が戻ったターンで、まだ開いている自分のaskを一度だけ知らせる。
+        人以外のターンでは出さず、印も付けない。"""
+        from src.services import ask_service as ak
+
+        act = self._seed_activity()
+        r1 = ak.add_ask("デプロイを今夜にするか", tags=["domain:test"], blocks=[act])
+        state = HookState(_SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+        env = {"DISCUSSION_DB_PATH": temp_db}
+
+        bg = _run_hook(
+            {
+                "session_id": _SESSION_ID,
+                "prompt": "<task-notification>\n<status>completed</status>\n</task-notification>",
+            },
+            state_dir,
+            extra_env=env,
+        )
+        assert json.loads(bg.stdout) == {}
+
+        first = _run_hook({"session_id": _SESSION_ID, "prompt": "それ今夜でいいよ"}, state_dir, extra_env=env)
+        ctx = json.loads(first.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert "まだ人の受け箱に開いたまま" in ctx
+        assert "デプロイを今夜にするか" in ctx
+
+        second = _run_hook({"session_id": _SESSION_ID, "prompt": "あと別件"}, state_dir, extra_env=env)
+        assert json.loads(second.stdout) == {}
+        assert state.get_tracked_ask_ids() == [r1["id"]]
+
     def test_ask_notify_takes_priority_over_record_nudge(self, state_dir, temp_db):
         """record nudgeイベントと解決済みaskが同時に存在する場合、3.5節の
         returnで以降のnudge判定（手順4）がスキップされ、ask通知が優先される。

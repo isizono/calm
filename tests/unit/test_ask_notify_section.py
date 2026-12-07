@@ -289,3 +289,42 @@ class TestNotifySectionSkipsWhatNeedsNoNotice:
         build_ask_notify_lines(SESSION_ID)
 
         assert state.get_delivered_ask_ids() == {r1["id"]}
+
+
+class TestBuildOpenAskReminderLines:
+    """人が戻ったとき、このセッションが積んでまだ開いているaskを一度だけ知らせる。"""
+
+    def test_open_tracked_ask_is_listed_once(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import (
+            build_open_ask_reminder_lines,
+            mark_open_asks_reminded,
+        )
+
+        act = _make_activity()
+        r1 = ak.add_ask("# 配色\n決めてほしいこと: 青か赤か", tags=["domain:test"], blocks=[act])
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines, ids = build_open_ask_reminder_lines(SESSION_ID)
+        assert ids == [r1["id"]]
+        assert 'action=\"withdraw\"' in lines[0] and 'action=\"answer\"' in lines[0]
+        assert lines[1].endswith("配色")
+        # 印を付けるまでは何度でも同じ行を返す（出せなかった分を落とさない）
+        assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]
+
+        mark_open_asks_reminded(SESSION_ID, ids)
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+        # 追跡は続ける（回答が来たら従来どおり知らせる）
+        assert state.get_tracked_ask_ids() == [r1["id"]]
+
+    def test_closed_or_untracked_asks_are_not_listed(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+
+        act = _make_activity()
+        answered = ak.add_ask("q-answered", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(answered["id"], "a")
+        ak.add_ask("q-other-session", tags=["domain:test"], blocks=[act])
+        HookState(SESSION_ID).add_tracked_ask_ids([answered["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+        assert build_open_ask_reminder_lines(None) == ([], [])
