@@ -312,13 +312,13 @@ class BoardApp:
             i = first + row
             selected = i == self.state.index
             mark = "✎" if self.state.has_draft(ask["id_raw"]) else " "
-            head = f"{'▶' if selected else ' '}{mark}#{ask['id_raw']:<4} {render.local_time(ask.get('first_seen_at'))} "
-            if self.state.view != VIEW_OPEN:
-                head += f"{render.status_text(ask)} "
-            if (ask.get("occurrence_count") or 1) > 1:
-                head += f"×{ask['occurrence_count']} "
-            summary = render.summarize(ask.get("question") or "")
-            text = head + render.truncate(summary, max(width - render.text_width(head) - 1, 4))
+            text = render.list_row(
+                ask,
+                width - 1,
+                selected=selected,
+                mark=mark,
+                show_status=self.state.view != VIEW_OPEN,
+            )
             extra = curses.A_REVERSE if selected else 0
             if selected:
                 self.painter.fill(top + row, render.NORMAL, extra)

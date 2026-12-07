@@ -255,18 +255,19 @@ def render_markdown(text: str, width: int) -> list[Line]:
     return out
 
 
-def summarize(question: str) -> str:
-    """一覧に出す1行の要約。見出しだけの行を飛ばし、最初の本文行からMarkdown記号を外す。"""
+_DECIDE_RE = re.compile(r"決めてほしいこと\s*[：:]\s*(.+)$")
+
+
+def _body_lines(question: str) -> list[str]:
+    """見出し・罫線・コードブロックを除いた本文行を、箇条書き・引用・強調の記号を外して返す。"""
+    lines: list[str] = []
     in_code = False
     for raw in (question or "").split("\n"):
         line = raw.strip()
         if _FENCE_RE.match(line):
             in_code = not in_code
             continue
-        if in_code or not line or _RULE_RE.match(line):
-            continue
-        heading = _HEADING_RE.match(line)
-        if heading:
+        if in_code or not line or _RULE_RE.match(line) or _HEADING_RE.match(line):
             continue
         for pattern in (_BULLET_RE, _NUMBERED_RE):
             match = pattern.match(line)
@@ -279,9 +280,65 @@ def summarize(question: str) -> str:
         line = "".join(seg[0] for seg in parse_inline(line))
         line = line.lstrip("…").strip(" -")
         if line:
-            return line
+            lines.append(line)
+    return lines
+
+
+def summarize(question: str) -> str:
+    """一覧に出す1行の要約。
+
+    ask-composeの形（概要に「決めてほしいこと：」の行がある）なら、その中身を出す。読み手が
+    一覧で知りたいのは何を答えればよいかで、「問題：」の行は状況の説明にとどまるため。
+    その行が無ければ、見出しだけの行を飛ばした最初の本文行からMarkdown記号を外して出す。
+    """
+    lines = _body_lines(question)
+    for line in lines:
+        match = _DECIDE_RE.search(line)
+        if match:
+            return match.group(1).strip()
+    if lines:
+        return lines[0]
     first = (question or "").strip().split("\n", 1)[0]
     return first.lstrip("# ").strip()
+
+
+
+_WORK_LABEL_MAX_WIDTH = 24
+
+
+def list_row(ask: dict, width: int, *, selected: bool = False, mark: str = " ", show_status: bool = False, now=None) -> str:
+    """一覧の1行: 番号・経過・（状態）・何の作業か・何を決めてほしいか。表示幅widthに収める。
+
+    経過は初出からの日数等で出す（時刻より、どれだけ待たせているかが一目で分かるように）。
+    作業名は長いと要約を押し出すので、表示幅24までで切る。
+    """
+    head = f"{'▶' if selected else ' '}{mark}#{ask['id_raw']:<4} "
+    age = age_text(ask.get("first_seen_at"), now=now) or local_time(ask.get("first_seen_at"))
+    head += age + " " * max(1, 8 - text_width(age))
+    if show_status:
+        head += f"{status_text(ask)} "
+    if (ask.get("occurrence_count") or 1) > 1:
+        head += f"×{ask['occurrence_count']} "
+    label = work_label(ask)
+    if label:
+        head += f"【{truncate(label, _WORK_LABEL_MAX_WIDTH)}】"
+    summary = _drop_work_head(summarize(ask.get("question") or ""), ask) if label else summarize(ask.get("question") or "")
+    return truncate(head + truncate(summary, max(width - text_width(head), 4)), width)
+
+
+def _drop_work_head(summary: str, ask: dict) -> str:
+    """自動askの問いの頭に付く「（作業名｜場所）」を、作業名を別に出している一覧では外す。"""
+    if not summary.startswith("（"):
+        return summary
+    end = summary.find("）")
+    if end < 0:
+        return summary
+    head_title = summary[1:end].split("｜", 1)[0].rstrip("…")
+    titles = [str(b.get("title") or "") for b in ask.get("blocks") or []]
+    if head_title and any(t.startswith(head_title) for t in titles):
+        rest = summary[end + 1 :].strip()
+        return rest or summary
+    return summary
 
 
 def plain(line: Line) -> str:
@@ -311,6 +368,53 @@ def local_time(utc_text: str | None) -> str:
     return moment.astimezone().strftime("%m-%d %H:%M")
 
 
+def _parse_utc(utc_text: str | None):
+    from datetime import UTC, datetime
+
+    if not utc_text:
+        return None
+    try:
+        return datetime.strptime(utc_text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def age_text(utc_text: str | None, now=None) -> str:
+    """DBのUTC時刻から今までの経過を「12分前」「5時間前」「3日前」の形にする。読めなければ空文字。"""
+    from datetime import UTC, datetime
+
+    moment = _parse_utc(utc_text)
+    if moment is None:
+        return ""
+    seconds = max(((now or datetime.now(UTC)) - moment).total_seconds(), 0)
+    if seconds < 60:
+        return "たった今"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}分前"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}時間前"
+    return f"{int(seconds // 86400)}日前"
+
+
+_TITLE_PREFIX_RE = re.compile(r"^\s*(\[[^\]]{1,12}\]\s*)+")
+
+
+def work_label(ask: dict) -> str:
+    """一覧に出す「何の作業の話か」。止めている作業のうち終わっていないものの先頭のタイトル。
+
+    タイトル頭の「[作業]」のような種別の印は一覧では読み手に要らないので外す。
+    止めている作業が無い（メタask等）ときは空文字。
+    """
+    blocks = ask.get("blocks") or []
+    live = [b for b in blocks if b.get("status") != "completed"] or blocks
+    if not live:
+        return ""
+    title = _TITLE_PREFIX_RE.sub("", str(live[0].get("title") or "")).strip()
+    if len(blocks) > 1 and title:
+        title += f" ほか{len(blocks) - 1}件"
+    return title
+
+
 def status_text(ask: dict) -> str:
     status = ask.get("status", "?")
     if status == "answered" and ask.get("triage") is not None:
@@ -326,12 +430,18 @@ def _section(out: list[Line], title: str, width: int) -> None:
 
 
 def ask_body_lines(ask: dict, width: int) -> list[Line]:
-    """askの本文欄の行: 見出し情報 → 問い → 選択肢 → 回答や処理の結果 → 後の記録 → 背景。"""
+    """askの本文欄の行: 見出し情報 → 問い → 選択肢 → 回答や処理の結果 → 後の記録 → 背景。
+
+    回答待ちのaskだけは、背景を選択肢のすぐ下（回答・後の記録より前）に置く。
+    """
     out: list[Line] = []
     meta = f"#{ask.get('id_raw')}  {status_text(ask)}"
     if ask.get("kind") == "meta":
         meta += "  メタask"
     meta += f"  初出 {local_time(ask.get('first_seen_at'))}"
+    age = age_text(ask.get("first_seen_at"))
+    if age:
+        meta += f"（{age}）"
     if (ask.get("occurrence_count") or 1) > 1:
         meta += f"  {ask['occurrence_count']}回目（最後 {local_time(ask.get('last_seen_at'))}）"
     out.extend(wrap_segments([(meta, DIM)], width))
@@ -353,6 +463,13 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
         for number, choice in enumerate(choices, start=1):
             out.extend(wrap_segments(parse_inline(choice), width, (f" [{number}] ", ACCENT)))
 
+    # まだ答えていないaskでは、答えを決めるのに要る背景を問い・選択肢のすぐ下に置く。
+    # 答えた後は、何と答えたか・どう処理したかのほうを先に見せ、背景は最後に回す
+    background_first = ask.get("status") == "open"
+    if ask.get("context") and background_first:
+        _section(out, "背景", width)
+        out.extend(render_markdown(ask["context"], width))
+
     if ask.get("answer_body"):
         _section(out, f"回答 {local_time(ask.get('answered_at'))}", width)
         out.extend(render_markdown(ask["answer_body"], width))
@@ -371,7 +488,7 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
             line = f"{record.get('type')} {record.get('title')}  {local_time(record.get('created_at'))}"
             out.extend(wrap_segments([(line, NORMAL)], width, ("• ", ACCENT), ("  ", NORMAL)))
 
-    if ask.get("context"):
+    if ask.get("context") and not background_first:
         _section(out, "背景", width)
         out.extend(render_markdown(ask["context"], width))
     return out
