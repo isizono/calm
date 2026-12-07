@@ -182,3 +182,28 @@ class TestRemoteInstructions:
 
         assert remote.instructions
         assert remote.instructions == internal_mcp.instructions == build_instructions()
+
+
+def test_start_staleness_watchdog_watches_project_root(monkeypatch):
+    """リモートも陳腐化検知を回し、起動元のプロジェクトルートを見張る"""
+    from pathlib import Path
+
+    import src.infra.staleness_watchdog as wd_mod
+    import src.remote as remote_mod
+
+    created = {}
+
+    class FakeWatchdog:
+        def __init__(self, project_root, shutdown_callback=None, **_kwargs):
+            created["root"] = project_root
+            created["callback"] = shutdown_callback
+
+        def start(self):
+            created["started"] = True
+
+    monkeypatch.setattr(wd_mod, "StalenessWatchdog", FakeWatchdog)
+    remote_mod._start_staleness_watchdog()
+
+    assert created["started"] is True
+    assert created["root"] == Path(remote_mod.__file__).resolve().parent.parent
+    assert callable(created["callback"])

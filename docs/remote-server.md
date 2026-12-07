@@ -60,6 +60,15 @@ uv run python -m src.remote
 cloudflared tunnel run cc-memory
 ```
 
+### 新しい版への追従
+
+リモートサーバーは手元のHTTPサーバーと同じ陳腐化検知（`src/infra/staleness_watchdog.py`）を回し、次のどちらかを検知すると、処理中の呼び出しが捌けてから自分で止まる。確認間隔は `CALM_STALENESS_CHECK_INTERVAL_SEC`（既定1時間、0で無効）。
+
+- 起動元のディレクトリのファイル内容が変わった（gitチェックアウトを `git pull` した等）
+- プラグインのインストール先（`~/.claude/plugins/installed_plugins.json` の `installPath`）から動いていて、プラグイン更新でそれが別の版へ付け替わった
+
+止まったあとの起こし直しは常駐管理に任せる。launchd等で常駐させるときは、落ちたら起こし直す設定（launchdなら `KeepAlive`）にし、起動スクリプトが毎回 `installPath` を読み直して `uv sync --frozen` してから起動するようにしておく。起動スクリプトが特定のディレクトリ（固定したworktree等）を指していると、その場所の内容が変わらない限り新しい版には切り替わらない。
+
 ### 6. claude.aiから接続
 
 claude.ai → Settings → Integrations → Add Integration からリモートサーバーのURLを追加する。
