@@ -285,5 +285,19 @@ def test_sweep_flags_are_defined_by_sync_memory():
     # 起こすときに渡すフラグは、sync-memory skillがそれぞれ節を持って定義しているものだけにする
     skill = (Path(__file__).resolve().parents[2] / "skills" / "sync-memory" / "SKILL.md").read_text()
     defined = set(re.findall(r"^#+ .*`(--[a-z-]+)`", skill, re.MULTILINE))
-    used = set(re.findall(r"--[a-z-]+", hook._SWEEP_TEMPLATE))
+    used = set(re.findall(r"--[a-z-]+", hook._SWEEP_FLAGS + " " + hook.RECORDER_FLAG))
     assert used and used <= defined
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_recorder_flag_follows_attachment(tmp_path, monkeypatch, attached):
+    # 記録役が付いているセッションだけ、記録役との分担を指示するフラグを足す
+    asked = []
+    monkeypatch.setattr(hook, "is_recorder_attached", lambda sid: asked.append(sid) or attached)
+    path = _write_transcript(tmp_path, [_user("PRを見て", "u1"), _assistant()])
+    sleep, now = _clock()
+    code, err = _run_stop(path, sleep=sleep, now=now)
+    assert code == 2
+    assert (hook.RECORDER_FLAG in err) is attached
+    assert hook._SWEEP_FLAGS in err
+    assert asked == [SESSION]
