@@ -53,8 +53,11 @@ _FIX_HINTS = {
 }
 
 
-def _reject(code: str, message: str) -> dict:
-    return {"ok": False, "error": {"code": code, "message": message, "fix": _FIX_HINTS.get(code, "引数を見直す")}}
+def _reject(code: str, message: str, fix: str | None = None) -> dict:
+    return {
+        "ok": False,
+        "error": {"code": code, "message": message, "fix": fix or _FIX_HINTS.get(code, "引数を見直す")},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -187,16 +190,25 @@ def _inside_git_worktree(p: Path) -> bool:
     return any((parent / ".git").exists() for parent in [p, *p.parents])
 
 
-def _retire_file(name: str, source: Path) -> Path:
-    """元のファイルを退避先へ移し、移した先を返す。退避先が既にあれば拒否する。
+def _retire_refusal(name: str, source: Path) -> str | None:
+    """何も動かす前に分かる、退避しない理由。退避してよければ None。
 
     git の作業ツリーの中にあるファイルは移さない（リポジトリから消すことになる）。
     """
     if _inside_git_worktree(source):
-        raise PermissionError(f"{source} は git の作業ツリーの中にあるので移しません（リポジトリ側で消してください）")
+        return f"{source} は git の作業ツリーの中にあるので移しません（リポジトリ側で消してください）"
     dest = _archive_root() / name / source.name
     if dest.exists():
-        raise FileExistsError(f"退避先 {dest} が既にあります")
+        return f"退避先 {dest} が既にあります"
+    return None
+
+
+def _retire_file(name: str, source: Path) -> Path:
+    """元のファイルを退避先へ移し、移した先を返す。_retire_refusal が理由を返すときは移さない。"""
+    refusal = _retire_refusal(name, source)
+    if refusal:
+        raise PermissionError(refusal)
+    dest = _archive_root() / name / source.name
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(source), str(dest))
     return dest
@@ -339,6 +351,8 @@ def _insert_card(
         conn.commit()
     except sqlite3.IntegrityError as e:
         conn.rollback()
+        if "skill_cards.source_path" in str(e):
+            return _reject("DUPLICATE", f"{source_path} は既に別のカードとして取り込まれています")
         return _reject("DUPLICATE" if "UNIQUE" in str(e) else "DATABASE_ERROR", str(e))
     except sqlite3.Error as e:
         conn.rollback()
@@ -438,7 +452,7 @@ def _import_file(name, path, title, summary, triggers, tags, retire_file) -> dic
     result["warning"] = (
         "カードは作ったが、元のファイルは退避できず元の場所に残っている（"
         + retired["error"]["message"]
-        + "）。原因を直してから archive するか、ファイルを手で片付ける"
+        + "）。退避先が埋まっているならそれを片付けてから archive する。git の作業ツリーの中ならファイルはリポジトリ側で片付ける"
     )
     return result
 
@@ -505,16 +519,29 @@ def _update(name, title, summary, body, kind, triggers, tags) -> dict:
 
     conn = get_connection()
     try:
-        row = conn.execute("SELECT id, material_id FROM skill_cards WHERE name = ?", (name,)).fetchone()
+        row = conn.execute(
+            "SELECT c.id, c.material_id, m.retracted_at FROM skill_cards c "
+            "JOIN materials m ON m.id = c.material_id WHERE c.name = ?",
+            (name,),
+        ).fetchone()
     finally:
         conn.close()
     if row is None:
         return _reject("NOT_FOUND", f"カード {name!r} はありません")
+    if row["retracted_at"] is not None:
+        return _reject(
+            "CONFLICT",
+            f"カード {name!r} の本文（資材）は取り消されているので更新できない",
+            fix="archive して別の name で作り直す（ファイル由来なら同じファイルからは取り込み直せない）",
+        )
 
-    if title is not None or body is not None or tags is not None:
+    material_changed = title is not None or body is not None or tags is not None
+    if material_changed:
         updated = update_material(row["material_id"], content=body, title=title, tags=tags)
         if "error" in updated:
             return _reject("VALIDATION_ERROR", updated["error"]["message"])
+    if not (summary is not None or kind is not None or parsed_triggers is not None):
+        return _get_one(name)
 
     sets, params = [], []
     if summary is not None:
@@ -535,6 +562,13 @@ def _update(name, title, summary, body, kind, triggers, tags) -> dict:
         conn.commit()
     except sqlite3.Error as e:
         conn.rollback()
+        if material_changed:
+            # 資材（本文・題・タグ）は先に書けている。同じ引数でもう一度 update すれば揃う
+            return _reject(
+                "DATABASE_ERROR",
+                f"{e}。本文・題・タグは更新済みだが、summary・kind・triggers は古いまま。"
+                "同じ引数でもう一度 update すれば揃う",
+            )
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()
@@ -556,11 +590,22 @@ def _archive(name: str, reason: str | None) -> dict:
     if row["status"] == "archived":
         return _reject("CONFLICT", f"カード {name!r} は既にアーカイブ済みです")
 
-    # ファイル由来で、元のファイルがまだ読み込まれる場所にあるなら一緒に退避する
+    # ファイル由来で、元のファイルがまだ読み込まれる場所にあるなら一緒に退避する。
+    # 動かす前から退避しないと分かる（git の作業ツリーの中・退避先が埋まっている）ときは、
+    # ファイルに触らずカードのアーカイブだけやり遂げて警告を添える。動かしている途中の失敗は
+    # カードを active のまま FILE_ERROR で返す（ファイルがどこにあるか分からなくなるため）
+    warning = None
     if row["source_path"] and not row["archived_path"]:
         source = Path(row["source_path"])
         if source.exists():
-            return _retire_and_record(name, source, archive=True, reason=reason)
+            refusal = _retire_refusal(name, source)
+            if refusal is None:
+                return _retire_and_record(name, source, archive=True, reason=reason)
+            warning = (
+                f"カードはアーカイブしたが、元のファイルは移さず元の場所に残していて、Claude Code はまだ読み込む（{refusal}）。"
+                "読ませたくないならファイルを手で片付ける。このカードが元の場所を持ち続けるので、"
+                "同じファイルは別のカードとして取り込み直せない（戻すなら restore）"
+            )
 
     conn = get_connection()
     try:
@@ -575,7 +620,10 @@ def _archive(name: str, reason: str | None) -> dict:
         return _reject("DATABASE_ERROR", str(e))
     finally:
         conn.close()
-    return _get_one(name)
+    result = _get_one(name)
+    if warning and result.get("ok"):
+        result["warning"] = warning
+    return result
 
 
 def _restore(name: str, restore_file: bool) -> dict:

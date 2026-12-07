@@ -744,11 +744,11 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 補足:
 - `triggers_json`は`{"keywords": [...], "exclude": [...], "repos": [...], "paths": [...]}`。`keywords`は1つ以上必須（常時配達のカードを作らせない）。検証と照合スコアは`src/services/skill_card_rules.py`
 - `status='archived'`は配達しない（`archived_at`の有無とCHECKで対応させる）。`restore`で戻る
-- ファイル由来（`origin='file'`）のカードは`source_path`に元の場所を持つ。アーカイブ（または取り込み時の`retire_file`）で元のファイルをDBのあるディレクトリの下の`archived-files/<name>/`へ移し、`archived_path`に移した先を持つ
+- ファイル由来（`origin='file'`）のカードは`source_path`に元の場所を持つ。アーカイブ（または取り込み時の`retire_file`）で元のファイルをDBのあるディレクトリの下の`archived-files/<name>/`へ移し、`archived_path`に移した先を持つ。gitの作業ツリーの中などで移せないときは、ファイルを元の場所に残したままカードだけアーカイブする。`source_path`はNULLでない行どうしで一意（同じファイルから2枚のカードを作らない）
 - `delivered_count`は見出しだけ届けた回数、`inlined_count`は本文ごと届けた回数、`opened_count`は`get_skill_cards(name=...)`で開いた回数。照合スコアの「使われ方の重み」は`delivered_count`と`opened_count`だけで決める
 - `skill_card_deliveries`（配達の記録）と`skill_card_sessions`（セッションごとの発話の通し番号）が、同じセッションでの再配達間隔の判定に使われる。30日より古い行はhookが消す
 
-関連 migration: 0099_add_skill_cards
+関連 migration: 0099_add_skill_cards, 0100_skill_cards_unique_source_path
 
 カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
 

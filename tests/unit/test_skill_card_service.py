@@ -3,6 +3,7 @@
 ファイルの取り込み・退避は tmp_path の下に .claude/skills・.claude/rules を作って試す。
 退避先（DBのあるディレクトリの下）は temp_db の一時ディレクトリに入る。
 """
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,33 @@ def _material_tags(material_id: int) -> set[str]:
             (material_id,),
         ).fetchall()
         return {f"{r['namespace']}:{r['name']}" if r["namespace"] else r["name"] for r in rows}
+    finally:
+        conn.close()
+
+
+class _FailingCardWrites:
+    """skill_cards への UPDATE だけを失敗させる接続の包み。"""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.lstrip().startswith("UPDATE skill_cards"):
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _fail_card_updates(monkeypatch) -> None:
+    monkeypatch.setattr(svc, "get_connection", lambda: _FailingCardWrites(get_connection()))
+
+
+def _count_materials() -> int:
+    conn = get_connection()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM materials").fetchone()[0]
     finally:
         conn.close()
 
@@ -173,6 +201,37 @@ class TestUpdate:
     def test_unknown_card(self, temp_db):
         result = svc.write_skill_card(name="nope", action="update", summary="x")
         assert result["error"]["code"] == "NOT_FOUND"
+
+    def test_kind_and_triggers_update(self, temp_db):
+        _create()
+        card = svc.write_skill_card(
+            name="deploy-steps", action="update", kind="rule", triggers={"keywords": ["リリース"], "exclude": ["雑談"]}
+        )["card"]
+        assert card["kind"] == "rule"
+        assert card["triggers"] == {"keywords": ["リリース"], "exclude": ["雑談"]}
+
+    def test_card_with_retracted_body_is_conflict(self, temp_db):
+        _create()
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE materials SET retracted_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (_card_row("deploy-steps")["material_id"],),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = svc.write_skill_card(name="deploy-steps", action="update", summary="x")
+        assert result["error"]["code"] == "CONFLICT"
+        assert "別の name" in result["error"]["fix"]
+
+    def test_card_write_failure_after_body_update_says_how_to_recover(self, temp_db, monkeypatch):
+        _create()
+        _fail_card_updates(monkeypatch)
+        result = svc.write_skill_card(name="deploy-steps", action="update", body="新しい本文", summary="新しい説明")
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert "もう一度 update" in result["error"]["message"]
+        assert _card_row("deploy-steps")["content"] == "新しい本文"
 
 
 class TestArchiveRestore:
@@ -312,7 +371,7 @@ class TestImportEdgeCases:
         assert result["card"]["archived_path"] is None
         assert (lone_skill / "SKILL.md").exists()
 
-    def test_file_inside_git_worktree_is_not_moved(self, temp_db, tmp_path):
+    def test_archive_inside_git_worktree_keeps_file_and_archives_card(self, temp_db, tmp_path):
         repo = tmp_path / "repo"
         rule = repo / ".claude" / "rules" / "team.md"
         rule.parent.mkdir(parents=True)
@@ -320,10 +379,12 @@ class TestImportEdgeCases:
         rule.write_text("ルール\n", encoding="utf-8")
         assert _import("team", rule, summary="チームの作業")["ok"]
         result = svc.write_skill_card(name="team", action="archive")
-        assert result["error"]["code"] == "FILE_ERROR"
-        assert "git" in result["error"]["message"]
+        # ファイルは動かさず、カードのアーカイブはやり遂げて警告を返す
+        assert result["ok"]
+        assert result["card"]["status"] == "archived"
+        assert result["card"]["archived_path"] is None
+        assert "git" in result["warning"]
         assert rule.exists()
-        assert svc.get_skill_cards(name="team")["cards"][0]["status"] == "active"
 
     def test_archive_when_source_already_gone_only_changes_status(self, temp_db, lone_skill):
         _import("lone", lone_skill)
@@ -332,6 +393,47 @@ class TestImportEdgeCases:
         card = svc.write_skill_card(name="lone", action="archive")["card"]
         assert card["status"] == "archived"
         assert card["archived_path"] is None
+
+    def test_db_failure_during_archive_puts_file_back(self, temp_db, lone_skill):
+        _import("lone", lone_skill)
+        with pytest.MonkeyPatch.context() as mp:
+            _fail_card_updates(mp)
+            result = svc.write_skill_card(name="lone", action="archive")
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert (lone_skill / "SKILL.md").exists()
+        assert svc.get_skill_cards(name="lone")["cards"][0]["status"] == "active"
+
+    def test_db_failure_during_restore_file_moves_file_back_to_archive(self, temp_db, lone_skill):
+        _import("lone", lone_skill)
+        archived = Path(svc.write_skill_card(name="lone", action="archive")["card"]["archived_path"])
+        with pytest.MonkeyPatch.context() as mp:
+            _fail_card_updates(mp)
+            result = svc.write_skill_card(name="lone", action="restore", restore_file=True)
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert not lone_skill.exists()
+        assert archived.exists()
+
+    def test_same_source_path_cannot_back_two_cards(self, temp_db, lone_skill):
+        # 取り込み前の確認をすり抜けた同時呼び出しでも、2枚目は一意制約で DUPLICATE になり資材も残らない
+        assert _import("lone", lone_skill)["ok"]
+        before = _count_materials()
+        result = svc._insert_card(
+            name="lone-2", title="二枚目", summary="同じファイル", body="本文", kind="skill",
+            triggers={"keywords": ["移行"]}, tags=["domain:calm"], origin="file", source_path=str(lone_skill),
+        )
+        assert result["error"]["code"] == "DUPLICATE"
+        assert _count_materials() == before
+
+    def test_archive_mid_move_failure_keeps_card_active(self, temp_db, lone_skill, monkeypatch):
+        _import("lone", lone_skill)
+
+        def broken_move(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(svc.shutil, "move", broken_move)
+        result = svc.write_skill_card(name="lone", action="archive")
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert svc.get_skill_cards(name="lone")["cards"][0]["status"] == "active"
 
     def test_query_treats_percent_literally(self, temp_db):
         _create("plain", summary="普通の説明")

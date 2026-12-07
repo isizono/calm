@@ -37,9 +37,9 @@ def isolated_git(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    rules._origin_repo.cache_clear()
+    rules.origin_repo.cache_clear()
     yield
-    rules._origin_repo.cache_clear()
+    rules.origin_repo.cache_clear()
 
 
 @pytest.fixture

@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0099）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0100）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1723,6 +1723,7 @@ CREATE TABLE skill_card_sessions (
 | updated_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
 
 インデックス:
+- `idx_skill_cards_source_path` UNIQUE ON `skill_cards`(source_path)
 - `idx_skill_cards_status` ON `skill_cards`(status)
 
 <details><summary>CREATE文（生成元migration）</summary>

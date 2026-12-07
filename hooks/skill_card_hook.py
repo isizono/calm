@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -70,13 +71,16 @@ def _current_prompt_seq(conn: sqlite3.Connection, session_id: str) -> int:
     return (row["prompt_seq"] if row else 0) + 1
 
 
-def _bump_prompt_seq(conn: sqlite3.Connection, session_id: str, prompt_seq: int) -> None:
-    conn.execute(
-        """INSERT INTO skill_card_sessions (session_id, prompt_seq) VALUES (?, ?)
+def _bump_prompt_seq(conn: sqlite3.Connection, session_id: str) -> int:
+    """通し番号をSQL側で1つ進め、進めた後の番号を返す（同じセッションの発話が並んでも重ならない）。"""
+    row = conn.execute(
+        """INSERT INTO skill_card_sessions (session_id, prompt_seq) VALUES (?, 1)
            ON CONFLICT (session_id) DO UPDATE SET
-               prompt_seq = excluded.prompt_seq, updated_at = CURRENT_TIMESTAMP""",
-        (session_id, prompt_seq),
-    )
+               prompt_seq = prompt_seq + 1, updated_at = CURRENT_TIMESTAMP
+           RETURNING prompt_seq""",
+        (session_id,),
+    ).fetchone()
+    return int(row["prompt_seq"])
 
 
 def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int) -> set[int]:
@@ -91,9 +95,26 @@ def _blocked_card_ids(conn: sqlite3.Connection, session_id: str, prompt_seq: int
     }
 
 
+# タグとして読まれうる「完全なタグ」の始まりを潰す。対象は次のどちらか:
+# - 包みに使っている system-reminder（名前1語でも、閉じ・開きとも）
+# - 名前に - _ : のどれかを含み、> まで書き切ったタグ（system-reminder・task-notification・
+#   function_calls・名前空間付きのタグなど、ハーネスや道具が使う形）。属性は name="..." の形だけ数える
+# 比較（`x<max_len and y>0`）や、名前に区切りの無い `<branch>`・`List<String>` は崩さない。
+# 名前に区切りがある書きかけのプレースホルダ（`<my_var>`）は潰れる（安全側に倒す）
+_TAG_START = re.compile(
+    r"<(?=/?system-reminder\b)"
+    r"|<(?=/?[A-Za-z][\w.]*[-_:][\w.:-]*(?:\s+[\w:-]+=\"[^\"]*\")*\s*/?>)",
+    re.IGNORECASE,
+)
+
+
 def _escape(text: str) -> str:
-    # 本文に包みの閉じタグがあっても、届ける文の外へはみ出させない
-    return text.replace("</system-reminder>", "<\\/system-reminder>")
+    """配達文の中で、カードの文字列がタグとして働かないよう、その始まりの < を &lt; にする。
+
+    本文は外部ファイルから取り込めるので、包みの閉じタグに限らず開きタグも潰す。
+    get_skill_cards で開いた本文には掛けない（配達文だけ）。
+    """
+    return _TAG_START.sub("&lt;", text)
 
 
 def _render(card: sqlite3.Row, inline: bool) -> str:
@@ -192,11 +213,12 @@ def handle(harness, event: dict) -> None:
         if conn.execute("SELECT 1 FROM skill_cards WHERE status = 'active' LIMIT 1").fetchone() is None:
             harness.emit_empty()
             return
-        # 照合（repos の判定で git を呼ぶことがある）は読むだけで済ませ、書き込みは最後に短く行う
+        # 照合（repos の判定で git を呼ぶことがある）は読むだけで済ませ、書き込みは最後に短く行う。
+        # 照合に使う番号は見込みで、記録には書き込み時に確定した番号を使う
         prompt_seq = _current_prompt_seq(conn, session_id)
         cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
         shown = select_cards(conn, prompt, cwd=cwd, blocked=_blocked_card_ids(conn, session_id, prompt_seq))
-        _bump_prompt_seq(conn, session_id, prompt_seq)
+        prompt_seq = _bump_prompt_seq(conn, session_id)
         _record(conn, session_id, prompt_seq, shown)
         if prompt_seq % 50 == 1:
             _prune(conn)
