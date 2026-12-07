@@ -70,6 +70,8 @@ DESCRIPTION_MAX_LEN = 1200
 CHOICES_MAX = 3
 CHOICE_MAX_LEN = 100
 GIT_TIMEOUT_SECONDS = 2
+# git_location 全体でかける時間の上限。待ち始めを遅らせすぎないよう、呼び出しごとの上限とは別に持つ
+GIT_TOTAL_BUDGET_SECONDS = 3
 # 質問の頭に付ける作業名・場所それぞれの上限（依頼の本文が質問から押し出されないように）
 HEAD_PART_MAX_LEN = 80
 
@@ -107,7 +109,8 @@ _CHOICE_RE = re.compile(
 )
 _RECOMMEND_RE = re.compile(r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:おすすめ|推奨)")
 # 選択肢の行から見出しだけを残すための区切り（`A: 待つ — 良い点…` の ` — ` 以降を落とす）
-_CHOICE_DETAIL_RE = re.compile(r"\s*(?:—|–|--)\s*|（良い点|\(良い点|[、,]\s*良い点")
+# `--` は前後に空白がある時だけ区切りとみなす（`git push --force-with-lease` のようなオプションを切らない）
+_CHOICE_DETAIL_RE = re.compile(r"\s*(?:—|–)\s*|\s+--\s+|（良い点|\(良い点|[、,]\s*良い点")
 # remoteのURLから owner/name を取る。https://user:token@host/... の認証情報は先に落とす
 _URL_USERINFO_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", re.I)
 _REMOTE_REPO_RE = re.compile(
@@ -222,11 +225,16 @@ def extract_choices(request: str) -> list[str] | None:
     return choices if len(choices) >= 2 else None
 
 
-def _git(cwd: str, *args: str) -> str | None:
+def _git(cwd: str, *args: str, deadline: float | None = None) -> str | None:
+    timeout: float = GIT_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
     try:
         out = subprocess.run(
             ["git", "-C", cwd, *args],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS, check=False,
+            capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -235,25 +243,26 @@ def _git(cwd: str, *args: str) -> str | None:
     return out.stdout.strip() or None
 
 
+def repo_name_from_remote(url: str) -> str | None:
+    """remoteのURLからowner/nameを取る。URLに入った認証情報は読まずに捨てる。"""
+    m = _REMOTE_REPO_RE.match(_URL_USERINFO_RE.sub(r"\1", url))
+    return m.group(1) if m else None
+
+
 def git_location(cwd: str | None) -> tuple[str | None, str | None]:
     """作業場所のリポジトリ名（owner/name。remoteが無ければ最上位のディレクトリ名）とブランチ。"""
     if not cwd or not Path(cwd).is_dir():
         return None, None
-    top = _git(cwd, "rev-parse", "--show-toplevel")
+    deadline = time.monotonic() + GIT_TOTAL_BUDGET_SECONDS
+    top = _git(cwd, "rev-parse", "--show-toplevel", deadline=deadline)
     if top is None:
         return None, None
-    repo = None
-    url = _git(cwd, "config", "--get", "remote.origin.url")
-    if url:
-        m = _REMOTE_REPO_RE.match(_URL_USERINFO_RE.sub(r"\1", url))
-        if m:
-            repo = m.group(1)
-    if repo is None:
-        repo = Path(top).name or None
+    url = _git(cwd, "config", "--get", "remote.origin.url", deadline=deadline)
+    repo = (repo_name_from_remote(url) if url else None) or Path(top).name or None
     # symbolic-refはコミットの無いブランチでも名前を返す。外れていれば（detached）コミットを書く
-    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD", deadline=deadline)
     if branch is None:
-        sha = _git(cwd, "rev-parse", "--short", "HEAD")
+        sha = _git(cwd, "rev-parse", "--short", "HEAD", deadline=deadline)
         branch = f"detached {sha}" if sha else None
     return repo, branch
 
@@ -410,8 +419,8 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
     choices = extract_choices(request)
 
     waited = "セッションが終わった" if session_ended else f"{pending.get('minutes', DEFAULT_MINUTES)}分返事が無かった"
-    cwd = pending.get("cwd") or "不明"
-    place = f"{location}（{str(cwd)[:HEAD_PART_MAX_LEN * 2]}）" if location else str(cwd)[:HEAD_PART_MAX_LEN * 2]
+    cwd = str(pending.get("cwd") or "不明")[: HEAD_PART_MAX_LEN * 2]
+    place = f"{location}（{cwd}）" if location else cwd
     if len(description) > DESCRIPTION_MAX_LEN:
         description = description[: DESCRIPTION_MAX_LEN - 1] + "…"
     head_context = (

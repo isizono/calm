@@ -4,6 +4,8 @@ main()のsleep/now引数を差し替えて時間経過を再現する。DBには
 """
 import io
 import json
+import re
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -134,9 +136,9 @@ class TestMain:
         sleep, now = _clock()
         code, err = _run_stop(path, sleep=sleep, now=now)
         assert code == 2
-        assert "sync-memory" in err and "--minimal --silent" in err and "30分" in err
-        # 人が戻ったときに会話の末尾へ報告が残らないよう、文章を書かずに止まらせる
-        assert "文章は一切書かずに止まってください" in err
+        assert "sync-memory" in err and "30分" in err
+        # 人が戻ったときに会話の末尾へ報告が残らないよう、無言の形で回させる
+        assert "--silent" in err
         # 30分を60秒刻みで進めるので、30回sleepしてから起こす
         assert len(sleep.calls) == 30
         assert HookState(SESSION).get_idle_sweep_fired() == "u1"
@@ -277,3 +279,11 @@ class TestMain:
     def test_missing_transcript_is_quiet(self, tmp_path):
         sleep, now = _clock()
         assert _run_stop(str(tmp_path / "nope.jsonl"), sleep=sleep, now=now) == (0, "")
+
+
+def test_sweep_flags_are_defined_by_sync_memory():
+    # 起こすときに渡すフラグは、sync-memory skillがそれぞれ節を持って定義しているものだけにする
+    skill = (Path(__file__).resolve().parents[2] / "skills" / "sync-memory" / "SKILL.md").read_text()
+    defined = set(re.findall(r"^#+ .*`(--[a-z-]+)`", skill, re.MULTILINE))
+    used = set(re.findall(r"--[a-z-]+", hook._SWEEP_TEMPLATE))
+    assert used and used <= defined

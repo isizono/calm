@@ -27,7 +27,7 @@ def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
     monkeypatch.delenv("CLAUDE_PID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
     # 時計を60秒刻みで進めるテストは15分を前提に組んであるので、待ち時間は15分に固定する
-    # （既定値はTestDefaultMinutesで確かめる）
+    # （既定値は台帳との一致をTestDefaultMinutesで確かめる）
     monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "15")
     original = HookState.BASE_DIR
     HookState.BASE_DIR = tmp_path / "state"
@@ -482,9 +482,13 @@ class TestYieldsToLastWindow:
 
 
 class TestDefaultMinutes:
-    def test_default_is_ten_minutes(self, monkeypatch):
+    def test_default_matches_the_registry(self, monkeypatch):
+        # 台帳（設定一覧・docsの表の元）とフックの既定値がずれていないこと
+        from src.config_registry import ENV_VARS
+
+        registered = next(v.default for v in ENV_VARS if v.name == "CALM_ABSENT_ASK_MINUTES")
         monkeypatch.delenv("CALM_ABSENT_ASK_MINUTES", raising=False)
-        assert hook.threshold_minutes() == 10
+        assert hook.threshold_minutes() == int(registered)
 
 
 class TestExtractChoices:
@@ -516,34 +520,26 @@ class TestExtractChoices:
         assert labels is not None and len(labels[0]) == 100 and labels[0].endswith("…")
 
 
-class TestGitLocation:
-    def _repo(self, tmp_path, remote: str | None):
-        import subprocess
-
-        repo = tmp_path / "work"
-        repo.mkdir()
-        run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
-        run("init", "-q", "-b", "feat/x")
-        if remote:
-            run("remote", "add", "origin", remote)
-        return repo
+class TestRepoNameFromRemote:
+    """実際のgitで場所を取る経路は tests/e2e/test_absent_ask_git_location.py で確かめる。"""
 
     @pytest.mark.parametrize(
-        "remote",
-        ["git@github.com:acme/infra.git", "https://github.com/acme/infra", "https://github.com/acme/infra.git/"],
+        "url",
+        [
+            "git@github.com:acme/infra.git",
+            "https://github.com/acme/infra",
+            "https://github.com/acme/infra.git/",
+            "ssh://git@github.com/acme/infra.git",
+        ],
     )
-    def test_repo_from_origin_and_branch(self, tmp_path, remote):
-        repo = self._repo(tmp_path, remote)
-        assert hook.git_location(str(repo / ".")) == ("acme/infra", "feat/x")
+    def test_owner_and_name(self, url):
+        assert hook.repo_name_from_remote(url) == "acme/infra"
 
-    def test_without_remote_uses_directory_name(self, tmp_path):
-        repo = self._repo(tmp_path, None)
-        assert hook.git_location(str(repo)) == ("work", "feat/x")
+    def test_credentials_in_url_are_dropped(self):
+        assert hook.repo_name_from_remote("https://user:ghp_SECRET@github.com/acme/infra.git") == "acme/infra"
 
-    def test_not_a_repository(self, tmp_path):
-        assert hook.git_location(str(tmp_path)) == (None, None)
-        assert hook.git_location("/no/such/dir") == (None, None)
-        assert hook.git_location(None) == (None, None)
+    def test_unrecognised_url(self):
+        assert hook.repo_name_from_remote("not a url") is None
 
 
 class TestAskBody:
@@ -597,18 +593,11 @@ class TestAskBody:
         assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
         assert "y" * 1000 in ask["context"] and "y" * 1300 not in ask["context"]
 
-    def test_stop_records_repo_and_branch(self, temp_db, tmp_path):
-        import subprocess
-
-        repo = tmp_path / "work"
-        repo.mkdir()
-        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "fix/y"], check=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:acme/infra.git"], check=True
-        )
+    def test_stop_records_repo_and_branch(self, temp_db, monkeypatch):
+        monkeypatch.setattr(hook, "git_location", lambda cwd: ("acme/infra", "fix/y"))
         _checked_in_activity()
         sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
-        _run_stop(_stop_payload(cwd=str(repo)), sleep=sleep, now=now)
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
         rows = _asks(temp_db)
         assert rows and rows[0][1].startswith("（設定を直す｜acme/infra・fix/y）")
 
@@ -641,20 +630,14 @@ class TestChoicesFalsePositives:
             "B: 揃えない",
         ]
 
+    def test_command_option_inside_label_is_kept(self):
+        assert hook.extract_choices("A: git push --force-with-lease する\nB: 新しいブランチで出し直す") == [
+            "A: git push --force-with-lease する",
+            "B: 新しいブランチで出し直す",
+        ]
 
-class TestRemoteUrlCredentials:
-    def test_token_in_url_is_not_used(self, tmp_path):
-        import subprocess
-
-        repo = tmp_path / "work"
-        repo.mkdir()
-        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "remote", "add", "origin", "https://user:ghp_SECRET@github.com/acme/infra.git"],
-            check=True,
-        )
-        repo_name, branch = hook.git_location(str(repo))
-        assert repo_name == "acme/infra" and branch == "main"
+    def test_spaced_double_hyphen_still_separates_the_detail(self):
+        assert hook.extract_choices("A: 残す -- 良い点: 戻せる\nB: 消す") == ["A: 残す", "B: 消す"]
 
 
 class TestCarryOverAndRace:
