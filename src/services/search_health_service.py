@@ -117,13 +117,48 @@ WHERE COALESCE(d.id, l.id, m.id, t.id, a.id) IS NOT NULL
 """
 
 
+def purge_retracted_from_search_index_with_conn(conn: sqlite3.Connection) -> int:
+    """取り下げ済みなのに search_index に残っている行を、vec_index の行ごと消し、消した数を返す。
+
+    retract が索引から物理削除するようになる前に取り下げた記録の残り。検索は取り下げを
+    索引から消えていることで除いているので、残った行は取り下げ済みの記録として検索結果に
+    出てしまう。FTS5 の行はここでは消さない（contentless FTS5 の削除には挿入時の値が要り、
+    古い行では合う保証が無い）ので、同じトランザクションで続けて
+    rebuild_search_index_fts_with_conn を呼んで全量で作り直す。commit は呼び出し側。
+    vec_index は sqlite-vec を読み込んだ接続でしか消せない。vec_index の表が無い DB では
+    search_index の行だけを消す。
+    """
+    ids: list[int] = []
+    for etype in sorted(TYPES_WITH_RETRACT):
+        table = TYPE_TO_TABLE[etype]
+        ids.extend(
+            r[0]
+            for r in conn.execute(
+                f"SELECT s.id FROM search_index s JOIN {table} e ON e.id = s.source_id "
+                "WHERE s.source_type = ? AND e.retracted_at IS NOT NULL",
+                (etype,),
+            )
+        )
+    if not ids:
+        return 0
+    has_vec = (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vec_index'").fetchone() is not None
+    )
+    for search_index_id in ids:
+        if has_vec:
+            conn.execute("DELETE FROM vec_index WHERE rowid = ?", (search_index_id,))
+        conn.execute("DELETE FROM search_index WHERE id = ?", (search_index_id,))
+    return len(ids)
+
+
 def rebuild_search_index_fts_with_conn(conn: sqlite3.Connection) -> int:
     """search_index_fts を全量で作り直し、入れ直した行数を返す。commit は呼び出し側。
 
     contentless FTS5 は 'rebuild' が使えないので 'delete-all' で全消去し、search_index の
     各行を元の表の現在値から入れ直す。search_index に対応行の無い孤立行や、rowid の衝突・
     削除値の食い違いで語が混ざった行もこれで消える。取り下げ済みなのに search_index に
-    残る行はここでは消さない（vec_index と一緒に消すため、その記録をもう一度 retract する）。
+    残る行はここでは消さない（vec_index と一緒に消すため、先に
+    purge_retracted_from_search_index_with_conn を呼ぶ）。
     保守スクリプト scripts/rebuild_search_index_fts.py から呼ぶ。
     """
     conn.execute("INSERT INTO search_index_fts(search_index_fts) VALUES('delete-all')")
@@ -193,7 +228,7 @@ _RETRACTED_INDEXED_REF_LIMIT = 3
 def list_retracted_indexed_refs(conn: sqlite3.Connection, limit: int = _RETRACTED_INDEXED_REF_LIMIT) -> list[str]:
     """取り下げ済みなのに search_index に残っている記録を「種別 id」の形で最大limit件返す。
 
-    もう一度 retract すれば索引から消えるので、その対象を案内するために使う。
+    健全性チェックの注意に、どの記録が残っているかを添えるために使う。
     """
     refs: list[str] = []
     try:
