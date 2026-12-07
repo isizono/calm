@@ -1,6 +1,6 @@
 """決定事項管理サービス"""
 import sqlite3
-from typing import cast
+from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import subject_service, wait_evidence_service
@@ -445,7 +445,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         else:
             related_decisions = []
 
-        response = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
