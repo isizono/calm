@@ -41,6 +41,14 @@
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/codex_run.sh\" hooks/feedback_hook.py"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/codex_run.sh\" hooks/skill_card_hook.py"
+          }
+        ]
       }
     ],
     "PreToolUse": [

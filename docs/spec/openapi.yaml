@@ -48,6 +48,8 @@ tags:
   description: 横断検索・タグ検索・ID取得
 - name: session
   description: 並行セッションの別名管理
+- name: skill_card
+  description: 手順カードの記録・取得・アーカイブ
 - name: subject
   description: 機械・repoなど対象と、その事実の登録・参照
 - name: tag
@@ -948,6 +950,9 @@ paths:
                 include_stats:
                   default: false
                   type: boolean
+                order:
+                  default: recent
+                  type: string
               type: object
       responses:
         '200':
@@ -1388,6 +1393,41 @@ paths:
                   default: 0
                   type: integer
                 include_stats:
+                  default: false
+                  type: boolean
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_skill_cards:
+    post:
+      tags:
+      - skill_card
+      summary: 'Choose: 手順カード（手順・ワークフロー・長めのルール）を探す・開くとき（get / open skill cards）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                name:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                query:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                include_archived:
                   default: false
                   type: boolean
               type: object
@@ -2724,6 +2764,103 @@ paths:
                 read_mark:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+              required:
+              - name
+              - action
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/write_skill_card:
+    post:
+      tags:
+      - skill_card
+      summary: 'Choose: 手順カードを作る・直す・アーカイブする・戻す・ファイルから取り込むとき（write a skill card）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                action:
+                  enum:
+                  - create
+                  - update
+                  - archive
+                  - restore
+                  - import_file
+                  type: string
+                title:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                summary:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                body:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                kind:
+                  anyOf:
+                  - enum:
+                    - skill
+                    - workflow
+                    - rule
+                    type: string
+                  - type: 'null'
+                  default: null
+                triggers:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: string
+                  - type: 'null'
+                  default: null
+                tags:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                origin:
+                  anyOf:
+                  - enum:
+                    - ai
+                    - human
+                    type: string
+                  - type: 'null'
+                  default: null
+                path:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                retire_file:
+                  default: false
+                  type: boolean
+                restore_file:
+                  default: false
+                  type: boolean
+                reason:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:

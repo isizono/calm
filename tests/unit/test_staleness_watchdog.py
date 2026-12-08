@@ -384,3 +384,155 @@ class TestDeferredShutdownRetries:
             assert len(calls) == 2  # 成功後はワンショット
         finally:
             wd.stop()
+
+
+def _plugin_cache(tmp_path, *versions):
+    """`.../plugins/cache/<marketplace>/<plugin>/<version>/` の配置を作る。"""
+    base = tmp_path / "plugins" / "cache" / "mkt" / "calm"
+    roots = []
+    for v in versions:
+        root = base / v
+        root.mkdir(parents=True)
+        (root / "a.py").write_text(v)
+        roots.append(root)
+    return roots
+
+
+def _point_install_path(tmp_path, monkeypatch, root):
+    import json
+
+    path = tmp_path / "installed_plugins.json"
+    path.write_text(json.dumps({
+        "plugins": {"calm@mkt": [{"scope": "user", "installPath": str(root)}]},
+    }))
+    monkeypatch.setenv("CALM_INSTALLED_PLUGINS_PATH", str(path))
+
+
+class TestInstallPathMoved:
+    def test_install_path_switch_triggers_shutdown(self, tmp_path, monkeypatch):
+        """有効な版から動いていて、プラグイン更新でinstallPathが別の版へ付け替わったら止まる"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+        )
+        wd.start()
+        try:
+            _point_install_path(tmp_path, monkeypatch, new)
+            assert shutdown_called.wait(timeout=3) is True
+        finally:
+            wd.stop()
+
+    def test_old_version_dir_removed_still_triggers_shutdown(self, tmp_path, monkeypatch):
+        """付け替えと同時に旧版のディレクトリが消されても、止まらずに残り続けない"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+        )
+        wd.start()
+        try:
+            _point_install_path(tmp_path, monkeypatch, new)
+            shutil.rmtree(old)
+            assert shutdown_called.wait(timeout=3) is True
+        finally:
+            wd.stop()
+
+    def test_not_tracked_when_started_from_other_than_install_path(self, tmp_path, monkeypatch):
+        """起動時に有効な版でなかった（固定したworktree等）なら、付け替えでは止まらない"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, new)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+        )
+        wd.start()
+        try:
+            assert shutdown_called.wait(timeout=1) is False
+        finally:
+            wd.stop()
+
+    def test_checkout_outside_plugin_cache_is_not_tracked(self, tmp_path, monkeypatch):
+        """プラグインキャッシュの配置でないディレクトリは、installPathを見ない"""
+        (tmp_path / "a.py").write_text("x")
+        other, = _plugin_cache(tmp_path, "v9")
+        _point_install_path(tmp_path, monkeypatch, other)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            tmp_path, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+        )
+        wd.start()
+        try:
+            assert shutdown_called.wait(timeout=1) is False
+        finally:
+            wd.stop()
+
+    def test_unreadable_or_missing_target_does_not_trigger(self, tmp_path, monkeypatch):
+        """installed_plugins.jsonが壊れた・付け替え先がまだ無いときは止まらない"""
+        old, = _plugin_cache(tmp_path, "v1")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+        )
+        wd.start()
+        try:
+            _point_install_path(tmp_path, monkeypatch, old.parent / "v2-not-yet-extracted")
+            assert shutdown_called.wait(timeout=0.6) is False
+            (tmp_path / "installed_plugins.json").write_text("{broken")
+            assert shutdown_called.wait(timeout=0.6) is False
+        finally:
+            wd.stop()
+
+    def test_transient_switch_reverted_within_debounce_does_not_trigger(self, tmp_path, monkeypatch):
+        """debounce中に元の版へ戻ったら止まらない"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        calls = []
+        wd = StalenessWatchdog(old, check_interval_sec=3600, debounce_sec=0, shutdown_callback=lambda: calls.append(1))
+        wd.start()
+        try:
+            states = iter([new, old])
+            import src.infra.staleness_watchdog as mod
+
+            monkeypatch.setattr(mod, "resolve_installed_plugin_root", lambda _root: next(states))
+            wd._check_once()
+            assert calls == []
+        finally:
+            wd.stop()
+
+
+class TestRequireSyncedInstall:
+    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch):
+        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.1, debounce_sec=0.1,
+            shutdown_callback=shutdown_called.set,
+            require_synced_install=True,
+        )
+        wd.start()
+        try:
+            _point_install_path(tmp_path, monkeypatch, new)
+            assert shutdown_called.wait(timeout=0.6) is False
+            (new / ".venv" / "bin").mkdir(parents=True)
+            (new / ".venv" / "bin" / "python").write_text("")
+            assert shutdown_called.wait(timeout=3) is True
+        finally:
+            wd.stop()
