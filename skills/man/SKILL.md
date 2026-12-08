@@ -286,7 +286,7 @@ CALMには「壊れてもエラーにならず、静かに機能が縮退する�
 キーワード検索の索引（search_index_fts）が記録と食い違うと、取り下げた記録の語で別の記録が当たる・当たるはずの記録が当たらない、といった形で静かに検索がずれる。
 
 - **気づき方**: SessionStartの「検索品質の劣化を検知」の行に「全文索引の不整合」が出る（同時に`get_signals(kind="machine_error")`にも残る）。索引の照合はスナップショットと同じ間隔（既定12時間）で1回なので、壊れてから注意が出るまで最大その間隔かかる。一度出たら、直るまで毎回照合する
-- **直し方**: 「取り下げ済みで残る行」は、行に出ている記録をもう一度`retract`すると消える。「対応行の無い行」はツールからは直せないので、次のコマンドで索引を全量で作り直す（作り直す前に`manual`のスナップショットを取る。サーバーは止めなくてよい）
+- **直し方**: どちらの種類も、次のコマンドで消える。取り下げ済みで残る行をベクトル索引ごと消してから、キーワード索引を全量で作り直す（作り直す前に`manual`のスナップショットを取る。サーバーは止めなくてよい）。取り下げ済みで残る行が少しなら、行に出ている記録をもう一度`retract`しても消える
   ```
   uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/rebuild_search_index_fts.py"
   ```
@@ -316,6 +316,8 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
+| `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。セッション開始時の一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（`get_config`の`ask_presentation`）の両方が読むため、`~/.claude/settings.json`の`env`と、サーバーを別に起動しているならその環境の両方に置く |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |

@@ -203,7 +203,7 @@ def _normalize_repo_url(url: str) -> str | None:
 
 
 @functools.lru_cache(maxsize=32)
-def _origin_repo(location: str) -> str | None:
+def origin_repo(location: str) -> str | None:
     """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。
 
     Noneも含めてキャッシュする。hookのような短命プロセスが前提で、長寿命プロセスから呼ぶとorigin設定後も古いNoneを返し続ける。
@@ -250,7 +250,7 @@ def _resolve_field_text(
             return cwd
         # 空文字列の `git -C` はhookプロセス自身のcwdを見るので、場所が無ければ呼ばない
         location = _command_location(tool_input, cwd)
-        return _origin_repo(location) if location else None
+        return origin_repo(location) if location else None
     return _resolve_dot_path(tool_input, field)
 
 

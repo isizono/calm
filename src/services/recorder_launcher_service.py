@@ -66,8 +66,8 @@ MCP_TOOL_PREFIX = "mcp__calm__"
 _ALLOWED_GET_TOOLS = (
     "get_activities", "get_asks", "get_by_ids", "get_config", "get_decisions",
     "get_feedback_entries", "get_goal", "get_habits", "get_logs", "get_map",
-    "get_material", "get_overview", "get_sessions", "get_signals", "get_subject",
-    "get_timeline", "get_topics",
+    "get_material", "get_overview", "get_sessions", "get_signals", "get_skill_cards",
+    "get_subject", "get_timeline", "get_topics",
 )
 
 INITIAL_PROMPT = "起動確認。片が届くまで何もせず `READY` とだけ返してターンを終えよ"
