@@ -32,6 +32,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     # --- user ---
     EnvVar("CALM_DB_PATH", "~/.claude/.claude-code-memory/discussion.db", "データベースファイルのパス", "user"),
     EnvVar("CALM_ABSENT_ASK_MINUTES", "10", "応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効", "user"),
+    EnvVar("CALM_ASK_RECEIVER", "auto", "人に回すaskを誰が人に見せるか。auto=オーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。orchestrator=オーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。inbox=受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（get_configのask_presentation）の両方が読む", "user"),
+    EnvVar("CALM_ASK_SHOW_LIMIT", "3", "オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから）。残りは件数だけ。askボードは全件を並べる。0〜10", "user"),
     EnvVar("CALM_HEARTBEAT_TIMEOUT", "20", "ホットアクティビティ判定の閾値（分）", "user"),
     EnvVar("CALM_GOAL_RECHECK_HOURS", "6", "goalの担い手がhuman/externalのopen条件を「要確認」とみなすまでの時間（時間）", "user"),
     EnvVar("CALM_IDLE_SWEEP_MINUTES", "30", "人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効", "user"),
@@ -115,6 +117,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_CLAUDE_SESSIONS_DIR", None, "Claude Codeのセッションディレクトリの場所", "internal"),
     EnvVar("CALM_ASK_NOTIFY_DIR", None, "ask通知ファイルの置き場", "internal"),
     EnvVar("CALM_ASK_BOARD_URL", None, "askボード（python -m src.ask_board）がつなぐサーバーのURL。未設定なら手元の既定ポート。手元以外を指すとサーバーを起こさない", "internal"),
+    EnvVar("CALM_WORK_BOARD_URL", None, "作業ボード（python -m src.work_board）がつなぐサーバーのURL。未設定なら手元の既定ポート。手元以外を指すとサーバーを起こさない", "internal"),
     EnvVar("CALM_HARNESS", None, "codexを指定するとCodexハーネス向けの入出力になる", "internal"),
     EnvVar("CALM_URL", None, "指定すると、launcherがローカルではなくこのリモートサーバーへ接続する。hookはローカルのDBを読み書きしなくなる（起動時の作業一覧・生存印・feedback・askの見張りが止まる）。hookから見えるよう、MCPサーバー個別のenvではなくClaude Codeを起動するシェルの環境に置く", "internal"),
     EnvVar("CALM_REMOTE_PORT", "8001", "リモートサーバーのポート", "internal"),

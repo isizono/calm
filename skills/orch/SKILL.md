@@ -171,6 +171,7 @@ goalの`children`の「達成」は外した子（waived）を含む。内訳は
 - マージできるPR（CI・bot指摘の状態、順序の制約つき）
 - 止まっている子セッション（いつから）
 - 人待ちの件数（`get_overview`の`awaiting_human`の`items`・`goal_human_waiting`・`goal_human_stale`それぞれの`total_count`の合計。`count`はlimitで切れるので使わない。条件に束縛されたaskは条件の側に入る）
+- 人に回すask。`get_config`の`ask_presentation`を見る。`receiver`が`auto`か`orchestrator`ならorchが受け手なので、`get_asks(order="importance")`の先頭から`show_limit`件を、何の作業か・決めること・選択肢とおすすめの形で出し、残りは件数だけ添える。`inbox`なら中身は出さず「受け箱にN件」とだけ伝える（ユーザーがorchを取り回しに専念させる設定にしている）
 - 空席のorchの後始末（担い手欄の更新後に溜まったログの件数、Claudeの条件が出揃ったorch、マージ済みで判定待ちの子）
 - 期限付きで閉じたorch
 - マージ後にユーザーがやること（状態節の反映待ちから作る）
