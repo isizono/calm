@@ -7,7 +7,17 @@ HTTPサーバーモードで使用する。プラグインアップデートで�
 
 このモジュールはセッション数と無関係に、起動時に読み込んだコードが
 ディスク上の内容と乖離した（＝陳腐化した）ことを検知して自死する経路を
-独立に提供する。session_manager.py とは責務が異なる
+独立に提供する。
+
+陳腐化とみなすのは次の2つ。
+- 起動時のプロジェクトルート配下のファイル内容が変わった（gitチェックアウトの更新等）
+- 起動時に「Claude Codeが現在有効としているインストール先」から動いていて、
+  プラグイン更新でinstallPathが別バージョンのディレクトリへ付け替わった。
+  更新は既存ディレクトリを書き換えないので、内容ハッシュだけでは気づけない
+
+手元のHTTPサーバー（src.main）とリモートサーバー（src.remote）の両方が使う。
+落ちたあとの起こし直しは、それぞれlauncherとlaunchd等の常駐管理に任せる。
+session_manager.py とは責務が異なる
 （セッション数管理 vs ファイルシステム陳腐化検知）ため、判定ロジックは
 統合せず独立したスレッド・独立した状態機械として実装する。
 """
@@ -20,6 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from src.env_compat import env_get
+from src.infra.plugin_install import resolve_installed_plugin_root
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +147,14 @@ class StalenessWatchdog:
         check_interval_sec: float | None = None,
         debounce_sec: float | None = None,
         shutdown_callback: Callable[[], bool | None] | None = None,
+        require_synced_install: bool = False,
     ):
         self._project_root = project_root
+        # 付け替え先に `.venv/bin/python` が揃うまで付け替えとみなさない。手元の
+        # サーバーはlauncherがsync済みの版しか拾わないため、揃う前に落ちると旧版で
+        # 起き直し、以後は付け替えを追わなくなる。リモートは起動スクリプトが
+        # 自分でsyncするので不要。
+        self._require_synced_install = require_synced_install
         self._check_interval = (
             check_interval_sec if check_interval_sec is not None
             else _read_check_interval_sec()
@@ -150,6 +167,12 @@ class StalenessWatchdog:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._baseline_hash: str | None = None
+        # 起動時に自分が「Claude Codeが現在有効としているインストール先」そのもの
+        # だったか。プラグイン更新は既存ディレクトリを書き換えず別バージョンの
+        # ディレクトリを足してinstallPathを付け替えるので、内容ハッシュだけでは
+        # 更新に気づけない。起動時に有効な版だったときだけ、付け替えを陳腐化と
+        # みなす（gitチェックアウトや固定したworktreeから動いているときは対象外）。
+        self._tracks_install_path = False
 
     def set_shutdown_callback(self, callback: Callable[[], None]) -> None:
         """陳腐化確定時に呼ばれるコールバックを設定する。"""
@@ -170,6 +193,18 @@ class StalenessWatchdog:
             )
             return
         self._baseline_hash = self._compute_hash()
+        self._tracks_install_path = self._install_path_is_self()
+        if self._tracks_install_path:
+            logger.info(
+                "staleness watchdog also follows the plugin install path: %s",
+                self._project_root,
+            )
+        else:
+            logger.info(
+                "staleness watchdog does not follow the plugin install path "
+                "(not started from the active install, or installed_plugins.json unreadable): %s",
+                self._project_root,
+            )
         self._thread = threading.Thread(
             target=self._check_loop,
             daemon=True,
@@ -194,6 +229,19 @@ class StalenessWatchdog:
 
     def _check_once(self) -> None:
         """1回分の陳腐化チェック。比較は常に起動時ベースラインに対して行う。"""
+        if self._install_path_moved():
+            logger.info(
+                "plugin install path moved away from %s, rechecking after debounce (%ss)",
+                self._project_root, self._debounce_sec,
+            )
+            if self._stop_event.wait(timeout=self._debounce_sec):
+                return  # stop() が呼ばれた
+            if not self._install_path_moved():
+                logger.info("install path move was transient, keeping current version")
+                return
+            self._trigger_shutdown("plugin install path moved")
+            return
+
         if not self._project_root.exists():
             logger.warning(
                 "project root missing, skipping staleness check: %s",
@@ -224,13 +272,36 @@ class StalenessWatchdog:
             logger.info("staleness false alarm, hash reverted to baseline")
             return
 
-        logger.info("staleness confirmed, triggering shutdown")
+        self._trigger_shutdown("project files changed")
+
+    def _trigger_shutdown(self, reason: str) -> None:
+        logger.info("staleness confirmed (%s), triggering shutdown", reason)
         if self._shutdown_callback and self._shutdown_callback() is False:
             # 処理中リクエストが捌けず見送られた。次の周期で再判定する。
             return
         # shutdown確定はワンショット。ここで止めないと、コードが元に戻っていない限り
         # 次の周期でも同じ比較で確定に達し、shutdown_callbackを繰り返し呼んでしまう。
         self._stop_event.set()
+
+    def _install_path_is_self(self) -> bool:
+        installed = resolve_installed_plugin_root(self._project_root)
+        return installed is not None and _same_dir(installed, self._project_root)
+
+    def _install_path_moved(self) -> bool:
+        """起動時に有効だったインストール先から、別の実在するディレクトリへ付け替わったか。
+
+        installed_plugins.jsonが読めない・エントリが消えた・付け替え先がまだ
+        無い（展開途中）ときは、付け替わったとはみなさない。新しい版が揃う前に
+        落ちると、起動し直しても同じ版をまた拾うだけになるため。
+        """
+        if not self._tracks_install_path:
+            return False
+        installed = resolve_installed_plugin_root(self._project_root)
+        if installed is None or _same_dir(installed, self._project_root):
+            return False
+        if self._require_synced_install and not (installed / ".venv" / "bin" / "python").exists():
+            return False
+        return True
 
     def _compute_hash(self) -> str:
         """project_root配下のファイルcontentハッシュ(sha256)を計算する。
@@ -271,3 +342,10 @@ class StalenessWatchdog:
                 hasher.update(content)
 
         return hasher.hexdigest()
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b

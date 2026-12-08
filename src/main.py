@@ -1,16 +1,20 @@
 """MCPサーバーのメインエントリーポイント"""
 import contextlib
 import dataclasses
+import inspect
 import logging
 import os
 import random
 import re
 import socket
+import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast, get_args
 
+import fastmcp
 from fastmcp import Context, FastMCP
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -50,10 +54,12 @@ from src.services import (
     session_ledger_service,
     session_registry_service,
     signal_service,
+    skill_card_service,
     subject_service,
     timeline_service,
     topic_service,
     wait_evidence_service,
+    work_board_service,
     workflow_audit_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
@@ -78,6 +84,7 @@ from src.services.tag_service import (
 from src.services.tag_service import (
     update_tag as _update_tag,
 )
+from src.skill_catalog import build_skill_provider
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +113,7 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 人に返事や作業を頼むとき
 
-応答の最後に`## 依頼`の見出しを置き、頼むことを1行ずつ書いてください。返事が無いまましばらく経つと、CALMがこの欄をaskにして人の受け箱へ回し、回答が来たらセッションを起こします。本文の途中の質問はaskにならないので、返事が要るものは必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。
+応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。返事が無いまましばらく経つと、CALMがこの欄をaskにして人の受け箱へ回し、回答が来たらセッションを起こします。受け箱ではこの欄がそのまま問いとして読まれるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`A:`・`B:`・`おすすめ:`の行で書きます。欄が無いときは、最後の段落が問いかけかお願いで終わっていればその段落だけを拾いますが、本文の途中の質問は拾われません。返事が要るものは必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。
 
 ## 内部識別子を外に出さない
 
@@ -249,8 +256,39 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 )
 
 
+class _FullDocstringMCP(FastMCP):
+    """docstring全文をそのままツールのdescriptionにする。
+
+    FastMCPは既定でdocstringを解析し、Args節を引数スキーマへ移してReturns節以降を
+    descriptionから落とすため、登録の間だけ``__doc__``を外して解析させない。
+    """
+
+    def tool(self, **kwargs):  # type: ignore[override]
+        """``@mcp.tool(...)`` の括弧付きの書き方だけに対応する（装飾子をASTで読む検査がこの書き方を前提にする）。
+
+        ``__doc__`` を一時的に外すため、登録はimport時に単一スレッドで行う前提。
+        """
+        register = super().tool
+
+        def decorator[F: Callable](fn: F) -> F:
+            doc = fn.__doc__
+            description = inspect.getdoc(fn)
+            fn.__doc__ = None
+            try:
+                register(description=description, **kwargs)(fn)
+            finally:
+                fn.__doc__ = doc
+            return fn
+
+        return decorator
+
+
+# ツール一覧は実行中に変わらない。subscriptions/listenを提供すると、開いたままの
+# ストリームが処理中リクエストに数えられ、陳腐化時の自動再起動が進まなくなる。
+fastmcp.settings.enable_subscriptions_listen = False
+
 # MCPサーバーを作成
-mcp = FastMCP("calm", instructions=build_instructions())
+mcp = _FullDocstringMCP("calm", instructions=build_instructions())
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -287,6 +325,9 @@ from src.middleware.destination_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(DestinationCandidateMiddleware())
+
+# MCPサーバーに直接つないだクライアントへskillを配る
+mcp.add_provider(build_skill_provider())
 
 # サーバー再起動後も既存クライアントがMCPセッションを張り直さずに続行できるよう、
 # MCPセッションIDをサーバー側に保持しない（stateless）。呼び出し元の識別は
@@ -2154,6 +2195,12 @@ def get_config(env_kind: str | None = "user") -> dict:
 
     instance_idはexport/importバンドルの複合キー発行に使うインスタンス識別子。未設定なら
     null（skillがこれを見てset_instance_identityを促す判断材料にする）。
+
+    ask_presentationは人にaskを見せる側（オーケストレーター・受け箱）が読む設定。
+    receiverは受け手（auto=オーケストレーターがいればそこが人に出し、いなければ受け箱、
+    orchestrator=オーケストレーターだけが出す、inbox=受け箱だけが出しオーケストレーターは出さない）、
+    show_limitは一度に見せる件数（get_asksのorder="importance"の先頭から。残りは件数だけ）。
+    どちらも不正な値は既定（auto・3）に読み替えた後の値。
     """
     from src import config
     if env_kind not in (None, "all", *config_registry.KINDS):
@@ -2169,6 +2216,7 @@ def get_config(env_kind: str | None = "user") -> dict:
         "snapshot_max_count": config.SNAPSHOT_MAX_COUNT,
         "snapshot_anomaly_threshold": config.SNAPSHOT_ANOMALY_THRESHOLD,
         "precedent_budget_chars": budget_service.BUDGET_DEFAULTS["precedent_budget_chars"],
+        "ask_presentation": {"receiver": config.ASK_RECEIVER, "show_limit": config.ASK_SHOW_LIMIT},
         "env_vars": config_registry.list_env_vars(None if env_kind == "all" else env_kind),
         "budget_defaults": budget_service.BUDGET_DEFAULTS,
         "read_tool_limits": {
@@ -2426,6 +2474,7 @@ def get_asks(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
+    order: str = "recent",
 ) -> dict:
     """add_askで記録されたaskを一覧・集計する（list/get asks）。
 
@@ -2440,6 +2489,9 @@ def get_asks(
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
         include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
+        order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
+            通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
+            ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
 
     Returns:
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
@@ -2461,6 +2513,7 @@ def get_asks(
         limit=limit,
         offset=offset,
         include_stats=include_stats,
+        order=order,
     )
 
 
@@ -2669,11 +2722,11 @@ def _parse_bool_param(raw: str) -> bool | None:
     return None
 
 
-def _ask_id_from_path(request: Request) -> int | JSONResponse:
+def _int_path_param(request: Request, name: str) -> int | JSONResponse:
     try:
-        return int(request.path_params["ask_id"])
+        return int(request.path_params[name])
     except (KeyError, ValueError):
-        return _validation_response("ask_id must be an integer")
+        return _validation_response(f"{name} must be an integer")
 
 
 async def _read_string_field(request: Request, field: str) -> str | JSONResponse:
@@ -2732,7 +2785,7 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     answer_body = await _read_string_field(request, "answer_body")
@@ -2748,7 +2801,7 @@ async def http_withdraw_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     reason = await _read_string_field(request, "reason")
@@ -2765,7 +2818,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
-    ask_id = _ask_id_from_path(request)
+    ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
     dismiss_reason = await _read_string_field(request, "dismiss_reason")
@@ -2775,6 +2828,126 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
         ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id="dashboard"
     )
     return _ask_result_response(result, "http_dismiss_ask")
+
+
+# ----------------------------
+# 作業ボード（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
+# ----------------------------
+
+# ボードから変えられるstatus。in_progressは、ボードで変えたものを元に戻す（U）ときに使う。
+_BOARD_STATUSES = ("completed", "snoozed", "shelved", "pending", "in_progress")
+
+
+async def _read_json_object(request: Request) -> dict | JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return _validation_response("invalid JSON body")
+    if not isinstance(body, dict):
+        return _validation_response("request body must be a JSON object")
+    return body
+
+
+def _board_result_response(result: dict, context: str) -> JSONResponse:
+    if "error" in result:
+        result = _sanitize_ask_error(result, context)
+        code = result["error"].get("code")
+        if code == "NOT_FOUND":
+            status = 404
+        elif code == "CONFLICT":
+            status = 409
+        else:
+            status = _ask_error_status_code(result["error"])
+        return JSONResponse(result, status_code=status)
+    return JSONResponse(result)
+
+
+@mcp.custom_route("/api/activities/board", methods=["GET"])
+async def http_get_work_board(request: Request) -> JSONResponse:
+    """作業ボード向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    include_resting = False
+    raw = request.query_params.get("resting")
+    if raw is not None:
+        parsed = _parse_bool_param(raw)
+        if parsed is None:
+            return _validation_response("resting must be true or false")
+        include_resting = parsed
+    try:
+        result = work_board_service.get_work_board(include_resting=include_resting)
+    except sqlite3.Error as e:
+        logger.error("http_get_work_board: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
+
+
+@mcp.custom_route("/api/activities/{activity_id}/progress", methods=["GET"])
+async def http_get_activity_progress(request: Request) -> JSONResponse:
+    """作業ボード向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
+    check-inしたセッション・記録に出てくるPRとブランチ）。読み取り専用。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    try:
+        result = work_board_service.get_activity_progress(activity_id)
+    except sqlite3.Error as e:
+        logger.error("http_get_activity_progress: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return _board_result_response(result, "http_get_activity_progress")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/status", methods=["POST"])
+async def http_set_activity_status(request: Request) -> JSONResponse:
+    """作業ボードから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    status = body.get("status")
+    if status not in _BOARD_STATUSES:
+        return _validation_response(f"status must be one of {list(_BOARD_STATUSES)}")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return _validation_response("reason must be a string")
+    if status != "completed" and (reason or "").strip():
+        # 理由を残せるのは完了のときだけ（update_activityが他のstatusの理由を持たない）
+        return _validation_response("reason is only accepted with status completed")
+    kwargs: dict = {"status": status}
+    if status == "completed":
+        kwargs["closed_by"] = "user"
+        kwargs["closed_reason"] = (reason or "").strip() or "作業ボードから完了にした"
+    result = activity_service.update_activity(activity_id, **kwargs)
+    return _board_result_response(result, "http_set_activity_status")
+
+
+@mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
+async def http_resolve_goal_condition(request: Request) -> JSONResponse:
+    """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    condition_id = _int_path_param(request, "condition_id")
+    if isinstance(condition_id, JSONResponse):
+        return condition_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    state = body.get("state")
+    note = body.get("note")
+    if not isinstance(state, str) or not isinstance(note, str):
+        return _validation_response("state and note must be strings")
+    result = work_board_service.resolve_condition(condition_id, state, note)
+    return _board_result_response(result, "http_resolve_goal_condition")
 
 
 # ----------------------------
@@ -2943,6 +3116,95 @@ def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) ->
             |"DATABASE_ERROR", "message", "fix"}}
     """
     return feedback_service.add_feedback_note(name=name, kind=kind, body=body)
+
+
+@mcp.tool()
+def get_skill_cards(
+    name: str | None = None,
+    query: str | None = None,
+    include_archived: bool = False,
+) -> dict:
+    """Choose: 手順カード（手順・ワークフロー・長めのルール）を探す・開くとき（get / open skill cards）。
+
+    発話に関係するカードは見出しだけが届くので、使うときに name で開いて全文を読む。
+
+    Args:
+        name: 完全一致で1枚を開く（本文つき。開いた回数を数える）
+        query: 名前・タイトル・説明・配達条件への部分一致で探す（本文なし）
+        include_archived: Trueでアーカイブ済みも出す
+
+    Returns:
+        {"ok": true, "cards": [{"name", "title", "summary", "kind", "triggers", "origin",
+         "status", "source_path", "archived_path", "archived_at", "archived_reason",
+         "delivered_count", "inlined_count", "opened_count", "body_chars", ...,
+         "body"(nameで開いたときだけ)}]}
+    """
+    return skill_card_service.get_skill_cards(name=name, query=query, include_archived=include_archived)
+
+
+@mcp.tool()
+def write_skill_card(
+    name: str,
+    action: Literal["create", "update", "archive", "restore", "import_file"],
+    title: str | None = None,
+    summary: str | None = None,
+    body: str | None = None,
+    kind: Literal["skill", "workflow", "rule"] | None = None,
+    triggers: dict | str | None = None,
+    tags: list[str] | None = None,
+    origin: Literal["ai", "human"] | None = None,
+    path: str | None = None,
+    retire_file: bool = False,
+    restore_file: bool = False,
+    reason: str | None = None,
+) -> dict:
+    """Choose: 手順カードを作る・直す・アーカイブする・戻す・ファイルから取り込むとき（write a skill card）。
+
+    カードは発話が配達条件に当たったときだけ届く（常時は読み込まれない）。2回以上通した
+    手順、人に教わった手順、使い終わったskill・ルールの置き場に使う。
+
+    Args:
+        name: 英小文字・数字・ハイフン（64字以内）
+        action: "create" | "update"(渡した項目だけ変える) | "archive"(配達を止める。ファイル由来なら
+            元のファイルも退避する。gitの作業ツリーの中などで移さないときは、カードだけアーカイブして
+            warning を返す) | "restore"(配達に戻す) | "import_file"(skill・ルールのファイルを取り込む)
+        title: 35字以内（import_fileでは省略するとfrontmatterのname）
+        summary: いつ・何に使うかの一行（120字以内。import_fileでは省略するとdescription）
+        body: 手順の本文（create/update）
+        kind: "skill" | "workflow" | "rule"（createで必須）
+        triggers: {"keywords": [発話に出る語, ...](1〜12個、必須), "exclude": [語],
+            "repos": ["owner/name"], "paths": [作業ディレクトリの接頭辞]}。repos/pathsを
+            書くと、そこで作業しているときだけ届く
+        tags: domain: を含むタグ（create/import_fileで必須）
+        origin: "ai"(既定) | "human"(人が書いた・言った手順)
+        path: import_fileの対象。.claude/skills/<名前>/ か .claude/rules/ の下の .md
+        retire_file: import_fileで元のファイルを退避し、Claude Codeに読み込ませなくする
+            （SKILL.md以外のファイルを持つskillと、gitの作業ツリーの中のファイルは退避しない。
+            ファイルを動かすのはCALMサーバーが動いている機械の上）
+        restore_file: restoreで退避したファイルを元の場所へ戻す
+        reason: archiveの理由（200字以内）
+
+    Returns:
+        成功時: {"ok": true, "card": {...}}(get_skill_cardsの1件と同形、本文なし)。
+            import_fileやarchiveでファイルを移さなかったときは "warning" が付く
+        失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"DUPLICATE"
+            |"CONFLICT"|"FILE_ERROR"|"DATABASE_ERROR", "message", "fix"}}
+    """
+    return skill_card_service.write_skill_card(
+        name=name,
+        action=action,
+        title=title,
+        summary=summary,
+        body=body,
+        kind=kind,
+        triggers=triggers,
+        tags=tags,
+        origin=origin,
+        path=path,
+        retire_file=retire_file,
+        restore_file=restore_file,
+        reason=reason,
+    )
 
 
 # ヘルスチェックエンドポイント
@@ -3221,6 +3483,7 @@ if __name__ == "__main__":
             _staleness_watchdog = StalenessWatchdog(
                 project_root=_fixed_root,
                 shutdown_callback=_shutdown_server,
+                require_synced_install=True,
             )
             _staleness_watchdog.start()
 

@@ -230,3 +230,39 @@ class TestRemoteHttpRoutes:
             assert client.post("/api/asks/1/dismiss", json={}).status_code == 404
             assert client.post("/session/register", json={}).status_code == 404
             assert client.post("/mcp", json={}).status_code == 401
+
+
+def test_start_staleness_watchdog_watches_project_root(monkeypatch):
+    """リモートも陳腐化検知を回し、起動元のプロジェクトルートを見張る"""
+    from pathlib import Path
+
+    import src.infra.staleness_watchdog as wd_mod
+    import src.remote as remote_mod
+
+    created = {}
+
+    class FakeWatchdog:
+        def __init__(self, project_root, shutdown_callback=None, **_kwargs):
+            created["root"] = project_root
+            created["callback"] = shutdown_callback
+
+        def start(self):
+            created["started"] = True
+
+    import src.infra.inflight as inflight_mod
+
+    sent = []
+    monkeypatch.setattr(inflight_mod, "shutdown_when_idle", lambda send: sent.append(send) or True)
+    raised = []
+    monkeypatch.setattr(remote_mod.signal, "raise_signal", raised.append)
+
+    monkeypatch.setattr(wd_mod, "StalenessWatchdog", FakeWatchdog)
+    remote_mod._start_staleness_watchdog()
+
+    assert created["started"] is True
+    assert created["root"] == Path(remote_mod.__file__).resolve().parent.parent
+
+    # コールバックは処理中の呼び出しが捌けるのを待ってからSIGINTを送る
+    assert created["callback"]() is True
+    sent[0]()
+    assert raised == [remote_mod.signal.SIGINT]

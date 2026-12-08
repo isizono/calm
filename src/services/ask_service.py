@@ -15,6 +15,7 @@ import sqlite3
 
 from src.db import get_connection, row_to_dict
 from src.services import ask_notify, search_service
+from src.services.ask_constants import RESOLVES_CLOSED_MARK
 from src.services.decision_service import add_decisions
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 from src.services.embedding_service import (
@@ -41,6 +42,24 @@ WITHDRAW_COOLDOWN_MINUTES = 5
 
 VALID_STATUSES = {"open", "answered", "promoted", "dismissed", "withdrawn"}
 VALID_KINDS = {"ask", "meta"}
+# get_asksの並べ方。recent=最後に積まれた順（既定）、importance=人に見せる順
+VALID_ORDERS = {"recent", "importance"}
+# importanceの並び。人に一度に見せる件数を絞るとき、先頭に来るものから見せる。
+# 1. 動いている作業（pending・in_progress）を止めている通常のask
+# 2. 同じ問いが何度も積まれたもの（occurrence_countが大きい）
+# 3. 最後に積まれたのが新しいもの
+# askには期限や取り消しにくさの列が無いので、作業を止めているかと繰り返しの回数で近似する
+# 寝かせた作業（snoozed）は、期限切れで起きる前でも後でも「動いている」に数えない。
+# 人が寝かせると決めた作業を止めている問いを、今日の判断より先に出さないため
+_IMPORTANCE_ORDER_SQL = """
+    CASE WHEN a.kind = 'ask' AND EXISTS (
+        SELECT 1 FROM ask_blocks ab JOIN activities act ON act.id = ab.activity_id
+        WHERE ab.ask_id = a.id AND act.status IN ('pending', 'in_progress')
+    ) THEN 0 ELSE 1 END,
+    a.occurrence_count DESC,
+    a.last_seen_at DESC, a.id DESC
+"""
+_RECENT_ORDER_SQL = "a.last_seen_at DESC, a.id DESC"
 
 # get_asks の limit 引数の上限。get_signals と同じ値を採用する
 # （設計文書は上限を明記していないため、他の一覧系ツールより広めの値を実装判断で採用する）。
@@ -637,6 +656,7 @@ def get_asks_with_conn(
     offset: int = 0,
     include_stats: bool = False,
     unbound_only: bool = False,
+    order: str = "recent",
 ) -> dict:
     """askを一覧・集計する（conn共有版）。呼び出し元のconnをそのまま使い、
     自前でget_connection()を呼ばない・commit/closeもしない（read-onlyのため
@@ -663,6 +683,9 @@ def get_asks_with_conn(
         include_stats: Trueのときstatus別クロス集計と直近30日サマリを付与
         unbound_only: Trueで、人待ちとして数えるgoalの人の条件に束縛されていないaskだけに絞る
             （get_overviewが、条件の側で数えた待ちをaskとして二度出さないために使う。ツールには出さない）
+        order: 並べ方。"recent"（既定）は最後に積まれた順。"importance"は人に見せる順で、
+            動いている作業を止めている通常のaskを先頭に、同じ問いが積まれた回数の多い順、
+            最後に積まれた順で並べる
 
     Returns:
         {"asks": [...], "total_count": int, "stats": {...}(include_stats時)}
@@ -686,6 +709,8 @@ def get_asks_with_conn(
         )
     if kind is not None and kind not in VALID_KINDS:
         return _validation_error(f"Invalid kind: {kind!r}. Must be one of {sorted(VALID_KINDS)} or null")
+    if order not in VALID_ORDERS:
+        return _validation_error(f"Invalid order: {order!r}. Must be one of {sorted(VALID_ORDERS)}")
 
     parsed_tags: list[tuple[str, str]] | None = None
     if tags is not None:
@@ -759,7 +784,7 @@ def get_asks_with_conn(
         rows = conn.execute(
             f"""
             SELECT a.* FROM asks a {where_clause}
-            ORDER BY a.last_seen_at DESC, a.id DESC
+            ORDER BY {_IMPORTANCE_ORDER_SQL if order == "importance" else _RECENT_ORDER_SQL}
             LIMIT ? OFFSET ?
             """,
             params + [limit, offset],
@@ -794,6 +819,7 @@ def get_asks(
     offset: int = 0,
     include_stats: bool = False,
     unbound_only: bool = False,
+    order: str = "recent",
 ) -> dict:
     """askを一覧・集計する（get_asks_with_connのdocstring参照）。自前でconnを
     開いて閉じるだけの薄いラッパー。"""
@@ -811,6 +837,7 @@ def get_asks(
             offset=offset,
             include_stats=include_stats,
             unbound_only=unbound_only,
+            order=order,
         )
         _attach_later_records(conn, result)
         return result
@@ -993,7 +1020,7 @@ def settle_by_record_with_conn(
     elif row["status"] != "answered" or row["triage"] is not None:
         return {"answered": False, "_notify_wanted": False}
 
-    auto_reason = f"答えは{label}「{title}」に記録済み（resolvesで閉じた）"
+    auto_reason = f"答えは{label}「{title}」に記録済み（{RESOLVES_CLOSED_MARK}）"
     if record_type == "decision":
         conn.execute(
             """

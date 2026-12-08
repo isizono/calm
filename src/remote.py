@@ -16,6 +16,8 @@ MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_in
 """
 import logging
 import os
+import signal
+from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
@@ -108,6 +110,27 @@ def create_remote_server() -> FastMCP:
     return remote
 
 
+def _start_staleness_watchdog() -> None:
+    """古い版のまま動き続けないよう、手元サーバーと同じ陳腐化検知を回す。
+
+    プラグイン更新（installPathの付け替え）か、起動元のファイル内容の変化を
+    検知したら、処理中のリクエストが捌けてから自分を止める。起こし直しと
+    新しい版の解決は常駐管理側（launchdのKeepAliveと起動スクリプト）に任せる。
+    CALM_STALENESS_CHECK_INTERVAL_SEC=0 で無効化できる。
+    """
+    from src.infra.inflight import shutdown_when_idle
+    from src.infra.staleness_watchdog import StalenessWatchdog
+
+    def _send() -> None:
+        logger.info("Shutdown triggered by staleness watchdog, sending SIGINT")
+        signal.raise_signal(signal.SIGINT)
+
+    StalenessWatchdog(
+        project_root=Path(__file__).resolve().parent.parent,
+        shutdown_callback=lambda: shutdown_when_idle(_send),
+    ).start()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
 
@@ -120,5 +143,6 @@ if __name__ == "__main__":
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     server = create_remote_server()
+    _start_staleness_watchdog()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")
     server.run(transport="streamable-http", host="127.0.0.1", port=REMOTE_PORT)

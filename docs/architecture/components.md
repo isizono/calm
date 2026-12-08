@@ -147,6 +147,7 @@ graph TB
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
+- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
 
 ### 3.3b エクスポート・インポート基盤
 
@@ -193,8 +194,10 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（`*`。calmツール以外は素通し） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
-| `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたらidleセッションを起こす |
-| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ、idleセッションを起こして`sync-memory --minimal`を回させる。同じ発話には1回だけ |
+| `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
+| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る） |
+| `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
+| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |
 
 共通基盤:
@@ -255,7 +258,7 @@ PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出�
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
 Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
-                       → idle_sweep_hook（asyncRewake）→ 放置が続けばidle起床してsync-memory（最小形）
+                       → idle_sweep_hook（asyncRewake）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```
@@ -280,11 +283,12 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 ### 6.1 プロセス起動・ブリッジ
 
 - `src/ask_board/`: askを人が裁く端末のボード（curses）。`/api/asks`系のHTTP APIだけを使い、DBは開かない。既定の手元URLにつなぐときはlauncherと同じ手順でサーバーを起こし、開いている間は`/session/register`（`ledger: false`）を再送してサーバーを止めない。使い方は`docs/ask-board.md`
+- `src/work_board/`: 作業（activity）がどこで止まっているか・誰の番か・どこまで進んだかを見て、状態変更や人が判定する条件の解決をする端末のボード（curses）。`/api/activities/board`・`/api/activities/{id}/progress` などのHTTP APIだけを使い、DBは開かない。止まり方の分類は`src/services/work_board_service.py`。サーバーの起こし方と登録はask_boardの`ServerKeeper`を共有する。使い方は`docs/work-board.md`
 - `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）
 - `src/main.py`: FastMCPサーバーエントリ（HTTPモード起動の本体）
 - `src/http_config.py`: HTTPサーバー設定
 - `src/infra/session_manager.py`: HTTPセッションカウントと自動停止ウォッチドッグ。セッション数0で猶予期間後にshutdown。heartbeat途絶からliveness TTL失効までの猶予は`CALM_SESSION_LIVENESS_TIMEOUT_SEC`（既定300秒、0で無効化）
-- `src/infra/staleness_watchdog.py`: セッション数と無関係に、起動時ロードコードとディスク上の内容の乖離（プラグインアップデート）を検知して自死する経路
+- `src/infra/staleness_watchdog.py`: セッション数と無関係に、起動時ロードコードが古くなったこと（起動元の内容の変化、またはプラグイン更新によるinstallPathの付け替え）を検知して自死する経路。手元のHTTPサーバーとリモートサーバーの両方で回す
 - `src/infra/inflight.py`: 処理中MCPリクエスト数の計測と、0件になってからSIGINTを送るシャットダウンガード。両ウォッチドッグが共通のシャットダウン経路で使う
 - `src/infra/lock_file.py`: プロセス間ロック
 - `src/infra/cli_session.py`: Claude Code CLIプロセスが公開するsession fileの読み取り専用アクセサ（セッション別名解決の基盤）

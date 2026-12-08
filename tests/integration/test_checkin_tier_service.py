@@ -1359,6 +1359,7 @@ class TestRecomposeCooldownTransaction:
         def _boom(*args, **kwargs):
             raise RuntimeError("boom after hint generation")
 
+        original_cap_asks = checkin_tier_service._cap_asks
         monkeypatch.setattr(checkin_tier_service, "_cap_asks", _boom)
 
         result = collect_and_assemble(activity_id)
@@ -1367,8 +1368,9 @@ class TestRecomposeCooldownTransaction:
         assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) is None
 
         # マーカーがロールバックされているため、パッチを戻して再度check_inすれば
-        # hintが再発火する
-        monkeypatch.undo()
+        # hintが再発火する。monkeypatch.undo()は使わない。autouseの隔離fixtureの
+        # パッチ（DBのパス・relay・askの通知先など）まで外れ、後半が実環境に向くため
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", original_cap_asks)
         result_retry = collect_and_assemble(activity_id)
         assert "error" not in result_retry
         assert any("蓄積しています" in h for h in result_retry["env"]["hints"])

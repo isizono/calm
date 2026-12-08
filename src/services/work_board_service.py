@@ -1,0 +1,687 @@
+"""作業ボード: 開いているアクティビティごとに「どこで、誰の手で止まっているか」を決めて返す。
+
+人が端末で作業の止まり場所を見るための読み取り専用サービス（HTTP の
+/api/activities/board、クライアントは src/work_board）。DBには書かない。
+
+アクティビティ同士の関係は3種類だけを使う（作業グラフの決定と同じ）:
+- 親子: 親のgoalの条件がアクティビティに束縛されていれば、その束縛先が子（orchの親子）
+- 依存: activity_dependencies（dependent が dependency の完了を待つ）
+- ゴール所属: goal_activities（アクティビティ自身の終了条件）
+
+各アクティビティの止まり方（stop.kind）は、上から順に最初に当たったもの1つにする。
+
+| kind | 意味 | 担い手 |
+| --- | --- | --- |
+| ask | 止めているopen askがある | human |
+| human | 自分のgoalに人の条件（actor=human）が開いている | human |
+| live | heartbeatが生きている（セッションが今触っている） | claude |
+| dep | 依存先に未完了がある | 根っこの担い手 |
+| external | 自分のgoalに外部の条件が開いている | external |
+| close | goalは判定済み（閉じている）なのにアクティビティが開いたまま | claude |
+| judge | goalの条件が全部済み・不要で判定だけ残っている、記録に結んだ条件を済みと記すだけ、または閉じた子の条件の判定が残っている | claude |
+| children | 子（束縛先のアクティビティ）が開いている | 根っこの担い手 |
+| working | in_progressで、最後に触られてからSTALLED_AFTER_HOURS以内 | claude |
+| stalled | in_progressのまま、それより長く触られていない | claude |
+| idle | pendingで、まだ誰も持っていない | none |
+| resting | snoozed / shelved | none |
+| done | completed（開いている作業の親・子・依存先として載るだけ） | none |
+
+ask・humanを「作業中」より先に置くのは、セッションが生きていても人の返事が無ければ
+進まないため。dep・childrenは、依存と親子をたどって行き着いた「根っこ」（それ自身は
+依存先待ち・子待ちでない、開いているアクティビティ）を root_causes に返し、担い手は
+根っこの担い手から決める（人が持つ根っこが1つでもあればhuman）。
+「止まっている」の判定はgoal_serviceの判定（open ask・heartbeat途切れ）と
+overview_serviceのSTALLED_AFTER_HOURS（12時間）に揃える。
+次の一手を選ぶgoal_serviceは、Claudeにできることがあれば人の条件より先にそれを返すが、
+このボードは「最後に誰の手が要るか」を見せるため、人の条件が開いていればhumanにする
+（Claudeの条件が並んで開いていても、人の返事なしには閉じられない）。
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+from datetime import UTC, datetime
+
+from src.config import HEARTBEAT_TIMEOUT_MINUTES
+from src.db import get_connection
+from src.services.overview_service import STALLED_AFTER_HOURS
+from src.services.tag_service import get_entity_tags_batch
+
+OPEN_STATUSES = ("pending", "in_progress")
+_RECORD_BOUND_TYPES = ("decision", "log", "material")
+RESTING_STATUSES = ("snoozed", "shelved")
+
+# 止まり方。並びは判定の優先順（上が先）と同じではなく、画面に出す順。
+KIND_LABELS = {
+    "ask": "人の回答待ち",
+    "human": "人の作業待ち",
+    "dep": "依存先待ち",
+    "external": "外部待ち",
+    "close": "閉じ忘れ",
+    "judge": "判定待ち",
+    "children": "子待ち",
+    "stalled": "止まってる",
+    "live": "作業中",
+    "working": "進行中",
+    "idle": "未着手",
+    "resting": "寝かせ",
+    "done": "完了",
+}
+# 「止まっている」とみなす種類（ボードの「止まってる所」に出すもの）
+STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled"})
+# 根っこをたどる種類
+_CHAINED_KINDS = frozenset({"dep", "children"})
+_MAX_ROOT_CAUSES = 5
+_DESCRIPTION_LIMIT = 1500
+_PROGRESS_LOG_LIMIT = 12
+_PROGRESS_EXCERPT = 400
+_SCAN_LIMIT = 20000
+_PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+# ブランチ名は「ブランチ」「branch」「origin/」「checkout -b」などの後ろか、
+# よくある接頭辞（feature/ fix/ …）で始まるバッククォートの中だけを拾う（ファイルのパスを拾わないため）
+_BRANCH_AFTER_WORD_RE = re.compile(
+    r"(?:ブランチ|branch|checkout(?:\s+-b)?|switch(?:\s+-c)?|push(?:\s+-u)?\s+origin)\s*[:：は]?\s*`?"
+    r"([A-Za-z0-9][\w.-]*/[\w./-]*[\w-])`?",
+    re.IGNORECASE,
+)
+_BRANCH_BACKTICK_RE = re.compile(r"`((?:feature|feat|fix|hotfix|chore|refactor|docs|test|ci|perf|release)/[\w./-]*[\w-])`")
+_FILE_SUFFIX_RE = re.compile(r"\.(?:md|py|ts|tsx|js|json|ya?ml|toml|sql|sh|txt|html|css)$", re.IGNORECASE)
+
+
+def _parse_time(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _domains(tags: list[str]) -> list[str]:
+    return [t.split(":", 1)[1] for t in tags if t.startswith("domain:")]
+
+
+def _load_activities(conn: sqlite3.Connection, include_resting: bool) -> dict[int, dict]:
+    """開いている（と、望めば寝かせている）アクティビティに、親・子・依存先として
+    つながるものを足した集合を読む。つながりで足すのは1段だけ（完了した子の孫は要らない）。"""
+    statuses = OPEN_STATUSES + (RESTING_STATUSES if include_resting else ())
+    placeholders = ",".join("?" * len(statuses))
+    base_ids = {
+        r["id"]
+        for r in conn.execute(f"SELECT id FROM activities WHERE status IN ({placeholders})", statuses)
+    }
+    linked: set[int] = set()
+    if base_ids:
+        id_list = ",".join(str(i) for i in base_ids)
+        for r in conn.execute(
+            f"""
+            SELECT dependency_id AS other FROM activity_dependencies WHERE dependent_id IN ({id_list})
+            UNION SELECT dependent_id FROM activity_dependencies WHERE dependency_id IN ({id_list})
+            UNION
+            SELECT gc.bound_id FROM goal_activities ga
+            JOIN goal_conditions gc ON gc.goal_id = ga.goal_id AND gc.bound_type = 'activity'
+            WHERE ga.activity_id IN ({id_list})
+            UNION
+            SELECT ga.activity_id FROM goal_conditions gc
+            JOIN goal_activities ga ON ga.goal_id = gc.goal_id
+            WHERE gc.bound_type = 'activity' AND gc.bound_id IN ({id_list})
+            """
+        ):
+            linked.add(r["other"])
+    all_ids = base_ids | linked
+    if not all_ids:
+        return {}
+    id_list = ",".join(str(i) for i in all_ids)
+    rows = conn.execute(
+        f"""
+        SELECT id, title, description, status, created_at, updated_at, last_heartbeat_at,
+               closed_at, closed_by, closed_reason,
+               MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS last_touch_at
+        FROM activities WHERE id IN ({id_list})
+        """
+    ).fetchall()
+    return {r["id"]: dict(r) for r in rows}
+
+
+def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dict], dict[int, list[int]]]:
+    """アクティビティid → そのgoal（条件つき）と、親id → 子id（束縛順）を返す。"""
+    if not ids:
+        return {}, {}
+    id_list = ",".join(str(i) for i in ids)
+    goal_rows = conn.execute(
+        f"""
+        SELECT ga.activity_id, g.id AS goal_id, g.handle, g.statement, g.closed, g.verdict, g.judge_note
+        FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id
+        WHERE ga.activity_id IN ({id_list})
+        """
+    ).fetchall()
+    goals: dict[int, dict] = {}
+    # 1つのgoalを複数のアクティビティが共有できる（set_goalのgoal_id指定）ので、持ち主は複数
+    by_goal: dict[int, list[int]] = {}
+    for r in goal_rows:
+        goals[r["activity_id"]] = {
+            "goal_id": r["goal_id"],
+            "handle": r["handle"],
+            "statement": r["statement"],
+            "closed": bool(r["closed"]),
+            "verdict": r["verdict"],
+            "judge_note": r["judge_note"],
+            "conditions": [],
+        }
+        by_goal.setdefault(r["goal_id"], []).append(r["activity_id"])
+    children: dict[int, list[int]] = {}
+    if not by_goal:
+        return goals, children
+    goal_list = ",".join(str(g) for g in by_goal)
+    cond_rows = conn.execute(
+        f"""
+        SELECT gc.id, gc.goal_id, gc.statement, gc.actor, gc.state, gc.note, gc.bound_type, gc.bound_id,
+               gc.updated_at,
+               CASE gc.bound_type
+                   WHEN 'activity' THEN (SELECT title FROM activities WHERE id = gc.bound_id)
+                   WHEN 'ask' THEN (SELECT question FROM asks WHERE id = gc.bound_id)
+               END AS bound_title,
+               CASE gc.bound_type
+                   WHEN 'activity' THEN (SELECT status FROM activities WHERE id = gc.bound_id)
+                   WHEN 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id)
+               END AS bound_status
+        FROM goal_conditions gc
+        WHERE gc.goal_id IN ({goal_list})
+        ORDER BY gc.id
+        """
+    ).fetchall()
+    for r in cond_rows:
+        cond = {
+            "id": r["id"],
+            "statement": r["statement"],
+            "actor": r["actor"],
+            "state": r["state"],
+            "note": r["note"],
+            "bound_type": r["bound_type"],
+            "bound_id": r["bound_id"],
+            "bound_title": r["bound_title"],
+            "bound_status": r["bound_status"],
+        }
+        for owner in by_goal[r["goal_id"]]:
+            goals[owner]["conditions"].append(dict(cond))
+            child = r["bound_id"]
+            if r["bound_type"] == "activity" and child is not None and child != owner:
+                # 同じ子を束縛する条件が2つあっても、子としては1回だけ数える
+                owned = children.setdefault(owner, [])
+                if child not in owned:
+                    owned.append(child)
+    return goals, children
+
+
+def _load_dependencies(conn: sqlite3.Connection, ids: list[int]) -> list[tuple[int, int]]:
+    if not ids:
+        return []
+    id_list = ",".join(str(i) for i in ids)
+    return [
+        (r["dependent_id"], r["dependency_id"])
+        for r in conn.execute(
+            f"""
+            SELECT dependent_id, dependency_id FROM activity_dependencies
+            WHERE dependent_id IN ({id_list}) AND dependency_id IN ({id_list})
+            ORDER BY dependent_id, dependency_id
+            """
+        )
+    ]
+
+
+def _load_open_asks(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict]]:
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    result: dict[int, list[dict]] = {}
+    for r in conn.execute(
+        f"""
+        SELECT ab.activity_id, k.id, k.question, k.first_seen_at, k.choices
+        FROM ask_blocks ab JOIN asks k ON k.id = ab.ask_id
+        WHERE ab.activity_id IN ({id_list}) AND k.status = 'open'
+        ORDER BY k.id
+        """
+    ):
+        result.setdefault(r["activity_id"], []).append(
+            {"id": r["id"], "question": r["question"], "first_seen_at": r["first_seen_at"]}
+        )
+    return result
+
+
+def _open_conditions(goal: dict | None, actor: str) -> list[dict]:
+    """自分のgoalで、指定の担い手が持っている開いた条件。
+
+    人の条件が回答済みのaskに束縛されていれば、人の手はもう離れている（回答を
+    反映するのはClaude）ので数えない。記録（decision/log/material）に束縛された条件も、
+    記録が書かれた時点で済みと記すのはClaudeの番（goal_serviceの規則10）なので数えない。
+    activityに束縛された条件は子として別に扱う。
+    """
+    if goal is None or goal["closed"]:
+        return []
+    out = []
+    for c in goal["conditions"]:
+        if c["state"] != "open" or c["actor"] != actor:
+            continue
+        if c["bound_type"] == "activity":
+            continue
+        if c["bound_type"] == "ask" and c["bound_status"] not in (None, "open"):
+            continue
+        if c["bound_type"] in _RECORD_BOUND_TYPES:
+            continue
+        out.append(c)
+    return out
+
+
+def _classify(
+    a: dict,
+    *,
+    goal: dict | None,
+    asks: list[dict],
+    open_deps: list[int],
+    open_children: list[int],
+    now: datetime,
+) -> dict:
+    """自分自身の情報だけで止まり方を決める（dep・childrenの担い手は後で根っこから決める）。"""
+    status = a["status"]
+    if status == "completed":
+        return {"kind": "done", "holder": "none", "reason": a.get("closed_reason") or ""}
+    if status in RESTING_STATUSES:
+        return {"kind": "resting", "holder": "none", "reason": "寝かせ中" if status == "snoozed" else "棚上げ中"}
+    if asks:
+        return {"kind": "ask", "holder": "human", "reason": asks[0]["question"]}
+    human = _open_conditions(goal, "human")
+    if human:
+        cond = human[0]
+        text = cond["bound_title"] if cond["bound_type"] == "ask" and cond["bound_title"] else cond["statement"]
+        return {"kind": "human", "holder": "human", "reason": text}
+    heartbeat = _parse_time(a.get("last_heartbeat_at"))
+    if heartbeat is not None and (now - heartbeat).total_seconds() <= HEARTBEAT_TIMEOUT_MINUTES * 60:
+        return {"kind": "live", "holder": "claude", "reason": "セッションが触っている"}
+    if open_deps:
+        return {"kind": "dep", "holder": "claude", "reason": ""}
+    external = _open_conditions(goal, "external")
+    if external:
+        return {"kind": "external", "holder": "external", "reason": external[0]["statement"]}
+    if goal is not None and goal["closed"] and goal["verdict"] is not None:
+        verdict = "達成" if goal["verdict"] == "achieved" else "失敗"
+        return {"kind": "close", "holder": "claude", "reason": f"goalは{verdict}と判定済み"}
+    if goal is not None and not goal["closed"]:
+        recorded = [c for c in goal["conditions"] if c["state"] == "open" and c["bound_type"] in _RECORD_BOUND_TYPES]
+        if recorded:
+            return {"kind": "judge", "holder": "claude", "reason": f"条件『{recorded[0]['statement']}』は記録に結んである。済みと記す番"}
+    if goal is not None and goal["conditions"] and all(c["state"] != "open" for c in goal["conditions"]):
+        return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ"}
+    if open_children:
+        return {"kind": "children", "holder": "claude", "reason": ""}
+    if goal is not None and not goal["closed"]:
+        # 子の作業は閉じたのに、その条件がまだ開いている（子のgoalの判定待ち）。
+        # goal_serviceの「束縛先は閉じたが未判定」と同じで、Claudeが子を判定する番
+        unjudged = [
+            c for c in goal["conditions"]
+            if c["state"] == "open" and c["bound_type"] == "activity" and c["bound_status"] == "completed"
+        ]
+        if unjudged:
+            return {"kind": "judge", "holder": "claude", "reason": f"子『{unjudged[0]['bound_title']}』は閉じたが、条件の判定がまだ"}
+    if status == "in_progress":
+        touched = _parse_time(a.get("last_touch_at"))
+        if touched is not None and (now - touched).total_seconds() > STALLED_AFTER_HOURS * 3600:
+            return {"kind": "stalled", "holder": "claude", "reason": "in_progressのまま触られていない"}
+        return {"kind": "working", "holder": "claude", "reason": ""}
+    return {"kind": "idle", "holder": "none", "reason": "まだ誰も着手していない"}
+
+
+def _root_causes(start: int, edges: dict[int, list[int]], stop: dict[int, dict]) -> list[int]:
+    """依存先・子をたどり、それ自身はdep・childrenでない開いたアクティビティを集める。"""
+    found: list[int] = []
+    seen = {start}
+    stack = list(reversed(edges.get(start, [])))
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        kind = stop[node]["kind"]
+        if kind in _CHAINED_KINDS:
+            stack.extend(reversed(edges.get(node, [])))
+        elif kind != "done":
+            found.append(node)
+    return found
+
+
+def _holder_from(roots: list[int], stop: dict[int, dict]) -> str:
+    holders = {stop[r]["holder"] for r in roots}
+    for holder in ("human", "external", "claude"):
+        if holder in holders:
+            return holder
+    return "none"
+
+
+def _children_summary(kids: list[int], stop: dict[int, dict]) -> dict | None:
+    """子の止まり方の内訳。親の行で「子4: 人の回答待ち1・止まってる1・完了2」と出すため。"""
+    if not kids:
+        return None
+    by_kind: dict[str, int] = {}
+    for kid in kids:
+        kind = stop[kid]["kind"]
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    return {"total": len(kids), "open": len(kids) - by_kind.get("done", 0), "by_kind": by_kind}
+
+
+def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = False, now: datetime | None = None) -> dict:
+    now = now or datetime.now(UTC)
+    acts = _load_activities(conn, include_resting)
+    ids = sorted(acts)
+    goals, children = _load_goals(conn, ids)
+    deps = _load_dependencies(conn, ids)
+    asks = _load_open_asks(conn, ids)
+    tags = get_entity_tags_batch(conn, "activity_tags", "activity_id", ids)
+    last_logs = _load_last_logs(conn, ids)
+    log_days = _load_log_days(conn, ids, now)
+
+    depends_on: dict[int, list[int]] = {}
+    blocks: dict[int, list[int]] = {}
+    for dependent, dependency in deps:
+        depends_on.setdefault(dependent, []).append(dependency)
+        blocks.setdefault(dependency, []).append(dependent)
+    parents: dict[int, list[int]] = {}
+    for parent, kids in children.items():
+        for kid in kids:
+            if kid in acts and parent in acts:
+                parents.setdefault(kid, []).append(parent)
+    children = {p: [k for k in kids if k in acts] for p, kids in children.items() if p in acts}
+
+    def _is_open(i: int) -> bool:
+        return acts[i]["status"] != "completed"
+
+    stop: dict[int, dict] = {}
+    for i in ids:
+        a = acts[i]
+        stop[i] = _classify(
+            a,
+            goal=goals.get(i),
+            asks=asks.get(i, []),
+            open_deps=[d for d in depends_on.get(i, []) if _is_open(d)],
+            open_children=[c for c in children.get(i, []) if _is_open(c)],
+            now=now,
+        )
+
+    # 根っこ: depは開いた依存先、childrenは開いた子をたどる。
+    chain_edges: dict[int, list[int]] = {}
+    for i in ids:
+        if stop[i]["kind"] == "dep":
+            chain_edges[i] = [d for d in depends_on.get(i, []) if _is_open(d)]
+        elif stop[i]["kind"] == "children":
+            chain_edges[i] = [c for c in children.get(i, []) if _is_open(c)]
+    for i in ids:
+        if stop[i]["kind"] not in _CHAINED_KINDS:
+            continue
+        roots = _root_causes(i, chain_edges, stop)
+        stop[i]["root_causes"] = roots[:_MAX_ROOT_CAUSES]
+        stop[i]["root_cause_count"] = len(roots)
+        stop[i]["holder"] = _holder_from(roots, stop)
+        if roots:
+            first = acts[roots[0]]
+            label = KIND_LABELS[stop[roots[0]]["kind"]]
+            more = f" ほか{len(roots) - 1}件" if len(roots) > 1 else ""
+            stop[i]["reason"] = f"#{first['id']} {first['title']}（{label}）{more}"
+        else:
+            # 輪になった依存など、たどっても開いた根っこに着かない
+            stop[i]["reason"] = "依存か親子が輪になっていて根っこが無い"
+
+    counts: dict[str, int] = {}
+    items = []
+    for i in ids:
+        a = acts[i]
+        touched = _parse_time(a["last_touch_at"])
+        hours = int((now - touched).total_seconds() // 3600) if touched else None
+        description = a["description"] or ""
+        tag_list = tags.get(i, [])
+        item = {
+            "id": i,
+            "title": a["title"],
+            "status": a["status"],
+            "domains": _domains(tag_list),
+            "tags": tag_list,
+            "created_at": a["created_at"],
+            "last_touch_at": a["last_touch_at"],
+            "hours_since_touch": hours,
+            "closed_at": a["closed_at"],
+            "description": description[:_DESCRIPTION_LIMIT],
+            "description_truncated": len(description) > _DESCRIPTION_LIMIT,
+            "stop": {"label": KIND_LABELS[stop[i]["kind"]], **stop[i]},
+            "stuck": stop[i]["kind"] in STUCK_KINDS,
+            "children_summary": _children_summary(children.get(i, []), stop),
+            "parents": parents.get(i, []),
+            "children": children.get(i, []),
+            "depends_on": depends_on.get(i, []),
+            "blocks": blocks.get(i, []),
+            "asks": asks.get(i, []),
+            "goal": goals.get(i),
+            "last_log": last_logs.get(i),
+            "log_days": log_days.get(i),
+        }
+        items.append(item)
+        # 親・子・依存先として載っただけの寝かせた作業は、隠すときは数えない
+        if a["status"] != "completed" and (include_resting or a["status"] not in RESTING_STATUSES):
+            counts[stop[i]["kind"]] = counts.get(stop[i]["kind"], 0) + 1
+    return {
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "activities": items,
+        "counts": counts,
+        "kind_labels": KIND_LABELS,
+    }
+
+
+def _load_last_logs(conn: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    """アクティビティごとの、いちばん新しいログ（取り消したものは除く）。"""
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    result: dict[int, dict] = {}
+    for r in conn.execute(
+        f"""
+        SELECT r.source_id AS activity_id, l.id, l.title, l.created_at
+        FROM relations r JOIN discussion_logs l ON l.id = r.target_id
+        WHERE r.source_type = 'activity' AND r.target_type = 'log'
+          AND r.source_id IN ({id_list}) AND l.retracted_at IS NULL
+        ORDER BY l.created_at DESC, l.id DESC
+        """
+    ):
+        result.setdefault(r["activity_id"], {"id": r["id"], "title": r["title"], "created_at": r["created_at"]})
+    return result
+
+
+_SPARK_DAYS = 14
+
+
+def _load_log_days(conn: sqlite3.Connection, ids: list[int], now: datetime) -> dict[int, list[int]]:
+    """アクティビティごとの、直近_SPARK_DAYS日の1日あたりのログ数（古い日→今日）。動いた跡を小さな棒で見せるため。"""
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    today = now.astimezone(UTC).date()
+    result: dict[int, list[int]] = {}
+    for r in conn.execute(
+        f"""
+        SELECT r.source_id AS activity_id, date(l.created_at) AS day, COUNT(*) AS n
+        FROM relations r JOIN discussion_logs l ON l.id = r.target_id
+        WHERE r.source_type = 'activity' AND r.target_type = 'log'
+          AND r.source_id IN ({id_list}) AND l.retracted_at IS NULL
+          AND l.created_at >= datetime(?, '-{_SPARK_DAYS} days')
+        GROUP BY r.source_id, date(l.created_at)
+        """,
+        (now.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),),
+    ):
+        try:
+            age = (today - datetime.strptime(r["day"], "%Y-%m-%d").date()).days
+        except (TypeError, ValueError):
+            continue
+        if 0 <= age < _SPARK_DAYS:
+            days = result.setdefault(r["activity_id"], [0] * _SPARK_DAYS)
+            days[_SPARK_DAYS - 1 - age] += r["n"]
+    return result
+
+
+def get_work_board(include_resting: bool = False) -> dict:
+    conn = get_connection()
+    try:
+        return build_board_with_conn(conn, include_resting=include_resting)
+    finally:
+        conn.close()
+
+
+def resolve_condition(condition_id: int, state: str, note: str) -> dict:
+    """人が条件を済み（satisfied）か不要（waived）にする。noteは必須（何で済んだか・なぜ要らないか）。
+
+    goal_service.update_goal を通す（人の条件をsatisfiedにするときの「答えの在り処」の
+    確かめ、goalの状態の再計算などを同じ道で行うため）。
+    """
+    from src.services import goal_service
+
+    if state not in ("satisfied", "waived"):
+        return {"error": {"code": "VALIDATION_ERROR", "message": "state must be satisfied or waived"}}
+    if not isinstance(note, str) or not note.strip():
+        return {"error": {"code": "VALIDATION_ERROR", "message": "note is required"}}
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT gc.goal_id, gc.actor, gc.state, gc.bound_type, gc.bound_id, g.closed,
+                   CASE WHEN gc.bound_type = 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id) END
+                       AS ask_status
+            FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+            WHERE gc.id = ?
+            """,
+            (condition_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return {"error": {"code": "NOT_FOUND", "message": f"condition {condition_id} not found"}}
+    refusal = _unresolvable_reason(row)
+    if refusal is not None:
+        return {"error": {"code": "CONFLICT", "message": refusal}}
+    change = {"op": "set", "id": condition_id, "state": state, "note": note.strip(), "checked_by": "human"}
+    result = goal_service.update_goal(row["goal_id"], changes=[change])
+    if "info" in result and "error" not in result:
+        # GOAL_CLOSEDなど、書き込まずに返ってきたもの。成功に見せない
+        return {"error": {"code": "CONFLICT", "message": f"条件を変えられなかった（{result['info']}）"}}
+    return result
+
+
+def _unresolvable_reason(row: sqlite3.Row) -> str | None:
+    """人がボードから済み・不要にしてよい条件か。だめならその理由。
+
+    ボードに番号付きで出すのと同じ範囲（開いたgoalの、開いている人・外部の条件で、
+    子の作業や記録に結んでいないもの）だけを受け付ける。open askに結んだ条件は、
+    askに答えるのが筋なので受け付けない。
+    """
+    if row["closed"]:
+        return "goalはもう判定済み"
+    if row["state"] != "open":
+        return "条件はもう開いていない"
+    if row["actor"] not in ("human", "external"):
+        return "Claudeの条件は人からは変えない"
+    if row["bound_type"] == "activity" or row["bound_type"] in _RECORD_BOUND_TYPES:
+        return "作業や記録に結んだ条件は、そちらが済めば済む"
+    if row["bound_type"] == "ask" and row["ask_status"] == "open":
+        return "askに結んだ条件。askに答えて"
+    return None
+
+
+def _excerpt(text: str) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= _PROGRESS_EXCERPT else text[:_PROGRESS_EXCERPT] + "…"
+
+
+def _find_refs(texts: list[str]) -> dict:
+    """記録の本文に出てくるPRのURLとブランチ名を、出てきた順に重ねずに拾う。"""
+    prs: list[dict] = []
+    branches: list[str] = []
+    seen_pr: set[str] = set()
+    for text in texts:
+        chunk = (text or "")[:_SCAN_LIMIT]
+        for m in _PR_URL_RE.finditer(chunk):
+            url = m.group(0)
+            if url not in seen_pr:
+                seen_pr.add(url)
+                prs.append({"url": url, "owner": m.group(1), "repo": m.group(2), "number": int(m.group(3))})
+        for pattern in (_BRANCH_AFTER_WORD_RE, _BRANCH_BACKTICK_RE):
+            for m in pattern.finditer(chunk):
+                name = m.group(1).removeprefix("origin/")
+                if "/" not in name or _FILE_SUFFIX_RE.search(name) or name.startswith(("http", "/")):
+                    continue
+                if name not in branches:
+                    branches.append(name)
+    return {"prs": prs, "branches": branches}
+
+
+def get_activity_progress(activity_id: int, log_limit: int = _PROGRESS_LOG_LIMIT) -> dict:
+    """1つの作業の「どこまでやったか」: 新しい順のログ、関係する決定・資材、
+    この作業にcheck-inしたセッション、記録に出てくるPR・ブランチ。読むだけ。"""
+    conn = get_connection()
+    try:
+        act = conn.execute(
+            "SELECT id, title, description, status FROM activities WHERE id = ?", (activity_id,)
+        ).fetchone()
+        if act is None:
+            return {"error": {"code": "NOT_FOUND", "message": f"activity {activity_id} not found"}}
+
+        def related(kind: str, table: str, columns: str, order: str) -> list[sqlite3.Row]:
+            return conn.execute(
+                f"""
+                SELECT {columns} FROM relations r JOIN {table} x ON x.id = r.target_id
+                WHERE r.source_type = 'activity' AND r.source_id = ? AND r.target_type = ?
+                  AND x.retracted_at IS NULL
+                ORDER BY {order}
+                """,
+                (activity_id, kind),
+            ).fetchall()
+
+        log_rows = related("log", "discussion_logs", "x.id, x.title, x.content, x.created_at", "x.created_at DESC, x.id DESC")
+        decision_rows = related("decision", "decisions", "x.id, x.title, x.created_at", "x.created_at DESC, x.id DESC")
+        material_rows = related(
+            "material", "materials", "x.id, x.title, x.content, x.created_at, x.updated_at",
+            "COALESCE(x.updated_at, x.created_at) DESC, x.id DESC",
+        )
+        session_rows = conn.execute(
+            """
+            SELECT host, cwd, harness, last_heartbeat_at, last_checkin_at, ended_at
+            FROM sessions WHERE last_checkin_activity_id = ?
+            ORDER BY last_checkin_at DESC LIMIT 5
+            """,
+            (activity_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    texts = [act["description"] or ""]
+    texts += [r["content"] for r in log_rows]
+    texts += [r["title"] + "\n" + (r["content"] or "") for r in material_rows]
+    refs = _find_refs(texts)
+    return {
+        "activity_id": activity_id,
+        "logs": [
+            {"id": r["id"], "title": r["title"], "created_at": r["created_at"], "excerpt": _excerpt(r["content"])}
+            for r in log_rows[:log_limit]
+        ],
+        "log_count": len(log_rows),
+        "decisions": [{"id": r["id"], "title": r["title"], "created_at": r["created_at"]} for r in decision_rows[:8]],
+        "materials": [
+            {"id": r["id"], "title": r["title"], "updated_at": r["updated_at"] or r["created_at"]}
+            for r in material_rows[:8]
+        ],
+        "sessions": [
+            {
+                "host": r["host"],
+                "cwd": r["cwd"],
+                "harness": r["harness"],
+                "last_heartbeat_at": r["last_heartbeat_at"],
+                "last_checkin_at": r["last_checkin_at"],
+                "ended": r["ended_at"] is not None,
+            }
+            for r in session_rows
+        ],
+        "prs": refs["prs"],
+        "branches": refs["branches"],
+    }

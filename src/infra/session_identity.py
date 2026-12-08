@@ -51,6 +51,9 @@ BRIDGE_SESSION_HEADER = "x-calm-bridge-session-id"
 # 改名前の旧ヘッダ名。改名前のコードで起動した launcher は新しいサーバーに接続
 # し直しても旧ヘッダしか送らないため、新ヘッダが無いときのフォールバックとして読む。
 LEGACY_BRIDGE_SESSION_HEADER = "x-cc-memory-bridge-session-id"
+# 従来の初期化（initialize）で張ったstreamable HTTPの接続でクライアントが毎回送る、
+# 接続ごとのセッションID。
+MCP_SESSION_HEADER = "mcp-session-id"
 
 # launcher 側の登録ファイル生成（register_launcher_session）が祖先 pid チェーンを
 # さかのぼる最大段数。resolve_cli_session（`~/.claude/sessions/<pid>.json` を
@@ -112,29 +115,53 @@ def _ephemeral_session_id() -> str | None:
         return None
 
 
+def _in_http_request() -> bool:
+    """HTTPのリクエストを処理している最中かを返す。"""
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        get_http_request()
+    except Exception:
+        return False
+    return True
+
+
 def get_caller_session_id() -> str | None:
     """呼び出し元の識別子を解決する。
 
     launcher.py 経由（X-Calm-Bridge-Session-Id ヘッダ、無ければ旧名の
     X-CC-Memory-Bridge-Session-Id ヘッダ）の呼び出しは、
-    calm server の再起動をまたいで不変な識別子を返す。ヘッダが無い
-    呼び出し元（本ヘッダを付与しない MCP クライアント）、および HTTP
-    リクエストコンテキスト外からの呼び出し（import失敗・get_http_headers()
-    自体の失敗を含む）は、ctx.session_id（ephemeral。stateless HTTP ではリクエスト単位で、リクエストごとに変わりうる）
-    にフォールバックする。
+    calm server の再起動をまたいで不変な識別子を返す。
+    ヘッダを付けない HTTP の呼び出し元（コネクタ・直接接続）は、従来の
+    初期化で張った接続の Mcp-Session-Id を返し、それも無ければ None を返す。
+    2026-07-28 のプロトコルや stateless の接続では ctx.session_id が
+    リクエストごとに変わり、識別子として使えないため。
+    HTTP リクエストの外からの呼び出し（stdio・メモリ内の接続・テスト）は
+    ctx.session_id（ephemeral）にフォールバックする。
     """
+    if not _in_http_request():
+        # HTTPリクエストの外（stdio・メモリ内の接続・テスト）は、接続ごとに1つの値になる
+        return _ephemeral_session_id()
+
     try:
         from fastmcp.server.dependencies import get_http_headers
 
-        headers = get_http_headers()
+        headers = get_http_headers(include={MCP_SESSION_HEADER})
     except Exception:
-        return _ephemeral_session_id()
+        return None
 
     for header in (BRIDGE_SESSION_HEADER, LEGACY_BRIDGE_SESSION_HEADER):
         stable_id = headers.get(header)
         if isinstance(stable_id, str) and stable_id.strip():
             return stable_id.strip()
-    return _ephemeral_session_id()
+    # 起動器を通らないHTTPの呼び出し元（コネクタ・プラグイン無しの直接接続）。
+    # 従来の初期化で張った接続にはセッションIDがあり、接続の間は変わらない。
+    # 2026-07-28のプロトコルやstatelessの接続には無く、ctx.session_idは
+    # リクエストごとに変わるため、識別子無しとして扱う（記録・重複除けをしない）。
+    negotiated = headers.get(MCP_SESSION_HEADER)
+    if isinstance(negotiated, str) and negotiated.strip():
+        return negotiated.strip()
+    return None
 
 
 # サブエージェント内のCALM呼び出しに PreToolUse hook（hooks/agent_identity_hook.py）が足す引数名。

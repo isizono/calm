@@ -20,6 +20,10 @@ from pathlib import Path
 
 from src.db import get_connection
 from src.middleware.arg_alias_middleware import is_known_alias
+from src.services.ask_constants import (
+    AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
+    AUTO_ASK_TAG,
+)
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
 from src.services.tag_service import resolve_tag_ids
@@ -35,14 +39,6 @@ MAX_EXAMPLES = 5
 AUDIT_TAG = "workflow-audit"
 SMELL_KIND = "custom:workflow_smell"
 SIGNAL_SOURCE = "tool:audit_workflow"
-
-# calm-line のStop hookが、返事待ちのまま止まったセッションの最後の応答から作るaskの目印。
-AUTO_ASK_TAG = "stop-escalation"
-# 自動ask（hooks/absent_ask_hook.py）で設計上いつも起きる取り下げの理由。雑音に数えない
-AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (
-    "ユーザーがセッションに戻って直接やりとりしたため取り下げ",
-    "同じセッションの新しい依頼で置き換えたため取り下げ",
-)
 
 # サブエージェントが親へ結果を返すときにハーネスが呼ぶツールの名前。
 HANDBACK_TOOL = "SubagentHandback"
@@ -357,7 +353,9 @@ def _detect_auto_ask_noise(conn: sqlite3.Connection, window: _Window, _: _Baseli
 # ツール引数の誤りとして記録される例外の形。pydanticの引数検証（call[ツール名]）と、
 # ArgAliasMiddlewareの例つきエラーの2種類。それ以外の machine_error は数えない。
 _CALL_VALIDATION = re.compile(r"^ValidationError: \d+ validation errors? for call\[")
-_ALIAS_ERROR = re.compile(r"^ToolError: \w+: (?:必須引数 .+ がありません|.+ の別名で、値が食い違っています)", re.S)
+_ALIAS_ERROR = re.compile(
+    r"^ToolError: \w+: (?:必須引数 .+ がありません|.+ の別名で、値が食い違っています|引数 .+ は受けません)", re.S
+)
 # 引数名は行頭、種別は次の行の [type=...]。input_value には呼び出しの実値が入るため、
 # 引数名と種別のほかは読まない。"__" で始まる名前はハーネスが引数を解釈できなかった印で、
 # 呼び出し側が書いた引数名ではない。
@@ -379,6 +377,8 @@ def _is_arg_error(summary: str) -> bool:
 def _arg_error_label(summary: str) -> str:
     """signal1行を、呼び出しの実値を含まない短い見出しにする。"""
     if summary.startswith("ToolError"):
+        if "は受けません" in summary.split("\n", 1)[0]:
+            return "別のツール向けの引数"
         return "必須引数の不足か、別名の食い違い"
     fields = [(m["arg"], m["type"]) for m in _FIELD_ERROR.finditer(summary)]
     if not fields:

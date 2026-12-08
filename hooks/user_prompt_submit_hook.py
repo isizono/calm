@@ -123,8 +123,8 @@ def main() -> None:
         # 起こさないよう降ろす。
         try:
             HookState.cancel_idle_sweep(session_id)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"user_prompt_submit_hook.py cancel_idle_sweep error: {e!r}", file=sys.stderr)
         # 3.2 人が戻ってきたら、返事待ちの依頼をaskにする待ちを止め、作った自動askを
         # 取り下げる（hooks/absent_ask_hook.py）。人の発話でないターン（裏の作業の
         # 報告等）では何もしない（待っていた依頼は次のStopが待ち始めた時刻ごと引き継ぐ）。
@@ -133,8 +133,8 @@ def main() -> None:
                 from hooks.absent_ask_hook import on_user_returned
 
                 on_user_returned(session_id)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py on_user_returned error: {e!r}", file=sys.stderr)
 
         # 3.5 add_ask通知の二重網（add_ask後の回答待ちhookが無いハーネスや、
         # 待機が途切れた場合のフォールバック）。identity解決には一切触れない。他のnudgeより優先する
