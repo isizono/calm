@@ -162,6 +162,11 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                recommended:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags

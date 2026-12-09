@@ -25,7 +25,7 @@ last-synced-migration: 0077
 
 | 名前 | 型 | 必須 | デフォルト | 説明 |
 | --- | --- | --- | --- | --- |
-| items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?, supersedes?}` |
+| items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?, supersedes?, ask?}` |
 
 **items詳細**:
 - `decision`: 決定内容。題か本文が`[議論中]`で始まる要素（頭の空白は見ない）は`ITEM_ERROR`になり作られない。未決の論点はdecisionにせず、作業のgoalに人の条件（`actor='human'`）として置き、合意してからdecisionにする（`resolves`でその条件を閉じられる）。この印を持つ既存のdecisionは`pull_precedents`の判例から外れる（2.32）。
@@ -35,6 +35,12 @@ last-synced-migration: 0077
 - `propagate_to`: `{type: "habit" | "tag_note", content: string, tag?: string}`。tagはtype="tag_note"のとき必須。type="tag_note"は教訓・注意点のみに使い、仕様・手順の全文転記には使わない。
 - `resolves`: このdecisionが答えになるgoal条件のidの配列（`add_logs`の各itemも同じ引数を持つ）。同じitemのSAVEPOINTの中で、各条件を`state='satisfied'`・`bound=(decision, 新id)`・`last_satisfied_at`/`checked_at`=現在・`checked_by='claude'`にする。束縛先がaskなら、同じ書き込みでそのaskを振り分け済みまで進める。openなら呼び出しセッションを回答者としてanswered（回答本文は記録の題を引いた1行で、内部番号は書かない）にし、未振り分けのansweredならそのまま、decisionの記録ならpromoted（`promoted_decision_id`にその記録）、logの記録ならdismissed にする。どちらも`triage_reason`に答えを書いた記録の題と「resolvesで閉じた」を書き、手でtriageしたものと見分けられるようにする。答えはもう記録にあるので、振り分け待ちに残して同じ内容のdecisionを作らせない。条件が無い・openでない・goalが判定済み・activity/decision/log/materialに束縛済み（張り替えるとそのポインタを失う）のいずれかなら当該itemが`ITEM_ERROR`になり、decisionも作られない。ただし、同じaskに結ばれた別の条件を`resolves`で閉じたときに一緒に閉じた条件（同じitemで2つのgoalの条件をまとめて渡した場合、別のitemや後の呼び出しで渡した場合）は、エラーにせず済んだものとして返す。askの振り分けは、同じitemで渡した条件を全部閉じてから、askごとに1回だけ行う。`add_material`には`resolves`が無い（materialは束縛先にはなれるので、materialで答えた待ちは`update_goal`の`edit`で束縛を張って`set`で閉じる）。
 - `supersedes`: このdecisionが置き換える古いdecisionのidの配列。同じitemのSAVEPOINTの中で置き換えの辺（`add_relation(relation_type="supersedes")`と同じ`decision_supersedes`の`replaces`の行）を張り、古いdecisionのpinを新しいdecisionへ移す。無いidを含むと当該itemが`ITEM_ERROR`になり、decisionも作られない。新しい合意が古い決定を覆すと分かっているときは、作成と同時にここで印を付ける（作成後に分かったときは`add_relation`で張る）。
+
+- `ask`: この決定で答えた判断の履歴。`{decided_by, question?, context?, choices?, recommended?, chosen?}`。`decided_by`は必須で`"human"`（人が選んだ）か`"claude"`（人に委ねられてClaudeが選んだ）。`choices`は最大3件・各100字以内で、`choices`があれば`recommended`（選ぶ前に勧めた答え）と`chosen`（選ばれた答え）はそのどれかと一致しなければならない（推奨が覆されたかを比べるため、言い換えを許さない）。選択肢が無いときは`recommended`・`chosen`は自由文（500字以内）。知らないキーを渡すと当該itemが`ITEM_ERROR`になる。
+  - `resolves`がaskに結ばれた条件を閉じるとき: そのaskに`decided_by`・`chosen`を書き、`recommended`はaskにまだ無いときだけ埋める（問いを立てた側の推奨を上書きしない）。`chosen`・`decided_by`は回答時に残った値より優先する（人の回答を書き写しただけのaskを、委ねられてClaudeが選んだと直すのもここで行う）。`chosen`を省くと回答時に残った値を保つ。問い・背景・選択肢はaskにもうあるので、`question`/`context`/`choices`を渡すと`ITEM_ERROR`。askの選択肢にない`chosen`と、askにまだ推奨が無いときの選択肢にない`recommended`も`ITEM_ERROR`。同じaskの別の条件を先の`resolves`で一緒に閉じていた（`already_resolved`で返る）条件を渡したときも、そのaskに書く
+  - 結ばれたaskが無いとき: その場で聞いて決めた判断として、askを1件作る。`question`必須。作るaskは`origin='inline'`、振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id`にこのdecision、回答・振り分けの時刻は今）、`notify_wanted=0`。同じ問い（fingerprint一致）が受け箱で答えを待っている（openか、回答済みで振り分け前）なら、別の行を作らず`ITEM_ERROR`にして、そのaskの`goal_conditions`を`resolves`に渡させる。回答本文は`chosen`、無ければdecisionの題（無ければ本文）。タグはdecisionの有効タグ（topicの継承込み）を`ask_tags`に写し、問いのembeddingはcommit後に足す。振り分け済みなので、同じ問いを後から`add_ask`で受け箱に積むと別の行になる
+  - どちらも同じitemのSAVEPOINTの中で書くので、itemがエラーならaskも書かれない。created要素に`judged_asks`（`[{ask_id, created}]`。`created`は新しく作ったか）が付く
+  - 人に選んでもらった決定・人に委ねられて選んだ決定に付ける。似た問いの過去の判断（誰が選んだか、推奨を覆したか）を後から引くための記録になる
 
 **返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...]}`。
 - `related_decisions`（応答トップレベル、呼び出し全体で同topic内の類似decision上位3件、各`{type, id, title, snippet}`。similarity降順、閾値未満・embeddingサーバー未起動・セッション内で提示済みのdecisionは含まれない）は既存decisionとの矛盾・重複に気づくための導線。
@@ -171,7 +177,9 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 ### 2.35 add_ask
 
-**同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、`context`と最終出現時刻は今回の値で上書きする。`kind`/`choices`/`notify`は今回渡した値を無視して初回投入時の値を保持する。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
+**同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、`context`と最終出現時刻は今回の値で上書きする。`kind`/`choices`/`notify`/`recommended`は今回渡した値を無視して初回投入時の値を保持する。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
+
+**判断の履歴（推奨・選ばれた答え・誰が選んだか）**: `recommended`（任意、選ぶ前に勧めた答え）を渡すと残す。`choices`があればそのどれかと一致しなければならず（外れるとVALIDATION_ERROR）、無ければ自由文（500字以内）。`resolve_ask`のanswerは、回答した人を`decided_by='human'`として残し、回答が`choices`のどれかと完全に一致すればそれを`chosen`（選ばれた答え）にも残す。記録の`resolves`でopenのaskが答えられたときは、誰が選んだかが分からないので`decided_by`は空のままにし、同じitemの`ask`（2.3）で書く。`resolve_ask`のanswerには誰が選んだかを渡す引数が無いので、委ねられてClaudeが選んだ答えは、決定に残すときにitemの`ask`で`decided_by="claude"`と書く。`get_asks`の各askは`origin`（`inbox`=受け箱に積んだ問い、`inline`=その場で決めて`add_decisions`の`ask`で残した判断）・`recommended`・`chosen`・`decided_by`と、推奨と選ばれた答えの両方があるときだけ真偽の入る`overrode_recommendation`（推奨を覆したか。片方でも無ければnull）を持つ。`include_stats`の集計には`by_origin`が付き、`by_status`と直近30日の件数には両方のoriginが入る。
 
 **goalの人の条件への結びつけ**: 人を待つ状態の正本はgoalの人の条件（`actor='human'`）なので、askはそのどれかの束縛先になる。askの行を書いたのと同じトランザクションで次を行い、結んだ条件を`goal_conditions`（各`{condition_id_raw, goal_handle, created}`）として返す。
 - `condition_ids`を渡したとき: それらの条件をこのaskに束縛する（`bound={type:'ask', id}`）。条件はopen・`actor='human'`・未判定のgoalのもので、まだ何にも束縛されていない（かこのaskに束縛済みの）ものに限り、外れるとVALIDATION_ERRORでask自体も作られない。足す条件は無い

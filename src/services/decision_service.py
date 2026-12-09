@@ -121,6 +121,13 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がaskなら
               そのaskを振り分け済み（promoted、promoted_decision_idにこのdecision）まで進める。条件が無い・openでない・activity/decision/log/materialに
               束縛済みのときはitemエラー（decisionも作られない）
+            - ask (dict, optional): この決定で答えた判断。{decided_by (必須、"human"|"claude"),
+              question, context, choices, recommended, chosen}。choicesがあればrecommended・chosenは
+              そのどれか。resolvesがaskに結んだ条件を閉じるときは、そのaskにdecided_by・chosenを書き、
+              recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
+              無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
+              振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
+              created要素に judged_asks [{ask_id, created}] が付く
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -160,9 +167,13 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
             }
         }
 
+    # ask_service は decision_service を import しているため遅延 import にする
+    from src.services import ask_service
+
     created = []
     errors = []
     notify_asks: list[int] = []
+    inline_ask_ids: list[int] = []
     habit_propagated = False
     propagation_failures = []
 
@@ -183,6 +194,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
                 supersedes = _parse_supersedes(item.get("supersedes"))
+                judgment = ask_service.parse_decision_judgment(item.get("ask"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -270,10 +282,24 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     conn, "decision", decision_id, decision=decision, reason=reason
                 )
 
+                # resolvesが閉じる条件のうちaskに結ばれたもの。条件の束縛は次で記録へ張り替わるので先に読む
+                bound_ask_ids = (
+                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment else []
+                )
+
                 # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
                 item_notify: list[int] = []
                 resolved = resolve_conditions_with_conn(
                     conn, resolves, "decision", decision_id, item_notify, session_id=caller_session_id
+                )
+
+                # この決定で答えた判断（誰が選んだか・推奨・選ばれた答え）をaskの行に残す。
+                # 結んだaskが無ければ、その場で決めた判断としてaskを1件作る
+                judged_asks = (
+                    ask_service.record_decision_judgment_with_conn(
+                        conn, judgment, decision_id, bound_ask_ids, session_id=caller_session_id
+                    )
+                    if judgment else []
                 )
 
                 # propagate_to 処理
@@ -313,6 +339,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
                 notify_asks.extend(item_notify)
+                inline_ask_ids.extend(a["ask_id"] for a in judged_asks if a["created"])
                 created_item = {
                     "decision_id": decision_id,
                     "topic_id": topic_id,
@@ -341,6 +368,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     created_item["propagation"] = propagation_result
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if judged_asks:
+                    created_item["judged_asks"] = judged_asks
                 created.append(created_item)
 
             except Exception as e:
@@ -355,6 +384,11 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
+        # その場で決めた判断のaskに問いのembeddingを足す（失敗してもdecisionの記録は成功のまま）
+        try:
+            ask_service.add_judgment_embeddings(conn, inline_ask_ids)
+        except Exception:
+            conn.rollback()
 
         # created分の有効タグを一括取得
         if created:

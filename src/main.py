@@ -441,14 +441,15 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
           （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
+        - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
+          recommended, chosen}。resolvesでaskの条件を閉じるならそのaskに書き、無ければquestion必須で
+          新規作成（2.3節）
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
-        layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
-        precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions、supersedes指定の
-        要素にはsupersedes（とpinが移ればpins_transferred）。形状の詳細は
-        docs/spec/mcp-tools.md 2.3節
+        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
+        resolved_conditions・supersedes/pins_transferred・judged_asksが付く。
+        propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -2417,6 +2418,7 @@ def add_ask(
     choices: list[str] | None = None,
     notify: bool = True,
     condition_ids: list[int] | None = None,
+    recommended: str | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
@@ -2425,11 +2427,10 @@ def add_ask(
 
     同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
     （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    詳細はdocs/spec/mcp-tools.mdの2.35節。similar_asksで同型の問いに一貫した裁定が続いていれば、
+    similar_asksで同型の問いに一貫した裁定が続いていれば、
     `ask-distill` skillでメタaskの起票を検討する。
 
-    notify=Trueのaskが回答・処理済みになると、Claude CodeではCALMのhookがこのセッションを起こす
-    （Monitor不要）。push未着でも次回のcheck_in/get_asksで拾える（正はpull）。
+    notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
 
     Args:
         question: 問い本文（空不可、500字以内）
@@ -2442,11 +2443,12 @@ def add_ask(
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
         condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
             このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
+        recommended: 推奨（choicesがあればそのどれか）
 
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。notify_pathは
-        未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
+        各最大3件、embeddingサーバー未起動時は空）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
@@ -2460,6 +2462,7 @@ def add_ask(
         session_id=get_caller_session_id(),
         notify=notify,
         condition_ids=condition_ids,
+        recommended=recommended,
     )
 
 
@@ -2769,6 +2772,9 @@ async def http_get_asks(request: Request) -> JSONResponse:
     kind = request.query_params.get("kind")
     if kind is not None:
         kwargs["kind"] = kind
+    origin = request.query_params.get("origin")
+    if origin is not None:
+        kwargs["origin"] = origin
     raw_triage = request.query_params.get("triage_pending_only")
     if raw_triage is not None:
         triage_pending_only = _parse_bool_param(raw_triage)
