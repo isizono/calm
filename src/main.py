@@ -89,8 +89,9 @@ from src.skill_catalog import build_skill_provider
 logger = logging.getLogger(__name__)
 
 
-# Instructions injected into the MCP server
-RULES = """# CALM 利用ガイド
+# Instructions injected into the MCP server。リモート向けの版は頼み方の節の後ろに注記を挟むので、
+# その位置で前後に分けて持つ（RULESは前後をつないだもの）
+_RULES_HEAD = """# CALM 利用ガイド
 
 CALMは過去の会話の文脈（トピック・決定事項・ログ・アクティビティ・資材）を取得・記録し、次のセッションへ引き継ぐツール群です。
 
@@ -113,7 +114,8 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 人に返事や作業を頼むとき
 
-応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。
+応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。"""
+_RULES_TAIL = """
 
 ## 内部識別子を外に出さない
 
@@ -125,6 +127,7 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 
 詳細はcalm:man skillを参照してください。
 """
+RULES = _RULES_HEAD + _RULES_TAIL
 
 
 # リモート（コネクタ。CALM_URLでリモートへつなぐプラグインも同じ指示文を受け取る）では、依頼欄を
@@ -134,17 +137,13 @@ _REMOTE_ASK_NOTE = (
     "回答でセッションが起こされることもありません。離席中の人の判断や作業を待つなら`add_ask`で積み"
     "（止める作業を`blocks`に）、回答は自動では届かないので`check_in`か`get_asks`で確かめます。"
 )
-_REMOTE_NOTE_ANCHOR = "\n\n## 内部識別子を外に出さない"
 
 
 def build_instructions(remote: bool = False) -> str:
     """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す"""
-    if not remote:
-        return RULES
-    head, sep, tail = RULES.partition(_REMOTE_NOTE_ANCHOR)
-    if not sep:
-        raise RuntimeError("RULESに頼み方の節の後ろの見出しが見つからない")
-    return f"{head}\n\n{_REMOTE_ASK_NOTE}{sep}{tail}"
+    if remote:
+        return f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}"
+    return RULES
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:

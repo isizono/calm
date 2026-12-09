@@ -186,12 +186,11 @@ class TestRemoteInstructions:
         assert remote.instructions != RULES
 
     def test_remote_instructions_only_add_the_note_at_the_end_of_the_ask_section(self):
-        """リモート版は、頼み方の節の末尾に注記を1段落足すだけで、ほかはローカルと同じ"""
-        from src.main import _REMOTE_ASK_NOTE, RULES, build_instructions
+        """リモート版の注記は、頼み方の節の末尾に入る（ほかの節に紛れない）"""
+        from src.main import _REMOTE_ASK_NOTE, build_instructions
 
         remote = build_instructions(remote=True)
 
-        assert remote.replace("\n\n" + _REMOTE_ASK_NOTE, "", 1) == RULES
         section = remote.split("## 人に返事や作業を頼むとき", 1)[1].split("\n## ", 1)[0]
         assert section.rstrip().endswith(_REMOTE_ASK_NOTE)
 
