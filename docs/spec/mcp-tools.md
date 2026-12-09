@@ -264,8 +264,15 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 印だけの人待ちの活動: statusがpendingかin_progressで、題名の頭が`[未合意]`・`[確認]`・`[承認待ち]`などか、説明に「未合意」「承認待ち」「返事待ち」「聞いたが未回答」「ブロッカー: ユーザー」などがあり（実データではpendingで作られていた）、かつその待ちがaskにもgoalの人の条件にも記録されていないもの（openのaskが止めている・その活動の未判定goalに人担当のopen条件がある・未判定goalの人担当のopen条件がその活動に束縛されている、のどれも無い）。記録されていれば、そのaskか条件の側で突き合わせ、活動では数えない（待ちの源を二重にしない）。印は条件に移し終えるまでの経過措置で、check_inは`control.unrecorded_wait`で条件にするよう案内する。待ち始めは作成時刻（最終更新はcheck_inのたびに今へ進むため使わない）。語は題名と説明の先頭600字から取る
 - 捨てる語・ありふれた語には件数の下限（50件・20件）がある。記録が少ないうちに、どの語も捨てられて照合が働かなくなるのを防ぐ
 
-### 4.1c ユーザーに質問する前の確かめ（find_answers・add_askのanswer_candidates）
+### 4.1c ユーザーに質問する前の確かめ（find_answers・add_askのanswer_candidates・past_judgments）
 `find_answers(question)`は、項目に結び付かない自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順（活動・資材は最終更新、ほかは作成時刻）に最大5件返す。返り値は`{concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}`。照合の規則は4.1bと同じで、待ち始め・スレッド・主題による絞り込みは無い。質問から使える語が1つしか無ければ1語の一致でよい。`add_ask`の応答にも、起票した問いについて同じ結果が`answer_candidates`として付く（見つかったときだけ。読み方は`answer_candidates_hint`）。
+
+`find_answers`の応答には、同じ語の問いに過去に出た判断も付く（見つかったときだけ）。`add_ask`の応答にも、起票した問いについて同じものが付く。人に聞く前に、似た問いで誰が選んだか（人か、委ねられたClaudeか）と、勧めた答えが覆されたかを見るため。
+- `past_judgments`: 最大3件、各`{id_raw, question, answer, decided_by, recommended, overrode_recommendation, origin, answered_at, decision_id_raw, matched}`。`question`はaskの問いの1行（「決めてほしいこと」の行、無ければ見出し以外の最初の行。自動askの頭の「（作業の題名｜場所）」は外す）を60字に縮めたもの。`answer`は`chosen`（選ばれた答え）、無ければ回答本文を120字に縮めたもの。`decided_by`・`recommended`・`overrode_recommendation`・`origin`は`get_asks`と同じ意味（2.35）で、判断の履歴を残す前に答えたaskでは`decided_by`などが空（null）。`decision_id_raw`は振り分けで作った（または`resolves`・itemの`ask`で答えた）決定
+- `past_judgments_summary`: 合った全件の内訳 `{count, decided_by: {human, claude, unknown}, with_recommendation, overrode_recommendation}`。`unknown`は誰が選んだか残っていないもの。`with_recommendation`は推奨と選ばれた答えの両方があるもの、`overrode_recommendation`はそのうち推奨が覆されたもの
+- `past_judgments_hint`: 読み方。同じ問いに答えが出ていれば聞かずに進め、聞くなら勧める答えを過去の選ばれ方に照らして決める。委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない。メタaskは`ask-distill`）
+- 相手は振り分け済み（`promoted`）と回答済み（`answered`）の`kind='ask'`のaskで、`answered_at`の新しい順に500件まで。見送り（`dismissed`）・取り下げ（`withdrawn`）・回答待ち（`open`）は判断ではないので数えない（回答待ちの同じ問いは`add_ask`の重複・`similar_asks`の側で分かる）
+- 照合は`find_answers`と同じ語の規則（捨てる語・ありふれた語、埋め込みは使わない）。質問から使える語のうち2語以上（使える語が1つなら1語）がaskの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。並びは合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順
 
 ### 4.1d 記録の形の検査
 - `add_topic` / `add_activity` / `add_material`、およびタグを全置換する`update_activity(tags=)` / `update_material(tags=)`は、タグに`domain:`が1つも無ければ`DOMAIN_TAG_REQUIRED`で拒否する（ツールの入口で見る。サーバー自身が作る記録＝点検の資材・tag notesの退避は対象外）。判定は別名を解決した後で行い、domainタグの別名になっている素タグも数える。タグの全置換では、置換前の記録にもdomainが無ければdomainの無い置換を通す（domainを持つ記録からdomainを外す置換だけを拒否する。domainの無い古い記録で、読んだタグを付け替える呼び出しを止めないため）。decision/logは所属topicのタグを継承するので、明示タグには求めない。

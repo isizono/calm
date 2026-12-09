@@ -2389,12 +2389,12 @@ def audit_workflow(
 def find_answers(question: str) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
-    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件返す。
-    語の一致で決定論的に引く（同義語をまとめ、ありふれた語と、待ちを言い直しただけの記録は除く）。
-    答えが分かれば聞かずに進める。
+    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件と、
+    同じ語の問いに過去に出た判断（誰が選んだか・推奨が覆されたか）を返す。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。
 
     Returns:
-        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}
+        {concepts, records: [{type, id_raw, title, matched, excerpt}], past_judgments?}
     """
     conn = get_connection()
     try:
