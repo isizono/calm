@@ -67,7 +67,6 @@ def test_closed_ones_are_shown_once_before_the_list_and_leave_it(temp_db):
     assert "まだ動いている相談" in first[listing:]
     assert _status(stale) == "shelved"
     assert _HEADING not in second
-    assert session_start_hook._AUTOCLOSE_NOTE in first[heading:listing]
 
 
 def test_nothing_is_shown_when_nothing_closed(temp_db):
@@ -164,7 +163,6 @@ def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in section
     assert f"- #{work} 棚を組み立てる（shelved）" in section
     assert "まだ動いている作業" not in section
-    assert session_start_hook._AUTOCLOSE_NOTE_WITH_STALE in section
     assert (_status(oneoff), _status(work), _status(fresh)) == ("shelved", "shelved", "pending")
 
 
@@ -192,3 +190,24 @@ def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch)
     text = session_start_hook._build_session_context()
 
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in text[text.index(_HEADING) :]
+
+
+def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    _stale_oneoff("観葉植物の相談")
+
+    text = session_start_hook._build_session_context()
+
+    assert "一回きりの相談・調査を閉じた" in text[text.index(_HEADING) :]
+
+
+def test_note_does_not_say_one_offs_only_when_stale_work_was_closed(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    _stale_oneoff("観葉植物の相談")
+    _stale_work("棚を組み立てる")
+
+    text = session_start_hook._build_session_context()
+
+    section = text[text.index(_HEADING) :]
+    assert "棚を組み立てる" in section
+    assert "一回きりの相談・調査を閉じた" not in section

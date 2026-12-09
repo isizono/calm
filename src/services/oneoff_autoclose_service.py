@@ -13,7 +13,7 @@ judge_goalだけが行う）。閉じ方（completed/shelved）の決め方は�
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
-from src.config import SNOOZE_DURATION_DAYS
+from src import config
 from src.services.signal_service import capture_signal_safe
 
 # activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
@@ -299,7 +299,7 @@ def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
         return clause, statuses
     return (
         f"{clause} AND (status <> 'snoozed' OR updated_at <= ?)",
-        (*statuses, _cutoff(now, SNOOZE_DURATION_DAYS)),
+        (*statuses, _cutoff(now, config.SNOOZE_DURATION_DAYS)),
     )
 
 
@@ -317,11 +317,13 @@ def close_candidates_with_conn(
     """候補を1件ずつ閉じてコミットし、実際に閉じたものだけを返す。
 
     候補のkind（無ければ"oneoff"）で、閉じてよいstatusと理由の書き方を決める。
-    判定のあとに触られた行・statusが変わった行は閉じない（pin・ask・関連など、行に
+    判定のあとに触られた行（statusを変えるとupdated_atも動く）と、閉じてよいstatusで
+    なくなった行（終わった行など）は閉じない（pin・ask・関連など、行に
     触れずに足される止め条件は見直さない。判定から閉じるまでは同じ呼び出しの中で
     一瞬なので、その間に足されたものは次の判定まで待たない）。1件の失敗はsignalに残し、
-    残りを続ける。DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、
-    そこで打ち切る（次回の呼び出しが拾う）。
+    残りを続ける。DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、そこで
+    打ち切る（次回の呼び出しが拾う）。例外は外へ出さない（閉じ終えた分を呼び出し元が
+    必ず表示できるように）。
     """
     closed = []
     for c in candidates:
@@ -343,7 +345,7 @@ def close_candidates_with_conn(
                 (c["status"], now_text, reason, now_text, c["id"], *status_params, _cutoff(now, days)),
             )
             conn.commit()
-        except sqlite3.Error as e:
+        except Exception as e:  # 閉じ終えた分を呼び出し元へ必ず返すため、ここで握る
             conn.rollback()
             capture_signal_safe(
                 "machine_error",

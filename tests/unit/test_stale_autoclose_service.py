@@ -9,6 +9,7 @@ from datetime import timedelta
 import pytest
 
 import src.services.embedding_service as emb
+from src import config
 from src.db import get_connection
 from src.services import goal_service
 from src.services import oneoff_autoclose_service as svc
@@ -203,9 +204,12 @@ def test_candidate_touched_after_selection_is_not_closed(conn):
     assert _row(target)["status"] == "pending"
 
 
-@pytest.mark.parametrize(("snoozed_days_ago", "selected"), [(2, False), (3, True)])
-def test_snoozed_is_selected_only_after_the_snooze_runs_out(conn, snoozed_days_ago, selected):
+@pytest.mark.parametrize(("snoozed_days_ago", "selected"), [(4, False), (5, True)])
+def test_snoozed_is_selected_only_after_the_snooze_runs_out(
+    conn, monkeypatch, snoozed_days_ago, selected
+):
     """閾値が寝かせる期間より短くても、期限前のsnoozedは閉じない。"""
+    monkeypatch.setattr(config, "SNOOZE_DURATION_DAYS", 5)
     _talkers()
     target = _activity(title="棚を組み立てる", tags=WORK, status="snoozed")
     _age(target, days=snoozed_days_ago)
@@ -245,3 +249,58 @@ def test_member_of_an_open_goal_is_kept(conn, judged, selected):
     _age(target)
 
     assert _ids(conn) == ([target] if selected else [])
+
+
+def test_snoozed_row_still_within_its_snooze_is_not_closed_by_a_stale_candidate(conn):
+    """閉じる側もsnoozeの期限を見る（判定のあとで寝かせ直された場合など）。"""
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK, status="snoozed")
+    _age(target, days=2)
+    candidate = {
+        "id": target,
+        "title": "棚を組み立てる",
+        "status": "shelved",
+        "evidence": "成果の記録なし",
+        "idle_days": 2,
+        "kind": "stale",
+    }
+
+    assert svc.close_candidates_with_conn(conn, [candidate], NOW, 1) == []
+    assert _row(target)["status"] == "snoozed"
+
+
+def test_failure_is_signaled_under_the_stale_source(conn):
+    _talkers(n=8)
+    first, broken = (_activity(title=f"作業{i}", tags=WORK) for i in range(2))
+    for activity_id in (first, broken):
+        _age(activity_id)
+    conn.execute(
+        f"CREATE TRIGGER fail_one BEFORE UPDATE ON activities WHEN OLD.id = {broken} "
+        "BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    conn.commit()
+
+    assert [c["id"] for c in svc.close_stale_work_with_conn(conn, NOW, DAYS)] == [first]
+    rows = conn.execute("SELECT kind, source, summary FROM signal_events").fetchall()
+    assert [tuple(r) for r in rows] == [("machine_error", "hook:stale_autoclose", "止まった作業の自動クローズに失敗")]
+
+
+def test_unexpected_error_still_returns_what_was_closed(conn, monkeypatch):
+    _talkers(n=8)
+    first, second = (_activity(title=f"作業{i}", tags=WORK) for i in range(2))
+    for activity_id in (first, second):
+        _age(activity_id)
+    candidates = svc.find_stale_work_with_conn(conn, NOW, DAYS)
+    real_cutoff = svc._cutoff
+    calls = {"n": 0}
+
+    def flaky_cutoff(now, days):
+        if days == DAYS:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("boom")
+        return real_cutoff(now, days)
+
+    monkeypatch.setattr(svc, "_cutoff", flaky_cutoff)
+
+    assert [c["id"] for c in svc.close_candidates_with_conn(conn, candidates, NOW, DAYS)] == [first]
