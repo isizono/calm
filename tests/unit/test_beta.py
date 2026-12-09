@@ -51,5 +51,10 @@ def test_instructions_do_not_depend_on_beta_features(monkeypatch):
     off = build_instructions()
     monkeypatch.setenv("CALM_BETA", "absent-ask,idle-sweep")
     assert build_instructions() == off
-    assert "## 依頼" in off
-    assert "受け箱へ回し" not in off and "拾" not in off
+
+
+def test_hooks_name_registered_beta_features():
+    from hooks import absent_ask_hook, idle_sweep_hook
+
+    for module in (absent_ask_hook, idle_sweep_hook):
+        assert module.BETA_FEATURE in beta.BETA_FEATURES

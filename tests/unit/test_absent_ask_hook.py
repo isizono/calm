@@ -80,6 +80,15 @@ def _stop_payload(message: str | None = REQUEST_MESSAGE, **extra) -> dict:
     return payload
 
 
+def _leave_pending(request: str = "Aを決めて", gen: str = "g1") -> None:
+    """Stop hookが依頼を見つけて待ち始めた状態を作る。"""
+    state = HookState(SESSION)
+    state.set_absent_ask_gen(gen)
+    state.set_absent_ask_pending(
+        {"gen": gen, "request": request, "message": f"m\n## 依頼\n{request}", "cwd": "/w", "minutes": 15}
+    )
+
+
 def _asks(db_path: str) -> list[tuple]:
     conn = sqlite3.connect(db_path)
     try:
@@ -413,11 +422,7 @@ class TestSessionEnds:
             return end_hook.main()
 
     def _leave_pending(self):
-        state = HookState(SESSION)
-        state.set_absent_ask_gen("g1")
-        state.set_absent_ask_pending(
-            {"gen": "g1", "request": "Aを決めて", "message": "m\n## 依頼\nAを決めて", "cwd": "/w", "minutes": 15}
-        )
+        _leave_pending()
 
     def test_session_end_turns_pending_request_into_notifying_ask(self, temp_db):
         _checked_in_activity()
@@ -693,29 +698,44 @@ class TestBetaSwitch:
         monkeypatch.setenv("CALM_BETA", "panes, absent-ask")
         assert hook.threshold_minutes() == 15
 
+    def _run_clear(self) -> int:
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            return end_hook.main()
+
     def test_leftover_auto_ask_is_withdrawn_after_turning_it_off(self, temp_db, monkeypatch):
         """ベータ機能を切った後でも、作り済みの自動askは人が戻れば（発話でも/clearでも）取り下げる。"""
         _checked_in_activity()
-        state = HookState(SESSION)
-        state.set_absent_ask_gen("g1")
-        state.set_absent_ask_pending(
-            {"gen": "g1", "request": "Aを決めて", "message": "m\n## 依頼\nAを決めて", "cwd": "/w", "minutes": 15}
-        )
+        _leave_pending()
         hook.create_auto_ask(SESSION, "g1")
         monkeypatch.delenv("CALM_BETA", raising=False)
-        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"}
-        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
-            assert end_hook.main() == 0
+        assert self._run_clear() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_clear_withdraws_leftover_auto_ask_over_a_remote_connection(self, temp_db):
+        _checked_in_activity()
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        with patch.object(end_hook, "is_remote_connection", return_value=True):
+            assert self._run_clear() == 0
         assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
 
     def test_user_return_withdraws_leftover_auto_ask_when_off(self, temp_db, monkeypatch):
         _checked_in_activity()
-        state = HookState(SESSION)
-        state.set_absent_ask_gen("g1")
-        state.set_absent_ask_pending(
-            {"gen": "g1", "request": "Bを決めて", "message": "m\n## 依頼\nBを決めて", "cwd": "/w", "minutes": 15}
-        )
+        _leave_pending("Bを決めて")
         hook.create_auto_ask(SESSION, "g1")
         monkeypatch.delenv("CALM_BETA", raising=False)
         hook.on_user_returned(SESSION)
         assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_turning_it_off_stops_a_request_already_waiting(self, temp_db, monkeypatch):
+        """機能を切った後の最初の応答で、切る前から待っていた依頼は消え、askにならない。"""
+        _checked_in_activity()
+        _leave_pending()
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        sleep, now = _clock()
+        assert _run_stop(_stop_payload(), sleep=sleep, now=now)[0] == 0
+        assert HookState(SESSION).get_absent_ask_pending() is None
+        assert HookState(SESSION).get_absent_ask_gen() != "g1"
+        assert hook.create_auto_ask(SESSION, "g1") is None
+        assert _asks(temp_db) == []

@@ -178,6 +178,7 @@ def threshold_minutes() -> int:
     人が戻ったときに取り下げる処理（on_user_returned）はこれを見ないので、無効にした後も
     残っている自動askは片付く。
     """
+    # hookは発話ごとに起動するので、サーバー側の部品は使う関数の中で読み込む（ここだけの方針）
     from src import beta
 
     if not beta.is_enabled(BETA_FEATURE):
@@ -611,6 +612,15 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
         sleep(POLL_INTERVAL_SECONDS)
 
 
+def _drop_waiting(state: HookState, session_id: str) -> None:
+    """待っている依頼があれば消し、世代を進めて待っているhookを降ろす。無ければ何も書かない。"""
+    with _claim_lock(session_id):
+        if state.get_absent_ask_pending() is None:
+            return
+        state.set_absent_ask_gen(uuid.uuid4().hex)
+        state.clear_absent_ask_pending()
+
+
 def main(*, sleep=time.sleep, now=time.time) -> int:
     try:
         if os.environ.get("HOOK_STATE_DIR"):
@@ -624,6 +634,8 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             return 0
         minutes = threshold_minutes()
         if minutes <= 0:
+            # 機能を切る前から待っているhookがあれば、世代を進めて降ろす（切った後にaskを作らせない）
+            _drop_waiting(HookState(session_id), session_id)
             return 0
         # hooks.jsonのtimeoutより先にaskを作れるよう、待ち時間に上限を置く
         minutes = min(minutes, WAIT_LIMIT_SECONDS // 60 - 60)
