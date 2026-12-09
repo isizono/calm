@@ -333,3 +333,89 @@ def test_resting_relatives_are_not_counted_when_resting_is_hidden(db):
     board = wb.get_work_board()
 
     assert "resting" not in board["counts"]
+
+
+def _stale(aid: int, hours: int) -> None:
+    then = (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    _sql("UPDATE activities SET updated_at = ?, last_heartbeat_at = NULL WHERE id = ?", (then, aid))
+
+
+def test_summary_lists_only_stuck_work_with_human_waits_first(db):
+    stalled = _act("止まったClaudeの作業", status="in_progress")
+    _stale(stalled, wb.STALLED_AFTER_HOURS + 5)
+    asked = _act("人に聞いている作業", status="in_progress")
+    ask_service.add_ask("どちらの案にする？", blocks=[asked], tags=["domain:test"])
+    vendor = _act("ベンダー待ち", status="in_progress")
+    _goal(vendor, "vendor2", [{"statement": "見積もりの返事", "actor": "external"}])
+    _act("手付かず")
+    _act("動いている", status="in_progress")
+
+    summary = wb.get_work_board_summary()
+
+    assert [a["id"] for a in summary["activities"]] == [asked, vendor, stalled]
+    assert summary["total_count"] == 3
+    first = summary["activities"][0]
+    assert first["stop"] == {"kind": "ask", "label": "人の回答待ち", "holder": "human", "reason": "どちらの案にする？"}
+    assert [a["question"] for a in first["asks"]] == ["どちらの案にする？"]
+    # LLMに渡す形には本文・タグ・ログの棒などは載せない
+    assert "description" not in first and "tags" not in first and "log_days" not in first
+    assert "parents" not in first and "children_summary" not in first
+    assert summary["activities"][2]["hours_since_touch"] == wb.STALLED_AFTER_HOURS + 5
+    assert summary["stuck_by_holder"] == {"human": 1, "external": 1, "claude": 1}
+    assert summary["counts"] == {"ask": 1, "external": 1, "stalled": 1, "idle": 1, "working": 1}
+
+
+def test_summary_keeps_root_causes_parents_and_children_of_chained_waits(db):
+    parent = _act("[orch] 親", status="in_progress")
+    child = _act("子", status="in_progress")
+    _goal(parent, "orch3", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}])
+    ask_service.add_ask("子の進め方は？", blocks=[child], tags=["domain:test"])
+
+    items = {a["id"]: a for a in wb.get_work_board_summary()["activities"]}
+
+    assert items[parent]["stop"]["kind"] == "children"
+    assert items[parent]["stop"]["holder"] == "human"
+    assert items[parent]["stop"]["root_causes"] == [child]
+    assert items[parent]["children_summary"] == {"total": 1, "open": 1, "by_kind": {"ask": 1}}
+    assert items[child]["parents"] == [parent]
+
+
+def test_summary_filters_by_holder_and_can_include_work_that_is_not_stuck(db):
+    asked = _act("人に聞いている", status="in_progress")
+    ask_service.add_ask("どうする？", blocks=[asked], tags=["domain:test"])
+    stalled = _act("止まっている", status="in_progress")
+    _stale(stalled, wb.STALLED_AFTER_HOURS + 1)
+    idle = _act("手付かず")
+    done = _act("済んだ", status="completed")
+    snoozed = _act("寝かせた", status="snoozed")
+
+    human_only = wb.get_work_board_summary(holder="human")
+    claude_all = wb.get_work_board_summary(holder="claude", include_all=True)
+    everything = wb.get_work_board_summary(include_all=True)
+
+    assert [a["id"] for a in human_only["activities"]] == [asked]
+    # 担い手で絞っても、件数の欄は全体のまま
+    assert human_only["stuck_by_holder"] == {"human": 1, "claude": 1}
+    assert [a["id"] for a in claude_all["activities"]] == [stalled]
+    ids = [a["id"] for a in everything["activities"]]
+    assert ids == [asked, stalled, idle]
+    assert done not in ids and snoozed not in ids
+
+
+def test_summary_caps_the_list_but_reports_the_full_count(db):
+    for i in range(3):
+        aid = _act(f"止まった{i}", status="in_progress")
+        _stale(aid, wb.STALLED_AFTER_HOURS + 1 + i)
+
+    summary = wb.get_work_board_summary(limit=2)
+
+    assert summary["total_count"] == 3
+    assert [a["title"] for a in summary["activities"]] == ["止まった2", "止まった1"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"holder": "none"}, {"holder": "人"}, {"limit": 0}, {"limit": True}],
+)
+def test_summary_rejects_bad_arguments(db, kwargs):
+    assert wb.get_work_board_summary(**kwargs)["error"]["code"] == "VALIDATION_ERROR"

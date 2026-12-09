@@ -22,7 +22,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | ピン | `add_pin`, `remove_pin` | エンティティ間のpin（強調的な関連付け）の追加・削除 |
 | 対象 | `set_subject`, `get_subject` | 機械・repoなど対象と、その事実・別名・記録とのつながりの登録・参照 |
 | 取り消し | `retract` | 決定事項・ログ・資材の論理削除 |
-| 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview`, `find_answers` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/止まった作業/直近完了/裁定待ち/残件の内訳を一望取得、ユーザーに質問する前に記録から答えを探す |
+| 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview`, `get_work_board`, `find_answers` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/止まった作業/直近完了/裁定待ち/残件の内訳を一望取得、開いている作業がどこで誰の手（人・外部・Claude）で止まっているかの一覧、ユーザーに質問する前に記録から答えを探す |
 | セッション | `get_sessions`, `set_session_alias` | 稼働中セッションの表示名→別名の対応表取得、自セッションの別名の付け替え |
 | シグナル・計測 | `report_signal`, `get_signals`, `update_signal`, `detect_reask_candidates`, `audit_workflow` | calm自身への故障報告・矛盾検出・聞き返し候補検出・詰まりの点検等の運用計測 |
 | Ask（人間への判断委譲） | `add_ask`, `get_asks`, `resolve_ask` | 離席中・セッション跨ぎの判断待ち問いの起票・取得・回答・振り分け・取り下げ・通知解除 |
