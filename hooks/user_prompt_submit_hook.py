@@ -145,30 +145,55 @@ def main() -> None:
         from hooks.ask_notify_section import (
             build_ask_notify_lines,
             build_neighbor_ask_lines,
+            build_open_ask_reminder_lines,
             mark_neighbor_asks_notified,
+            mark_open_asks_reminded,
         )
+
+        # 人が戻ってきたターンだけ、このセッションが積んでまだ開いているaskを一度知らせる
+        # （会話の中で片付いていれば閉じてもらう）。隣の作業の行と同じ扱いで出す。
+        # 順序に注意: build_ask_notify_linesより先に呼ぶ。後にすると、そちらが通知を外したaskを
+        # 追跡から外した後に読むことになり、そのaskの知らせが黙って消える。
+        open_lines: list[str] = []
+        open_ids: list[int] = []
+        if not is_nonhuman_turn(data.get("prompt")):
+            try:
+                open_lines, open_ids = build_open_ask_reminder_lines(session_id)
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py open ask reminder error: {e!r}", file=sys.stderr)
 
         ask_notify_lines = build_ask_notify_lines(session_id)
         # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の
         # 出力にまとめる。早期returnは自分のaskの行を出したときだけで、隣の作業の
         # 行だけのときは下の人間発話判定・nudge判定へ進み、記録の促しを押し出さない。
         neighbor_lines, neighbor_ids = build_neighbor_ask_lines(session_id)
+        side_lines = [*neighbor_lines, *open_lines]
+
+        def _mark_side_lines() -> None:
+            # 出力はもう済んでいる。印付けで失敗しても外側のexceptで空応答を二重に出さないよう、ここで受ける
+            try:
+                mark_neighbor_asks_notified(session_id, neighbor_ids)
+                mark_open_asks_reminded(session_id, open_ids)
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py mark side lines error: {e!r}", file=sys.stderr)
+
         if ask_notify_lines:
-            body = "\n".join([*ask_notify_lines, *neighbor_lines])
-            mark_neighbor_asks_notified(session_id, neighbor_ids)
+            body = "\n".join([*ask_notify_lines, *side_lines])
             harness.emit_additional_context(_wrap_system_reminder(body))
+            _mark_side_lines()
             return
 
         def _emit(message: str | None) -> None:
-            """neighbor行（あれば）とnudge文面（あれば）を1回の出力にまとめて出す。"""
+            """neighbor行・開いたままのaskの行（あれば）とnudge文面（あれば）を1回の出力にまとめて出す。"""
             parts = []
-            if neighbor_lines:
-                parts.append(_wrap_system_reminder("\n".join(neighbor_lines)))
-                mark_neighbor_asks_notified(session_id, neighbor_ids)
+            if side_lines:
+                parts.append(_wrap_system_reminder("\n".join(side_lines)))
             if message:
                 parts.append(message)
             if parts:
                 harness.emit_additional_context("\n".join(parts))
+                if side_lines:
+                    _mark_side_lines()
             else:
                 harness.emit_empty()
 

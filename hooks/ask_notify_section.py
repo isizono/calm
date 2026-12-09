@@ -159,6 +159,84 @@ def _format_ask_line(ask: dict) -> str:
     return f"(#{aid}) {question} → {detail}"
 
 
+OPEN_REMINDER_MAX = 5
+_OPEN_REMINDER_QUESTION_LEN = 80
+
+
+def build_open_ask_reminder_lines(session_id: str | None) -> tuple[list[str], list[int]]:
+    """このセッションが積んだaskのうち、まだ開いているものの表示行と、その行に含めた
+    ask_idを返す。人がこのセッションに戻って発話したとき（UserPromptSubmitの人の
+    ターン）に呼ぶ。
+
+    askを積んだ後に人が受け箱を通さずこのセッションへ戻ってきて、会話の中で
+    答えてしまうことがある。そのままだとaskは受け箱に残り続けるので、セッションに
+    「片付いたなら閉じる」よう一度だけ知らせる。依頼欄から自動で作ったaskは
+    人が戻った時点でhooks/absent_ask_hook.py on_user_returnedが取り下げるので、
+    ここに残るのは手で積んだaskだけになる。
+
+    同じ問いをほかのセッションも積んでいるaskは出さない（閉じるとそちらの待ちも消える）。
+    一度知らせたaskは、このセッションの続きでは二度と出さない（印はHookState.reminded_open_ask_ids。
+    resumeで開き直したときは印を消し、翌日戻ってきた人のためにもう一度知らせる）。
+    通知を外したask（notify=False）も人の受け箱には残るので対象に含める。呼び出し元は
+    build_ask_notify_linesより先に呼ぶ（そちらが通知を外したaskを追跡から外すため）。
+    この関数は印を付けない。出力が実際に注入されたことを確認した呼び出し元が、
+    返り値のask_idを `mark_open_asks_reminded` に渡す。
+    """
+    if not session_id or is_remote_connection():
+        return [], []
+    state = HookState(session_id)
+    tracked_ids = state.get_tracked_ask_ids()
+    if not tracked_ids:
+        return [], []
+    reminded = state.get_reminded_open_ask_ids()
+    candidate_ids = [a for a in tracked_ids if a not in reminded]
+    if not candidate_ids:
+        return [], []
+
+    from src.services import ask_service
+
+    try:
+        result = ask_service.get_asks(ids=candidate_ids, status="open", limit=len(candidate_ids))
+    except Exception:
+        return [], []
+    if "error" in result:
+        return [], []
+    # 同じ問いをほかのセッションも積んでいるask（重複として合流したもの）は出さない。
+    # 閉じるとほかのセッションの待ちまで消してしまう
+    asks = [
+        a for a in result.get("asks", [])
+        if a.get("status") == "open" and isinstance(a.get("id_raw"), int)
+        and len(a.get("requesters") or []) <= 1
+    ][:OPEN_REMINDER_MAX]
+    if not asks:
+        return [], []
+
+    lines = [
+        "このセッションが積んだaskがまだ人の受け箱に開いたまま残っています。"
+        "いまの会話で答えが出たものは resolve_ask(action=\"answer\")（決まった中身を書く）、"
+        "要らなくなったものは resolve_ask(action=\"withdraw\") で閉じてください。"
+        "まだ要るものはそのままで構いません:"
+    ]
+    for ask in asks:
+        lines.append(f"- (#{ask['id_raw']}) {_question_head(ask.get('question', ''))}")
+    return lines, [a["id_raw"] for a in asks]
+
+
+def mark_open_asks_reminded(session_id: str | None, ask_ids: list[int]) -> None:
+    if session_id and ask_ids:
+        HookState(session_id).add_reminded_open_ask_ids(ask_ids)
+
+
+def _question_head(question: str) -> str:
+    for line in (question or "").splitlines():
+        text = line.strip().lstrip("#").strip()
+        if text:
+            if len(text) > _OPEN_REMINDER_QUESTION_LEN:
+                return text[: _OPEN_REMINDER_QUESTION_LEN - 1] + "…"
+            return text
+    return ""
+
+
 NEIGHBOR_LINES_MAX = 5
 
 
