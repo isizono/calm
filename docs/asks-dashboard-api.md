@@ -62,7 +62,7 @@ open状態のask一覧を取得する。
 }
 ```
 
-`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
+`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（`choices`があり、推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
 
 **レスポンス（400 / 403 / 500）**
 
