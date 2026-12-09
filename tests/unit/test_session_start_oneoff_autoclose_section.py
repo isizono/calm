@@ -123,3 +123,91 @@ def test_startup_continues_when_selection_itself_fails(temp_db):
     assert _LIST_HEADING in text
     assert _HEADING not in text
     assert _status(stale) == "in_progress"
+
+
+# --- 止まった作業（ベータ機能 stale-autoclose） ---------------------------------
+
+
+def _stale_work(title: str, days: int = 40, status: str = "pending") -> int:
+    for i in range(4):  # domain:chat を「続いているプロジェクトでない」domainにする
+        add_activity(f"雑談{i}", "d", ["domain:chat", "intent:discuss"], check_in=False)
+    activity_id = add_activity(title, "d", ["domain:chat", "intent:fix"], check_in=False)[
+        "activity_id"
+    ]
+    if status != "pending":
+        assert "error" not in update_activity(activity_id, status=status)
+    _execute(
+        "UPDATE activities SET updated_at = datetime('now', ?) WHERE id = ?",
+        (f"-{days} days", activity_id),
+    )
+    return activity_id
+
+
+def test_stale_work_is_left_alone_unless_the_beta_is_on(temp_db, monkeypatch):
+    monkeypatch.delenv("CALM_BETA", raising=False)
+    target = _stale_work("棚を組み立てる")
+
+    assert _HEADING not in session_start_hook._build_session_context()
+    assert _status(target) == "pending"
+
+
+def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    oneoff = _stale_oneoff("観葉植物の相談")
+    work = _stale_work("棚を組み立てる")
+    fresh = _stale_work("まだ動いている作業", days=5)
+
+    text = session_start_hook._build_session_context()
+
+    section = text[text.index(_HEADING) : text.index(_LIST_HEADING)]
+    assert f"- #{oneoff} 観葉植物の相談（shelved）" in section
+    assert f"- #{work} 棚を組み立てる（shelved）" in section
+    assert "まだ動いている作業" not in section
+    assert (_status(oneoff), _status(work), _status(fresh)) == ("shelved", "shelved", "pending")
+
+
+def test_stale_work_zero_days_disables(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    monkeypatch.setattr(config, "STALE_AUTOCLOSE_DAYS", 0)
+    target = _stale_work("棚を組み立てる")
+
+    session_start_hook._build_session_context()
+
+    assert _status(target) == "pending"
+
+
+def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    oneoff = _stale_oneoff("観葉植物の相談")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(
+        session_start_hook.oneoff_autoclose_service, "close_stale_work_with_conn", boom
+    )
+
+    text = session_start_hook._build_session_context()
+
+    assert f"- #{oneoff} 観葉植物の相談（shelved）" in text[text.index(_HEADING) :]
+
+
+def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    _stale_oneoff("観葉植物の相談")
+
+    text = session_start_hook._build_session_context()
+
+    assert "一回きりの相談・調査を閉じた" in text[text.index(_HEADING) :]
+
+
+def test_note_does_not_say_one_offs_only_when_stale_work_was_closed(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    _stale_oneoff("観葉植物の相談")
+    _stale_work("棚を組み立てる")
+
+    text = session_start_hook._build_session_context()
+
+    section = text[text.index(_HEADING) :]
+    assert "棚を組み立てる" in section
+    assert "一回きりの相談・調査を閉じた" not in section

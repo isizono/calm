@@ -168,7 +168,7 @@ erDiagram
 - orch_managed カラムは 0045 で追加されたが、0080 で削除された。従来の素タグ `orch-managed` の存在/不在で表現していた属性を構造的カラムへ昇格したものだった（同migrationで既存タグ付きactivityへの一括反映も実施）。カラム化のもとになった複数 Claude Code セッション運用体系自体が解体され、新規に orch_managed=1 で作成される activity が出なくなった一方、hint抑制等の判定箇所には参照が残り続け「死んだカラム」と誤読されていたため撤去した
 - caller_session_id カラムは 0048 で追加されたが、0057 で削除された（§6）
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
-- closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
+- closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査や、（ベータ機能 stale-autoclose が有効なとき）30日以上動きの無い止まった作業を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 
 関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）
 

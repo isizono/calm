@@ -1,12 +1,19 @@
-"""一回きりの相談・調査のactivityを、動きが無くなってから自動で閉じる。
+"""動きが無くなったactivityを自動で閉じる。2種類ある。
 
-判定（find_stale_oneoffs_with_conn、読み取りのみ）と、閉じる処理
-（close_stale_oneoffs_with_conn）を分ける。判定は保守的で、一回きりと言い切れない
-ものは閉じない。未判定のgoalには触れない（goalの判定はjudge_goalだけが行う）。
+- 一回きりの相談・調査（oneoff）: intentが相談・調査だけのin_progressを、
+  CALM_ONEOFF_AUTOCLOSE_DAYS日（既定14日）で閉じる
+- 止まった作業（stale）: 続いているプロジェクトでないdomainのin_progress・pendingを、
+  intentを問わずCALM_STALE_AUTOCLOSE_DAYS日（既定30日）で閉じる。ベータ機能
+  stale-autoclose を有効にしたときだけhookが呼ぶ
+
+どちらも判定（find_*、読み取りのみ）と、閉じる処理（close_*）を分ける。判定は保守的で、
+閉じてよいと言い切れないものは閉じない。未判定のgoalには触れない（goalの判定は
+judge_goalだけが行う）。閉じ方（completed/shelved）の決め方は共通。
 """
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
+from src import config
 from src.services.signal_service import capture_signal_safe
 
 # activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
@@ -15,6 +22,11 @@ ONEOFF_INTENTS = frozenset({"discuss", "investigate", "research", "相談"})
 PROJECT_INTENTS = frozenset({"implement", "design", "fix", "refactor"})
 # domainのactivity（intent付き）のうちPROJECT_INTENTSを持つものの割合が、この値以上ならプロジェクト
 PROJECT_DOMAIN_SHARE = 0.25
+
+# 止まった作業として見るactivityのstatus。snoozedは寝かせる期限（SNOOZE_DURATION_DAYS）を
+# 過ぎたものだけを見る（期限切れのsnoozedは他の箇所でもpending相当に扱う）
+STALE_STATUSES = ("in_progress", "pending", "snoozed")
+_ONEOFF_STATUSES = ("in_progress",)
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
@@ -87,6 +99,25 @@ def oneoff_blockers_with_conn(
 
     状態（in_progress）と経過日数は見ない（find_stale_oneoffs_with_connが見る）。
     """
+    return _blockers(conn, activity_id, non_project_domains, oneoff=True)
+
+
+def stale_blockers_with_conn(
+    conn: sqlite3.Connection, activity_id: int, non_project_domains: set[str]
+) -> list[str]:
+    """止まった作業として閉じてはいけない理由を返す。空なら閉じてよい。
+
+    一回きりの判定からintentと統合（orch）の条件を外し、pinと未判定goalへの所属を
+    足したもの。続いているプロジェクトのdomain（CALM開発など）、askボードに出ている
+    作業、未判定goalの作業、依存や関連でまだ動いているものと繋がっている作業は残す。
+    状態と経過日数は見ない。domainで残すと決まったら、他の理由は調べずに返す。
+    """
+    return _blockers(conn, activity_id, non_project_domains, oneoff=False)
+
+
+def _blockers(
+    conn: sqlite3.Connection, activity_id: int, non_project_domains: set[str], *, oneoff: bool
+) -> list[str]:
     activity = conn.execute(
         "SELECT title, created_at FROM activities WHERE id = ?", (activity_id,)
     ).fetchone()
@@ -96,12 +127,29 @@ def oneoff_blockers_with_conn(
     params = {"id": activity_id, "created_at": activity["created_at"]}
 
     blockers = []
-    if not intents or not intents <= ONEOFF_INTENTS:
+    if oneoff and (not intents or not intents <= ONEOFF_INTENTS):
         blockers.append("intent")
     if not domains or not domains <= non_project_domains:
         blockers.append("domain")
-    if ("", "orch") in tags or activity["title"].startswith("[統合]"):
+        if not oneoff:
+            # 続いているプロジェクトの作業は他を見るまでもなく残す（毎回の判定を軽くする）
+            return blockers
+    if oneoff and (("", "orch") in tags or activity["title"].startswith("[統合]")):
         blockers.append("orch")
+    if not oneoff and _exists(
+        conn, "SELECT 1 FROM pins WHERE target_type = 'activity' AND target_id = :id", params
+    ):
+        blockers.append("pinned")
+    if not oneoff and _exists(
+        conn,
+        """
+        SELECT 1 FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
+        WHERE ga.activity_id = :id
+        """,
+        params,
+    ):
+        # 未判定goalの作業は、goalの判定（judge_goal）か差し戻しで動かす
+        blockers.append("goal")
     if _exists(
         conn,
         """
@@ -196,15 +244,29 @@ def find_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: 
     """days日以上動きの無い、一回きりの相談・調査のactivityを返す（読み取りのみ）。
 
     Returns:
-        [{"id", "title", "status"(閉じた後の状態), "evidence", "idle_days"}, ...]（id昇順）
+        [{"id", "title", "status"(閉じた後の状態), "evidence", "idle_days", "kind"}, ...]（id昇順）
     """
+    return _find(conn, now, days, kind="oneoff")
+
+
+def find_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
+    """days日以上動きの無い、止まった作業のactivityを返す（読み取りのみ）。
+
+    返す形はfind_stale_oneoffs_with_connと同じ（kindは"stale"）。
+    """
+    return _find(conn, now, days, kind="stale")
+
+
+def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> list[dict]:
+    status_clause, status_params = _status_clause(kind, now)
+    blockers = oneoff_blockers_with_conn if kind == "oneoff" else stale_blockers_with_conn
     stale = conn.execute(
         f"""
         SELECT id, title, {_LAST_TOUCH} AS last_touch FROM activities
-        WHERE status = 'in_progress' AND {_LAST_TOUCH} <= ?
+        WHERE {status_clause} AND {_LAST_TOUCH} <= ?
         ORDER BY id
         """,
-        (_cutoff(now, days),),
+        (*status_params, _cutoff(now, days)),
     ).fetchall()
     if not stale:
         return []
@@ -212,7 +274,7 @@ def find_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: 
     non_project_domains = _non_project_domains(conn)
     found = []
     for row in stale:
-        if oneoff_blockers_with_conn(conn, row["id"], non_project_domains):
+        if blockers(conn, row["id"], non_project_domains):
             continue
         status, evidence = decide_outcome_with_conn(conn, row["id"])
         last_touch = datetime.strptime(row["last_touch"], _TIMESTAMP_FORMAT).replace(tzinfo=UTC)
@@ -223,9 +285,30 @@ def find_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: 
                 "status": status,
                 "evidence": evidence,
                 "idle_days": (now - last_touch).days,
+                "kind": kind,
             }
         )
     return found
+
+
+def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
+    """閉じてよいstatusのWHERE句（列名はstatus・updated_at）と、その引数を返す。"""
+    statuses = _statuses(kind)
+    clause = f"status IN ({','.join('?' * len(statuses))})"
+    if "snoozed" not in statuses:
+        return clause, statuses
+    return (
+        f"{clause} AND (status <> 'snoozed' OR updated_at <= ?)",
+        (*statuses, _cutoff(now, config.SNOOZE_DURATION_DAYS)),
+    )
+
+
+def _statuses(kind: str) -> tuple[str, ...]:
+    if kind == "oneoff":
+        return _ONEOFF_STATUSES
+    if kind == "stale":
+        return STALE_STATUSES
+    raise ValueError(f"unknown autoclose kind: {kind}")
 
 
 def close_candidates_with_conn(
@@ -233,16 +316,23 @@ def close_candidates_with_conn(
 ) -> list[dict]:
     """候補を1件ずつ閉じてコミットし、実際に閉じたものだけを返す。
 
-    判定のあとに触られた行は閉じない。1件の失敗はsignalに残し、残りを続ける。
-    DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、そこで打ち切る
-    （次回の呼び出しが拾う）。
+    候補のkind（無ければ"oneoff"）で、閉じてよいstatusと理由の書き方を決める。
+    判定のあとに触られた行（statusを変えるとupdated_atも動く）と、閉じてよいstatusで
+    なくなった行（終わった行など）は閉じない（pin・ask・関連など、行に
+    触れずに足される止め条件は見直さない。判定から閉じるまでは同じ呼び出しの中で
+    一瞬なので、その間に足されたものは次の判定まで待たない）。1件の失敗はsignalに残し、
+    残りを続ける。DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、そこで
+    打ち切る（次回の呼び出しが拾う）。例外は外へ出さない（閉じ終えた分を呼び出し元が
+    必ず表示できるように）。
     """
     closed = []
     for c in candidates:
+        kind = c.get("kind", "oneoff")
+        status_clause, status_params = _status_clause(kind, now)
+        what = "一回きりの相談・調査で、" if kind == "oneoff" else ""
         label = "済み" if c["status"] == "completed" else "途中"
         reason = (
-            f"一回きりの相談・調査で、{c['idle_days']}日動きが無かったため自動で閉じた"
-            f"（{label}: {c['evidence']}）"
+            f"{what}{c['idle_days']}日動きが無かったため自動で閉じた（{label}: {c['evidence']}）"
         )
         now_text = _cutoff(now, 0)
         try:
@@ -250,17 +340,19 @@ def close_candidates_with_conn(
                 f"""
                 UPDATE activities
                 SET status = ?, closed_at = ?, closed_by = 'auto', closed_reason = ?, updated_at = ?
-                WHERE id = ? AND status = 'in_progress' AND {_LAST_TOUCH} <= ?
+                WHERE id = ? AND {status_clause} AND {_LAST_TOUCH} <= ?
                 """,
-                (c["status"], now_text, reason, now_text, c["id"], _cutoff(now, days)),
+                (c["status"], now_text, reason, now_text, c["id"], *status_params, _cutoff(now, days)),
             )
             conn.commit()
-        except sqlite3.Error as e:
+        except Exception as e:  # 閉じ終えた分を呼び出し元へ必ず返すため、ここで握る
             conn.rollback()
             capture_signal_safe(
                 "machine_error",
-                "一回きりのactivityの自動クローズに失敗",
-                source="hook:oneoff_autoclose",
+                "一回きりのactivityの自動クローズに失敗"
+                if kind == "oneoff"
+                else "止まった作業の自動クローズに失敗",
+                source=f"hook:{kind}_autoclose",
                 detail=f"activity {c['id']}: {type(e).__name__}: {e}",
             )
             if isinstance(e, sqlite3.OperationalError):
@@ -272,9 +364,16 @@ def close_candidates_with_conn(
 
 
 def close_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
-    """判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
+    """一回きりの相談・調査を判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
     if days <= 0:
         return []
     return close_candidates_with_conn(
         conn, find_stale_oneoffs_with_conn(conn, now, days), now, days
     )
+
+
+def close_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
+    """止まった作業を判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
+    if days <= 0:
+        return []
+    return close_candidates_with_conn(conn, find_stale_work_with_conn(conn, now, days), now, days)

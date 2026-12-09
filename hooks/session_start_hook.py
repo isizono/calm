@@ -29,7 +29,7 @@ from hooks.hook_state import HookState
 from hooks.readable_id_format import format_readable_id
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
-from src import config
+from src import beta, config
 from src.db import get_connection, get_db_path
 from src.harness import select_harness
 from src.infra.plugin_install import resolve_installed_plugin_root
@@ -1203,22 +1203,43 @@ def _build_version_check_section(conn, session_id: str | None = None, source: st
 
 
 _AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じた。check_inで再開できる"
+_AUTOCLOSE_NOTE_WITH_STALE = "動きが無かったアクティビティを閉じた。check_inで再開できる"
 
 
 def _build_oneoff_autoclose_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # session_id, source, **_kwargs: 全セクション共通シグネチャ
-    """動きの無い一回きりの相談・調査を閉じ、閉じたものの題名と閉じ方を返す。
+    """動きの無いアクティビティを閉じ、閉じたものの題名と閉じ方を返す。
 
-    アクティビティ一覧より前に動かす（閉じたものを一覧に出さないため）。閉じた
-    ものは次回以降の判定に掛からないので、表示は閉じた回の1回だけになる。
-    宣言予算に収まらない分は件数だけを出す。
+    一回きりの相談・調査を先に閉じ、ベータ機能 stale-autoclose が有効なら続けて
+    止まった作業を閉じる。アクティビティ一覧より前に動かす（閉じたものを一覧に
+    出さないため）。閉じたものは次回以降の判定に掛からないので、表示は閉じた回の
+    1回だけになる。宣言予算に収まらない分は件数だけを出す。
     """
+    now = datetime.now(UTC)
     closed = oneoff_autoclose_service.close_stale_oneoffs_with_conn(
-        conn, datetime.now(UTC), config.ONEOFF_AUTOCLOSE_DAYS
+        conn, now, config.ONEOFF_AUTOCLOSE_DAYS
     )
+    if beta.is_enabled("stale-autoclose"):
+        # 止まった作業の判定が落ちても、閉じ終えた一回きりの分は出す
+        try:
+            closed += oneoff_autoclose_service.close_stale_work_with_conn(
+                conn, now, config.STALE_AUTOCLOSE_DAYS
+            )
+        except Exception as e:
+            conn.rollback()
+            try_capture_signal(
+                "machine_error",
+                "止まった作業の自動クローズの判定に失敗",
+                source="hook:stale_autoclose",
+                detail=f"{type(e).__name__}: {e}",
+            )
     if not closed:
         return ""
 
-    lines = ["# 自動で閉じたアクティビティ", _AUTOCLOSE_NOTE]
+    only_oneoffs = all(c.get("kind", "oneoff") == "oneoff" for c in closed)
+    lines = [
+        "# 自動で閉じたアクティビティ",
+        _AUTOCLOSE_NOTE if only_oneoffs else _AUTOCLOSE_NOTE_WITH_STALE,
+    ]
     budget = config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS - len(f"他{len(closed)}件") - 1
     for i, c in enumerate(closed):
         line = f"- {format_readable_id(c['id'], c['title'])}（{c['status']}）"
