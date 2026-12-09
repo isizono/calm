@@ -39,7 +39,7 @@ BETA_FEATURES: dict[str, str] = {
         "無効なら子は bg の単発で振る"
     ),
     "stale-autoclose": (
-        "続いているプロジェクトでないdomainの止まった作業（in_progress・pending）を、"
+        "続いているプロジェクトでないdomainの止まった作業（in_progress・pending・期限切れsnoozed）を、"
         "動きの無い日数が CALM_STALE_AUTOCLOSE_DAYS に達したらセッション開始時に自動で閉じる。"
         "CALM開発のように作る仕事が続くdomainの作業と、askボードに出ている作業は残す"
     ),

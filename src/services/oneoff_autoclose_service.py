@@ -13,6 +13,7 @@ judge_goalだけが行う）。閉じ方（completed/shelved）の決め方は�
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
+from src.config import SNOOZE_DURATION_DAYS
 from src.services.signal_service import capture_signal_safe
 
 # activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
@@ -22,8 +23,9 @@ PROJECT_INTENTS = frozenset({"implement", "design", "fix", "refactor"})
 # domainのactivity（intent付き）のうちPROJECT_INTENTSを持つものの割合が、この値以上ならプロジェクト
 PROJECT_DOMAIN_SHARE = 0.25
 
-# 止まった作業として見るactivityのstatus（snoozedは期限まで本人が寝かせているので見ない）
-STALE_STATUSES = ("in_progress", "pending")
+# 止まった作業として見るactivityのstatus。snoozedは寝かせる期限（SNOOZE_DURATION_DAYS）を
+# 過ぎたものだけを見る（期限切れのsnoozedは他の箇所でもpending相当に扱う）
+STALE_STATUSES = ("in_progress", "pending", "snoozed")
 _ONEOFF_STATUSES = ("in_progress",)
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
@@ -105,9 +107,10 @@ def stale_blockers_with_conn(
 ) -> list[str]:
     """止まった作業として閉じてはいけない理由を返す。空なら閉じてよい。
 
-    一回きりの判定からintentと統合（orch）の条件を外し、pinを足したもの。続いている
-    プロジェクトのdomain（CALM開発など）、askボードに出ている作業、goalや依存で
-    まだ動いているものと繋がっている作業は残す。状態と経過日数は見ない。
+    一回きりの判定からintentと統合（orch）の条件を外し、pinと未判定goalへの所属を
+    足したもの。続いているプロジェクトのdomain（CALM開発など）、askボードに出ている
+    作業、未判定goalの作業、依存や関連でまだ動いているものと繋がっている作業は残す。
+    状態と経過日数は見ない。domainで残すと決まったら、他の理由は調べずに返す。
     """
     return _blockers(conn, activity_id, non_project_domains, oneoff=False)
 
@@ -128,12 +131,25 @@ def _blockers(
         blockers.append("intent")
     if not domains or not domains <= non_project_domains:
         blockers.append("domain")
+        if not oneoff:
+            # 続いているプロジェクトの作業は他を見るまでもなく残す（毎回の判定を軽くする）
+            return blockers
     if oneoff and (("", "orch") in tags or activity["title"].startswith("[統合]")):
         blockers.append("orch")
     if not oneoff and _exists(
         conn, "SELECT 1 FROM pins WHERE target_type = 'activity' AND target_id = :id", params
     ):
         blockers.append("pinned")
+    if not oneoff and _exists(
+        conn,
+        """
+        SELECT 1 FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
+        WHERE ga.activity_id = :id
+        """,
+        params,
+    ):
+        # 未判定goalの作業は、goalの判定（judge_goal）か差し戻しで動かす
+        blockers.append("goal")
     if _exists(
         conn,
         """
@@ -242,15 +258,15 @@ def find_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int
 
 
 def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> list[dict]:
-    statuses = _statuses(kind)
+    status_clause, status_params = _status_clause(kind, now)
     blockers = oneoff_blockers_with_conn if kind == "oneoff" else stale_blockers_with_conn
     stale = conn.execute(
         f"""
         SELECT id, title, {_LAST_TOUCH} AS last_touch FROM activities
-        WHERE status IN ({",".join("?" * len(statuses))}) AND {_LAST_TOUCH} <= ?
+        WHERE {status_clause} AND {_LAST_TOUCH} <= ?
         ORDER BY id
         """,
-        (*statuses, _cutoff(now, days)),
+        (*status_params, _cutoff(now, days)),
     ).fetchall()
     if not stale:
         return []
@@ -275,6 +291,18 @@ def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> l
     return found
 
 
+def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
+    """閉じてよいstatusのWHERE句（列名はstatus・updated_at）と、その引数を返す。"""
+    statuses = _statuses(kind)
+    clause = f"status IN ({','.join('?' * len(statuses))})"
+    if "snoozed" not in statuses:
+        return clause, statuses
+    return (
+        f"{clause} AND (status <> 'snoozed' OR updated_at <= ?)",
+        (*statuses, _cutoff(now, SNOOZE_DURATION_DAYS)),
+    )
+
+
 def _statuses(kind: str) -> tuple[str, ...]:
     if kind == "oneoff":
         return _ONEOFF_STATUSES
@@ -289,14 +317,16 @@ def close_candidates_with_conn(
     """候補を1件ずつ閉じてコミットし、実際に閉じたものだけを返す。
 
     候補のkind（無ければ"oneoff"）で、閉じてよいstatusと理由の書き方を決める。
-    判定のあとに触られた行・statusが変わった行は閉じない。1件の失敗はsignalに残し、
+    判定のあとに触られた行・statusが変わった行は閉じない（pin・ask・関連など、行に
+    触れずに足される止め条件は見直さない。判定から閉じるまでは同じ呼び出しの中で
+    一瞬なので、その間に足されたものは次の判定まで待たない）。1件の失敗はsignalに残し、
     残りを続ける。DB自体が使えない失敗（ロック等）は残りも同じ結果になるため、
     そこで打ち切る（次回の呼び出しが拾う）。
     """
     closed = []
     for c in candidates:
         kind = c.get("kind", "oneoff")
-        statuses = _statuses(kind)
+        status_clause, status_params = _status_clause(kind, now)
         what = "一回きりの相談・調査で、" if kind == "oneoff" else ""
         label = "済み" if c["status"] == "completed" else "途中"
         reason = (
@@ -308,9 +338,9 @@ def close_candidates_with_conn(
                 f"""
                 UPDATE activities
                 SET status = ?, closed_at = ?, closed_by = 'auto', closed_reason = ?, updated_at = ?
-                WHERE id = ? AND status IN ({",".join("?" * len(statuses))}) AND {_LAST_TOUCH} <= ?
+                WHERE id = ? AND {status_clause} AND {_LAST_TOUCH} <= ?
                 """,
-                (c["status"], now_text, reason, now_text, c["id"], *statuses, _cutoff(now, days)),
+                (c["status"], now_text, reason, now_text, c["id"], *status_params, _cutoff(now, days)),
             )
             conn.commit()
         except sqlite3.Error as e:

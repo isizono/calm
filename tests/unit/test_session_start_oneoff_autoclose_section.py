@@ -67,6 +67,7 @@ def test_closed_ones_are_shown_once_before_the_list_and_leave_it(temp_db):
     assert "まだ動いている相談" in first[listing:]
     assert _status(stale) == "shelved"
     assert _HEADING not in second
+    assert session_start_hook._AUTOCLOSE_NOTE in first[heading:listing]
 
 
 def test_nothing_is_shown_when_nothing_closed(temp_db):
@@ -163,6 +164,7 @@ def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in section
     assert f"- #{work} 棚を組み立てる（shelved）" in section
     assert "まだ動いている作業" not in section
+    assert session_start_hook._AUTOCLOSE_NOTE_WITH_STALE in section
     assert (_status(oneoff), _status(work), _status(fresh)) == ("shelved", "shelved", "pending")
 
 

@@ -1202,7 +1202,8 @@ def _build_version_check_section(conn, session_id: str | None = None, source: st
     return "⚠ CALMサーバーが古い版で動いている。/restart で最新版に切り替えられる\n"
 
 
-_AUTOCLOSE_NOTE = "動きが無かったアクティビティを閉じた。check_inで再開できる"
+_AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じた。check_inで再開できる"
+_AUTOCLOSE_NOTE_WITH_STALE = "動きが無かったアクティビティを閉じた。check_inで再開できる"
 
 
 def _build_oneoff_autoclose_section(conn, session_id: str | None = None, source: str | None = None, **_kwargs) -> str:  # session_id, source, **_kwargs: 全セクション共通シグネチャ
@@ -1234,7 +1235,11 @@ def _build_oneoff_autoclose_section(conn, session_id: str | None = None, source:
     if not closed:
         return ""
 
-    lines = ["# 自動で閉じたアクティビティ", _AUTOCLOSE_NOTE]
+    only_oneoffs = all(c.get("kind", "oneoff") == "oneoff" for c in closed)
+    lines = [
+        "# 自動で閉じたアクティビティ",
+        _AUTOCLOSE_NOTE if only_oneoffs else _AUTOCLOSE_NOTE_WITH_STALE,
+    ]
     budget = config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS - len(f"他{len(closed)}件") - 1
     for i, c in enumerate(closed):
         line = f"- {format_readable_id(c['id'], c['title'])}（{c['status']}）"

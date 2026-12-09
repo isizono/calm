@@ -10,6 +10,7 @@ import pytest
 
 import src.services.embedding_service as emb
 from src.db import get_connection
+from src.services import goal_service
 from src.services import oneoff_autoclose_service as svc
 from src.services.pin_service import add_pin
 from tests.unit.test_oneoff_autoclose_service import NOW, _activity, _ask, _row
@@ -100,12 +101,12 @@ def test_recent_heartbeat_keeps_it(conn):
     [
         ("in_progress", True),
         ("pending", True),
-        ("snoozed", False),
+        ("snoozed", True),  # 寝かせた日から30日経っているので期限切れ
         ("shelved", False),
         ("completed", False),
     ],
 )
-def test_in_progress_and_pending_are_selected(conn, status, selected):
+def test_in_progress_pending_and_expired_snoozed_are_selected(conn, status, selected):
     _talkers()
     target = _activity(title="棚を組み立てる", tags=WORK, status=status)
     _age(target)
@@ -200,3 +201,47 @@ def test_candidate_touched_after_selection_is_not_closed(conn):
 
     assert svc.close_candidates_with_conn(conn, candidates, NOW, DAYS) == []
     assert _row(target)["status"] == "pending"
+
+
+@pytest.mark.parametrize(("snoozed_days_ago", "selected"), [(2, False), (3, True)])
+def test_snoozed_is_selected_only_after_the_snooze_runs_out(conn, snoozed_days_ago, selected):
+    """閾値が寝かせる期間より短くても、期限前のsnoozedは閉じない。"""
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK, status="snoozed")
+    _age(target, days=snoozed_days_ago)
+
+    assert _ids(conn, days=1) == ([target] if selected else [])
+    closed = svc.close_stale_work_with_conn(conn, NOW, 1)
+    assert [c["id"] for c in closed] == ([target] if selected else [])
+    assert _row(target)["status"] == ("shelved" if selected else "snoozed")
+
+
+@pytest.mark.parametrize(("judged", "selected"), [(False, False), (True, True)])
+def test_member_of_an_open_goal_is_kept(conn, judged, selected):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    result = goal_service.set_goal(
+        target,
+        {
+            "new": {
+                "handle": "g",
+                "statement": "棚が立つ",
+                "conditions": [{"statement": "c", "actor": "claude"}],
+            }
+        },
+    )
+    assert "error" not in result, result
+    if judged:  # 判定済みのgoalに残った作業（判定の後で開き直したもの）は対象に戻る
+        c = get_connection()
+        try:
+            c.execute(
+                "UPDATE goals SET closed = 1, verdict = 'achieved', judged_at = ?, judged_by = 'human'"
+                " WHERE id = ?",
+                (_ago(days=40), result["goal_id_raw"]),
+            )
+            c.commit()
+        finally:
+            c.close()
+    _age(target)
+
+    assert _ids(conn) == ([target] if selected else [])
