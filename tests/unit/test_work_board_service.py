@@ -376,6 +376,7 @@ def test_summary_keeps_root_causes_parents_and_children_of_chained_waits(db):
     assert items[parent]["stop"]["kind"] == "children"
     assert items[parent]["stop"]["holder"] == "human"
     assert items[parent]["stop"]["root_causes"] == [child]
+    assert "root_cause_count" not in items[parent]["stop"]
     assert items[parent]["children_summary"] == {"total": 1, "open": 1, "by_kind": {"ask": 1}}
     assert items[child]["parents"] == [parent]
 
@@ -411,6 +412,33 @@ def test_summary_caps_the_list_but_reports_the_full_count(db):
 
     assert summary["total_count"] == 3
     assert [a["title"] for a in summary["activities"]] == ["止まった2", "止まった1"]
+
+
+def test_summary_gives_the_total_when_root_causes_are_cut(db):
+    roots = []
+    for i in range(6):
+        root = _act(f"根っこ{i}", status="in_progress")
+        ask_service.add_ask(f"根っこ{i}はどうする？", blocks=[root], tags=["domain:test"])
+        roots.append(root)
+    waiting = _act("全部を待つ")
+    relation_service.add_relation("activity", waiting, [{"type": "activity", "ids": roots}], relation_type="depends_on")
+
+    stop = {a["id"]: a for a in wb.get_work_board_summary()["activities"]}[waiting]["stop"]
+
+    assert stop["kind"] == "dep"
+    assert len(stop["root_causes"]) == 5
+    assert set(stop["root_causes"]) <= set(roots)
+    assert stop["root_cause_count"] == 6
+
+
+def test_summary_limit_above_the_maximum_is_held_to_the_maximum(db):
+    for i in range(wb.SUMMARY_LIMIT_MAX + 1):
+        _act(f"未着手{i}")
+
+    summary = wb.get_work_board_summary(include_all=True, limit=wb.SUMMARY_LIMIT_MAX + 50)
+
+    assert summary["total_count"] == wb.SUMMARY_LIMIT_MAX + 1
+    assert len(summary["activities"]) == wb.SUMMARY_LIMIT_MAX
 
 
 @pytest.mark.parametrize(

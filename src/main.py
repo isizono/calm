@@ -1294,7 +1294,7 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
       閉じたがgoalが未判定のgoal_human_stale）。itemsは条件に束縛されないopen ask、回答済み未トリアージは
       triage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず含む）
-    - backlog: 残りの件数とstatus別・domain別内訳
+    - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
     Args:
@@ -1312,14 +1312,14 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
 def get_work_board(holder: str | None = None, include_all: bool = False, limit: int = 20) -> dict:
     """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
 
-    開いている作業の止まり方を返す。読み取り専用。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。
-    各項目はid・title・status・stop{kind, label, holder, reason, root_causes（止めている根っこの作業）}・
-    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。
+    開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
+    id・title・status・stop{kind, label, holder, reason, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
+    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
 
     Args:
-        holder: "human"|"claude"|"external"で担い手を絞る
+        holder: "human"|"claude"|"external"で絞る
         include_all: Trueで止まっていない作業も含める
-        limit: 件数上限（既定20、最大100）
+        limit: 既定20、最大100
 
     Returns:
         {generated_at, counts, stuck_by_holder, total_count, activities}
@@ -2981,9 +2981,8 @@ def get_sessions() -> dict:
 
     Returns:
         {sessions: [{name, alias, alias_source（derived|manual）, activity_id, activity_title,
-        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at}], count}。name・alias・
-        alias_source・is_self・updated_at以外はnullがありうる。cli_session_idとcli_pidは
-        `claude agents --json` のsessionIdとpidと同じ値。updated_at降順。呼び出し元自身の行は
+        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at}], count}。cli_session_idと
+        cli_pidは `claude agents --json` のsessionIdとpidと同じ値。updated_at降順。呼び出し元自身の行は
         is_self: true（peerとして再掲しないこと）
     """
     caller_session_id = get_caller_session_id()
