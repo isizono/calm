@@ -1,7 +1,8 @@
 """作業ボード: 開いているアクティビティごとに「どこで、誰の手で止まっているか」を決めて返す。
 
 人が端末で作業の止まり場所を見るための読み取り専用サービス（HTTP の
-/api/activities/board、クライアントは src/work_board）。DBには書かない。
+/api/activities/board、クライアントは src/work_board）。同じ判定をLLM向けに縮めたものを
+MCPツール get_work_board でも返す（リモートのコネクタからも読めるように）。DBには書かない。
 
 アクティビティ同士の関係は3種類だけを使う（作業グラフの決定と同じ）:
 - 親子: 親のgoalの条件がアクティビティに束縛されていれば、その束縛先が子（orchの親子）
@@ -528,6 +529,86 @@ def get_work_board(include_resting: bool = False) -> dict:
         return build_board_with_conn(conn, include_resting=include_resting)
     finally:
         conn.close()
+
+
+# LLM向けの要約（get_work_board ツール）で使う並び。人が持つものを先に、同じ担い手なら止まり方の順
+HOLDERS = ("human", "external", "claude", "none")
+_KIND_ORDER = tuple(KIND_LABELS)
+SUMMARY_LIMIT_DEFAULT = 20
+SUMMARY_LIMIT_MAX = 100
+
+
+def _summary_sort_key(item: dict) -> tuple:
+    stop = item["stop"]
+    hours = item["hours_since_touch"]
+    return (
+        HOLDERS.index(stop["holder"]) if stop["holder"] in HOLDERS else len(HOLDERS),
+        _KIND_ORDER.index(stop["kind"]) if stop["kind"] in _KIND_ORDER else len(_KIND_ORDER),
+        -(hours if isinstance(hours, int) else -1),
+        item["id"],
+    )
+
+
+def _summary_item(item: dict) -> dict:
+    """ボードの1行を、LLMが読む分だけに縮める。空の欄は省く。"""
+    stop = item["stop"]
+    out: dict = {
+        "id": item["id"],
+        "title": item["title"],
+        "status": item["status"],
+        "stop": {
+            "kind": stop["kind"],
+            "label": stop["label"],
+            "holder": stop["holder"],
+            "reason": stop["reason"],
+        },
+        "hours_since_touch": item["hours_since_touch"],
+    }
+    if stop.get("root_causes"):
+        out["stop"]["root_causes"] = stop["root_causes"]
+        if stop.get("root_cause_count", 0) > len(stop["root_causes"]):
+            out["stop"]["root_cause_count"] = stop["root_cause_count"]
+    if item["parents"]:
+        out["parents"] = item["parents"]
+    if item["children_summary"]:
+        out["children_summary"] = item["children_summary"]
+    if item["asks"]:
+        out["asks"] = [{"id": a["id"], "question": a["question"]} for a in item["asks"]]
+    return out
+
+
+def get_work_board_summary(
+    holder: str | None = None, include_all: bool = False, limit: int = SUMMARY_LIMIT_DEFAULT,
+) -> dict:
+    """開いている作業（pending・in_progress）の止まり方を、LLMが読む形に縮めて返す。読むだけ。
+
+    既定は止まっているもの（STUCK_KINDS）だけ。並びは担い手（人→外部→Claude→なし）、
+    止まり方、長く触られていない順。countsは開いている作業全体の止まり方の件数、
+    stuck_by_holderは止まっている作業の担い手ごとの件数（holder・limitに関わらず全体）。
+    """
+    if holder is not None and holder not in HOLDERS[:3]:
+        return {"error": {"code": "VALIDATION_ERROR", "message": "holder must be human, claude or external"}}
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return {"error": {"code": "VALIDATION_ERROR", "message": "limit must be a positive integer"}}
+    limit = min(limit, SUMMARY_LIMIT_MAX)
+    board = get_work_board()
+    open_items = [a for a in board["activities"] if a["status"] in OPEN_STATUSES]
+    stuck_by_holder: dict[str, int] = {}
+    for a in open_items:
+        if a["stuck"]:
+            stuck_by_holder[a["stop"]["holder"]] = stuck_by_holder.get(a["stop"]["holder"], 0) + 1
+    picked = [
+        a for a in open_items
+        if (include_all or a["stuck"]) and (holder is None or a["stop"]["holder"] == holder)
+    ]
+    picked.sort(key=_summary_sort_key)
+    return {
+        "generated_at": board["generated_at"],
+        "counts": board["counts"],
+        "stuck_by_holder": stuck_by_holder,
+        "total_count": len(picked),
+        "activities": [_summary_item(a) for a in picked[:limit]],
+    }
 
 
 def resolve_condition(condition_id: int, state: str, note: str) -> dict:
