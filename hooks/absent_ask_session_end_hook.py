@@ -7,7 +7,9 @@ hookも一緒に止められることがある。その場合に依頼が消え�
 
 /clear で終わったとき（人がその場にいて会話を切り替えた）は作らず、このセッションが
 前に自動で作って開いたままのaskも取り下げる（人が戻ってきたのと同じ扱い）。
-サブエージェント・無人実行・リモート接続・待ち時間0の設定では動かない。
+サブエージェント・無人実行・リモート接続・待ち時間0の設定、ベータ機能 absent-ask を
+有効にしていないとき（CALM_BETA）はaskを作らない。/clear での取り下げは、機能を切った後も
+リモート接続でも行う（取り下げるのはこのセッションが前に作った自動askだけなので）。
 想定外の例外はstderrに1行残して exit 0 にする。
 """
 from __future__ import annotations
@@ -37,11 +39,12 @@ def main() -> int:
             return 0
         if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
             return 0
-        if threshold_minutes() <= 0 or is_remote_connection():
-            return 0
-
+        # /clearは人が戻ってきた合図。ベータ機能を切った後でも、作り済みの自動askは取り下げる
+        # （/clearで新しいsession_idになると、次の発話では元のセッションのaskを見つけられない）
         if data.get("reason") == "clear":
             on_user_returned(session_id)
+            return 0
+        if threshold_minutes() <= 0 or is_remote_connection():
             return 0
         pending = HookState(session_id).get_absent_ask_pending()
         if not pending:

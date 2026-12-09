@@ -40,3 +40,21 @@ def test_setup_doc_feature_table_matches_registry():
     section = text.split("### ベータ機能", 1)[1].split("\n#", 1)[0]
     in_table = set(re.findall(r"^\| `([a-z][a-z0-9-]*)` \|", section, re.MULTILINE))
     assert in_table == set(beta.BETA_FEATURES)
+
+
+def test_instructions_do_not_depend_on_beta_features(monkeypatch):
+    """指示文はMCPサーバーの起動時に一度だけ作られ、各セッションのCALM_BETAとずれうる。
+    だから自動askのようなベータ機能の有無で文面を変えず、機能に触れない書き方にする。"""
+    from src.main import build_instructions
+
+    monkeypatch.delenv("CALM_BETA", raising=False)
+    off = build_instructions()
+    monkeypatch.setenv("CALM_BETA", "absent-ask,idle-sweep")
+    assert build_instructions() == off
+
+
+def test_hooks_name_registered_beta_features():
+    from hooks import absent_ask_hook, idle_sweep_hook
+
+    for module in (absent_ask_hook, idle_sweep_hook):
+        assert module.BETA_FEATURE in beta.BETA_FEATURES

@@ -29,6 +29,8 @@ def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
     # 時計を60秒刻みで進めるテストは15分を前提に組んであるので、待ち時間は15分に固定する
     # （既定値は台帳との一致をTestDefaultMinutesで確かめる）
     monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "15")
+    # 依頼欄の自動askはベータ機能。このファイルは機能を有効にした前提で確かめる
+    monkeypatch.setenv("CALM_BETA", "absent-ask")
     original = HookState.BASE_DIR
     HookState.BASE_DIR = tmp_path / "state"
     HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -76,6 +78,15 @@ def _stop_payload(message: str | None = REQUEST_MESSAGE, **extra) -> dict:
         payload["last_assistant_message"] = message
     payload.update(extra)
     return payload
+
+
+def _leave_pending(request: str = "Aを決めて", gen: str = "g1") -> None:
+    """Stop hookが依頼を見つけて待ち始めた状態を作る。"""
+    state = HookState(SESSION)
+    state.set_absent_ask_gen(gen)
+    state.set_absent_ask_pending(
+        {"gen": gen, "request": request, "message": f"m\n## 依頼\n{request}", "cwd": "/w", "minutes": 15}
+    )
 
 
 def _asks(db_path: str) -> list[tuple]:
@@ -435,11 +446,7 @@ class TestSessionEnds:
             return end_hook.main()
 
     def _leave_pending(self):
-        state = HookState(SESSION)
-        state.set_absent_ask_gen("g1")
-        state.set_absent_ask_pending(
-            {"gen": "g1", "request": "Aを決めて", "message": "m\n## 依頼\nAを決めて", "cwd": "/w", "minutes": 15}
-        )
+        _leave_pending()
 
     def test_session_end_turns_pending_request_into_notifying_ask(self, temp_db):
         _checked_in_activity()
@@ -704,3 +711,55 @@ class TestLongTitle:
         ask = ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
         assert ask["question"].endswith("PRを作ってよいか")
         assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
+
+
+class TestBetaSwitch:
+    def test_disabled_unless_listed_in_calm_beta(self, monkeypatch):
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes")
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes, absent-ask")
+        assert hook.threshold_minutes() == 15
+
+    def _run_clear(self) -> int:
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            return end_hook.main()
+
+    def test_leftover_auto_ask_is_withdrawn_after_turning_it_off(self, temp_db, monkeypatch):
+        """ベータ機能を切った後でも、作り済みの自動askは人が戻れば（発話でも/clearでも）取り下げる。"""
+        _checked_in_activity()
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        assert self._run_clear() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_clear_withdraws_leftover_auto_ask_over_a_remote_connection(self, temp_db):
+        _checked_in_activity()
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        with patch.object(end_hook, "is_remote_connection", return_value=True):
+            assert self._run_clear() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_user_return_withdraws_leftover_auto_ask_when_off(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        _leave_pending("Bを決めて")
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        hook.on_user_returned(SESSION)
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_turning_it_off_stops_a_request_already_waiting(self, temp_db, monkeypatch):
+        """機能を切った後の最初の応答で、切る前から待っていた依頼は消え、askにならない。"""
+        _checked_in_activity()
+        _leave_pending()
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        sleep, now = _clock()
+        assert _run_stop(_stop_payload(), sleep=sleep, now=now)[0] == 0
+        assert HookState(SESSION).get_absent_ask_pending() is None
+        assert HookState(SESSION).get_absent_ask_gen() != "g1"
+        assert hook.create_auto_ask(SESSION, "g1") is None
+        assert _asks(temp_db) == []

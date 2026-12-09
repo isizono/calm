@@ -31,12 +31,12 @@ class EnvVar(NamedTuple):
 ENV_VARS: tuple[EnvVar, ...] = (
     # --- user ---
     EnvVar("CALM_DB_PATH", "~/.claude/.claude-code-memory/discussion.db", "データベースファイルのパス", "user"),
-    EnvVar("CALM_ABSENT_ASK_MINUTES", "10", "応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効", "user"),
+    EnvVar("CALM_ABSENT_ASK_MINUTES", "10", "応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く", "user"),
     EnvVar("CALM_ASK_RECEIVER", "auto", "人に回すaskを誰が人に見せるか。auto=オーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。orchestrator=オーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。inbox=受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（get_configのask_presentation）の両方が読む", "user"),
     EnvVar("CALM_ASK_SHOW_LIMIT", "3", "オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから）。残りは件数だけ。askボードは全件を並べる。0〜10", "user"),
     EnvVar("CALM_HEARTBEAT_TIMEOUT", "20", "ホットアクティビティ判定の閾値（分）", "user"),
     EnvVar("CALM_GOAL_RECHECK_HOURS", "6", "goalの担い手がhuman/externalのopen条件を「要確認」とみなすまでの時間（時間）", "user"),
-    EnvVar("CALM_IDLE_SWEEP_MINUTES", "30", "人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効", "user"),
+    EnvVar("CALM_IDLE_SWEEP_MINUTES", "30", "人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く", "user"),
     EnvVar("CALM_ONEOFF_AUTOCLOSE_DAYS", "14", "一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効", "user"),
     EnvVar("CALM_TIER2_MAX_AGE_DAYS", "7", "SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日）", "user"),
     EnvVar("CALM_TIER2_MAX_ITEMS", "5", "SessionStart一覧の『優先』に出す件数の上限", "user"),
