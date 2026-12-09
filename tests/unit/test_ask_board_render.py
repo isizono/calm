@@ -121,9 +121,7 @@ def test_list_row_shows_age_work_and_what_to_decide():
         "blocks": [{"title": "[作業] 請求書の送付", "status": "in_progress"}],
     }
     row = render.list_row(ask, 80, now=datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC))
-    assert "3日前" in row
-    assert "【請求書の送付】" in row
-    assert row.endswith("今月分を送ってよいか")
+    assert row == "  #12   3日前   【請求書の送付】今月分を送ってよいか"
     assert render.text_width(render.list_row(ask, 30)) <= 30
 
 
@@ -185,3 +183,46 @@ def test_work_label_keeps_the_count_of_other_live_work():
 def test_work_label_skips_blocks_without_a_title():
     ask = {"blocks": [{"title": "", "status": "pending"}, {"title": "名前のある作業", "status": "pending"}]}
     assert render.work_label(ask) == "名前のある作業"
+
+
+def test_work_label_falls_back_to_finished_work_when_nothing_is_live():
+    ask = {"blocks": [{"title": "[作業] 終わった作業", "status": "completed"}]}
+    assert render.work_label(ask) == "終わった作業"
+
+
+def test_summarize_ignores_the_decision_label_in_the_middle_of_a_line():
+    question = "決めてほしいことを書く欄の説明：中身は次の行\n今月分を送ってよいか"
+    assert render.summarize(question) == "決めてほしいことを書く欄の説明：中身は次の行"
+
+
+def test_auto_head_length_matches_the_hook():
+    from hooks import absent_ask_hook
+
+    assert render._AUTO_HEAD_TITLE_MAX_LEN == absent_ask_hook.HEAD_PART_MAX_LEN
+
+
+def test_print_list_prints_one_row_per_ask(capsys):
+    from src.ask_board.__main__ import print_list
+    from src.ask_board.client import VIEW_OPEN
+
+    class _Client:
+        def list_asks(self, view):
+            return {
+                "total_count": 1,
+                "asks": [
+                    {
+                        "id_raw": 7,
+                        "status": "open",
+                        "first_seen_at": None,
+                        "question": "- 決めてほしいこと：送ってよいか",
+                        "blocks": [{"title": "請求書の送付", "status": "in_progress"}],
+                    }
+                ],
+            }
+
+    assert print_list(_Client(), VIEW_OPEN, width=60) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 2
+    assert out[1].startswith("#7")
+    assert out[1].endswith("【請求書の送付】送ってよいか")
+    assert render.text_width(out[1]) <= 60

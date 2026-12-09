@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import UTC, datetime
 
 # 様式の名前。描画側（app.py）がこの名前を色・太字に割り当てる。
 NORMAL = "normal"
@@ -255,8 +256,8 @@ def render_markdown(text: str, width: int) -> list[Line]:
     return out
 
 
-_DECIDE_RE = re.compile(r"決めてほしいこと\s*[：:]\s*(\S.*)$")
-_DECIDE_EMPTY_RE = re.compile(r"決めてほしいこと\s*[：:]\s*$")
+_DECIDE_RE = re.compile(r"^決めてほしいこと\s*[：:]\s*(\S.*)$")
+_DECIDE_EMPTY_RE = re.compile(r"^決めてほしいこと\s*[：:]\s*$")
 # 自動askの問いの頭「（作業名｜場所）」で作業名を切る長さ（hooks/absent_ask_hook.py の HEAD_PART_MAX_LEN）
 _AUTO_HEAD_TITLE_MAX_LEN = 80
 
@@ -302,10 +303,10 @@ def summarize(question: str) -> str:
     """
     lines = _body_lines(question)
     for index, line in enumerate(lines):
-        match = _DECIDE_RE.search(line)
+        match = _DECIDE_RE.match(line)
         if match:
             return match.group(1).strip()
-        if _DECIDE_EMPTY_RE.search(line) and index + 1 < len(lines):
+        if _DECIDE_EMPTY_RE.match(line) and index + 1 < len(lines):
             # 「決めてほしいこと：」の中身を次の行（入れ子の箇条書き等）に書いた形
             return lines[index + 1]
     if lines:
@@ -314,11 +315,18 @@ def summarize(question: str) -> str:
     return first.lstrip("# ").strip()
 
 
-
 _WORK_LABEL_MAX_WIDTH = 24
 
 
-def list_row(ask: dict, width: int, *, selected: bool = False, mark: str = " ", show_status: bool = False, now=None) -> str:
+def list_row(
+    ask: dict,
+    width: int,
+    *,
+    selected: bool = False,
+    mark: str = " ",
+    show_status: bool = False,
+    now: datetime | None = None,
+) -> str:
     """一覧の1行: 番号・経過・（状態）・何の作業か・何を決めてほしいか。表示幅widthに収める。
 
     経過は初出からの日数等で出す（時刻より、どれだけ待たせているかが一目で分かるように）。
@@ -373,8 +381,6 @@ _STATUS_TEXT = {
 
 def local_time(utc_text: str | None) -> str:
     """DBのUTC時刻（"YYYY-MM-DD HH:MM:SS"）を手元の時刻の "MM-DD HH:MM" にする。"""
-    from datetime import UTC, datetime
-
     if not utc_text:
         return "?"
     try:
@@ -384,9 +390,7 @@ def local_time(utc_text: str | None) -> str:
     return moment.astimezone().strftime("%m-%d %H:%M")
 
 
-def _parse_utc(utc_text: str | None):
-    from datetime import UTC, datetime
-
+def _parse_utc(utc_text: str | None) -> datetime | None:
     if not utc_text:
         return None
     try:
@@ -395,10 +399,8 @@ def _parse_utc(utc_text: str | None):
         return None
 
 
-def age_text(utc_text: str | None, now=None) -> str:
+def age_text(utc_text: str | None, now: datetime | None = None) -> str:
     """DBのUTC時刻から今までの経過を「12分前」「5時間前」「3日前」の形にする。読めなければ空文字。"""
-    from datetime import UTC, datetime
-
     moment = _parse_utc(utc_text)
     if moment is None:
         return ""
@@ -418,8 +420,10 @@ _TITLE_PREFIX_RE = re.compile(r"^\s*(\[[^\]]{1,12}\]\s*)+")
 def work_label(ask: dict, width: int = 24) -> str:
     """一覧に出す「何の作業の話か」。止めている作業のうち終わっていないもののタイトル。
 
+    止めている作業が全部終わっているときは、終わった作業のタイトルを出す（askが残っている間は、
+    何の作業の話だったかが分からないと読み手が答えられないため）。
     タイトル頭の「[作業]」のような種別の印は一覧では読み手に要らないので外す。
-    終わっていない作業が複数あれば、先頭のタイトルを切ったうえで「ほかN件」を必ず残す。
+    作業が複数あれば、先頭のタイトルを切ったうえで「ほかN件」を必ず残す。
     止めている作業が無い（メタask等）ときは空文字。
     """
     blocks = ask.get("blocks") or []
