@@ -89,8 +89,9 @@ from src.skill_catalog import build_skill_provider
 logger = logging.getLogger(__name__)
 
 
-# Instructions injected into the MCP server
-RULES = """# CALM 利用ガイド
+# Instructions injected into the MCP server。リモート向けの版は頼み方の節の後ろに注記を挟むので、
+# その位置で前後に分けて持つ（RULESは前後をつないだもの）
+_RULES_HEAD = """# CALM 利用ガイド
 
 CALMは過去の会話の文脈（トピック・決定事項・ログ・アクティビティ・資材）を取得・記録し、次のセッションへ引き継ぐツール群です。
 
@@ -113,7 +114,8 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 人に返事や作業を頼むとき
 
-応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。
+応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。"""
+_RULES_TAIL = """
 
 ## 内部識別子を外に出さない
 
@@ -125,10 +127,22 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 
 詳細はcalm:man skillを参照してください。
 """
+RULES = _RULES_HEAD + _RULES_TAIL
 
 
-def build_instructions() -> str:
-    """MCP instructionsを返す"""
+# リモート（コネクタ。CALM_URLでリモートへつなぐプラグインも同じ指示文を受け取る）では、依頼欄を
+# askにするhookも、askの回答でセッションを起こすhookも動かない。頼み方の節の後ろにそのことを足す
+_REMOTE_ASK_NOTE = (
+    "このつなぎ方（リモート接続）ではCALMのhookが動かないので、依頼欄がaskになって受け箱へ回ることも、"
+    "回答でセッションが起こされることもありません。離席中の人の判断や作業を待つなら`add_ask`で積み"
+    "（止める作業を`blocks`に）、回答は自動では届かないので`check_in`か`get_asks`で確かめます。"
+)
+
+
+def build_instructions(remote: bool = False) -> str:
+    """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す"""
+    if remote:
+        return f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}"
     return RULES
 
 
@@ -1288,13 +1302,13 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
     DBの現状から5節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
-    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内
-    - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
-      （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
-    - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
+    - working: heartbeatが生きているか、12時間以内に触られたin_progress
+    - stalled: in_progressのまま12時間以上触られていないもの（hours_idle・session_endedつき、新しく止まった順）。
+      止まった作業はここで拾い直す。誰の手で止まっているかはget_work_board
+    - recently_done: days日以内の完了（更新日時で近似するので「今週の完了数」として語らない）
     - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
-      閉じたがgoalが未判定のgoal_human_stale。束縛したaskのidを添える）。itemsは条件に束縛されないopen ask、
-      回答済み未トリアージのtriage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず必ず含む）
+      閉じたがgoalが未判定のgoal_human_stale）。itemsは条件に束縛されないopen ask、回答済み未トリアージは
+      triage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず含む）
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
@@ -1307,6 +1321,25 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
     return overview_service.get_overview(days=days, limit=limit)
+
+
+@mcp.tool()
+def get_work_board(holder: str | None = None, include_all: bool = False, limit: int = 20) -> dict:
+    """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
+
+    開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
+    id・title・status・stop{kind, label, holder, reason, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
+    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
+
+    Args:
+        holder: "human"|"claude"|"external"で絞る
+        include_all: Trueで止まっていない作業も含める
+        limit: 既定20、最大100
+
+    Returns:
+        {generated_at, counts, stuck_by_holder, total_count, activities}
+    """
+    return work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
 
 
 @mcp.tool()
@@ -1428,36 +1461,20 @@ def export_material(
     """
     Choose: 資材の全文を calm 外で参照したい（obsidian vault に置く / docs リポに commit する / third-party レビュー用に配布する）とき（export a material to a file）。calm 内で読むだけなら get_material、複数種別を横断で全文取得したいなら get_by_ids。
 
-    資材を YAML frontmatter + h1 + content 形式の md ファイルとして出力する。
+    資材を「---で囲んだYAML frontmatter、# <title>、content」の md ファイルとして出力する。
+    frontmatter には資材のメタ情報（識別子・title・tags・source・関連エンティティ・created_at・updated_at）を
+    含み、往復同期の鍵として資材IDを保持する。
 
-    出力ファイル構造:
-        ---
-        <YAML frontmatter>
-        ---
-
-        # <title>
-
-        <content>
-
-    frontmatter には資材のメタ情報（識別子・title・tags・source・関連エンティティ・
-    created_at・updated_at）を含む。往復同期の鍵として資材IDを frontmatter に保持する。
-
-    dest_path の 3 パターン振り分け:
-    - 省略時: ~/cc-memory-export/M-{id}-{title-slug}.md に出力
-    - 既存ディレクトリを指定: そのディレクトリ配下に M-{id}-{title-slug}.md として出力
-    - ファイルパスを指定: そのパスをそのまま使用（親ディレクトリは自動作成）
-
-    書き込み先は ~/cc-memory-export 配下に限定される。配下外を指す dest_path
-    （シンボリックリンク経由の脱出を含む）は VALIDATION_ERROR で拒否され、
-    ファイルもディレクトリも作成されない。calm 管理外の場所（obsidian vault や
-    docs リポ等）へ置きたい場合は、この配下に出力してから移動する。
+    dest_path は、省略時は ~/cc-memory-export/M-{id}-{title-slug}.md、既存ディレクトリならその配下に同じ名前、
+    ファイルパスならそのまま（親ディレクトリは自動作成）。書き込み先は ~/cc-memory-export 配下に限り、
+    配下外（シンボリックリンク経由の脱出を含む）は VALIDATION_ERROR で拒否し、何も作らない。
+    calm 管理外の場所（obsidian vault や docs リポ等）へは、この配下に出力してから移動する。
 
     上書き確認はしない。既存ファイルは無警告で上書きされる（戻り値の overwritten で通知）。
 
     Args:
         material_id: 資材のID
-        dest_path: 出力先パス（optional）。省略/ディレクトリ/ファイルパスで振り分ける。
-            指定する場合は ~/cc-memory-export 配下でなければならない
+        dest_path: 出力先パス（optional。上のとおり振り分ける）
 
     Returns:
         成功時: {"path": 絶対パス, "overwritten": 既存ファイルを上書きしたか, "material_id": ID, "title": タイトル}
@@ -2316,17 +2333,13 @@ def get_signals(
         include_stats: Trueのとき kind×status のクロス集計と直近30日サマリを付与
 
     Returns:
-        成功時: {"signals": [...], "total_count": int, "stats": {...}(include_stats時のみ),
-            "next": [{"tool": "get_signals", "args": {"ids": [...], "status": null}}]
-            (下記の切り詰めが発生した行がある場合のみ)}
-        失敗時: {"error": {"code": ..., "message": ...}}
-        各signalのidは他のget系ツールと同様id_rawとして返る（idキー自体は含まない）。
-        refs内の各要素のid・promoted_id・context内にネストした参照（missed_ids等）も
-        同じ変換で対応する`{id_key}_raw`に退避される。
-        session_id/fingerprintは記録側の内部相関・dedup専用フィールドのため含まない。
-        idsを指定しない一覧では、各行のdetailが300字を超える場合は300字に切り詰め
-        detail_truncated: trueを付与する（DB上の値は変わらない）。全文が必要なら
-        返ってきたidsをnextに従ってget_signals(ids=[...], status=null)で取り直す
+        成功時: {signals, total_count, stats（include_stats時のみ）, next（下記の切り詰めがあった
+        ときだけ。[{"tool": "get_signals", "args": {"ids": [...], "status": null}}]）}
+        失敗時: {"error": {"code", "message"}}
+        各signalのidはid_rawで返る（idキーは無い）。refsの各要素のid・promoted_id・contextにネストした参照
+        （missed_ids等）も`{id_key}_raw`に退避される。session_id・fingerprintは内部相関・dedup用で含まない。
+        idsを指定しない一覧では、300字を超えるdetailを300字に切ってdetail_truncated: trueを付ける
+        （DBの値は変わらない）。全文はnextに従って取り直す
     """
     return signal_service.get_signals(
         status=status, kind=kind, ids=ids, limit=limit, offset=offset,
@@ -2987,16 +3000,10 @@ def get_sessions() -> dict:
        「該当しなければ無視」と添えて送る
 
     Returns:
-        {"sessions": [{"name": str, "alias": str,
-                       "alias_source": "derived" | "manual",
-                       "activity_id": int | None, "activity_title": str | None,
-                       "activity_status": str | None, "cwd": str | None,
-                       "cli_session_id": str | None, "cli_pid": int | None,
-                       "is_self": bool, "updated_at": str}, ...],
-         "count": int}
-        cli_session_id と cli_pid は `claude agents --json` の sessionId と pid と
-        同じ値。updated_at 降順。呼び出し元自身の行は is_self: true（peer として
-        再掲しないこと）
+        {sessions: [{name, alias, alias_source（derived|manual）, activity_id, activity_title,
+        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at}], count}。cli_session_idと
+        cli_pidは `claude agents --json` のsessionIdとpidと同じ値。updated_at降順。呼び出し元自身の行は
+        is_self: true（peerとして再掲しないこと）
     """
     caller_session_id = get_caller_session_id()
     sessions = session_registry_service.list_sessions(self_bridge_session_id=caller_session_id)
