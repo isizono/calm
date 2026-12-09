@@ -4,9 +4,9 @@ version = "1.0.0"
 description = "Claude Codeの記憶を外部DBに保存し、セッション間で知識・決定事項・アクティビティを永続化する"
 requires-python = ">=3.12"
 dependencies = [
-    "fastmcp>=3.2.0,<4",
+    "fastmcp>=4.2.6,<5",
     "filelock>=3.24.3",
-    "httpx>=0.28.1",
+    "httpx2>=2.10.0",
     "psutil>=7.2.2",
     "pyyaml>=6.0",
     "sentence-transformers>=5,<6",

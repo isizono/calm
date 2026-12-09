@@ -737,6 +737,21 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 ---
 
+### 3.40 skill_cards
+
+手順カード（手順・ワークフロー・長めのルール）の配達条件・状態・使われ方の数。本文とタイトルは`material_id`の資材に置き、検索・埋め込み・取り消しは資材の仕組みに任せる。名前（`name`）で引く。発話への配達は`hooks/skill_card_hook.py`（ベータ機能`skill-cards`）。
+
+補足:
+- `triggers_json`は`{"keywords": [...], "exclude": [...], "repos": [...], "paths": [...]}`。`keywords`は1つ以上必須（常時配達のカードを作らせない）。検証と照合スコアは`src/services/skill_card_rules.py`
+- `status='archived'`は配達しない（`archived_at`の有無とCHECKで対応させる）。`restore`で戻る
+- ファイル由来（`origin='file'`）のカードは`source_path`に元の場所を持つ。アーカイブ（または取り込み時の`retire_file`）で元のファイルをDBのあるディレクトリの下の`archived-files/<name>/`へ移し、`archived_path`に移した先を持つ。gitの作業ツリーの中などで移せないときは、ファイルを元の場所に残したままカードだけアーカイブする。`source_path`はNULLでない行どうしで一意（同じファイルから2枚のカードを作らない）
+- `delivered_count`は見出しだけ届けた回数、`inlined_count`は本文ごと届けた回数、`opened_count`は`get_skill_cards(name=...)`で開いた回数。照合スコアの「使われ方の重み」は`delivered_count`と`opened_count`だけで決める
+- `skill_card_deliveries`（配達の記録）と`skill_card_sessions`（セッションごとの発話の通し番号）が、同じセッションでの再配達間隔の判定に使われる。30日より古い行はhookが消す
+
+関連 migration: 0099_add_skill_cards, 0100_skill_cards_unique_source_path
+
+カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。
@@ -779,7 +794,7 @@ UPDATE トリガーは 0096 から、FTS に入れる列と search_index.title �
 
 FTS5 の行は contentless なので、消すときは挿入時と同じ値を渡す。decision は FTS の title に本文（`decision`）を入れ、search_index.title には表示用の `COALESCE(title, decision)` を入れるので、削除では search_index.title でなく本文を渡す（`retract_service._FTS_TITLE_QUERY`）。
 
-索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。照合は FTS5 の全件走査なので起動ごとには行わず、スナップショットと同じ間隔（`CALM_SNAPSHOT_INTERVAL`）で1回にする。前回の結果は DB と同じ階層の `search_index_check.json` に残し、前回不整合があった間は直ったかを見るため毎回照合する。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意の直し方は種類で分ける。取り下げ済みで残る行は、その記録をもう一度 retract すれば消える（retract は取り下げ済みの記録でも索引に残った行を消す。注意に対象の記録を最大3件出す）。対応行の無い行はツールからは直せず、保守スクリプト `scripts/rebuild_search_index_fts.py`（実装は `search_health_service.rebuild_search_index_fts_with_conn`）で 0097 と同じ全量の作り直しをする（作り直す前に manual のスナップショットを取る）。
+索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。照合は FTS5 の全件走査なので起動ごとには行わず、スナップショットと同じ間隔（`CALM_SNAPSHOT_INTERVAL`）で1回にする。前回の結果は DB と同じ階層の `search_index_check.json` に残し、前回不整合があった間は直ったかを見るため毎回照合する。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意はどちらの種類も保守スクリプト `scripts/rebuild_search_index_fts.py` に案内する（取り下げ済みで残る行は、対象の記録を最大3件添える）。スクリプトは、取り下げ済みで残る search_index の行を vec_index の行ごと消し（`search_health_service.purge_retracted_from_search_index_with_conn`）、続けて 0097 と同じ全量の作り直しをする（`rebuild_search_index_fts_with_conn`）。どちらも1つのトランザクションで行い、その前に manual のスナップショットを取る。取り下げ済みで残る行は、その記録をもう一度 retract しても消える（retract は取り下げ済みの記録でも索引に残った行を消す）。検索は取り下げを索引から消えていることで除くので、残った行の記録は取り下げ済みのまま検索結果に出る。
 
 retract 時は search_index / search_index_fts / vec_index（embedding_service経由）から該当エントリを同一SAVEPOINT内で物理削除する（`retract_service._delete_search_index_entry` + `embedding_service.delete_embedding_with_conn`）。§8 課題6(b) の「retractしてもsearch_indexの物理削除がない」という記述は古く、現在は物理削除される。
 

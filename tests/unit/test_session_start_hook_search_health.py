@@ -191,8 +191,8 @@ def test_index_inconsistency_yields_one_line_warning_and_signal(temp_db):
         conn.close()
 
 
-def test_retracted_leftover_hint_names_records_and_retract_again(temp_db):
-    """取り下げ済みで索引に残る記録があれば、もう一度retractする案内と対象を出す"""
+def test_retracted_leftover_hint_names_records_and_the_rebuild_script(temp_db):
+    """取り下げ済みで索引に残る記録があれば、一度に消せる保守スクリプトと対象の記録を出す"""
     from src.services.material_service import add_material
 
     m = add_material(title="m1", content="body", tags=["domain:test"], source="test")["material_id"]
@@ -204,9 +204,9 @@ def test_retracted_leftover_hint_names_records_and_retract_again(temp_db):
         text = session_start_hook._build_search_health_section(conn)
 
         assert text.count("\n") == 1
-        assert "もう一度retract" in text
         assert f"material {m}" in text
-        assert "rebuild_search_index_fts" not in text
+        scripts = re.findall(r"scripts/[A-Za-z0-9_]+\.py", text)
+        assert scripts == ["scripts/rebuild_search_index_fts.py"]
     finally:
         conn.close()
 

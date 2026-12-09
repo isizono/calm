@@ -1,6 +1,6 @@
 """呼び出し元の安定 identity 解決（src.infra.session_identity）のユニットテスト。
 
-bridge identity ヘッダ優先 + ctx.session_id フォールバックの契約に加え、
+bridge identity ヘッダ優先、HTTPでは接続のセッションID、HTTPの外では ctx.session_id の契約に加え、
 SessionStart hook 用の祖先 pid チェーンによる identity 解決
 （ancestor_pids / register_launcher_session / resolve_identity_by_ancestry）を検証する。
 """
@@ -13,13 +13,28 @@ import pytest
 from src.infra import cli_session, session_identity
 
 
+def _inside_http_request(monkeypatch, headers: dict[str, str]) -> None:
+    """HTTPリクエストの中で、get_http_headersが指定のヘッダを返す状態にする。
+
+    get_http_headersは既定でMcp-Session-Idを落とすので、includeで頼まれたときだけ返す。
+    """
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
+
+    def fake_get_http_headers(include_all=False, include=None):
+        hidden = set() if include_all else {"mcp-session-id"} - {h.lower() for h in include or ()}
+        return {k: v for k, v in headers.items() if k not in hidden}
+
+    monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", fake_get_http_headers)
+
+
+def _outside_http_request(monkeypatch) -> None:
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: False)
+
+
 class TestGetCallerSessionId:
     def test_returns_header_value_when_present(self, monkeypatch):
         """ヘッダが存在する場合はその値を返し、ctx.session_idにはフォールバックしない"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {session_identity.BRIDGE_SESSION_HEADER: "bridge-uuid-1"},
-        )
+        _inside_http_request(monkeypatch, {session_identity.BRIDGE_SESSION_HEADER: "bridge-uuid-1"})
         called = {"fallback": False}
 
         def fake_fallback():
@@ -30,29 +45,43 @@ class TestGetCallerSessionId:
         assert session_identity.get_caller_session_id() == "bridge-uuid-1"
         assert called["fallback"] is False
 
-    def test_falls_back_when_header_absent(self, monkeypatch):
-        """ヘッダが無い場合は ctx.session_id（_ephemeral_session_id）にフォールバックする"""
+    def test_http_caller_without_bridge_header_uses_negotiated_session_id(self, monkeypatch):
+        """起動器を通らないHTTPの呼び出し元は、従来の初期化で張った接続のセッションIDを使う"""
+        _inside_http_request(monkeypatch, {"mcp-session-id": "negotiated-1"})
         monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers", lambda: {}
+            session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id"
         )
+        assert session_identity.get_caller_session_id() == "negotiated-1"
+
+    def test_http_caller_without_any_session_header_has_no_identity(self, monkeypatch):
+        """2026-07-28やstatelessの接続はリクエストごとにctx.session_idが変わるので使わない"""
+        _inside_http_request(monkeypatch, {})
+        monkeypatch.setattr(
+            session_identity, "_ephemeral_session_id", lambda: "per-request-id"
+        )
+        assert session_identity.get_caller_session_id() is None
+
+    def test_blank_headers_give_no_identity_over_http(self, monkeypatch):
+        """ヘッダが空白のみなら、識別子が無いのと同じに扱う（安全側）"""
+        _inside_http_request(
+            monkeypatch,
+            {session_identity.BRIDGE_SESSION_HEADER: "   ", "mcp-session-id": "  "},
+        )
+        monkeypatch.setattr(
+            session_identity, "_ephemeral_session_id", lambda: "per-request-id"
+        )
+        assert session_identity.get_caller_session_id() is None
+
+    def test_falls_back_outside_http_request(self, monkeypatch):
+        """HTTPリクエストの外（stdio・メモリ内の接続）は ctx.session_id にフォールバックする"""
+        _outside_http_request(monkeypatch)
         monkeypatch.setattr(
             session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id"
         )
         assert session_identity.get_caller_session_id() == "ephemeral-session-id"
 
-    def test_falls_back_when_header_is_blank(self, monkeypatch):
-        """ヘッダが空文字列・空白のみの場合もフォールバックする（安全側）"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {session_identity.BRIDGE_SESSION_HEADER: "   "},
-        )
-        monkeypatch.setattr(
-            session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id"
-        )
-        assert session_identity.get_caller_session_id() == "ephemeral-session-id"
-
-    def test_falls_back_when_get_http_headers_import_fails(self, monkeypatch):
-        """get_http_headers自体のimportが失敗しても例外を投げずフォールバックする"""
+    def test_falls_back_when_dependencies_import_fails(self, monkeypatch):
+        """依存のimportが失敗しても例外を投げずフォールバックする"""
         import builtins
 
         real_import = builtins.__import__
@@ -68,38 +97,34 @@ class TestGetCallerSessionId:
         )
         assert session_identity.get_caller_session_id() == "ephemeral-session-id"
 
-    def test_falls_back_when_get_http_headers_call_raises(self, monkeypatch):
-        """import自体は成功しても、HTTPリクエストコンテキスト外呼び出し等で
-        get_http_headers()の呼び出しが例外を投げた場合もフォールバックする"""
+    def test_no_identity_when_get_http_headers_raises_inside_request(self, monkeypatch):
+        """リクエストの中でヘッダの読み出しが失敗したら、識別子無しにする"""
+        monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
 
-        def raising_get_http_headers():
-            raise RuntimeError("no active HTTP request context")
+        def raising_get_http_headers(include_all=False, include=None):
+            raise RuntimeError("boom")
 
         monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            raising_get_http_headers,
+            "fastmcp.server.dependencies.get_http_headers", raising_get_http_headers
         )
         monkeypatch.setattr(
-            session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id"
+            session_identity, "_ephemeral_session_id", lambda: "per-request-id"
         )
-        assert session_identity.get_caller_session_id() == "ephemeral-session-id"
+        assert session_identity.get_caller_session_id() is None
 
     def test_accepts_legacy_header_when_new_header_absent(self, monkeypatch):
         """改名前の launcher が送る旧ヘッダだけでも識別子を返す（移行期間の互換）"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {session_identity.LEGACY_BRIDGE_SESSION_HEADER: "legacy-uuid"},
-        )
-        monkeypatch.setattr(
-            session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id"
+        _inside_http_request(
+            monkeypatch,
+            {session_identity.LEGACY_BRIDGE_SESSION_HEADER: "legacy-uuid", "mcp-session-id": "n"},
         )
         assert session_identity.get_caller_session_id() == "legacy-uuid"
 
     def test_new_header_wins_over_legacy_header(self, monkeypatch):
         """新旧両方のヘッダがある場合は新ヘッダの値を返す"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {
+        _inside_http_request(
+            monkeypatch,
+            {
                 session_identity.BRIDGE_SESSION_HEADER: "new-uuid",
                 session_identity.LEGACY_BRIDGE_SESSION_HEADER: "legacy-uuid",
             },
@@ -108,20 +133,27 @@ class TestGetCallerSessionId:
 
     def test_blank_new_header_falls_back_to_legacy_header(self, monkeypatch):
         """新ヘッダが空白のみなら旧ヘッダを使う"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {
+        _inside_http_request(
+            monkeypatch,
+            {
                 session_identity.BRIDGE_SESSION_HEADER: "   ",
                 session_identity.LEGACY_BRIDGE_SESSION_HEADER: "legacy-uuid",
             },
         )
         assert session_identity.get_caller_session_id() == "legacy-uuid"
 
+    def test_bridge_header_wins_over_negotiated_session_id(self, monkeypatch):
+        """起動器のヘッダは、接続のセッションIDより優先する（サーバー再起動をまたいで不変なため）"""
+        _inside_http_request(
+            monkeypatch,
+            {session_identity.BRIDGE_SESSION_HEADER: "bridge-uuid", "mcp-session-id": "negotiated"},
+        )
+        assert session_identity.get_caller_session_id() == "bridge-uuid"
+
     def test_strips_whitespace_from_header_value(self, monkeypatch):
         """ヘッダ値の前後空白は取り除いて返す"""
-        monkeypatch.setattr(
-            "fastmcp.server.dependencies.get_http_headers",
-            lambda: {session_identity.BRIDGE_SESSION_HEADER: "  bridge-uuid-2  "},
+        _inside_http_request(
+            monkeypatch, {session_identity.BRIDGE_SESSION_HEADER: "  bridge-uuid-2  "}
         )
         assert session_identity.get_caller_session_id() == "bridge-uuid-2"
 

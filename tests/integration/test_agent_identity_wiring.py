@@ -46,9 +46,11 @@ def bridge(monkeypatch, temp_db, tmp_path):
     monkeypatch.setenv(session_registry_service.REGISTRY_PATH_ENV, str(tmp_path / "aliases.json"))
     current = {"id": PARENT}
 
-    def _headers():
+    def _headers(include_all=False, include=None):
         return {session_identity.BRIDGE_SESSION_HEADER: current["id"]}
 
+    # メモリ内の接続にはHTTPリクエストが無いので、起動器から来たHTTPリクエストの中に見せる
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
     monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", _headers)
     _watermarks.clear()
     search_service._presented_records.clear()
