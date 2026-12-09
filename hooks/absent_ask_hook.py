@@ -191,6 +191,14 @@ def extract_request(message: str | None) -> str | None:
             return _section_body(lines[idx + 1:], level=_heading_level(line))
         m = _INLINE_RE.match(line)
         if m:
+            # `## 依頼` の欄の中に `決めてほしいこと: …` のような行があるときは、その行からでなく
+            # 欄の頭から拾う（欄に書いた「何の作業か」等を落とさないため）。遡るのは直近の `#` 見出しまでで、
+            # それが依頼欄の見出しのときだけ。`確認事項:` のような飾りの無い行や別の見出しまでは届かせない
+            for above in range(idx - 1, -1, -1):
+                if _MD_HEADING_RE.match(lines[above]):
+                    if _HEADING_RE.match(lines[above]):
+                        return _section_body(lines[above + 1:], level=_heading_level(lines[above]))
+                    break
             return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
     for line in reversed(lines):
         if _MD_HEADING_RE.match(line):
