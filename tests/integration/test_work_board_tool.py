@@ -6,9 +6,9 @@
 """
 import pytest
 
+from src.db import get_connection
 from src.main import get_work_board
 from src.services import ask_service
-from src.db import get_connection
 from src.services.activity_service import add_activity, update_activity
 from src.services.overview_service import STALLED_AFTER_HOURS
 
