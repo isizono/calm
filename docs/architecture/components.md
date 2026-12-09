@@ -147,7 +147,7 @@ graph TB
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
-- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
+- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
 
 ### 3.3b エクスポート・インポート基盤
 
@@ -197,7 +197,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
 | `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る） |
 | `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
-| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
+| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |
 
 共通基盤:
@@ -258,7 +258,7 @@ PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出�
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
 Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
-                       → idle_sweep_hook（asyncRewake）→ 放置が続けばidle起床してsync-memory（最小形・無言）
+                       → idle_sweep_hook（asyncRewake、ベータ idle-sweep）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```

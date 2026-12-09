@@ -677,6 +677,119 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
     return {key[1]: records for key, records in found.items()}
 
 
+SETTLES_HINT = (
+    "open_asks_this_may_answerは、まだ回答待ちのaskのうち、いま書いた記録と珍しい語を2つ以上共有するもの。"
+    "別の場で答えが出たaskを開いたままにしないため、問いを読み、この記録が答えになっていれば"
+    "resolve_ask(action=\"answer\", answer_body=決まった中身を1〜2行で)で回答する（積んだセッションが"
+    "回答で起き、振り分けもいつもどおり進む）。askがgoalの条件に結ばれているなら、update_goalで"
+    "その条件の束縛をこの記録に張り替えて閉じてもよい。答えになっていなければ何もしない"
+)
+_SETTLES_MAX_ASKS = 3
+# 書き込みのたびに語へ分ける開いたaskの数の上限（新しい順）。それより古い開いたaskは、
+# 受け箱で人が見ているはずなので突き合わせない
+_SETTLES_SCAN_MAX = 300
+
+
+def _strip_work_head(line: str) -> str:
+    """自動askの問いの頭に付く「（作業の題名｜場所）」を外す。作業の区域の語で、どの記録にも合ってしまう。
+
+    題名に括弧が入れ子で入ることがあるので、深さを数えて対応する閉じ括弧まで外す。
+    """
+    if not line.startswith("（"):
+        return line
+    depth = 0
+    for i, ch in enumerate(line):
+        if ch == "（":
+            depth += 1
+        elif ch == "）":
+            depth -= 1
+            if depth == 0:
+                return line[i + 1 :].lstrip()
+    return line
+
+
+def open_asks_answered_by(
+    conn: sqlite3.Connection, records: list[tuple[str, int]]
+) -> dict[tuple[str, int], list[dict]]:
+    """書いたばかりの記録ごとに、その記録が答えになっていそうな回答待ちのaskを返す。
+
+    別のセッションで答えが出たのにaskが開いたまま残るのを、書いた側に気づかせるために使う。
+    見るのはaskの問いの1行（「決めてほしいこと」の行、無ければ最初の行。自動askの作業の頭書きは
+    除く）。その語のうち、ありふれていない語が記録と2つ以上重なり、記録が待ちの言い直しで
+    ないものを合ったとみなす。1語しか取れない問いは合わせない（それだけでは答えか判らない）。
+    語の大文字・小文字は区別しない。見る開いたaskは新しい順に _SETTLES_SCAN_MAX 件まで。
+    全文検索を引くのは、記録と語が2つ以上重なるaskの語だけ。
+    見つからない記録はキーごと含めない。
+
+    各askは {id_raw, question, matched}。questionは問いの要約1行。
+    """
+    if not records:
+        return {}
+    live = _live(conn, set(records))
+    if not live:
+        return {}
+    record_words = {
+        record: {c.lower() for c in _concepts(title + "\n" + text)}
+        for record, (title, text, _) in live.items()
+    }
+    every_word = set().union(*record_words.values())
+
+    candidates: list[tuple[int, str, dict[str, str]]] = []
+    rows = conn.execute(
+        "SELECT id, question FROM asks WHERE status = 'open' ORDER BY id DESC LIMIT ?",
+        (_SETTLES_SCAN_MAX,),
+    )
+    for row in rows:
+        line = _strip_work_head(_question_line(row[1]))
+        words: dict[str, str] = {}
+        for c in _concepts(line):
+            words.setdefault(c.lower(), c)
+        if len(every_word.intersection(words)) >= _MIN_MATCHED:
+            candidates.append((row[0], line, words))
+    if not candidates:
+        return {}
+
+    index = _Index(conn)
+    if index.total == 0:
+        return {}
+    result: dict[tuple[str, int], list[dict]] = {}
+    for ask_id, line, words in candidates:
+        own = [c for c in words.values() if not index.is_stop(c)]
+        rare = {c for c in own if not index.is_common(c)}
+        if len(rare) < _MIN_MATCHED:
+            continue
+        plan = _Plan(own=own, subject=[], rare=rare, all_concepts=own)
+        for record, rwords in record_words.items():
+            matched = [c for c in own if c in rare and c.lower() in rwords]
+            if len(matched) < _MIN_MATCHED:
+                continue
+            title, text, _ = live[record]
+            if _restates_the_wait(index, plan, matched, title + "\n" + text):
+                continue
+            result.setdefault(record, []).append({
+                "id_raw": ask_id,
+                "question": _short(line),
+                "matched": matched,
+                "_score": sum(index.idf(c) for c in matched),
+            })
+    for asks in result.values():
+        asks.sort(key=lambda a: -a["_score"])
+        del asks[_SETTLES_MAX_ASKS:]
+        for a in asks:
+            a.pop("_score")
+    return result
+
+
+def _question_line(question: str) -> str:
+    """問いから「決めてほしいこと」の行（無ければ見出し以外の最初の行）を取り出す。"""
+    lines = [ln.strip(" -*・") for ln in (question or "").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    for ln in lines:
+        m = re.search(r"決めてほしいこと\s*[：:]\s*(\S.*)$", ln)
+        if m:
+            return m.group(1)
+    return lines[0] if lines else ""
+
+
 # ========================================
 # 定期の突き合わせ
 # ========================================

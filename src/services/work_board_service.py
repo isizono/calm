@@ -1,7 +1,8 @@
 """作業ボード: 開いているアクティビティごとに「どこで、誰の手で止まっているか」を決めて返す。
 
 人が端末で作業の止まり場所を見るための読み取り専用サービス（HTTP の
-/api/activities/board、クライアントは src/work_board）。DBには書かない。
+/api/activities/board、クライアントは src/work_board）。同じ判定をLLM向けに縮めたものを
+MCPツール get_work_board でも返す（リモートのコネクタからも読めるように）。DBには書かない。
 
 アクティビティ同士の関係は3種類だけを使う（作業グラフの決定と同じ）:
 - 親子: 親のgoalの条件がアクティビティに束縛されていれば、その束縛先が子（orchの親子）
@@ -22,7 +23,8 @@
 | children | 子（束縛先のアクティビティ）が開いている | 根っこの担い手 |
 | working | in_progressで、最後に触られてからSTALLED_AFTER_HOURS以内 | claude |
 | stalled | in_progressのまま、それより長く触られていない | claude |
-| idle | pendingで、まだ誰も持っていない | none |
+| unstarted | pendingの子で、開いた親のClaudeの条件に結ばれてUNSTARTED_AFTER_HOURS以上、その後check-inも記録も無い | claude |
+| idle | pendingで、まだ誰も持っていない | 親がorchならclaude、それ以外はhuman |
 | resting | snoozed / shelved | none |
 | done | completed（開いている作業の親・子・依存先として載るだけ） | none |
 
@@ -35,6 +37,14 @@ overview_serviceのSTALLED_AFTER_HOURS（12時間）に揃える。
 次の一手を選ぶgoal_serviceは、Claudeにできることがあれば人の条件より先にそれを返すが、
 このボードは「最後に誰の手が要るか」を見せるため、人の条件が開いていればhumanにする
 （Claudeの条件が並んで開いていても、人の返事なしには閉じられない）。
+idleの担い手は、開いたorch（`orch`タグか「[統合]」で始まる題）が今も待っている子ならそのorchが振る番なので
+claude、それ以外はやるか・いつやるかを人が決めるのでhumanにする。
+
+stopには止まり方と並べて次を付ける（DBに列は足さず、読むたびに導く）:
+- since: 今の止まり方がいつ始まったかの目安（_since_of の注釈）。分からなければNone
+- reason_source: 理由の出どころ。今は導いたものだけなので常に "derived"
+  （見回りや作業者が理由を書くようになれば patrol・worker が加わる）
+- can_claude_act: Claudeが手を出せるか。見回りが埋める欄で、今は常にNone（推測しない）
 """
 from __future__ import annotations
 
@@ -61,6 +71,7 @@ KIND_LABELS = {
     "judge": "判定待ち",
     "children": "子待ち",
     "stalled": "止まってる",
+    "unstarted": "振ったが未着手",
     "live": "作業中",
     "working": "進行中",
     "idle": "未着手",
@@ -68,7 +79,13 @@ KIND_LABELS = {
     "done": "完了",
 }
 # 「止まっている」とみなす種類（ボードの「止まってる所」に出すもの）
-STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled"})
+STUCK_KINDS = frozenset(
+    {"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"}
+)
+# 子が親の条件に結ばれてから、check-inも記録も無いまま何時間たったら「振ったが未着手」とするか
+UNSTARTED_AFTER_HOURS = 6
+# 理由の出どころ（今は導いたものだけ。見回り・作業者が書くようになれば patrol・worker が加わる）
+REASON_SOURCE_DERIVED = "derived"
 # 根っこをたどる種類
 _CHAINED_KINDS = frozenset({"dep", "children"})
 _MAX_ROOT_CAUSES = 5
@@ -176,7 +193,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
     cond_rows = conn.execute(
         f"""
         SELECT gc.id, gc.goal_id, gc.statement, gc.actor, gc.state, gc.note, gc.bound_type, gc.bound_id,
-               gc.updated_at,
+               gc.created_at, gc.updated_at,
                CASE gc.bound_type
                    WHEN 'activity' THEN (SELECT title FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT question FROM asks WHERE id = gc.bound_id)
@@ -201,6 +218,8 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
             "bound_id": r["bound_id"],
             "bound_title": r["bound_title"],
             "bound_status": r["bound_status"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
         }
         for owner in by_goal[r["goal_id"]]:
             goals[owner]["conditions"].append(dict(cond))
@@ -213,15 +232,16 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
     return goals, children
 
 
-def _load_dependencies(conn: sqlite3.Connection, ids: list[int]) -> list[tuple[int, int]]:
+def _load_dependencies(conn: sqlite3.Connection, ids: list[int]) -> list[tuple[int, int, str | None]]:
+    """(dependent, dependency, 依存を張った時刻) の並び。"""
     if not ids:
         return []
     id_list = ",".join(str(i) for i in ids)
     return [
-        (r["dependent_id"], r["dependency_id"])
+        (r["dependent_id"], r["dependency_id"], r["created_at"])
         for r in conn.execute(
             f"""
-            SELECT dependent_id, dependency_id FROM activity_dependencies
+            SELECT dependent_id, dependency_id, created_at FROM activity_dependencies
             WHERE dependent_id IN ({id_list}) AND dependency_id IN ({id_list})
             ORDER BY dependent_id, dependency_id
             """
@@ -272,6 +292,22 @@ def _open_conditions(goal: dict | None, actor: str) -> list[dict]:
     return out
 
 
+def _cond_time(cond: dict) -> str | None:
+    """条件が今の形になった時刻の目安。updated_atは条件を書き換えるたびに進む（状態・担い手・
+    束縛だけでなく、状態を変えずにnoteだけ書き換えても進む。checked_atだけの書き込みでは
+    進まない）ので、その後の時刻に寄ることがある。無ければ作った時刻。"""
+    return cond.get("updated_at") or cond.get("created_at")
+
+
+def _touch_time(a: dict) -> str | None:
+    return a.get("last_touch_at") or a.get("created_at")
+
+
+def _is_orch(a: dict, tags: list[str]) -> bool:
+    """orchのまとめ役か。oneoff_autoclose_serviceと同じく `orch` タグか「[統合]」で始まる題で見分ける。"""
+    return "orch" in tags or (a.get("title") or "").startswith("[統合]")
+
+
 def _classify(
     a: dict,
     *,
@@ -280,39 +316,58 @@ def _classify(
     open_deps: list[int],
     open_children: list[int],
     now: datetime,
+    under_orch: bool = False,
+    bound_at: str | None = None,
+    last_log_at: str | None = None,
 ) -> dict:
-    """自分自身の情報だけで止まり方を決める（dep・childrenの担い手は後で根っこから決める）。"""
+    """自分自身の情報だけで止まり方を決める（dep・childrenの担い手は後で根っこから決める）。
+
+    sinceは「今の止まり方がいつ始まったか」の目安で、止まり方の履歴を持たないため近似する。
+    ask=止めているopen askのうち最も古いものが出た時刻、human・external=理由に出した条件の
+    updated_at（無ければcreated_at）、stalled・idle・resting=最後に触られた時刻（無ければ作った時刻）、
+    unstarted=親の条件に結ばれた時刻。上位の止まり方（ask等）が解けてこの止まり方に落ちた場合でも、
+    その時刻までは遡れないので、実際より早い時刻を返すことがある。dep・childrenは根っこを
+    たどった後で build_board_with_conn が埋める。それ以外（live・working・close・judge・done）はNone。
+
+    under_orch: 開いたorchが今も待っている子か（idleの担い手を決める）。
+    bound_at: 開いた親の判定前のgoalの、開いたClaudeの条件に結ばれた時刻のうち最も古いもの（無ければNone）。
+    last_log_at: いちばん新しいログの時刻。
+    """
     status = a["status"]
     if status == "completed":
-        return {"kind": "done", "holder": "none", "reason": a.get("closed_reason") or ""}
+        return {"kind": "done", "holder": "none", "reason": a.get("closed_reason") or "", "since": None}
     if status in RESTING_STATUSES:
-        return {"kind": "resting", "holder": "none", "reason": "寝かせ中" if status == "snoozed" else "棚上げ中"}
+        reason = "寝かせ中" if status == "snoozed" else "棚上げ中"
+        return {"kind": "resting", "holder": "none", "reason": reason, "since": _touch_time(a)}
     if asks:
-        return {"kind": "ask", "holder": "human", "reason": asks[0]["question"]}
+        oldest = min((k["first_seen_at"] for k in asks if k.get("first_seen_at")), default=None)
+        return {"kind": "ask", "holder": "human", "reason": asks[0]["question"], "since": oldest}
     human = _open_conditions(goal, "human")
     if human:
         cond = human[0]
         text = cond["bound_title"] if cond["bound_type"] == "ask" and cond["bound_title"] else cond["statement"]
-        return {"kind": "human", "holder": "human", "reason": text}
+        return {"kind": "human", "holder": "human", "reason": text, "since": _cond_time(cond)}
     heartbeat = _parse_time(a.get("last_heartbeat_at"))
     if heartbeat is not None and (now - heartbeat).total_seconds() <= HEARTBEAT_TIMEOUT_MINUTES * 60:
-        return {"kind": "live", "holder": "claude", "reason": "セッションが触っている"}
+        return {"kind": "live", "holder": "claude", "reason": "セッションが触っている", "since": None}
     if open_deps:
-        return {"kind": "dep", "holder": "claude", "reason": ""}
+        return {"kind": "dep", "holder": "claude", "reason": "", "since": None}
     external = _open_conditions(goal, "external")
     if external:
-        return {"kind": "external", "holder": "external", "reason": external[0]["statement"]}
+        cond = external[0]
+        return {"kind": "external", "holder": "external", "reason": cond["statement"], "since": _cond_time(cond)}
     if goal is not None and goal["closed"] and goal["verdict"] is not None:
         verdict = "達成" if goal["verdict"] == "achieved" else "失敗"
-        return {"kind": "close", "holder": "claude", "reason": f"goalは{verdict}と判定済み"}
+        return {"kind": "close", "holder": "claude", "reason": f"goalは{verdict}と判定済み", "since": None}
     if goal is not None and not goal["closed"]:
         recorded = [c for c in goal["conditions"] if c["state"] == "open" and c["bound_type"] in _RECORD_BOUND_TYPES]
         if recorded:
-            return {"kind": "judge", "holder": "claude", "reason": f"条件『{recorded[0]['statement']}』は記録に結んである。済みと記す番"}
+            reason = f"条件『{recorded[0]['statement']}』は記録に結んである。済みと記す番"
+            return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
     if goal is not None and goal["conditions"] and all(c["state"] != "open" for c in goal["conditions"]):
-        return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ"}
+        return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ", "since": None}
     if open_children:
-        return {"kind": "children", "holder": "claude", "reason": ""}
+        return {"kind": "children", "holder": "claude", "reason": "", "since": None}
     if goal is not None and not goal["closed"]:
         # 子の作業は閉じたのに、その条件がまだ開いている（子のgoalの判定待ち）。
         # goal_serviceの「束縛先は閉じたが未判定」と同じで、Claudeが子を判定する番
@@ -321,13 +376,42 @@ def _classify(
             if c["state"] == "open" and c["bound_type"] == "activity" and c["bound_status"] == "completed"
         ]
         if unjudged:
-            return {"kind": "judge", "holder": "claude", "reason": f"子『{unjudged[0]['bound_title']}』は閉じたが、条件の判定がまだ"}
+            reason = f"子『{unjudged[0]['bound_title']}』は閉じたが、条件の判定がまだ"
+            return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
     if status == "in_progress":
         touched = _parse_time(a.get("last_touch_at"))
         if touched is not None and (now - touched).total_seconds() > STALLED_AFTER_HOURS * 3600:
-            return {"kind": "stalled", "holder": "claude", "reason": "in_progressのまま触られていない"}
-        return {"kind": "working", "holder": "claude", "reason": ""}
-    return {"kind": "idle", "holder": "none", "reason": "まだ誰も着手していない"}
+            return {"kind": "stalled", "holder": "claude", "reason": "in_progressのまま触られていない", "since": _touch_time(a)}
+        return {"kind": "working", "holder": "claude", "reason": "", "since": None}
+    if _is_unstarted(a, bound_at=bound_at, last_log_at=last_log_at, now=now):
+        return {
+            "kind": "unstarted",
+            "holder": "claude",
+            "reason": f"親の条件に結ばれて{UNSTARTED_AFTER_HOURS}時間以上、check-inも記録も無い",
+            "since": bound_at,
+        }
+    return {
+        "kind": "idle",
+        "holder": "claude" if under_orch else "human",
+        "reason": "まだ誰も着手していない",
+        "since": _touch_time(a),
+    }
+
+
+def _is_unstarted(a: dict, *, bound_at: str | None, last_log_at: str | None, now: datetime) -> bool:
+    """振ったが未着手か: pendingの子で、親の条件に結ばれてUNSTARTED_AFTER_HOURS以上たち、
+    その後にheartbeat（check-inしたセッションが残す）もログも無い。check_inはpendingを
+    in_progressに変えるので、pendingのままならcheck-inもされていない。"""
+    if a["status"] != "pending":
+        return False
+    bound = _parse_time(bound_at)
+    if bound is None or (now - bound).total_seconds() < UNSTARTED_AFTER_HOURS * 3600:
+        return False
+    for later in (a.get("last_heartbeat_at"), last_log_at):
+        touched = _parse_time(later)
+        if touched is not None and touched >= bound:
+            return False
+    return True
 
 
 def _root_causes(start: int, edges: dict[int, list[int]], stop: dict[int, dict]) -> list[int]:
@@ -367,6 +451,25 @@ def _children_summary(kids: list[int], stop: dict[int, dict]) -> dict | None:
     return {"total": len(kids), "open": len(kids) - by_kind.get("done", 0), "by_kind": by_kind}
 
 
+def _chained_since(
+    i: int,
+    kind: str,
+    blockers: list[int],
+    dep_since: dict[tuple[int, int], str | None],
+    goal: dict | None,
+) -> str | None:
+    """dep・childrenのsince。今止めている直接の相手（開いた依存先・開いた子）とつないだ時刻の
+    うち最も新しいものにする（depは依存を張った時刻、childrenは子を結んだ条件のupdated_at）。
+    それより前から待っていたこともあるので、遅い方に寄せた目安になる。"""
+    if kind == "dep":
+        times = [dep_since.get((i, d)) for d in blockers]
+    else:
+        wanted = set(blockers)
+        conditions = goal["conditions"] if goal else []
+        times = [_cond_time(c) for c in conditions if c["bound_type"] == "activity" and c["bound_id"] in wanted]
+    return max((t for t in times if t), default=None)
+
+
 def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = False, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     acts = _load_activities(conn, include_resting)
@@ -380,9 +483,11 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
 
     depends_on: dict[int, list[int]] = {}
     blocks: dict[int, list[int]] = {}
-    for dependent, dependency in deps:
+    dep_since: dict[tuple[int, int], str | None] = {}
+    for dependent, dependency, created_at in deps:
         depends_on.setdefault(dependent, []).append(dependency)
         blocks.setdefault(dependency, []).append(dependent)
+        dep_since[(dependent, dependency)] = created_at
     parents: dict[int, list[int]] = {}
     for parent, kids in children.items():
         for kid in kids:
@@ -392,6 +497,27 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
 
     def _is_open(i: int) -> bool:
         return acts[i]["status"] != "completed"
+
+    # 今も子を待っている親: 開いた（pending・in_progressの）親の、判定前のgoalの、開いた条件に
+    # 結ばれていること。済み・不要にした条件や判定済みのgoal、寝かせた親は、もう子を待っていない。
+    # bound_at はそのうちClaudeが満たす条件に結ばれた時刻の最も古いもの（「振ったが未着手」に使う。
+    # 人・外部の条件に結ばれた子は、Claudeが振って動かすものではないので数えない）
+    waiting_parents: dict[int, set[int]] = {}
+    bound_at: dict[int, str] = {}
+    for owner, goal in goals.items():
+        if goal["closed"] or acts[owner]["status"] not in OPEN_STATUSES:
+            continue
+        for c in goal["conditions"]:
+            kid = c["bound_id"]
+            if c["state"] != "open" or c["bound_type"] != "activity" or kid is None or kid == owner:
+                continue
+            waiting_parents.setdefault(kid, set()).add(owner)
+            when = _cond_time(c)
+            if c["actor"] == "claude" and when and (kid not in bound_at or when < bound_at[kid]):
+                bound_at[kid] = when
+
+    def _under_orch(i: int) -> bool:
+        return any(_is_orch(acts[p], tags.get(p, [])) for p in waiting_parents.get(i, ()))
 
     stop: dict[int, dict] = {}
     for i in ids:
@@ -403,6 +529,9 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             open_deps=[d for d in depends_on.get(i, []) if _is_open(d)],
             open_children=[c for c in children.get(i, []) if _is_open(c)],
             now=now,
+            under_orch=_under_orch(i),
+            bound_at=bound_at.get(i),
+            last_log_at=(last_logs.get(i) or {}).get("created_at"),
         )
 
     # 根っこ: depは開いた依存先、childrenは開いた子をたどる。
@@ -416,6 +545,7 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
         if stop[i]["kind"] not in _CHAINED_KINDS:
             continue
         roots = _root_causes(i, chain_edges, stop)
+        stop[i]["since"] = _chained_since(i, stop[i]["kind"], chain_edges[i], dep_since, goals.get(i))
         stop[i]["root_causes"] = roots[:_MAX_ROOT_CAUSES]
         stop[i]["root_cause_count"] = len(roots)
         stop[i]["holder"] = _holder_from(roots, stop)
@@ -448,7 +578,13 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             "closed_at": a["closed_at"],
             "description": description[:_DESCRIPTION_LIMIT],
             "description_truncated": len(description) > _DESCRIPTION_LIMIT,
-            "stop": {"label": KIND_LABELS[stop[i]["kind"]], **stop[i]},
+            "stop": {
+                "label": KIND_LABELS[stop[i]["kind"]],
+                **stop[i],
+                "reason_source": REASON_SOURCE_DERIVED,
+                # Claudeが手を出せるかは見回りが埋める。ここでは推測しない
+                "can_claude_act": None,
+            },
             "stuck": stop[i]["kind"] in STUCK_KINDS,
             "children_summary": _children_summary(children.get(i, []), stop),
             "parents": parents.get(i, []),
@@ -528,6 +664,89 @@ def get_work_board(include_resting: bool = False) -> dict:
         return build_board_with_conn(conn, include_resting=include_resting)
     finally:
         conn.close()
+
+
+# LLM向けの要約（get_work_board ツール）で使う並び。人が持つものを先に、同じ担い手なら止まり方の順
+HOLDERS = ("human", "external", "claude", "none")
+_KIND_ORDER = tuple(KIND_LABELS)
+SUMMARY_LIMIT_DEFAULT = 20
+SUMMARY_LIMIT_MAX = 100
+
+
+def _summary_sort_key(item: dict) -> tuple:
+    stop = item["stop"]
+    hours = item["hours_since_touch"]
+    return (
+        HOLDERS.index(stop["holder"]) if stop["holder"] in HOLDERS else len(HOLDERS),
+        _KIND_ORDER.index(stop["kind"]) if stop["kind"] in _KIND_ORDER else len(_KIND_ORDER),
+        -(hours if isinstance(hours, int) else -1),
+        item["id"],
+    )
+
+
+def _summary_item(item: dict) -> dict:
+    """ボードの1行を、LLMが読む分だけに縮める。空の欄は省く。"""
+    stop = item["stop"]
+    out: dict = {
+        "id": item["id"],
+        "title": item["title"],
+        "status": item["status"],
+        "stop": {
+            "kind": stop["kind"],
+            "label": stop["label"],
+            "holder": stop["holder"],
+            "reason": stop["reason"],
+            "since": stop.get("since"),
+            "reason_source": stop.get("reason_source", REASON_SOURCE_DERIVED),
+            "can_claude_act": stop.get("can_claude_act"),
+        },
+        "hours_since_touch": item["hours_since_touch"],
+    }
+    if stop.get("root_causes"):
+        out["stop"]["root_causes"] = stop["root_causes"]
+        if stop.get("root_cause_count", 0) > len(stop["root_causes"]):
+            out["stop"]["root_cause_count"] = stop["root_cause_count"]
+    if item["parents"]:
+        out["parents"] = item["parents"]
+    if item["children_summary"]:
+        out["children_summary"] = item["children_summary"]
+    if item["asks"]:
+        out["asks"] = [{"id": a["id"], "question": a["question"]} for a in item["asks"]]
+    return out
+
+
+def get_work_board_summary(
+    holder: str | None = None, include_all: bool = False, limit: int = SUMMARY_LIMIT_DEFAULT,
+) -> dict:
+    """開いている作業（pending・in_progress）の止まり方を、LLMが読む形に縮めて返す。読むだけ。
+
+    既定は止まっているもの（STUCK_KINDS）だけ。並びは担い手（人→外部→Claude→なし）、
+    止まり方、長く触られていない順。countsは開いている作業全体の止まり方の件数、
+    stuck_by_holderは止まっている作業の担い手ごとの件数（holder・limitに関わらず全体）。
+    """
+    if holder is not None and holder not in HOLDERS[:3]:
+        return {"error": {"code": "VALIDATION_ERROR", "message": "holder must be human, claude or external"}}
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return {"error": {"code": "VALIDATION_ERROR", "message": "limit must be a positive integer"}}
+    limit = min(limit, SUMMARY_LIMIT_MAX)
+    board = get_work_board()
+    open_items = [a for a in board["activities"] if a["status"] in OPEN_STATUSES]
+    stuck_by_holder: dict[str, int] = {}
+    for a in open_items:
+        if a["stuck"]:
+            stuck_by_holder[a["stop"]["holder"]] = stuck_by_holder.get(a["stop"]["holder"], 0) + 1
+    picked = [
+        a for a in open_items
+        if (include_all or a["stuck"]) and (holder is None or a["stop"]["holder"] == holder)
+    ]
+    picked.sort(key=_summary_sort_key)
+    return {
+        "generated_at": board["generated_at"],
+        "counts": board["counts"],
+        "stuck_by_holder": stuck_by_holder,
+        "total_count": len(picked),
+        "activities": [_summary_item(a) for a in picked[:limit]],
+    }
 
 
 def resolve_condition(condition_id: int, state: str, note: str) -> dict:

@@ -75,6 +75,9 @@ def test_board_lists_open_activities_with_their_stop(temp_db):
     assert status == 200
     item = next(a for a in body["activities"] if a["id"] == aid)
     assert item["stop"]["kind"] == "working"
+    # 止まり方の始まり・理由の出どころ・Claudeが手を出せるかの欄は、値が無くても必ず付く
+    assert {"since", "reason_source", "can_claude_act"} <= item["stop"].keys()
+    assert item["stop"]["reason_source"] == "derived"
     assert body["kind_labels"]["working"] == "進行中"
     assert body["counts"] == {"working": 1}
 

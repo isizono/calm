@@ -1,7 +1,7 @@
 """ベータ機能のフラグ。
 
 未成熟な機能は main に入れても既定では動かさず、環境変数 ``CALM_BETA`` に
-機能名をカンマ区切りで並べたときだけ動かす（例: ``CALM_BETA=panes``）。
+機能名をカンマ区切りで並べたときだけ動かす（例: ``CALM_BETA=absent-ask,panes``）。
 フラグは機能ごとの on/off だけを持ち、段階や割合は持たない。
 
 読む側は ``is_enabled(<機能名>)`` を呼ぶ。hook・scripts・サーバーのどこから
@@ -25,6 +25,14 @@ BETA_FEATURES: dict[str, str] = {
     "recorder": (
         "記録役（別セッションの記録専任プロセス）を scripts/recorder.py start で付けられるようにする。"
         "長い作業の引き継ぎのときだけ使う"
+    ),
+    "absent-ask": (
+        "応答の最後の依頼欄に人の返事が無いまましばらく経つと、依頼欄を自動でaskにして受け箱へ回す"
+        "（待ち時間は CALM_ABSENT_ASK_MINUTES）。無効なら依頼欄は会話の中に残るだけで、askは作られない"
+    ),
+    "idle-sweep": (
+        "人の発話が途絶えてしばらく経ったら、セッションを起こして記録の取りこぼしを無言で掃かせる"
+        "（待ち時間は CALM_IDLE_SWEEP_MINUTES）"
     ),
     "panes": (
         "子セッション・相談役を scripts/spawn_pane.py で tmux のペインに対話セッションとして起こせるようにする。"

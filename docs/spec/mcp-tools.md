@@ -36,7 +36,8 @@ last-synced-migration: 0077
 - `resolves`: このdecisionが答えになるgoal条件のidの配列（`add_logs`の各itemも同じ引数を持つ）。同じitemのSAVEPOINTの中で、各条件を`state='satisfied'`・`bound=(decision, 新id)`・`last_satisfied_at`/`checked_at`=現在・`checked_by='claude'`にする。束縛先がaskなら、同じ書き込みでそのaskを振り分け済みまで進める。openなら呼び出しセッションを回答者としてanswered（回答本文は記録の題を引いた1行で、内部番号は書かない）にし、未振り分けのansweredならそのまま、decisionの記録ならpromoted（`promoted_decision_id`にその記録）、logの記録ならdismissed にする。どちらも`triage_reason`に答えを書いた記録の題と「resolvesで閉じた」を書き、手でtriageしたものと見分けられるようにする。答えはもう記録にあるので、振り分け待ちに残して同じ内容のdecisionを作らせない。条件が無い・openでない・goalが判定済み・activity/decision/log/materialに束縛済み（張り替えるとそのポインタを失う）のいずれかなら当該itemが`ITEM_ERROR`になり、decisionも作られない。ただし、同じaskに結ばれた別の条件を`resolves`で閉じたときに一緒に閉じた条件（同じitemで2つのgoalの条件をまとめて渡した場合、別のitemや後の呼び出しで渡した場合）は、エラーにせず済んだものとして返す。askの振り分けは、同じitemで渡した条件を全部閉じてから、askごとに1回だけ行う。`add_material`には`resolves`が無い（materialは束縛先にはなれるので、materialで答えた待ちは`update_goal`の`edit`で束縛を張って`set`で閉じる）。
 - `supersedes`: このdecisionが置き換える古いdecisionのidの配列。同じitemのSAVEPOINTの中で置き換えの辺（`add_relation(relation_type="supersedes")`と同じ`decision_supersedes`の`replaces`の行）を張り、古いdecisionのpinを新しいdecisionへ移す。無いidを含むと当該itemが`ITEM_ERROR`になり、decisionも作られない。新しい合意が古い決定を覆すと分かっているときは、作成と同時にここで印を付ける（作成後に分かったときは`add_relation`で張る）。
 
-**返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...]}`。
+**返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...], open_asks_this_may_answer?: [...], open_asks_this_may_answer_hint?}`。
+- `open_asks_this_may_answer`（作ったdecisionが答えになっていそうな、まだ開いているask。各`{decision_id, asks: [{id_raw, question, matched}]}`、decisionごとに最大3件）は、別の場で決まったことが人の受け箱に残ったaskの答えになっている場合に気づくための導線。突き合わせるのは新しい順に300件までの開いたaskで、askの問いの1行（自動askの頭の作業名を除く）の語のうち、ありふれていない語が記録と2つ以上重なるもの（大文字・小文字は区別しない、待ちを言い直しただけの記録は除く）。同じ呼び出しの`resolves`で閉じたaskはもうopenでないので出ない。該当が無ければキー自体を省く。中身を確かめて答えになっていれば`resolve_ask(action="answer")`で決まった中身を回答する（積んだセッションが回答で起きる）か、goalの条件に結ばれたaskなら`update_goal`で束縛をその記録に張り替えて閉じる、という案内を`open_asks_this_may_answer_hint`に添える。
 - `related_decisions`（応答トップレベル、呼び出し全体で同topic内の類似decision上位3件、各`{type, id, title, snippet}`。similarity降順、閾値未満・embeddingサーバー未起動・セッション内で提示済みのdecisionは含まれない）は既存decisionとの矛盾・重複に気づくための導線。
 - タグに`layer:direction`を含む要素には`existing_direction_decisions`（同domainの有効な方向性decision全件、自身除外・非ランク。旧運用の`[議論中]`のものは合意ではないので含めない）と`direction_note`（supersede/併存の判断を促す文言）も付く。
 - `reason`に定型節があれば`precedent`（`{rejected_alternatives: 件数, scope: bool, verification_anchors: [文字列, ...], adjacent_check: [文字列, ...], warnings?: [文字列, ...]}`）をecho。書式ゆれ・空節・アンカー日付欠落等、または`intent:design`タグ付き要素で「隣接確認:」節が無い場合は`precedent_warnings`（文字列のリスト）も付く。いずれもsoft validationであり、decision作成自体は拒否しない。
@@ -187,6 +188,8 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 **人に見せる順と件数**: `get_asks`は既定で最後に積まれた順（`order="recent"`）に並べる。`order="importance"`では、動いている作業（pending・in_progress）を止めている通常のaskを先頭に、同じ問いが積まれた回数（`occurrence_count`）の多い順、最後に積まれた順で並べる。askには期限や取り消しにくさの列が無いので、作業を止めているかと繰り返しの回数で重要さを近似している。寝かせた作業（snoozed）は、期限が切れていても「動いている」に数えない（人が寝かせると決めた作業を止める問いを、今日の判断より先に出さないため）。メタaskは作業を止める答え待ちではないので先頭の組に入らない。人にaskを差し出す側（オーケストレーターと、SessionStartのopen askの一覧）は、`get_config`の`ask_presentation`（`receiver`: `auto`|`orchestrator`|`inbox`、`show_limit`: 一度に見せる件数）を読み、この並びの先頭から`show_limit`件を見せて残りは件数だけにする。受け箱（askボード）は人が自分で開いて裁く窓なので、件数で絞らず全件を並べる。SessionStartの回答済み未捌きの一覧はClaudeのトリアージ用なので、この設定は当てない。`receiver`が`auto`ならオーケストレーターがいればそこが人に出し、いなければ受け箱が出す。`orchestrator`ではSessionStartの一覧を件数だけにし、`inbox`ではオーケストレーターは件数だけ伝える。設定は`CALM_ASK_RECEIVER`・`CALM_ASK_SHOW_LIMIT`。
 
+**会話の中で片付いたask**: askを積んだ後、人が受け箱を通さずそのセッションへ戻って会話の中で答えることがある。依頼欄から自動で作ったaskは人が戻った時点で取り下げる。手で積んだaskは、人の発話のターン（UserPromptSubmit）で、そのセッションが積んでまだopenのものを一度だけ一覧にして知らせ、答えが出ていれば閉じるよう促す（知らせたaskの印は`reminded_open_ask_ids`に残す。同じaskはそのセッションの続きではcompactをまたいでも二度出さず、resumeで開き直したら印を消してもう一度出す。ほかのセッションも積んでいる合流したaskは出さない）。別のセッションで答えが出た場合は、`add_decisions`の`open_asks_this_may_answer`（2.3）で気づける。
+
 **resolve_askとの関係**: askの決着はすべて`resolve_ask`の`action`で行う。answer（open→answered）は1問1答で、トリアージ（promote/dismiss）は行わない（判定はLLMの仕事のため、次のcheck_inでの配達か`get_asks(triage_pending_only=true)`まで遅延する）。待ち状態の判定はaskのstatusで行うため、triage後も`ask_blocks`は残るが待ちとしては表示されない。withdrawは`ask_blocks`を削除し、要求元の記録は参照ログとして残す。
 
 ### 2.36 get_overview
@@ -200,6 +203,19 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
 
 `working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らない、条件に束縛されていないopen askの件数なので`count`と一致しないことがある。
+
+### 2.38 get_work_board
+
+開いているアクティビティ（pending・in_progress）ごとの止まり方を、作業ボード（端末の`src/work_board`が読むローカルのHTTP口）と同じ判定で返す。読み取り専用で、DBを書き換えない。MCPツールなので、リモートサーバー（コネクタ）からも読める。
+
+- 対象: 既定は止まっているもの（`stop.kind`が`ask`・`human`・`dep`・`external`・`close`・`judge`・`children`・`stalled`・`unstarted`）だけ。`include_all=true`で進行中・作業中・未着手も含める。完了（親・子・依存先として載るだけのもの）と寝かせた作業（snoozed・shelved）はどちらでも含めない
+- 絞り込み: `holder`は`human`|`claude`|`external`。それ以外は`VALIDATION_ERROR`。担い手が`none`の作業（依存か親子が輪になって根っこが無いもの）は絞り込みでは選べず、絞らないときだけ出る
+- 並び: 担い手が人→外部→Claude→なし、同じ担い手なら止まり方の順（ボードの表示順と同じ）、その中では最後に触られてから長い順
+- 件数: `limit`は1以上（0以下・真偽値は`VALIDATION_ERROR`）で、100を超えると100に丸める。`total_count`は絞り込みに当たった全件数で、`activities`の長さと違えば切り詰めている
+- 振ったが未着手（`unstarted`、担い手Claude）: pendingの子で、開いた（pending・in_progressの）親の判定前のgoalの、開いたClaudeの条件に結ばれて6時間以上たち、その後にcheck-in（heartbeat）もログも無いもの。結んだ時刻は条件の`updated_at`（無ければ`created_at`）で、複数の親に結ばれていれば最も古いもの。`updated_at`は条件のnoteを書き換えても進むので、そのときは数え直しになる
+- 未着手（`idle`）の担い手: 開いたorch（`orch`タグか「[統合]」で始まる題）の判定前のgoalの開いた条件に結ばれた子ならClaude（振る番）、それ以外は人（やるか・いつやるかを決める番）
+- 各項目: `id`・`title`・`status`・`stop`（`kind`・`label`・`holder`・`reason`・`since`・`reason_source`・`can_claude_act`）・`hours_since_touch`。`since`は今の止まり方がいつ始まったかの目安（止まり方の履歴は持たないので導く）: `ask`は止めているopen askのうち最も古いものが出た時刻、`human`・`external`は理由に出した条件の`updated_at`（無ければ`created_at`）、`stalled`・`idle`は最後に触られた時刻（無ければ作った時刻）、`unstarted`は親の条件に結ばれた時刻、`dep`は開いた依存先への依存を張った時刻のうち最も新しいもの、`children`は開いた子を結んだ条件の`updated_at`のうち最も新しいもの、それ以外（`live`・`working`・`close`・`judge`）は`null`。上の止まり方（askなど）が解けて落ちてきた場合はその時刻まで遡れないので、実際より早く出ることがある。`reason_source`は理由の出どころで、今は常に`derived`（記録から導いた）。`can_claude_act`はClaudeが手を出せるかで、今は常に`null`（推測しない）。依存先待ち・子待ちでは`stop.root_causes`（たどって行き着いた、それ自身は待っていない開いた作業のid。最大5件）が付き、5件を超えたときだけ総数の`stop.root_cause_count`が付く。担い手はその根っこから決める（人が持つ根っこが1つでもあれば人）。あれば`parents`（親の作業のid）・`children_summary`（子の止まり方の内訳`{total, open, by_kind}`）・`asks`（止めているopenのask`[{id, question}]`）が付き、無ければキーごと省く。本文・タグ・ログの数などボードの表示用の欄は載せない
+- `counts`: 開いている作業全体（寝かせた作業を除く）の止まり方別の件数。`stuck_by_holder`: 止まっている作業の担い手別の件数。どちらも`holder`・`include_all`・`limit`に関わらず全体の数
 
 ### 2.37 export_bundle / import_bundle
 

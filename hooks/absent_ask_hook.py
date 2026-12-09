@@ -25,7 +25,8 @@ askはその問いだけ読んで判断できるよう、ask-compose skillの形
 - 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）
 - 自動で作ったaskは stop-escalation タグと、作ったセッション（first_seen_session_id）で
   見分ける。状態ファイルに持たないので、compact・resumeをまたいでも取り下げられる
-- 待ち時間0は無効。サブエージェント・無人実行・リモート接続では動かない
+- 待ち時間0は無効。ベータ機能 absent-ask を CALM_BETA で有効にしていなければ動かない
+  （作り済みの自動askの取り下げは切った後も行う）。サブエージェント・無人実行・リモート接続では動かない
 
 想定外の例外はstderrに1行残して exit 0 にする（誤って起こさないことを優先する）。
 """
@@ -74,6 +75,8 @@ GIT_TIMEOUT_SECONDS = 2
 GIT_TOTAL_BUDGET_SECONDS = 3
 # 質問の頭に付ける作業名・場所それぞれの上限（依頼の本文が質問から押し出されないように）
 HEAD_PART_MAX_LEN = 80
+# この機能のベータ名（src/beta.py の BETA_FEATURES）
+BETA_FEATURE = "absent-ask"
 
 _KEYWORDS = (
     r"(?:依頼|お願い|確認のお願い|ご確認のお願い|返事待ち|返答待ち|回答待ち|確認したいこと|"
@@ -169,6 +172,17 @@ _ANSWERED_TEMPLATE = (
 
 
 def threshold_minutes() -> int:
+    """依頼欄をaskにするまでの分数。0以下なら作らない。
+
+    ベータ機能 absent-ask を有効にしていなければ0（src/beta.py）。作り済みの自動askを
+    人が戻ったときに取り下げる処理（on_user_returned）はこれを見ないので、無効にした後も
+    残っている自動askは片付く。
+    """
+    # hookは発話ごとに起動するので、サーバー側の部品は使う関数の中で読み込む（ここだけの方針）
+    from src import beta
+
+    if not beta.is_enabled(BETA_FEATURE):
+        return 0
     raw = env_get("CALM_ABSENT_ASK_MINUTES", str(DEFAULT_MINUTES))
     try:
         return int(str(raw).strip())
@@ -191,6 +205,14 @@ def extract_request(message: str | None) -> str | None:
             return _section_body(lines[idx + 1:], level=_heading_level(line))
         m = _INLINE_RE.match(line)
         if m:
+            # `## 依頼` の欄の中に `決めてほしいこと: …` のような行があるときは、その行からでなく
+            # 欄の頭から拾う（欄に書いた「何の作業か」等を落とさないため）。遡るのは直近の `#` 見出しまでで、
+            # それが依頼欄の見出しのときだけ。`確認事項:` のような飾りの無い行や別の見出しまでは届かせない
+            for above in range(idx - 1, -1, -1):
+                if _MD_HEADING_RE.match(lines[above]):
+                    if _HEADING_RE.match(lines[above]):
+                        return _section_body(lines[above + 1:], level=_heading_level(lines[above]))
+                    break
             return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
     for line in reversed(lines):
         if _MD_HEADING_RE.match(line):
@@ -598,6 +620,15 @@ def _wait(session_id: str, gen: str, minutes: int, since: float, *, sleep, now) 
         sleep(POLL_INTERVAL_SECONDS)
 
 
+def _drop_waiting(state: HookState, session_id: str) -> None:
+    """待っている依頼があれば消し、世代を進めて待っているhookを降ろす。無ければ何も書かない。"""
+    with _claim_lock(session_id):
+        if state.get_absent_ask_pending() is None:
+            return
+        state.set_absent_ask_gen(uuid.uuid4().hex)
+        state.clear_absent_ask_pending()
+
+
 def main(*, sleep=time.sleep, now=time.time) -> int:
     try:
         if os.environ.get("HOOK_STATE_DIR"):
@@ -611,6 +642,8 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             return 0
         minutes = threshold_minutes()
         if minutes <= 0:
+            # 機能を切る前から待っているhookがあれば、世代を進めて降ろす（切った後にaskを作らせない）
+            _drop_waiting(HookState(session_id), session_id)
             return 0
         # hooks.jsonのtimeoutより先にaskを作れるよう、待ち時間に上限を置く
         minutes = min(minutes, WAIT_LIMIT_SECONDS // 60 - 60)

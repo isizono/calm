@@ -333,3 +333,329 @@ def test_resting_relatives_are_not_counted_when_resting_is_hidden(db):
     board = wb.get_work_board()
 
     assert "resting" not in board["counts"]
+
+
+def _stale(aid: int, hours: int) -> None:
+    then = (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    _sql("UPDATE activities SET updated_at = ?, last_heartbeat_at = NULL WHERE id = ?", (then, aid))
+
+
+def test_summary_lists_only_stuck_work_with_human_waits_first(db):
+    stalled = _act("止まったClaudeの作業", status="in_progress")
+    _stale(stalled, wb.STALLED_AFTER_HOURS + 5)
+    asked = _act("人に聞いている作業", status="in_progress")
+    ask_service.add_ask("どちらの案にする？", blocks=[asked], tags=["domain:test"])
+    vendor = _act("ベンダー待ち", status="in_progress")
+    _goal(vendor, "vendor2", [{"statement": "見積もりの返事", "actor": "external"}])
+    _act("手付かず")
+    _act("動いている", status="in_progress")
+
+    summary = wb.get_work_board_summary()
+
+    assert [a["id"] for a in summary["activities"]] == [asked, vendor, stalled]
+    assert summary["total_count"] == 3
+    first = summary["activities"][0]
+    since = first["stop"].pop("since")
+    assert first["stop"] == {
+        "kind": "ask", "label": "人の回答待ち", "holder": "human", "reason": "どちらの案にする？",
+        "reason_source": "derived", "can_claude_act": None,
+    }
+    assert since is not None
+    assert [a["question"] for a in first["asks"]] == ["どちらの案にする？"]
+    # LLMに渡す形には本文・タグ・ログの棒などは載せない
+    assert "description" not in first and "tags" not in first and "log_days" not in first
+    assert "parents" not in first and "children_summary" not in first
+    assert summary["activities"][2]["hours_since_touch"] == wb.STALLED_AFTER_HOURS + 5
+    assert summary["stuck_by_holder"] == {"human": 1, "external": 1, "claude": 1}
+    assert summary["counts"] == {"ask": 1, "external": 1, "stalled": 1, "idle": 1, "working": 1}
+
+
+def test_summary_keeps_root_causes_parents_and_children_of_chained_waits(db):
+    parent = _act("[orch] 親", status="in_progress")
+    child = _act("子", status="in_progress")
+    _goal(parent, "orch3", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}])
+    ask_service.add_ask("子の進め方は？", blocks=[child], tags=["domain:test"])
+
+    items = {a["id"]: a for a in wb.get_work_board_summary()["activities"]}
+
+    assert items[parent]["stop"]["kind"] == "children"
+    assert items[parent]["stop"]["holder"] == "human"
+    assert items[parent]["stop"]["root_causes"] == [child]
+    assert "root_cause_count" not in items[parent]["stop"]
+    assert items[parent]["children_summary"] == {"total": 1, "open": 1, "by_kind": {"ask": 1}}
+    assert items[child]["parents"] == [parent]
+
+
+def test_summary_filters_by_holder_and_can_include_work_that_is_not_stuck(db):
+    asked = _act("人に聞いている", status="in_progress")
+    ask_service.add_ask("どうする？", blocks=[asked], tags=["domain:test"])
+    stalled = _act("止まっている", status="in_progress")
+    _stale(stalled, wb.STALLED_AFTER_HOURS + 1)
+    idle = _act("手付かず")
+    done = _act("済んだ", status="completed")
+    snoozed = _act("寝かせた", status="snoozed")
+
+    human_only = wb.get_work_board_summary(holder="human")
+    claude_all = wb.get_work_board_summary(holder="claude", include_all=True)
+    everything = wb.get_work_board_summary(include_all=True)
+
+    assert [a["id"] for a in human_only["activities"]] == [asked]
+    # 担い手で絞っても、件数の欄は全体のまま
+    assert human_only["stuck_by_holder"] == {"human": 1, "claude": 1}
+    assert [a["id"] for a in claude_all["activities"]] == [stalled]
+    ids = [a["id"] for a in everything["activities"]]
+    # 親の無い未着手は、やるか・いつやるかを人が決めるので人の番に並ぶ
+    assert ids == [asked, idle, stalled]
+    assert done not in ids and snoozed not in ids
+
+
+def test_summary_caps_the_list_but_reports_the_full_count(db):
+    for i in range(3):
+        aid = _act(f"止まった{i}", status="in_progress")
+        _stale(aid, wb.STALLED_AFTER_HOURS + 1 + i)
+
+    summary = wb.get_work_board_summary(limit=2)
+
+    assert summary["total_count"] == 3
+    assert [a["title"] for a in summary["activities"]] == ["止まった2", "止まった1"]
+
+
+def test_summary_gives_the_total_when_root_causes_are_cut(db):
+    roots = []
+    for i in range(6):
+        root = _act(f"根っこ{i}", status="in_progress")
+        ask_service.add_ask(f"根っこ{i}はどうする？", blocks=[root], tags=["domain:test"])
+        roots.append(root)
+    waiting = _act("全部を待つ")
+    relation_service.add_relation("activity", waiting, [{"type": "activity", "ids": roots}], relation_type="depends_on")
+
+    stop = {a["id"]: a for a in wb.get_work_board_summary()["activities"]}[waiting]["stop"]
+
+    assert stop["kind"] == "dep"
+    assert len(stop["root_causes"]) == 5
+    assert set(stop["root_causes"]) <= set(roots)
+    assert stop["root_cause_count"] == 6
+
+
+def test_summary_limit_above_the_maximum_is_held_to_the_maximum(db):
+    for i in range(wb.SUMMARY_LIMIT_MAX + 1):
+        _act(f"未着手{i}")
+
+    summary = wb.get_work_board_summary(include_all=True, limit=wb.SUMMARY_LIMIT_MAX + 50)
+
+    assert summary["total_count"] == wb.SUMMARY_LIMIT_MAX + 1
+    assert len(summary["activities"]) == wb.SUMMARY_LIMIT_MAX
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"holder": "none"}, {"holder": "人"}, {"limit": 0}, {"limit": True}],
+)
+def test_summary_rejects_bad_arguments(db, kwargs):
+    assert wb.get_work_board_summary(**kwargs)["error"]["code"] == "VALIDATION_ERROR"
+
+
+def _ago(hours: float) -> str:
+    return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _bind(parent: int, child: int, handle: str, *, hours_ago: float) -> str:
+    """parentのgoalにchildを結び、その条件をhours_ago前に結んだことにする。結んだ時刻を返す。"""
+    _goal(parent, handle, [{"statement": "子が済む", "actor": "claude", "bound": {"type": "activity", "id": child}}])
+    when = _ago(hours_ago)
+    _sql(
+        "UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE bound_type = 'activity' AND bound_id = ?",
+        (when, when, child),
+    )
+    return when
+
+
+def test_since_follows_the_kind(db):
+    asked = _act("人に聞いている", status="in_progress")
+    old_q = ask_service.add_ask("先の問い", blocks=[asked], tags=["domain:test"])["id"]
+    new_q = ask_service.add_ask("後の問い", blocks=[asked], tags=["domain:test"])["id"]
+    _sql("UPDATE asks SET first_seen_at = ? WHERE id = ?", ("2026-01-01 09:00:00", old_q))
+    _sql("UPDATE asks SET first_seen_at = ? WHERE id = ?", ("2026-01-02 09:00:00", new_q))
+    human = _act("見てもらう", status="in_progress")
+    _goal(human, "since-h", [{"statement": "依頼者に見てもらう", "actor": "human"}])
+    external = _act("返事待ち", status="in_progress")
+    _goal(external, "since-e", [{"statement": "ベンダーの回答", "actor": "external"}])
+    _sql("UPDATE goal_conditions SET updated_at = ? WHERE statement = ?", ("2026-02-01 10:00:00", "依頼者に見てもらう"))
+    _sql("UPDATE goal_conditions SET updated_at = ? WHERE statement = ?", ("2026-02-02 10:00:00", "ベンダーの回答"))
+    stalled = _act("止まっている", status="in_progress")
+    _stale(stalled, wb.STALLED_AFTER_HOURS + 3)
+    idle = _act("手付かず")
+    _sql("UPDATE activities SET updated_at = ? WHERE id = ?", ("2026-03-01 08:00:00", idle))
+    working = _act("動いている", status="in_progress")
+    snoozed = _act("寝かせた", status="snoozed")
+
+    board = _board(include_resting=True)
+
+    assert board[asked]["stop"]["since"] == "2026-01-01 09:00:00"
+    assert board[human]["stop"]["since"] == "2026-02-01 10:00:00"
+    assert board[external]["stop"]["since"] == "2026-02-02 10:00:00"
+    assert board[stalled]["stop"]["since"] == board[stalled]["last_touch_at"]
+    assert board[idle]["stop"]["since"] == "2026-03-01 08:00:00"
+    assert board[snoozed]["stop"]["since"] == board[snoozed]["last_touch_at"]
+    assert board[working]["stop"]["since"] is None
+    for item in board.values():
+        assert item["stop"]["reason_source"] == "derived"
+        assert item["stop"]["can_claude_act"] is None
+
+
+def test_since_of_chained_waits_is_the_latest_link_to_an_open_blocker(db):
+    waiting = _act("待つ側")
+    first = _act("先の依存先", status="in_progress")
+    second = _act("後の依存先", status="in_progress")
+    done = _act("済んだ依存先", status="completed")
+    relation_service.add_relation(
+        "activity", waiting, [{"type": "activity", "ids": [first, second, done]}], relation_type="depends_on",
+    )
+    _sql("UPDATE activity_dependencies SET created_at = ? WHERE dependency_id = ?", ("2026-04-01 00:00:00", first))
+    _sql("UPDATE activity_dependencies SET created_at = ? WHERE dependency_id = ?", ("2026-04-03 00:00:00", second))
+    # 済んだ依存先はもう止めていないので数えない
+    _sql("UPDATE activity_dependencies SET created_at = ? WHERE dependency_id = ?", ("2026-04-09 00:00:00", done))
+    parent = _act("[orch] 親", status="in_progress")
+    kid_a = _act("子A", status="in_progress")
+    kid_b = _act("子B", status="in_progress")
+    _goal(parent, "since-c", [
+        {"statement": "子A", "actor": "claude", "bound": {"type": "activity", "id": kid_a}},
+        {"statement": "子B", "actor": "claude", "bound": {"type": "activity", "id": kid_b}},
+    ])
+    _sql("UPDATE goal_conditions SET updated_at = ? WHERE statement = ?", ("2026-05-01 00:00:00", "子A"))
+    _sql("UPDATE goal_conditions SET updated_at = ? WHERE statement = ?", ("2026-05-02 00:00:00", "子B"))
+
+    board = _board()
+
+    assert board[waiting]["stop"]["kind"] == "dep"
+    assert board[waiting]["stop"]["since"] == "2026-04-03 00:00:00"
+    assert board[parent]["stop"]["kind"] == "children"
+    assert board[parent]["stop"]["since"] == "2026-05-02 00:00:00"
+
+
+def test_idle_holder_is_claude_under_an_orch_and_human_otherwise(db):
+    tagged_orch = add_activity(
+        title="まとめ役", description="背景", tags=["domain:test", "orch"], check_in=False,
+    )["activity_id"]
+    update_activity(tagged_orch, status="in_progress")
+    titled_orch = _act("[統合] まとめ", status="in_progress")
+    plain_parent = _act("ふつうの親", status="in_progress")
+    under_tagged = _act("タグのorchの子")
+    under_titled = _act("[統合]の子")
+    under_plain = _act("ふつうの親の子")
+    lone = _act("親の無い作業")
+    _goal(tagged_orch, "idle-o1", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": under_tagged}}])
+    _goal(titled_orch, "idle-o2", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": under_titled}}])
+    _goal(plain_parent, "idle-p", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": under_plain}}])
+
+    board = _board()
+
+    assert {i: board[i]["stop"]["kind"] for i in (under_tagged, under_titled, under_plain, lone)} == dict.fromkeys(
+        (under_tagged, under_titled, under_plain, lone), "idle",
+    )
+    assert board[under_tagged]["stop"]["holder"] == "claude"
+    assert board[under_titled]["stop"]["holder"] == "claude"
+    assert board[under_plain]["stop"]["holder"] == "human"
+    assert board[lone]["stop"]["holder"] == "human"
+    # 親の担い手は根っこ（未着手の子）の担い手から決まる
+    assert board[tagged_orch]["stop"]["holder"] == "claude"
+    assert board[plain_parent]["stop"]["holder"] == "human"
+
+
+def test_idle_child_of_a_closed_orch_goes_back_to_the_human(db):
+    orch = _act("[統合] 済んだまとめ", status="in_progress")
+    child = _act("残った子")
+    _goal(orch, "idle-closed", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}])
+    update_activity(orch, status="shelved")
+
+    item = _board()[child]
+
+    assert (item["stop"]["kind"], item["stop"]["holder"]) == ("idle", "human")
+
+
+def test_child_dispatched_long_ago_but_never_started_is_unstarted(db):
+    orch = _act("[統合] まとめ", status="in_progress")
+    child = _act("振られた子")
+    bound = _bind(orch, child, "unstarted", hours_ago=wb.UNSTARTED_AFTER_HOURS + 1)
+
+    board = _board()
+    summary = wb.get_work_board_summary()
+
+    item = board[child]
+    assert item["stop"]["kind"] == "unstarted"
+    assert item["stop"]["label"] == "振ったが未着手"
+    assert item["stop"]["holder"] == "claude"
+    assert item["stuck"] is True
+    assert item["stop"]["since"] == bound
+    assert board[orch]["stop"]["kind"] == "children"
+    assert board[orch]["stop"]["root_causes"] == [child]
+    assert board[orch]["stop"]["holder"] == "claude"
+    assert summary["stuck_by_holder"] == {"claude": 2}
+    assert child in [a["id"] for a in summary["activities"]]
+
+
+@pytest.mark.parametrize(
+    "touch",
+    [
+        "recent_binding", "log_after", "heartbeat_after", "in_progress", "condition_done", "goal_closed",
+        "parent_snoozed", "human_condition",
+    ],
+)
+def test_unstarted_needs_an_old_open_binding_with_nothing_since(db, touch):
+    orch = _act("[統合] まとめ", status="in_progress")
+    other = _act("別の子", status="in_progress")
+    child = _act("振られた子")
+    hours = 1 if touch == "recent_binding" else wb.UNSTARTED_AFTER_HOURS + 2
+    _goal(orch, "unstarted-no", [
+        {"statement": "子が済む", "actor": "claude", "bound": {"type": "activity", "id": child}},
+        {"statement": "別の子が済む", "actor": "claude", "bound": {"type": "activity", "id": other}},
+    ])
+    _sql(
+        "UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE bound_id = ?",
+        (_ago(hours), _ago(hours), child),
+    )
+    if touch == "log_after":
+        _log(child, "読んだ", "調べ始めた", ago="-2 hours")
+    elif touch == "heartbeat_after":
+        _sql("UPDATE activities SET last_heartbeat_at = ? WHERE id = ?", (_ago(2), child))
+    elif touch == "in_progress":
+        update_activity(child, status="in_progress")
+    elif touch == "condition_done":
+        _sql("UPDATE goal_conditions SET state = 'waived', note = '要らない' WHERE bound_id = ?", (child,))
+    elif touch == "parent_snoozed":
+        update_activity(orch, status="snoozed")
+    elif touch == "human_condition":
+        _sql("UPDATE goal_conditions SET actor = 'human' WHERE bound_id = ?", (child,))
+    elif touch == "goal_closed":
+        _sql(
+            "UPDATE goals SET closed = 1, verdict = 'achieved', judged_at = CURRENT_TIMESTAMP, judged_by = 'human' "
+            "WHERE id = (SELECT goal_id FROM goal_conditions WHERE bound_id = ?)",
+            (child,),
+        )
+
+    assert _board()[child]["stop"]["kind"] != "unstarted"
+
+
+def test_old_log_before_the_binding_does_not_count_as_a_start(db):
+    orch = _act("[統合] まとめ", status="in_progress")
+    child = _act("振られた子")
+    _log(child, "昔の記録", "振られる前", ago=f"-{wb.UNSTARTED_AFTER_HOURS + 5} hours")
+    _bind(orch, child, "unstarted-old", hours_ago=wb.UNSTARTED_AFTER_HOURS + 1)
+
+    assert _board()[child]["stop"]["kind"] == "unstarted"
+
+
+def test_idle_child_whose_condition_the_orch_dropped_goes_back_to_the_human(db):
+    orch = _act("[統合] まとめ", status="in_progress")
+    dropped = _act("要らなくなった子")
+    kept = _act("まだ要る子")
+    _goal(orch, "idle-dropped", [
+        {"statement": "要らなくなった子", "actor": "claude", "bound": {"type": "activity", "id": dropped}},
+        {"statement": "まだ要る子", "actor": "claude", "bound": {"type": "activity", "id": kept}},
+    ])
+    _sql("UPDATE goal_conditions SET state = 'waived', note = '要らない' WHERE bound_id = ?", (dropped,))
+
+    board = _board()
+
+    assert (board[dropped]["stop"]["kind"], board[dropped]["stop"]["holder"]) == ("idle", "human")
+    assert (board[kept]["stop"]["kind"], board[kept]["stop"]["holder"]) == ("idle", "claude")

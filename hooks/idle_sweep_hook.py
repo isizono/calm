@@ -20,7 +20,8 @@ AIが自分で回す決まりだが、Remote Controlのように開きっぱな�
   戻るので、/clear後の古いhookは降りない）
 - 世代が変わらないままtranscriptに発話か応答が書き足されたら（ターンが動いた）降りる
 - セッションが終わった（CLAUDE_PIDが消えた）ら何もしない
-- 待ち時間0は無効。サブエージェント・無人実行では動かない
+- 待ち時間0は無効。ベータ機能 idle-sweep を CALM_BETA で有効にしていなければ動かない。
+  サブエージェント・無人実行では動かない
 - transcriptは1行ずつ読み、全体をメモリに載せない（長時間待つプロセスのため）
 
 DBには触れない（掃除そのものは起こされたセッションがsync-memoryのMCP呼び出しで行う）
@@ -74,7 +75,17 @@ _SWEEP_TEMPLATE = (
 )
 
 
+# この機能のベータ名（src/beta.py の BETA_FEATURES）
+BETA_FEATURE = "idle-sweep"
+
+
 def threshold_minutes() -> int:
+    """掃除に起こすまでの分数。0以下なら起こさない。ベータ機能 idle-sweep が無効なら0。"""
+    # hookは発話ごとに起動するので、サーバー側の部品は使う関数の中で読み込む
+    from src import beta
+
+    if not beta.is_enabled(BETA_FEATURE):
+        return 0
     raw = env_get("CALM_IDLE_SWEEP_MINUTES", str(DEFAULT_MINUTES))
     try:
         return int(str(raw).strip())

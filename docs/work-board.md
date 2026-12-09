@@ -36,7 +36,7 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 | ◆ | 閉じる・判定するだけ（条件が揃った、記録に結んだ条件を済みと記すだけ、子は閉じたが条件の判定がまだ） |
 | ✕ | 進行中のはずが止まっている（セッションのheartbeatが20分途絶えた、または12時間記録が無い） |
 | ● | 誰かが作業中 |
-| ○ | 手が付いていない |
+| ○ | 手が付いていない。親の作業の条件に結ばれて（子として振られて）6時間たってもcheck-inも記録も無いもの（振ったが未着手）はClaudeの色で、止まっている所にも出す。それ以外の手付かずは色を付けない |
 | ◌ | 寝かせている（snoozed / shelved） |
 | ✓ | 済み |
 
@@ -87,7 +87,7 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 
 | メソッド | パス | 中身 |
 | --- | --- | --- |
-| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数 |
+| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、今は常に`derived`）・Claudeが手を出せるか（`can_claude_act`、今は常に`null`）も付く |
 | GET | `/api/activities/{activity_id}/progress` | 記録（新しい順12件と本文の頭）・決めたこと・資材・セッション・拾ったPRとブランチ |
 | POST | `/api/activities/{activity_id}/status` | `{"status": "completed|snoozed|shelved|pending|in_progress", "reason": ...}`。reasonは完了のときだけ受け付ける |
 | POST | `/api/goal-conditions/{condition_id}/resolve` | `{"state": "satisfied|waived", "note": ...}`。開いたgoalの、開いている人・外部の条件で、作業・記録・open askに結んでいないものだけ。それ以外は409 |
