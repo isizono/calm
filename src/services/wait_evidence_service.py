@@ -627,7 +627,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     plan = _plan(index, item)
     result: dict = {"concepts": plan.own, "records": []}
-    _attach_past_judgments(conn, index, plan, result)
+    _attach_past_judgments(conn, index, plan, question, result)
     if index.total == 0 or not plan.own or not plan.rare:
         return result
     needed = min(_MIN_MATCHED, len(plan.own))
@@ -657,10 +657,12 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
 
 PAST_JUDGMENTS_HINT = (
-    "past_judgmentsは、同じ語を含む問いに過去に出た判断（選ばれた答え・誰が選んだか・勧めた答えが"
-    "覆されたか）。同じ問いに答えが出ていれば聞かずに進める。聞くなら、勧める答えを過去の選ばれ方に"
-    "照らして決める（覆されてきた推奨を繰り返さない）。decided_by=claudeは人に委ねられてClaudeが選んだ判断で、"
-    "委ねられ続けている型でも、以後は自分で決めてよいかは人に聞く（自分で一般化しない）"
+    "past_judgmentsは、同じ語を含む問いに過去に出た判断（選ばれた答え・誰が選んだか・勧めた答えが覆されたか）。"
+    "語が重なっただけで同じ問いとは限らない。same_question=trueで人が選んだ（decided_by=human）答えがあれば、"
+    "聞かずにその答えで進める（add_askで積んだ後ならresolve_ask(action=\"withdraw\")で取り下げる）。"
+    "Claudeが選んだ（claude）・誰が選んだか分からない（null）判断や、別の問いの判断は、答えとして流用しない。"
+    "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
+    "委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない）"
 )
 _PAST_JUDGMENTS_MAX = 3
 # 突き合わせる答えの出たaskの数の上限（新しい順）
@@ -672,76 +674,101 @@ def past_judgments(conn: sqlite3.Connection, question: str, limit: int = _PAST_J
     """質問の文と同じ語を含む、過去に答えの出たaskの判断履歴を返す。
 
     人に聞く前に、似た問いで誰が選んだか（人かClaudeか）・勧めた答えが覆されたかを見るため。
-    照合はfind_answersと同じ語の規則（捨てる語・ありふれた語）で、相手はaskの問いの1行
-    （「決めてほしいこと」の行、自動askの作業の頭書きは除く）。見るのは振り分け済み（promoted）と
-    回答済み（answered）のask（kind='ask'）を新しい順に _PAST_JUDGMENTS_SCAN_MAX 件まで。
-    見送り（dismissed）・取り下げは判断ではないので数えない。
+    照合の語はfind_answersと同じ規則（捨てる語・ありふれた語）で選び、相手はaskの問いの1行
+    （「決めてほしいこと」の行、自動askの作業の頭書きは除く）から取った語と語単位で比べる
+    （open_asks_answered_byと同じ。全文検索のような部分一致はしない）。見るのは振り分け済み
+    （promoted）と回答済み（answered）のask（kind='ask'）を新しい順に _PAST_JUDGMENTS_SCAN_MAX 件まで。
+    見送り（dismissed）・取り下げは判断ではないので数えず、答えを書いた決定が取り消されたaskも除く。
 
     Returns:
-        {"past_judgments": [...], "past_judgments_summary": {...}}。合うaskが無ければ空のdict。
+        {"past_judgments": [...], "past_judgments_summary": {...}, "past_judgments_hint": str}。
+        合うaskが無ければ空のdict。
     """
     index = _Index(conn)
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     result: dict = {}
-    _attach_past_judgments(conn, index, _plan(index, item), result, limit)
+    _attach_past_judgments(conn, index, _plan(index, item), question, result, limit)
     return result
 
 
 def _attach_past_judgments(
-    conn: sqlite3.Connection, index: _Index, plan: _Plan, result: dict, limit: int = _PAST_JUDGMENTS_MAX
+    conn: sqlite3.Connection,
+    index: _Index,
+    plan: _Plan,
+    question: str,
+    result: dict,
+    limit: int = _PAST_JUDGMENTS_MAX,
 ) -> None:
     """past_judgmentsの本体（in-place）。合うaskが無ければ何も足さない。
 
-    1件ごとに合った語を数え、問いから使える語が1つしか無ければ1語、それ以外は2語以上で、
-    うち1語以上がありふれていない語のaskを合ったとみなす（find_answersと同じ）。
-    珍しさ（IDF）の合計が大きい順、同点は新しい順に最大limit件を返し、件数の内訳は合った全件で数える。
+    問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
+    askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
+    same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
+    次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。最大limit件を返し、内訳は合った全件で数える。
     """
-    if not plan.own or not plan.rare:
-        return
-    needed = min(_MIN_MATCHED, len(plan.own))
-    own_lower = {c.lower(): c for c in plan.own}
+    from src.services.ask_service import overrode_recommendation
+    from src.services.dedup_helpers import compute_fingerprint16, normalize_text
+
+    own_lower: dict[str, str] = {}
+    for c in plan.own:
+        own_lower.setdefault(c.lower(), c)
+    # 使える語が無い・珍しい語が無い問いでも、同じ問い（指紋が一致）だけは引く
+    by_words = bool(own_lower) and bool(plan.rare)
+    needed = min(_MIN_MATCHED, len(own_lower))
+    fingerprint = compute_fingerprint16(normalize_text(question))
     rows = conn.execute(
         """
-        SELECT id, question, answer_body, chosen, recommended, decided_by, origin,
-               answered_at, promoted_decision_id
-        FROM asks
-        WHERE status IN ('promoted', 'answered') AND kind = 'ask'
-        ORDER BY answered_at DESC, id DESC
+        SELECT a.id, a.question, a.fingerprint
+        FROM asks a
+        LEFT JOIN decisions d ON d.id = a.promoted_decision_id
+        WHERE a.status IN ('promoted', 'answered') AND a.kind = 'ask' AND d.retracted_at IS NULL
+        ORDER BY a.answered_at DESC, a.id DESC
         LIMIT ?
         """,
         (_PAST_JUDGMENTS_SCAN_MAX,),
     ).fetchall()
-    found: list[tuple[float, int, dict]] = []
+    hits: dict[int, tuple[tuple, str, list[str], bool]] = {}
     for order, row in enumerate(rows):
         line = _strip_work_head(_question_line(row["question"]))
         words = {c.lower() for c in _concepts(line)}
-        matched = [own_lower[w] for w in own_lower if w in words]
-        if len(matched) < needed or not plan.rare.intersection(matched):
+        matched = [c for w, c in own_lower.items() if w in words]
+        same = row["fingerprint"] == fingerprint
+        if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
-        recommended, chosen = row["recommended"], row["chosen"]
-        answer = chosen if chosen is not None else " ".join((row["answer_body"] or "").split())
-        found.append((
-            sum(index.idf(c) for c in matched),
-            -order,
-            {
-                "id_raw": row["id"],
-                "question": _short(line),
-                "answer": answer[:_ANSWER_CHARS] + ("…" if len(answer) > _ANSWER_CHARS else ""),
-                "decided_by": row["decided_by"],
-                "recommended": recommended,
-                "overrode_recommendation": (
-                    recommended != chosen if recommended is not None and chosen is not None else None
-                ),
-                "origin": row["origin"],
-                "answered_at": row["answered_at"],
-                "decision_id_raw": row["promoted_decision_id"],
-                "matched": matched,
-            },
-        ))
-    if not found:
+        hits[row["id"]] = ((same, sum(index.idf(c) for c in matched), -order), line, matched, same)
+    if not hits:
         return
-    found.sort(key=lambda f: (f[0], f[1]), reverse=True)
-    entries = [f[2] for f in found]
+    placeholders = ",".join("?" * len(hits))
+    details = {
+        r["id"]: r
+        for r in conn.execute(
+            f"""
+            SELECT id, answer_body, choices, chosen, recommended, decided_by, origin,
+                   answered_at, promoted_decision_id
+            FROM asks WHERE id IN ({placeholders})
+            """,
+            tuple(hits),
+        )
+    }
+    entries = []
+    for ask_id in sorted(hits, key=lambda i: hits[i][0], reverse=True):
+        _, line, matched, same = hits[ask_id]
+        row = details[ask_id]
+        chosen = row["chosen"]
+        answer = chosen if chosen is not None else " ".join((row["answer_body"] or "").split())
+        entries.append({
+            "id_raw": ask_id,
+            "question": _short(line),
+            "same_question": same,
+            "answer": answer[:_ANSWER_CHARS] + ("…" if len(answer) > _ANSWER_CHARS else ""),
+            "decided_by": row["decided_by"],
+            "recommended": row["recommended"],
+            "overrode_recommendation": overrode_recommendation(row["choices"], row["recommended"], chosen),
+            "origin": row["origin"],
+            "answered_at": row["answered_at"],
+            "decision_id_raw": row["promoted_decision_id"],
+            "matched": matched,
+        })
     by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
     for e in entries:
         by[e["decided_by"] or "unknown"] += 1
@@ -749,6 +776,7 @@ def _attach_past_judgments(
     result["past_judgments"] = entries[:limit]
     result["past_judgments_summary"] = {
         "count": len(entries),
+        "same_question": sum(1 for e in entries if e["same_question"]),
         "decided_by": by,
         "with_recommendation": len(compared),
         "overrode_recommendation": sum(1 for e in compared if e["overrode_recommendation"]),

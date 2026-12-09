@@ -8,6 +8,8 @@ import pytest
 from src.db import get_connection
 from src.services import ask_service as ak
 from src.services import decision_service as ds
+from src.services import goal_service as gs
+from src.services import retract_service
 from src.services import wait_evidence_service as we
 from src.services.activity_service import add_activity
 from src.services.topic_service import add_topic
@@ -55,8 +57,10 @@ def test_answered_ask_with_judgment_is_listed(temp_db):
     assert entry["overrode_recommendation"] is True
     assert entry["origin"] == "inbox"
     assert set(entry["matched"]) >= {"LLM", "Linux", "GPU"}
+    assert entry["same_question"] is False
     assert result["past_judgments_summary"] == {
         "count": 1,
+        "same_question": 0,
         "decided_by": {"human": 1, "claude": 0, "unknown": 0},
         "with_recommendation": 1,
         "overrode_recommendation": 1,
@@ -64,13 +68,17 @@ def test_answered_ask_with_judgment_is_listed(temp_db):
     assert result["past_judgments_hint"]
 
 
-def test_inline_judgment_recorded_with_a_decision_is_listed(temp_db):
+def _inline(ask: dict, question: str = QUESTION) -> dict:
     topic_id = add_topic(title="推論環境", description="d", tags=["domain:test"])["topic_id"]
-    created = ds.add_decisions([{
+    return ds.add_decisions([{
         "topic_id": topic_id, "title": "Linux機で動かす", "decision": "Linux機で動かす", "reason": "VRAM",
-        "ask": {"question": QUESTION, "decided_by": "claude", "choices": ["Linux機", "Mac mini"],
-                "recommended": "Linux機", "chosen": "Linux機"},
+        "ask": {"question": question, **ask},
     }])["created"][0]
+
+
+def test_inline_judgment_recorded_with_a_decision_is_listed(temp_db):
+    created = _inline({"decided_by": "claude", "choices": ["Linux機", "Mac mini"],
+                       "recommended": "Linux機", "chosen": "Linux機"})
 
     [entry] = _find()["past_judgments"]
 
@@ -171,3 +179,99 @@ def test_past_judgments_alone(temp_db):
         assert we.past_judgments(conn, "請求書の送付") == {}
     finally:
         conn.close()
+
+
+def test_same_question_is_flagged_and_listed_first(temp_db):
+    other = _answered("ローカルLLMはLinux機のGPUで動かす前提でよいか")
+    same = _answered(QUESTION + "  ")
+    _ask("ローカルLLMはLinux機のGPUで動かすか（新規）")
+
+    result = _find(QUESTION)
+
+    assert [(e["id_raw"], e["same_question"]) for e in result["past_judgments"]] == [(same, True), (other, False)]
+    assert result["past_judgments_summary"]["same_question"] == 1
+
+
+def test_same_question_is_listed_even_without_usable_words(temp_db):
+    ask_id = _answered("それでいい？")
+
+    assert [e["id_raw"] for e in _find("それでいい？")["past_judgments"]] == [ask_id]
+
+
+def test_free_text_judgment_is_not_compared_with_its_recommendation(temp_db):
+    _inline({"decided_by": "claude", "recommended": "Linux機で動かす", "chosen": "Linux機で動かす。"})
+
+    result = _find()
+
+    assert result["past_judgments"][0]["overrode_recommendation"] is None
+    assert result["past_judgments_summary"]["with_recommendation"] == 0
+    assert result["past_judgments_summary"]["overrode_recommendation"] == 0
+
+
+def test_ask_whose_decision_was_retracted_is_left_out(temp_db):
+    created = _inline({"decided_by": "human"})
+    retract_service.retract("decision", [created["decision_id"]])
+
+    assert "past_judgments" not in _find()
+
+
+def test_ask_closed_by_a_record_has_no_chooser(temp_db):
+    act = _activity()
+
+    gs.set_goal(act, {"new": {"handle": f"g{act}", "statement": "s",
+                              "conditions": [{"statement": "c", "actor": "claude"}]}})
+    ask_id = ak.add_ask(QUESTION, tags=["domain:test"], blocks=[act], notify=False)["id"]
+    conn = get_connection()
+    try:
+        cond_id = conn.execute(
+            "SELECT id FROM goal_conditions WHERE bound_type = 'ask' AND bound_id = ?", (ask_id,)
+        ).fetchone()["id"]
+    finally:
+        conn.close()
+    topic_id = add_topic(title="推論環境", description="d", tags=["domain:test"])["topic_id"]
+    ds.add_decisions([{"topic_id": topic_id, "title": "Linux機で動かす", "decision": "Linux機で動かす",
+                       "reason": "VRAM", "resolves": [cond_id]}])
+
+    [entry] = _find()["past_judgments"]
+
+    assert (entry["id_raw"], entry["decided_by"]) == (ask_id, None)
+
+
+def test_rarer_shared_words_rank_above_newer(temp_db):
+    # 「Linux」は多くの記録に出るありふれた語にする
+    topic_id = add_topic(title="機械", description="d", tags=["domain:test"])["topic_id"]
+    ds.add_decisions([
+        {"topic_id": topic_id, "title": f"Linux{i}", "decision": f"Linuxの設定{i}", "reason": "r"}
+        for i in range(10)
+    ])
+    ds.add_decisions([
+        {"topic_id": topic_id, "title": f"Linux{i}", "decision": f"Linuxの調整{i}", "reason": "r"}
+        for i in range(10, 20)
+    ])
+    ds.add_decisions([
+        {"topic_id": topic_id, "title": f"Linux{i}", "decision": f"Linuxの確認{i}", "reason": "r"}
+        for i in range(20, 25)
+    ])
+    rare = _answered("推論サーバーのVRAM配分をどうするか")
+    common = _answered("Linux機の推論サーバーを止めるか")
+
+    result = _find("Linux機の推論サーバーのVRAM配分")
+
+    assert [e["id_raw"] for e in result["past_judgments"]] == [rare, common]
+
+
+def test_case_variants_count_as_one_word(temp_db):
+    ask_id = _answered("GPUを増設するか")
+
+    assert [e["id_raw"] for e in _find("GPU gpu")["past_judgments"]] == [ask_id]
+
+
+def test_only_the_newest_answered_asks_are_scanned(temp_db, monkeypatch):
+    monkeypatch.setattr(we, "_PAST_JUDGMENTS_SCAN_MAX", 2)
+    oldest = _answered()
+    newer = [_answered("推論サーバーの置き場所" + s) for s in ("A案", "B案")]
+
+    result = _find()
+
+    assert oldest not in [e["id_raw"] for e in result.get("past_judgments", [])]
+    assert newer
