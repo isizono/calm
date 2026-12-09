@@ -1,0 +1,202 @@
+"""止まった作業の自動クローズ（oneoff_autoclose_service の stale 側）の単体テスト。
+
+一回きりの判定と共有する条件（domainの見方・goal・依存・関連・ask・閉じ方・競合）は
+test_oneoff_autoclose_service.py が見る。ここでは止まった作業だけの違い
+（intentと統合を問わない・pendingも見る・pinで残す・日数・理由の書き方）を見る。
+"""
+from datetime import timedelta
+
+import pytest
+
+import src.services.embedding_service as emb
+from src.db import get_connection
+from src.services import oneoff_autoclose_service as svc
+from src.services.pin_service import add_pin
+from tests.unit.test_oneoff_autoclose_service import NOW, _activity, _ask, _row
+
+DAYS = 30
+WORK = ["domain:chat", "intent:fix"]
+# domain:chat を「続いているプロジェクトでない」domainにするための相談
+TALK = ["domain:chat", "intent:discuss"]
+
+
+@pytest.fixture(autouse=True)
+def disable_embedding(monkeypatch):
+    monkeypatch.setattr(emb, "_server_initialized", False)
+    monkeypatch.setattr(emb, "_backfill_done", True)
+    monkeypatch.setattr(emb, "_ensure_server_running", lambda: False)
+
+
+@pytest.fixture
+def conn(temp_db):
+    connection = get_connection()
+    yield connection
+    connection.close()
+
+
+def _ago(**delta) -> str:
+    return (NOW - timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _talkers(n: int = 4) -> None:
+    for i in range(n):
+        _activity(title=f"雑談{i}", tags=TALK, status="completed")
+
+
+def _age(activity_id: int, days: int = DAYS, heartbeat=None) -> None:
+    c = get_connection()
+    try:
+        c.execute(
+            "UPDATE activities SET updated_at = ?, last_heartbeat_at = ?, created_at = ? WHERE id = ?",
+            (_ago(days=days), heartbeat, _ago(days=90), activity_id),
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+def _ids(conn, days=DAYS) -> list[int]:
+    return [c["id"] for c in svc.find_stale_work_with_conn(conn, NOW, days)]
+
+
+def test_work_idle_for_30_days_in_a_non_project_domain_is_selected(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target)
+
+    found = svc.find_stale_work_with_conn(conn, NOW, DAYS)
+
+    assert found == [
+        {
+            "id": target,
+            "title": "棚を組み立てる",
+            "status": "shelved",
+            "evidence": "成果の記録なし",
+            "idle_days": DAYS,
+            "kind": "stale",
+        }
+    ]
+
+
+@pytest.mark.parametrize(("days", "selected"), [(DAYS, True), (DAYS - 1, False)])
+def test_idle_days_reach_the_threshold(conn, days, selected):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target, days=days)
+
+    assert _ids(conn) == ([target] if selected else [])
+
+
+def test_recent_heartbeat_keeps_it(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target, heartbeat=_ago(days=3))
+
+    assert _ids(conn) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "selected"),
+    [
+        ("in_progress", True),
+        ("pending", True),
+        ("snoozed", False),
+        ("shelved", False),
+        ("completed", False),
+    ],
+)
+def test_in_progress_and_pending_are_selected(conn, status, selected):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK, status=status)
+    _age(target)
+
+    assert _ids(conn) == ([target] if selected else [])
+
+
+def test_intent_and_orch_do_not_matter(conn):
+    _talkers(n=8)
+    ids = [
+        _activity(title="[統合] 家の片付け", tags=WORK),
+        _activity(title="何か", tags=["domain:chat", "intent:review"]),
+        _activity(title="統合タグ", tags=[*WORK, "orch"]),
+    ]
+    for i in ids:
+        _age(i)
+
+    assert _ids(conn) == ids
+
+
+def test_project_domain_is_kept(conn):
+    """作る仕事が4分の1以上のdomain（CALM開発のようなもの）の作業は残す。"""
+    target = _activity(title="機能を作る", tags=["domain:calm", "intent:fix"])
+    _activity(title="相談", tags=["domain:calm", "intent:discuss"], status="completed")
+    _age(target)
+
+    assert _ids(conn) == []
+
+
+def test_pinned_work_is_kept(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    other = _activity(title="起点", tags=TALK, status="completed")
+    assert "error" not in add_pin("activity", other, "activity", target)
+    _age(target)
+
+    assert _ids(conn) == []
+
+
+def test_work_on_the_ask_board_is_kept(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _ask(target)
+    _age(target)
+
+    assert _ids(conn) == []
+
+
+@pytest.mark.parametrize("status", ["in_progress", "pending"])
+def test_closing_writes_the_reason_and_auto(conn, status):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK, status=status)
+    _age(target)
+
+    closed = svc.close_stale_work_with_conn(conn, NOW, DAYS)
+
+    assert [c["id"] for c in closed] == [target]
+    row = _row(target)
+    assert (row["status"], row["closed_by"]) == ("shelved", "auto")
+    assert row["closed_reason"] == f"{DAYS}日動きが無かったため自動で閉じた（途中: 成果の記録なし）"
+
+
+@pytest.mark.parametrize("days", [0, -1])
+def test_zero_or_negative_days_disables(conn, days):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target)
+
+    assert svc.close_stale_work_with_conn(conn, NOW, days) == []
+    assert _row(target)["status"] == "in_progress"
+
+
+def test_oneoff_closer_does_not_take_pending_or_work(conn):
+    """一回きりの側は今までどおり、相談・調査のin_progressだけを閉じる。"""
+    _talkers()
+    work = _activity(title="棚を組み立てる", tags=WORK)
+    pending_talk = _activity(title="保留の相談", tags=TALK, status="pending")
+    for i in (work, pending_talk):
+        _age(i)
+
+    assert svc.close_stale_oneoffs_with_conn(conn, NOW, 14) == []
+    assert {_row(i)["status"] for i in (work, pending_talk)} == {"in_progress", "pending"}
+
+
+def test_candidate_touched_after_selection_is_not_closed(conn):
+    """判定のあとにcheck_in等で触られた行は閉じない（pendingでも同じ）。"""
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK, status="pending")
+    _age(target)
+    candidates = svc.find_stale_work_with_conn(conn, NOW, DAYS)
+    _age(target, days=1)
+
+    assert svc.close_candidates_with_conn(conn, candidates, NOW, DAYS) == []
+    assert _row(target)["status"] == "pending"
