@@ -3,7 +3,7 @@
 mount方式でmain.pyのmcpインスタンスを取り込み、
 GitHub OAuth認証付きの別サーバーとして起動する。取り込むのはMCPのツール等だけで、
 main.pyのHTTPルート（/api/asks 等、localhost前提で認証なし）は公開しない。
-MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_instructions()で渡す。
+MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_instructions()のリモート向けの版で渡す。
 
 環境変数:
     GITHUB_CLIENT_ID: GitHub OAuth AppのClient ID
@@ -104,8 +104,9 @@ def create_remote_server() -> FastMCP:
     )
 
     # mountはツールを取り込むが、内側のサーバーの指示文は引き継がない。コネクタは
-    # hookもrulesファイルも持たないので、ローカルと同じ組み立て関数から渡す
-    remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions())
+    # hookもrulesファイルも持たないので、ローカルと同じ組み立て関数から、hookに頼らない
+    # 頼み方を足したリモート向けの版を渡す
+    remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions(remote=True))
     remote.mount(internal_mcp)
     return remote
 

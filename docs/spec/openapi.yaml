@@ -1594,6 +1594,39 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_work_board:
+    post:
+      tags:
+      - activity
+      summary: 'Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                holder:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                include_all:
+                  default: false
+                  type: boolean
+                limit:
+                  default: 20
+                  type: integer
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/import_bundle:
     post:
       tags:
