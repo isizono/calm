@@ -457,7 +457,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
           recommended, chosen}。resolvesでaskの条件を閉じるならそのaskに書き、無ければquestion必須で
-          新規作成（2.3節）
+          新規作成
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
