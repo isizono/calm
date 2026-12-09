@@ -127,9 +127,24 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 """
 
 
-def build_instructions() -> str:
-    """MCP instructionsを返す"""
-    return RULES
+# リモート（コネクタ。CALM_URLでリモートへつなぐプラグインも同じ指示文を受け取る）では、依頼欄を
+# askにするhookも、askの回答でセッションを起こすhookも動かない。頼み方の節の後ろにそのことを足す
+_REMOTE_ASK_NOTE = (
+    "このつなぎ方（リモート接続）ではCALMのhookが動かないので、依頼欄がaskになって受け箱へ回ることも、"
+    "回答でセッションが起こされることもありません。離席中の人の判断や作業を待つなら`add_ask`で積み"
+    "（止める作業を`blocks`に）、回答は自動では届かないので`check_in`か`get_asks`で確かめます。"
+)
+_REMOTE_NOTE_ANCHOR = "\n\n## 内部識別子を外に出さない"
+
+
+def build_instructions(remote: bool = False) -> str:
+    """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す"""
+    if not remote:
+        return RULES
+    head, sep, tail = RULES.partition(_REMOTE_NOTE_ANCHOR)
+    if not sep:
+        raise RuntimeError("RULESに頼み方の節の後ろの見出しが見つからない")
+    return f"{head}\n\n{_REMOTE_ASK_NOTE}{sep}{tail}"
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:

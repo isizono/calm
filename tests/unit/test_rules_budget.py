@@ -7,7 +7,8 @@ tests/unit/test_tool_docstring_budget.pyと同じ設計思想で、安全マー�
 1,900字も別テストで追跡する。
 
 上限がかかるのはクライアントに届く指示文の全体（build_instructions()の戻り値）。
-RULESの後ろに節を足す場合も、足した後の全体を測る。
+RULESの後ろに節を足す場合も、足した後の全体を測る。リモートサーバー向けの版
+（build_instructions(remote=True)）も同じ上限で測る。
 """
 from src.main import RULES, build_instructions
 
@@ -27,6 +28,14 @@ def test_delivered_instructions_within_budget():
     instructions = build_instructions()
     assert len(instructions) <= RULES_HARD_LIMIT, (
         f"MCP指示文が{RULES_HARD_LIMIT}字を超えている（実測{len(instructions)}字）"
+    )
+
+
+def test_remote_instructions_within_budget():
+    """リモートサーバーに配る指示文（ローカルの全体に足した注記を含む）もハードリミット2,048字以内である"""
+    instructions = build_instructions(remote=True)
+    assert len(instructions) <= RULES_HARD_LIMIT, (
+        f"リモート向けのMCP指示文が{RULES_HARD_LIMIT}字を超えている（実測{len(instructions)}字）"
     )
 
 
