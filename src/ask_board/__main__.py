@@ -61,8 +61,7 @@ def print_list(client: AskClient, view: str, width: int = 100) -> int:
     asks = result.get("asks", [])
     print(f"{VIEW_LABELS[view]}: {result.get('total_count', len(asks))}件")
     for ask in asks:
-        head = f"#{ask['id_raw']:<4} {render.local_time(ask.get('first_seen_at'))} {render.status_text(ask)} "
-        print(head + render.truncate(render.summarize(ask.get("question") or ""), width - render.text_width(head)))
+        print(render.list_row(ask, width, show_status=True).lstrip())
     return 0
 
 

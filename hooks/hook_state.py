@@ -299,6 +299,33 @@ class HookState:
             merged = sorted(self.get_notified_ask_ids() | set(ask_ids))
             self._write(self._path("notified_ask_ids"), "\n".join(str(a) for a in merged))
 
+    # --- reminded_open_ask_ids（人が戻ったときに「まだ開いている」と知らせたask_id一覧） ---
+    #
+    # このセッションが積んだaskがまだ開いたまま人がこのセッションに戻ってきたら、
+    # 会話の中で片付いた可能性があるので一度だけ知らせる（hooks/ask_notify_section.py
+    # build_open_ask_reminder_lines）。同じaskを発話のたびに出さないための印。compactでは残し、
+    # resume（開き直し）では消す。翌日開き直して会話で答えた人のために、もう一度知らせる。
+
+    def get_reminded_open_ask_ids(self) -> set[int]:
+        try:
+            content = self._path("reminded_open_ask_ids").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        ids: set[int] = set()
+        for line in content.splitlines():
+            try:
+                ids.add(int(line.strip()))
+            except ValueError:
+                continue
+        return ids
+
+    def add_reminded_open_ask_ids(self, ask_ids: list[int]) -> None:
+        if not ask_ids:
+            return
+        with self._ask_ids_lock():
+            merged = sorted(self.get_reminded_open_ask_ids() | set(ask_ids))
+            self._write(self._path("reminded_open_ask_ids"), "\n".join(str(a) for a in merged))
+
     @contextlib.contextmanager
     def _ask_ids_lock(self):
         """askのid一覧（追跡・知らせ済み）の読み直し→書き込みを、同じセッションの
@@ -530,7 +557,7 @@ if __name__ == "__main__":
     _COMPACT_PRESERVE = {
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
-        "ask_waiter_gen",
+        "ask_waiter_gen", "reminded_open_ask_ids",
     }
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と

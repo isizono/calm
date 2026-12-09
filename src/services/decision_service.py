@@ -1,9 +1,10 @@
 """決定事項管理サービス"""
+import logging
 import sqlite3
-from typing import cast
+from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service
+from src.services import subject_service, wait_evidence_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_service import (
     apply_and_writeback_conversions,
@@ -62,6 +63,8 @@ _ADJACENT_CHECK_WARNING = (
     "intent:design decision missing '隣接確認:' section "
     "(axes to consider: 実行時, 関連既決との整合)"
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _apply_adjacent_check_warning(item: dict, tags: list[str]) -> None:
@@ -150,6 +153,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         propagation_failed（[{index, decision_id, type, tag?, message}, ...]）が付く
         （decision作成自体は成功として扱われる。各itemのcreated要素にも同じ内容が
         propagationキーで個別に付くが、失敗の見落としを防ぐため集約もトップレベルに出す）。
+        書いた決定が答えになっていそうな回答待ちのaskがあれば、応答トップレベルに
+        open_asks_this_may_answer（[{decision_id, asks: [{id_raw, question, matched}]}]）と
+        読み方の open_asks_this_may_answer_hint が付く（別のセッションで答えが出たaskを
+        開いたまま残さないため。閉じるかどうかは呼んだ側が問いを読んで決める）。
     """
     # バリデーション: 1 <= len(items) <= 10
     if not items:
@@ -475,7 +482,20 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         else:
             related_decisions = []
 
-        response = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+
+        # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
+        # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
+        if created:
+            try:
+                settles = _open_asks_this_may_answer(conn, [c["decision_id"] for c in created])
+            except Exception:  # noqa: BLE001 添え物。照合に失敗しても応答は返す
+                # 失敗が続いても気づけるよう、握りつぶさずに残す
+                logger.warning("open_asks_this_may_answer failed", exc_info=True)
+                settles = []
+            if settles:
+                response["open_asks_this_may_answer"] = settles
+                response["open_asks_this_may_answer_hint"] = wait_evidence_service.SETTLES_HINT
 
         if propagation_failures:
             response["propagation_failed"] = propagation_failures
@@ -760,3 +780,13 @@ def get_decisions(
         }
     finally:
         conn.close()
+
+
+def _open_asks_this_may_answer(conn, decision_ids: list[int]) -> list[dict]:
+    """書いた決定ごとに、答えになっていそうな回答待ちのask。[{decision_id, asks}]。"""
+    found = wait_evidence_service.open_asks_answered_by(conn, [("decision", d) for d in decision_ids])
+    return [
+        {"decision_id": d, "asks": found[("decision", d)]}
+        for d in decision_ids
+        if ("decision", d) in found
+    ]
