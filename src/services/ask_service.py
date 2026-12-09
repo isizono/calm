@@ -630,6 +630,17 @@ def _bound_conditions_batch(conn: sqlite3.Connection, ask_ids: list[int]) -> dic
     return result
 
 
+def overrode_recommendation(choices: object, recommended: str | None, chosen: str | None) -> bool | None:
+    """推奨が覆されたか。選択肢があり、推奨と選ばれた答えの両方があるときだけ真偽、それ以外はNone。
+
+    選択肢があれば推奨も答えも選択肢のどれかと完全に一致するので、文字列の比較で足りる。
+    選択肢の無い問いでは両方が自由文で、言い回しの違いを覆したと数えてしまうため比べない。
+    """
+    if not choices or recommended is None or chosen is None:
+        return None
+    return recommended != chosen
+
+
 def _build_ask_item(
     conn: sqlite3.Connection, ask: dict, tags: list[str], conditions: list[dict] | None = None
 ) -> dict:
@@ -670,10 +681,10 @@ def _build_ask_item(
 
     ask["goal_conditions"] = conditions if conditions is not None else []
 
-    # 推奨と選ばれた答えの両方があるときだけ、推奨が覆されたかを出す（片方でも無ければ None）
-    recommended, chosen = ask.get("recommended"), ask.get("chosen")
-    ask["overrode_recommendation"] = (
-        recommended != chosen if recommended is not None and chosen is not None else None
+    # 選択肢があり、推奨と選ばれた答えの両方があるときだけ、推奨が覆されたかを出す（それ以外は
+    # None）。選択肢の無い問いの推奨・答えは自由文で、句読点ひとつの違いでも「覆した」になるため比べない
+    ask["overrode_recommendation"] = overrode_recommendation(
+        ask.get("choices"), ask.get("recommended"), ask.get("chosen")
     )
 
     strip_entity_id_inplace(ask, id_key="promoted_decision_id")

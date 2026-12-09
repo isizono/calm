@@ -139,6 +139,15 @@ class TestOverrodeRecommendation:
         ak.answer_ask(ask_id, "A")
         assert self._listed(ask_id)["overrode_recommendation"] is False
 
+    def test_none_for_free_text_without_choices(self, temp_db):
+        topic_id = _make_topic()
+        created = _decide(topic_id, ask={"question": "どこで動かす？", "decided_by": "claude",
+                                         "recommended": "Linux機で動かす", "chosen": "Linux機で動かす。"})
+        ask_id = created["created"][0]["judged_asks"][0]["ask_id"]
+        item = self._listed(ask_id)
+        assert (item["recommended"], item["chosen"]) == ("Linux機で動かす", "Linux機で動かす。")
+        assert item["overrode_recommendation"] is None
+
     def test_none_without_both(self, temp_db):
         ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[_make_activity()], choices=["A", "B"])["id"]
         ak.answer_ask(ask_id, "A")
