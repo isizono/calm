@@ -23,7 +23,7 @@ MCPツール get_work_board でも返す（リモートのコネクタからも�
 | children | 子（束縛先のアクティビティ）が開いている | 根っこの担い手 |
 | working | in_progressで、最後に触られてからSTALLED_AFTER_HOURS以内 | claude |
 | stalled | in_progressのまま、それより長く触られていない | claude |
-| unstarted | pendingの子で、開いた親の条件に結ばれてUNSTARTED_AFTER_HOURS以上、その後check-inも記録も無い | claude |
+| unstarted | pendingの子で、開いた親のClaudeの条件に結ばれてUNSTARTED_AFTER_HOURS以上、その後check-inも記録も無い | claude |
 | idle | pendingで、まだ誰も持っていない | 親がorchならclaude、それ以外はhuman |
 | resting | snoozed / shelved | none |
 | done | completed（開いている作業の親・子・依存先として載るだけ） | none |
@@ -37,7 +37,7 @@ overview_serviceのSTALLED_AFTER_HOURS（12時間）に揃える。
 次の一手を選ぶgoal_serviceは、Claudeにできることがあれば人の条件より先にそれを返すが、
 このボードは「最後に誰の手が要るか」を見せるため、人の条件が開いていればhumanにする
 （Claudeの条件が並んで開いていても、人の返事なしには閉じられない）。
-idleの担い手は、開いたorch（`orch`タグか「[統合]」で始まる題）の子ならそのorchが振る番なので
+idleの担い手は、開いたorch（`orch`タグか「[統合]」で始まる題）が今も待っている子ならそのorchが振る番なので
 claude、それ以外はやるか・いつやるかを人が決めるのでhumanにする。
 
 stopには止まり方と並べて次を付ける（DBに列は足さず、読むたびに導く）:
@@ -293,8 +293,9 @@ def _open_conditions(goal: dict | None, actor: str) -> list[dict]:
 
 
 def _cond_time(cond: dict) -> str | None:
-    """条件が今の形になった時刻。updated_atは状態・担い手・束縛を変えたときに進む
-    （checked_atだけの書き込みでは進まない）。無ければ作った時刻。"""
+    """条件が今の形になった時刻の目安。updated_atは条件を書き換えるたびに進む（状態・担い手・
+    束縛だけでなく、状態を変えずにnoteだけ書き換えても進む。checked_atだけの書き込みでは
+    進まない）ので、その後の時刻に寄ることがある。無ければ作った時刻。"""
     return cond.get("updated_at") or cond.get("created_at")
 
 
@@ -328,8 +329,8 @@ def _classify(
     その時刻までは遡れないので、実際より早い時刻を返すことがある。dep・childrenは根っこを
     たどった後で build_board_with_conn が埋める。それ以外（live・working・close・judge・done）はNone。
 
-    under_orch: 開いたorchの子か（idleの担い手を決める）。
-    bound_at: 開いた親goalの開いた条件に結ばれた時刻のうち最も古いもの（子でなければNone）。
+    under_orch: 開いたorchが今も待っている子か（idleの担い手を決める）。
+    bound_at: 開いた親の判定前のgoalの、開いたClaudeの条件に結ばれた時刻のうち最も古いもの（無ければNone）。
     last_log_at: いちばん新しいログの時刻。
     """
     status = a["status"]
@@ -497,24 +498,26 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
     def _is_open(i: int) -> bool:
         return acts[i]["status"] != "completed"
 
-    # 子が開いた親goalの開いた条件に結ばれた時刻（複数あれば最も古いもの）。「振ったが未着手」に使う
+    # 今も子を待っている親: 開いた（pending・in_progressの）親の、判定前のgoalの、開いた条件に
+    # 結ばれていること。済み・不要にした条件や判定済みのgoal、寝かせた親は、もう子を待っていない。
+    # bound_at はそのうちClaudeが満たす条件に結ばれた時刻の最も古いもの（「振ったが未着手」に使う。
+    # 人・外部の条件に結ばれた子は、Claudeが振って動かすものではないので数えない）
+    waiting_parents: dict[int, set[int]] = {}
     bound_at: dict[int, str] = {}
     for owner, goal in goals.items():
-        if goal["closed"]:
+        if goal["closed"] or acts[owner]["status"] not in OPEN_STATUSES:
             continue
         for c in goal["conditions"]:
             kid = c["bound_id"]
             if c["state"] != "open" or c["bound_type"] != "activity" or kid is None or kid == owner:
                 continue
+            waiting_parents.setdefault(kid, set()).add(owner)
             when = _cond_time(c)
-            if when and (kid not in bound_at or when < bound_at[kid]):
+            if c["actor"] == "claude" and when and (kid not in bound_at or when < bound_at[kid]):
                 bound_at[kid] = when
 
     def _under_orch(i: int) -> bool:
-        return any(
-            acts[p]["status"] in OPEN_STATUSES and _is_orch(acts[p], tags.get(p, []))
-            for p in parents.get(i, [])
-        )
+        return any(_is_orch(acts[p], tags.get(p, [])) for p in waiting_parents.get(i, ()))
 
     stop: dict[int, dict] = {}
     for i in ids:

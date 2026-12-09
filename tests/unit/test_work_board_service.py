@@ -596,7 +596,10 @@ def test_child_dispatched_long_ago_but_never_started_is_unstarted(db):
 
 @pytest.mark.parametrize(
     "touch",
-    ["recent_binding", "log_after", "heartbeat_after", "in_progress", "condition_done", "goal_closed"],
+    [
+        "recent_binding", "log_after", "heartbeat_after", "in_progress", "condition_done", "goal_closed",
+        "parent_snoozed", "human_condition",
+    ],
 )
 def test_unstarted_needs_an_old_open_binding_with_nothing_since(db, touch):
     orch = _act("[統合] まとめ", status="in_progress")
@@ -619,6 +622,10 @@ def test_unstarted_needs_an_old_open_binding_with_nothing_since(db, touch):
         update_activity(child, status="in_progress")
     elif touch == "condition_done":
         _sql("UPDATE goal_conditions SET state = 'waived', note = '要らない' WHERE bound_id = ?", (child,))
+    elif touch == "parent_snoozed":
+        update_activity(orch, status="snoozed")
+    elif touch == "human_condition":
+        _sql("UPDATE goal_conditions SET actor = 'human' WHERE bound_id = ?", (child,))
     elif touch == "goal_closed":
         _sql(
             "UPDATE goals SET closed = 1, verdict = 'achieved', judged_at = CURRENT_TIMESTAMP, judged_by = 'human' "
@@ -636,3 +643,19 @@ def test_old_log_before_the_binding_does_not_count_as_a_start(db):
     _bind(orch, child, "unstarted-old", hours_ago=wb.UNSTARTED_AFTER_HOURS + 1)
 
     assert _board()[child]["stop"]["kind"] == "unstarted"
+
+
+def test_idle_child_whose_condition_the_orch_dropped_goes_back_to_the_human(db):
+    orch = _act("[統合] まとめ", status="in_progress")
+    dropped = _act("要らなくなった子")
+    kept = _act("まだ要る子")
+    _goal(orch, "idle-dropped", [
+        {"statement": "要らなくなった子", "actor": "claude", "bound": {"type": "activity", "id": dropped}},
+        {"statement": "まだ要る子", "actor": "claude", "bound": {"type": "activity", "id": kept}},
+    ])
+    _sql("UPDATE goal_conditions SET state = 'waived', note = '要らない' WHERE bound_id = ?", (dropped,))
+
+    board = _board()
+
+    assert (board[dropped]["stop"]["kind"], board[dropped]["stop"]["holder"]) == ("idle", "human")
+    assert (board[kept]["stop"]["kind"], board[kept]["stop"]["holder"]) == ("idle", "claude")
