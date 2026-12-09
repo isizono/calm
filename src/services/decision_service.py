@@ -1,4 +1,5 @@
 """決定事項管理サービス"""
+import logging
 import sqlite3
 from typing import Any, cast
 
@@ -62,6 +63,8 @@ _ADJACENT_CHECK_WARNING = (
     "intent:design decision missing '隣接確認:' section "
     "(axes to consider: 実行時, 関連既決との整合)"
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _apply_adjacent_check_warning(item: dict, tags: list[str]) -> None:
@@ -453,6 +456,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
             try:
                 settles = _open_asks_this_may_answer(conn, [c["decision_id"] for c in created])
             except Exception:  # noqa: BLE001 添え物。照合に失敗しても応答は返す
+                # 失敗が続いても気づけるよう、握りつぶさずに残す
+                logger.warning("open_asks_this_may_answer failed", exc_info=True)
                 settles = []
             if settles:
                 response["open_asks_this_may_answer"] = settles

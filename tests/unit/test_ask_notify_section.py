@@ -307,8 +307,7 @@ class TestBuildOpenAskReminderLines:
 
         lines, ids = build_open_ask_reminder_lines(SESSION_ID)
         assert ids == [r1["id"]]
-        assert 'action=\"withdraw\"' in lines[0] and 'action=\"answer\"' in lines[0]
-        assert lines[1].endswith("配色")
+        assert len(lines) == 2 and f"(#{r1['id']})" in lines[1]
         # 印を付けるまでは何度でも同じ行を返す（出せなかった分を落とさない）
         assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]
 

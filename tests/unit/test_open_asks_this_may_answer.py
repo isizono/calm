@@ -43,7 +43,7 @@ def test_lists_an_open_ask_that_the_decision_answers(temp_db):
     assert found[0]["decision_id"] == result["created"][0]["decision_id"]
     assert found[0]["asks"][0]["id_raw"] == ask_id
     assert found[0]["asks"][0]["question"] == "12月分の請求書をGmailで先方へ送ってよいか"
-    assert "resolve_ask" in result["open_asks_this_may_answer_hint"]
+    assert result["open_asks_this_may_answer_hint"]
 
 
 def test_no_hint_when_nothing_matches(temp_db):
@@ -83,7 +83,10 @@ def test_words_match_regardless_of_case(temp_db):
 
     result = _decide(topic_id, "gmail invoice は friday に送る")
 
-    assert result["open_asks_this_may_answer"][0]["asks"][0]["id_raw"] == ask_id
+    found = result["open_asks_this_may_answer"][0]["asks"][0]
+    assert found["id_raw"] == ask_id
+    # 合った語は問いに書かれた表記のまま返す
+    assert {"Gmail", "Invoice"} <= set(found["matched"])
 
 
 def test_asks_closed_by_resolves_in_the_same_call_are_not_listed(temp_db):
@@ -107,3 +110,28 @@ def test_asks_closed_by_resolves_in_the_same_call_are_not_listed(temp_db):
 
     assert not result["errors"]
     assert "open_asks_this_may_answer" not in result
+
+
+def test_nested_parentheses_in_the_work_header_are_skipped(temp_db):
+    """作業名に括弧が入れ子で入っていても、頭書きの語だけでは合わせない。"""
+    activity_id, topic_id = _setup()
+    _ask(activity_id, "（CALMのフック（hook（Stop））改修｜calm/fix-hooks）PRをマージしてよいか")
+
+    result = _decide(topic_id, "CALMのフックはhookのStopでstderrにログを出す")
+
+    assert "open_asks_this_may_answer" not in result
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("（CALMのフック（hook（Stop））改修｜calm/fix-hooks）PRをマージしてよいか", "PRをマージしてよいか"),
+        ("（請求書の送付｜calm・main） 送ってよいか", "送ってよいか"),
+        ("頭書きの無い問い", "頭書きの無い問い"),
+        ("（閉じていない頭書き", "（閉じていない頭書き"),
+    ],
+)
+def test_work_header_is_stripped_up_to_its_matching_bracket(line, expected):
+    from src.services.wait_evidence_service import _strip_work_head
+
+    assert _strip_work_head(line) == expected

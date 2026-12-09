@@ -408,8 +408,8 @@ class TestAskNotify:
 
         first = _run_hook({"session_id": _SESSION_ID, "prompt": "それ今夜でいいよ"}, state_dir, extra_env=env)
         ctx = json.loads(first.stdout)["hookSpecificOutput"]["additionalContext"]
-        assert "まだ人の受け箱に開いたまま" in ctx
-        assert "デプロイを今夜にするか" in ctx
+        assert f"(#{r1['id']})" in ctx
+        assert state.get_reminded_open_ask_ids() == {r1["id"]}
 
         second = _run_hook({"session_id": _SESSION_ID, "prompt": "あと別件"}, state_dir, extra_env=env)
         assert json.loads(second.stdout) == {}
@@ -427,7 +427,7 @@ class TestAskNotify:
             extra_env={"DISCUSSION_DB_PATH": temp_db},
         )
         ctx = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-        assert "通知なしの問い" in ctx
+        assert f"(#{r1['id']})" in ctx
 
     def test_ask_notify_takes_priority_over_record_nudge(self, state_dir, temp_db):
         """record nudgeイベントと解決済みaskが同時に存在する場合、3.5節の

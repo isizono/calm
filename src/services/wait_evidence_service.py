@@ -685,8 +685,27 @@ SETTLES_HINT = (
     "その条件の束縛をこの記録に張り替えて閉じてもよい。答えになっていなければ何もしない"
 )
 _SETTLES_MAX_ASKS = 3
-# 自動askの問いの頭に付く「（作業の題名｜場所）」。作業の区域の語で、どの記録にも合ってしまう
-_WORK_HEAD = re.compile(r"^（[^（）]*(?:（[^（）]*）[^（）]*)*）\s*")
+# 書き込みのたびに語へ分ける開いたaskの数の上限（新しい順）。それより古い開いたaskは、
+# 受け箱で人が見ているはずなので突き合わせない
+_SETTLES_SCAN_MAX = 300
+
+
+def _strip_work_head(line: str) -> str:
+    """自動askの問いの頭に付く「（作業の題名｜場所）」を外す。作業の区域の語で、どの記録にも合ってしまう。
+
+    題名に括弧が入れ子で入ることがあるので、深さを数えて対応する閉じ括弧まで外す。
+    """
+    if not line.startswith("（"):
+        return line
+    depth = 0
+    for i, ch in enumerate(line):
+        if ch == "（":
+            depth += 1
+        elif ch == "）":
+            depth -= 1
+            if depth == 0:
+                return line[i + 1 :].lstrip()
+    return line
 
 
 def open_asks_answered_by(
@@ -698,8 +717,8 @@ def open_asks_answered_by(
     見るのはaskの問いの1行（「決めてほしいこと」の行、無ければ最初の行。自動askの作業の頭書きは
     除く）。その語のうち、ありふれていない語が記録と2つ以上重なり、記録が待ちの言い直しで
     ないものを合ったとみなす。1語しか取れない問いは合わせない（それだけでは答えか判らない）。
-    語の大文字・小文字は区別しない。全文検索を引くのは、記録と語が2つ以上重なるaskの語だけ
-    （開いたaskが何百あっても、書き込みのたびに全部の語を引かない）。
+    語の大文字・小文字は区別しない。見る開いたaskは新しい順に _SETTLES_SCAN_MAX 件まで。
+    全文検索を引くのは、記録と語が2つ以上重なるaskの語だけ。
     見つからない記録はキーごと含めない。
 
     各askは {id_raw, question, matched}。questionは問いの要約1行。
@@ -716,8 +735,12 @@ def open_asks_answered_by(
     every_word = set().union(*record_words.values())
 
     candidates: list[tuple[int, str, dict[str, str]]] = []
-    for row in conn.execute("SELECT id, question FROM asks WHERE status = 'open' ORDER BY id"):
-        line = _WORK_HEAD.sub("", _question_line(row[1]))
+    rows = conn.execute(
+        "SELECT id, question FROM asks WHERE status = 'open' ORDER BY id DESC LIMIT ?",
+        (_SETTLES_SCAN_MAX,),
+    )
+    for row in rows:
+        line = _strip_work_head(_question_line(row[1]))
         words: dict[str, str] = {}
         for c in _concepts(line):
             words.setdefault(c.lower(), c)

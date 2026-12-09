@@ -152,7 +152,8 @@ def main() -> None:
 
         # 人が戻ってきたターンだけ、このセッションが積んでまだ開いているaskを一度知らせる
         # （会話の中で片付いていれば閉じてもらう）。隣の作業の行と同じ扱いで出す。
-        # build_ask_notify_linesが通知を外したaskを追跡から外す前に読む。
+        # 順序に注意: build_ask_notify_linesより先に呼ぶ。後にすると、そちらが通知を外したaskを
+        # 追跡から外した後に読むことになり、そのaskの知らせが黙って消える。
         open_lines: list[str] = []
         open_ids: list[int] = []
         if not is_nonhuman_turn(data.get("prompt")):
@@ -169,8 +170,12 @@ def main() -> None:
         side_lines = [*neighbor_lines, *open_lines]
 
         def _mark_side_lines() -> None:
-            mark_neighbor_asks_notified(session_id, neighbor_ids)
-            mark_open_asks_reminded(session_id, open_ids)
+            # 出力はもう済んでいる。印付けで失敗しても外側のexceptで空応答を二重に出さないよう、ここで受ける
+            try:
+                mark_neighbor_asks_notified(session_id, neighbor_ids)
+                mark_open_asks_reminded(session_id, open_ids)
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py mark side lines error: {e!r}", file=sys.stderr)
 
         if ask_notify_lines:
             body = "\n".join([*ask_notify_lines, *side_lines])
