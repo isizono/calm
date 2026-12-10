@@ -56,6 +56,7 @@ def stub():
         ("GET", "/api/activities/board?resting=true"): (200, {"activities": [], "counts": {}}),
         ("GET", "/api/activities/3/progress"): (200, {"logs": [], "prs": []}),
         ("GET", "/api/activities/4/progress"): (200, {"error": "?"}),
+        ("POST", "/api/activities/9/stop-reason"): (409, {"error": {"code": "CONFLICT", "message": "moved"}}),
     })
     yield s
     s.close()
@@ -73,6 +74,20 @@ def test_board_progress_status_and_resolve_use_their_routes(stub):
         ("POST", "/api/activities/6/status", {"status": "snoozed"}),
         ("POST", "/api/goal-conditions/7/resolve", {"state": "waived", "note": "要らない"}),
     ]
+
+
+def test_stop_reason_posts_the_seen_touch_and_keeps_the_refusal_status(stub):
+    client = wc.WorkClient(stub.url)
+    client.set_stop_reason(8, "理由不明", "claude", "2026-12-10 00:00:00")
+    client.set_stop_reason(8, "", None)
+    assert stub.requests[-2:] == [
+        ("POST", "/api/activities/8/stop-reason",
+         {"reason": "理由不明", "holder": "claude", "seen_touch_at": "2026-12-10 00:00:00"}),
+        ("POST", "/api/activities/8/stop-reason", {"reason": "", "holder": None}),
+    ]
+    with pytest.raises(wc.BoardError) as refused:
+        client.set_stop_reason(9, "x", "human")
+    assert refused.value.status == 409
 
 
 def test_a_reply_without_the_expected_list_is_an_error(stub):

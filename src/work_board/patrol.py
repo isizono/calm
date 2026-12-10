@@ -10,12 +10,20 @@ OpenAI互換のチャットAPI（LAN内のllama-serverなど）に決まった�
 askを作る・作業を振り直すといったことはしない。書いた理由は、その作業が後で触られれば
 ボードが古いものとして使わなくなるので、次の回にまた分類される。
 
-LLMに届かない回は何も書かない。ボードは導いた理由で人待ちを出し続け、理由が書かれて
-いない作業は次の回（LLMが起きている回）でまた拾われる。
+LLMにつながらない（つなげない・5xxを返す）と分かった時点でその回の分類をやめる。それまでに
+書いた分は残る。ボードは導いた理由で人待ちを出し続け、理由が書かれていない作業は次の回
+（LLMが起きている回）でまた拾われる。1件だけの失敗（読み取りのタイムアウト・4xx）はその
+作業を飛ばす。返事を語彙に当てはめられないときは「理由不明」として書き、毎回同じ作業で
+つまずかないようにする（2段目のClaudeが理由不明を拾う）。
+
+読んでから書くまでに作業が触られた、または作業者がまだ生きている理由を書いていれば、
+サーバーが断る（409）。その作業は飛ばす。
 """
 from __future__ import annotations
 
+import http.client
 import json
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -73,11 +81,13 @@ class BoardApi(Protocol):
 
     def progress(self, activity_id: int) -> dict: ...
 
-    def set_stop_reason(self, activity_id: int, reason: str, holder: str | None) -> dict: ...
+    def set_stop_reason(
+        self, activity_id: int, reason: str, holder: str | None, seen_touch_at: str | None = None
+    ) -> dict: ...
 
 
 class LlmUnreachable(Exception):
-    """LLMのAPIにつながらない（その回の分類をやめる）。"""
+    """LLMのAPIにつながらない・5xxを返す（その回の分類をやめる）。"""
 
 
 class ChatLlm:
@@ -110,11 +120,17 @@ class ChatLlm:
             with self._opener.open(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            # 5xx（モデルの読み込み中など）はサーバー全体の都合なのでその回をやめる
+            if e.code >= 500:
+                raise LlmUnreachable(f"HTTP {e.code}") from e
             raise ValueError(f"LLMのAPIがHTTP {e.code} を返した") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            raise LlmUnreachable(str(e)) from e
+        except urllib.error.URLError as e:
+            raise LlmUnreachable(str(e.reason)) from e
         except json.JSONDecodeError as e:
             raise ValueError("LLMのAPIの応答がJSONでない") from e
+        except (TimeoutError, http.client.HTTPException, OSError) as e:
+            # つながった後の読み取りの途中で切れた・待ちきれなかった。この1件だけ飛ばす
+            raise ValueError(f"LLMの応答を読み切れなかった: {type(e).__name__}") from e
         try:
             return payload["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as e:
@@ -129,6 +145,7 @@ class Llm(Protocol):
 class Outcome:
     targets: int = 0
     classified: list[dict] = field(default_factory=list)
+    skipped: list[dict] = field(default_factory=list)
     failed: list[dict] = field(default_factory=list)
     llm_unreachable: str | None = None
 
@@ -153,7 +170,9 @@ def pick_targets(board: dict, include_backlog: bool = False, limit: int = DEFAUL
 
 
 def _head(text: str | None, limit: int) -> str:
-    text = " ".join((text or "").split())
+    """一行にして、制御文字・書式文字（端末の色付けや文字の向きを変えるもの）を除き、切る。"""
+    text = "".join(ch for ch in (text or "") if unicodedata.category(ch) not in ("Cc", "Cf") or ch in "\n\t")
+    text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
 
 
@@ -214,11 +233,14 @@ def parse_classification(content: str) -> tuple[str, str] | None:
     return category, _head(reason, _REASON_TEXT_MAX)
 
 
-def reason_and_holder(category: str, text: str, derived_holder: str | None) -> tuple[str, str]:
-    """書き置く一行と誰の手か。誰の手は語彙から決め、決まらないものはボードの導いた担い手。"""
+def reason_and_holder(category: str, text: str, derived: dict) -> tuple[str, str]:
+    """書き置く一行と誰の手か。誰の手は語彙から決める。理由不明は推し量らず、ボードの導いた
+    理由と担い手をそのまま添える（derivedはボードのstop）。"""
     label, holder = CATEGORIES[category]
     if holder is None:
+        derived_holder = derived.get("holder")
         holder = derived_holder if derived_holder in ("human", "claude", "external") else "claude"
+        text = _head(derived.get("reason"), _REASON_TEXT_MAX)
     line = f"{label}: {text}" if text else label
     return line, holder
 
@@ -243,17 +265,17 @@ def run(api: BoardApi, llm: Llm | None, *, include_backlog: bool = False, limit:
         except (ValueError, BoardError) as e:
             outcome.failed.append({"id": aid, "why": str(e)})
             continue
-        parsed = parse_classification(content)
-        if parsed is None:
-            outcome.failed.append({"id": aid, "why": "LLMの返事を語彙に当てはめられない"})
-            continue
-        category, text = parsed
-        line, holder = reason_and_holder(category, text, item["stop"].get("holder"))
+        # 語彙に当てはめられない返事は理由不明として書く（同じ作業で毎回つまずかないように）
+        category, text = parse_classification(content) or ("unknown", "")
+        line, holder = reason_and_holder(category, text, item["stop"])
         if not dry_run:
             try:
-                result = api.set_stop_reason(aid, line, holder)
+                result = api.set_stop_reason(aid, line, holder, item.get("last_touch_at"))
             except BoardError as e:
-                outcome.failed.append({"id": aid, "why": str(e)})
+                if getattr(e, "status", None) == 409:
+                    outcome.skipped.append({"id": aid, "why": str(e)})
+                else:
+                    outcome.failed.append({"id": aid, "why": str(e)})
                 continue
             if "error" in result:
                 outcome.failed.append({"id": aid, "why": result["error"].get("message", "書けなかった")})

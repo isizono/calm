@@ -16,7 +16,7 @@ from src.main import (
     http_set_stop_reason,
 )
 from src.services import goal_service, work_board_service
-from src.services.activity_service import add_activity, update_activity
+from src.services.activity_service import add_activity, set_stop_reason, update_activity
 
 
 def _activity(title: str = "a1", status: str | None = None) -> int:
@@ -189,3 +189,80 @@ def test_stop_reason_route_validates_and_refuses_foreign_origins(temp_db):
     assert _call(http_set_stop_reason, _post("/r", b'{"reason": 1}', {"activity_id": str(aid)}))[0] == 400
     assert _call(http_set_stop_reason, _post("/r", b'{"reason": "x", "holder": "human"}', {"activity_id": "999999"}))[0] == 404
     assert _call(http_set_stop_reason, _post("/r", b'{"reason": "x", "holder": "human"}', {"activity_id": str(aid)}, origin="http://evil.example"))[0] == 403
+
+
+def _touch_and_reason(aid: int) -> tuple:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT updated_at, MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS touch, stop_reason_source "
+            "FROM activities WHERE id = ?",
+            (aid,),
+        ).fetchone()
+        return row["updated_at"], row["touch"], row["stop_reason_source"]
+    finally:
+        conn.close()
+
+
+def _set(aid: int, payload: dict) -> tuple[int, dict]:
+    return _call(http_set_stop_reason, _post("/r", json.dumps(payload).encode(), {"activity_id": str(aid)}))
+
+
+def test_patrol_write_keeps_updated_at_and_ignores_a_source_in_the_body(temp_db):
+    aid = _activity(status="in_progress")
+    before, touch, _ = _touch_and_reason(aid)
+
+    status, body = _set(aid, {"reason": "x", "holder": "human", "source": "worker", "seen_touch_at": touch})
+
+    assert status == 200 and body["stop_reason"]["source"] == "patrol"
+    assert _touch_and_reason(aid)[0] == before
+
+
+def test_patrol_does_not_write_over_a_current_worker_reason_or_a_moved_activity(temp_db):
+    aid = _activity(status="in_progress")
+    assert "error" not in update_activity(aid, stop_reason="鍵の発行待ち", stop_holder="human")
+    _, touch, _ = _touch_and_reason(aid)
+
+    status, body = _set(aid, {"reason": "理由不明", "holder": "claude"})
+    assert status == 409 and "worker" in body["error"]["message"]
+    assert _touch_and_reason(aid)[2] == "worker"
+
+    # 作業者の理由が古くなった（書いた後に触られた）なら書ける。ただし読んだ後に動いていたら断る
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE activities SET stop_reason_at = datetime('now', '-2 days') WHERE id = ?", (aid,))
+        conn.commit()
+    finally:
+        conn.close()
+    status, _ = _set(aid, {"reason": "理由不明", "holder": "claude", "seen_touch_at": "2000-01-01 00:00:00"})
+    assert status == 409
+    status, body = _set(aid, {"reason": "理由不明", "holder": "claude", "seen_touch_at": touch})
+    assert status == 200 and body["stop_reason"]["source"] == "patrol"
+
+
+def test_patrol_picks_targets_from_the_real_board(temp_db):
+    from src.work_board import patrol
+
+    stalled = _activity("止まった", status="in_progress")
+    written = _activity("理由あり", status="in_progress")
+    backlog = _activity("積み残し")
+    orch = _activity("[統合] まとめ", status="in_progress")
+    child = _activity("振られる子")
+    goal_service.set_goal(orch, {"new": {"handle": "pt", "statement": "s", "conditions": [
+        {"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}]}})
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE activities SET updated_at = datetime('now', '-2 days'), last_heartbeat_at = NULL "
+                     "WHERE id IN (?, ?)", (stalled, written))
+        conn.commit()
+    finally:
+        conn.close()
+    set_stop_reason(written, "人のレビュー待ち", "human", source="patrol")
+
+    targets, total = patrol.pick_targets(work_board_service.get_work_board())
+    ids = [t["id"] for t in targets]
+
+    assert stalled in ids and child in ids
+    assert written not in ids and backlog not in ids and orch not in ids
+    assert all(t.get("last_touch_at") for t in targets)
+    assert total == len(ids)

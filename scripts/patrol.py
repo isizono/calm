@@ -5,15 +5,16 @@
 何を見て何を書くかは src/work_board/patrol.py を参照。サーバーの起動はしない。
 
 LLMの宛先は --llm-url か環境変数 CALM_PATROL_LLM_URL（例: http://192.0.2.10:8080）。
-無ければ分類を待っている件数を数えるだけで終わる。LLMに届かない回も何も書かずに終わる
-（ボードは導いた理由で出し続け、次の回で拾い直す）。
+無ければ分類を待っている件数を数えるだけで終わる。LLMにつながらないと分かった時点で
+その回の分類をやめる（それまでに書いた分は残る。残りは次の回で拾い直す）。
 
 使い方:
     uv run python scripts/patrol.py --dry-run            # 分類だけして書かない
     uv run python scripts/patrol.py                      # 分類して書く
 
-終了コード: 0=回った（LLMに届かなかった回も含む） / 1=書けなかった作業がある /
-2=CALMサーバーにつながらない
+終了コード: 0=回った（LLMに届かなかった回・読んだ後に動いた作業を飛ばした回も含む） /
+1=分類か書き込みに失敗した作業がある / 2=作業ボードを読めない（サーバーにつながらない・
+サーバーがエラーを返した）か、引数の誤り
 """
 from __future__ import annotations
 
@@ -52,12 +53,15 @@ def format_outcome(outcome: patrol.Outcome, llm_url: str | None, dry_run: bool) 
     if llm_url is None:
         return [head + " LLMの宛先が無いので数えただけ"]
     head += f" 分類{len(outcome.classified)}件" + ("（書いていない）" if dry_run else "")
+    if outcome.skipped:
+        head += f" 飛ばした{len(outcome.skipped)}件"
     if outcome.failed:
         head += f" 失敗{len(outcome.failed)}件"
     if outcome.llm_unreachable is not None:
         head += f" LLMに届かない: {outcome.llm_unreachable}"
     lines = [head]
-    lines += [f"  #{c['id']} {c['category']} ({c['holder']})" for c in outcome.classified]
+    lines += [f"  #{c['id']} {c['category']} ({c['holder']}) {c['reason']}" for c in outcome.classified]
+    lines += [f"  #{k['id']} 飛ばした: {k['why']}" for k in outcome.skipped]
     lines += [f"  #{f['id']} 失敗: {f['why']}" for f in outcome.failed]
     return lines
 

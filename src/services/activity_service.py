@@ -3,6 +3,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
@@ -779,12 +780,55 @@ def _read_stop_reason(conn: sqlite3.Connection, activity_id: int) -> dict | None
     }
 
 
-def set_stop_reason(activity_id: int, reason: str, holder: str | None = None, source: str = "worker") -> dict:
+def _db_time(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _patrol_conflict(conn: sqlite3.Connection, activity_id: int, seen_touch_at: str | None) -> dict | None:
+    """見回りが書いてよいか。作業が読んだ後に動いた・作業者の理由がまだ生きている、ならCONFLICT。
+
+    作業者の理由が生きているかは作業ボードと同じ規則（書いてから
+    HEARTBEAT_TIMEOUT_MINUTESを超えて触られていなければ生きている）で見る。
+    """
+    row = conn.execute(
+        "SELECT MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS touch, stop_reason, "
+        "stop_reason_source, stop_reason_at FROM activities WHERE id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None:
+        return None  # NOT_FOUNDはUPDATEの側で返す
+    if seen_touch_at is not None and (row["touch"] or "") != seen_touch_at:
+        return {"error": {"code": "CONFLICT", "message": "the activity was touched after the board was read"}}
+    if row["stop_reason"] and row["stop_reason_source"] == "worker":
+        written, touched = _db_time(row["stop_reason_at"]), _db_time(row["touch"])
+        if written is not None and (
+            touched is None or (touched - written).total_seconds() <= HEARTBEAT_TIMEOUT_MINUTES * 60
+        ):
+            return {"error": {"code": "CONFLICT", "message": "a reason written by the worker is still current"}}
+    return None
+
+
+def set_stop_reason(
+    activity_id: int,
+    reason: str,
+    holder: str | None = None,
+    source: str = "worker",
+    seen_touch_at: str | None = None,
+) -> dict:
     """止まっている理由を書く（作業ボードのstop.reasonに出す一行）。reasonが空文字なら消す。
 
     holderは誰の手にあるか（human・claude・external、書くときは必須）、sourceは誰が書いたか
     （worker＝作業者・patrol＝見回り）。書いた時刻をstop_reason_atに残す。消すときは4列とも
     NULLにする。updated_atは変えない（理由を書き置くことは作業を進めたことにならないため）。
+
+    見回り（patrol）は、作業者がまだ生きている理由を書いていれば上書きしない。seen_touch_at
+    （見回りが読んだときの作業ボードのlast_touch_at）を渡すと、その後に作業が触られていれば
+    書かない。どちらもCONFLICTを返す。
 
     Returns:
         {"activity_id", "stop_reason": {reason, holder, source, at} | None}
@@ -797,6 +841,10 @@ def set_stop_reason(activity_id: int, reason: str, holder: str | None = None, so
     parts, values = _stop_reason_assignments(reason, holder, source)
     conn = get_connection()
     try:
+        if source == "patrol":
+            conflict = _patrol_conflict(conn, activity_id, seen_touch_at)
+            if conflict:
+                return conflict
         cur = conn.execute(
             f"UPDATE activities SET {', '.join(parts)} WHERE id = ?",
             (*values, activity_id),
