@@ -163,18 +163,9 @@ def compute_delta(
             """,
             (*topic_ids, wm.get("decision_id", 0)),
         ).fetchall()
-        topic_titles = _topic_titles(conn, topic_ids)
-        new_decisions = [
-            {
-                "id": row["id"],
-                "title": row["title"] or row["decision"],
-                "topic_id": row["topic_id"],
-                "topic_title": topic_titles.get(row["topic_id"], ""),
-            }
-            for row in rows
-        ]
+        decision_rows = rows
 
-        rows = conn.execute(
+        log_rows = conn.execute(
             f"""
             SELECT l.id, l.title, l.content,
                    MIN(r.target_id) AS topic_id
@@ -188,6 +179,18 @@ def compute_delta(
             """,
             (*topic_ids, wm.get("log_id", 0)),
         ).fetchall()
+        topic_titles = _topic_titles(
+            conn, sorted({row["topic_id"] for row in (*decision_rows, *log_rows)})
+        )
+        new_decisions = [
+            {
+                "id": row["id"],
+                "title": row["title"] or row["decision"],
+                "topic_id": row["topic_id"],
+                "topic_title": topic_titles.get(row["topic_id"], ""),
+            }
+            for row in decision_rows
+        ]
         new_logs = [
             {
                 "id": row["id"],
@@ -195,7 +198,7 @@ def compute_delta(
                 "topic_id": row["topic_id"],
                 "topic_title": topic_titles.get(row["topic_id"], ""),
             }
-            for row in rows
+            for row in log_rows
         ]
 
     scope_sql, scope_params = material_scope_clause(topic_ids, activity_id)
