@@ -108,9 +108,14 @@ class ChatLlm:
         """LLMの機械に数秒でつながるかだけ確かめる。落ちている機械への接続はOSの既定で
         1分以上待つので、分類を始める前にここで見切る。"""
         parsed = urllib.parse.urlsplit(self.base_url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
-            with socket.create_connection((parsed.hostname or "", port), timeout=self.probe_timeout):
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError as e:
+            raise LlmUnreachable(f"LLMの宛先のポートが読めない: {self.base_url}") from e
+        if not parsed.hostname or parsed.scheme not in ("http", "https"):
+            raise LlmUnreachable(f"LLMの宛先は http(s)://機械:ポート の形で書く: {self.base_url}")
+        try:
+            with socket.create_connection((parsed.hostname, port), timeout=self.probe_timeout):
                 pass
         except OSError as e:
             raise LlmUnreachable(f"{parsed.hostname}:{port} に{self.probe_timeout:g}秒でつながらない ({type(e).__name__})") from e

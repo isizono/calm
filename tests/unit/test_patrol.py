@@ -255,6 +255,9 @@ def test_chat_llm_probe():
         server.close()
     with pytest.raises(patrol.LlmUnreachable):
         patrol.ChatLlm("http://127.0.0.1:9", probe_timeout=2).probe()
+    for bad in ("192.0.2.10:8080", "http://h:abc", "http://h:99999"):
+        with pytest.raises(patrol.LlmUnreachable):
+            patrol.ChatLlm(bad).probe()
 
 
 def test_cli_exit_codes_and_summary(capsys, monkeypatch):
