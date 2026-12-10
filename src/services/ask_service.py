@@ -964,11 +964,11 @@ def answer_ask_with_conn(
     ask_id: int,
     answer_body: str,
     session_id: str | None = None,
-    decided_by: str | None = "human",
+    decided_by: str | None = None,
 ) -> dict:
     """状態確認とUPDATEを1段クエリに畳んでopen→answeredに遷移する（TOCTOU回避）。
 
-    decided_by は誰が選んだか（"human" 既定 | "claude" | None=分からない）。回答がaskの
+    decided_by は誰が選んだか（"human" | "claude" | None=分からない、既定）。回答がaskの
     選択肢のどれかと完全に一致したら、それを chosen（選ばれた答え）に残す。推奨
     （recommended）と比べて、推奨が覆されたかを後から引けるようにするため。
 
@@ -1052,7 +1052,7 @@ def answer_ask_with_conn(
 
 
 def answer_ask(
-    ask_id: int, answer_body: str, session_id: str | None = None, decided_by: str = "human"
+    ask_id: int, answer_body: str, session_id: str | None = None, decided_by: str | None = None
 ) -> dict:
     conn = get_connection()
     try:

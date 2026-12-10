@@ -2810,7 +2810,9 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     answer_body = await _read_string_field(request, "answer_body")
     if isinstance(answer_body, JSONResponse):
         return answer_body
-    result = ask_service.answer_ask(ask_id, answer_body, session_id="dashboard")
+    result = ask_service.answer_ask(
+        ask_id, answer_body, session_id="dashboard", decided_by="human"
+    )
     return _ask_result_response(result, "http_answer_ask")
 
 
