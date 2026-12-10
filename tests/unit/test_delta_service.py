@@ -329,8 +329,10 @@ def test_compute_delta_labels_each_record_with_its_own_topic(temp_db, scope_topi
 
 def test_compute_delta_record_in_two_scope_topics_is_listed_once(temp_db, scope_topic, other_topic):
     """1件の記録がスコープ内の2つのtopicに属していても1行にまとまり、
-    代表のtopicはidの小さい方になることを確認する。
+    代表のtopicはidの小さい方になることを確認する（fixtureの作成順により
+    scope_topicの方がidが小さい）。
     """
+    assert scope_topic < other_topic
     conn = get_connection()
     try:
         wm = get_baseline(conn)
@@ -352,6 +354,5 @@ def test_compute_delta_record_in_two_scope_topics_is_listed_once(temp_db, scope_
 
     assert delta["new_decisions"] == [{
         "id": d["decision_id"], "title": "shared decision",
-        "topic_id": min(scope_topic, other_topic),
-        "topic_title": "Scope Topic" if scope_topic < other_topic else "Other Topic",
+        "topic_id": scope_topic, "topic_title": "Scope Topic",
     }]

@@ -984,3 +984,42 @@ async def test_falsification_broken_checkin_scope_breaks_real_tool_contract(scop
         _call_next_returning(ToolResult(structured_content=real_result)),
     )
     assert "caller-A" not in _watermarks  # scopeが読めないためbaselineが立たない
+
+
+def _injected_text(delta: dict) -> str:
+    result = ToolResult(structured_content={})
+    delta_middleware._inject(result, delta)
+    return result.content[-1].text
+
+
+def test_inject_adds_mixed_work_caution_only_when_decisions_or_logs_are_listed():
+    """決定かログが並ぶときだけ「同じトピックでも別の作業の記録が混ざる」案内を足し、
+    materialだけの通知では従来の1行のままにすることを確認する。
+    """
+    with_log = _injected_text({
+        "new_decisions": [],
+        "new_logs": [{"id": 1, "title": "ログ", "topic_id": 1, "topic_title": "話題A"}],
+        "new_materials": [],
+    })
+    assert "log: ログ〔トピック: 話題A〕" in with_log
+    assert "別の作業の記録が混ざる" in with_log
+
+    materials_only = _injected_text({
+        "new_decisions": [],
+        "new_logs": [],
+        "new_materials": [{"id": 1, "title": "資料"}],
+    })
+    assert "別の作業の記録が混ざる" not in materials_only
+    assert "ユーザーへの応答を返す前に、内容を確認してください。" in materials_only
+
+
+def test_inject_omits_topic_label_when_topic_title_is_empty():
+    """トピック名が取れないときは、内部idを出さずにラベルごと省くことを確認する。"""
+    text = _injected_text({
+        "new_decisions": [{"id": 1, "title": "決定", "topic_id": 42, "topic_title": ""}],
+        "new_logs": [],
+        "new_materials": [],
+    })
+    assert "decision: 決定（get_decisionsで取得可）" in text
+    assert "トピック" not in text.splitlines()[1]
+    assert "42" not in text
