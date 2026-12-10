@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 雛形。@CALM_ROOT@・@HOME@・@LLM_URL@ を置き換えてから使う（README.md参照） -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.calm.patrol</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@CALM_ROOT@/.venv/bin/python</string>
+    <string>@CALM_ROOT@/scripts/patrol.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CALM_PATROL_LLM_URL</key>
+    <string>@LLM_URL@</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>@HOME@/.cc-memory/logs/patrol.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.cc-memory/logs/patrol.log</string>
+</dict>
+</plist>

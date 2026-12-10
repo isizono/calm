@@ -738,6 +738,34 @@ def test_heartbeat_at_the_end_of_the_writing_turn_does_not_make_the_reason_stale
     assert (stop["kind"], stop["holder"], stop["reason"]) == ("stalled", "human", "人のレビュー待ち")
 
 
+def test_a_patrol_reason_goes_stale_on_any_touch_after_it(db):
+    aid = _act("見回りが理由を書いた後に触られた作業", status="in_progress")
+    _write_stop(aid, "人のレビュー待ち", "human", source="patrol", at="-2 days")
+    # 作業者の理由なら数えない、書いた5分後の触り
+    _sql(
+        "UPDATE activities SET updated_at = datetime('now', '-3 days'), "
+        "last_heartbeat_at = datetime('now', '-2 days', '+5 minutes') WHERE id = ?",
+        (aid,),
+    )
+
+    stop = _board()[aid]["stop"]
+
+    assert (stop["kind"], stop["reason_source"], stop["holder"]) == ("stalled", "derived", "claude")
+
+
+def test_a_patrol_reason_written_for_an_idle_child_is_not_used_once_it_is_unstarted(db):
+    orch = _act("[統合] まとめ", status="in_progress")
+    child = _act("振られた子")
+    _bind(orch, child, "patrol-onset", hours_ago=wb.UNSTARTED_AFTER_HOURS + 2)
+    _sql("UPDATE activities SET updated_at = datetime('now', '-3 days') WHERE id = ?", (child,))
+    # 結ばれて1時間後（まだ未着手だったころ）に見回りが書いた
+    _write_stop(child, "やるか人が決める番", "human", source="patrol", at=f"-{wb.UNSTARTED_AFTER_HOURS + 1} hours")
+
+    stop = _board()[child]["stop"]
+
+    assert (stop["kind"], stop["holder"], stop["reason_source"]) == ("unstarted", "claude", "derived")
+
+
 def test_written_holder_moves_the_work_between_holders_in_the_summary(db):
     parent = _act("[統合] まとめ役", status="in_progress")
     child = _act("止まった子", status="in_progress")

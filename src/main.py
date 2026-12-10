@@ -2959,6 +2959,34 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
     return _board_result_response(result, "http_set_activity_status")
 
 
+@mcp.custom_route("/api/activities/{activity_id}/stop-reason", methods=["POST"])
+async def http_set_stop_reason(request: Request) -> JSONResponse:
+    """手元の見回り（scripts/patrol.py）が、止まっている理由と誰の手かを書き置く。
+
+    書いた主体は見回り（patrol）に固定する。作業者が自分で書くときはMCPのupdate_activityを使う。
+    reasonが空文字なら書かれた理由を消す。activityのupdated_atは変えない。作業者の理由がまだ
+    生きている、またはseen_touch_at（読んだときのlast_touch_at）の後に作業が触られていれば409。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    reason = body.get("reason")
+    holder = body.get("holder")
+    seen = body.get("seen_touch_at")
+    if not isinstance(reason, str) or any(v is not None and not isinstance(v, str) for v in (holder, seen)):
+        return _validation_response("reason must be a string; holder and seen_touch_at strings or null")
+    result = activity_service.set_stop_reason(
+        activity_id, reason, holder or None, source="patrol", seen_touch_at=seen
+    )
+    return _board_result_response(result, "http_set_stop_reason")
+
+
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
 async def http_resolve_goal_condition(request: Request) -> JSONResponse:
     """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""

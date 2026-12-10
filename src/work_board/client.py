@@ -29,6 +29,16 @@ class WorkClient(AskClient):
             body["reason"] = reason
         return self._request("POST", f"/api/activities/{int(activity_id)}/status", body)
 
+    def set_stop_reason(
+        self, activity_id: int, reason: str, holder: str | None, seen_touch_at: str | None = None
+    ) -> dict:
+        """見回りとして止まっている理由を書く。reasonが空文字なら消す。seen_touch_atはボードで
+        読んだlast_touch_at（その後に作業が動いていればサーバーが409で断る）。"""
+        body = {"reason": reason, "holder": holder}
+        if seen_touch_at is not None:
+            body["seen_touch_at"] = seen_touch_at
+        return self._request("POST", f"/api/activities/{int(activity_id)}/stop-reason", body)
+
     def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
         return self._request(
             "POST", f"/api/goal-conditions/{int(condition_id)}/resolve", {"state": state, "note": note}

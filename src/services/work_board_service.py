@@ -51,8 +51,9 @@ stopには止まり方と並べて次を付ける:
 導いた止まり方がただ触られていないだけのもの（WRITABLE_KINDS: stalled・idle・unstarted・
 resting）のときだけ、理由と担い手を置き換える。ask・human・externalなど記録から理由が
 言えるものは導いた方が勝つ。書いた後にアクティビティが触られていれば古い理由として使わない
-（書いた同じターンの終わりにStop hookが打つheartbeatを数えないよう、書いてから
-HEARTBEAT_TIMEOUT_MINUTES以内の触りは書いた時と同じとみなす）。担い手の置き換えは
+（作業者の理由は、書いた同じターンの終わりにStop hookが打つheartbeatを数えないよう、書いてから
+HEARTBEAT_TIMEOUT_MINUTES以内の触りは書いた時と同じとみなす。見回りの理由は一度でも触られれば
+古く、今の止まり方が書いた後に始まったときも使わない）。担い手の置き換えは
 根っこをたどる前に行うので、この作業を根っこに持つ親の担い手にも効く。
 """
 from __future__ import annotations
@@ -95,6 +96,7 @@ STUCK_KINDS = frozenset(
 UNSTARTED_AFTER_HOURS = 6
 # 理由の出どころ（導いたもの。書かれた理由を使ったときは書いた主体 worker・patrol になる）
 REASON_SOURCE_DERIVED = "derived"
+REASON_SOURCE_PATROL = "patrol"
 # 書かれた理由で置き換えてよい止まり方（ただ触られていないだけで、記録から理由が言えないもの）
 WRITABLE_KINDS = frozenset({"stalled", "idle", "unstarted", "resting"})
 # 根っこをたどる種類
@@ -426,16 +428,34 @@ def _is_unstarted(a: dict, *, bound_at: str | None, last_log_at: str | None, now
     return True
 
 
-def _written_stop(a: dict) -> dict | None:
-    """書かれた止まっている理由。無い・欠けている・書いた後に触られて古いならNone。"""
+# 止まり方が始まるのは since からこの時間後（since はその起点の時刻）
+_ONSET_AFTER_HOURS = {"stalled": STALLED_AFTER_HOURS, "unstarted": UNSTARTED_AFTER_HOURS}
+
+
+def _written_stop(a: dict, stop: dict) -> dict | None:
+    """書かれた止まっている理由。無い・欠けている・書いた後に触られて古いならNone。
+
+    作業者の理由は、書いた同じターンの終わりのheartbeatを数えないよう、書いてから
+    HEARTBEAT_TIMEOUT_MINUTES以内の触りは数えない。見回りの理由は外から書いたものなので、
+    書いた後に一度でも触られれば古い。また、今の止まり方が書いた後に始まった（未着手が
+    振ったが未着手になった等）ときも、別の止まり方について書いたものとして使わない。
+    """
     if not a.get("stop_reason") or not a.get("stop_holder") or not a.get("stop_reason_source"):
         return None
     written = _parse_time(a.get("stop_reason_at"))
     if written is None:
         return None
+    patrol = a["stop_reason_source"] == REASON_SOURCE_PATROL
+    grace = 0 if patrol else HEARTBEAT_TIMEOUT_MINUTES * 60
     touched = _parse_time(a.get("last_touch_at"))
-    if touched is not None and (touched - written).total_seconds() > HEARTBEAT_TIMEOUT_MINUTES * 60:
+    if touched is not None and (touched - written).total_seconds() > grace:
         return None
+    if patrol:
+        start = _parse_time(stop.get("since"))
+        if start is not None:
+            onset = start.timestamp() + _ONSET_AFTER_HOURS.get(stop["kind"], 0) * 3600
+            if onset > written.timestamp():
+                return None
     return {"reason": a["stop_reason"], "holder": a["stop_holder"], "source": a["stop_reason_source"]}
 
 
@@ -561,7 +581,7 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
         stop[i]["reason_source"] = REASON_SOURCE_DERIVED
         # Claudeが手を出せるかは推測しない。書かれた理由があるときだけその担い手から決める
         stop[i]["can_claude_act"] = None
-        written = _written_stop(a) if stop[i]["kind"] in WRITABLE_KINDS else None
+        written = _written_stop(a, stop[i]) if stop[i]["kind"] in WRITABLE_KINDS else None
         if written is not None:
             stop[i]["reason"] = written["reason"]
             stop[i]["holder"] = written["holder"]
