@@ -101,6 +101,18 @@ def get_baseline(conn: sqlite3.Connection) -> dict:
     }
 
 
+def _topic_titles(conn: sqlite3.Connection, topic_ids: list[int]) -> dict[int, str]:
+    """topic_id → タイトルの辞書を返す（存在しないidは含まない）。"""
+    if not topic_ids:
+        return {}
+    placeholders = ",".join("?" * len(topic_ids))
+    rows = conn.execute(
+        f"SELECT id, title FROM discussion_topics WHERE id IN ({placeholders})",
+        topic_ids,
+    ).fetchall()
+    return {row["id"]: row["title"] or "" for row in rows}
+
+
 def compute_delta(
     conn: sqlite3.Connection,
     topic_ids: list[int],
@@ -122,8 +134,13 @@ def compute_delta(
         wm: watermark辞書。少なくとも decision_id/log_id/material_id を持つ
 
     Returns:
-        {"new_decisions": [{"id": int, "title": str}, ...],
-         "new_logs": [...], "new_materials": [...]}（空配列可）
+        {"new_decisions": [{"id": int, "title": str, "topic_id": int, "topic_title": str}, ...],
+         "new_logs": [...（decisionと同形）],
+         "new_materials": [{"id": int, "title": str}, ...]}（空配列可）
+        decision/logのtopic_id・topic_titleは、その記録が属するscope内のtopic。
+        スコープには複数のtopic（boardタグ付きtopicを含む）が入るため、通知を
+        受けた側がどの話題の記録かを見分けられるよう添える。万一scope内の複数topicに
+        属していても、1件の記録は1行にまとめる（id最小のtopicを代表として出す）。
     """
     new_decisions: list[dict] = []
     new_logs: list[dict] = []
@@ -134,34 +151,50 @@ def compute_delta(
 
         rows = conn.execute(
             f"""
-            SELECT DISTINCT d.id, d.title, d.decision
+            SELECT d.id, d.title, d.decision,
+                   MIN(r.target_id) AS topic_id
             FROM decisions d
             JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id
                             AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
                             AND r.target_id IN ({placeholders})
             WHERE d.retracted_at IS NULL AND d.id > ?
+            GROUP BY d.id
             ORDER BY d.id
             """,
             (*topic_ids, wm.get("decision_id", 0)),
         ).fetchall()
+        topic_titles = _topic_titles(conn, topic_ids)
         new_decisions = [
-            {"id": row["id"], "title": row["title"] or row["decision"]} for row in rows
+            {
+                "id": row["id"],
+                "title": row["title"] or row["decision"],
+                "topic_id": row["topic_id"],
+                "topic_title": topic_titles.get(row["topic_id"], ""),
+            }
+            for row in rows
         ]
 
         rows = conn.execute(
             f"""
-            SELECT DISTINCT l.id, l.title, l.content
+            SELECT l.id, l.title, l.content,
+                   MIN(r.target_id) AS topic_id
             FROM discussion_logs l
             JOIN relations r ON r.source_type = 'log' AND r.source_id = l.id
                             AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
                             AND r.target_id IN ({placeholders})
             WHERE l.retracted_at IS NULL AND l.id > ?
+            GROUP BY l.id
             ORDER BY l.id
             """,
             (*topic_ids, wm.get("log_id", 0)),
         ).fetchall()
         new_logs = [
-            {"id": row["id"], "title": row["title"] or (row["content"] or "")[:LOG_TITLE_SNIPPET_LEN]}
+            {
+                "id": row["id"],
+                "title": row["title"] or (row["content"] or "")[:LOG_TITLE_SNIPPET_LEN],
+                "topic_id": row["topic_id"],
+                "topic_title": topic_titles.get(row["topic_id"], ""),
+            }
             for row in rows
         ]
 
