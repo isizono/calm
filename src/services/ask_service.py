@@ -927,16 +927,20 @@ def get_asks(
 
 
 def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: str) -> None:
-    """起票した問いと同じ語を含む記録（答えになりそうなもの）があれば足す（in-place）。
+    """起票した問いと同じ語を含む記録（答えになりそうなもの）と、同じ語の問いに過去に出た
+    判断（past_judgments）があれば足す（in-place）。
 
     人に聞く前に記録で答えが分からないかを、askの経路では起票の応答で自動で確かめる。
     """
     from src.services import wait_evidence_service
 
-    records = wait_evidence_service.find_answers(conn, question)["records"]
-    if records:
-        result["answer_candidates"] = records
+    found = wait_evidence_service.find_answers(conn, question)
+    if found["records"]:
+        result["answer_candidates"] = found["records"]
         result["answer_candidates_hint"] = wait_evidence_service.ANSWER_HINT
+    for key in ("past_judgments", "past_judgments_summary", "past_judgments_hint"):
+        if key in found:
+            result[key] = found[key]
 
 
 def _attach_later_records(conn: sqlite3.Connection, result: dict) -> None:
