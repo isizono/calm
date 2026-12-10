@@ -317,7 +317,7 @@ def _detect_auto_ask_noise(conn: sqlite3.Connection, window: _Window, _: _Baseli
         SELECT k.id, k.question, k.status, k.first_seen_at
         FROM asks k
         JOIN ask_tags at ON at.ask_id = k.id AND at.tag_id = ?
-        WHERE k.first_seen_at >= ?
+        WHERE k.first_seen_at >= ? AND k.origin = 'inbox'
           AND NOT (k.status = 'withdrawn' AND k.withdraw_reason IN (?, ?))
         ORDER BY (k.status = 'withdrawn') DESC, k.first_seen_at DESC, k.id DESC
         """,

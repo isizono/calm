@@ -1290,16 +1290,18 @@ def record_decision_judgment_with_conn(
                 for field in fields:
                     if judgment.get(field) is not None and judgment[field] not in choices:
                         raise ValueError(f"ask.{field} must be one of the ask's choices: {choices}")
-            conn.execute(
+            # 取り下げた・見送ったaskは答えが出ていないので、判断を書かない
+            written = conn.execute(
                 """
                 UPDATE asks
                 SET decided_by = ?, chosen = COALESCE(?, chosen),
                     recommended = COALESCE(recommended, ?)
-                WHERE id = ?
+                WHERE id = ? AND status IN ('open', 'answered', 'promoted')
                 """,
                 (judgment["decided_by"], judgment.get("chosen"), judgment.get("recommended"), ask_id),
-            )
-            results.append({"ask_id": ask_id, "created": False})
+            ).rowcount
+            if written:
+                results.append({"ask_id": ask_id, "created": False})
         return results
 
     question = judgment.get("question")
