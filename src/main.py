@@ -1117,31 +1117,35 @@ def update_activity(
     closed_reason: str | None = None,
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
+    stop_reason: str | None = None,
+    stop_holder: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
-    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="ユーザーが完了を宣言")
+    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="完了")
 
-    snoozedのactivityをstatus指定なしで更新すると自動でstatus="pending"へ復活する（snoozedのまま更新はできない）。
-    紐づくgoalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でclosed_by="goal_judge"）。
+    snoozedをstatus指定なしで更新するとstatus="pending"へ復活する。
+    goalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でgoal_judge）。
 
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
         title: 新しいタイトル（35字以内）
-        description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
-            無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
+        description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
+            書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
-        closed_by: 閉じた意思の主体（"user"|"claude"|"external"、"auto"は不可）。status="completed"と同時のときだけ
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
-        move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
+        move_asks_to: このactivityを止めている未決着askの付け替え先（完了済み不可）
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
+        stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
+        stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
 
     Returns:
-        更新後のアクティビティ。completed済みへ再度completedとclosed_by/closed_reasonを渡しても1回目の値を
-        保持し、closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
-        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
-        止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
+        更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
+        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
+        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
+        付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
@@ -1149,6 +1153,7 @@ def update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
+        stop_reason=stop_reason, stop_holder=stop_holder,
     )
 
 

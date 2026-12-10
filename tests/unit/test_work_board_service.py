@@ -659,3 +659,102 @@ def test_idle_child_whose_condition_the_orch_dropped_goes_back_to_the_human(db):
 
     assert (board[dropped]["stop"]["kind"], board[dropped]["stop"]["holder"]) == ("idle", "human")
     assert (board[kept]["stop"]["kind"], board[kept]["stop"]["holder"]) == ("idle", "claude")
+
+
+def _write_stop(aid: int, reason: str, holder: str, source: str = "worker", at: str = "-1 hours") -> None:
+    _sql(
+        "UPDATE activities SET stop_reason = ?, stop_holder = ?, stop_reason_source = ?, "
+        "stop_reason_at = datetime('now', ?) WHERE id = ?",
+        (reason, holder, source, at, aid),
+    )
+
+
+def test_written_reason_replaces_a_stalled_works_reason_and_holder(db):
+    stalled = _act("止まった作業", status="in_progress")
+    _sql("UPDATE activities SET updated_at = datetime('now', '-2 days'), last_heartbeat_at = NULL WHERE id = ?", (stalled,))
+    _write_stop(stalled, "社内の承認待ちで手が出せない", "human", source="patrol")
+
+    stop = _board()[stalled]["stop"]
+
+    assert stop["kind"] == "stalled"
+    assert stop["reason"] == "社内の承認待ちで手が出せない"
+    assert stop["holder"] == "human"
+    assert stop["reason_source"] == "patrol"
+    assert stop["can_claude_act"] is False
+
+
+def test_written_reason_with_claude_as_holder_says_claude_can_act(db):
+    idle = _act("手を付けていない作業")
+    _sql("UPDATE activities SET updated_at = datetime('now', '-2 days') WHERE id = ?", (idle,))
+    _write_stop(idle, "手順は分かっている。順番が来ていないだけ", "claude")
+
+    stop = _board()[idle]["stop"]
+
+    assert (stop["kind"], stop["holder"], stop["reason_source"], stop["can_claude_act"]) == (
+        "idle", "claude", "worker", True,
+    )
+
+
+def test_written_reason_is_ignored_when_the_kind_is_specific(db):
+    aid = _act("人に聞いている作業", status="in_progress")
+    ask_service.add_ask("どっちの色にする？", blocks=[aid], tags=["domain:test"])
+    _write_stop(aid, "外部の返事待ち", "external", at="+0 seconds")
+
+    stop = _board()[aid]["stop"]
+
+    assert (stop["kind"], stop["holder"], stop["reason"]) == ("ask", "human", "どっちの色にする？")
+    assert stop["reason_source"] == "derived"
+    assert stop["can_claude_act"] is None
+
+
+def test_written_reason_goes_stale_once_the_work_is_touched_after_it(db):
+    aid = _act("再開した作業", status="in_progress")
+    _write_stop(aid, "ベンダーの返事待ち", "external", at="-3 days")
+    # 書いてから1日後に触られ、その後また止まった
+    _sql(
+        "UPDATE activities SET updated_at = datetime('now', '-2 days'), last_heartbeat_at = NULL WHERE id = ?",
+        (aid,),
+    )
+
+    stop = _board()[aid]["stop"]
+
+    assert stop["kind"] == "stalled"
+    assert (stop["holder"], stop["reason_source"], stop["can_claude_act"]) == ("claude", "derived", None)
+    assert stop["reason"] == "in_progressのまま触られていない"
+
+
+def test_heartbeat_at_the_end_of_the_writing_turn_does_not_make_the_reason_stale(db):
+    aid = _act("ターンの終わりに止まった作業", status="in_progress")
+    _write_stop(aid, "人のレビュー待ち", "human", at="-2 days")
+    # 書いた直後にStop hookがheartbeatを打った
+    _sql(
+        "UPDATE activities SET updated_at = datetime('now', '-3 days'), "
+        "last_heartbeat_at = datetime('now', '-2 days', '+5 minutes') WHERE id = ?",
+        (aid,),
+    )
+
+    stop = _board()[aid]["stop"]
+
+    assert (stop["kind"], stop["holder"], stop["reason"]) == ("stalled", "human", "人のレビュー待ち")
+
+
+def test_written_holder_moves_the_work_between_holders_in_the_summary(db):
+    parent = _act("[統合] まとめ役", status="in_progress")
+    child = _act("止まった子", status="in_progress")
+    _goal(parent, "orch", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}])
+    _sql("UPDATE activities SET updated_at = datetime('now', '-2 days'), last_heartbeat_at = NULL WHERE id = ?", (child,))
+    _sql("UPDATE activities SET last_heartbeat_at = NULL WHERE id = ?", (parent,))
+
+    before = wb.get_work_board_summary()
+    assert before["stuck_by_holder"] == {"claude": 2}
+
+    _write_stop(child, "鍵の発行を人に頼んでいる", "human")
+    after = wb.get_work_board_summary()
+
+    assert after["stuck_by_holder"] == {"human": 2}
+    by_id = {a["id"]: a for a in after["activities"]}
+    assert by_id[child]["stop"]["holder"] == "human"
+    # 子を根っこに持つ親の担い手も人になる
+    assert by_id[parent]["stop"]["kind"] == "children"
+    assert by_id[parent]["stop"]["holder"] == "human"
+    assert by_id[parent]["stop"]["reason_source"] == "derived"

@@ -523,3 +523,142 @@ class TestDescriptionTruncationGuard:
         current = "x" * ACTIVITY_DESC_MAX_LEN
         aid = self._make(current)
         assert "error" not in update_activity(aid, description=current + DESC_ELLIPSIS)
+
+
+# ========================================
+# 止まっている理由（stop_reason・stop_holder）
+# ========================================
+
+
+def _stop_columns(activity_id: int) -> dict:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT status, updated_at, stop_reason, stop_holder, stop_reason_source, stop_reason_at "
+            "FROM activities WHERE id = ?",
+            (activity_id,),
+        ).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def _set_old_updated_at(activity_id: int, status: str = "in_progress") -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE activities SET status = ?, updated_at = '2026-01-01 00:00:00' WHERE id = ?",
+            (status, activity_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestUpdateActivityStopReason:
+    def test_writing_only_the_reason_keeps_updated_at_and_records_the_worker(self, test_activity):
+        aid = test_activity["activity_id"]
+        _set_old_updated_at(aid)
+
+        result = update_activity(aid, stop_reason="  レビュー待ち\nで止めた ", stop_holder="human")
+
+        cols = _stop_columns(aid)
+        assert cols["updated_at"] == "2026-01-01 00:00:00"
+        assert cols["status"] == "in_progress"
+        assert (cols["stop_reason"], cols["stop_holder"], cols["stop_reason_source"]) == (
+            "レビュー待ち で止めた", "human", "worker",
+        )
+        assert cols["stop_reason_at"] is not None
+        assert result == {
+            "activity_id": aid,
+            "stop_reason": {
+                "reason": "レビュー待ち で止めた", "holder": "human", "source": "worker", "at": cols["stop_reason_at"],
+            },
+        }
+
+    def test_writing_only_the_reason_does_not_wake_a_snoozed_activity(self, test_activity):
+        aid = test_activity["activity_id"]
+        _set_old_updated_at(aid, status="snoozed")
+
+        update_activity(aid, stop_reason="来週まで寝かせる", stop_holder="claude")
+
+        assert _stop_columns(aid)["status"] == "snoozed"
+
+    def test_empty_reason_clears_all_four_columns(self, test_activity):
+        aid = test_activity["activity_id"]
+        update_activity(aid, stop_reason="外部の返事待ち", stop_holder="external")
+
+        result = update_activity(aid, stop_reason="")
+
+        cols = _stop_columns(aid)
+        assert (cols["stop_reason"], cols["stop_holder"], cols["stop_reason_source"], cols["stop_reason_at"]) == (
+            None, None, None, None,
+        )
+        assert result["stop_reason"] is None
+
+    def test_reason_written_with_other_fields_shares_their_update(self, test_activity):
+        aid = test_activity["activity_id"]
+
+        result = update_activity(aid, status="in_progress", stop_reason="鍵待ち", stop_holder="human")
+
+        cols = _stop_columns(aid)
+        assert cols["status"] == "in_progress"
+        assert cols["stop_reason"] == "鍵待ち"
+        assert cols["stop_reason_at"] == cols["updated_at"]
+        assert result["stop_reason"]["holder"] == "human"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"stop_reason": "理由", "stop_holder": None},
+            {"stop_reason": "理由", "stop_holder": "none"},
+            {"stop_holder": "human"},
+            {"stop_reason": "長" * 201, "stop_holder": "human"},
+            {"stop_reason": "  ", "stop_holder": "human"},
+        ],
+    )
+    def test_bad_stop_arguments_are_rejected_without_writing(self, test_activity, kwargs):
+        aid = test_activity["activity_id"]
+
+        result = update_activity(aid, **kwargs)
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert _stop_columns(aid)["stop_reason"] is None
+
+    def test_missing_activity_is_not_found(self, temp_db):
+        result = update_activity(999999, stop_reason="理由", stop_holder="human")
+
+        assert result["error"]["code"] == "NOT_FOUND"
+
+    def test_patrol_writes_through_the_service_with_its_own_source(self, test_activity):
+        from src.services.activity_service import set_stop_reason
+
+        aid = test_activity["activity_id"]
+        assert set_stop_reason(aid, "持ち主不在", "human", source="patrol")["stop_reason"]["source"] == "patrol"
+        assert set_stop_reason(aid, "持ち主不在", "human", source="robot")["error"]["code"] == "VALIDATION_ERROR"
+        assert _stop_columns(aid)["stop_reason_source"] == "patrol"
+
+    def test_mcp_tool_passes_the_reason_through_as_the_worker(self, test_activity):
+        from src.main import update_activity as tool_update_activity
+
+        aid = test_activity["activity_id"]
+        result = tool_update_activity(aid, stop_reason="CIの復旧待ち", stop_holder="external")
+
+        assert result["stop_reason"]["reason"] == "CIの復旧待ち"
+        cols = _stop_columns(aid)
+        assert (cols["stop_holder"], cols["stop_reason_source"]) == ("external", "worker")
+
+    def test_length_limit_counts_the_reason_after_folding_it_into_one_line(self, test_activity):
+        aid = test_activity["activity_id"]
+        reason = "A" + "\n" * 150 + "B" * 60
+
+        result = update_activity(aid, stop_reason=reason, stop_holder="claude")
+
+        assert result["stop_reason"]["reason"] == "A " + "B" * 60
+
+    def test_service_rejects_a_missing_reason_instead_of_crashing(self, test_activity):
+        from src.services.activity_service import set_stop_reason
+
+        result = set_stop_reason(test_activity["activity_id"], None, source="patrol")  # type: ignore[arg-type]
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"

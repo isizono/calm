@@ -87,7 +87,7 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 
 | メソッド | パス | 中身 |
 | --- | --- | --- |
-| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、今は常に`derived`）・Claudeが手を出せるか（`can_claude_act`、今は常に`null`）も付く |
+| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、導いたなら`derived`、作業者や見回りが書いた理由を使ったなら`worker`・`patrol`）・Claudeが手を出せるか（`can_claude_act`、書かれた理由を使ったときだけ`true`/`false`、それ以外は`null`）も付く。書かれた理由は、ただ触られていないだけの止まり方（止まってる・未着手・振ったが未着手・寝かせ）のときだけ理由と持ち主を置き換え、書いた後に触られていれば使わない |
 | GET | `/api/activities/{activity_id}/progress` | 記録（新しい順12件と本文の頭）・決めたこと・資材・セッション・拾ったPRとブランチ |
 | POST | `/api/activities/{activity_id}/status` | `{"status": "completed|snoozed|shelved|pending|in_progress", "reason": ...}`。reasonは完了のときだけ受け付ける |
 | POST | `/api/goal-conditions/{condition_id}/resolve` | `{"state": "satisfied|waived", "note": ...}`。開いたgoalの、開いている人・外部の条件で、作業・記録・open askに結んでいないものだけ。それ以外は409 |
