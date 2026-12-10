@@ -511,8 +511,9 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
+- 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 

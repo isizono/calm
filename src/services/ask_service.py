@@ -36,12 +36,18 @@ CONTEXT_MAX_LEN = 8000
 ANSWER_BODY_MAX_LEN = 8000
 CHOICE_MAX_LEN = 100
 CHOICES_MAX_COUNT = 3
+# 推奨（recommended）と選ばれた答え（chosen）の長さ。選択肢が無いときは自由文で書くので、
+# 選択肢1件より長く、問いと同じ上限にする
+JUDGMENT_TEXT_MAX_LEN = 500
+# 誰が選んだか（decided_by）。human=人が選んだ、claude=人に委ねられてClaudeが選んだ
+VALID_DECIDED_BY = ("human", "claude")
 
 # fingerprint単位でのwithdraw直後の再post拒否ウィンドウ（誤操作保護、session条件なし）。
 WITHDRAW_COOLDOWN_MINUTES = 5
 
 VALID_STATUSES = {"open", "answered", "promoted", "dismissed", "withdrawn"}
 VALID_KINDS = {"ask", "meta"}
+VALID_ORIGINS = {"inbox", "inline"}
 # get_asksの並べ方。recent=最後に積まれた順（既定）、importance=人に見せる順
 VALID_ORDERS = {"recent", "importance"}
 # importanceの並び。人に一度に見せる件数を絞るとき、先頭に来るものから見せる。
@@ -284,6 +290,46 @@ def _close_note(prefix: str, detail: str | None = None) -> str:
     return f"{prefix}（{detail[:200]}）" if detail else prefix
 
 
+def _normalize_choices(choices: object) -> list[str] | dict:
+    """選択肢を前後の空白を落として検証する（1〜CHOICES_MAX_COUNT件、各CHOICE_MAX_LEN字以内）。"""
+    if not isinstance(choices, list) or not (1 <= len(choices) <= CHOICES_MAX_COUNT):
+        return _validation_error(f"choices must contain between 1 and {CHOICES_MAX_COUNT} items")
+    stripped_choices = []
+    for choice in choices:
+        if choice is not None and not isinstance(choice, str):
+            return _validation_error("choices must be strings")
+        choice = (choice or "").strip()
+        if not choice:
+            return _validation_error("choices must not contain empty strings")
+        if len(choice) > CHOICE_MAX_LEN:
+            return _validation_error(f"each choice must not exceed {CHOICE_MAX_LEN} characters")
+        stripped_choices.append(choice)
+    return stripped_choices
+
+
+def _normalize_judgment_text(
+    value: object, field: str, choices: list[str] | None
+) -> str | None | dict:
+    """推奨（recommended）・選ばれた答え（chosen）を検証する。
+
+    空・空白だけはNone（未指定）に寄せる。選択肢があるときはそのどれかと一致しなければならない
+    （推奨と選ばれた答えを比べて「推奨を覆したか」を出すので、言い換えを許すと比べられない）。
+    選択肢が無いときは自由文（JUDGMENT_TEXT_MAX_LEN字以内）。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return _validation_error(f"{field} must be a string")
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > JUDGMENT_TEXT_MAX_LEN:
+        return _validation_error(f"{field} must not exceed {JUDGMENT_TEXT_MAX_LEN} characters")
+    if choices is not None and value not in choices:
+        return _validation_error(f"{field} must be one of choices: {choices}")
+    return value
+
+
 def add_ask_with_conn(
     conn: sqlite3.Connection,
     question: str,
@@ -295,6 +341,7 @@ def add_ask_with_conn(
     session_id: str | None = None,
     notify: bool = True,
     condition_ids: list[int] | None = None,
+    recommended: str | None = None,
 ) -> dict:
     """検証 + upsert + ask_blocks/ask_requestersのUNION追記をconn上で行う。
 
@@ -312,7 +359,8 @@ def add_ask_with_conn(
     よいという方針を採用した）。choicesもdedup時は今回渡された値を無視し、初回投入時の
     値を保持する（kindと同じ考え方に揃える）。notifyも同様にdedup時は無視し、初回投入時の
     notify_wantedを保持する（unsubscribe_ask済みのaskが再postで通知希望に戻ってしまう
-    ことを防ぐ）。tagsの扱いは呼び出し元（add_ask）がask_tagsの実在で判定する
+    ことを防ぐ）。recommended（問いを立てた側の推奨。choicesがあればそのどれか）も
+    dedup時は初回値を保持する。tagsの扱いは呼び出し元（add_ask）がask_tagsの実在で判定する
     （本関数の責務外、add_askのdocstring参照）。
 
     ask の行を書いた後、同じトランザクションで答え待ちを goal の人の条件に結ぶ
@@ -343,21 +391,14 @@ def add_ask_with_conn(
         return _validation_error("blocks must not be empty")
 
     if choices is not None:
-        if not (1 <= len(choices) <= CHOICES_MAX_COUNT):
-            return _validation_error(
-                f"choices must contain between 1 and {CHOICES_MAX_COUNT} items"
-            )
-        stripped_choices = []
-        for choice in choices:
-            choice = (choice or "").strip()
-            if not choice:
-                return _validation_error("choices must not contain empty strings")
-            if len(choice) > CHOICE_MAX_LEN:
-                return _validation_error(
-                    f"each choice must not exceed {CHOICE_MAX_LEN} characters"
-                )
-            stripped_choices.append(choice)
-        choices = stripped_choices
+        normalized_choices = _normalize_choices(choices)
+        if isinstance(normalized_choices, dict):
+            return normalized_choices
+        choices = normalized_choices
+    recommended_or_error = _normalize_judgment_text(recommended, "recommended", choices)
+    if isinstance(recommended_or_error, dict):
+        return recommended_or_error
+    recommended = recommended_or_error
 
     parsed_tags = validate_and_parse_tags(tags, required=True)
     if isinstance(parsed_tags, dict):
@@ -405,9 +446,9 @@ def add_ask_with_conn(
         """
         INSERT INTO asks (
             question, context, fingerprint, kind, choices,
-            first_seen_session_id, last_seen_session_id, notify_wanted
+            first_seen_session_id, last_seen_session_id, notify_wanted, recommended
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(fingerprint) WHERE status = 'open'
         DO UPDATE SET
             occurrence_count = asks.occurrence_count + 1,
@@ -418,7 +459,7 @@ def add_ask_with_conn(
         """,
         (
             question, context, fingerprint, kind, choices_json,
-            session_id, session_id, 1 if notify else 0,
+            session_id, session_id, 1 if notify else 0, recommended,
         ),
     )
     ask_id, occurrence_count, stored_kind = cursor.fetchone()
@@ -459,6 +500,7 @@ def add_ask(
     session_id: str | None = None,
     notify: bool = True,
     condition_ids: list[int] | None = None,
+    recommended: str | None = None,
 ) -> dict:
     """MCPツール本体。add_ask_with_connで書き込みcommit後、タグ解決・紐付け、
     embedding生成と近傍検索（similar_precedents/similar_asks）を行う。
@@ -511,6 +553,7 @@ def add_ask(
             session_id=session_id,
             notify=notify,
             condition_ids=condition_ids,
+            recommended=recommended,
         )
         if "error" in result:
             conn.rollback()
@@ -587,6 +630,17 @@ def _bound_conditions_batch(conn: sqlite3.Connection, ask_ids: list[int]) -> dic
     return result
 
 
+def overrode_recommendation(choices: object, recommended: str | None, chosen: str | None) -> bool | None:
+    """推奨が覆されたか。選択肢があり、推奨と選ばれた答えの両方があるときだけ真偽、それ以外はNone。
+
+    選択肢があれば推奨も答えも選択肢のどれかと完全に一致するので、文字列の比較で足りる。
+    選択肢の無い問いでは両方が自由文で、言い回しの違いを覆したと数えてしまうため比べない。
+    """
+    if not choices or recommended is None or chosen is None:
+        return None
+    return recommended != chosen
+
+
 def _build_ask_item(
     conn: sqlite3.Connection, ask: dict, tags: list[str], conditions: list[dict] | None = None
 ) -> dict:
@@ -627,6 +681,12 @@ def _build_ask_item(
 
     ask["goal_conditions"] = conditions if conditions is not None else []
 
+    # 選択肢があり、推奨と選ばれた答えの両方があるときだけ、推奨が覆されたかを出す（それ以外は
+    # None）。選択肢の無い問いの推奨・答えは自由文で、句読点ひとつの違いでも「覆した」になるため比べない
+    ask["overrode_recommendation"] = overrode_recommendation(
+        ask.get("choices"), ask.get("recommended"), ask.get("chosen")
+    )
+
     strip_entity_id_inplace(ask, id_key="promoted_decision_id")
     strip_entity_id_inplace(ask)
     return ask
@@ -637,11 +697,20 @@ def _compute_ask_stats(conn: sqlite3.Connection) -> dict:
     for row in conn.execute("SELECT status, COUNT(*) AS c FROM asks GROUP BY status").fetchall():
         by_status[row["status"]] = row["c"]
 
+    # inbox=受け箱に積んだ問い、inline=その場で決めてadd_decisionsに書いた判断
+    by_origin: dict[str, int] = {}
+    for row in conn.execute("SELECT origin, COUNT(*) AS c FROM asks GROUP BY origin").fetchall():
+        by_origin[row["origin"]] = row["c"]
+
     last_period_row = conn.execute(
         f"SELECT COUNT(*) FROM asks WHERE first_seen_at >= datetime('now', '-{_STATS_RECENT_DAYS} days')"
     ).fetchone()
 
-    return {"by_status": by_status, f"last_{_STATS_RECENT_DAYS}d": last_period_row[0]}
+    return {
+        "by_status": by_status,
+        "by_origin": by_origin,
+        f"last_{_STATS_RECENT_DAYS}d": last_period_row[0],
+    }
 
 
 def get_asks_with_conn(
@@ -657,6 +726,7 @@ def get_asks_with_conn(
     include_stats: bool = False,
     unbound_only: bool = False,
     order: str = "recent",
+    origin: str | None = None,
 ) -> dict:
     """askを一覧・集計する（conn共有版）。呼び出し元のconnをそのまま使い、
     自前でget_connection()を呼ばない・commit/closeもしない（read-onlyのため
@@ -686,6 +756,8 @@ def get_asks_with_conn(
         order: 並べ方。"recent"（既定）は最後に積まれた順。"importance"は人に見せる順で、
             動いている作業を止めている通常のaskを先頭に、同じ問いが積まれた回数の多い順、
             最後に積まれた順で並べる
+        origin: "inbox"（受け箱に積んだ問い）|"inline"（その場で決めて決定と一緒に残した判断）で絞る。
+            Noneで両方。人の受け箱の一覧（ask board）が、その場で決めた判断を並べないために使う
 
     Returns:
         {"asks": [...], "total_count": int, "stats": {...}(include_stats時)}
@@ -711,6 +783,10 @@ def get_asks_with_conn(
         return _validation_error(f"Invalid kind: {kind!r}. Must be one of {sorted(VALID_KINDS)} or null")
     if order not in VALID_ORDERS:
         return _validation_error(f"Invalid order: {order!r}. Must be one of {sorted(VALID_ORDERS)}")
+    if isinstance(origin, str) and origin.lower() == "null":
+        origin = None
+    if origin is not None and origin not in VALID_ORIGINS:
+        return _validation_error(f"Invalid origin: {origin!r}. Must be one of {sorted(VALID_ORIGINS)} or null")
 
     parsed_tags: list[tuple[str, str]] | None = None
     if tags is not None:
@@ -763,6 +839,9 @@ def get_asks_with_conn(
         if kind is not None:
             where_parts.append("a.kind = ?")
             params.append(kind)
+        if origin is not None:
+            where_parts.append("a.origin = ?")
+            params.append(origin)
         if ids:
             ids_placeholders = ",".join("?" * len(ids))
             where_parts.append(f"a.id IN ({ids_placeholders})")
@@ -820,6 +899,7 @@ def get_asks(
     include_stats: bool = False,
     unbound_only: bool = False,
     order: str = "recent",
+    origin: str | None = None,
 ) -> dict:
     """askを一覧・集計する（get_asks_with_connのdocstring参照）。自前でconnを
     開いて閉じるだけの薄いラッパー。"""
@@ -838,6 +918,7 @@ def get_asks(
             include_stats=include_stats,
             unbound_only=unbound_only,
             order=order,
+            origin=origin,
         )
         _attach_later_records(conn, result)
         return result
@@ -883,8 +964,13 @@ def answer_ask_with_conn(
     ask_id: int,
     answer_body: str,
     session_id: str | None = None,
+    decided_by: str | None = None,
 ) -> dict:
     """状態確認とUPDATEを1段クエリに畳んでopen→answeredに遷移する（TOCTOU回避）。
+
+    decided_by は誰が選んだか（"human" | "claude" | None=分からない、既定）。回答がaskの
+    選択肢のどれかと完全に一致したら、それを chosen（選ばれた答え）に残す。推奨
+    （recommended）と比べて、推奨が覆されたかを後から引けるようにするため。
 
     open askを一覧して1件ずつ回答する定型作業は`ask-answer` skillを経由すること。
 
@@ -912,6 +998,8 @@ def answer_ask_with_conn(
         return _validation_error("answer_body must not be empty")
     if len(answer_body) > ANSWER_BODY_MAX_LEN:
         return _validation_error(f"answer_body must not exceed {ANSWER_BODY_MAX_LEN} characters")
+    if decided_by is not None and decided_by not in VALID_DECIDED_BY:
+        return _validation_error(f"decided_by must be one of {list(VALID_DECIDED_BY)}")
 
     conn.execute("SAVEPOINT answer_ask")
     try:
@@ -919,11 +1007,16 @@ def answer_ask_with_conn(
             """
             UPDATE asks
             SET status = 'answered', answer_body = ?, answered_at = CURRENT_TIMESTAMP,
-                answered_session_id = ?, last_seen_at = CURRENT_TIMESTAMP
+                answered_session_id = ?, last_seen_at = CURRENT_TIMESTAMP,
+                decided_by = ?,
+                chosen = CASE
+                    WHEN asks.choices IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM json_each(asks.choices) WHERE value = ?)
+                    THEN ? ELSE asks.chosen END
             WHERE id = ? AND status = 'open'
             RETURNING notify_wanted
             """,
-            (answer_body, session_id, ask_id),
+            (answer_body, session_id, decided_by, answer_body, answer_body, ask_id),
         )
         row = cursor.fetchone()
         if row is None:
@@ -958,10 +1051,14 @@ def answer_ask_with_conn(
     }
 
 
-def answer_ask(ask_id: int, answer_body: str, session_id: str | None = None) -> dict:
+def answer_ask(
+    ask_id: int, answer_body: str, session_id: str | None = None, decided_by: str | None = None
+) -> dict:
     conn = get_connection()
     try:
-        result = answer_ask_with_conn(conn, ask_id, answer_body, session_id=session_id)
+        result = answer_ask_with_conn(
+            conn, ask_id, answer_body, session_id=session_id, decided_by=decided_by
+        )
         if "error" in result:
             conn.rollback()
             return result
@@ -1012,7 +1109,10 @@ def settle_by_record_with_conn(
     answered = False
     notify_wanted = False
     if row["status"] == "open":
-        result = answer_ask_with_conn(conn, ask_id, f"答えは{label}「{title}」に記録した", session_id=session_id)
+        # 誰が選んだかはこの経路では分からない（add_decisionsのitemにaskを書けば後で埋まる）
+        result = answer_ask_with_conn(
+            conn, ask_id, f"答えは{label}「{title}」に記録した", session_id=session_id, decided_by=None
+        )
         if "error" in result:
             return result
         answered = True
@@ -1047,6 +1147,240 @@ def settle_by_record_with_conn(
         rebind=(record_type, record_id),
     )
     return {"answered": answered, "_notify_wanted": notify_wanted}
+
+
+# ========================================
+# add_decisions の item に書いた判断（ask）
+# ========================================
+
+_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by"})
+
+
+def parse_decision_judgment(value: object) -> dict | None:
+    """add_decisions の item の ask（その決定で答えた判断）を検証して正規化する。
+
+    受け付けるキー: decided_by（必須、"human"|"claude"）、question、context、choices、
+    recommended、chosen。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
+    （呼び出し側が item ごと巻き戻す）。question が要るかどうかは、resolves が ask に結んだ
+    条件を閉じるかで決まるので、record_decision_judgment_with_conn で確かめる。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("ask must be an object")
+    unknown = sorted(set(value) - _JUDGMENT_KEYS)
+    if unknown:
+        raise ValueError(f"ask does not take: {', '.join(unknown)}")
+    decided_by = value.get("decided_by")
+    if decided_by not in VALID_DECIDED_BY:
+        raise ValueError(f"ask.decided_by is required and must be one of {list(VALID_DECIDED_BY)}")
+
+    question = value.get("question")
+    if question is not None:
+        if not isinstance(question, str):
+            raise ValueError("ask.question must be a string")
+        question = question.strip() or None
+        if question is not None and len(question) > QUESTION_MAX_LEN:
+            raise ValueError(f"ask.question must not exceed {QUESTION_MAX_LEN} characters")
+    context = value.get("context")
+    if context is not None:
+        if not isinstance(context, str):
+            raise ValueError("ask.context must be a string")
+        if len(context) > CONTEXT_MAX_LEN:
+            raise ValueError(f"ask.context must not exceed {CONTEXT_MAX_LEN} characters")
+        context = context.strip() or None
+
+    choices = value.get("choices")
+    if choices is not None:
+        normalized = _normalize_choices(choices)
+        if isinstance(normalized, dict):
+            raise ValueError(f"ask.{normalized['error']['message']}")
+        choices = normalized
+    judged: dict = {
+        "decided_by": decided_by, "question": question, "context": context, "choices": choices,
+    }
+    for field in ("recommended", "chosen"):
+        text = _normalize_judgment_text(value.get(field), field, choices)
+        if isinstance(text, dict):
+            raise ValueError(f"ask.{text['error']['message']}")
+        judged[field] = text
+    return judged
+
+
+def bound_ask_ids_with_conn(conn: sqlite3.Connection, condition_ids: list[int]) -> list[int]:
+    """渡した goal の条件が答えを待っていた ask の id（重複なし、条件の順）。
+
+    resolves が条件の束縛を記録へ張り替える前に読む（張り替えたあとは ask を辿れない）。open で
+    ask に結ばれた条件に加え、同じ ask の別の条件を resolves で閉じたときに一緒に閉じた条件
+    （resolve_conditions_with_conn が already_resolved で返すもの）も辿る。その条件の束縛は
+    先に答えを書いた decision に向いているので、その decision に振り分けた受け箱の ask を引く。
+    """
+    if not condition_ids:
+        return []
+    placeholders = ",".join("?" * len(condition_ids))
+    rows = conn.execute(
+        f"""
+        SELECT id, state, bound_type, bound_id, note FROM goal_conditions
+        WHERE id IN ({placeholders})
+        """,
+        condition_ids,
+    ).fetchall()
+    order = {cid: i for i, cid in enumerate(condition_ids)}
+    ask_ids: list[int] = []
+    for row in sorted(rows, key=lambda r: order[r["id"]]):
+        if row["state"] == "open" and row["bound_type"] == "ask":
+            ask_ids.append(row["bound_id"])
+        elif (
+            row["state"] == "satisfied"
+            and row["bound_type"] == "decision"
+            and (row["note"] or "").split("\n", 1)[0].startswith(SETTLED_BY_RESOLVES_NOTE)
+        ):
+            ask_ids.extend(
+                r["id"] for r in conn.execute(
+                    """
+                    SELECT id FROM asks
+                    WHERE promoted_decision_id = ? AND status = 'promoted' AND origin = 'inbox'
+                    ORDER BY id
+                    """,
+                    (row["bound_id"],),
+                ).fetchall()
+            )
+    return list(dict.fromkeys(ask_ids))
+
+
+def record_decision_judgment_with_conn(
+    conn: sqlite3.Connection,
+    judgment: dict,
+    decision_id: int,
+    bound_ask_ids: list[int],
+    session_id: str | None = None,
+) -> list[dict]:
+    """決定で答えた判断を ask の行に残す（add_decisions の item の SAVEPOINT の中で呼ぶ）。
+
+    resolves が ask に結んだ条件を閉じた（bound_ask_ids がある）ときは、その ask に
+    decided_by・chosen を書き、recommended はまだ無いときだけ埋める（問いを立てた側の推奨を
+    上書きしない）。問い・背景・選択肢はもう ask にあるので、渡すと ValueError。
+
+    結んだ ask が無いときは、その場で聞いて決めた判断として、振り分け済み（promoted、
+    promoted_decision_id にこの決定）の ask を1件作る（origin='inline'）。question 必須。
+    回答本文は chosen、無ければ決定の題（無ければ本文の先頭）。タグは決定の有効タグ
+    （topic の継承込み）を写す。通知は要らないので notify_wanted=0。問いの embedding は
+    commit 後に呼び出し側が insert_ask_embedding_with_conn で足す。
+
+    Returns: [{"ask_id": int, "created": bool}, ...]
+    """
+    if bound_ask_ids:
+        given = [f for f in ("question", "context", "choices") if judgment.get(f) is not None]
+        if given:
+            raise ValueError(
+                f"ask: {', '.join(given)} cannot be given when resolves closes a condition bound to "
+                "an ask (that ask already has them); give only decided_by/recommended/chosen"
+            )
+        results = []
+        for ask_id in bound_ask_ids:
+            row = conn.execute("SELECT choices, recommended FROM asks WHERE id = ?", (ask_id,)).fetchone()
+            choices = json.loads(row["choices"]) if row and row["choices"] else None
+            if choices is not None:
+                # 推奨はaskにまだ無いときだけ書くので、書かない推奨は確かめない
+                fields = ["chosen"] if row["recommended"] is not None else ["recommended", "chosen"]
+                for field in fields:
+                    if judgment.get(field) is not None and judgment[field] not in choices:
+                        raise ValueError(f"ask.{field} must be one of the ask's choices: {choices}")
+            # 取り下げた・見送ったaskは答えが出ていないので、判断を書かない
+            written = conn.execute(
+                """
+                UPDATE asks
+                SET decided_by = ?, chosen = COALESCE(?, chosen),
+                    recommended = COALESCE(recommended, ?)
+                WHERE id = ? AND status IN ('open', 'answered', 'promoted')
+                """,
+                (judgment["decided_by"], judgment.get("chosen"), judgment.get("recommended"), ask_id),
+            ).rowcount
+            if written:
+                results.append({"ask_id": ask_id, "created": False})
+        return results
+
+    question = judgment.get("question")
+    if not question:
+        raise ValueError(
+            "ask.question is required unless resolves closes a condition bound to an ask"
+        )
+    fingerprint = compute_fingerprint16(normalize_text(question))
+    # 同じ問いが受け箱で答えを待っている（open か、回答済みで振り分け前）なら、別の行を作らず
+    # その ask の条件を resolves で閉じさせる。作ると同じ判断が2行に割れ、受け箱の ask は残り続ける
+    pending = conn.execute(
+        """
+        SELECT 1 FROM asks
+        WHERE fingerprint = ? AND (status = 'open' OR (status = 'answered' AND triage IS NULL))
+        LIMIT 1
+        """,
+        (fingerprint,),
+    ).fetchone()
+    if pending:
+        raise ValueError(
+            "ask: the same question is waiting in the inbox (open or answered, not triaged); "
+            "pass its goal_conditions ids (get_asks) in resolves instead of ask.question"
+        )
+    row = conn.execute(
+        "SELECT COALESCE(title, decision) AS t FROM decisions WHERE id = ?", (decision_id,)
+    ).fetchone()
+    decision_title = " ".join(((row["t"] if row else "") or "").split())
+    answer_body = judgment.get("chosen") or decision_title[:ANSWER_BODY_MAX_LEN]
+    choices = judgment.get("choices")
+    cursor = conn.execute(
+        """
+        INSERT INTO asks (
+            question, context, fingerprint, kind, choices, status,
+            answer_body, answered_at, answered_session_id,
+            triage, triaged_at, triaged_session_id, triage_reason, promoted_decision_id,
+            first_seen_session_id, last_seen_session_id, notify_wanted,
+            origin, recommended, chosen, decided_by
+        )
+        VALUES (?, ?, ?, 'ask', ?, 'promoted',
+                ?, CURRENT_TIMESTAMP, ?,
+                'promote', CURRENT_TIMESTAMP, ?, ?, ?,
+                ?, ?, 0,
+                'inline', ?, ?, ?)
+        RETURNING id
+        """,
+        (
+            question, judgment.get("context"), fingerprint,
+            json.dumps(choices, ensure_ascii=False) if choices is not None else None,
+            answer_body, session_id,
+            session_id, f"その場で決めて決定「{decision_title[:60]}」に記録した", decision_id,
+            session_id, session_id,
+            judgment.get("recommended"), judgment.get("chosen"), judgment["decided_by"],
+        ),
+    )
+    ask_id = cursor.fetchone()[0]
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO ask_tags (ask_id, tag_id)
+        SELECT ?, tt.tag_id FROM relations r
+        JOIN topic_tags tt ON tt.topic_id = r.target_id
+        WHERE r.source_type = 'decision' AND r.source_id = ?
+          AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
+        UNION
+        SELECT ?, tag_id FROM decision_tags WHERE decision_id = ?
+        """,
+        (ask_id, decision_id, ask_id, decision_id),
+    )
+    return [{"ask_id": ask_id, "created": True}]
+
+
+def add_judgment_embeddings(conn: sqlite3.Connection, ask_ids: list[int]) -> None:
+    """その場で決めた判断の ask に問いの embedding を足す（commit 後に呼ぶ。失敗しても止めない）。"""
+    if not ask_ids:
+        return
+    placeholders = ",".join("?" * len(ask_ids))
+    rows = conn.execute(
+        f"SELECT id, question FROM asks WHERE id IN ({placeholders})", ask_ids
+    ).fetchall()
+    for row in rows:
+        embedding = encode_document(row["question"])
+        if embedding is not None:
+            insert_ask_embedding_with_conn(conn, row["id"], embedding)
+    conn.commit()
 
 
 # ========================================

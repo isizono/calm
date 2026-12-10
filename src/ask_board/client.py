@@ -100,7 +100,8 @@ class AskClient:
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
         elif view == VIEW_RECENT:
-            params = {"status": "null", "limit": 50}
+            # その場で決めて決定と一緒に残した判断（origin=inline）は受け箱の問いではないので並べない
+            params = {"status": "null", "origin": "inbox", "limit": 50}
         else:
             raise ValueError(f"unknown view: {view}")
         result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))
