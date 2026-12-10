@@ -1,0 +1,89 @@
+"""見回りの1段目を1回動かすCLI（定期ジョブ用）。
+
+手元で動いているCALMサーバーの作業ボードを読み、理由がまだ書かれていない「ただ触られて
+いない」作業を、OpenAI互換のチャットAPI（LAN内のllama-serverなど）で分類して理由を書き置く。
+何を見て何を書くかは src/work_board/patrol.py を参照。サーバーの起動はしない。
+
+LLMの宛先は --llm-url か環境変数 CALM_PATROL_LLM_URL（例: http://192.0.2.10:8080）。
+無ければ分類を待っている件数を数えるだけで終わる。LLMに届かない回も何も書かずに終わる
+（ボードは導いた理由で出し続け、次の回で拾い直す）。
+
+使い方:
+    uv run python scripts/patrol.py --dry-run            # 分類だけして書かない
+    uv run python scripts/patrol.py                      # 分類して書く
+
+終了コード: 0=回った（LLMに届かなかった回も含む） / 1=書けなかった作業がある /
+2=CALMサーバーにつながらない
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from src.work_board import patrol  # noqa: E402
+from src.work_board.client import DEFAULT_URL, BoardError, WorkClient  # noqa: E402
+
+_LLM_URL_ENV = "CALM_PATROL_LLM_URL"
+_LLM_MODEL_ENV = "CALM_PATROL_LLM_MODEL"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("--url", default=DEFAULT_URL, help="CALMサーバー")
+    parser.add_argument("--llm-url", default=os.environ.get(_LLM_URL_ENV), help=f"既定は ${_LLM_URL_ENV}")
+    parser.add_argument("--llm-model", default=os.environ.get(_LLM_MODEL_ENV), help=f"既定は ${_LLM_MODEL_ENV}")
+    parser.add_argument("--limit", type=int, default=patrol.DEFAULT_LIMIT, help="1回に分類する件数")
+    parser.add_argument("--include-backlog", action="store_true",
+                        help="orchが振るのを待っていない未着手（人が決める積み残し）も分類する")
+    parser.add_argument("--dry-run", action="store_true", help="分類だけして書かない")
+    return parser.parse_args(argv)
+
+
+def format_outcome(outcome: patrol.Outcome, llm_url: str | None, dry_run: bool) -> list[str]:
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    head = f"{stamp} 分類待ち{outcome.targets}件"
+    if llm_url is None:
+        return [head + " LLMの宛先が無いので数えただけ"]
+    head += f" 分類{len(outcome.classified)}件" + ("（書いていない）" if dry_run else "")
+    if outcome.failed:
+        head += f" 失敗{len(outcome.failed)}件"
+    if outcome.llm_unreachable is not None:
+        head += f" LLMに届かない: {outcome.llm_unreachable}"
+    lines = [head]
+    lines += [f"  #{c['id']} {c['category']} ({c['holder']})" for c in outcome.classified]
+    lines += [f"  #{f['id']} 失敗: {f['why']}" for f in outcome.failed]
+    return lines
+
+
+def main(argv: list[str] | None = None, api: patrol.BoardApi | None = None, llm: patrol.Llm | None = None) -> int:
+    """api・llmはテストで差し替えるための引数。"""
+    args = parse_args(argv)
+    if args.limit < 1:
+        print("--limit は1以上", file=sys.stderr)
+        return 2
+    llm_url = args.llm_url or None
+    if llm is None and llm_url:
+        llm = patrol.ChatLlm(llm_url, model=args.llm_model)
+    elif llm is not None and llm_url is None:
+        llm_url = "(テスト)"
+    try:
+        outcome = patrol.run(
+            api or WorkClient(args.url), llm,
+            include_backlog=args.include_backlog, limit=args.limit, dry_run=args.dry_run,
+        )
+    except BoardError as e:
+        print(f"作業ボードを読めなかった: {e}", file=sys.stderr)
+        return 2
+    print("\n".join(format_outcome(outcome, llm_url, args.dry_run)))
+    return 1 if outcome.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

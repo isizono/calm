@@ -90,7 +90,18 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 | GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、導いたなら`derived`、作業者や見回りが書いた理由を使ったなら`worker`・`patrol`）・Claudeが手を出せるか（`can_claude_act`、書かれた理由を使ったときだけ`true`/`false`、それ以外は`null`）も付く。書かれた理由は、ただ触られていないだけの止まり方（止まってる・未着手・振ったが未着手・寝かせ）のときだけ理由と持ち主を置き換え、書いた後に触られていれば使わない |
 | GET | `/api/activities/{activity_id}/progress` | 記録（新しい順12件と本文の頭）・決めたこと・資材・セッション・拾ったPRとブランチ |
 | POST | `/api/activities/{activity_id}/status` | `{"status": "completed|snoozed|shelved|pending|in_progress", "reason": ...}`。reasonは完了のときだけ受け付ける |
+| POST | `/api/activities/{activity_id}/stop-reason` | `{"reason": ..., "holder": "human|claude|external"}`。見回り（下の「見回り」）が止まっている理由と誰の手かを書き置く。書いた主体は`patrol`になる。reasonが空文字なら消す（holderは渡さない）。作業の最後に触った時刻は変えない |
 | POST | `/api/goal-conditions/{condition_id}/resolve` | `{"state": "satisfied|waived", "note": ...}`。開いたgoalの、開いている人・外部の条件で、作業・記録・open askに結んでいないものだけ。それ以外は409 |
+
+## 見回り
+
+`scripts/patrol.py` は、ボードが記録から理由を言えない作業（止まってる・振ったが未着手・orchが振るのを待つ未着手）のうち、理由がまだ書かれていないもの（`reason_source`が`derived`）を拾い、直近の記録・決めたこと・PR・最後のセッションをOpenAI互換のチャットAPI（LAN内のllama-serverなど、`CALM_PATROL_LLM_URL`）に渡して、決まった語彙から止まっている理由を1つ選ばせる。誰の手かは選んだ語彙から決め（人の返事待ち・人の作業待ち・やるか人が決める番は人、外部待ちは外部、それ以外はClaude、理由不明はボードの導いた担い手のまま）、`/api/activities/{activity_id}/stop-reason` に書く。
+
+- 書くのは理由と誰の手かだけ。ステータスの変更・askの作成・作業の振り直しはしない
+- LLMに届かない回は何も書かない。理由が書かれていない作業は次の回でまた拾われる
+- 書いた理由はその作業が後で触られればボードが使わなくなり、次の回で分類し直される
+- 人が決める積み残しの未着手は `--include-backlog` のときだけ分類する
+- 定期ジョブの雛形は `ops/patrol/`
 
 ## 見た目の出どころ
 

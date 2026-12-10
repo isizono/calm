@@ -1,4 +1,4 @@
-"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /api/goal-conditions/{id}/resolve）の統合テスト。
+"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
 
 custom_route関数をルーティングを経由せずに直接呼ぶ（test_asks_http_api.py と同じパターン）。
 """
@@ -13,6 +13,7 @@ from src.main import (
     http_get_work_board,
     http_resolve_goal_condition,
     http_set_activity_status,
+    http_set_stop_reason,
 )
 from src.services import goal_service, work_board_service
 from src.services.activity_service import add_activity, update_activity
@@ -161,3 +162,30 @@ def test_claudes_conditions_cannot_be_resolved_from_the_board(temp_db):
 
     assert status == 409 and body["error"]["code"] == "CONFLICT"
     assert _conditions(aid)[0]["state"] == "open"
+
+
+def test_patrol_writes_a_stop_reason_that_the_board_uses(temp_db):
+    aid = _activity("止まってる", status="in_progress")
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE activities SET updated_at = '2026-01-01 00:00:00' WHERE id = ?", (aid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    status, body = _call(http_set_stop_reason, _post("/r", json.dumps({"reason": "人の返事待ち: レビュー", "holder": "human"}).encode(), {"activity_id": str(aid)}))
+    assert status == 200 and body["stop_reason"]["source"] == "patrol"
+
+    stop = next(a for a in work_board_service.get_work_board()["activities"] if a["id"] == aid)["stop"]
+    assert (stop["kind"], stop["holder"], stop["reason_source"]) == ("stalled", "human", "patrol")
+
+    status, body = _call(http_set_stop_reason, _post("/r", b'{"reason": ""}', {"activity_id": str(aid)}))
+    assert status == 200 and body["stop_reason"] is None
+
+
+def test_stop_reason_route_validates_and_refuses_foreign_origins(temp_db):
+    aid = _activity(status="in_progress")
+    assert _call(http_set_stop_reason, _post("/r", b'{"reason": "x", "holder": "nobody"}', {"activity_id": str(aid)}))[0] == 400
+    assert _call(http_set_stop_reason, _post("/r", b'{"reason": 1}', {"activity_id": str(aid)}))[0] == 400
+    assert _call(http_set_stop_reason, _post("/r", b'{"reason": "x", "holder": "human"}', {"activity_id": "999999"}))[0] == 404
+    assert _call(http_set_stop_reason, _post("/r", b'{"reason": "x", "holder": "human"}', {"activity_id": str(aid)}, origin="http://evil.example"))[0] == 403
