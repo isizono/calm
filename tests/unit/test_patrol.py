@@ -235,6 +235,31 @@ def test_chat_llm_errors():
         patrol.ChatLlm("http://127.0.0.1:9", timeout=2).complete([])
 
 
+def test_run_gives_up_quickly_when_the_llm_machine_is_down():
+    class _DownLlm(_FakeLlm):
+        def probe(self) -> None:
+            raise patrol.LlmUnreachable("192.0.2.1:11434 に5秒でつながらない (TimeoutError)")
+
+    board = _FakeBoard([_item(1, "stalled")])
+    llm = _DownLlm([_answer("worker_gone")])
+    outcome = patrol.run(board, llm)
+    assert llm.calls == [] and board.written == []
+    assert outcome.targets == 1 and "つながらない" in outcome.llm_unreachable
+
+
+def test_chat_llm_probe():
+    server = _LlmServer(200, {})
+    try:
+        patrol.ChatLlm(server.url, probe_timeout=2).probe()
+    finally:
+        server.close()
+    with pytest.raises(patrol.LlmUnreachable):
+        patrol.ChatLlm("http://127.0.0.1:9", probe_timeout=2).probe()
+    for bad in ("192.0.2.10:8080", "http://h:abc", "http://h:99999"):
+        with pytest.raises(patrol.LlmUnreachable):
+            patrol.ChatLlm(bad).probe()
+
+
 def test_cli_exit_codes_and_summary(capsys, monkeypatch):
     monkeypatch.delenv("CALM_PATROL_LLM_URL", raising=False)
     assert main([], api=_FakeBoard([_item(1, "stalled")])) == 0

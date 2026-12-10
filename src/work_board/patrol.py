@@ -10,6 +10,7 @@ OpenAI互換のチャットAPI（LAN内のllama-serverなど）に決まった�
 askを作る・作業を振り直すといったことはしない。書いた理由は、その作業が後で触られれば
 ボードが古いものとして使わなくなるので、次の回にまた分類される。
 
+分類を始める前に、LLMの機械に数秒でつながるかを確かめる（落ちている機械を1分以上待たない）。
 LLMにつながらない（つなげない・5xxを返す）と分かった時点でその回の分類をやめる。それまでに
 書いた分は残る。ボードは導いた理由で人待ちを出し続け、理由が書かれていない作業は次の回
 （LLMが起きている回）でまた拾われる。1件だけの失敗（読み取りのタイムアウト・4xx）はその
@@ -23,8 +24,10 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -93,11 +96,29 @@ class LlmUnreachable(Exception):
 class ChatLlm:
     """OpenAI互換の /v1/chat/completions を呼ぶ。プロキシは使わない（LAN内の機械を呼ぶため）。"""
 
-    def __init__(self, base_url: str, model: str | None = None, timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str, model: str | None = None, timeout: float = 120.0,
+                 probe_timeout: float = 5.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.probe_timeout = probe_timeout
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def probe(self) -> None:
+        """LLMの機械に数秒でつながるかだけ確かめる。落ちている機械への接続はOSの既定で
+        1分以上待つので、分類を始める前にここで見切る。"""
+        parsed = urllib.parse.urlsplit(self.base_url)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError as e:
+            raise LlmUnreachable(f"LLMの宛先のポートが読めない: {self.base_url}") from e
+        if not parsed.hostname or parsed.scheme not in ("http", "https"):
+            raise LlmUnreachable(f"LLMの宛先は http(s)://機械:ポート の形で書く: {self.base_url}")
+        try:
+            with socket.create_connection((parsed.hostname, port), timeout=self.probe_timeout):
+                pass
+        except OSError as e:
+            raise LlmUnreachable(f"{parsed.hostname}:{port} に{self.probe_timeout:g}秒でつながらない ({type(e).__name__})") from e
 
     def complete(self, messages: list[dict]) -> str:
         body: dict = {
@@ -253,6 +274,13 @@ def run(api: BoardApi, llm: Llm | None, *, include_backlog: bool = False, limit:
     outcome = Outcome(targets=total)
     if llm is None:
         return outcome
+    probe = getattr(llm, "probe", None)
+    if targets and probe is not None:
+        try:
+            probe()
+        except LlmUnreachable as e:
+            outcome.llm_unreachable = str(e)
+            return outcome
     titles = {a["id"]: a.get("title", "") for a in board.get("activities", []) if isinstance(a.get("id"), int)}
     for item in targets:
         aid = item["id"]
