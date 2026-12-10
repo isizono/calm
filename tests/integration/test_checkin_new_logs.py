@@ -56,6 +56,48 @@ def test_first_check_in_only_starts_counting_from_the_latest_log(parent):
     assert _last_read(parent["id"]) == old
 
 
+def test_first_check_in_starts_from_the_latest_log_anywhere(parent):
+    elsewhere = add_topic(title="別の話", description="d", tags=DEFAULT_TAGS)["topic_id"]
+    other = _log(elsewhere, "よそのログ")
+
+    collect_and_assemble(parent["id"])
+
+    assert _last_read(parent["id"]) == other
+
+
+def test_old_logs_of_a_topic_linked_later_are_not_new(parent):
+    old_topic = add_topic(title="前からある話", description="d", tags=DEFAULT_TAGS)["topic_id"]
+    _log(old_topic, "前からあったログ")
+    collect_and_assemble(parent["id"])
+    add_relation("activity", parent["id"], [{"type": "topic", "ids": [old_topic]}])
+    fresh = _log(old_topic, "関連づけた後の報告")
+
+    result = collect_and_assemble(parent["id"])
+
+    assert [i["id_raw"] for i in result["control"]["new_logs"]["items"]] == [fresh]
+
+
+def test_activities_sharing_one_goal_are_not_each_others_children(temp_db):
+    a = _activity("相乗りA")
+    b = _activity("相乗りB")
+    topic_id = add_topic(title="共有の経緯", description="d", tags=DEFAULT_TAGS)["topic_id"]
+    add_relation("activity", a, [{"type": "topic", "ids": [topic_id]}])
+    goal = gs.set_goal(a, {"new": {"handle": "shared", "statement": "二人で終える", "conditions": [
+        {"statement": "Bをやる", "actor": "claude", "bound": {"type": "activity", "id": b}},
+    ]}})
+    assert "error" not in goal, goal
+    conn = get_connection()
+    try:
+        goal_id = conn.execute("SELECT goal_id FROM goal_activities WHERE activity_id = ?", (a,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert "error" not in gs.set_goal(b, {"goal_id": goal_id})
+
+    collect_and_assemble(a)
+
+    assert _last_read(a) is None
+
+
 def test_first_check_in_with_no_logs_starts_from_zero(parent):
     collect_and_assemble(parent["id"])
     first = _log(parent["topic"], "最初の報告")
@@ -103,7 +145,10 @@ def test_many_logs_are_capped_with_the_rest_counted(parent):
     block = result["control"]["new_logs"]
     assert [i["id_raw"] for i in block["items"]] == list(reversed(ids))[:NEW_LOGS_MAX]
     assert block["more"] == 3
-    assert block["next"] == {"tool": "get_logs", "args": {"entity_type": "activity", "entity_id": parent["id"]}}
+    assert block["next"] == {
+        "tool": "get_by_ids",
+        "args": {"items": [{"type": "log", "id": i} for i in list(reversed(ids))[NEW_LOGS_MAX:]]},
+    }
     assert _last_read(parent["id"]) == ids[-1]
 
 
@@ -170,3 +215,20 @@ def test_read_position_never_moves_backwards(parent):
         conn.close()
 
     assert _last_read(parent["id"]) == log_id + 100
+
+
+def test_activity_whose_goal_is_judged_no_longer_counts_as_a_parent(parent):
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE goals SET closed = 1, verdict = 'achieved', judged_at = CURRENT_TIMESTAMP, judged_by = 'session' "
+            "WHERE id = (SELECT goal_id FROM goal_activities WHERE activity_id = ?)",
+            (parent["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    collect_and_assemble(parent["id"])
+
+    assert _last_read(parent["id"]) is None

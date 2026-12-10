@@ -101,6 +101,8 @@ DEPENDENCIES_MAX = 10
 # 1件あたりのtitleの上限文字数。超えた分は件数（more）とget_logsへのポインタにする。
 NEW_LOGS_MAX = 5
 NEW_LOG_TITLE_MAX_CHARS = 80
+# moreのときnextに並べる、出しきれなかったログのidの上限（新しい順）
+NEW_LOGS_POINTER_MAX = 10
 
 # env.hintsの上限（即時配達hintのみ。7月仕様の値を踏襲）。
 HINTS_MAX = 5
@@ -206,16 +208,20 @@ def _cap_handover(items: list[dict], overflow: int, overflow_activity_ids: list[
 
 
 def _has_child_activities(conn: sqlite3.Connection, activity_id: int) -> bool:
-    """このアクティビティのgoalに、別のアクティビティ（子）へ結んだ条件があるか。"""
+    """このアクティビティの判定前のgoalに、別のアクティビティ（子）へ結んだ条件があるか。
+
+    同じgoalを共有するアクティビティ同士（set_goalのgoal_idで相乗りしたもの）は子に数えない。
+    """
     row = conn.execute(
         """
         SELECT 1 FROM goal_activities ga
+        JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
         JOIN goal_conditions gc ON gc.goal_id = ga.goal_id
-        WHERE ga.activity_id = ? AND gc.bound_type = 'activity'
-          AND gc.bound_id IS NOT NULL AND gc.bound_id != ?
+        WHERE ga.activity_id = ? AND gc.bound_type = 'activity' AND gc.bound_id IS NOT NULL
+          AND gc.bound_id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = ga.goal_id)
         LIMIT 1
         """,
-        (activity_id, activity_id),
+        (activity_id,),
     ).fetchone()
     return row is not None
 
@@ -227,44 +233,52 @@ def _collect_new_logs(
 
     「アクティビティに届いたログ」は、check_inがこのアクティビティのログとして出すものと同じ
     （直接関連するtopicに属する、取り消していないログ）。子の作業をするセッションは報告を
-    そこへadd_logsで書く。読んだ位置（activities.last_read_log_id）がNULLなら、今の最新の
-    idから数え始めるだけで何も出さない（初回に過去のログが溢れないため）。
+    そこへadd_logsで書く。
+
+    読んだ位置（activities.last_read_log_id）は、読んだ時点のログ全体の最大のidにする。
+    ログのidは書いた順に増えるので、「そのidより大きい」は「前回読んだ後に書かれた」になり、
+    後からtopicを関連づけても、そのtopicの前回より前のログは届いたことにならない。
+    位置がNULLなら、今の最大のidから数え始めるだけで何も出さない（初回に過去のログが溢れないため）。
 
     Returns: (control.new_logsに置く枠 | None, 読んだ位置を進める先のid | None)。
         子が無ければ (None, None)。
     """
-    if not topic_ids or not _has_child_activities(conn, activity["id"]):
+    if not _has_child_activities(conn, activity["id"]):
         return None, None
+    row = conn.execute("SELECT MAX(id) FROM discussion_logs").fetchone()
+    latest_id = row[0] if row and row[0] is not None else 0
+    last_read = activity.get("last_read_log_id")
+    if last_read is None or not topic_ids:
+        return None, latest_id
     placeholders = ",".join("?" * len(topic_ids))
     scope = f"""
         FROM discussion_logs l
-        WHERE l.retracted_at IS NULL AND l.id IN (
+        WHERE l.retracted_at IS NULL AND l.id > ? AND l.id <= ? AND l.id IN (
             SELECT r.source_id FROM relations r
             WHERE r.source_type = 'log' AND r.target_type = 'topic'
               AND r.relation_type = 'belongs_to' AND r.target_id IN ({placeholders})
         )
     """
-    last_read = activity.get("last_read_log_id")
-    if last_read is None:
-        row = conn.execute(f"SELECT MAX(l.id) {scope}", tuple(topic_ids)).fetchone()
-        return None, (row[0] if row and row[0] is not None else 0)
+    params = (last_read, latest_id, *topic_ids)
+    total = conn.execute(f"SELECT COUNT(*) {scope}", params).fetchone()[0]
+    if total == 0:
+        return None, latest_id
     rows = conn.execute(
-        f"SELECT l.id, l.title, l.content, l.created_at {scope} AND l.id > ? ORDER BY l.id DESC",
-        (*topic_ids, last_read),
+        f"SELECT l.id, l.title, substr(l.content, 1, 50) AS head, l.created_at {scope} ORDER BY l.id DESC LIMIT ?",
+        (*params, NEW_LOGS_MAX + NEW_LOGS_POINTER_MAX),
     ).fetchall()
-    if not rows:
-        return None, None
     items = []
     for r in rows[:NEW_LOGS_MAX]:
-        title = r["title"] or (r["content"] or "")[:50]
+        title = r["title"] or r["head"] or ""
         item = {"id": r["id"], "title": title[:NEW_LOG_TITLE_MAX_CHARS], "created_at": r["created_at"]}
         strip_entity_id_inplace(item)
         items.append(item)
     block: dict = {"items": items}
-    if len(rows) > NEW_LOGS_MAX:
-        block["more"] = len(rows) - NEW_LOGS_MAX
-        block["next"] = {"tool": "get_logs", "args": {"entity_type": "activity", "entity_id": activity["id"]}}
-    return block, rows[0]["id"]
+    if total > NEW_LOGS_MAX:
+        block["more"] = total - NEW_LOGS_MAX
+        rest = [{"type": "log", "id": r["id"]} for r in rows[NEW_LOGS_MAX:]]
+        block["next"] = {"tool": "get_by_ids", "args": {"items": rest}}
+    return block, latest_id
 
 
 def _advance_last_read_log(conn: sqlite3.Connection, activity_id: int, log_id: int) -> None:
