@@ -228,8 +228,9 @@ async def test_cross_session_delta_injected_then_announce_once(scope, monkeypatc
     injected_text = result1.content[-1].text
     assert "デルタ通知" in injected_text
     assert "Bの決定" in injected_text
+    assert "〔トピック: Scope Topic〕" in injected_text
     assert result1.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "Bの決定"}
+        {"id": b_decision["decision_id"], "title": "Bの決定", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
     # (d) 同じ呼び出しを再度実行 → announce-onceで出ない
@@ -378,7 +379,7 @@ async def test_recheckin_switches_active_scope(temp_db, monkeypatch):
         _call_next_returning(_noop_tool_result()),
     )
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": d2["decision_id"], "title": "topic2の決定"}
+        {"id": d2["decision_id"], "title": "topic2の決定", "topic_id": tid2, "topic_title": "Topic2"}
     ]
 
 
@@ -433,7 +434,7 @@ async def test_self_write_does_not_drop_pending_delta_from_other_session(scope, 
         _call_next_returning(ToolResult(structured_content=own_write_result)),
     )
     assert write_result.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "Bの決定（未配信）"}
+        {"id": b_decision["decision_id"], "title": "Bの決定（未配信）", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
     # (d) 直後の呼び出しでは何も再配信されない
@@ -535,7 +536,7 @@ async def test_out_of_scope_write_does_not_suppress_future_in_scope_deltas(temp_
         _call_next_returning(_noop_tool_result()),
     )
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "scope内の決定"}
+        {"id": b_decision["decision_id"], "title": "scope内の決定", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
 
@@ -573,7 +574,7 @@ async def test_board_tagged_topic_related_after_checkin_delivers_new_log(scope, 
         _call_next_returning(_noop_tool_result()),
     )
     assert result.structured_content["delta"]["new_logs"] == [
-        {"id": new_log["log_id"], "title": "掲示板への投稿"}
+        {"id": new_log["log_id"], "title": "掲示板への投稿", "topic_id": board_tid, "topic_title": "Board Topic"}
     ]
 
 
@@ -678,7 +679,7 @@ async def test_global_baseline_matches_scoped_baseline_when_scope_unchanged(temp
     )
     # check-in後の新しい決定だけが届き、check-in前から存在した決定は再配信されない
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": d_new["decision_id"], "title": "scope内の新しい決定"}
+        {"id": d_new["decision_id"], "title": "scope内の新しい決定", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
 
@@ -752,7 +753,7 @@ async def test_same_launcher_identity_shares_watermark_across_reconnect(scope, m
     # deltaが検出されたことの両方を確認する
     assert list(_watermarks.keys()) == ["launcher-X"]
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "再接続後に増えた決定"}
+        {"id": b_decision["decision_id"], "title": "再接続後に増えた決定", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
 
@@ -919,7 +920,7 @@ async def test_real_check_in_tool_response_still_scopes_and_delivers_delta_when_
         _call_next_returning(_noop_tool_result()),
     )
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "予算超過後のBの決定"}
+        {"id": b_decision["decision_id"], "title": "予算超過後のBの決定", "topic_id": tid, "topic_title": "Scope Topic"}
     ]
 
 
@@ -959,7 +960,7 @@ async def test_real_add_activity_tool_response_still_records_baseline_and_delive
         _call_next_returning(_noop_tool_result()),
     )
     assert result.structured_content["delta"]["new_decisions"] == [
-        {"id": b_decision["decision_id"], "title": "予算超過後のBの決定"}
+        {"id": b_decision["decision_id"], "title": "予算超過後のBの決定", "topic_id": tid, "topic_title": "Over Budget Add Topic"}
     ]
 
 
@@ -983,3 +984,42 @@ async def test_falsification_broken_checkin_scope_breaks_real_tool_contract(scop
         _call_next_returning(ToolResult(structured_content=real_result)),
     )
     assert "caller-A" not in _watermarks  # scopeが読めないためbaselineが立たない
+
+
+def _injected_text(delta: dict) -> str:
+    result = ToolResult(structured_content={})
+    delta_middleware._inject(result, delta)
+    return result.content[-1].text
+
+
+def test_inject_adds_mixed_work_caution_only_when_decisions_or_logs_are_listed():
+    """決定かログが並ぶときだけ「同じトピックでも別の作業の記録が混ざる」案内を足し、
+    materialだけの通知では従来の1行のままにすることを確認する。
+    """
+    with_log = _injected_text({
+        "new_decisions": [],
+        "new_logs": [{"id": 1, "title": "ログ", "topic_id": 1, "topic_title": "話題A"}],
+        "new_materials": [],
+    })
+    assert "log: ログ〔トピック: 話題A〕" in with_log
+    assert "別の作業の記録が混ざる" in with_log
+
+    materials_only = _injected_text({
+        "new_decisions": [],
+        "new_logs": [],
+        "new_materials": [{"id": 1, "title": "資料"}],
+    })
+    assert "別の作業の記録が混ざる" not in materials_only
+    assert "ユーザーへの応答を返す前に、内容を確認してください。" in materials_only
+
+
+def test_inject_omits_topic_label_when_topic_title_is_empty():
+    """トピック名が取れないときは、内部idを出さずにラベルごと省くことを確認する。"""
+    text = _injected_text({
+        "new_decisions": [{"id": 1, "title": "決定", "topic_id": 42, "topic_title": ""}],
+        "new_logs": [],
+        "new_materials": [],
+    })
+    assert "decision: 決定（get_decisionsで取得可）" in text
+    assert "トピック" not in text.splitlines()[1]
+    assert "42" not in text
