@@ -201,6 +201,8 @@ class TestHttpAnswerAsk:
 
         listed = ak.get_asks(status="answered")
         assert listed["asks"][0]["answer_body"] == "yes, do it"
+        # ダッシュボードで答えるのは人なので、選んだのは人として残る
+        assert listed["asks"][0]["decided_by"] == "human"
 
     def test_nonexistent_ask_id_returns_400(self, temp_db):
         response = asyncio.run(
@@ -241,7 +243,7 @@ class TestHttpAnswerAsk:
         assert body["error"]["code"] == "VALIDATION_ERROR"
 
     def test_database_error_message_is_generalized(self, temp_db, monkeypatch):
-        def _fake_answer_ask(ask_id, answer_body, session_id=None):
+        def _fake_answer_ask(ask_id, answer_body, session_id=None, decided_by=None):
             return {
                 "error": {
                     "code": "DATABASE_ERROR",

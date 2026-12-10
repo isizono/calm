@@ -95,17 +95,22 @@ class TestAddAskRecommended:
 
 
 class TestAnswerRecordsWhoChose:
-    def test_answer_defaults_to_human_and_records_matching_choice(self, temp_db):
+    def test_answer_defaults_to_unknown_chooser_and_records_matching_choice(self, temp_db):
         act = _make_activity()
         ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[act], choices=["A", "B"], recommended="A")["id"]
         ak.answer_ask(ask_id, "B")
         row = _ask_row(ask_id)
-        assert (row["decided_by"], row["chosen"]) == ("human", "B")
+        assert (row["decided_by"], row["chosen"]) == (None, "B")
+
+    def test_human_answer_is_recorded_as_human(self, temp_db):
+        ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[_make_activity()], choices=["A", "B"])["id"]
+        ak.answer_ask(ask_id, "A", decided_by="human")
+        assert (_ask_row(ask_id)["decided_by"], _ask_row(ask_id)["chosen"]) == ("human", "A")
 
     def test_free_answer_leaves_chosen_empty(self, temp_db):
         act = _make_activity()
         ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[act], choices=["A", "B"])["id"]
-        ak.answer_ask(ask_id, "AでもBでもなくCで")
+        ak.answer_ask(ask_id, "AでもBでもなくCで", decided_by="human")
         row = _ask_row(ask_id)
         assert (row["decided_by"], row["chosen"]) == ("human", None)
 
