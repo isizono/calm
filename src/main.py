@@ -1547,7 +1547,7 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
     各セクションに flavor 展開を適用する (in-place)。
 
     anchor.activity・anchor.pinned・context.topics/activities/materials/
-    decisions/latest_log・catalog.logs/map・control.goalの各セクションを持つ。
+    decisions/latest_log・catalog.logs/map・control.goal/new_logsの各セクションを持つ。
     各 snippet には raw 境界調整 → flavor 展開、entity 詳細は dict 単位で展開。
     """
     with contextlib.closing(get_connection()) as conn:
@@ -1589,6 +1589,9 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
 
         control = result.get("control") or {}
         _apply_flavor_to_goal_block(control.get("goal"), flavor, conn)
+        new_logs = control.get("new_logs")
+        for item in (new_logs.get("items") if isinstance(new_logs, dict) else None) or []:
+            _flavor_snippet(item, flavor, conn)
 
 
 def _apply_flavor_to_pinned(pinned: object, flavor: citation_renderer.Flavor, conn) -> None:

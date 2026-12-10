@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0102）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0103）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -31,6 +31,7 @@
 | stop_holder | TEXT | YES | `NULL` | — |
 | stop_reason_source | TEXT | YES | `NULL` | — |
 | stop_reason_at | TEXT | YES | `NULL` | — |
+| last_read_log_id | INTEGER | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -50,7 +51,7 @@ CREATE TABLE "activities" (
     CHECK (closed_by IS NULL
            OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
     CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
-    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL)
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL)
 ```
 
 </details>
