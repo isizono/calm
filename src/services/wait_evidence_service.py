@@ -658,7 +658,8 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
 PAST_JUDGMENTS_HINT = (
     "past_judgmentsは、同じ語を含む問いに過去に出た判断（選ばれた答え・誰が選んだか・勧めた答えが覆されたか）。"
-    "語が重なっただけで同じ問いとは限らない。same_question=trueで人が選んだ（decided_by=human）答えがあれば、"
+    "語が重なっただけで同じ問いとは限らない。same_question=trueで人が選んだ（decided_by=human）答えがあり、"
+    "問いの背景（いまの状況・選択肢）もその時と変わっていなければ、"
     "聞かずにその答えで進める（add_askで積んだ後ならresolve_ask(action=\"withdraw\")で取り下げる）。"
     "Claudeが選んだ（claude）・誰が選んだか分からない（null）判断や、別の問いの判断は、答えとして流用しない。"
     "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
@@ -771,7 +772,7 @@ def _attach_past_judgments(
         })
     by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
     for e in entries:
-        by[e["decided_by"] or "unknown"] += 1
+        by[e["decided_by"] if e["decided_by"] in by else "unknown"] += 1
     compared = [e for e in entries if e["overrode_recommendation"] is not None]
     result["past_judgments"] = entries[:limit]
     result["past_judgments_summary"] = {

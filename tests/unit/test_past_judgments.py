@@ -275,3 +275,13 @@ def test_only_the_newest_answered_asks_are_scanned(temp_db, monkeypatch):
 
     assert oldest not in [e["id_raw"] for e in result.get("past_judgments", [])]
     assert newer
+
+
+def test_judgments_come_back_even_when_no_record_matches(temp_db):
+    """答えになる記録が1件も無い（find_answersが早く返す）ときも、過去の判断は付く。"""
+    ask_id = _answered()
+
+    result = _find()
+
+    assert result["records"] == []
+    assert [e["id_raw"] for e in result["past_judgments"]] == [ask_id]
