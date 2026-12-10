@@ -197,6 +197,24 @@ class TestDecisionWritesToBoundAsk:
         assert result["created"] == []
         assert _ask_row(ask_id)["status"] == "open"
 
+    def test_withdrawn_ask_is_not_written(self, temp_db):
+        """条件はopenのままaskだけ取り下げられていても、答えの出ていないaskに判断を書かない。"""
+        ask_id, cond_id = _ask_on_goal(choices=["A", "B"])
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE asks SET status = 'withdrawn', withdraw_reason = 'x', withdrawn_at = CURRENT_TIMESTAMP"
+                         " WHERE id = ?", (ask_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = _decide(_make_topic(), resolves=[cond_id], ask={"decided_by": "human", "chosen": "A"})
+
+        assert result["errors"] == []
+        assert not result["created"][0].get("judged_asks")
+        row = _ask_row(ask_id)
+        assert (row["status"], row["decided_by"], row["chosen"]) == ("withdrawn", None, None)
+
     def test_resolves_without_ask_leaves_who_chose_unknown(self, temp_db):
         ask_id, cond_id = _ask_on_goal()
         _decide(_make_topic(), resolves=[cond_id])
