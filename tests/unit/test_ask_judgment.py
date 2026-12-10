@@ -351,7 +351,8 @@ class TestInlineAskGuards:
         ask_id = ak.add_ask("AとBどっち？", tags=["domain:test"], blocks=[_make_activity()], notify=False)["id"]
         ak.answer_ask(ask_id, "A")
         result = _decide(_make_topic(), ask={"decided_by": "human", "question": "AとBどっち？"})
-        assert result["created"] == [] and "resolves" in result["errors"][0]["error"]["message"]
+        assert result["created"] == []
+        assert f"answers_asks=[{ask_id}]" in result["errors"][0]["error"]["message"]
 
     def test_mixed_resolves_writes_only_to_the_bound_ask(self, temp_db):
         ask_id, cond_id = _ask_on_goal()

@@ -66,6 +66,16 @@ def test_closed_asks_are_not_listed(temp_db):
     assert "open_asks_this_may_answer" not in result
 
 
+def test_asks_closed_by_answers_asks_in_the_same_write_are_not_listed(temp_db):
+    activity_id, topic_id = _setup()
+    ask_id = _ask(activity_id, "決めてほしいこと：12月分の請求書をGmailで先方へ送ってよいか")
+
+    result = _decide(topic_id, "12月分の請求書は今月Gmailで先方へ送る", answers_asks=[ask_id])
+
+    assert result["created"][0]["answered_asks"] == [ask_id]
+    assert "open_asks_this_may_answer" not in result
+
+
 def test_one_shared_word_or_the_work_header_is_not_enough(temp_db):
     """語が1つしか重ならない問いや、自動askの頭の作業名だけが重なる問いは出さない。"""
     activity_id, topic_id = _setup()
