@@ -1328,7 +1328,7 @@ def get_work_board(holder: str | None = None, include_all: bool = False, limit: 
     """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
 
     開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
-    id・title・status・stop{kind, label, holder, reason, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
+    id・title・status・stop{kind, label, holder, reason, since, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
     hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
 
     Args:

@@ -87,6 +87,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_INJECTION_BUDGET_VERSION_CHECK", "300", "SessionStart注入の版チェック節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400", "SessionStart注入の自動クローズ節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300", "SessionStart注入の検索健全性節の予算（文字数）", "internal"),
+    EnvVar("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300", "SessionStart注入の改善案の案内節の予算（文字数）", "internal"),
     EnvVar("CALM_ACTIVITIES_BUDGET_CHARS", "10000", "get_activities応答全体の予算（文字数）", "internal"),
     EnvVar("CALM_TOTAL_INJECTION_BUDGET_CHARS", "12000", "SessionStart注入全体の上限（文字数）。各節の予算の合計以下にする", "internal"),
     EnvVar("CALM_PRECEDENT_ROUTING_CANDIDATES", "10", "pull_precedentsのtopic KNN候補数", "internal"),

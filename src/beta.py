@@ -42,6 +42,9 @@ BETA_FEATURES: dict[str, str] = {
         "手順カードを、発話に関係するときだけそのターンに届ける（hooks/skill_card_hook.py）。"
         "sync-memory がその場で通った手順をカードに書く"
     ),
+    "improvement-notes": (
+        "セッション開始時に、気づいた改善案をfrictionシグナルに残すよう一言添える"
+    ),
 }
 
 
