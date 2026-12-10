@@ -57,6 +57,11 @@ VALID_STATUSES = REAL_STATUSES | {"active"}
 # update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
 
+# 止まっている理由（作業ボードのstop.reasonに出す一行）を書くときの、誰の手にあるか・誰が書いたか
+STOP_HOLDERS = ("human", "claude", "external")
+STOP_REASON_SOURCES = ("worker", "patrol")
+STOP_REASON_MAX_LEN = 200
+
 # 期限切れsnoozed（updated_atがSNOOZE_DURATION_DAYSを超過）をpending相当として扱うための
 # 共通条件・表示ステータス式。SNOOZE_DURATION_DAYSはconfigの固定intであり、文字列連結でも
 # 注入経路にはならない（_sql_in_listと同じ理由）。読み取り専用の一覧
@@ -708,6 +713,93 @@ def get_pinned_active_activities() -> list[dict]:
         conn.close()
 
 
+def _validate_stop_reason(reason: str | None, holder: str | None, source: str) -> dict | None:
+    """止まっている理由の引数を確かめる。問題なければNone。reasonが空文字なら消す指定。"""
+    if source not in STOP_REASON_SOURCES:
+        return {"error": {"code": "VALIDATION_ERROR", "message": f"source must be one of {list(STOP_REASON_SOURCES)}"}}
+    if reason is None:
+        if holder is not None:
+            return {"error": {"code": "VALIDATION_ERROR", "message": "stop_holder is only accepted together with stop_reason"}}
+        return None
+    if reason.strip() == "":
+        return None
+    if holder not in STOP_HOLDERS:
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": f"stop_holder must be one of {list(STOP_HOLDERS)} when stop_reason is given",
+            }
+        }
+    if len(reason.strip()) > STOP_REASON_MAX_LEN:
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": f"stop_reason must be at most {STOP_REASON_MAX_LEN} characters (one line)",
+            }
+        }
+    return None
+
+
+def _stop_reason_assignments(reason: str, holder: str | None, source: str) -> tuple[list[str], list[Any]]:
+    """UPDATEのSET句に足す止まっている理由の4列。reasonが空文字なら4列ともNULLにする。"""
+    if reason.strip() == "":
+        return (
+            ["stop_reason = NULL", "stop_holder = NULL", "stop_reason_source = NULL", "stop_reason_at = NULL"],
+            [],
+        )
+    one_line = " ".join(reason.split())
+    return (
+        ["stop_reason = ?", "stop_holder = ?", "stop_reason_source = ?", "stop_reason_at = CURRENT_TIMESTAMP"],
+        [one_line, holder, source],
+    )
+
+
+def _read_stop_reason(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT stop_reason, stop_holder, stop_reason_source, stop_reason_at FROM activities WHERE id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None or row["stop_reason"] is None:
+        return None
+    return {
+        "reason": row["stop_reason"],
+        "holder": row["stop_holder"],
+        "source": row["stop_reason_source"],
+        "at": row["stop_reason_at"],
+    }
+
+
+def set_stop_reason(activity_id: int, reason: str, holder: str | None = None, source: str = "worker") -> dict:
+    """止まっている理由を書く（作業ボードのstop.reasonに出す一行）。reasonが空文字なら消す。
+
+    holderは誰の手にあるか（human・claude・external、書くときは必須）、sourceは誰が書いたか
+    （worker＝作業者・patrol＝見回り）。書いた時刻をstop_reason_atに残す。消すときは4列とも
+    NULLにする。updated_atは変えない（理由を書き置くことは作業を進めたことにならないため）。
+
+    Returns:
+        {"activity_id", "stop_reason": {reason, holder, source, at} | None}
+    """
+    err = _validate_stop_reason(reason, holder, source)
+    if err:
+        return err
+    parts, values = _stop_reason_assignments(reason, holder, source)
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            f"UPDATE activities SET {', '.join(parts)} WHERE id = ?",
+            (*values, activity_id),
+        )
+        if cur.rowcount == 0:
+            return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
+        conn.commit()
+        return {"activity_id": activity_id, "stop_reason": _read_stop_reason(conn, activity_id)}
+    except Exception as e:
+        conn.rollback()
+        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+    finally:
+        conn.close()
+
+
 def update_activity(
     activity_id: int,
     status: str | None = None,
@@ -718,6 +810,8 @@ def update_activity(
     closed_reason: str | None = None,
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
+    stop_reason: str | None = None,
+    stop_holder: str | None = None,
 ) -> dict:
     """
     アクティビティを更新する（ステータス、タイトル、説明、タグを変更可能）
@@ -744,6 +838,10 @@ def update_activity(
         move_ask_ids: move_asks_toと一緒に渡すと、そのaskだけを付け替える。省略時は
             未決着askを全件付け替える。このactivityを止めている未決着askでないidが
             あれば、何も変更せずVALIDATION_ERRORにする
+        stop_reason: 止まっている理由の一行（作業ボードのstop.reasonに出す）。空文字で消す。
+            書いた主体はworker（作業者）として残す。これだけを渡したときはupdated_atを
+            変えず、snoozedも復活させない（set_stop_reason）
+        stop_holder: stop_reasonと一緒に、誰の手にあるか（"human"|"claude"|"external"）
 
     Returns:
         更新されたアクティビティ情報。既にcompletedのactivityへstatus="completed"を
@@ -753,8 +851,16 @@ def update_activity(
         status="completed"の呼び出しでは、紐づくgoalが未判定ならgoal_hintも返す
         （拒否はしない）。同じ呼び出しで、このactivityを止めている未決着ask
         （付け替え後に残ったもの）があれば{id_raw, question, status}の一覧を
-        pending_asksに添える（完了は止めない）。付け替えたaskはmoved_asksに返す
+        pending_asksに添える（完了は止めない）。付け替えたaskはmoved_asksに返す。
+        stop_reasonを渡したときは書いた後の値をstop_reason（消したならNone）に返す
     """
+    stop_err = _validate_stop_reason(stop_reason, stop_holder, "worker")
+    if stop_err:
+        return stop_err
+    others = (status, title, description, tags, closed_by, closed_reason, move_asks_to, move_ask_ids)
+    if stop_reason is not None and all(v is None for v in others):
+        return set_stop_reason(activity_id, stop_reason, stop_holder, source="worker")
+
     if move_ask_ids is not None and move_asks_to is None:
         return {
             "error": {
@@ -971,6 +1077,11 @@ def update_activity(
             tag_ids = ensure_tag_ids(conn, parsed_tags)
             link_tags(conn, "activity_tags", "activity_id", activity_id, tag_ids)
 
+        if stop_reason is not None:
+            stop_parts, stop_values = _stop_reason_assignments(stop_reason, stop_holder, "worker")
+            set_parts.extend(stop_parts)
+            values.extend(stop_values)
+
         set_parts.append("updated_at = CURRENT_TIMESTAMP")
 
         set_clause = ", ".join(set_parts)
@@ -1014,6 +1125,9 @@ def update_activity(
 
         if reclose_without_rewrite:
             result["closed_fields_unchanged"] = True
+
+        if stop_reason is not None:
+            result["stop_reason"] = _read_stop_reason(conn, activity_id)
 
         if moved_asks:
             result["moved_asks"] = moved_asks

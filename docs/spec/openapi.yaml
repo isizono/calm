@@ -2481,6 +2481,16 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                stop_reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                stop_holder:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - activity_id
               type: object
