@@ -722,6 +722,13 @@ def _validate_stop_reason(reason: str | None, holder: str | None, source: str) -
             return {"error": {"code": "VALIDATION_ERROR", "message": "stop_holder is only accepted together with stop_reason"}}
         return None
     if reason.strip() == "":
+        if holder is not None:
+            return {
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "an empty stop_reason clears the reason; do not pass stop_holder with it",
+                }
+            }
         return None
     if holder not in STOP_HOLDERS:
         return {
@@ -730,7 +737,7 @@ def _validate_stop_reason(reason: str | None, holder: str | None, source: str) -
                 "message": f"stop_holder must be one of {list(STOP_HOLDERS)} when stop_reason is given",
             }
         }
-    if len(reason.strip()) > STOP_REASON_MAX_LEN:
+    if len(_one_line(reason)) > STOP_REASON_MAX_LEN:
         return {
             "error": {
                 "code": "VALIDATION_ERROR",
@@ -740,6 +747,10 @@ def _validate_stop_reason(reason: str | None, holder: str | None, source: str) -
     return None
 
 
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
 def _stop_reason_assignments(reason: str, holder: str | None, source: str) -> tuple[list[str], list[Any]]:
     """UPDATEのSET句に足す止まっている理由の4列。reasonが空文字なら4列ともNULLにする。"""
     if reason.strip() == "":
@@ -747,10 +758,9 @@ def _stop_reason_assignments(reason: str, holder: str | None, source: str) -> tu
             ["stop_reason = NULL", "stop_holder = NULL", "stop_reason_source = NULL", "stop_reason_at = NULL"],
             [],
         )
-    one_line = " ".join(reason.split())
     return (
         ["stop_reason = ?", "stop_holder = ?", "stop_reason_source = ?", "stop_reason_at = CURRENT_TIMESTAMP"],
-        [one_line, holder, source],
+        [_one_line(reason), holder, source],
     )
 
 
@@ -779,6 +789,8 @@ def set_stop_reason(activity_id: int, reason: str, holder: str | None = None, so
     Returns:
         {"activity_id", "stop_reason": {reason, holder, source, at} | None}
     """
+    if not isinstance(reason, str):
+        return {"error": {"code": "VALIDATION_ERROR", "message": "reason must be a string (empty string clears it)"}}
     err = _validate_stop_reason(reason, holder, source)
     if err:
         return err
@@ -883,8 +895,8 @@ def update_activity(
             "error": {
                 "code": "VALIDATION_ERROR",
                 "message": (
-                    "At least one of status, title, description, tags, or move_asks_to "
-                    "must be provided"
+                    "At least one of status, title, description, tags, move_asks_to, "
+                    "or stop_reason must be provided"
                 ),
             }
         }

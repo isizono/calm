@@ -614,6 +614,7 @@ class TestUpdateActivityStopReason:
             {"stop_reason": "理由", "stop_holder": "none"},
             {"stop_holder": "human"},
             {"stop_reason": "長" * 201, "stop_holder": "human"},
+            {"stop_reason": "  ", "stop_holder": "human"},
         ],
     )
     def test_bad_stop_arguments_are_rejected_without_writing(self, test_activity, kwargs):
@@ -646,3 +647,18 @@ class TestUpdateActivityStopReason:
         assert result["stop_reason"]["reason"] == "CIの復旧待ち"
         cols = _stop_columns(aid)
         assert (cols["stop_holder"], cols["stop_reason_source"]) == ("external", "worker")
+
+    def test_length_limit_counts_the_reason_after_folding_it_into_one_line(self, test_activity):
+        aid = test_activity["activity_id"]
+        reason = "A" + "\n" * 150 + "B" * 60
+
+        result = update_activity(aid, stop_reason=reason, stop_holder="claude")
+
+        assert result["stop_reason"]["reason"] == "A " + "B" * 60
+
+    def test_service_rejects_a_missing_reason_instead_of_crashing(self, test_activity):
+        from src.services.activity_service import set_stop_reason
+
+        result = set_stop_reason(test_activity["activity_id"], None, source="patrol")  # type: ignore[arg-type]
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
