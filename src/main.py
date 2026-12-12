@@ -448,21 +448,20 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
           docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
-        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す（namespace規約は
-          docs/architecture/invariants.mdの「タグnamespace」節）
+        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
-        - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
-          （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
+        - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen}。resolvesでaskの条件を閉じるならそのaskに書き、無ければquestion必須で
+          recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
           新規作成
+        - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
-        resolved_conditions・supersedes/pins_transferred・judged_asksが付く。
+        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
@@ -2544,7 +2543,7 @@ def get_asks(
 # resolve_askのactionごとに受け付ける引数（ask_id/action以外）。和集合はresolve_askの
 # シグネチャと一致させる（tests/unit/test_resolve_ask_tool.pyが検証する）。
 _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
-    "answer": frozenset({"answer_body"}),
+    "answer": frozenset({"answer_body", "decision_id", "decided_by"}),
     "triage": frozenset(
         {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
     ),
@@ -2569,36 +2568,36 @@ def resolve_ask(
     tags: list[str] | None = None,
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
+    decision_id: int | None = None,
+    decided_by: str | None = None,
 ) -> dict:
     """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
 
     actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
     - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
-      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する
+      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する。decision_idを渡すと記録済みの
+      その決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。一般化ルールの発効は
+      一般化ルールの発効は
       メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
     - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
-      同一内容の再postは5分間拒否。similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。statusを問わず
-      呼べるが、要求元セッションが2件以上のaskは拒否
+      similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
+      2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
-        ask_id: 対象ask ID
-        action: "answer"|"triage"|"withdraw"|"unsubscribe"
-        answer_body: answerで必須。回答本文（空不可、8000字以内）
-        verdict: triageで必須。"promote"|"dismiss"
-        decision: promoteで必須。生成するdecisionの内容
-        reason: promoteではdecisionの理由（必須）。withdrawでは取り下げ理由（必須。自己裁定なら根拠のask/decision）
-        title: promote時のdecisionの見出し（35字以内）
-        tags: promote時のdecisionのタグ
-        topic_id: promoteで必須。decisionを紐付けるトピックID
+        answer_body: answerで必須（decision_id指定時は任意）。回答本文（8000字以内）
+        decision_id / decided_by: answerで任意。答えた決定と誰が決めたか（human|claude）
+        verdict: triageで必須
+        decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
+            title（35字以内）・tagsは任意。reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
 
     Returns:
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
+            （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
         withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
@@ -2616,6 +2615,14 @@ def resolve_ask(
         )
     session_id = get_caller_session_id()
     if action == "answer":
+        if decision_id is not None:
+            return ask_service.settle_with_decision(
+                ask_id, decision_id, answer_body=answer_body, decided_by=decided_by,
+                session_id=session_id,
+            )
+        if decided_by is not None:
+            # 決定に結ばない回答で誰が選んだかは分からないとして残す（askボードから答えたものだけhuman）
+            return _resolve_ask_error("decided_by is taken only with decision_id")
         if answer_body is None:
             return _resolve_ask_error("answer_body is required for action='answer'")
         return ask_service.answer_ask(ask_id, answer_body, session_id=session_id)

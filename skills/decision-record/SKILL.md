@@ -93,13 +93,21 @@ user-invocable: false
 
 旧い置き方の `[議論中]` decisionが条件の束縛先になっているときだけは書き方が違う。結論の decision から問いの decision へ `add_relation(relation_type="supersedes")` で置き換えの関係を張るだけでよく、`update_goal` は呼ばない（したがって上記の判定待ちの確認も発生しない）。この置き換えが張られた時点で、束縛した条件は次の読み出しから済と読まれる。決着前に条件を `satisfied` に書き換えると、束縛先がまだ済でないため崩れとして扱われる。
 
+## askの外で決まったことを記録するとき（答えを待っていたaskを閉じる）
+
+人どうしの話し合いや別の場で決まったことを人から伝え聞いて記録するときは、その話を問うていたaskが受け箱で答えを待ったまま残りやすい。記録する前に `get_asks`（openと、`triage_pending_only` で振り分け待ち）で同じ話のaskを探し、この決定が答えになっているaskのidを `add_decisions` の item の `answers_asks: [<ask id>]` に渡す。同じ書き込みでそのaskはこの決定に振り分けられて閉じ、askに結ばれたgoalの条件も閉じ、積んだセッションには回答として届く。人が決めたので `ask: {"decided_by": "human"}`（選択肢があれば `chosen` も）を付ける。
+
+- 問いを読んでこの決定が答えになっていると言えるaskだけを渡す。語が似ているだけのaskは渡さない（別の問いを閉じてしまう）
+- 記録した後に気づいたとき（応答の `open_asks_this_may_answer` に出た、など）は `resolve_ask(action="answer", ask_id=<ask>, decision_id=<この決定のid>, decided_by="human")` で閉じる。`resolve_ask(action="triage", verdict="promote")` は同じ内容の決定をもう1件作るので使わない
+- メタask（一般化ルールの裁定）は渡せない。いつもどおり `resolve_ask(action="triage")` で振り分ける
+
 ## 判断の履歴を残す（itemのask）
 
 選択肢を出して人に選んでもらった決定と、人に「任せる」と委ねられてClaudeが選んだ決定には、`add_decisions` の item に `ask` を付ける。似た問いが次に出たとき、過去に誰が選んだか・推奨が覆されたかを引けるようにするため。自分で決めてよい運用判断や、選択肢の無い単純な承認には付けない。
 
 - `decided_by`（必須）: 人が選んだら `"human"`、委ねられてClaudeが選んだら `"claude"`
 - `recommended`: 選ぶ前に勧めた案。`chosen`: 選ばれた案。`choices` を渡すなら両方ともそのどれかと一字一句同じにする
-- `resolves` でaskに結ばれた条件を閉じるとき（受け箱のaskへの答えを記録するとき）は `decided_by`・`chosen`（と、ask側に無ければ `recommended`）だけを渡す。問い・選択肢はask側にあるので渡さない
+- `resolves` でaskに結ばれた条件を閉じるとき・`answers_asks` でaskを閉じるとき（受け箱のaskへの答えを記録するとき）は `decided_by`・`chosen`（と、ask側に無ければ `recommended`）だけを渡す。問い・選択肢はask側にあるので渡さない
 - それ以外（その場で聞いて決めた）は `question`（何を決めたかを問いの形で）と、出した選択肢を `choices` に書く。振り分け済みのaskが1件作られ、応答の `judged_asks` に返る
 
 ## 新しい合意が古い合意を覆したとき（置き換えの印）

@@ -810,9 +810,10 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 SETTLES_HINT = (
     "open_asks_this_may_answerは、まだ回答待ちのaskのうち、いま書いた記録と珍しい語を2つ以上共有するもの。"
     "別の場で答えが出たaskを開いたままにしないため、問いを読み、この記録が答えになっていれば"
-    "resolve_ask(action=\"answer\", answer_body=決まった中身を1〜2行で)で回答する（積んだセッションが"
-    "回答で起き、振り分けもいつもどおり進む）。askがgoalの条件に結ばれているなら、update_goalで"
-    "その条件の束縛をこの記録に張り替えて閉じてもよい。答えになっていなければ何もしない"
+    "resolve_ask(action=\"answer\", ask_id=そのask, decision_id=いま書いた決定のid, decided_by=決めたのが"
+    "人ならhuman)で、そのaskをその決定に振り分けて閉じる（新しい決定は作らない。積んだセッションは回答で起きる）。"
+    "次からは、記録する前に同じ話のaskを探し、add_decisionsのitemのanswers_asksに渡せば同じ書き込みで閉じる。"
+    "答えになっていなければ何もしない"
 )
 _SETTLES_MAX_ASKS = 3
 # 書き込みのたびに語へ分ける開いたaskの数の上限（新しい順）。それより古い開いたaskは、

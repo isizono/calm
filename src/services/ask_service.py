@@ -1047,8 +1047,9 @@ def answer_ask_with_conn(
         "next_step": (
             "質問したセッションには回答が届いたことが自動で知らされる。"
             "振り分けは回答を読んで作業を続けるセッションが行う: 答えを決定として残すなら"
-            "add_decisionsのitemにresolves=[このaskのgoal_conditionsでstateがopenの条件id]を付けて記録し、"
-            "結んだ条件が無いaskやメタaskはresolve_ask(action=\"triage\")でpromote/dismissへ振り分ける。"
+            "add_decisionsのitemにanswers_asks=[このaskのid]を付けて記録する（同じ書き込みでこの決定に振り分ける）。"
+            "決定がもう記録済みならresolve_ask(action=\"answer\", decision_id=その決定)で振り分け、"
+            "メタaskはresolve_ask(action=\"triage\")でpromote/dismissへ振り分ける。"
             "残さないならresolve_ask(action=\"triage\", verdict=\"dismiss\")で閉じる。"
         ),
         "_notify_wanted": notify_wanted,
@@ -1086,8 +1087,11 @@ def settle_by_record_with_conn(
     record_type: str,
     record_id: int,
     session_id: str | None = None,
+    answer_body: str | None = None,
+    decided_by: str | None = None,
 ) -> dict:
-    """答えを書いた記録（add_decisions / add_logs の resolves）で、ask を振り分け済みまで進める。
+    """答えを書いた記録（add_decisions / add_logs の resolves、add_decisions の answers_asks、
+    resolve_ask の decision_id）で、ask を振り分け済みまで進める。
 
     呼び出し側のトランザクションの中で使う。open なら answered にしてから、answered で
     未振り分けなら、decision の記録は promoted（promoted_decision_id にその decision）、
@@ -1097,7 +1101,9 @@ def settle_by_record_with_conn(
     書き、内部番号は書かない。振り分けたら、同じ ask に束縛された別の条件
     （ask が二つ以上の goal の作業を止めていたときの、ほかの goal の条件）も
     close_ask_conditions_with_conn で satisfied にし、束縛をその記録に向ける。resolves で
-    閉じる条件そのものは、呼び出し側が先に束縛を記録へ向けておく。
+    閉じる条件そのものは、呼び出し側が先に束縛を記録へ向けておく。answer_body を渡せば
+    open からの回答本文にそれを使い（無ければ記録の題から作る）、decided_by は回答に残す
+    誰が選んだか（無ければ不明）。
 
     Returns:
         {"answered": bool, "_notify_wanted": bool}（answered は open から回答したか）
@@ -1113,9 +1119,10 @@ def settle_by_record_with_conn(
     answered = False
     notify_wanted = False
     if row["status"] == "open":
-        # 誰が選んだかはこの経路では分からない（add_decisionsのitemにaskを書けば後で埋まる）
+        # 誰が選んだかは渡されなければ分からない（add_decisionsのitemにaskを書けば後で埋まる）
         result = answer_ask_with_conn(
-            conn, ask_id, f"答えは{label}「{title}」に記録した", session_id=session_id, decided_by=None
+            conn, ask_id, answer_body or f"答えは{label}「{title}」に記録した",
+            session_id=session_id, decided_by=decided_by,
         )
         if "error" in result:
             return result
@@ -1151,6 +1158,129 @@ def settle_by_record_with_conn(
         rebind=(record_type, record_id),
     )
     return {"answered": answered, "_notify_wanted": notify_wanted}
+
+
+def check_settleable_by_decision_with_conn(
+    conn: sqlite3.Connection, ask_id: int, settled_to: frozenset[int] = frozenset()
+) -> bool:
+    """決定で閉じられる ask か確かめる。閉じられなければ ValueError。
+
+    閉じられるのは、open か、回答済みで振り分け前の通常の ask。メタ ask（kind='meta'）は
+    一般化ルールの発効に人の promote 裁定と配置を要するので、決定に結んで自動で振り分けない。
+    settled_to（同じ add_decisions の呼び出しで先に作った決定）のどれかにもう振り分け済みなら、
+    同じ ask を二つの item に渡しただけなので、エラーにせず False（閉じる必要なし）を返す。
+
+    Returns: 閉じる必要があれば True
+    """
+    row = conn.execute(
+        "SELECT status, triage, kind, promoted_decision_id FROM asks WHERE id = ?", (ask_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"ask {ask_id} not found")
+    if row["kind"] == "meta":
+        raise ValueError(
+            f"ask {ask_id} is a meta ask; settle it with resolve_ask(action=\"triage\") "
+            "after rule placement, not by linking a decision"
+        )
+    if row["status"] == "promoted" and row["promoted_decision_id"] in settled_to:
+        return False
+    if not (row["status"] == "open" or (row["status"] == "answered" and row["triage"] is None)):
+        raise ValueError(
+            f"ask {ask_id} is {row['status']} and no longer waiting; only open asks or answered "
+            "asks awaiting triage can be closed by a decision"
+        )
+    return True
+
+
+def parse_answers_asks(value: object) -> list[int]:
+    """add_decisions の item の answers_asks を検証し、重複を除いた ask id の列を返す。不正なら ValueError。"""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in value
+    ):
+        raise ValueError("answers_asks must be a list of ask ids (integers)")
+    return list(dict.fromkeys(value))
+
+
+def settle_asks_by_decision_with_conn(
+    conn: sqlite3.Connection,
+    ask_ids: list[int],
+    decision_id: int,
+    notify_asks: list[int],
+    session_id: str | None = None,
+) -> list[int]:
+    """add_decisions の answers_asks: 決定の答えになった ask を、その決定に振り分けて閉じる。
+
+    item の SAVEPOINT の中で呼ぶ。閉じられるかは呼び出し側が check_settleable_by_decision_with_conn
+    で先に確かめ、閉じる必要のある ask だけを渡す（resolves が同じ ask を先に閉じていれば、
+    ここでは何もしない）。通知が要る
+    ask の id は notify_asks に積み、commit 後に呼び出し側が書く。
+
+    Returns: 閉じた（この決定に振り分けた）ask の id
+    """
+    for ask_id in ask_ids:
+        settled = settle_by_record_with_conn(conn, ask_id, "decision", decision_id, session_id=session_id)
+        if "error" in settled:
+            raise ValueError(f"answers_asks: {settled['error']['message']}")
+        if settled["_notify_wanted"]:
+            notify_asks.append(ask_id)
+    return list(ask_ids)
+
+
+def settle_with_decision(
+    ask_id: int,
+    decision_id: int,
+    answer_body: str | None = None,
+    decided_by: str | None = None,
+    session_id: str | None = None,
+) -> dict:
+    """記録済みの決定でaskを閉じる（resolve_ask(action="answer", decision_id=...)）。
+
+    会話の外や別のセッションで決まり、決定はもう記録した後に、答えを待っていた ask を
+    その決定に振り分ける。open なら回答してから（answer_body が無ければ決定の題から作る）、
+    回答済みで振り分け前ならそのまま（元の回答を残し、answer_body は使わない）、
+    promoted（promoted_decision_id にその決定）にする。新しい決定は作らない。decided_by は
+    渡せば上書きする（add_decisions の item の ask と同じ）。
+
+    Returns: {"id", "status": "promoted", "promoted_decision_id", "answered"} または {"error": ...}
+    """
+    if decided_by is not None and decided_by not in VALID_DECIDED_BY:
+        return _validation_error(f"decided_by must be one of {list(VALID_DECIDED_BY)}")
+    conn = get_connection()
+    try:
+        if conn.execute(
+            "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NULL", (decision_id,)
+        ).fetchone() is None:
+            return _validation_error(f"decision {decision_id} not found (or retracted)")
+        try:
+            check_settleable_by_decision_with_conn(conn, ask_id)
+        except ValueError as e:
+            return _validation_error(str(e))
+        settled = settle_by_record_with_conn(
+            conn, ask_id, "decision", decision_id, session_id=session_id,
+            answer_body=answer_body, decided_by=decided_by,
+        )
+        if "error" in settled:
+            conn.rollback()
+            return settled
+        if decided_by is not None and not settled["answered"]:
+            # 回答済みから振り分けたときも、誰が決めたかを残す
+            conn.execute("UPDATE asks SET decided_by = ? WHERE id = ?", (decided_by, ask_id))
+        conn.commit()
+        if settled["_notify_wanted"]:
+            ask_notify.write_notification(ask_id, "answered")
+        return {
+            "id": ask_id,
+            "status": "promoted",
+            "promoted_decision_id": decision_id,
+            "answered": settled["answered"],
+        }
+    except Exception as e:
+        conn.rollback()
+        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+    finally:
+        conn.close()
 
 
 # ========================================
@@ -1277,8 +1407,8 @@ def record_decision_judgment_with_conn(
         given = [f for f in ("question", "context", "choices") if judgment.get(f) is not None]
         if given:
             raise ValueError(
-                f"ask: {', '.join(given)} cannot be given when resolves closes a condition bound to "
-                "an ask (that ask already has them); give only decided_by/recommended/chosen"
+                f"ask: {', '.join(given)} cannot be given when resolves or answers_asks closes an ask "
+                "(that ask already has them); give only decided_by/recommended/chosen"
             )
         results = []
         for ask_id in bound_ask_ids:
@@ -1307,14 +1437,14 @@ def record_decision_judgment_with_conn(
     question = judgment.get("question")
     if not question:
         raise ValueError(
-            "ask.question is required unless resolves closes a condition bound to an ask"
+            "ask.question is required unless resolves or answers_asks closes an ask"
         )
     fingerprint = compute_fingerprint16(normalize_text(question))
     # 同じ問いが受け箱で答えを待っている（open か、回答済みで振り分け前）なら、別の行を作らず
     # その ask の条件を resolves で閉じさせる。作ると同じ判断が2行に割れ、受け箱の ask は残り続ける
     pending = conn.execute(
         """
-        SELECT 1 FROM asks
+        SELECT id FROM asks
         WHERE fingerprint = ? AND (status = 'open' OR (status = 'answered' AND triage IS NULL))
         LIMIT 1
         """,
@@ -1322,8 +1452,8 @@ def record_decision_judgment_with_conn(
     ).fetchone()
     if pending:
         raise ValueError(
-            "ask: the same question is waiting in the inbox (open or answered, not triaged); "
-            "pass its goal_conditions ids (get_asks) in resolves instead of ask.question"
+            f"ask: the same question is waiting in the inbox as ask {pending['id']} (open or answered, "
+            f"not triaged); pass answers_asks=[{pending['id']}] instead of ask.question"
         )
     row = conn.execute(
         "SELECT COALESCE(title, decision) AS t FROM decisions WHERE id = ?", (decision_id,)

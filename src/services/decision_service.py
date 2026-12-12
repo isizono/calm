@@ -131,6 +131,13 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
               created要素に judged_asks [{ask_id, created}] が付く
+            - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
+              結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
+              （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
+              人どうしの話し合いなどaskの外で決まったことを記録するとき、答えを待っていたaskを
+              開いたまま残さないため。askが無い・openでも振り分け待ちでもない・メタaskのときは
+              itemエラー。askを渡せばそのaskにdecided_by・chosenを書く（resolvesと同じ）。
+              created要素に answered_asks [ask_id] が付く
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -177,7 +184,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
     # ask_service は decision_service を import しているため遅延 import にする
     from src.services import ask_service
 
-    created = []
+    created: list[dict[str, Any]] = []
     errors = []
     notify_asks: list[int] = []
     inline_ask_ids: list[int] = []
@@ -202,6 +209,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 resolves = parse_resolves(item.get("resolves"))
                 supersedes = _parse_supersedes(item.get("supersedes"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
+                answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -289,6 +297,16 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     conn, "decision", decision_id, decision=decision, reason=reason
                 )
 
+                # answers_asksで閉じるaskは、resolvesが条件を閉じて状態を進める前に確かめる
+                # （閉じられないaskを含むならitemごと巻き戻す。同じ呼び出しの先のitemで
+                # もう閉じたaskは二度閉じない）
+                answers_asks = [
+                    ask_id for ask_id in answers_asks
+                    if ask_service.check_settleable_by_decision_with_conn(
+                        conn, ask_id, frozenset(c["decision_id"] for c in created)
+                    )
+                ]
+
                 # resolvesが閉じる条件のうちaskに結ばれたもの。条件の束縛は次で記録へ張り替わるので先に読む
                 bound_ask_ids = (
                     ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment else []
@@ -300,11 +318,19 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     conn, resolves, "decision", decision_id, item_notify, session_id=caller_session_id
                 )
 
+                # この決定が答えになったaskを、条件に結ばれていなくてもこの決定に振り分けて閉じる
+                # （人どうしの話し合いなど、askの外で決まったことを記録するとき）
+                answered_asks = ask_service.settle_asks_by_decision_with_conn(
+                    conn, answers_asks, decision_id, item_notify, session_id=caller_session_id
+                )
+
                 # この決定で答えた判断（誰が選んだか・推奨・選ばれた答え）をaskの行に残す。
                 # 結んだaskが無ければ、その場で決めた判断としてaskを1件作る
                 judged_asks = (
                     ask_service.record_decision_judgment_with_conn(
-                        conn, judgment, decision_id, bound_ask_ids, session_id=caller_session_id
+                        conn, judgment, decision_id,
+                        list(dict.fromkeys(bound_ask_ids + answered_asks)),
+                        session_id=caller_session_id,
                     )
                     if judgment else []
                 )
@@ -377,6 +403,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     created_item["resolved_conditions"] = resolved
                 if judged_asks:
                     created_item["judged_asks"] = judged_asks
+                if answered_asks:
+                    created_item["answered_asks"] = answered_asks
                 created.append(created_item)
 
             except Exception as e:
