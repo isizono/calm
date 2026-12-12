@@ -1533,3 +1533,42 @@ def test_regenerate_embedding_refreshes_topic_vec(temp_db, mock_embedding_server
     )[0]
     assert vec == serialize_float32(regenerated)
     assert tv == vec
+
+
+def test_backfill_own_failure_does_not_rearm_backfill(temp_db, monkeypatch):
+    """バックフィル自身のリクエストが失敗しても、次の呼び出しでバックフィルを走らせ直さない
+
+    同じチャンクが毎回失敗する（CPU推論が60秒を超える等）と、検索・書き込みのたびに
+    バックフィルが走り直し、失敗するリクエストを埋め込みサーバーへ送り続けてしまう。
+    """
+    runs = []
+
+    class FailingOpener:
+        def open(self, *args, **kwargs):
+            raise OSError("encode timed out")
+
+    def failing_backfill():
+        runs.append("run")
+        emb._encode_batch(["slow chunk"], "document")
+        return 0
+
+    monkeypatch.setattr(emb, "_NO_PROXY_OPENER", FailingOpener())
+    monkeypatch.setattr(emb, "backfill_embeddings", failing_backfill)
+    monkeypatch.setattr(emb, "backfill_topic_embeddings", lambda: 0)
+    monkeypatch.setattr(emb, "backfill_tag_embeddings", lambda: 0)
+    monkeypatch.setattr(emb, "_backfill_done", False)
+    monkeypatch.setattr(emb, "_backfill_started", False)
+    monkeypatch.setattr(emb, "_backfill_thread", None)
+    monkeypatch.setattr(emb, "_server_initialized", False)
+    monkeypatch.setattr(emb, "_ensure_server_running", lambda: True)
+
+    assert emb._ensure_initialized() is True
+    first_thread = emb._backfill_thread
+    first_thread.join(timeout=10)
+    assert runs == ["run"]
+    # バックフィルの失敗で _server_initialized は下りるので、次の呼び出しは初期化をやり直す
+    assert emb._server_initialized is False
+
+    assert emb._ensure_initialized() is True
+    assert emb._backfill_thread is first_thread
+    assert runs == ["run"]

@@ -89,7 +89,7 @@ _backfill_thread: threading.Thread | None = None
 
 # サーバーに繋がらなかった（記録の埋め込みを作れなかった）ことがあるか。立っていれば、
 # 次にサーバーへ繋がったとき、済んだはずのバックフィルをもう一度走らせて、停止中に
-# 書かれた記録・タグの埋め込みを拾う。_ensure_initialized の中では _init_lock 保持中に
+# 書かれた記録・タグの埋め込みを拾う。バックフィルのスレッド自身の失敗では立てない。_ensure_initialized の中では _init_lock 保持中に
 # 読み書きし、_encode_batch の失敗経路ではロック無しで立てる（_server_initialized と同じく
 # bool の代入のみ）。
 _backfill_rearm = False
@@ -314,7 +314,11 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
         logger.warning(f"encode_batch failed: {e}")
         global _server_initialized, _backfill_rearm
         _server_initialized = False
-        _backfill_rearm = True
+        # バックフィル自身の失敗では立てない。立てると、同じチャンクが毎回失敗する
+        # （CPU推論が60秒を超える等）とき、検索・書き込みのたびにバックフィルが
+        # 走り直し、失敗するリクエストを埋め込みサーバーへ送り続ける
+        if threading.current_thread() is not _backfill_thread:
+            _backfill_rearm = True
         return None
 
 
