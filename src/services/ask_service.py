@@ -296,6 +296,7 @@ def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id:
     判定済みの goal の条件は、ask を閉じても close_ask_conditions_with_conn が触らない（判定で
     見送られている）。差し戻しで open に戻した後にこれを呼び、判定済みの間に閉じた ask の条件を、
     その時に閉じていたら閉じたのと同じ形にする。答えも取り下げも済んだ問いが、人待ちに戻らないため。
+    ask が閉じたのが判定より前なら触らない（そのとき閉じた条件を人が open に戻していれば、それを残す）。
     - promoted: satisfied にし、束縛を昇格した決定へ向ける
     - dismissed: satisfied
     - withdrawn: add_ask が自動で足した条件は waived、condition_ids で結んだ条件は束縛を外して open
@@ -306,9 +307,10 @@ def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id:
     rows = conn.execute(
         """
         SELECT DISTINCT k.id, k.status, k.promoted_decision_id
-        FROM goal_conditions gc JOIN asks k ON k.id = gc.bound_id
+        FROM goal_conditions gc JOIN asks k ON k.id = gc.bound_id JOIN goals g ON g.id = gc.goal_id
         WHERE gc.goal_id = ? AND gc.bound_type = 'ask' AND gc.state = 'open'
           AND k.status IN ('promoted', 'dismissed', 'withdrawn')
+          AND COALESCE(k.triaged_at, k.withdrawn_at) >= g.judged_at
         ORDER BY k.id
         """,
         (goal_id,),

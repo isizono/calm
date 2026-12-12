@@ -1064,6 +1064,32 @@ class TestReopenWithAskClosedMeanwhile:
         row = _condition_row(cond_id)
         assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", None, None)
 
+    def test_condition_reopened_by_hand_before_judging_stays_open(self, temp_db):
+        """判定より前にaskが閉じ、人が条件をopenに戻していたなら、差し戻しでそれを閉じ直さない。"""
+        act = _activity()
+        goal_id = _new_goal(act, handle="reopen-by-hand", conditions=[{"statement": "c", "actor": "claude"}])[
+            "goal_id_raw"
+        ]
+        ask_id = ak.add_ask("キャッシュはLRUでよい？", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        cond_id = conn_first_condition_id(goal_id) + 1
+        ak.answer_ask(ask_id, "どちらでもよい")
+        ak.triage_ask(ask_id, "dismiss", dismiss_reason="記録不要")
+        assert _condition_row(cond_id)["state"] == "satisfied"
+        gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "open", "note": "まだ決まっていない"}])
+        conn = get_connection()
+        try:
+            # 判定がaskの振り分けより後の時刻になるようにする（同じ秒に収まると見分けられない）
+            conn.execute("UPDATE asks SET triaged_at = datetime('now', '-1 minute') WHERE id = ?", (ask_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        gs.judge_goal(goal_id, "failed", note="一旦やめる")
+
+        gs.update_goal(goal_id, reopen_reason="続ける")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", "ask", ask_id)
+
     def test_still_open_ask_condition_comes_back_as_human_wait(self, temp_db):
         goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-open")
 
