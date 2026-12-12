@@ -357,6 +357,37 @@ class TestPagination:
         assert len(result["items"]) == 2  # ログ1 + ログ2
         assert result["total"] == 3  # 全3件
 
+    def test_before_with_t_separator_and_offset_compares_as_time(self, topic):
+        """beforeは'T'区切りでもタイムゾーン付きでも、時刻として比べる（UTCに直す）"""
+        tid = topic["topic_id"]
+        conn = get_connection()
+        try:
+            _insert_log(conn, tid, "朝", "朝", "2025-06-01 08:00:00")
+            _insert_log(conn, tid, "夜", "夜", "2025-06-01 20:00:00")
+            conn.commit()
+        finally:
+            conn.close()
+
+        t_sep = get_timeline(topic_id=tid, before="2025-06-01T12:00:00")
+        assert [i["title"] for i in t_sep["items"]] == ["朝"]
+
+        # +09:00の21:00はUTCの12:00
+        with_offset = get_timeline(topic_id=tid, before="2025-06-01T21:00:00+09:00")
+        assert [i["title"] for i in with_offset["items"]] == ["朝"]
+
+    def test_before_with_fraction_keeps_items_in_the_same_second(self, topic):
+        """beforeに秒未満があれば、その秒ちょうどの記録はbeforeより前として返る"""
+        tid = topic["topic_id"]
+        conn = get_connection()
+        try:
+            _insert_log(conn, tid, "同じ秒", "同じ秒", "2025-06-01 08:00:00")
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = get_timeline(topic_id=tid, before="2025-06-01 08:00:00.500")
+        assert [i["title"] for i in result["items"]] == ["同じ秒"]
+
     def test_limit_restricts_results(self, topic):
         """limitで取得件数を制限できる"""
         tid = topic["topic_id"]
