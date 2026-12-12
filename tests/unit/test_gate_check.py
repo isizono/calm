@@ -513,6 +513,28 @@ def test_parse_diff_lines_unquotes_c_style_quoted_non_ascii_path():
     assert detect_ddl_in_code(lines) == []
 
 
+def test_parse_diff_lines_strips_trailing_tab_git_adds_to_paths_with_spaces():
+    """空白を含むパスのヘッダには git が末尾タブを付ける(クォート有無とも)。
+    残すとパスが `notes/a b.md\t` になり、.md の除外が効かず DROP TABLE が ddl_in_code に数えられる。"""
+    diff_text = (
+        'diff --git a/notes/a b.md b/notes/a b.md\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/notes/a b.md\t\n"
+        "@@ -0,0 +1 @@\n"
+        "+DROP TABLE old;\n"
+        'diff --git "a/notes/\\350\\250\\255 x.md" "b/notes/\\350\\250\\255 x.md"\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        '+++ "b/notes/\\350\\250\\255 x.md"\t\n'
+        "@@ -0,0 +1 @@\n"
+        "+DROP TABLE old;\n"
+    )
+    lines = parse_diff_lines(diff_text)
+    assert [dl.path for dl in lines] == ["notes/a b.md", "notes/設 x.md"]
+    assert detect_ddl_in_code(lines) == []
+
+
 # ---------------------------------------------------------------------------
 # AST 抽出(public_if_delta)
 # ---------------------------------------------------------------------------

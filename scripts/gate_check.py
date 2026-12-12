@@ -323,6 +323,9 @@ def _unquote_c_style(path: str) -> str:
 
 
 def _strip_diff_prefix(path: str) -> str | None:
+    # 空白を含むパスには git が `--- a/a b.py\t` のように末尾タブを付ける(クォート時も同じ)
+    if path.endswith("\t"):
+        path = path[:-1]
     if path == "/dev/null":
         return None
     path = _unquote_c_style(path)
