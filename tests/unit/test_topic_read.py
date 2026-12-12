@@ -258,6 +258,22 @@ def test_get_topics_since_no_match(temp_db):
     assert result["topics"] == []
 
 
+def test_get_topics_alias_and_canonical_tag_together(temp_db):
+    """別名と正規名を両方渡しても、同じタグとして絞り込む（0件にならない）"""
+    from src.services.tag_service import update_tag
+
+    add_topic(title="Tagged", description="d", tags=["domain:calm"])
+    add_topic(title="Untagged", description="d", tags=["domain:other"])
+    add_topic(title="Legacy", description="d", tags=["domain:calm-legacy"])
+    assert "error" not in update_tag("domain:calm-legacy", canonical="domain:calm")
+
+    result = get_topics(tags=["domain:calm-legacy", "domain:calm"])
+
+    assert "error" not in result
+    assert result["total_count"] == 2
+    assert sorted(t["title"] for t in result["topics"]) == ["Legacy", "Tagged"]
+
+
 def test_get_topics_since_without_tags(temp_db):
     """tags未指定 + sinceで全トピックから日付フィルタ"""
     t1 = add_topic(title="Old", description="Desc", tags=["domain:a"])

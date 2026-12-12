@@ -33,6 +33,29 @@ class RelationEndpointNotFoundError(LookupError):
         self.entity_id = entity_id
 
 
+def _ensure_living_supersede_source_with_conn(conn: sqlite3.Connection, source_id: int) -> None:
+    """置き換えの新しい側が取り消し済みなら RetractedSupersedeSourceError。
+
+    インポートは出どころの履歴（取り消し済みの後継からの辺）をそのまま写すので、これを通さない。
+    """
+    if conn.execute(
+        "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NOT NULL", (source_id,)
+    ).fetchone():
+        raise RetractedSupersedeSourceError(source_id)
+
+
+class RetractedSupersedeSourceError(ValueError):
+    """取り消し済みの決定を、置き換え（supersedes）の新しい側にしようとした。
+
+    取り消した後継は置き換えに数えない（生きた置き換え）ので、張っても古い決定は有効なまま。
+    それなのに pin だけが取り消し済みの側へ移ってしまうため、辺を張る前に拒否する。
+    """
+
+    def __init__(self, decision_id: int):
+        super().__init__(f"decision {decision_id} is retracted and cannot supersede other decisions")
+        self.decision_id = decision_id
+
+
 class LastMembershipError(ValueError):
     """decision/log の唯一の topic 所属を外そうとした。"""
 
@@ -446,11 +469,13 @@ def supersede_decisions_with_conn(
 
     add_relation(relation_type="supersedes") と同じ副作用（pin の付け替え、増えたときの
     両端の updated_at）を持つ。add_decisions の supersedes と、揺らぎの「改訂」の解決が使う。
-    端が無ければ RelationEndpointNotFoundError、循環なら ValueError。
+    端が無ければ RelationEndpointNotFoundError、source が取り消し済みなら RetractedSupersedeSourceError
+    （ValueError の派生）、循環なら ValueError。
 
     Returns:
         (追加件数, pin付け替え件数)
     """
+    _ensure_living_supersede_source_with_conn(conn, source_id)
     added, pins_transferred = _add_supersedes_with_conn(conn, source_id, target_ids)
     if added > 0:
         _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
@@ -617,6 +642,7 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
         elif relation_type == "supersedes":
             added = 0
             pins_transferred = 0
+            _ensure_living_supersede_source_with_conn(conn, source_id)
             for target in targets:
                 a, p = _add_supersedes_with_conn(conn, source_id, target["ids"])
                 added += a
@@ -649,6 +675,9 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
     except RelationEndpointNotFoundError as e:
         conn.rollback()
         return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+    except RetractedSupersedeSourceError as e:
+        conn.rollback()
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
     except ValueError as e:
         conn.rollback()
         logger.warning(f"add_relation rejected: {e}")
@@ -757,6 +786,7 @@ def _traverse_relations_with_conn(
     max_depth: int,
     catalog_types: set[str],
     min_depth: int = 0,
+    exclude_retracted: bool = False,
 ) -> list[dict]:
     """conn共有版: 再帰CTEでrelations_viewと同じ辺を辿り、到達可能な(type, id, depth)を返す。
 
@@ -770,6 +800,8 @@ def _traverse_relations_with_conn(
         max_depth: 最大深度
         catalog_types: 最終的にカタログへ含める entity_type の集合
         min_depth: 最小深度（デフォルト0）
+        exclude_retracted: Trueなら取り消し済みのdecision/log/materialへは進まない
+            （カタログにも経由にも使わない）。起点はそのまま扱う
 
     Returns:
         [{"entity_type": str, "entity_id": int, "depth": int}, ...]（(type, id)で重複なし）
@@ -785,6 +817,20 @@ def _traverse_relations_with_conn(
     type_list = sorted(catalog_types)
     type_placeholders = ",".join("?" * len(type_list))
 
+    def _not_retracted(type_expr: str, id_expr: str) -> str:
+        # 次に進む先が取り消し済みのdecision/log/materialなら辺を辿らない
+        if not exclude_retracted:
+            return ""
+        return f"""
+              AND NOT (
+                ({type_expr} = 'decision' AND EXISTS (
+                    SELECT 1 FROM decisions x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'log' AND EXISTS (
+                    SELECT 1 FROM discussion_logs x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'material' AND EXISTS (
+                    SELECT 1 FROM materials x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+              )"""
+
     rows = conn.execute(
         f"""
         WITH RECURSIVE reachable(entity_type, entity_id, depth) AS (
@@ -798,13 +844,13 @@ def _traverse_relations_with_conn(
             FROM reachable re
             JOIN relations r
               ON r.source_type = re.entity_type AND r.source_id = re.entity_id
-            WHERE re.depth < ? AND r.relation_type <> 'about'
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.target_type", "r.target_id")}
             UNION
             SELECT r.source_type, r.source_id, re.depth + 1
             FROM reachable re
             JOIN relations r
               ON r.target_type = re.entity_type AND r.target_id = re.entity_id
-            WHERE re.depth < ? AND r.relation_type <> 'about'
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.source_type", "r.source_id")}
             UNION
             SELECT 'activity', ad.dependency_id, re.depth + 1
             FROM reachable re
@@ -814,7 +860,7 @@ def _traverse_relations_with_conn(
             SELECT 'decision', ds.target_id, re.depth + 1
             FROM reachable re
             JOIN decision_supersedes ds ON ds.source_id = re.entity_id
-            WHERE re.depth < ? AND re.entity_type = 'decision'
+            WHERE re.depth < ? AND re.entity_type = 'decision'{_not_retracted("'decision'", "ds.target_id")}
         )
         SELECT DISTINCT entity_type, entity_id, MIN(depth) AS depth
         FROM reachable
@@ -894,6 +940,7 @@ def _get_map_with_conn(
 
     decision/logは_traverse_relations_with_connの走査（経由ノード）には使われるが、
     catalog_typesを{topic, activity, material}に絞っているため返却カタログには含まれない。
+    取り消し済みのdecision/log/materialは、ノードにも経由にも使わない。
     """
     rows = _traverse_relations_with_conn(
         conn,
@@ -901,6 +948,7 @@ def _get_map_with_conn(
         max_depth,
         catalog_types={"topic", "activity", "material"},
         min_depth=min_depth,
+        exclude_retracted=True,
     )
 
     # エンティティのタイプ別にIDを収集

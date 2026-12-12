@@ -401,6 +401,20 @@ class TestGetActivities:
         titles = [a["title"] for a in result["activities"]]
         assert titles == ["New pending", "Old pending"]
 
+    def test_get_activities_alias_and_canonical_tag_together(self, temp_db):
+        """別名と正規名を両方渡しても、同じタグとして絞り込む（0件にならない）"""
+        from src.services.tag_service import update_tag
+
+        add_activity(title="Canonical", description="Desc", tags=["domain:calm"], check_in=False)
+        add_activity(title="Legacy", description="Desc", tags=["domain:calm-legacy"], check_in=False)
+        add_activity(title="Other", description="Desc", tags=["domain:other"], check_in=False)
+        assert "error" not in update_tag("domain:calm-legacy", canonical="domain:calm")
+
+        result = get_activities(tags=["domain:calm-legacy", "domain:calm"], status="active")
+
+        assert result["total_count"] == 2
+        assert sorted(a["title"] for a in result["activities"]) == ["Canonical", "Legacy"]
+
     def test_get_activities_since_filter(self, temp_db):
         """since指定でupdated_at以降のアクティビティのみ返す"""
         add_activity(title="Old Activity", description="Desc", tags=DEFAULT_TAGS, check_in=False)

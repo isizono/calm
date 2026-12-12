@@ -15,7 +15,11 @@ from src.services.destabilization_service import (
     suggest_destabilized_candidates,
 )
 from src.services.relation_service import add_relation
-from src.services.supersede_service import get_superseded_by_batch
+from src.services.retract_service import retract
+from src.services.supersede_service import (
+    compute_destabilization_info_batch,
+    get_superseded_by_batch,
+)
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision
 
@@ -26,7 +30,8 @@ EMBEDDING_DIM = 384
 
 @pytest.fixture
 def decisions(temp_db):
-    """テスト用decisionを3件作成する（source=軸変更、target=影響先、revised_to=新結論）"""
+    """テスト用decisionを3件作成し、source→targetにdestabilizesの辺を張る
+    （source=軸変更、target=影響先、revised_to=新結論）"""
     topic = add_topic(title="テストトピック", description="テスト用", tags=DEFAULT_TAGS)
     tid = topic["topic_id"]
     result = add_decisions([
@@ -35,11 +40,17 @@ def decisions(temp_db):
         {"topic_id": tid, "decision": "改訂後decision", "reason": "改訂後理由"},
     ])
     created = result["created"]
-    return {
+    ids = {
         "source_id": created[0]["decision_id"],
         "target_id": created[1]["decision_id"],
         "revised_to_id": created[2]["decision_id"],
     }
+    linked = add_relation(
+        "decision", ids["source_id"], [{"type": "decision", "ids": [ids["target_id"]]}],
+        relation_type="destabilizes",
+    )
+    assert linked == {"added": 1}
+    return ids
 
 
 @pytest.fixture
@@ -132,30 +143,75 @@ class TestResolveDestabilizationValidation:
         assert _get_resolution_row(d["source_id"], d["target_id"]) is None
 
     def test_reaffirmed_nonexistent_target_rejected(self, decisions):
-        """reaffirmedで存在しないtarget_decision_idを指定するとFK制約違反でCONSTRAINT_VIOLATIONになり、行は追加されない"""
+        """reaffirmedで存在しないtarget_decision_idを指定すると、辺が無いのでNOT_FOUNDになり、行は追加されない"""
         d = decisions
         result = resolve_destabilization(d["source_id"], 999999, "reaffirmed")
         assert "error" in result
-        assert result["error"]["code"] == "CONSTRAINT_VIOLATION"
+        assert result["error"]["code"] == "NOT_FOUND"
         assert _get_resolution_row(d["source_id"], 999999) is None
 
     def test_retracted_nonexistent_target_rejected(self, decisions):
-        """retractedで存在しないtarget_decision_idを指定すると、retract経路のnot-foundでITEM_ERRORになり、行は追加されない"""
+        """retractedで存在しないtarget_decision_idを指定すると、辺が無いのでNOT_FOUNDになり、行は追加されない"""
         d = decisions
         result = resolve_destabilization(d["source_id"], 999999, "retracted")
         assert "error" in result
-        assert result["error"]["code"] == "ITEM_ERROR"
+        assert result["error"]["code"] == "NOT_FOUND"
         assert _get_resolution_row(d["source_id"], 999999) is None
 
     def test_retracted_nonexistent_source_rejected_without_retracting_target(self, decisions):
-        """retractedで存在しないsource_decision_idを指定すると、targetをretractする前にCONSTRAINT_VIOLATIONで拒否される"""
+        """retractedで存在しないsource_decision_idを指定すると、targetをretractする前にNOT_FOUNDで拒否される"""
         d = decisions
         result = resolve_destabilization(999999, d["target_id"], "retracted")
         assert "error" in result
-        assert result["error"]["code"] == "CONSTRAINT_VIOLATION"
+        assert result["error"]["code"] == "NOT_FOUND"
         assert _get_resolution_row(999999, d["target_id"]) is None
         # targetは実際にはretractされていない（副作用が発生する前に検証で止まる）
         assert _get_retracted_at(d["target_id"]) is None
+
+    def test_pair_without_destabilizes_edge_rejected_without_resolution_row(self, decisions):
+        """揺らぎの辺が無い組は解消できずNOT_FOUNDになる。解消行を書かないので、
+        後から同じ組に張った揺らぎは未解消として出る"""
+        d = decisions
+        result = resolve_destabilization(d["revised_to_id"], d["target_id"], "reaffirmed")
+        assert result["error"]["code"] == "NOT_FOUND"
+        assert _get_resolution_row(d["revised_to_id"], d["target_id"]) is None
+
+        add_relation(
+            "decision", d["revised_to_id"], [{"type": "decision", "ids": [d["target_id"]]}],
+            relation_type="destabilizes",
+        )
+        conn = get_connection()
+        try:
+            info = compute_destabilization_info_batch(conn, [d["target_id"]])[d["target_id"]]
+        finally:
+            conn.close()
+        assert info["destabilized_by"] == [d["source_id"], d["revised_to_id"]]
+
+    def test_retracted_on_pair_without_edge_does_not_retract_target(self, decisions):
+        """辺の無い組にresolution='retracted'を渡しても、targetは取り消されない"""
+        d = decisions
+        result = resolve_destabilization(d["revised_to_id"], d["target_id"], "retracted")
+        assert result["error"]["code"] == "NOT_FOUND"
+        assert _get_retracted_at(d["target_id"]) is None
+
+    def test_replaces_edge_alone_is_not_a_destabilization(self, decisions):
+        """同じ組に置き換え（replaces）の辺しか無ければ、揺らぎの解消としては扱わない"""
+        d = decisions
+        add_relation(
+            "decision", d["revised_to_id"], [{"type": "decision", "ids": [d["target_id"]]}],
+            relation_type="supersedes",
+        )
+        result = resolve_destabilization(d["revised_to_id"], d["target_id"], "reaffirmed")
+        assert result["error"]["code"] == "NOT_FOUND"
+
+    def test_revised_to_target_itself_rejected(self, decisions):
+        """改訂先にtarget自身を渡すとVALIDATION_ERRORで、解消行も置き換えの辺も書かない"""
+        d = decisions
+        result = resolve_destabilization(
+            d["source_id"], d["target_id"], "revised", revised_to_decision_id=d["target_id"]
+        )
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert _get_resolution_row(d["source_id"], d["target_id"]) is None
 
 
 class TestResolveDestabilizationReaffirmed:
@@ -246,6 +302,28 @@ class TestResolveDestabilizationRevised:
 
         assert result["error"]["code"] == "CIRCULAR_SUPERSEDES"
         assert _get_resolution_row(d["source_id"], d["target_id"]) is None
+
+
+    def test_revised_to_retracted_decision_rejected_without_resolution_row(self, decisions):
+        """取り消し済みの決定を改訂先にするとVALIDATION_ERRORで、解消行も置き換えの辺も残さない"""
+        d = decisions
+        retract("decision", [d["revised_to_id"]])
+        result = resolve_destabilization(
+            d["source_id"], d["target_id"], "revised",
+            revised_to_decision_id=d["revised_to_id"],
+        )
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert _get_resolution_row(d["source_id"], d["target_id"]) is None
+        conn = get_connection()
+        try:
+            replaces = conn.execute(
+                "SELECT COUNT(*) FROM decision_supersedes WHERE target_id = ? AND kind = 'replaces'",
+                (d["target_id"],),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert replaces == 0
 
 
 class TestResolveDestabilizationRetracted:

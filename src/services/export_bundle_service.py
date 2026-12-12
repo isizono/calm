@@ -37,6 +37,7 @@ from src.services.citations_pure import (
     TYPE_TO_TABLE,
     TYPE_TO_TITLE_EXPR,
     TYPES_WITH_RETRACT,
+    FenceTracker,
     check_target_exists,
     convert_raw_to_cite,
 )
@@ -136,14 +137,9 @@ def _rewrite_composite_keys(text: str, key_of) -> tuple[str, list[tuple[str, int
     """
     out_lines: list[str] = []
     resolved: list[tuple[str, int, str]] = []
-    in_fence = False
+    fence = FenceTracker()
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            out_lines.append(raw_line)
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             out_lines.append(raw_line)
             continue
         out_lines.append(_rewrite_cite_line(raw_line, key_of, resolved))
@@ -203,15 +199,10 @@ def _mask_residual_raw_literals(text: str) -> tuple[str, int]:
     ため、ここに残るのは「安全に変換できるか判断できない」形式のみと扱う)。
     """
     out_lines: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     total = 0
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            out_lines.append(raw_line)
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             out_lines.append(raw_line)
             continue
         masked_line, count = _mask_line(raw_line)

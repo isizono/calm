@@ -15,6 +15,8 @@ from src.services.citations_pure import (
     TYPE_TO_TABLE,
     check_target_exists,
     convert_raw_to_cite,
+    extract_citations,
+    truncate_keeping_cites,
 )
 
 
@@ -85,6 +87,51 @@ class TestCodeBlockSkip:
         assert "M#99" in out
         assert "{{cite:M#99}}" not in out
         assert counters["skipped_in_codeblock"] == 1
+
+
+class TestFenceMatchesOpeningMarker:
+    """フェンスは開いたのと同じ文字・同じ長さ以上の柵の行でだけ閉じる（CommonMark）"""
+
+    def test_tilde_line_inside_backtick_fence_keeps_block_open(self):
+        text = "```\nexample:\n~~~\nsee D#1\n```\nafter D#2"
+        out, counters = convert_raw_to_cite(text)
+        assert out == "```\nexample:\n~~~\nsee D#1\n```\nafter {{cite:D#2}}"
+        assert counters["skipped_in_codeblock"] == 1
+
+    def test_shorter_fence_does_not_close_longer_one(self):
+        text = "````\n```\nsee D#1\n````\nafter D#2"
+        out, _ = convert_raw_to_cite(text)
+        assert out == "````\n```\nsee D#1\n````\nafter {{cite:D#2}}"
+
+    def test_extract_citations_follows_same_rule(self):
+        text = "```\n~~~\n{{cite:D#1}}\n```\n{{cite:D#2}}"
+        assert extract_citations(text) == [("decision", 2)]
+
+
+class TestRetractedMarkerNotReconverted:
+    """internal flavor の出力 `[retracted X#NNN]` を書き戻しても、中のIDを再変換しない"""
+
+    def test_retracted_marker_kept(self):
+        text = "see [retracted M#5] and M#6"
+        out, counters = convert_raw_to_cite(text, target_validator=_allow_all)
+        assert out == "see [retracted M#5] and {{cite:M#6}}"
+        assert counters["skipped_in_existing_cite"] == 1
+
+    def test_plain_bracketed_word_retracted_still_converted(self):
+        """`[retracted ` の後がマーカーの形でなければ、通常どおり変換する"""
+        out, _ = convert_raw_to_cite("[retracted because of M#6]", target_validator=_allow_all)
+        assert out == "[retracted because of {{cite:M#6}}]"
+
+
+class TestTruncateKeepingCites:
+    def test_cut_inside_template_moves_before_it(self):
+        assert truncate_keeping_cites("ab {{cite:M#12}} cd", 6) == "ab "
+
+    def test_cut_outside_template_is_plain_slice(self):
+        assert truncate_keeping_cites("ab {{cite:M#12}} cd", 17) == "ab {{cite:M#12}} "
+
+    def test_short_text_unchanged(self):
+        assert truncate_keeping_cites("ab", 5) == "ab"
 
 
 class TestEscape:
