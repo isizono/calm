@@ -31,7 +31,7 @@ from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src import config
 from src.db import get_connection, get_db_path
-from src.harness import select_harness
+from src.harness import CodexHarness, select_harness
 from src.infra.plugin_install import resolve_installed_plugin_root
 from src.services import (
     ask_service,
@@ -699,13 +699,17 @@ def _build_habits_section(conn, session_id: str | None = None, source: str | Non
     コンテキストに保持されるかが実機未検証のため、鮮度判定の結果に関わらず
     安全側に倒してalways層全文フォールバックを注入する（verify_and_healによる
     ファイル修復自体は通常通り行う）。
+
+    Codexは~/.claude/rulesを読まないため、鮮度判定の結果に関わらず常に
+    always層全文フォールバックを注入する（同じ機械のClaude Code向けの
+    投影ファイル修復は通常通り行う）。
     """
     result = habit_projection.verify_and_heal(conn)
     status = result["status"]
     always_contents = result.get("always_contents")
     manifest = result.get("manifest")
 
-    if source == "compact":
+    if source == "compact" or isinstance(select_harness(), CodexHarness):
         return _build_degraded_habits_fallback(
             conn, always_contents=always_contents, manifest=manifest
         )

@@ -193,7 +193,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
-| `hooks/sanitize_tool_result_hook.py` | PostToolUse（`*`。calmツール以外は素通し） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
+| `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
 | `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る） |
 | `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |

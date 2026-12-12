@@ -35,17 +35,15 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
-from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
 from src.services.feedback_rules import (  # noqa: E402
     PENDING_STUMBLES_SQL,
     evaluate_condition,
     maintenance_hint,
 )
-
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 MAX_SHOWN = 3
 UTTERANCE_BUDGET_CHARS = 1000
@@ -65,7 +63,7 @@ BOOTSTRAP_MESSAGE = (
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _connect() -> sqlite3.Connection | None:

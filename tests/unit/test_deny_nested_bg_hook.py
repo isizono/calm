@@ -61,6 +61,17 @@ class TestCommandSpawnsBg:
             "CLAUDE --bg",  # 全て大文字
             'pwsh -Command "claude --bg"',  # pwsh -Command (長形式) 経由
             'powershell -Command "claude --bg"',  # powershell -Command (長形式) 経由
+            "bash -lc 'claude --bg task'",  # 結合した短いフラグ (-l と -c)
+            "sh -ec 'claude --bg task'",  # 結合した短いフラグ (-e と -c)
+            "bash -o pipefail -c 'claude --bg'",  # -c の前に別のオプション
+            "env FOO=1 claude --bg task",  # env と変数代入の前置き
+            "env -i PATH=/usr/bin claude --bg",  # env のオプションと変数代入
+            "env -u HOME claude --bg",  # env の引数付きオプション
+            "/usr/bin/env claude --bg",  # パス指定の env
+            "time claude --bg task",  # time 前置き
+            "sudo -u someone claude --bg",  # sudo と引数付きオプション
+            "nice -n 10 claude --bg",  # nice と引数付きオプション
+            "nohup env FOO=1 time claude --bg",  # 前置きの重ね掛け
         ],
     )
     def test_matches(self, command):
@@ -83,6 +94,9 @@ class TestCommandSpawnsBg:
             "cat file | grep 'claude --bg'",
             'bash -c "echo hello"',  # -c の中身が bg 起動ではない
             "bash -c 'grep \"claude --bg\" file'",  # -c の中身も文字列参照のみ
+            "bash -C 'claude --bg'",  # -C は noclobber であり -c ではない
+            "env FOO=1 echo claude --bg",  # env の後の先頭語が claude ではない
+            "time grep 'claude --bg' file",
         ],
     )
     def test_does_not_match(self, command):

@@ -264,6 +264,59 @@ class TestReadTranscriptEntriesFromOffset:
         assert [e.content[0]["text"] for e in entries] == ["a"]
         assert offset == transcript.stat().st_size
 
+    def test_書きかけの末尾行はオフセットに含めず書き終わった後に読める(self, tmp_path):
+        """Stop hookの読み出し時点でappend途中だった行を、次回の差分読みで拾える。
+
+        書きかけ行をオフセットに含めてしまうと、行が完成した後も二度と読まれない。
+        行の途中で切れたUTF-8の多バイト文字も同じ経路で失われないことを確かめる。
+        """
+        transcript = tmp_path / "t.jsonl"
+        first = (json.dumps({"type": "user", "message": {"content": "1件目"}}) + "\n").encode()
+        second = (
+            json.dumps(
+                {"type": "user", "message": {"content": "日本語の2件目"}},
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        # 多バイト文字の途中で切る（「日」の3バイト目の手前）
+        cut = second.index("日".encode()) + 2
+        transcript.write_bytes(first + second[:cut])
+        harness = ClaudeCodeHarness()
+
+        entries1, offset1, _ = harness.read_transcript_entries_from_offset(
+            str(transcript), 0
+        )
+        assert [e.content[0]["text"] for e in entries1] == ["1件目"]
+        assert offset1 == len(first)
+
+        with open(transcript, "ab") as f:
+            f.write(second[cut:])
+        entries2, offset2, reset = harness.read_transcript_entries_from_offset(
+            str(transcript), offset1
+        )
+
+        assert [e.content[0]["text"] for e in entries2] == ["日本語の2件目"]
+        assert offset2 == transcript.stat().st_size
+        assert reset is False
+
+    def test_改行で終わらない完結した末尾行は読み込む(self, tmp_path):
+        """末尾に改行が無くてもJSONとして完結していれば取りこぼさない。"""
+        transcript = tmp_path / "t.jsonl"
+        transcript.write_text(
+            '{"type": "user", "message": {"content": "a"}}\n'
+            '{"type": "user", "message": {"content": "b"}}',
+            encoding="utf-8",
+        )
+        harness = ClaudeCodeHarness()
+
+        entries, offset, _ = harness.read_transcript_entries_from_offset(
+            str(transcript), 0
+        )
+
+        assert [e.content[0]["text"] for e in entries] == ["a", "b"]
+        assert offset == transcript.stat().st_size
+
 
 class TestRewriteTranscriptEntry:
     def test_uuid一致行だけを書き換え他行は保持する(self, tmp_path):
