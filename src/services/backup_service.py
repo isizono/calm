@@ -62,6 +62,7 @@ class RestoreResult:
     prerestore_row_counts: dict[str, int] = field(default_factory=dict)
     restored_row_counts: dict[str, int] = field(default_factory=dict)
     compatibility_note: str | None = None
+    baseline_snapshot_path: str | None = None
 
 
 class RestoreBlockedError(RuntimeError):
@@ -101,12 +102,32 @@ def get_row_counts(db_path: str) -> dict[str, int]:
         conn.close()
 
 
+def _snapshot_sort_key(path: Path) -> tuple[str, str, int, str]:
+    """スナップショットのファイル名を取得順に並べるキー。
+
+    名前は`discussion_<日付>_<時刻>[_<連番>]`。同一秒の衝突で振る連番(_2, _3, ..., _10)は
+    文字列順だと_10が_2より前に来るので、数値として比べる(連番なしは1番目)。
+    """
+    stem = path.name
+    for suffix in (SNAPSHOT_DB_SUFFIX, SNAPSHOT_JSON_SUFFIX):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    parts = stem[len(SNAPSHOT_PREFIX):].split("_")
+    date = parts[0]
+    time = parts[1] if len(parts) > 1 else ""
+    counter = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
+    return (date, time, counter, stem)
+
+
 def _get_latest_json(snapshot_dir: Path) -> dict | None:
     """指定ディレクトリ直下の最新メタデータJSONを読み込む。なければNone。"""
     if not snapshot_dir.exists():
         return None
 
-    json_files = sorted(snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_JSON_SUFFIX}"), reverse=True)
+    json_files = sorted(
+        snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_JSON_SUFFIX}"), key=_snapshot_sort_key, reverse=True
+    )
     if not json_files:
         return None
 
@@ -366,7 +387,7 @@ def _rotate_snapshots(
     賄う）。除外により一時的にmax_snapshotsを超えることは許容する。
     """
     protected = _resolve_protected(protect_paths)
-    db_files = sorted(snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}"))
+    db_files = sorted(snapshot_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}"), key=_snapshot_sort_key)
     excess = len(db_files) - max_snapshots
     for oldest_db in db_files:
         if excess <= 0:
@@ -396,7 +417,7 @@ def _rotate_periodic_with_promotion(
         _date_part(p.name) for p in daily_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}")
     }
 
-    db_files = sorted(periodic_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}"))
+    db_files = sorted(periodic_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}"), key=_snapshot_sort_key)
     excess = len(db_files) - max_snapshots
     for oldest_db in db_files:
         if excess <= 0:
@@ -461,7 +482,9 @@ def verify_snapshot(snapshot_path: str) -> dict:
         return {"path": str(path), "ok": False, "error": f"ファイルが見つかりません: {snapshot_path}"}
 
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # パスをURIへそのまま埋め込むと?・#・%を含むパスで別のパスを開いてしまうので、
+        # パーセントエンコードしたfile: URIにする
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     except sqlite3.Error as e:
         return {"path": str(path), "ok": False, "error": str(e)}
 
@@ -590,6 +613,8 @@ def restore_snapshot(
       3. schema_head比較による互換性警告。巻き戻し疑いはyes=Trueでのみ続行
       4. 復元前の現行DBをkind=prerestoreで自動退避（backup API不可なら生ファイルコピー）
       5. 復元本体（既定はsqlite3.backup()、file_copy=Trueでファイル直接置換 + -wal/-shm削除）
+      6. 復元後のDBでperiodicスナップショットを取り、ヘルスチェックの基準を復元した状態に
+         揃える（基準が復元前の行数のままだと、古い世代へ戻した減少を毎回異常と判定し続ける）
     """
     from src.db import get_db_path
 
@@ -701,6 +726,13 @@ def restore_snapshot(
 
     restored_row_counts = get_row_counts(db_path)
 
+    # 6. ヘルスチェック基準の更新。失敗しても復元自体は済んでいるので結果は返す
+    baseline_snapshot_path: str | None = None
+    try:
+        baseline_snapshot_path = str(take_snapshot(db_path, kind="periodic", protect_paths=protect))
+    except (sqlite3.Error, OSError) as e:
+        logger.warning(f"restore: 復元後の基準スナップショット取得に失敗: {e}")
+
     return RestoreResult(
         restored_from=str(snapshot_file),
         db_path=db_path,
@@ -710,6 +742,7 @@ def restore_snapshot(
         prerestore_row_counts=prerestore_row_counts,
         restored_row_counts=restored_row_counts,
         compatibility_note=compat.note,
+        baseline_snapshot_path=baseline_snapshot_path,
     )
 
 
@@ -785,6 +818,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         print(f"[info] {result.compatibility_note}")
     if result.prerestore_path:
         print(f"復元前の状態を退避: {result.prerestore_path}")
+    if result.baseline_snapshot_path:
+        print(f"復元後の状態をヘルスチェックの基準として保存: {result.baseline_snapshot_path}")
 
     print("行数の変化 (復元前 -> 復元後):")
     tables = sorted(set(result.prerestore_row_counts) | set(result.restored_row_counts))
