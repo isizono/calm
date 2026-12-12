@@ -839,3 +839,31 @@ def test_shadow_report_skips_materials_without_valid_machine_block(temp_db, caps
     report = json.loads(capsys.readouterr().out)
     assert report["total_packages"] == 0
     assert report["unparseable_packages"] == 1
+
+
+def test_shadow_report_excludes_retracted_materials(temp_db, capsys):
+    """取り下げた go-package 資材は shadow 集計(件数・乖離・連続記録)に入れない。"""
+    from src.services.material_service import add_material
+    from src.services.retract_service import retract
+
+    kept = add_material(
+        title="GO: kept",
+        content=_shadow_pkg_content(1, "post_veto_candidate", "post_veto_candidate", "none", "sha-a"),
+        tags=["go-package", "domain:calm"],
+        source="test",
+    )
+    withdrawn = add_material(
+        title="GO: withdrawn",
+        content=_shadow_pkg_content(2, "post_veto_candidate", "pre_go", "false_negative", "sha-a"),
+        tags=["go-package", "domain:calm"],
+        source="test",
+    )
+    assert "error" not in kept
+    assert "error" not in retract("material", [withdrawn["material_id"]])
+
+    rc = main(["shadow-report", "--db", temp_db])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["total_packages"] == 1
+    assert report["divergence_counts"]["false_negative"] == 0
+    assert report["divergence_counts"]["none"] == 1

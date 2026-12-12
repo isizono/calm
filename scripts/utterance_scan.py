@@ -49,8 +49,8 @@ def _text_of(content: object) -> str | None:
 def _utterance_of(d: dict) -> str | None:
     """transcriptの1行が人間の発話ならその文を返す。"""
     if d.get("type") == "user" and not d.get("isMeta") and not d.get("toolUseResult"):
-        text = _text_of(d.get("message", {}).get("content"))
-    elif d.get("type") == "attachment" and d.get("attachment", {}).get("type") == "queued_command":
+        text = _text_of((d.get("message") or {}).get("content"))
+    elif d.get("type") == "attachment" and (d.get("attachment") or {}).get("type") == "queued_command":
         text = d["attachment"].get("prompt")
         text = text if isinstance(text, str) else None
     else:
@@ -69,9 +69,11 @@ def _read_lines(path: Path) -> Iterator[dict]:
     with path.open(encoding="utf-8") as f:
         for line in f:
             try:
-                yield json.loads(line)
+                d = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(d, dict):
+                yield d
 
 
 def iter_transcript_utterances(root: Path) -> Iterator[tuple[str, str, str]]:

@@ -13,6 +13,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 
 # プロジェクトルートをパスに追加（src.services.* の参照用）
@@ -40,6 +41,16 @@ def _categorize_warning(warning: str) -> str:
     return "other"
 
 
+def readonly_uri(db_path: str) -> str:
+    """DBパスを読み取り専用で開く SQLite URI(`file:<path>?mode=ro`)にする。
+
+    URI では `?` `#` がパスの終わり、`%` がエスケープの始まりとして解釈されるため、
+    パスを百分率エンコードしてから埋め込む(区切り文字の `/` `\\` `:` はそのまま残す)。
+    """
+    escaped = urllib.parse.quote(db_path, safe="/\\:")
+    return f"file:{escaped}?mode=ro"
+
+
 def _open_readonly_connection(db_path: str) -> sqlite3.Connection:
     """書き込みクエリを拒否する読み取り専用DB接続を開く。
 
@@ -47,7 +58,7 @@ def _open_readonly_connection(db_path: str) -> sqlite3.Connection:
     片方だけでは環境（SQLiteのビルドオプション・URI未対応ドライバ等）によって
     すり抜ける可能性があるため両方を掛ける。
     """
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn

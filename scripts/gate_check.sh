@@ -14,10 +14,15 @@ trap 'rm -rf "$tmp"' EXIT
 git fetch -q origin main 2>/dev/null || true
 
 if git show origin/main:scripts/gate_check.py > "$tmp/gate_check.py" 2>/dev/null; then
-  exec python3 "$tmp/gate_check.py" "$@"
+  status=0
+  python3 "$tmp/gate_check.py" "$@" || status=$?
 else
   # 検出器がまだ main に未マージの導入初期のみ: worktree 版で代用し、
   # その旨を verdict に残す(detector_source=worktree)。
   script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-  exec python3 "$script_dir/gate_check.py" --detector-source worktree "$@"
+  status=0
+  python3 "$script_dir/gate_check.py" --detector-source worktree "$@" || status=$?
 fi
+# exec で置き換えると EXIT trap が走らず一時ディレクトリが残るため、子プロセスとして
+# 実行してから終了コードを引き継ぐ(set -e で非0が trap 前に打ち切られないよう || で受ける)。
+exit "$status"

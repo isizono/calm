@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -178,6 +179,10 @@ def test_ddl_in_code_comment_false_positive_is_locked_in():
     [
         "conn.execute('DELETE FROM foo WHERE id = ?')",
         "conn.execute('UPDATE foo SET bar = ?')",
+        "conn.execute('UPDATE OR IGNORE foo SET bar = ?')",
+        "conn.execute('UPDATE OR REPLACE foo SET bar = ?')",
+        'conn.execute(\'UPDATE "foo" SET bar = ?\')',
+        "conn.execute('UPDATE main.foo SET bar = ?')",
         "shutil.rmtree(path)",
         "os.remove(path)",
     ],
@@ -461,6 +466,75 @@ def test_parse_diff_lines_tracks_added_and_removed_line_numbers():
     assert added[0].text == "new line one"
 
 
+def test_parse_diff_lines_keeps_hunk_lines_that_look_like_file_headers():
+    """内容が `++ ` で始まる追加行(diff上 `+++ ...`)や `-- ` で始まる削除行(diff上 `--- ...`)を
+    ファイルヘッダと取り違えず、ハンクの行数どおりに追加/削除行として拾う。
+    取り違えると後続の追加行が丸ごと落ち、DROP TABLE などを検出し損ねる。"""
+    diff_text = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "index 1..2 100644\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+++ counter\n"
+        '+conn.execute("DROP TABLE t")\n'
+        "diff --git a/m.sql b/m.sql\n"
+        "--- a/m.sql\n"
+        "+++ b/m.sql\n"
+        "@@ -1,2 +0,0 @@\n"
+        "--- note\n"
+        "-DROP TABLE t;\n"
+    )
+    lines = parse_diff_lines(diff_text)
+    assert [(dl.path, dl.sign, dl.text) for dl in lines] == [
+        ("src/x.py", "+", "++ counter"),
+        ("src/x.py", "+", 'conn.execute("DROP TABLE t")'),
+        ("m.sql", "-", "-- note"),
+        ("m.sql", "-", "DROP TABLE t;"),
+    ]
+    assert [(f.path, f.lineno, f.status) for f in detect_ddl_in_code(lines) if f.path == "src/x.py"] == [
+        ("src/x.py", 2, "counted")
+    ]
+
+
+def test_parse_diff_lines_unquotes_c_style_quoted_non_ascii_path():
+    """core.quotepath=true の diff ヘッダ(`+++ "b/docs/\\350..."`)を元のパスへ戻す。
+    戻さないと docs/ と .md の除外が効かず、日本語名の文書の DROP TABLE が ddl_in_code に数えられる。"""
+    diff_text = (
+        'diff --git "a/docs/\\350\\250\\255\\350\\250\\210.md" "b/docs/\\350\\250\\255\\350\\250\\210.md"\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        '+++ "b/docs/\\350\\250\\255\\350\\250\\210.md"\n'
+        "@@ -0,0 +1 @@\n"
+        "+DROP TABLE old;\n"
+    )
+    lines = parse_diff_lines(diff_text)
+    assert [(dl.path, dl.text) for dl in lines] == [("docs/設計.md", "DROP TABLE old;")]
+    assert detect_ddl_in_code(lines) == []
+
+
+def test_parse_diff_lines_strips_trailing_tab_git_adds_to_paths_with_spaces():
+    """空白を含むパスのヘッダには git が末尾タブを付ける(クォート有無とも)。
+    残すとパスが `notes/a b.md\t` になり、.md の除外が効かず DROP TABLE が ddl_in_code に数えられる。"""
+    diff_text = (
+        'diff --git a/notes/a b.md b/notes/a b.md\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/notes/a b.md\t\n"
+        "@@ -0,0 +1 @@\n"
+        "+DROP TABLE old;\n"
+        'diff --git "a/notes/\\350\\250\\255 x.md" "b/notes/\\350\\250\\255 x.md"\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        '+++ "b/notes/\\350\\250\\255 x.md"\t\n'
+        "@@ -0,0 +1 @@\n"
+        "+DROP TABLE old;\n"
+    )
+    lines = parse_diff_lines(diff_text)
+    assert [dl.path for dl in lines] == ["notes/a b.md", "notes/設 x.md"]
+    assert detect_ddl_in_code(lines) == []
+
+
 # ---------------------------------------------------------------------------
 # AST 抽出(public_if_delta)
 # ---------------------------------------------------------------------------
@@ -644,6 +718,20 @@ def test_run_detector_handles_quoted_non_ascii_paths(git_repo: Path):
     assert verdict["reason"] == "axis_a_hit"
 
 
+def test_run_detector_excludes_quoted_non_ascii_docs_path_from_ddl(git_repo: Path):
+    """core.quotepath=true の環境で日本語名の docs/*.md に DDL 語を書いても ddl_in_code に数えない。"""
+    subprocess.run(["git", "-C", str(git_repo), "config", "core.quotepath", "true"], check=True)
+    (git_repo / "README").write_text("x\n")
+    base_sha = _commit_all(git_repo, "base")
+    (git_repo / "docs").mkdir()
+    (git_repo / "docs" / "設計.md").write_text("DROP TABLE old;\n", encoding="utf-8")
+    head_sha = _commit_all(git_repo, "add doc")
+
+    verdict = run_detector(git_repo, base_sha, head_sha)
+    assert [f for f in verdict["axis_a"]["findings"] if f["detector"] == "ddl_in_code"] == []
+    assert verdict["errors"] == []
+
+
 def test_render_markdown_produces_expected_sections():
     verdict = {
         "classification": "pre_go",
@@ -699,3 +787,30 @@ def test_gate_check_sh_falls_back_to_worktree_when_fetch_fails(tmp_path: Path):
     assert result.returncode == 0, result.stderr
     verdict = json.loads(result.stdout)
     assert verdict["detector_source"] == "worktree"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="gate_check.shはbash専用で、gate.ymlもubuntu-latest限定で実行する")
+def test_gate_check_sh_removes_its_temp_dir(tmp_path: Path):
+    """gate_check.sh は検出器を取り出した一時ディレクトリを、実行後に消して終わる。"""
+    gate_sh = _PROJECT_ROOT / "scripts" / "gate_check.sh"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "foo.py").write_text("x = 1\n")
+    base_sha = _commit_all(repo, "base")
+    (repo / "src" / "foo.py").write_text("x = 2\n")
+    head_sha = _commit_all(repo, "change")
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+
+    result = subprocess.run(
+        ["sh", str(gate_sh), "--repo", str(repo), "--base", base_sha, "--head", head_sha, "--format", "json"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TMPDIR": str(tmpdir)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["detector_source"] == "worktree"
+    assert list(tmpdir.iterdir()) == []

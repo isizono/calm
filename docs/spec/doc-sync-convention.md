@@ -27,7 +27,7 @@ last-synced-migration: 0048
 | `watch-tags` | カンマ区切りのタグ一覧（OR条件）。このタグ群を持つ decision が `last-synced` より後に増えたら stale |
 | `watch-direction` | `true` のとき、`layer:direction` decision の追加・supersede（`decision_supersedes.created_at` で判定）を監視対象に含める |
 | `watch-migrations` | `true` のとき、`migrations/` の最大ファイル番号が `last-synced-migration` を超えたら stale |
-| `last-synced` | 直近の同期日（`YYYY-MM-DD`）。`watch-tags` / `watch-direction` の起点日時として使う |
+| `last-synced` | 直近の同期日（`YYYY-MM-DD`）。`watch-tags` / `watch-direction` の起点として使う。同期日のうちに作られた記録は同期済みとみなし、翌日以降に増えたものだけを数える |
 | `last-synced-migration` | 直近同期時点の最新 migration 番号（4桁ゼロ埋め文字列） |
 
 ドキュメント更新者は、内容を同期させたら `last-synced` / `last-synced-migration` を書き換える。マーカーが無いドキュメントは checker / lint のいずれからもスキップされる（対象外として扱われる）。
