@@ -3553,7 +3553,9 @@ if __name__ == "__main__":
 
         try:
             _start_embedding_warmup()
-            from src.services.zone_bridge_service import start_sync_thread as _start_zone_sync
+            from src.services.zone_bridge_service import (
+                start_sync_thread as _start_zone_sync,
+            )
 
             _start_zone_sync()
             logger.info(f"Starting HTTP server on {HTTP_HOST}:{HTTP_PORT}")
