@@ -27,10 +27,10 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
 from src.beta import is_enabled  # noqa: E402
-from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
 from src.services.feedback_rules import origin_repo  # noqa: E402
 from src.services.skill_card_rules import (  # noqa: E402
@@ -41,7 +41,6 @@ from src.services.skill_card_rules import (  # noqa: E402
 )
 
 BETA_FEATURE = "skill-cards"
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 MAX_SHOWN = 2
 BUDGET_CHARS = 1200
@@ -55,7 +54,7 @@ def _connect() -> sqlite3.Connection | None:
     if is_remote_connection():
         return None
     try:
-        conn = sqlite3.connect(env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH)), timeout=5.0)
+        conn = sqlite3.connect(resolve_db_path(), timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         return conn

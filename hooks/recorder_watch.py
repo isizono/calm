@@ -45,6 +45,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.hook_db_path import resolve_db_path
 from hooks.hook_state import HookState
 from hooks.hook_transcript import (
     _extract_short_name,
@@ -53,14 +54,11 @@ from hooks.hook_transcript import (
 )
 from hooks.recorder_marker import remove_marker, touch_marker
 from hooks.remote_mode import is_remote_connection
-from src.env_compat import env_get
 from src.harness import select_harness
 from src.harness.claude_code import ClaudeCodeHarness
 from src.harness.interface import TranscriptEntry
 from src.infra.lock_file import is_process_alive
 from src.infra.process_signature import process_start_signature
-
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 POLL_INTERVAL_SECONDS = 10
 
@@ -331,7 +329,7 @@ def _total_chars(chunkable: list[_Line]) -> int:
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _topic_candidates(db_path: str, activity_id: int | None) -> list[dict] | None:
