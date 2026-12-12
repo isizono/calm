@@ -355,6 +355,34 @@ class TestImportFile:
 
         assert result["error"]["code"] == "FILE_ERROR"
 
+    def test_symlinked_skill_dir_via_skill_md_is_still_rejected(self, temp_db, tmp_path):
+        """SKILL.md を指しても、その親（skill のディレクトリ）がリンクなら扱わない。"""
+        real = tmp_path / "elsewhere" / "deploy"
+        real.mkdir(parents=True)
+        (real / "SKILL.md").write_text("x", encoding="utf-8")
+        skills = tmp_path / ".claude" / "skills"
+        skills.mkdir(parents=True)
+        os.symlink(real, skills / "deploy")
+
+        result = _import("deploy", skills / "deploy" / "SKILL.md")
+
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert _card_row("deploy") is None
+
+    def test_dotdot_through_symlink_does_not_count_as_under_rules(self, temp_db, tmp_path):
+        """rules の下のリンクを '..' で抜けた先は、字面が rules の下に見えても扱わない。"""
+        outside = tmp_path / "outside"
+        (outside / "inner").mkdir(parents=True)
+        (outside / "secret.md").write_text("# 外\n", encoding="utf-8")
+        rules = tmp_path / ".claude" / "rules"
+        rules.mkdir(parents=True)
+        os.symlink(outside / "inner", rules / "link")
+
+        result = _import("secret", str(rules / "link") + "/../secret.md", summary="外のファイル")
+
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert (outside / "secret.md").exists()
+
     @pytest.mark.parametrize(
         "relative",
         [

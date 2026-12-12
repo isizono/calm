@@ -147,12 +147,16 @@ def _resolve_source(path: str) -> tuple[Path, str]:
         raise ValueError("シンボリックリンクは扱いません。リンク先を指してください")
     if p.name == "SKILL.md":
         p = p.parent
-    lexical = Path(os.path.normpath(p))
+        if p.is_symlink():
+            raise ValueError("シンボリックリンクは扱いません。リンク先を指してください")
     resolved = p.resolve()
+    # '..' を含むパスは、リンクを辿る前の字面と実体とで指す場所が食い違いうる
+    # （リンクの下の '..' はリンク先の親へ行く）ので、字面の形では認めない
+    candidates = (resolved,) if ".." in p.parts else (Path(os.path.normpath(p)), resolved)
     if resolved.is_dir():
         if not (resolved / "SKILL.md").is_file():
             raise ValueError(f"{resolved} に SKILL.md がありません")
-        if not any(c.parent.name == "skills" and c.parent.parent.name == ".claude" for c in (lexical, resolved)):
+        if not any(c.parent.name == "skills" and c.parent.parent.name == ".claude" for c in candidates):
             raise ValueError("skill は .claude/skills/<名前>/ の形の場所だけ扱えます（プラグインの skill は対象外）")
         return resolved, "skill"
     if resolved.is_file():
@@ -161,7 +165,7 @@ def _resolve_source(path: str) -> tuple[Path, str]:
         habits_path = Path(config.HABITS_RULES_PATH).expanduser().resolve()
         if resolved == habits_path:
             raise ValueError("habits の投影ファイルはカードにせず、habit 側で止めてください")
-        for candidate in (lexical, resolved):
+        for candidate in candidates:
             for parent in candidate.parents:
                 if parent.name == "rules" and parent.parent.name == ".claude":
                     return resolved, "rule"
