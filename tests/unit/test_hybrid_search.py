@@ -1204,6 +1204,41 @@ def test_degraded_key_absent_when_tag_not_found(temp_db, disable_embedding):
     assert "degraded" not in result
 
 
+def test_search_same_tag_twice_in_filter_matches_like_once(temp_db, disable_embedding):
+    """tags に同じタグを2回並べても、1回指定したときと同じ記録が返る。
+
+    重複を数えると「全指定タグを持つ」条件が満たせなくなり、必ず0件になっていた。
+    """
+    add_topic(title="alphabet soup", description="alphabet soup body", tags=["domain:dup"])
+    add_topic(title="alphabet other", description="alphabet other body", tags=["domain:dupother"])
+
+    once = search_service.search(keyword="alphabet", tags=["domain:dup"])
+    twice = search_service.search(keyword="alphabet", tags=["domain:dup", "domain:dup"])
+
+    assert "error" not in twice
+    assert [r["title"] for r in twice["results"]] == [r["title"] for r in once["results"]]
+    assert {r["title"] for r in twice["results"]} == {"alphabet soup"}
+
+
+def test_search_alias_and_canonical_in_filter_match_canonical(temp_db, disable_embedding):
+    """別名タグと canonical を両方指定しても（domain 引数での指定を含む）、canonical を持つ記録が返る。
+
+    別名は canonical の tag_id に読み替わるため、同じ tag_id が2回数えられて0件になっていた。
+    """
+    from src.services.tag_service import update_tag
+
+    add_topic(title="alias holder", description="alphabet body", tags=["domain:canon"])
+    add_topic(title="alias creator", description="unrelated", tags=["domain:canon", "domain:alias-x"])
+    assert "error" not in update_tag("domain:alias-x", canonical="domain:canon")
+
+    by_tags = search_service.search(keyword="alphabet", tags=["domain:canon", "domain:alias-x"])
+    by_domain = search_service.search(keyword="alphabet", domain="alias-x", tags=["domain:canon"])
+
+    assert "error" not in by_tags
+    assert {r["title"] for r in by_tags["results"]} == {"alias holder"}
+    assert {r["title"] for r in by_domain["results"]} == {"alias holder"}
+
+
 
 # ========================================
 # find_similar_topics テスト
@@ -1959,6 +1994,32 @@ def test_include_details_true_topic_decisions_limit(temp_db, mock_embedding_mode
     assert len(result["results"]) >= 1
     item = result["results"][0]
     assert len(item["details"]["recent_decisions"]) == 3
+
+
+def test_include_details_topic_recent_decisions_exclude_retracted(temp_db, mock_embedding_model):
+    """include_details=True + topic型: 取り下げた決定は recent_decisions に入らず、残りの有効な決定で3件を埋める"""
+    from src.services.retract_service import retract
+
+    topic = add_topic(
+        title="取り下げ除外テスト用トピック",
+        description="取り下げた決定を出さない",
+        tags=DEFAULT_TAGS,
+    )
+    for i in range(3):
+        add_decision(topic_id=topic["topic_id"], decision=f"有効な決定{i}", reason=f"理由{i}")
+    withdrawn = add_decision(topic_id=topic["topic_id"], decision="取り下げた決定", reason="古い")
+    assert "error" not in retract("decision", [withdrawn["decision_id"]])
+
+    result = search_service.search(
+        keyword="取り下げ除外テスト用",
+        entity_type="topic",
+        include_details=True,
+    )
+
+    assert "error" not in result
+    item = next(r for r in result["results"] if r["title"] == "取り下げ除外テスト用トピック")
+    decisions = [d["decision"] for d in item["details"]["recent_decisions"]]
+    assert decisions == ["有効な決定2", "有効な決定1", "有効な決定0"]
 
 
 def test_include_details_true_topic_description_truncated(temp_db, mock_embedding_model):

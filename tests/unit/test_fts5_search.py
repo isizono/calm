@@ -992,6 +992,26 @@ def test_get_by_ids_single_material(temp_db):
     assert "activity_id" not in item["data"]
 
 
+def test_get_by_ids_retracted_material_has_retracted_at(temp_db):
+    """get_by_ids: 取り下げた material には decision / log と同じく retracted_at が付き、有効なものには付かない"""
+    from src.services.retract_service import retract
+
+    withdrawn = add_material(title="取り下げる素材", content="本文", tags=["domain:test"], source="テスト")
+    alive = add_material(title="残す素材", content="本文", tags=["domain:test"], source="テスト")
+    assert "error" not in retract("material", [withdrawn["material_id"]])
+
+    result = search_service.get_by_ids([
+        {"type": "material", "id": withdrawn["material_id"]},
+        {"type": "material", "id": alive["material_id"]},
+    ])
+
+    withdrawn_data = result["results"][0]["data"]
+    alive_data = result["results"][1]["data"]
+    assert withdrawn_data["title"] == "取り下げる素材"
+    assert isinstance(withdrawn_data["retracted_at"], str) and withdrawn_data["retracted_at"]
+    assert "retracted_at" not in alive_data
+
+
 # ========================================
 # タグLIKE検索テスト（FTS5テスト内）
 # ========================================

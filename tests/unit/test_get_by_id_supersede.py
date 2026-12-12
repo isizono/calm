@@ -130,6 +130,38 @@ class TestGetByIdsSupersedeInfo:
         assert data["superseded_by"] == d_new["decision_id"]
         assert data["retracted_at"] is not None
 
+    def test_string_id_of_superseded_decision_is_read_as_integer(self, topic_id):
+        """id を数字の文字列で渡しても、数値で渡したときと同じく supersede 情報が付く
+
+        文字列のまま supersede の一括判定に渡していたため、判定結果の引き当てで KeyError になり、
+        supersede された決定だけ取得が例外で落ちていた。
+        """
+        d_old = add_decision(decision="文字列idの古い決定", reason="理由", topic_id=topic_id)
+        d_new = add_decision(decision="文字列idの新しい決定", reason="理由", topic_id=topic_id)
+        _link_supersede(d_new["decision_id"], d_old["decision_id"])
+
+        res = get_by_ids([{"type": "decision", "id": str(d_old["decision_id"])}])
+
+        assert "error" not in res
+        data = res["results"][0]["data"]
+        assert data["decision"] == "文字列idの古い決定"
+        assert data["is_superseded"] is True
+        assert data["superseded_by"] == d_new["decision_id"]
+
+    @pytest.mark.parametrize("bad_id", ["abc", "1.5", True, 2.5, ""])
+    def test_non_integer_id_is_validation_error_for_that_item(self, topic_id, bad_id):
+        """整数として読めない id は、その項目だけ VALIDATION_ERROR になり、他の項目は取得できる"""
+        d = add_decision(decision="並びの有効な決定", reason="理由", topic_id=topic_id)
+
+        res = get_by_ids([
+            {"type": "decision", "id": bad_id},
+            {"type": "decision", "id": d["decision_id"]},
+        ])
+
+        assert "error" not in res
+        assert res["results"][0]["error"]["code"] == "VALIDATION_ERROR"
+        assert res["results"][1]["data"]["decision"] == "並びの有効な決定"
+
 
 class TestGetByIdsSupersedeQueryCount:
     def test_multiple_decisions_issue_single_supersede_query(self, topic_id, monkeypatch):

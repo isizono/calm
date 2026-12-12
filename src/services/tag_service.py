@@ -649,7 +649,7 @@ def search_tags(
 ) -> dict:
     """タグをキーワード検索する（LIKE + ベクトル KNN のハイブリッド）。
 
-    チャネル1: タグ名LIKE部分一致（usage_count降順）
+    チャネル1: タグ名LIKE部分一致（name 単体と namespace:name の両方。usage_count降順）
     チャネル2: tag_vec KNN検索（embedding_service.search_similar_tags）
     統合: シンプルRRF（2チャネル）
 
@@ -675,7 +675,10 @@ def search_tags(
         conn = get_connection()
         try:
             # --- チャネル1: LIKE部分一致 ---
-            like_pattern = f"%{query}%"
+            # query の "%" "_" "\" は文字そのものとして一致させる。name 単体と
+            # namespace:name の両方に当てる（"domain:calm" のような指定でも引ける）。
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pattern = f"%{escaped}%"
             if namespace is not None:
                 like_rows = conn.execute(
                     """
@@ -689,11 +692,12 @@ def search_tags(
                       (SELECT COUNT(*) FROM material_tags WHERE tag_id = t.id) AS usage_count
                     FROM tags t
                     LEFT JOIN tags AS ct ON t.canonical_id = ct.id
-                    WHERE t.name LIKE ? AND t.namespace = ?
+                    WHERE (t.name LIKE ? ESCAPE '\\' OR (CASE WHEN t.namespace != '' THEN t.namespace || ':' || t.name ELSE t.name END) LIKE ? ESCAPE '\\')
+                      AND t.namespace = ?
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, namespace, limit * 5),
+                    (like_pattern, like_pattern, namespace, limit * 5),
                 ).fetchall()
             else:
                 like_rows = conn.execute(
@@ -708,11 +712,11 @@ def search_tags(
                       (SELECT COUNT(*) FROM material_tags WHERE tag_id = t.id) AS usage_count
                     FROM tags t
                     LEFT JOIN tags AS ct ON t.canonical_id = ct.id
-                    WHERE t.name LIKE ?
+                    WHERE (t.name LIKE ? ESCAPE '\\' OR (CASE WHEN t.namespace != '' THEN t.namespace || ':' || t.name ELSE t.name END) LIKE ? ESCAPE '\\')
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, limit * 5),
+                    (like_pattern, like_pattern, limit * 5),
                 ).fetchall()
 
             # LIKE結果をdict化（id -> row_dict + rank）
