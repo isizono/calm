@@ -39,7 +39,10 @@ archived（tags.archived_at IS NOT NULL）の場合は一切発火しない。ac
   都度、hint_cooldownsテーブル（tag_id, marker単位）へ当日日付を自動UPSERTする
   日次クールダウンを持つ（同日内の再発火を防ぐ）。tags.notes本文とは別の保存先
   に持つため、notes側のラチェット天井（migrations/0066、4000字）の影響を受けない。
-  書き込みは_apply_cooldown_markerに集約する。判定時はnotes本文の手書きマーカー
+  書き込みは_apply_cooldown_markerに集約する。get_hints_with_connに
+  apply_cooldowns=Falseを渡した呼び出し側（check_in）は、返したhintのうち実際に
+  届けたものだけをapply_hint_cooldowns_with_connで書く（届かなかったhintで
+  当日の再発火を止めないため）。判定時はnotes本文の手書きマーカー
   （_is_marker_active）とhint_cooldownsテーブル（_is_auto_cooldown_active）の
   いずれかが有効ならtrue（OR条件）
 - direction_overflow / notes_over_budgetはこの日次クールダウンの対象外
@@ -324,22 +327,49 @@ def get_hints(scope: Scope, target_id: int) -> list[Hint]:
 
 
 def get_hints_with_conn(
-    conn: sqlite3.Connection, scope: Scope, target_id: int
+    conn: sqlite3.Connection, scope: Scope, target_id: int, apply_cooldowns: bool = True,
 ) -> list[Hint]:
-    """conn共有版。サービス間呼び出し用。"""
+    """conn共有版。サービス間呼び出し用。
+
+    apply_cooldowns=Falseなら日次クールダウンを書かない。返したhintのうち実際に届けた
+    ものだけをapply_hint_cooldowns_with_connで書く呼び出し側（check_in）向け。
+    """
     if scope == "tag":
-        return _get_hints_for_tag(conn, target_id)
+        return _get_hints_for_tag(conn, target_id, apply_cooldowns)
     if scope == "topic":
         return _get_hints_for_topic(conn, target_id)
     if scope == "activity":
-        return _get_hints_for_activity(conn, target_id)
+        return _get_hints_for_activity(conn, target_id, apply_cooldowns)
     return []
+
+
+# 日次クールダウンを持つhintの種別と、そのクールダウンのマーカー
+_COOLDOWN_MARKER_BY_TYPE: dict[str, str] = {
+    "recompose_bootstrap": MARKER_RECOMPOSE_BOOTSTRAP,
+    "recompose_delta": MARKER_RECOMPOSE_DELTA,
+    "activity_cleanup": MARKER_ACTIVITY_CLEANUP,
+}
+
+
+def apply_hint_cooldowns_with_conn(conn: sqlite3.Connection, hints: list[Hint]) -> None:
+    """get_hints_with_conn(apply_cooldowns=False)が返したhintのうち、渡したものの
+    日次クールダウンを書く。commitは呼び出し元に委ねる。
+
+    クールダウンを持つhintのsourceは「<type>:tag:<tag_id>」の形で、対象のtag_idを持つ。
+    """
+    for hint in hints:
+        marker = _COOLDOWN_MARKER_BY_TYPE.get(hint["type"])
+        if marker is None:
+            continue
+        _, _, tag_id = hint["source"].rpartition(":tag:")
+        if tag_id.isdigit():
+            _apply_cooldown_marker(conn, int(tag_id), marker)
 
 
 # --- scope=tag ---
 
 
-def _get_hints_for_tag(conn: sqlite3.Connection, tag_id: int) -> list[Hint]:
+def _get_hints_for_tag(conn: sqlite3.Connection, tag_id: int, apply_cooldowns: bool = True) -> list[Hint]:
     """tagに対するrecompose_bootstrap/recompose_delta/direction_overflow/notes_over_budget判定。
 
     recompose_bootstrap/recompose_delta/direction_overflowはdomain: namespaceに限定する。
@@ -382,7 +412,8 @@ def _get_hints_for_tag(conn: sqlite3.Connection, tag_id: int) -> list[Hint]:
                         "source": f"recompose_delta:tag:{tag_id}",
                         "delivery_hint": "immediate",
                     })
-                    _apply_cooldown_marker(conn, tag_id, MARKER_RECOMPOSE_DELTA)
+                    if apply_cooldowns:
+                        _apply_cooldown_marker(conn, tag_id, MARKER_RECOMPOSE_DELTA)
         else:
             if not (_is_marker_active(notes, MARKER_RECOMPOSE_GENERIC)
                     or _is_marker_active(notes, MARKER_RECOMPOSE_BOOTSTRAP)
@@ -403,7 +434,8 @@ def _get_hints_for_tag(conn: sqlite3.Connection, tag_id: int) -> list[Hint]:
                         "source": f"recompose_bootstrap:tag:{tag_id}",
                         "delivery_hint": "immediate",
                     })
-                    _apply_cooldown_marker(conn, tag_id, MARKER_RECOMPOSE_BOOTSTRAP)
+                    if apply_cooldowns:
+                        _apply_cooldown_marker(conn, tag_id, MARKER_RECOMPOSE_BOOTSTRAP)
 
         if not _is_marker_active(notes, MARKER_DIRECTION_OVERFLOW):
             direction_count = count_direction_decisions(conn, domain_tag_ids=[tag_id])
@@ -615,7 +647,7 @@ def _get_tag_id_and_notes(conn: sqlite3.Connection, tag_name: str) -> tuple[int 
     return row["id"], row["notes"] or ""
 
 
-def _get_activity_cleanup_hint(conn: sqlite3.Connection) -> Hint | None:
+def _get_activity_cleanup_hint(conn: sqlite3.Connection, apply_cooldowns: bool = True) -> Hint | None:
     """放置activityの件数がACTIVITY_CLEANUP_COUNT_THRESHOLD以上のとき、
     recompose-context skillの全体モードでの棚卸しを促すhintを返す。
 
@@ -634,7 +666,8 @@ def _get_activity_cleanup_hint(conn: sqlite3.Connection) -> Hint | None:
     count = _count_stale_activities(conn)
     if count < ACTIVITY_CLEANUP_COUNT_THRESHOLD:
         return None
-    _apply_cooldown_marker(conn, tag_id, MARKER_ACTIVITY_CLEANUP)
+    if apply_cooldowns:
+        _apply_cooldown_marker(conn, tag_id, MARKER_ACTIVITY_CLEANUP)
     return {
         "type": "activity_cleanup",
         "severity": "info",
@@ -652,7 +685,7 @@ def _get_activity_cleanup_hint(conn: sqlite3.Connection) -> Hint | None:
 
 
 def _get_hints_for_activity(
-    conn: sqlite3.Connection, activity_id: int
+    conn: sqlite3.Connection, activity_id: int, apply_cooldowns: bool = True
 ) -> list[Hint]:
     """activityに紐づく全tagを展開して_get_hints_for_tag判定を集約し、
     activity固有のtagとは独立したactivity_cleanup(システム全体の放置件数判定)
@@ -673,14 +706,14 @@ def _get_hints_for_activity(
     hints: list[Hint] = []
     seen_sources: set[str] = set()
     for r in rows:
-        for hint in _get_hints_for_tag(conn, r["id"]):
+        for hint in _get_hints_for_tag(conn, r["id"], apply_cooldowns):
             if hint["source"] not in seen_sources:
                 seen_sources.add(hint["source"])
                 hints.append(hint)
 
     # activity_cleanupはこのactivity固有のtagとは無関係なグローバル判定のため、
     # domain:tag展開ループとは独立して1回だけ呼び出す。
-    cleanup_hint = _get_activity_cleanup_hint(conn)
+    cleanup_hint = _get_activity_cleanup_hint(conn, apply_cooldowns)
     if cleanup_hint is not None:
         hints.append(cleanup_hint)
 
