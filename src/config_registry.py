@@ -62,6 +62,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     # --- internal: 検索・表示・予算の調整 ---
     EnvVar("CALM_SNOOZE_DURATION_DAYS", "3", "snoozeの既定期間（日）", "internal"),
+    EnvVar("CALM_HTTP_PORT", "52837", "MCPサーバーのHTTPポート。本番と同じマシンで別DBのお試し環境（scripts/fresh_agent_trial）を並べるときだけ変える。サーバー・launcher・hookが読むのでセッションの環境全体で揃える", "internal"),
+    EnvVar("CALM_EMBEDDING_PORT", "52836", "embeddingサーバーのポート。CALM_HTTP_PORTと同じく、別のCALMを並べるときだけ変える", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR", "0.15", "検索のrecency boost下限", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7", "現役decisionのrecency boost下限", "internal"),
     EnvVar("CALM_ARCHIVED_DEMOTION_FACTOR", "0.3", "全タグがarchivedのアイテムのfinal_score降格係数", "internal"),

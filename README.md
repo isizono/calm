@@ -141,6 +141,7 @@ CALMが記録する情報には次の種類があります。
 - [リモートサーバー](docs/remote-server.md) — claude.ai（Web版）から接続するための構成手順
 - [トラブルシューティング](docs/troubleshooting.md) — 動作確認の手順、よくある詰まりとその対処
 - [リファレンス](docs/reference.md) — MCPツール一覧、スキル一覧
+- [何も知らないClaudeでCALMを試す](docs/fresh-agent-trial.md) — 本番と切り離したお試し環境で、入れただけのClaudeの振る舞いを確かめる手順
 
 ## ライセンス
 

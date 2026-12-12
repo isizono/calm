@@ -8,11 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 
 from src.env_compat import env_get
+from src.http_config import EMBEDDING_PORT
 
 # IPv4(127.0.0.1)固定。"localhost"だと::1が先に解決された環境で
 # クライアント（embedding_service）からの接続が拒否待ちになりうる。
 HOST = "127.0.0.1"
-PORT = 52836
+PORT = EMBEDDING_PORT
 MAX_REQUEST_BYTES = 10 * 1024 * 1024  # 10MB
 
 # ログローテーション設定（env var で上書き可能）
