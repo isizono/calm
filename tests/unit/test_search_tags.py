@@ -211,6 +211,27 @@ def test_search_tags_partial_match(temp_db):
     assert "calm" in tag_names
 
 
+def test_search_tags_like_wildcards_match_literally(temp_db):
+    """query の "_" "%" は LIKE のワイルドカードとしてではなく文字そのものとして一致させる"""
+    add_topic(title="Topic 1", description="Desc", tags=["domain:test", "abc", "a_c", "x%y", "xzy"])
+
+    underscore = {t["tag"] for t in search_tags("a_c")["tags"]}
+    percent = {t["tag"] for t in search_tags("x%y")["tags"]}
+
+    assert underscore == {"a_c"}
+    assert percent == {"x%y"}
+
+
+def test_search_tags_namespaced_query_matches_full_tag(temp_db):
+    """"domain:stx" のように namespace 付きで引いても、そのタグが見つかる"""
+    add_topic(title="Topic 1", description="Desc", tags=["domain:stx", "intent:stx-other"])
+
+    result = search_tags("domain:stx")
+
+    assert "error" not in result
+    assert [t["tag"] for t in result["tags"]] == ["domain:stx"]
+
+
 # ========================================
 # RRF統合テスト（search_similar_tags monkeypatch）
 # ========================================

@@ -212,6 +212,9 @@ def _no_implicit_embedding_backfill(monkeypatch):
     """
     import src.services.embedding_service as emb
     monkeypatch.setattr(emb, "_backfill_done", True)
+    # サーバーに繋がらなかった記録はモジュール変数に残り、次に繋がったときにバックフィルを
+    # 走らせ直す。前のテストの停止状態を持ち越して起動させないよう、テストごとに下ろす
+    monkeypatch.setattr(emb, "_backfill_rearm", False)
 
 
 @pytest.fixture(autouse=True)

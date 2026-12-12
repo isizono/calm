@@ -425,6 +425,7 @@ tags テーブル用の sqlite-vec 仮想テーブル（384次元、`distance_me
 補足:
 - 仮想テーブルのため FK 制約不可。`tags.id` を rowid として運用するが整合性はアプリ層任せ
 - 0081でL2からcosineへ再構築した（vec_indexと同じ理由）。同migrationで`backfill_tag_embeddings`を起動時バックフィル経路に接続し、実DBで長らく空だったこのテーブルへの埋め直しが初めて配線された
+- 記録の書き込み（topic / decision / log / activity / material）で新しく作られたタグは、記録本文の埋め込みを保存した直後に名前の埋め込みを入れる（`embedding_service._embed_missing_entity_tags`）。`update_tag` の rename は旧名の行を消し、新しい名前で入れ直す。embeddingサーバー停止中に入れられなかった行は、サーバーへ再び繋がったときに走るバックフィルが埋める（バックフィルはプロセス起動後の初回接続に加え、接続できなかったことがあった後の再接続でも走る）
 
 関連 migration: 0009, 0081_vec_cosine_rebuild
 
