@@ -187,6 +187,14 @@ def _item_id(item: dict) -> int | None:
     return item.get("id_raw") if "id_raw" in item else item.get("id")
 
 
+_STUB_KEYS = frozenset({"id_raw", "title", "chars", "next"})
+
+
+def _is_stub(item: dict) -> bool:
+    """{id_raw, title, chars, next?}のスタブ（stub_dict・pinnedの件数上限が作る形）か。"""
+    return "chars" in item and set(item) <= _STUB_KEYS
+
+
 def _apply_cut_step(
     response: dict,
     step: CutStep,
@@ -229,6 +237,10 @@ def _apply_cut_step(
         if not isinstance(value, dict) or not value:
             return None, total
         if total <= budget_chars:
+            return None, total
+        if _is_stub(value):
+            # hard_max段の2回目の削りで、既にスタブにしたものをもう一度スタブにしない
+            # （charsがスタブ自身の字数に化け、cutが二重に数えられるため）
             return None, total
         original_chars = measure_chars(value)
         stub = {"id_raw": _item_id(value), "title": value.get("title"), "chars": original_chars}
@@ -302,6 +314,10 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
         return None
     flat.sort(key=lambda t: t[3])
 
+    # 件数の上限で既にスタブにした要素は、残す・切るのどちらにも数えない
+    # （その分は件数の上限の記録で数え済み）
+    stub_keys = {(child_key, idx) for child_key, idx, item, _ in flat if _is_stub(item)}
+
     kept_keys: set[tuple[str, int]] = set()
     used = 0
     crossing_key: tuple[str, int] | None = None
@@ -320,7 +336,7 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
     kept_small = 0
     for child_key, idx, item, isize in flat:
         key = (child_key, idx)
-        if key in kept_keys:
+        if key in kept_keys or key in stub_keys:
             new_pinned.setdefault(child_key, []).append(item)
         elif key == crossing_key:
             field = pinned_policy.content_field.get(child_key)
@@ -346,8 +362,12 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
 
     pinned.clear()
     pinned.update(new_pinned)
-    kept_count = len(kept_keys) + kept_small
-    return {"section": pinned_policy.path, "kept": kept_count, "cut": len(flat) - kept_count}
+    kept_count = len(kept_keys - stub_keys) + kept_small
+    return {
+        "section": pinned_policy.path,
+        "kept": kept_count,
+        "cut": len(flat) - len(stub_keys) - kept_count,
+    }
 
 
 def _apply_hard_max(response: dict, policy: BudgetPolicy, overflow: int) -> bool:
@@ -444,9 +464,10 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
 
     control_flags: dict[str, bool] = {}
     for section in policy.capped_sections:
-        present = {p: get_path(response, p) for p in section.paths}
-        present = {p: v for p, v in present.items() if v is not None}
-        size = measure_chars(present)
+        # 枠の値そのものの字数を合算する（パス名で包んで測ると、天井以内でも
+        # キー名の分だけ超えたことになり、畳まないのに旗だけ立つ）
+        values = [get_path(response, p) for p in section.paths]
+        size = sum(measure_chars(v) for v in values if v is not None)
         if size > section.cap_chars:
             control_flags[f"{section.name}_over"] = True
             if section.fold is not None:
@@ -501,7 +522,7 @@ def apply_budget(response: dict, policy: BudgetPolicy) -> dict:
                     break
                 slot -= over + _PINNED_HARD_MAX_MARGIN_CHARS
             if cut:
-                cuts.append(cut)
+                _merge_cut(cuts, cut)
         overflow = _final_overflow([], False)
     if overflow > 0:
         # pinnedを縮めても収まらない（controlが大きい等）ときは、全体予算に数える枠を

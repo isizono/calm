@@ -89,12 +89,16 @@ def _activities_next_pointer(_response: dict) -> list[dict]:
 # check_inのTIER_FORM_BUDGET_POLICYと同じ考え方（超過時は後方を切り、truncatedで
 # 示す）。activity_pathに対応するキーが応答に無いため、hard_max側のactivity.description
 # 切り詰めは常にno-opになる（budget_chars超過分はcut_stepsのtail_listのみで吸収する）。
+# ハード上限はtruncatedを付けた後の応答全体で測るため、budget_charsと同じ値にすると
+# 予算内に切った直後にtruncatedキー自体の字数で超過と判定され、もう一度削られる。
+# truncatedの分としてACTIVITIES_HARD_MAX_HEADROOM_CHARSを空けておく。
 # main.pyのget_activitiesツール側（flavor適用の後、archived_tags/tag_notes付与の前）
 # が呼ぶ。archived_tags/tag_notesはトリム後に残ったactivitiesだけから集めるため、
 # この予算には数えない。
+ACTIVITIES_HARD_MAX_HEADROOM_CHARS = 2000
 ACTIVITIES_BUDGET_POLICY = BudgetPolicy(
     budget_chars=ACTIVITIES_BUDGET_CHARS,
-    hard_max_chars=ACTIVITIES_BUDGET_CHARS,
+    hard_max_chars=ACTIVITIES_BUDGET_CHARS + ACTIVITIES_HARD_MAX_HEADROOM_CHARS,
     protected_paths=frozenset({"total_count"}),
     capped_sections=(),
     pinned=None,
