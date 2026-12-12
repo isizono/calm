@@ -268,6 +268,7 @@ namespace + name による分類タグ。
   search 等の取得系では削除せずラベル付きで下位表示するための退役フラグ
 - 0064 で last_injected_at 追加。tag notes の遭遇時注入（`collect_tag_notes_for_injection`）が
   実際に notes を全文配信した実績を記録し、レンダー時decay述語（`is_decay_eligible`）の入力に使う。
+  check_in では応答を返せたときだけ書く（失敗した check_in では書かない）。
   作成から `TAG_NOTES_DECAY_DAYS`（既定180日）を超え、かつこの値も同日数を超えて更新されていない
   タグは自動注入時に notes 全文の代わりに1行ポインタ文言へ縮退する
 - 0066 で、notes が4000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否する
@@ -718,6 +719,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 補足:
 - 対象は`recompose_bootstrap` / `recompose_delta` / `activity_cleanup`の3種のみ（他のhint種別は自動クールダウンの対象外）
+- check_inでは、応答の`env.hints`に実際に載せたhintの分だけ、応答を返せたときに書く（件数の上限で落としたhint・失敗したcheck_inでは書かない）
 - 導入前は同じ役割をtags.notes本文への追記で担っていたが、notesはmigration 0066のラチェット天井(4000字)を持つため、既に天井を超えているタグでは追記がIntegrityErrorで拒否され、hintが判定のたびに再発火し続ける不具合があった。本テーブルはnotesとは別の保存先に持つことでこの天井の影響を受けない
 - 人間やAIがtags.notesへ手で書く抑制マーカー（`<marker>` / `<marker>-until:YYYY-MM-DD`）は従来どおりnotes本文で読む。本テーブルは自動クールダウン専用で、手書きマーカーとは独立に判定しOR条件で合算する
 - 導入前からnotes本文に残っている自動マーカーは本テーブルへ移行しない（読み取りは従来のnotes経路のまま機能するため）

@@ -322,6 +322,29 @@ class TestGetActivities:
         titles = {t["title"] for t in result["activities"]}
         assert titles == {"Activity A", "Activity B"}
 
+    def test_get_activities_alias_and_canonical_tag_filter_matches(self, temp_db):
+        """エイリアスタグとそのcanonicalタグを両方指定しても、同じ1タグの指定として絞り込む
+        （同じタグIDが2つ並ぶと、2タグ持ちの条件になって何も返らない）"""
+        aid = add_activity(title="Tagged", description="d", tags=["domain:new-name"], check_in=False)["activity_id"]
+        add_activity(title="Other", description="d", tags=["domain:other"], check_in=False)
+        conn = get_connection()
+        try:
+            new_id = conn.execute(
+                "SELECT id FROM tags WHERE namespace = 'domain' AND name = 'new-name'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO tags (namespace, name, canonical_id) VALUES ('domain', 'old-name', ?)",
+                (new_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = get_activities(tags=["domain:old-name", "domain:new-name"], status="pending")
+
+        assert [a["id_raw"] for a in result["activities"]] == [aid]
+        assert result["total_count"] == 1
+
     def test_get_activities_no_tags_with_status_filter(self, temp_db):
         """tags未指定 + status指定で全ドメインからフィルタ"""
         activity_a = add_activity(title="Activity A", description="Desc", tags=["domain:test"], check_in=False)

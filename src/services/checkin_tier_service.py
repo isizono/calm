@@ -60,15 +60,18 @@ from src.services.response_budget import (
 )
 from src.services.signal_service import record_signal
 from src.services.tag_service import (
+    TagNotesReservation,
     _fold_pointer_text,
-    collect_tag_notes_for_injection,
+    cancel_tag_notes_reservation,
+    confirm_tag_notes_reservation,
     get_entity_tags,
     release_folded_tag,
+    reserve_tag_notes_for_injection,
 )
 
 logger = logging.getLogger(__name__)
 
-# 件数の上限（末尾＝新しい順リストの後方を切り捨てる）。
+# 件数の上限。どれも新しい順に並べたリストの後方（古い側）を切り捨てる。
 RELATED_ACTIVITIES_MAX = 20
 MATERIALS_MAX = 20
 CATALOG_LOGS_MAX = 30
@@ -127,6 +130,7 @@ def _consume_first_call_flag(session_id: str | None) -> bool:
     """このセッションでのcheck_in初回呼び出しならTrueを返し、以後はFalseにする。
 
     session_idが解決できない（None）場合は記録を読み書きせず、毎回Trueを返す。
+    check_inが失敗したら_release_first_call_flagで戻す。
     """
     key = session_identity.delivery_key(session_id)
     if key is None:
@@ -137,6 +141,15 @@ def _consume_first_call_flag(session_id: str | None) -> bool:
         session_identity.evict_for_new_key(_greeted_sessions, _GREETED_SESSIONS_MAX)
         _greeted_sessions[key] = True
         return True
+
+
+def _release_first_call_flag(session_id: str | None) -> None:
+    """_consume_first_call_flagで消費した初回の印を戻す（flow_guideを届けられなかったとき用）。"""
+    key = session_identity.delivery_key(session_id)
+    if key is None:
+        return
+    with _greeted_sessions_lock:
+        _greeted_sessions.pop(key, None)
 
 
 def _get_dependencies(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
@@ -155,9 +168,12 @@ def _get_dependencies(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
     return result
 
 
-def _get_immediate_hints(conn: sqlite3.Connection, activity_id: int) -> list[str]:
-    hints = hint_service.get_hints_with_conn(conn, "activity", activity_id)
-    return [h["message"] for h in hints if h["delivery_hint"] == "immediate"]
+def _get_immediate_hints(conn: sqlite3.Connection, activity_id: int) -> list[hint_service.Hint]:
+    """env.hintsに出す即時配達hintをHINTS_MAX件まで返す。日次クールダウンはここでは書かず、
+    応答を届けられた後で、出したhintの分だけ書く（落としたhint・失敗したcheck_inで
+    当日の再発火を止めないため）。"""
+    hints = hint_service.get_hints_with_conn(conn, "activity", activity_id, apply_cooldowns=False)
+    return [h for h in hints if h["delivery_hint"] == "immediate"][:HINTS_MAX]
 
 
 def _cap_asks(pending_asks: dict, activity_id: int) -> dict | None:
@@ -336,8 +352,10 @@ ALWAYS_INJECT_NAMESPACES = ["intent"]
 
 
 def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict | None:
-    """statusを変更する前に完結する読み取り（tag_notesの注入済み記録更新は除く）。
+    """statusを変更する前に完結する読み取り。
 
+    tag_notesはセッションの配信済みに仮登録して集める（返り値のtag_notes_reservation）。
+    last_injected_atの書き込みは応答を届けられた後で行い、失敗したら仮登録を外す。
     activityが見つからない場合はNoneを返す。
     """
     row = conn.execute("SELECT * FROM activities WHERE id = ?", (activity_id,)).fetchone()
@@ -345,9 +363,6 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         return None
     activity = row_to_dict(row)
     tags = get_entity_tags(conn, "activity_tags", "activity_id", activity_id)
-    tag_notes = collect_tag_notes_for_injection(
-        conn, tags, session_id=session_id, always_inject_namespaces=ALWAYS_INJECT_NAMESPACES
-    ) or []
 
     direct = _get_direct_relations(conn, "activity", activity_id)
     related_topics = _get_topics_info(conn, direct["topic"])
@@ -358,13 +373,16 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         *_get_unpromoted_decision_candidates(conn, activity_id, direct["topic"], DECISION_CANDIDATES_MAX)
     )
 
-    materials_full = get_materials_by_relation_with_conn(conn, activity_id)
+    materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
     recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
     latest_log, logs_catalog_full = _get_logs_catalog_from_topics(conn, direct["topic"])
 
     total_decisions = _count_decisions_from_topics(conn, direct["topic"])
     total_materials_row = conn.execute(
-        "SELECT COUNT(*) FROM relations WHERE source_type = 'activity' AND source_id = ? AND target_type = 'material'",
+        """SELECT COUNT(*) FROM relations r
+           JOIN materials m ON m.id = r.target_id
+           WHERE r.source_type = 'activity' AND r.source_id = ? AND r.target_type = 'material'
+             AND m.retracted_at IS NULL""",
         (activity_id,),
     ).fetchone()
     total_materials = total_materials_row[0] if total_materials_row else 0
@@ -375,17 +393,24 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
     subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
 
+    # 仮登録は読み取りの最後に行う（ここより前で例外が出たとき、外す控えが呼び出し側に
+    # 渡らないまま登録だけが残らないように）
+    tag_notes_reservation = reserve_tag_notes_for_injection(
+        conn, tags, session_id=session_id, always_inject_namespaces=ALWAYS_INJECT_NAMESPACES
+    )
+
     return {
         "activity": activity,
         "tags": tags,
-        "tag_notes": tag_notes,
+        "tag_notes": tag_notes_reservation.notes or [],
+        "tag_notes_reservation": tag_notes_reservation,
         "subjects": subjects,
         "related_topics": related_topics,
         "related_activities": related_activities[:RELATED_ACTIVITIES_MAX],
         "dependencies": dependencies,
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
-        "materials": materials_full[:MATERIALS_MAX],
+        "materials": materials,
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
@@ -394,7 +419,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "catalog_map": catalog_map_full[:CATALOG_MAP_MAX],
         "coverage": {
             "decisions": f"{len(recent_decisions)}/{total_decisions}",
-            "materials": f"{min(len(materials_full), MATERIALS_MAX)}/{total_materials}",
+            "materials": f"{len(materials)}/{total_materials}",
             "logs": f"{1 if latest_log else 0}/{total_logs}",
         },
     }
@@ -587,7 +612,10 @@ def collect_and_assemble(
 
     statusの遷移とheartbeatは組み立てより先にコミットする。組み立て・finalize
     のどこかで例外が出たら、それらと別名レジストリの行をcheck_in前へ戻して
-    エラーを返す。台帳への記録はfinalizeが通った後に行う。
+    エラーを返す。「届けた」記録（tag notesの配信済みとlast_injected_at、
+    flow_guideの初回の印、hintの日次クールダウン）はfinalizeが通った後に確定し、
+    失敗したときは残さない（次のcheck_inで改めて届ける）。台帳への記録も
+    finalizeが通った後に行う。
 
     Args:
         activity_id: アクティビティID
@@ -606,10 +634,13 @@ def collect_and_assemble(
     marks_before: dict | None = None
     marks_after: dict | None = None
     registry_before: tuple[str, dict | None] | None = None
+    tag_notes_reservation: TagNotesReservation | None = None
+    greeted = False
     try:
         static = _collect_static(conn, activity_id, session_id)
         if static is None:
             return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
+        tag_notes_reservation = static["tag_notes_reservation"]
 
         activity = static["activity"]
         marks_before = _read_checkin_marks(conn, activity_id)
@@ -628,7 +659,8 @@ def collect_and_assemble(
         )
         goal_block = _build_goal_block(conn, activity_id, session_id)
         session_block, bridge_id, registry_before = _register_session(activity_id, activity)
-        flow_guide = _FLOW_GUIDE_COMPACT if _consume_first_call_flag(session_id) else None
+        greeted = _consume_first_call_flag(session_id)
+        flow_guide = _FLOW_GUIDE_COMPACT if greeted else None
 
         activity_block = {
             "id": activity["id"],
@@ -679,7 +711,7 @@ def collect_and_assemble(
             {
                 "tag_notes": static["tag_notes"],
                 "subjects": static["subjects"],
-                "hints": immediate_hints[:HINTS_MAX],
+                "hints": [h["message"] for h in immediate_hints],
                 "coverage": static["coverage"],
                 "session": session_block,
                 "flow_guide": flow_guide,
@@ -693,10 +725,15 @@ def collect_and_assemble(
             result["catalog"] = catalog
         result["env"] = env
 
-        conn.commit()
-
         if finalize is not None:
             result = finalize(result)
+
+        # 応答を届けられると決まってから「届けた」記録を確定する（hintの日次クールダウン・
+        # tag notesのlast_injected_at）。ここまでに例外が出ればrollbackで消え、
+        # tag notesとflow_guideの配信済みの印もexceptで戻す
+        hint_service.apply_hint_cooldowns_with_conn(conn, immediate_hints)
+        confirm_tag_notes_reservation(conn, tag_notes_reservation)
+        conn.commit()
 
         # 読んだ位置は応答を組み立て終えてから進める。届いたログの枠が最後まで残ったとき
         # だけ（予算で削られた・失敗したときは次のcheck_inで出し直す）。NULLからの数え始めは
@@ -716,6 +753,10 @@ def collect_and_assemble(
 
     except Exception as e:
         conn.rollback()
+        if tag_notes_reservation is not None:
+            cancel_tag_notes_reservation(tag_notes_reservation)
+        if greeted:
+            _release_first_call_flag(session_id)
         if marks_before is not None and marks_after is not None:
             _restore_checkin_marks(conn, activity_id, marks_before, marks_after)
         if registry_before is not None:

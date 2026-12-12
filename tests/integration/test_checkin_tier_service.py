@@ -152,8 +152,9 @@ class TestCheckIn:
             assert "created_at" in m
             assert "content" not in m
             assert m["source"] == "テスト用データ"
-        assert materials[0]["snippet"] == "# 設計\n詳細内容"
-        assert materials[1]["snippet"] == "# 調査\n結果内容"
+        # 新しい順（後から作った資材が先頭）
+        assert materials[0]["snippet"] == "# 調査\n結果内容"
+        assert materials[1]["snippet"] == "# 設計\n詳細内容"
 
     def test_check_in_materials_snippet_truncated(self, activity_id):
         """materialsのsnippetが200文字に切り詰められる"""
@@ -572,6 +573,65 @@ class TestCheckInCoverage:
         assert len(result["anchor"]["pinned"]["decisions"]) == 1
         # coverageは関連topic配下のdecisionのみ: 通常1件/全体1件。pin注入分は加算されない
         assert result["env"]["coverage"]["decisions"] == "1/1"
+
+
+class TestCheckInCapsKeepNewest:
+    """context.materials・context.activitiesの件数上限と予算の切り詰めは、どちらも
+    リストの末尾から落とす。新しい順に並べ、古いものから落ちるようにする。"""
+
+    def test_materials_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        ids = [
+            add_material(
+                f"資材{i}", "内容", DEFAULT_TAGS, "src",
+                related=[{"type": "activity", "ids": [activity_id]}],
+            )["material_id"]
+            for i in range(checkin_tier_service.MATERIALS_MAX + 3)
+        ]
+        conn = get_connection()
+        try:
+            for n, mid in enumerate(ids):
+                conn.execute(
+                    "UPDATE materials SET created_at = datetime('2026-01-01', ? || ' hours') WHERE id = ?",
+                    (str(n), mid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [m["id_raw"] for m in result["context"]["materials"]]
+        assert shown == list(reversed(ids))[: checkin_tier_service.MATERIALS_MAX]
+        assert result["env"]["coverage"]["materials"] == (
+            f"{checkin_tier_service.MATERIALS_MAX}/{len(ids)}"
+        )
+
+    def test_related_activities_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        others = [
+            add_activity(title=f"関連{i}", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+            for i in range(checkin_tier_service.RELATED_ACTIVITIES_MAX + 3)
+        ]
+        add_relation("activity", activity_id, [{"type": "activity", "ids": others}])
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [a["id_raw"] for a in result["context"]["activities"]]
+        assert shown == list(reversed(others))[: checkin_tier_service.RELATED_ACTIVITIES_MAX]
+
+    def test_materials_coverage_excludes_retracted(self, activity_id):
+        """取り下げた資材はcontext.materialsにもcoverageの分母にも数えない。"""
+        keep = add_material(
+            "残す", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        gone = add_material(
+            "取り下げる", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        retract("material", [gone])
+
+        result = collect_and_assemble(activity_id)
+
+        assert [m["id_raw"] for m in result["context"]["materials"]] == [keep]
+        assert result["env"]["coverage"]["materials"] == "1/1"
 
 
 class TestCheckInLogsCatalog:
@@ -2216,6 +2276,116 @@ class TestFailedFinalizeRestoresMarks:
         assert "error" not in result
         assert self._row(activity_id)["status"] == "in_progress"
         assert [s["activity_id"] for s in session_registry_service.list_sessions()] == [activity_id]
+
+
+class TestFailedCheckInKeepsDeliveriesForTheNextCall:
+    """失敗したcheck_inは応答を届けていない。tag notes・flow_guide・hintのクールダウンの
+    「届けた」記録を残さず、同じセッションの次のcheck_inで改めて届ける。"""
+
+    NOTES = "このdomainの重要な教訓"
+
+    @pytest.fixture
+    def noted_activity(self, temp_db):
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO tags (namespace, name, notes) VALUES ('domain', 'noted', ?)",
+                (self.NOTES,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return add_activity(
+            title="notes付きタスク", description="d", tags=["domain:noted"], check_in=False,
+        )["activity_id"]
+
+    def _boom(self, result):
+        raise RuntimeError("finalize failed")
+
+    def _last_injected_at(self) -> str | None:
+        conn = get_connection()
+        try:
+            return conn.execute(
+                "SELECT last_injected_at FROM tags WHERE namespace = 'domain' AND name = 'noted'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_tag_notes_are_delivered_after_a_failed_finalize(self, noted_activity):
+        failed = collect_and_assemble(noted_activity, session_id="sess-d", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        assert self._last_injected_at() is None
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+        assert self._last_injected_at() is not None
+
+    def test_tag_notes_are_delivered_after_a_failed_assembly(self, noted_activity, monkeypatch):
+        original = checkin_tier_service._cap_asks
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", boom)
+        failed = collect_and_assemble(noted_activity, session_id="sess-d")
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", original)
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+
+    def test_falsification_successful_check_in_consumes_tag_notes(self, noted_activity):
+        first = collect_and_assemble(noted_activity, session_id="sess-d")
+        second = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert first["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+        assert "tag_notes" not in second["env"]
+
+    def test_flow_guide_is_delivered_after_a_failed_finalize(self, noted_activity):
+        failed = collect_and_assemble(noted_activity, session_id="sess-d", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["flow_guide"] == checkin_tier_service._FLOW_GUIDE_COMPACT
+
+    def test_hint_cooldown_is_not_written_when_finalize_fails(self, temp_db):
+        activity_id = _make_activity_with_domain_tag()
+        topic_id = _make_topic_with_domain_tag()
+        for i in range(_RECOMPOSE_HINT_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"決定{i}", reason="理由", topic_id=topic_id)
+
+        failed = collect_and_assemble(activity_id, session_id="sess-h", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) is None
+
+        ok = collect_and_assemble(activity_id, session_id="sess-h")
+
+        assert any("蓄積しています" in h for h in ok["env"]["hints"])
+        assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) == date.today().isoformat()
+
+
+class TestHintCooldownOnlyForDeliveredHints:
+    def test_hint_cut_by_the_cap_keeps_no_cooldown_and_comes_next_time(self, temp_db):
+        """env.hintsの件数上限で落としたhintには日次クールダウンを書かず、次のcheck_inで届ける。"""
+        names = [f"hint-cap-{i}" for i in range(checkin_tier_service.HINTS_MAX + 1)]
+        tags = [f"domain:{n}" for n in names]
+        topic = add_topic(title="多タグ", description="d", tags=tags)
+        for i in range(_RECOMPOSE_HINT_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"決定{i}", reason="理由", topic_id=topic["topic_id"])
+        activity_id = add_activity(title="多タグの作業", description="d", tags=tags, check_in=False)["activity_id"]
+
+        first = collect_and_assemble(activity_id)
+        cooled = [n for n in names if _get_cooldown_until(n, MARKER_RECOMPOSE_BOOTSTRAP) is not None]
+        second = collect_and_assemble(activity_id)
+
+        assert len(first["env"]["hints"]) == checkin_tier_service.HINTS_MAX
+        assert len(cooled) == checkin_tier_service.HINTS_MAX
+        missed = [n for n in names if n not in cooled]
+        assert len(second["env"]["hints"]) == 1
+        assert f"tag「domain:{missed[0]}」" in second["env"]["hints"][0]
 
 
 class TestSessionAlias:

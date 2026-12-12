@@ -2,6 +2,7 @@
 import re
 import sqlite3
 import threading
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from src.config import TAG_NOTES_DECAY_DAYS
@@ -1345,6 +1346,21 @@ def _max_timestamp(a: str | None, b: str | None) -> str | None:
     return max(a, b)
 
 
+@dataclass
+class TagNotesReservation:
+    """tag notesの収集結果と、配信済みにした記録の控え。
+
+    notes: 返すnotes（collect_tag_notes_for_injectionの戻り値と同じ形）
+    key: _injected_tagsのキー（配信済みを記録しない経路ではNone）
+    reserved: 今回_injected_tagsへ登録したタグ
+    fresh_ids: 全文を返したタグのid（last_injected_atを書く対象）
+    """
+    notes: list[dict] | None = None
+    key: str | None = None
+    reserved: list[str] = field(default_factory=list)
+    fresh_ids: list[int] = field(default_factory=list)
+
+
 def collect_tag_notes_for_injection(
     conn: sqlite3.Connection,
     tag_strings: list[str],
@@ -1380,6 +1396,65 @@ def collect_tag_notes_for_injection(
         always_inject_namespaces対象のタグは常時全文注入という既存契約が優先されるため、
         decay判定の対象から除外される（ポインタ文言に縮退しない）。
     """
+    reservation = _collect_tag_notes(conn, tag_strings, session_id, always_inject_namespaces, mark)
+    if reservation.fresh_ids:
+        # 中間commit: resolve_tags（同ファイル内、force_new_tags/新規作成分岐）と同じ理由
+        # （呼び出し元の共有connに対する後続処理への影響回避）で、ここで先にcommitする。
+        _touch_last_injected_at(conn, reservation.fresh_ids)
+        conn.commit()
+    return reservation.notes
+
+
+def reserve_tag_notes_for_injection(
+    conn: sqlite3.Connection,
+    tag_strings: list[str],
+    session_id: str | None,
+    always_inject_namespaces: list[str] | None = None,
+) -> TagNotesReservation:
+    """collect_tag_notes_for_injection(mark=True)と同じnotesを集めるが、配信済みの記録を
+    応答を届けられるまで確定しない版（check_in用）。
+
+    _injected_tagsへの登録は今行い（同時に走る呼び出しへ二重に出さないため）、
+    last_injected_atは書かない。応答を返せたらconfirm_tag_notes_reservationで
+    last_injected_atを書き、失敗したらcancel_tag_notes_reservationで登録を外す
+    （届かなかったnotesを次の呼び出しで改めて出すため）。
+    """
+    return _collect_tag_notes(conn, tag_strings, session_id, always_inject_namespaces, True)
+
+
+def confirm_tag_notes_reservation(conn: sqlite3.Connection, reservation: TagNotesReservation) -> None:
+    """全文を返したタグのlast_injected_atを今にする。commitは呼び出し元が行う。"""
+    if reservation.fresh_ids:
+        _touch_last_injected_at(conn, reservation.fresh_ids)
+
+
+def cancel_tag_notes_reservation(reservation: TagNotesReservation) -> None:
+    """今回_injected_tagsへ登録したタグを外す（応答が届かなかったとき用）。"""
+    if reservation.key is None or not reservation.reserved:
+        return
+    with _injected_tags_lock:
+        _injected_tags.get(reservation.key, set()).difference_update(reservation.reserved)
+
+
+def _touch_last_injected_at(conn: sqlite3.Connection, tag_ids: list[int]) -> None:
+    placeholders_ids = ",".join("?" * len(tag_ids))
+    conn.execute(
+        f"UPDATE tags SET last_injected_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders_ids})",
+        tag_ids,
+    )
+
+
+def _collect_tag_notes(
+    conn: sqlite3.Connection,
+    tag_strings: list[str],
+    session_id: str | None,
+    always_inject_namespaces: list[str] | None,
+    mark: bool,
+) -> TagNotesReservation:
+    """collect_tag_notes_for_injectionの本体。last_injected_atは書かず、書く対象を返す。
+
+    _injected_tagsへの登録（mark時）はここで行い、登録したタグをreservedに控える。
+    """
     # session_idが解決できない呼び出し（mainのMCPリクエストコンテキスト外）は
     # _injected_tagsを読み書きしない（mark=False相当）。共有キーへの相乗りはしない。
     # サブエージェントからの呼び出しは親と別キーで追跡する（delivery_key参照）。
@@ -1399,6 +1474,7 @@ def collect_tag_notes_for_injection(
             normal_tags.append(t)
             normal_parsed.append((ns, name))
 
+    reservation = TagNotesReservation(key=key if effective_mark else None)
     if effective_mark and key is not None:
         with _injected_tags_lock:
             if key not in _injected_tags:
@@ -1409,6 +1485,7 @@ def collect_tag_notes_for_injection(
                 if t not in session_set
             ]
             session_set.update(t for t, _ in new_normal)
+        reservation.reserved = [t for t, _ in new_normal]
     else:
         # mark=False（またはsession_id未解決）: 全タグをクエリ対象にし、
         # _injected_tags は更新しない
@@ -1417,7 +1494,7 @@ def collect_tag_notes_for_injection(
     # クエリ対象: new_normal + always（always_tagsは毎回クエリ）
     parsed = [p for _, p in new_normal] + always_parsed
     if not parsed:
-        return None
+        return reservation
     placeholders = " OR ".join(["(namespace = ? AND name = ?)"] * len(parsed))
     params = [v for pair in parsed for v in pair]
     rows = conn.execute(
@@ -1428,7 +1505,7 @@ def collect_tag_notes_for_injection(
     ).fetchall()
 
     if not rows:
-        return None
+        return reservation
 
     results = []
     fresh_ids = []
@@ -1449,19 +1526,12 @@ def collect_tag_notes_for_injection(
         results.append({"tag": tag_str, "notes": row["notes"]})
         fresh_ids.append(row["id"])
 
-    if effective_mark and fresh_ids:
-        # 中間commit: resolve_tags（同ファイル内、force_new_tags/新規作成分岐）と同じ理由
-        # （呼び出し元の共有connに対する後続処理への影響回避）で、ここで先にcommitする。
-        # mark=False（またはsession_id未解決）の読み取り専用経路ではlast_injected_atも
-        # 更新しない（mark引数が副作用全般を制御する既存契約に合わせる）。
-        placeholders_ids = ",".join("?" * len(fresh_ids))
-        conn.execute(
-            f"UPDATE tags SET last_injected_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders_ids})",
-            fresh_ids,
-        )
-        conn.commit()
-
-    return results if results else None
+    # mark=False（またはsession_id未解決）の読み取り専用経路ではlast_injected_atも
+    # 更新しない（mark引数が副作用全般を制御する既存契約に合わせる）。
+    if effective_mark:
+        reservation.fresh_ids = fresh_ids
+    reservation.notes = results if results else None
+    return reservation
 
 
 def _decay_pointer_text(tag_str: str) -> str:

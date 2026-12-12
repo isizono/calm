@@ -105,12 +105,12 @@ def _get_topics_info(conn: sqlite3.Connection, topic_ids: list[int]) -> list[dic
 
 
 def _get_activities_overview(conn: sqlite3.Connection, activity_ids: list[int]) -> list[dict]:
-    """複数アクティビティの概要を取得する（1次展開用）。"""
+    """複数アクティビティの概要を新しい順（idの降順）に取得する（1次展開用）。"""
     if not activity_ids:
         return []
     placeholders = ",".join("?" * len(activity_ids))
     rows = conn.execute(
-        f"SELECT id, title, status FROM activities WHERE id IN ({placeholders})",
+        f"SELECT id, title, status FROM activities WHERE id IN ({placeholders}) ORDER BY id DESC",
         tuple(activity_ids),
     ).fetchall()
     result = []
@@ -210,10 +210,11 @@ def _get_logs_catalog_from_topics(
     latest_log = {"id": latest_row["id"], "title": display_title, "content": latest_row["content"]}
     strip_entity_id_inplace(latest_log)
 
-    # 残り: id + titleのみ（titleが空の場合はcontentの先頭50文字をfallback）
+    # 残り: id + titleのみ（titleが空の場合はcontentの先頭50文字をfallback）。
+    # 本文は先頭50文字だけ読む（カタログに全文は要らない）
     catalog_rows = conn.execute(
         f"""
-        SELECT DISTINCT l.id, l.title, l.content
+        SELECT DISTINCT l.id, l.title, substr(l.content, 1, 50) AS head
         FROM discussion_logs l
         JOIN relations r ON r.source_type = 'log' AND r.source_id = l.id
                         AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
@@ -226,7 +227,7 @@ def _get_logs_catalog_from_topics(
 
     catalog = []
     for row in catalog_rows:
-        display_title = row["title"] or (row["content"] or "")[:50]
+        display_title = row["title"] or (row["head"] or "")
         item = {"id": row["id"], "title": display_title}
         strip_entity_id_inplace(item)
         catalog.append(item)
