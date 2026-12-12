@@ -418,7 +418,7 @@ def add_logs(items: list[dict]) -> dict:
         - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
-          activity/decision等に束縛済みならitemエラー
+          activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
@@ -2468,8 +2468,8 @@ def add_ask(
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
         （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embeddingサーバー未起動時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
+        各最大3件、embedding不調時は空）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(

@@ -40,7 +40,8 @@ def resolve_conditions_with_conn(
     呼び出し側の SAVEPOINT の中で呼ぶ前提で、エラーは ValueError を投げて
     呼び出し側に item ごと巻き戻させる。拒否するのは、条件が無い・open でない・
     goal が判定済み・束縛が activity/decision/log/material を指している（張り替えると
-    そのポインタを失うため、update_goal で扱わせる）とき。束縛先が ask なら、
+    そのポインタを失うため、update_goal で扱わせる）とき、束縛先がまだ振り分けていない
+    メタ ask のとき（answers_asks と同じく、人の promote 裁定と配置を経て閉じるため）。束縛先が ask なら、
     ask_service.settle_by_record_with_conn でその ask を振り分け済みまで進める（open なら
     回答者を session_id として answered にし、decision の記録なら promoted・log なら
     dismissed にする。同じ ask に束縛されたほかの goal の条件も一緒に閉じる）。通知の書き込みは commit 後に呼び出し側が行うので、通知が要る
@@ -95,6 +96,11 @@ def resolve_conditions_with_conn(
                 f"resolves: condition {cond_id} is bound to {row['bound_type']} {row['bound_id']}; "
                 "rebinding would lose it, so close it with update_goal (set + note) instead"
             )
+        if row["bound_type"] == "ask":
+            try:
+                ask_service.check_not_waiting_meta_ask_with_conn(conn, row["bound_id"])
+            except ValueError as e:
+                raise ValueError(f"resolves: condition {cond_id}: {e}") from None
         cursor = conn.execute(
             """
             UPDATE goal_conditions

@@ -215,6 +215,43 @@ class TestSettleWithRecordedDecision:
         assert again["error"]["code"] == "VALIDATION_ERROR"
         assert "promoted" in again["error"]["message"]
 
+    def test_triage_by_another_session_meanwhile_is_not_overwritten(self, temp_db, monkeypatch):
+        """状態を確かめてから書くまでの間に別セッションが振り分けても、その振り分けを
+        上書きしたり、この決定に振り分けたと偽って返したりしない。
+
+        確かめた直後に別の接続からdismissを走らせ（別セッションの書き込み）、0.5秒だけ待つ。
+        読みから書きまでを直列化していれば、別セッションの書き込みはこちらのcommitまで待たされる。
+        """
+        import threading
+
+        decision_id = _decide(_topic())["created"][0]["decision_id"]
+        ask_id = ak.add_ask("q", tags=["domain:test"], blocks=[_activity()], notify=False)["id"]
+        ak.answer_ask(ask_id, "金曜で")
+        other: dict = {}
+        real_check = ak.check_settleable_by_decision_with_conn
+
+        def check_then_other_session_triages(conn, aid, *args, **kwargs):
+            ok = real_check(conn, aid, *args, **kwargs)
+            t = threading.Thread(
+                target=lambda: other.update(ak.triage_ask(aid, "dismiss", dismiss_reason="別セッションで見送り"))
+            )
+            t.start()
+            t.join(timeout=0.5)
+            other["thread"] = t
+            return ok
+
+        monkeypatch.setattr(ak, "check_settleable_by_decision_with_conn", check_then_other_session_triages)
+        result = ak.settle_with_decision(ask_id, decision_id, decided_by="human")
+        other["thread"].join(timeout=10)
+
+        row = _row(ask_id)
+        if "error" in result:
+            assert row["status"] == "dismissed"
+        else:
+            # こちらが振り分けたと返すなら、そのとおりに残り、別セッションの振り分けは拒まれている
+            assert (row["status"], row["promoted_decision_id"]) == ("promoted", decision_id)
+            assert other["error"]["code"] == "VALIDATION_ERROR"
+
 
 class TestResolveAskToolWiring:
     def test_decision_id_goes_to_settle_with_decision(self, temp_db):

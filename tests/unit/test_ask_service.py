@@ -455,6 +455,23 @@ class TestGetAsks:
         assert result["total_count"] == 1
         assert result["asks"][0]["question"] == "q2"
 
+    def test_tags_filter_alias_and_its_canonical_together_still_match(self, temp_db):
+        """別名のタグとその正規のタグを両方渡しても、同じタグを2回言っただけなので当たる。"""
+        act = _make_activity()
+        ask_id = ak.add_ask("q1", tags=["domain:test", "cache"], blocks=[act])["id"]
+        conn = get_connection()
+        try:
+            canonical = conn.execute("SELECT id FROM tags WHERE namespace = '' AND name = 'cache'").fetchone()["id"]
+            conn.execute("INSERT INTO tags (namespace, name, canonical_id) VALUES ('', 'caching', ?)", (canonical,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = ak.get_asks(status=None, tags=["caching", "cache"])
+
+        assert [a["id_raw"] for a in result["asks"]] == [ask_id]
+        assert result["total_count"] == 1
+
     def test_tags_filter_no_match_returns_empty(self, temp_db):
         act = _make_activity()
         ak.add_ask("q1", tags=["domain:test"], blocks=[act])
@@ -605,6 +622,29 @@ class TestGetAsksWithConn:
             conn.close()
 
         assert via_conn == via_wrapper
+
+    def test_blocks_and_requesters_are_read_once_for_the_whole_page(self, temp_db):
+        """止めている作業と要求元は、askの件数によらず1本ずつの問い合わせで引き、askごとに正しく合流する。"""
+        acts = [_make_activity(f"a{i}") for i in range(3)]
+        ids = [
+            ak.add_ask(f"q{i}", tags=["domain:test"], blocks=[acts[i], acts[(i + 1) % 3]],
+                       session_id=f"sess-{i}", notify=False)["id"]
+            for i in range(3)
+        ]
+        statements: list[str] = []
+        conn = get_connection()
+        try:
+            conn.set_trace_callback(statements.append)
+            result = ak.get_asks_with_conn(conn, status=None, limit=100)
+        finally:
+            conn.close()
+
+        by_id = {a["id_raw"]: a for a in result["asks"]}
+        for i, ask_id in enumerate(ids):
+            assert sorted(b["id_raw"] for b in by_id[ask_id]["blocks"]) == sorted([acts[i], acts[(i + 1) % 3]])
+            assert by_id[ask_id]["requesters"] == [f"sess-{i}"]
+        assert sum("FROM ask_blocks" in s for s in statements) == 1
+        assert sum("FROM ask_requesters" in s for s in statements) == 1
 
 
 class TestAnswerAsk:
@@ -993,6 +1033,43 @@ class TestSimilarSuggestions:
 
         r2 = ak.add_ask("second question", tags=["domain:test"], blocks=[act])
         assert any(item["id"] == r1["id"] for item in r2["similar_asks"])
+
+
+    def test_embedding_failure_after_commit_still_returns_the_created_ask(self, temp_db, monkeypatch):
+        """askを確定した後のembedding書き込みが失敗しても、作ったaskのidを成功として返す。
+
+        sqlite-vecが読めずask_vecが無い環境を、表を消して再現する。エラーを返すと呼び出し側は
+        何も作られていないと受け取り、取り下げも辿りもできないaskが残る。
+        """
+        import src.services.embedding_service as emb
+
+        monkeypatch.setattr(emb, "_encode_batch", lambda texts, prefix: [[0.001] * 384 for _ in texts])
+        monkeypatch.setattr(emb, "_server_initialized", True)
+        monkeypatch.setattr(emb, "_backfill_done", True)
+        conn = get_connection()
+        try:
+            conn.execute("DROP TABLE ask_vec")
+            conn.commit()
+        finally:
+            conn.close()
+
+        act = _make_activity()
+        result = ak.add_ask("どっち?", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert "error" not in result, result
+        assert result["similar_precedents"] == []
+        assert result["similar_asks"] == []
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT id, status FROM asks").fetchone()
+            tags = [r["name"] for r in conn.execute(
+                "SELECT t.name FROM ask_tags at JOIN tags t ON t.id = at.tag_id WHERE at.ask_id = ?",
+                (result["id"],),
+            )]
+        finally:
+            conn.close()
+        assert (row["id"], row["status"]) == (result["id"], "open")
+        assert tags == ["test"]
 
 
 @pytest.fixture

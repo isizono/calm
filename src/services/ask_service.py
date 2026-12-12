@@ -11,6 +11,7 @@ AIエージェントが人間の判断を待つ問いを1件積み、人間が�
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 
 from src.db import get_connection, row_to_dict
@@ -30,6 +31,8 @@ from src.services.tag_service import (
     resolve_tags,
     validate_and_parse_tags,
 )
+
+logger = logging.getLogger(__name__)
 
 QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
@@ -220,6 +223,7 @@ def close_ask_conditions_with_conn(
     note: str,
     rebind: tuple[str, int] | None = None,
     unbind_note: str | None = None,
+    goal_id: int | None = None,
 ) -> list[dict]:
     """ask が閉じたとき、その ask に束縛された未判定 goal の open の条件を一緒に閉じる。
 
@@ -232,19 +236,20 @@ def close_ask_conditions_with_conn(
       束縛だけ外して open に残す
     note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。束縛だけ外す
     ときは unbind_note（無ければ note）を同じように頭に足す。
-    戻すときは update_goal でその条件を open に戻す。
+    戻すときは update_goal でその条件を open に戻す。goal_id を渡すと、その goal の条件だけを閉じる。
 
     Returns:
         [{"condition_id_raw", "goal_handle", "state"}]（state は閉じた後の状態。束縛を外しただけ
         の条件は "open"）
     """
+    goal_filter = "" if goal_id is None else " AND gc.goal_id = ?"
     rows = conn.execute(
-        """
+        f"""
         SELECT gc.id, gc.note, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
-        WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'open' AND g.closed = 0
+        WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'open' AND g.closed = 0{goal_filter}
         ORDER BY gc.id
         """,
-        (ask_id,),
+        (ask_id,) if goal_id is None else (ask_id, goal_id),
     ).fetchall()
     closed: list[dict] = []
     for row in rows:
@@ -282,6 +287,57 @@ def close_ask_conditions_with_conn(
             {"state": state, "note": note, "bound_type": bound_type, "bound_id": bound_id, "id": row["id"]},
         )
         closed.append({"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": state})
+    return closed
+
+
+def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:
+    """goal の open の条件のうち、束縛先の ask がもう閉じているものを、ask の今の状態に合わせて閉じる。
+
+    判定済みの goal の条件は、ask を閉じても close_ask_conditions_with_conn が触らない（判定で
+    見送られている）。差し戻しで open に戻した後にこれを呼び、判定済みの間に閉じた ask の条件を、
+    その時に閉じていたら閉じたのと同じ形にする。答えも取り下げも済んだ問いが、人待ちに戻らないため。
+    ask が閉じたのが判定より前なら触らない（そのとき閉じた条件を人が open に戻していれば、それを残す）。
+    - promoted: satisfied にし、束縛を昇格した決定へ向ける
+    - dismissed: satisfied
+    - withdrawn: add_ask が自動で足した条件は waived、condition_ids で結んだ条件は束縛を外して open
+    - open・answered（振り分け前）: そのまま（answered の条件は振り分けで閉じる）
+
+    Returns: close_ask_conditions_with_conn と同じ形の、閉じた（束縛を外した）条件の列
+    """
+    rows = conn.execute(
+        """
+        SELECT DISTINCT k.id, k.status, k.promoted_decision_id
+        FROM goal_conditions gc JOIN asks k ON k.id = gc.bound_id JOIN goals g ON g.id = gc.goal_id
+        WHERE gc.goal_id = ? AND gc.bound_type = 'ask' AND gc.state = 'open'
+          AND k.status IN ('promoted', 'dismissed', 'withdrawn')
+          AND COALESCE(k.triaged_at, k.withdrawn_at) >= g.judged_at
+        ORDER BY k.id
+        """,
+        (goal_id,),
+    ).fetchall()
+    closed: list[dict] = []
+    for row in rows:
+        if row["status"] == "withdrawn":
+            closed += close_ask_conditions_with_conn(
+                conn, row["id"], state="waived",
+                note=_close_note("goalの差し戻しで、askが取り下げ済みのため自動で見送った"),
+                unbind_note=_close_note(
+                    "goalの差し戻しで、askが取り下げ済みのため束縛を外した（待ちはaskより前からあるためopenのまま）"
+                ),
+                goal_id=goal_id,
+            )
+            continue
+        rebind = (
+            ("decision", row["promoted_decision_id"])
+            if row["status"] == "promoted" and row["promoted_decision_id"] is not None
+            else None
+        )
+        closed += close_ask_conditions_with_conn(
+            conn, row["id"], state="satisfied",
+            note=_close_note(f"goalの差し戻しで、askが振り分け済み（{row['status']}）のため自動で閉じた"),
+            rebind=rebind,
+            goal_id=goal_id,
+        )
     return closed
 
 
@@ -537,10 +593,13 @@ def add_ask(
             Claude Codeでは通常CALMのhookが検知して呼び出し元セッションを
             起こすため、直接tailする必要はない。
             ファイルはこの時点では存在しない場合がある）
-        失敗時: {"error": {"code": ..., "message": ...}}（ask作成後にタグ解決が
+        失敗時: {"error": {"code": ..., "message": ...}}（ask作成後にタグ解決・紐付けが
             失敗した場合は "id" も含む。ask自体は作成済みでタグは空のまま残る）
+        ask作成後のembedding・近傍検索・答え候補は補助なので、失敗してもログに残して成功として
+        返す（similar_precedents/similar_asksは空、答え候補は付かない）。
     """
     conn = get_connection()
+    created_id: int | None = None
     try:
         result = add_ask_with_conn(
             conn,
@@ -561,6 +620,7 @@ def add_ask(
         conn.commit()
 
         ask_id = result["id"]
+        created_id = ask_id
         if not result["goal_unlinked"]:
             result.pop("goal_unlinked")
         else:
@@ -579,22 +639,35 @@ def add_ask(
             link_tags(conn, "ask_tags", "ask_id", ask_id, tag_ids)
             conn.commit()
 
+        # ここから先は補助。askはもう確定しているので、失敗しても成功として返す
+        # （エラーを返すと、呼び出し側は作られたaskを知らないまま作り直す）
         similar_precedents: list = []
         similar_asks: list = []
-        embedding = encode_document(question.strip())
-        if embedding is not None:
-            insert_ask_embedding_with_conn(conn, ask_id, embedding)
-            conn.commit()
-            similar_precedents = search_service.find_similar_decisions(embedding=embedding, limit=3)
-            similar_asks = search_service.find_similar_asks(embedding=embedding, exclude_id=ask_id, limit=3)
+        try:
+            embedding = encode_document(question.strip())
+            if embedding is not None:
+                insert_ask_embedding_with_conn(conn, ask_id, embedding)
+                conn.commit()
+                similar_precedents = search_service.find_similar_decisions(embedding=embedding, limit=3)
+                similar_asks = search_service.find_similar_asks(embedding=embedding, exclude_id=ask_id, limit=3)
+        except Exception:
+            conn.rollback()
+            similar_precedents, similar_asks = [], []
+            logger.warning("add_ask: embedding/similar search failed for ask %s", ask_id, exc_info=True)
 
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
-        _attach_answer_candidates(conn, result, question)
+        try:
+            _attach_answer_candidates(conn, result, question)
+        except Exception:
+            logger.warning("add_ask: answer candidates failed for ask %s", ask_id, exc_info=True)
         return result
     except Exception as e:
         conn.rollback()
-        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+        error: dict = {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+        if created_id is not None:
+            error["id"] = created_id
+        return error
     finally:
         conn.close()
 
@@ -641,41 +714,63 @@ def overrode_recommendation(choices: object, recommended: str | None, chosen: st
     return recommended != chosen
 
 
+def _blocks_and_requesters_batch(
+    conn: sqlite3.Connection, ask_ids: list[int]
+) -> tuple[dict[int, list[dict]], dict[int, list[str]]]:
+    """askごとの止めている作業（blocks）と要求元セッション（requesters）を、それぞれ1本の問い合わせで引く。
+
+    どちらも足された順（added_at）。同じ時刻に足したものは作業のid・セッションid順。
+    """
+    if not ask_ids:
+        return {}, {}
+    placeholders = ",".join("?" * len(ask_ids))
+    blocks: dict[int, list[dict]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT ab.ask_id, act.id, act.title, act.status
+        FROM ask_blocks ab
+        JOIN activities act ON act.id = ab.activity_id
+        WHERE ab.ask_id IN ({placeholders})
+        ORDER BY ab.ask_id, ab.added_at ASC, ab.activity_id ASC
+        """,
+        ask_ids,
+    ).fetchall():
+        item = {"id": row["id"], "title": row["title"], "status": row["status"]}
+        strip_entity_id_inplace(item)
+        blocks.setdefault(row["ask_id"], []).append(item)
+    requesters: dict[int, list[str]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT ask_id, requester_session_id FROM ask_requesters
+        WHERE ask_id IN ({placeholders})
+        ORDER BY ask_id, added_at ASC, requester_session_id ASC
+        """,
+        ask_ids,
+    ).fetchall():
+        requesters.setdefault(row["ask_id"], []).append(row["requester_session_id"])
+    return blocks, requesters
+
+
 def _build_ask_item(
-    conn: sqlite3.Connection, ask: dict, tags: list[str], conditions: list[dict] | None = None
+    ask: dict,
+    tags: list[str],
+    conditions: list[dict] | None = None,
+    blocks: list[dict] | None = None,
+    requesters: list[str] | None = None,
 ) -> dict:
     """ask 1件にblocks/requesters/tagsを合流し、内部専用フィールドを整形する。
 
+    blocks・requesters・tags・conditions は呼び出し側がまとめて引いたものを渡す
+    （_blocks_and_requesters_batch など。askごとに問い合わせない）。
     tags はタグ文字列のリストのみを合流する（タグnotesは返さない。決定済み仕様）。
     """
     ask.pop("fingerprint", None)
-    ask_id = ask["id"]
 
     if ask.get("choices") is not None:
         ask["choices"] = json.loads(ask["choices"])
 
-    block_rows = conn.execute(
-        """
-        SELECT act.id, act.title, act.status
-        FROM ask_blocks ab
-        JOIN activities act ON act.id = ab.activity_id
-        WHERE ab.ask_id = ?
-        ORDER BY ab.added_at ASC
-        """,
-        (ask_id,),
-    ).fetchall()
-    blocks = []
-    for row in block_rows:
-        item = {"id": row["id"], "title": row["title"], "status": row["status"]}
-        strip_entity_id_inplace(item)
-        blocks.append(item)
-    ask["blocks"] = blocks
-
-    requester_rows = conn.execute(
-        "SELECT requester_session_id FROM ask_requesters WHERE ask_id = ? ORDER BY added_at ASC",
-        (ask_id,),
-    ).fetchall()
-    ask["requesters"] = [row["requester_session_id"] for row in requester_rows]
+    ask["blocks"] = blocks if blocks is not None else []
+    ask["requesters"] = requesters if requesters is not None else []
 
     ask["tags"] = tags
 
@@ -807,6 +902,8 @@ def get_asks_with_conn(
                 if include_stats:
                     empty_result["stats"] = _compute_ask_stats(conn)
                 return empty_result
+            # 別名と正規のタグを両方渡すと同じidが並ぶ。重ねたままだと COUNT(DISTINCT) が届かない
+            tag_ids = list(dict.fromkeys(tag_ids))
             tag_placeholders = ",".join("?" * len(tag_ids))
             ask_ids_rows = conn.execute(
                 f"""
@@ -872,9 +969,14 @@ def get_asks_with_conn(
         fetched_ids = [row["id"] for row in rows]
         tags_map = get_entity_tags_batch(conn, "ask_tags", "ask_id", fetched_ids)
         conditions_map = _bound_conditions_batch(conn, fetched_ids)
+        blocks_map, requesters_map = _blocks_and_requesters_batch(conn, fetched_ids)
         asks = [
             _build_ask_item(
-                conn, row_to_dict(row), tags_map.get(row["id"], []), conditions_map.get(row["id"], [])
+                row_to_dict(row),
+                tags_map.get(row["id"], []),
+                conditions_map.get(row["id"], []),
+                blocks_map.get(row["id"], []),
+                requesters_map.get(row["id"], []),
             )
             for row in rows
         ]
@@ -1133,7 +1235,7 @@ def settle_by_record_with_conn(
 
     auto_reason = f"答えは{label}「{title}」に記録済み（{RESOLVES_CLOSED_MARK}）"
     if record_type == "decision":
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE asks
             SET status = 'promoted', triage = 'promote', triaged_at = CURRENT_TIMESTAMP,
@@ -1143,7 +1245,7 @@ def settle_by_record_with_conn(
             (session_id, record_id, auto_reason, ask_id),
         )
     else:
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE asks
             SET status = 'dismissed', triage = 'dismiss', triaged_at = CURRENT_TIMESTAMP,
@@ -1152,12 +1254,36 @@ def settle_by_record_with_conn(
             """,
             (session_id, auto_reason, ask_id),
         )
+    if cursor.rowcount == 0:
+        # 読んでから書くまでに別セッションが振り分けた
+        return _validation_error(f"ask id={ask_id} is no longer awaiting triage")
     close_ask_conditions_with_conn(
         conn, ask_id, state="satisfied",
         note=_close_note(SETTLED_BY_RESOLVES_NOTE, f"{label}「{title}」"),
         rebind=(record_type, record_id),
     )
     return {"answered": answered, "_notify_wanted": notify_wanted}
+
+
+def _meta_ask_refusal(ask_id: int, by_what: str) -> str:
+    return (
+        f"ask {ask_id} is a meta ask; settle it with resolve_ask(action=\"triage\") "
+        f"after rule placement, not by linking {by_what}"
+    )
+
+
+def check_not_waiting_meta_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> None:
+    """resolves で閉じる条件の束縛先が、まだ振り分けていないメタ ask なら ValueError。
+
+    resolves は束縛先の ask を振り分け済みまで進める（settle_by_record_with_conn）。メタ ask は
+    answers_asks と同じく、人の promote 裁定と配置を経ずに振り分けない。もう閉じたメタ ask は
+    振り分けが起きないので通す。
+    """
+    row = conn.execute("SELECT kind, status, triage FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    if row is None or row["kind"] != "meta":
+        return
+    if row["status"] == "open" or (row["status"] == "answered" and row["triage"] is None):
+        raise ValueError(_meta_ask_refusal(ask_id, "a record via resolves"))
 
 
 def check_settleable_by_decision_with_conn(
@@ -1178,10 +1304,7 @@ def check_settleable_by_decision_with_conn(
     if row is None:
         raise ValueError(f"ask {ask_id} not found")
     if row["kind"] == "meta":
-        raise ValueError(
-            f"ask {ask_id} is a meta ask; settle it with resolve_ask(action=\"triage\") "
-            "after rule placement, not by linking a decision"
-        )
+        raise ValueError(_meta_ask_refusal(ask_id, "a decision"))
     if row["status"] == "promoted" and row["promoted_decision_id"] in settled_to:
         return False
     if not (row["status"] == "open" or (row["status"] == "answered" and row["triage"] is None)):
@@ -1249,13 +1372,17 @@ def settle_with_decision(
         return _validation_error(f"decided_by must be one of {list(VALID_DECIDED_BY)}")
     conn = get_connection()
     try:
+        # 状態を確かめてから書くまでを、別セッションの振り分けと直列化する
+        conn.execute("BEGIN IMMEDIATE")
         if conn.execute(
             "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NULL", (decision_id,)
         ).fetchone() is None:
+            conn.rollback()
             return _validation_error(f"decision {decision_id} not found (or retracted)")
         try:
             check_settleable_by_decision_with_conn(conn, ask_id)
         except ValueError as e:
+            conn.rollback()
             return _validation_error(str(e))
         settled = settle_by_record_with_conn(
             conn, ask_id, "decision", decision_id, session_id=session_id,
