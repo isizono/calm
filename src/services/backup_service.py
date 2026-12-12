@@ -727,9 +727,21 @@ def restore_snapshot(
     restored_row_counts = get_row_counts(db_path)
 
     # 6. ヘルスチェック基準の更新。失敗しても復元自体は済んでいるので結果は返す
+    #    このときは保持数を1世代広げ、既存の定期スナップショットを消さない。復元後も異常が
+    #    残れば別の世代を試すので、基準を足したせいで候補の古い世代が消えないようにする
+    #    (超えた分は次の定期スナップショットのローテーションで戻る)
     baseline_snapshot_path: str | None = None
     try:
-        baseline_snapshot_path = str(take_snapshot(db_path, kind="periodic", protect_paths=protect))
+        periodic_dir = snapshot_dir_for(db_path, "periodic")
+        existing_periodic = len(list(periodic_dir.glob(f"{SNAPSHOT_PREFIX}*{SNAPSHOT_DB_SUFFIX}")))
+        baseline_snapshot_path = str(
+            take_snapshot(
+                db_path,
+                kind="periodic",
+                max_snapshots=max(KIND_QUOTAS["periodic"], existing_periodic + 1),
+                protect_paths=protect,
+            )
+        )
     except (sqlite3.Error, OSError) as e:
         logger.warning(f"restore: 復元後の基準スナップショット取得に失敗: {e}")
 

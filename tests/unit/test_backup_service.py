@@ -412,6 +412,19 @@ class TestRestoreRefreshesHealthBaseline:
         assert baseline_meta["row_counts"]["activities"] == 5
         assert old_snapshot.exists()
 
+    def test_baseline_snapshot_keeps_existing_periodic_generations(self, temp_db):
+        """基準の1世代を足しても、復元候補になる既存の定期スナップショットを消さない。"""
+        _seed_activities(temp_db, 3)
+        periodic = [bs.take_snapshot(temp_db, kind="periodic") for _ in range(bs.KIND_QUOTAS["periodic"])]
+        daily_dir = bs.snapshot_dir_for(temp_db, "daily")
+        before_daily = sorted(p.name for p in daily_dir.glob("discussion_*.db"))
+
+        result = bs.restore_snapshot(str(periodic[-1]), temp_db)
+
+        assert all(p.exists() for p in periodic)
+        assert Path(result.baseline_snapshot_path).exists()
+        assert sorted(p.name for p in daily_dir.glob("discussion_*.db")) == before_daily
+
 
 class TestRestoreServerRunningGuard:
     def test_blocked_when_lock_file_shows_alive_process(self, temp_db):
