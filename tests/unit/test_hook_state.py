@@ -372,6 +372,25 @@ class TestMainCli:
         assert state.get_current_turn() == 0
         assert state.get_block_count() == 0
 
+    @pytest.mark.parametrize("stdin_text", ["", "  \n", "not json"])
+    def test_clear_with_empty_or_invalid_stdin_exits_quietly(self, tmp_path, monkeypatch, stdin_text):
+        """stdinが空・JSONでないときは、トレースバックを出さず何も消さずに終了0で抜ける。"""
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-keep")
+        state.set_current_turn(2)
+        project_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert state.get_current_turn() == 2
+
     def test_compact_source_preserves_tracked_ask_ids(self, tmp_path, monkeypatch):
         """source=compactのclear呼び出しでは、追跡中ask_id一覧（tracked_ask_ids）
         がクリアされない（compactはセッションを継続したまま発火するイベントで

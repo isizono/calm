@@ -567,7 +567,16 @@ if __name__ == "__main__":
     _RESUME_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"}
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
-        data = json.loads(read_stdin_text())
+        # 他のhookと同じく、空・JSONでない入力では何もせず抜ける
+        raw = read_stdin_text()
+        if not raw.strip():
+            sys.exit(0)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            sys.exit(0)
+        if not isinstance(data, dict):
+            sys.exit(0)
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
