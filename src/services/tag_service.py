@@ -1550,6 +1550,37 @@ def _fold_pointer_text(tag_str: str) -> str:
     )
 
 
+def _read_fold_pointer_text(tag_str: str) -> str:
+    """読み取り系ツールの字数の天井で畳んだタグのnotesを全文の代わりに示す1行ポインタ文言を返す。"""
+    return (
+        f"{tag_str} のnotesは応答の字数の天井を超えたため、今回は全文表示を省略した。"
+        "内容が必要な場合は search_tags(include_notes=True) で確認する。"
+    )
+
+
+def fold_read_tag_notes(notes: list[dict], cap_chars: int) -> None:
+    """読み取り経路（mark=False）のtag_notesを天井に収める（in-place）。
+
+    合計がcap_chars字を超える間、大きいnotesから順に1行ポインタへ縮退させる。
+    読み取り経路は配信済みの印を読みも書きもしないため、check_inの畳み
+    （checkin_tier_service._fold_tag_notes）と違って印を外す処理もポインタを
+    1回に絞る処理も行わない。全部ポインタにしても天井を超えるときはそれ以上縮めない。
+    """
+    from src.services import response_budget
+
+    sized = sorted(
+        (item for item in notes if isinstance(item, dict) and isinstance(item.get("tag"), str)),
+        key=lambda item: response_budget.measure_chars(item.get("notes", "")),
+        reverse=True,
+    )
+    for item in sized:
+        if response_budget.measure_chars(notes) <= cap_chars:
+            break
+        pointer = _read_fold_pointer_text(item["tag"])
+        if len(item.get("notes") or "") > len(pointer):
+            item["notes"] = pointer
+
+
 def _set_tag_notes_by_id_with_conn(
     conn: sqlite3.Connection, tag_id: int, notes: str, *, touch_notes_updated_at: bool = False
 ) -> None:

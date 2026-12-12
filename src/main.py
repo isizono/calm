@@ -23,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import config_registry
+from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
@@ -72,6 +73,7 @@ from src.services.checkin_tier_service import (
 from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
+    fold_read_tag_notes,
     get_archived_tags_for_strings,
     require_domain_tag,
 )
@@ -160,6 +162,10 @@ def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = T
     with contextlib.closing(get_connection()) as conn:
         notes = collect_tag_notes_for_injection(conn, tag_strings, session_id=session_id, mark=mark)
     if notes:
+        if not mark:
+            # 読み取り経路は各ツールの字数予算の後に足すため、check_inのtag_notesと
+            # 同じ天井で畳んで応答が際限なく膨らまないようにする
+            fold_read_tag_notes(notes, CHECKIN_TAG_NOTES_CAP_CHARS)
         result["tag_notes"] = notes
     return result
 
@@ -655,7 +661,26 @@ def pull_precedents(
         if all_tags:
             _maybe_inject_tag_notes(result, sorted(all_tags), mark=False)
         _attach_archived_tags_per_item(full_decisions, sorted(all_tags))
+        _remeasure_precedent_response(result)
     return result
+
+
+def _remeasure_precedent_response(result: dict) -> None:
+    """pull_precedentsのbudget.response_chars.measuredを、ツールが返す応答全体の字数に直す（in-place）。
+
+    サービス層の実測はflavor展開・tag_notes・archived_tagsを足す前の値のため、
+    そのままでは応答全体の字数より小さくなる。measured自身の桁数で字数が
+    変わりうるので、書き込んだ値で測り直して収束させる。
+    """
+    budget = result.get("budget")
+    response_chars = budget.get("response_chars") if isinstance(budget, dict) else None
+    if not isinstance(response_chars, dict):
+        return
+    for _ in range(3):
+        measured = response_budget.measure_chars(result)
+        if response_chars.get("measured") == measured:
+            return
+        response_chars["measured"] = measured
 
 
 def _apply_flavor_to_pull_precedents_result(result: dict, flavor: citation_renderer.Flavor) -> None:
