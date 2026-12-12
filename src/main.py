@@ -3462,6 +3462,25 @@ if __name__ == "__main__":
         _log_dir = _setup_server_logging(get_db_path())
         logger.info("Server log persisted to %s", _log_dir / "server.log")
 
+        # 既に別のサーバーが動いている（または起動中の）とき、DBに触れる前に
+        # 終了する。後から起動して終了するだけの重複プロセスが、動いている
+        # サーバーの下でmigrationを当てたり、そのサーバーのセッション行を
+        # 起動時の後始末で閉じたりしないため。
+        from src.infra.lock_file import acquire, release
+
+        # ポートの空き確認
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((HTTP_HOST, HTTP_PORT))
+        except OSError as exc:
+            logger.error(f"Port {HTTP_PORT} is already in use")
+            raise SystemExit(1) from exc
+
+        # ロックファイル取得
+        if not acquire(HTTP_PORT):
+            logger.error("Failed to acquire lock file. Another server may be running.")
+            raise SystemExit(1)
+
     verify_sqlite_vec()
     init_database()
 
@@ -3471,7 +3490,6 @@ if __name__ == "__main__":
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     if args.transport == "http":
-        from src.infra.lock_file import acquire, release
         from src.infra.session_manager import SessionManager, read_liveness_timeout_sec
 
         # 前のサーバープロセスの時代からended_atが空のまま残っているsessions行を
@@ -3488,19 +3506,6 @@ if __name__ == "__main__":
         # cwd差し替えリスクを構造的に潰す（詳細は _ensure_project_root_cwd 参照）。
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
-
-        # ポートの空き確認
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind((HTTP_HOST, HTTP_PORT))
-        except OSError as exc:
-            logger.error(f"Port {HTTP_PORT} is already in use")
-            raise SystemExit(1) from exc
-
-        # ロックファイル取得
-        if not acquire(HTTP_PORT):
-            logger.error("Failed to acquire lock file. Another server may be running.")
-            raise SystemExit(1)
 
         # セッションマネージャー初期化
         _session_manager = SessionManager(
