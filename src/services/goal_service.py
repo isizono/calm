@@ -659,6 +659,8 @@ def update_goal_with_conn(
                 """,
                 {"auto": marker, "goal_id": goal_id},
             )
+        # 判定済みの間に閉じた ask（振り分け・取り下げ）の条件は、ask の今の状態に合わせて閉じる
+        ask_service.close_conditions_of_closed_asks_with_conn(conn, goal_id)
         linked_activity_rows = conn.execute(
             "SELECT activity_id FROM goal_activities WHERE goal_id = ?", (goal_id,)
         ).fetchall()

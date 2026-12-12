@@ -220,6 +220,7 @@ def close_ask_conditions_with_conn(
     note: str,
     rebind: tuple[str, int] | None = None,
     unbind_note: str | None = None,
+    goal_id: int | None = None,
 ) -> list[dict]:
     """ask が閉じたとき、その ask に束縛された未判定 goal の open の条件を一緒に閉じる。
 
@@ -232,19 +233,20 @@ def close_ask_conditions_with_conn(
       束縛だけ外して open に残す
     note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。束縛だけ外す
     ときは unbind_note（無ければ note）を同じように頭に足す。
-    戻すときは update_goal でその条件を open に戻す。
+    戻すときは update_goal でその条件を open に戻す。goal_id を渡すと、その goal の条件だけを閉じる。
 
     Returns:
         [{"condition_id_raw", "goal_handle", "state"}]（state は閉じた後の状態。束縛を外しただけ
         の条件は "open"）
     """
+    goal_filter = "" if goal_id is None else " AND gc.goal_id = ?"
     rows = conn.execute(
-        """
+        f"""
         SELECT gc.id, gc.note, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
-        WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'open' AND g.closed = 0
+        WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'open' AND g.closed = 0{goal_filter}
         ORDER BY gc.id
         """,
-        (ask_id,),
+        (ask_id,) if goal_id is None else (ask_id, goal_id),
     ).fetchall()
     closed: list[dict] = []
     for row in rows:
@@ -282,6 +284,55 @@ def close_ask_conditions_with_conn(
             {"state": state, "note": note, "bound_type": bound_type, "bound_id": bound_id, "id": row["id"]},
         )
         closed.append({"condition_id_raw": row["id"], "goal_handle": row["handle"], "state": state})
+    return closed
+
+
+def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:
+    """goal の open の条件のうち、束縛先の ask がもう閉じているものを、ask の今の状態に合わせて閉じる。
+
+    判定済みの goal の条件は、ask を閉じても close_ask_conditions_with_conn が触らない（判定で
+    見送られている）。差し戻しで open に戻した後にこれを呼び、判定済みの間に閉じた ask の条件を、
+    その時に閉じていたら閉じたのと同じ形にする。答えも取り下げも済んだ問いが、人待ちに戻らないため。
+    - promoted: satisfied にし、束縛を昇格した決定へ向ける
+    - dismissed: satisfied
+    - withdrawn: add_ask が自動で足した条件は waived、condition_ids で結んだ条件は束縛を外して open
+    - open・answered（振り分け前）: そのまま（answered の条件は振り分けで閉じる）
+
+    Returns: close_ask_conditions_with_conn と同じ形の、閉じた（束縛を外した）条件の列
+    """
+    rows = conn.execute(
+        """
+        SELECT DISTINCT k.id, k.status, k.promoted_decision_id
+        FROM goal_conditions gc JOIN asks k ON k.id = gc.bound_id
+        WHERE gc.goal_id = ? AND gc.bound_type = 'ask' AND gc.state = 'open'
+          AND k.status IN ('promoted', 'dismissed', 'withdrawn')
+        ORDER BY k.id
+        """,
+        (goal_id,),
+    ).fetchall()
+    closed: list[dict] = []
+    for row in rows:
+        if row["status"] == "withdrawn":
+            closed += close_ask_conditions_with_conn(
+                conn, row["id"], state="waived",
+                note=_close_note("goalの差し戻しで、askが取り下げ済みのため自動で見送った"),
+                unbind_note=_close_note(
+                    "goalの差し戻しで、askが取り下げ済みのため束縛を外した（待ちはaskより前からあるためopenのまま）"
+                ),
+                goal_id=goal_id,
+            )
+            continue
+        rebind = (
+            ("decision", row["promoted_decision_id"])
+            if row["status"] == "promoted" and row["promoted_decision_id"] is not None
+            else None
+        )
+        closed += close_ask_conditions_with_conn(
+            conn, row["id"], state="satisfied",
+            note=_close_note(f"goalの差し戻しで、askが振り分け済み（{row['status']}）のため自動で閉じた"),
+            rebind=rebind,
+            goal_id=goal_id,
+        )
     return closed
 
 

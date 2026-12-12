@@ -982,6 +982,98 @@ class TestRollback:
         assert count == 0
 
 
+class TestReopenWithAskClosedMeanwhile:
+    """判定済みの間に束縛先のaskが閉じた条件は、差し戻しで人待ちに戻らず、askの今の状態に合わせて閉じる。"""
+
+    def _human_wait_ids(self) -> list[int]:
+        from src.services.wait_evidence_service import HUMAN_WAIT_CONDITION_WHERE
+
+        conn = get_connection()
+        try:
+            return [
+                r["id"] for r in conn.execute(
+                    "SELECT gc.id FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id WHERE "
+                    + HUMAN_WAIT_CONDITION_WHERE
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _judged_goal_with_ask(self, handle: str, condition_ids: bool = False):
+        act = _activity()
+        conditions = [{"statement": "c", "actor": "claude"}]
+        if condition_ids:
+            conditions.append({"statement": "人に決めてもらう", "actor": "human"})
+        goal_id = _new_goal(act, handle=handle, conditions=conditions)["goal_id_raw"]
+        if condition_ids:
+            cond_id = conn_first_condition_id(goal_id) + 1
+            ask_id = ak.add_ask(
+                "キャッシュはLRUでよい？", tags=["domain:test"], blocks=[act], notify=False,
+                condition_ids=[cond_id],
+            )["id"]
+        else:
+            ask_id = ak.add_ask("キャッシュはLRUでよい？", tags=["domain:test"], blocks=[act], notify=False)["id"]
+            cond_id = conn_first_condition_id(goal_id) + 1
+        assert _condition_row(cond_id)["bound_id"] == ask_id
+        gs.judge_goal(goal_id, "failed", note="一旦やめる")
+        assert _condition_row(cond_id)["state"] == "waived"
+        return goal_id, ask_id, cond_id
+
+    def test_promoted_ask_condition_is_satisfied_and_bound_to_decision(self, temp_db):
+        goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-promoted")
+        ak.answer_ask(ask_id, "LRUでよい")
+        topic_id = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+        promoted = ak.triage_ask(ask_id, "promote", decision="LRUにする", reason="回答", topic_id=topic_id)
+        assert promoted["status"] == "promoted"
+
+        assert "reopened" in gs.update_goal(goal_id, reopen_reason="続ける")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == (
+            "satisfied", "decision", promoted["promoted_decision_id"],
+        )
+        assert cond_id not in self._human_wait_ids()
+
+    def test_dismissed_ask_condition_is_satisfied(self, temp_db):
+        goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-dismissed")
+        ak.answer_ask(ask_id, "どちらでもよい")
+        assert ak.triage_ask(ask_id, "dismiss", dismiss_reason="記録不要")["status"] == "dismissed"
+
+        gs.update_goal(goal_id, reopen_reason="続ける")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("satisfied", "ask", ask_id)
+        assert cond_id not in self._human_wait_ids()
+
+    def test_withdrawn_ask_auto_added_condition_is_waived(self, temp_db):
+        goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-withdrawn")
+        assert ak.withdraw_ask(ask_id, "聞く必要がなくなった")["status"] == "withdrawn"
+
+        gs.update_goal(goal_id, reopen_reason="続ける")
+
+        assert _condition_row(cond_id)["state"] == "waived"
+        assert cond_id not in self._human_wait_ids()
+
+    def test_withdrawn_ask_linked_condition_is_unbound_and_stays_open(self, temp_db):
+        """condition_idsで結んだ条件の待ちはaskより前からあるので、束縛だけ外してopenに残す。"""
+        goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-withdrawn-linked", condition_ids=True)
+        ak.withdraw_ask(ask_id, "別の聞き方にする")
+
+        gs.update_goal(goal_id, reopen_reason="続ける")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", None, None)
+
+    def test_still_open_ask_condition_comes_back_as_human_wait(self, temp_db):
+        goal_id, ask_id, cond_id = self._judged_goal_with_ask("reopen-open")
+
+        gs.update_goal(goal_id, reopen_reason="続ける")
+
+        row = _condition_row(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", "ask", ask_id)
+        assert cond_id in self._human_wait_ids()
+
+
 class TestConcurrencyAndFailure:
     def test_set_goal_database_error_on_lock_leaves_nothing_written(self, temp_db, monkeypatch):
         """別接続がBEGIN IMMEDIATEで書き込みロックを持っている間、set_goalの

@@ -1213,7 +1213,8 @@ def update_goal(
     答えを書いた記録で閉じるならadd_logs/add_decisionsのresolvesが1回で済む。
 
     reopen_reasonは判定済みgoalをclosed=0に、判定時に自動でwaivedにした条件をopen(noteも元)に、
-    goal_judgeで閉じたactivityをpendingに戻し、signal_events(goal_rollback)に積んでから
+    goal_judgeで閉じたactivityをpendingに戻し(判定済みの間に束縛先のaskが閉じた条件は、
+    askの状態に合わせて閉じる)、signal_events(goal_rollback)に積んでから
     changes/statementを適用する(単独でも可)。
 
     Args:

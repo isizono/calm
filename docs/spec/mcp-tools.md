@@ -189,7 +189,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 - 渡さないとき（`kind="meta"`のメタaskは作業の答え待ちではないので、渡さなければ何も結ばない）: `blocks`の作業が紐づく未判定のgoalごとに、このaskに束縛した条件がまだ無ければ、問いをそのまま文にしたopenの人の条件を足して束縛する（`created: true`）。同じ問いの再投稿（dedup）では既存の条件を返し、足さない。足した条件を外すときは`update_goal`の`set`で`waived`にする（noteに理由）
 - goalの無い（未定義・不要印の）か、goalが判定済みの、completedでない作業が`blocks`にあれば、その作業のidを`goal_unlinked`に、`set_goal`でgoalと人の条件を作る（判定済みなら差し戻す）よう促す`goal_hint`を付ける
 - 足した条件の`note`には、`add_ask`が自動で足した印（`askの起票で自動で足した`）を入れる
-- askが閉じると、結んだ条件（未判定のgoalのopenのもの）も同じ書き込みで閉じる。閉じた条件の`note`の頭に自動で閉じた印と理由を足し、`checked_by='claude'`にする。戻すときは`update_goal`でopenに戻す
+- askが閉じると、結んだ条件（未判定のgoalのopenのもの）も同じ書き込みで閉じる。閉じた条件の`note`の頭に自動で閉じた印と理由を足し、`checked_by='claude'`にする。戻すときは`update_goal`でopenに戻す。判定済みのgoalの条件はaskが閉じても触らず、`update_goal(reopen_reason=...)`で差し戻したときに、askの今の状態に合わせて同じように閉じる
   - `resolve_ask`のtriage: promoteは`satisfied`にして束縛を昇格したdecisionに向け替え、dismissは`satisfied`にする（束縛はaskのまま）。応答に閉じた条件を`goal_conditions_closed`で返す
   - `resolve_ask`のwithdraw: `add_ask`が足した条件（印のあるもの）は`waived`にし、`condition_ids`で結んだ既存の条件は待ちがaskより前からあるので束縛だけを外してopenに残す。応答は同じく`goal_conditions_closed`
   - 答えを書いた記録の`resolves`（2.3）: 閉じた条件の束縛をその記録に向け、askを振り分け済みまで進める。askが二つ以上のgoalの作業を止めていたときは、同じaskに結ばれたほかのgoalの条件も`satisfied`にして束縛をその記録に向ける
