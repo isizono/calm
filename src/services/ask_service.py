@@ -712,41 +712,63 @@ def overrode_recommendation(choices: object, recommended: str | None, chosen: st
     return recommended != chosen
 
 
+def _blocks_and_requesters_batch(
+    conn: sqlite3.Connection, ask_ids: list[int]
+) -> tuple[dict[int, list[dict]], dict[int, list[str]]]:
+    """askごとの止めている作業（blocks）と要求元セッション（requesters）を、それぞれ1本の問い合わせで引く。
+
+    どちらも足された順（added_at）。同じ時刻に足したものは作業のid・セッションid順。
+    """
+    if not ask_ids:
+        return {}, {}
+    placeholders = ",".join("?" * len(ask_ids))
+    blocks: dict[int, list[dict]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT ab.ask_id, act.id, act.title, act.status
+        FROM ask_blocks ab
+        JOIN activities act ON act.id = ab.activity_id
+        WHERE ab.ask_id IN ({placeholders})
+        ORDER BY ab.ask_id, ab.added_at ASC, ab.activity_id ASC
+        """,
+        ask_ids,
+    ).fetchall():
+        item = {"id": row["id"], "title": row["title"], "status": row["status"]}
+        strip_entity_id_inplace(item)
+        blocks.setdefault(row["ask_id"], []).append(item)
+    requesters: dict[int, list[str]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT ask_id, requester_session_id FROM ask_requesters
+        WHERE ask_id IN ({placeholders})
+        ORDER BY ask_id, added_at ASC, requester_session_id ASC
+        """,
+        ask_ids,
+    ).fetchall():
+        requesters.setdefault(row["ask_id"], []).append(row["requester_session_id"])
+    return blocks, requesters
+
+
 def _build_ask_item(
-    conn: sqlite3.Connection, ask: dict, tags: list[str], conditions: list[dict] | None = None
+    ask: dict,
+    tags: list[str],
+    conditions: list[dict] | None = None,
+    blocks: list[dict] | None = None,
+    requesters: list[str] | None = None,
 ) -> dict:
     """ask 1件にblocks/requesters/tagsを合流し、内部専用フィールドを整形する。
 
+    blocks・requesters・tags・conditions は呼び出し側がまとめて引いたものを渡す
+    （_blocks_and_requesters_batch など。askごとに問い合わせない）。
     tags はタグ文字列のリストのみを合流する（タグnotesは返さない。決定済み仕様）。
     """
     ask.pop("fingerprint", None)
-    ask_id = ask["id"]
 
     if ask.get("choices") is not None:
         ask["choices"] = json.loads(ask["choices"])
 
-    block_rows = conn.execute(
-        """
-        SELECT act.id, act.title, act.status
-        FROM ask_blocks ab
-        JOIN activities act ON act.id = ab.activity_id
-        WHERE ab.ask_id = ?
-        ORDER BY ab.added_at ASC
-        """,
-        (ask_id,),
-    ).fetchall()
-    blocks = []
-    for row in block_rows:
-        item = {"id": row["id"], "title": row["title"], "status": row["status"]}
-        strip_entity_id_inplace(item)
-        blocks.append(item)
-    ask["blocks"] = blocks
-
-    requester_rows = conn.execute(
-        "SELECT requester_session_id FROM ask_requesters WHERE ask_id = ? ORDER BY added_at ASC",
-        (ask_id,),
-    ).fetchall()
-    ask["requesters"] = [row["requester_session_id"] for row in requester_rows]
+    ask["blocks"] = blocks if blocks is not None else []
+    ask["requesters"] = requesters if requesters is not None else []
 
     ask["tags"] = tags
 
@@ -945,9 +967,14 @@ def get_asks_with_conn(
         fetched_ids = [row["id"] for row in rows]
         tags_map = get_entity_tags_batch(conn, "ask_tags", "ask_id", fetched_ids)
         conditions_map = _bound_conditions_batch(conn, fetched_ids)
+        blocks_map, requesters_map = _blocks_and_requesters_batch(conn, fetched_ids)
         asks = [
             _build_ask_item(
-                conn, row_to_dict(row), tags_map.get(row["id"], []), conditions_map.get(row["id"], [])
+                row_to_dict(row),
+                tags_map.get(row["id"], []),
+                conditions_map.get(row["id"], []),
+                blocks_map.get(row["id"], []),
+                requesters_map.get(row["id"], []),
             )
             for row in rows
         ]

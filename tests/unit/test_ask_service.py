@@ -623,6 +623,29 @@ class TestGetAsksWithConn:
 
         assert via_conn == via_wrapper
 
+    def test_blocks_and_requesters_are_read_once_for_the_whole_page(self, temp_db):
+        """止めている作業と要求元は、askの件数によらず1本ずつの問い合わせで引き、askごとに正しく合流する。"""
+        acts = [_make_activity(f"a{i}") for i in range(3)]
+        ids = [
+            ak.add_ask(f"q{i}", tags=["domain:test"], blocks=[acts[i], acts[(i + 1) % 3]],
+                       session_id=f"sess-{i}", notify=False)["id"]
+            for i in range(3)
+        ]
+        statements: list[str] = []
+        conn = get_connection()
+        try:
+            conn.set_trace_callback(statements.append)
+            result = ak.get_asks_with_conn(conn, status=None, limit=100)
+        finally:
+            conn.close()
+
+        by_id = {a["id_raw"]: a for a in result["asks"]}
+        for i, ask_id in enumerate(ids):
+            assert sorted(b["id_raw"] for b in by_id[ask_id]["blocks"]) == sorted([acts[i], acts[(i + 1) % 3]])
+            assert by_id[ask_id]["requesters"] == [f"sess-{i}"]
+        assert sum("FROM ask_blocks" in s for s in statements) == 1
+        assert sum("FROM ask_requesters" in s for s in statements) == 1
+
 
 class TestAnswerAsk:
     def test_success_transitions_to_answered(self, temp_db):
