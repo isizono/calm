@@ -307,7 +307,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `get_logs` / `get_decisions`: limit最大30（1未満は`INVALID_PARAMETER`）
 - `search`: limit最大50
 - `get_timeline`: limit最大100
-- `get_map`: max_depth上限10
+- `get_map`: max_depth上限10。取り消し済みのdecision/log/materialは返さず、経由にも使わず、topicの`materials_count`にも数えない
+- `get_timeline`: カーソルの`before`は'T'区切りやタイムゾーン付きのISO 8601も受け、UTCに直して比べる
 - `get_signals`: limit最大100
 
 ---

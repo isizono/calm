@@ -1689,8 +1689,7 @@ def add_relation(
         relation_type: "related"（既定）|"depends_on"（activity同士のみ）|"supersedes"|"destabilizes"
             （decision同士のみ）。"destabilizes"はsourceがtargetの前提を揺るがしたと印す（pin移転なし、循環
             判定はsupersedesと合算、解消はresolve_destabilization）。子→topicにdepends_on/supersedesを
-            指定するとバリデーションエラーで何も書かれない。取り下げ済みのdecisionをsupersedesのsourceに
-            するとVALIDATION_ERROR
+            指定するとバリデーションエラーで何も書かれない
 
     Returns:
         成功時: {"added": int}（実際に追加された件数。重複は数えない）
@@ -1758,8 +1757,6 @@ def resolve_destabilization(
 
     同一(source_decision_id, target_decision_id)への2回目以降の呼び出しは、resolution行を
     追加せず"already_resolved": trueを返す（冪等）。retractedの副作用も再発生しない。
-    その組にdestabilizesの辺が無ければ何も書かずNOT_FOUND。revisedの改訂先がtarget自身か
-    取り下げ済みのdecisionならVALIDATION_ERROR。
 
     Args:
         source_decision_id: 揺らぎの発生元（軸変更）のdecision ID
@@ -1831,7 +1828,6 @@ def get_map(
 
     再帰的にリレーションを辿り、指定深度範囲のエンティティをカタログ形式で返す。
     decision/logノードはグラフ走査の経由ノードとして使用するが、返却カタログにはtopic/activity/materialのみ含める。
-    取り消し済みのdecision/log/materialは返さず、経由にも使わず、topicのmaterials_countにも数えない。
     check-in時の2次カタログと同じロジックを使用。
 
     Args:
@@ -2194,7 +2190,7 @@ def get_timeline(
         topic_id: トピックID（activity_idと排他）
         activity_id: アクティビティID（topic_idと排他）
         entity_types: 取得するエンティティ型のリスト（"decision","log","material"のサブセット、未指定で全型）
-        before: ページネーション用カーソル（ISO 8601形式のcreated_at。'T'区切りやタイムゾーン付きも可で、UTCに直して比べる）
+        before: ページネーション用カーソル（ISO 8601形式のcreated_at）
         limit: 取得件数上限（デフォルト50、最大100）
         order: ソート方向（"desc"または"asc"、デフォルト"desc"）
         flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
