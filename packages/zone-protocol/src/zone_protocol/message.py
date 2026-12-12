@@ -17,7 +17,8 @@
 - 同じ名前の行は何度出てもよく、出た順に値の並びになる（HTTP と同じ）。
 - 知らない名前の行は読み飛ばす。ただし Message には残し、書き直しても落とさない。
 - ヘッダーは最初の空行で終わる。空行が無ければ本文は空。
-- 値は1行。改行を含む値は書けない（書く側が拒否する）。
+- 値は1行。改行を含む値は書けない（書く側が拒否する）。値の前後の空白は読むときに落とす。
+- 本文の改行は CRLF・単独の CR とも LF にそろえる。
 """
 
 from __future__ import annotations
@@ -164,8 +165,18 @@ def loads(data: str | bytes) -> Message:
         if not _NAME_RE.match(name):
             raise ProtocolError(f"ヘッダー名に使えない文字がある: {name!r}")
         headers.append((name, value.strip()))
-    body = rest.replace("\r\n", "\n") if sep else ""
+    body = normalize_newlines(rest) if sep else ""
     return Message(headers=headers, body=body, minor=minor)
+
+
+def normalize_newlines(text: str) -> str:
+    """CRLF と単独の CR を LF にそろえる。本文の読み書きと版の計算で同じものを使う。"""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def check_value(name: str, value: str) -> None:
+    """ヘッダーに書ける値か確かめる（改行を含む値は書けない）。"""
+    _check_value(name, value)
 
 
 def _partition_header(data: str) -> tuple[str, bool, str]:
@@ -184,7 +195,7 @@ def dumps(msg: Message) -> str:
         _check_name(name)
         _check_value(name, value)
         out.append(f"{name}: {value}")
-    body = msg.body.replace("\r\n", "\n")
+    body = normalize_newlines(msg.body)
     return "\n".join(out) + "\n\n" + body
 
 

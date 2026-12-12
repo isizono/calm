@@ -225,3 +225,12 @@ def test_client_raises_zone_error_with_raw_text_when_body_is_not_json():
 def test_doc_route_validates():
     with pytest.raises(ProtocolError):
         doc_route("Team", "a.md")
+
+
+def test_version_survives_a_round_trip_with_odd_whitespace():
+    from zone_protocol import Document, loads
+
+    for title, body in [("Title ", "a\n"), (" 題", "a\r\r\nb\rc\r\n")]:
+        doc = Document(space="team", path="a.md", title=title, body=body)
+        back = Document.from_message(loads(doc.dumps()))  # verify=True: 版が合わなければ例外
+        assert back.version == doc.version

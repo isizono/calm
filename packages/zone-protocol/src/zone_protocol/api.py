@@ -78,11 +78,20 @@ class Conflict(ZoneError):
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, dict[str, str], bytes]]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """転送に従わない。従うと Authorization を別の宛先へ送ってしまうことがある。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
 def _urllib_transport(timeout: float) -> Transport:
+    opener = urllib.request.build_opener(_NoRedirect)
+
     def send(method: str, url: str, headers: dict[str, str], body: bytes | None):
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 return resp.status, dict(resp.headers.items()), resp.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers.items()), e.read()

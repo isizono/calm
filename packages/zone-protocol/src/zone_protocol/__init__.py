@@ -44,8 +44,10 @@ from zone_protocol.message import (
     Message,
     ProtocolError,
     UnsupportedVersion,
+    check_value,
     dumps,
     loads,
+    normalize_newlines,
 )
 from zone_protocol.publish_list import (
     DEFAULT_FILENAME,
@@ -60,7 +62,7 @@ __all__ = [
     "PROTOCOL_MAJOR", "STATUS_LINE",
     "Answer", "Document", "EditRequest", "Entry", "Message", "ProtocolError", "PublishList",
     "Question", "UnsupportedVersion",
-    "compute_version", "dumps", "is_within", "loads", "parse", "parse_publish_list",
+    "check_value", "compute_version", "dumps", "normalize_newlines", "is_within", "loads", "parse", "parse_publish_list",
     "validate_path", "validate_space",
     "DEFAULT_FILENAME", "MEDIA_TYPE", "QUEUE_ALWAYS", "QUEUE_AUTO", "QUEUE_NEVER",
     "Conflict", "Hit", "ZoneClient", "ZoneError",

@@ -31,7 +31,13 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
-from zone_protocol.message import Message, ProtocolError, build, loads
+from zone_protocol.message import (
+    Message,
+    ProtocolError,
+    build,
+    loads,
+    normalize_newlines,
+)
 
 KIND_DOCUMENT = "document"
 KIND_QUESTION = "question"
@@ -87,13 +93,12 @@ def is_within(path: str, prefix: str) -> bool:
 
 
 def compute_version(title: str, body: str) -> str:
-    """文書の版。見出しと本文（改行をLFにそろえたもの）だけから決まる。
+    """文書の版。見出し（前後の空白を落としたもの）と本文（改行をLFにそろえたもの）だけから決まる。
 
     出どころ・担当・タグ・時刻は版に入れない。中身が同じなら誰がいつ載せても同じ版になり、
     手元で「変わったら上げ直す」の判定にそのまま使える。
     """
-    norm_body = body.replace("\r\n", "\n")
-    blob = f"{title}\n\n{norm_body}".encode()
+    blob = f"{title.strip()}\n\n{normalize_newlines(body)}".encode()
     return "sha256:" + hashlib.sha256(blob).hexdigest()
 
 
