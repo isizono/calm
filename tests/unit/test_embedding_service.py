@@ -1248,8 +1248,8 @@ def test_embedding_text_includes_tags(temp_db, monkeypatch):
 
     # embedding生成テキストにタグ文字列が含まれている
     assert len(captured_texts) >= 1
-    # 最後のencode_batch呼び出しがtopic用
-    topic_text = captured_texts[-1]
+    # topic本文のencode（新しいタグの名前のencodeとは別）
+    topic_text = next(t for t in captured_texts if "タグ含有テストトピック" in t)
     assert "domain:calm" in topic_text
     assert "intent:design" in topic_text
 
@@ -1403,3 +1403,133 @@ def test_start_server_falls_back_to_devnull_when_stderr_log_unavailable(temp_db,
 
     assert emb._start_server() is sentinel
     assert captured["stderr"] is subprocess.DEVNULL
+
+
+# ========================================
+# 新しいタグの tag_vec・停止中の記録の拾い直し・topic_vec の追従
+# ========================================
+
+
+def _tag_vec_blob(tag_id):
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT embedding FROM tag_vec WHERE rowid = ?", (tag_id,)).fetchone()
+        return row["embedding"] if row else None
+    finally:
+        conn.close()
+
+
+def _tag_id(namespace, name):
+    return execute_query(
+        "SELECT id FROM tags WHERE namespace = ? AND name = ?", (namespace, name)
+    )[0]["id"]
+
+
+def test_add_topic_creates_tag_vec_for_new_tags(temp_db, mock_embedding_server):
+    """add_topic で新しく作られたタグは、その場で tag_vec に名前の埋め込みが入る
+
+    これまでは起動時のバックフィルでしか作られず、次の再起動まで Query Expansion や
+    search_tags のベクトル枠に載らなかった。
+    """
+    add_topic(title="tag_vec新規タグ", description="d", tags=["domain:tvnew", "freshtagname"])
+
+    expected = serialize_float32(emb._encode_batch(["freshtagname"], "document")[0])
+    assert _tag_vec_blob(_tag_id("", "freshtagname")) == expected
+    assert _tag_vec_blob(_tag_id("domain", "tvnew")) == serialize_float32(
+        emb._encode_batch(["tvnew"], "document")[0]
+    )
+
+
+def test_add_decision_creates_tag_vec_for_new_direct_tags(temp_db, mock_embedding_server):
+    """add_decisions で決定に直接付けた新しいタグも tag_vec に載る"""
+    topic = add_topic(title="決定タグ親", description="d", tags=DEFAULT_TAGS)
+    add_decision(decision="決定タグ付き", reason="r", topic_id=topic["topic_id"], tags=["decisionfreshtag"])
+
+    assert _tag_vec_blob(_tag_id("", "decisionfreshtag")) == serialize_float32(
+        emb._encode_batch(["decisionfreshtag"], "document")[0]
+    )
+
+
+def test_existing_tags_are_not_reencoded_on_write(temp_db, monkeypatch):
+    """既に tag_vec を持つタグは、記録を書くたびに埋め込み直さない"""
+    captured = []
+
+    def capturing_encode_batch(texts, prefix):
+        captured.append(list(texts))
+        return [np.random.rand(EMBEDDING_DIM).astype(np.float32).tolist() for _ in texts]
+
+    monkeypatch.setattr(emb, '_encode_batch', capturing_encode_batch)
+    monkeypatch.setattr(emb, '_server_initialized', True)
+    add_topic(title="1件目", description="d", tags=["domain:reuse", "reusedtag"])
+    captured.clear()
+
+    add_topic(title="2件目", description="d", tags=["domain:reuse", "reusedtag"])
+
+    assert len(captured) == 1  # 本文の埋め込みだけ
+    assert "2件目" in captured[0][0]
+
+
+def test_records_written_while_server_down_are_embedded_after_recovery(temp_db, monkeypatch):
+    """起動時のバックフィルを済ませた後にサーバーが落ち、その間に書いた記録は、サーバーが
+    戻ったときのバックフィルで埋め込まれる
+
+    これまでは _backfill_done がプロセスの間ずっと立ったままで、再起動まで vec_index に
+    載らなかった。
+    """
+    def mock_encode_batch(texts, prefix):
+        return [np.random.rand(EMBEDDING_DIM).astype(np.float32).tolist() for _ in texts]
+
+    # 起動時のバックフィルは済んでいる
+    monkeypatch.setattr(emb, '_backfill_done', True)
+    monkeypatch.setattr(emb, '_backfill_started', True)
+    monkeypatch.setattr(emb, '_backfill_thread', None)
+    monkeypatch.setattr(emb, '_encode_batch', mock_encode_batch)
+
+    # サーバー停止中に書く
+    monkeypatch.setattr(emb, '_server_initialized', False)
+    monkeypatch.setattr(emb, '_ensure_server_running', lambda: False)
+    topic = add_topic(title="停止中の記録", description="down body", tags=["domain:down", "downtag"])
+
+    # サーバー復帰
+    monkeypatch.setattr(emb, '_ensure_server_running', lambda: True)
+    monkeypatch.setattr(emb, '_is_server_running', lambda: True)
+    assert emb.encode_query("anything") is not None
+    assert emb._backfill_thread is not None
+    emb._backfill_thread.join(timeout=10)
+
+    si = execute_query(
+        "SELECT id FROM search_index WHERE source_type='topic' AND source_id=?",
+        (topic["topic_id"],),
+    )[0]["id"]
+    assert execute_query("SELECT rowid FROM vec_index WHERE rowid = ?", (si,))
+    assert execute_query("SELECT rowid FROM topic_vec WHERE rowid = ?", (topic["topic_id"],))
+    assert _tag_vec_blob(_tag_id("", "downtag")) is not None
+
+
+def test_regenerate_embedding_refreshes_topic_vec(temp_db, mock_embedding_server):
+    """topic の埋め込みを作り直したとき、topic_vec も vec_index と同じベクトルに揃う
+
+    別名統合などで vec_index だけが作り直され、判例ルーティング(topic_vec)が古いタグ文の
+    ベクトルのまま残っていた。
+    """
+    topic = add_topic(title="topic_vec追従", description="regen body", tags=["domain:tvr", "aliasme"])
+    add_topic(title="canon holder", description="x", tags=["domain:tvr", "canontarget"])
+    from src.services.tag_service import update_tag
+    assert "error" not in update_tag("aliasme", canonical="canontarget")
+
+    conn = get_connection()
+    try:
+        si = conn.execute(
+            "SELECT id FROM search_index WHERE source_type='topic' AND source_id=?",
+            (topic["topic_id"],),
+        ).fetchone()["id"]
+        vec = conn.execute("SELECT embedding FROM vec_index WHERE rowid=?", (si,)).fetchone()[0]
+        tv = conn.execute("SELECT embedding FROM topic_vec WHERE rowid=?", (topic["topic_id"],)).fetchone()[0]
+    finally:
+        conn.close()
+
+    regenerated = emb._encode_batch(
+        [emb.build_embedding_text("topic_vec追従", "regen body", "canontarget domain:tvr")], "document"
+    )[0]
+    assert vec == serialize_float32(regenerated)
+    assert tv == vec

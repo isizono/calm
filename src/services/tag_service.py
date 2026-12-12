@@ -1022,7 +1022,14 @@ def update_tag(
                 "UPDATE tags SET namespace = ?, name = ? WHERE id = ?",
                 (new_namespace, new_name, tag_id),
             )
+            # tag_vec は旧名の埋め込みなので消す。下で新しい名前の埋め込みを入れ、サーバー停止中で
+            # 入れられなければ、埋め込みの無いタグとして次のバックフィルが作る
+            conn.execute("DELETE FROM tag_vec WHERE rowid = ?", (tag_id,))
             conn.commit()
+
+            from src.services.embedding_service import generate_and_store_tag_embedding
+            generate_and_store_tag_embedding(tag_id, new_name)
+
             new_tag_str = f"{new_namespace}:{new_name}" if new_namespace else new_name
             return {"tag": tag_str, "renamed_to": new_tag_str, "updated": True}
 

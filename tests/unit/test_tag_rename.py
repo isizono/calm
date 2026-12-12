@@ -177,3 +177,60 @@ class TestRenameValidation:
         result = update_tag("hooks")
         assert "error" in result
         assert result["error"]["code"] == "MISSING_PARAMS"
+
+
+class TestRenameTagEmbedding:
+    """rename したタグの tag_vec は新しい名前の埋め込みになる"""
+
+    @staticmethod
+    def _encode(texts, prefix):
+        import numpy as np
+        out = []
+        for text in texts:
+            rng = np.random.default_rng(abs(hash((prefix, text))) % (2**32))
+            out.append(rng.random(384).astype(np.float32).tolist())
+        return out
+
+    @staticmethod
+    def _tag_vec(tag_id):
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT embedding FROM tag_vec WHERE rowid = ?", (tag_id,)).fetchone()
+            return row["embedding"] if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _tag_id(name):
+        conn = get_connection()
+        try:
+            return conn.execute("SELECT id FROM tags WHERE namespace = '' AND name = ?", (name,)).fetchone()["id"]
+        finally:
+            conn.close()
+
+    def test_rename_replaces_tag_vec_with_new_name(self, temp_db, monkeypatch):
+        """rename 後の tag_vec は新しい名前の埋め込み（旧名のまま残らない）"""
+        from sqlite_vec import serialize_float32
+
+        monkeypatch.setattr(emb, "_encode_batch", self._encode)
+        monkeypatch.setattr(emb, "_server_initialized", True)
+        add_topic(title="T", description="D", tags=["domain:test", "oldtagname"])
+        tag_id = self._tag_id("oldtagname")
+        assert self._tag_vec(tag_id) == serialize_float32(self._encode(["oldtagname"], "document")[0])
+
+        assert update_tag("oldtagname", rename="newtagname")["updated"] is True
+
+        assert self._tag_vec(tag_id) == serialize_float32(self._encode(["newtagname"], "document")[0])
+
+    def test_rename_while_server_down_drops_stale_tag_vec(self, temp_db, monkeypatch):
+        """サーバー停止中に rename したときは旧名の tag_vec を消し、後のバックフィルで作り直せる状態にする"""
+        monkeypatch.setattr(emb, "_encode_batch", self._encode)
+        monkeypatch.setattr(emb, "_server_initialized", True)
+        add_topic(title="T", description="D", tags=["domain:test", "oldtagname"])
+        tag_id = self._tag_id("oldtagname")
+        assert self._tag_vec(tag_id) is not None
+
+        monkeypatch.setattr(emb, "_server_initialized", False)
+        assert update_tag("oldtagname", rename="newtagname")["updated"] is True
+
+        assert self._tag_vec(tag_id) is None
