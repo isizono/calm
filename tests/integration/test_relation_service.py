@@ -1854,3 +1854,124 @@ class TestRecordShapeChecks:
         finally:
             conn.close()
         assert after == before
+
+
+class TestTraverseMatchesRelationsView:
+    """_traverse_relations_with_conn は relations_view と同じ辺を辿る。
+
+    再帰CTEはビューを使わずに4本の脚（relationsの両向き・作業の依存・決定の置き換え）を
+    直接書いている。ビューの定義と食い違う（向きを取り違える・'about'を除き忘れる・
+    脚を書き漏らす）と、ここで落ちる。
+    """
+
+    @staticmethod
+    def _reference(conn, root, max_depth, min_depth, types):
+        """relations_view を1段ずつ辿って求めた期待値。
+
+        d段目に居られる記録を全部集め（閉路で起点に戻る道も数える）、min_depth以上の段のうち
+        いちばん浅い段をその記録の深さにする。
+        """
+        edges: dict[tuple[str, int], set[tuple[str, int]]] = {}
+        for r in conn.execute("SELECT source_type, source_id, target_type, target_id FROM relations_view"):
+            edges.setdefault((r[0], r[1]), set()).add((r[2], r[3]))
+        depth: dict[tuple[str, int], int] = {}
+        level = {root}
+        for d in range(max_depth + 1):
+            if d >= min_depth:
+                for node in level:
+                    depth.setdefault(node, d)
+            level = {to for node in level for to in edges.get(node, ())}
+        return sorted((t, i, d) for (t, i), d in depth.items() if t in types)
+
+    @pytest.fixture
+    def graph(self, temp_db):
+        """4種の辺と、辿らない'about'の辺を混ぜた小さなグラフ。"""
+        import random
+
+        rng = random.Random(20261212)
+        conn = get_connection()
+        try:
+            nodes: dict[str, list[int]] = {
+                "topic": [_create_topic(conn, f"T{i}") for i in range(6)],
+                "activity": [_create_activity(conn, f"A{i}") for i in range(8)],
+                "material": [_create_material(conn, f"M{i}") for i in range(4)],
+                "decision": [
+                    conn.execute(
+                        "INSERT INTO decisions (decision, reason) VALUES (?, 'r')", (f"D{i}",)
+                    ).lastrowid
+                    for i in range(8)
+                ],
+                "log": [
+                    conn.execute(
+                        "INSERT INTO discussion_logs (title, content) VALUES (?, 'c')", (f"L{i}",)
+                    ).lastrowid
+                    for i in range(5)
+                ],
+            }
+            all_nodes = [(t, i) for t, ids in nodes.items() for i in ids]
+            for _ in range(40):
+                a, b = rng.sample(all_nodes, 2)
+                if (a[0], a[1]) > (b[0], b[1]):
+                    a, b = b, a
+                conn.execute(
+                    "INSERT OR IGNORE INTO relations (source_type, source_id, target_type, target_id, relation_type)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (a[0], a[1], b[0], b[1], rng.choice(["related", "belongs_to"])),
+                )
+            for _ in range(10):
+                a, b = rng.sample(nodes["activity"], 2)
+                conn.execute(
+                    "INSERT OR IGNORE INTO activity_dependencies (dependent_id, dependency_id) VALUES (?, ?)", (a, b)
+                )
+            for _ in range(8):
+                a, b = rng.sample(nodes["decision"], 2)
+                conn.execute(
+                    "INSERT OR IGNORE INTO decision_supersedes (source_id, target_id, kind) VALUES (?, ?, ?)",
+                    (a, b, rng.choice(["replaces", "destabilizes"])),
+                )
+            # 'about'（記録→対象）は辿らない。同じ対象を指す記録どうしがつながって見えてはいけない
+            subject_id = conn.execute(
+                "INSERT INTO subjects (kind, handle, name) VALUES ('machine', 'box', 'Box')"
+            ).lastrowid
+            for t, i in [("activity", nodes["activity"][0]), ("decision", nodes["decision"][0]),
+                         ("log", nodes["log"][0]), ("material", nodes["material"][0])]:
+                conn.execute(
+                    "INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type)"
+                    " VALUES (?, ?, 'subject', ?, 'about')",
+                    (t, i, subject_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return all_nodes
+
+    @pytest.mark.parametrize("max_depth", [1, 2, 3])
+    def test_reachable_set_and_depths_match_the_view(self, graph, max_depth):
+        from src.services.relation_service import _traverse_relations_with_conn
+
+        types = {"topic", "activity", "material", "decision", "log"}
+        conn = get_connection()
+        try:
+            for root in graph:
+                got = sorted(
+                    (d["entity_type"], d["entity_id"], d["depth"])
+                    for d in _traverse_relations_with_conn(conn, [root], max_depth, types)
+                )
+                assert got == self._reference(conn, root, max_depth, 0, types), root
+        finally:
+            conn.close()
+
+    def test_min_depth_and_catalog_types_filter_like_the_view(self, graph):
+        from src.services.relation_service import _traverse_relations_with_conn
+
+        types = {"topic", "material"}
+        conn = get_connection()
+        try:
+            for root in graph:
+                got = sorted(
+                    (d["entity_type"], d["entity_id"], d["depth"])
+                    for d in _traverse_relations_with_conn(conn, [root], 3, types, min_depth=1)
+                )
+                assert got == self._reference(conn, root, 3, 1, types), root
+        finally:
+            conn.close()
