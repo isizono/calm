@@ -15,6 +15,7 @@ skill_cards に置く。本文が資材なので、検索・埋め込み・取�
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -133,6 +134,11 @@ def _resolve_source(path: str) -> tuple[Path, str]:
     対象は次の2つだけ（プラグインの skill と、habits の投影ファイルは対象外）:
     - <どこか>/.claude/skills/<名前>/ （SKILL.md を持つディレクトリ。SKILL.md を指してもよい）
     - <どこか>/.claude/rules/ の下の .md ファイル
+
+    場所の形は、渡されたパス（リンクを辿る前）と実体のパスのどちらかで満たせばよい。
+    ~/.claude/skills や ~/.claude/rules を dotfiles へのリンクで置く構成でも、Claude Code が
+    読んでいる場所を指せば扱える。ただし指した先そのもの（skill のディレクトリ・ルールの
+    ファイル）がリンクなら扱わない。返すのは実体のパス。
     """
     p = Path(path).expanduser()
     if not p.is_absolute():
@@ -141,24 +147,26 @@ def _resolve_source(path: str) -> tuple[Path, str]:
         raise ValueError("シンボリックリンクは扱いません。リンク先を指してください")
     if p.name == "SKILL.md":
         p = p.parent
-    p = p.resolve()
-    if p.is_dir():
-        if not (p / "SKILL.md").is_file():
-            raise ValueError(f"{p} に SKILL.md がありません")
-        if p.parent.name != "skills" or p.parent.parent.name != ".claude":
+    lexical = Path(os.path.normpath(p))
+    resolved = p.resolve()
+    if resolved.is_dir():
+        if not (resolved / "SKILL.md").is_file():
+            raise ValueError(f"{resolved} に SKILL.md がありません")
+        if not any(c.parent.name == "skills" and c.parent.parent.name == ".claude" for c in (lexical, resolved)):
             raise ValueError("skill は .claude/skills/<名前>/ の形の場所だけ扱えます（プラグインの skill は対象外）")
-        return p, "skill"
-    if p.is_file():
-        if p.suffix != ".md":
+        return resolved, "skill"
+    if resolved.is_file():
+        if resolved.suffix != ".md":
             raise ValueError("ルールは .md ファイルだけ扱えます")
         habits_path = Path(config.HABITS_RULES_PATH).expanduser().resolve()
-        if p == habits_path:
+        if resolved == habits_path:
             raise ValueError("habits の投影ファイルはカードにせず、habit 側で止めてください")
-        for parent in p.parents:
-            if parent.name == "rules" and parent.parent.name == ".claude":
-                return p, "rule"
+        for candidate in (lexical, resolved):
+            for parent in candidate.parents:
+                if parent.name == "rules" and parent.parent.name == ".claude":
+                    return resolved, "rule"
         raise ValueError("ルールは .claude/rules/ の下の .md ファイルだけ扱えます")
-    raise ValueError(f"{p} が見つかりません")
+    raise ValueError(f"{resolved} が見つかりません")
 
 
 def _read_source_text(p: Path) -> str:
