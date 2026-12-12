@@ -42,15 +42,18 @@ def _check_in(use_id: str, activity_id: int) -> list[dict]:
     ]
 
 
-def _add_activity(use_id: str, activity_id: int) -> list[dict]:
+def _add_activity(use_id: str, activity_id: int, *, check_in: bool = True) -> list[dict]:
+    tool_input = {"title": "other", "description": "d", "tags": ["domain:x", "intent:y"]}
+    result: dict = {"activity_id": activity_id}
+    if check_in:
+        result["check_in_result"] = {"activity": {"id": activity_id}}
+    else:
+        tool_input["check_in"] = False
     return [
         {"type": "assistant", "timestamp": "2026-12-01T01:00:00Z", "message": {"content": [
-            {"type": "tool_use", "id": use_id, "name": _TOOL + "add_activity",
-             "input": {"title": "other", "description": "d", "tags": ["domain:x", "intent:y"]}}]}},
+            {"type": "tool_use", "id": use_id, "name": _TOOL + "add_activity", "input": tool_input}]}},
         {"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": use_id,
-             "content": json.dumps({"activity_id": activity_id,
-                                    "check_in_result": {"activity": {"id": activity_id}}})}]}},
+            {"type": "tool_result", "tool_use_id": use_id, "content": json.dumps(result)}]}},
     ]
 
 
@@ -86,3 +89,33 @@ def test_check_in_after_add_activity_switches_back(state_dir, tmp_path, monkeypa
     _run_stop(monkeypatch, capsys, transcript, "sid-y")
 
     assert HookState("sid-y").get_checked_in_activity() == 5
+
+
+def test_add_activity_without_check_in_keeps_checked_in_activity(state_dir, tmp_path, monkeypatch, capsys):
+    """check_in(5)の後にcheck_in=Falseのadd_activity(9)で子を作っても、checked_in_activityは5のまま。"""
+    transcript = tmp_path / "t.jsonl"
+    _append(transcript, {"type": "user", "message": {"content": "start"}}, *_check_in("c1", 5))
+    _run_stop(monkeypatch, capsys, transcript, "sid-z")
+    assert HookState("sid-z").get_checked_in_activity() == 5
+
+    _append(
+        transcript,
+        {"type": "user", "message": {"content": "queue a child"}},
+        *_add_activity("a1", 9, check_in=False),
+    )
+    _run_stop(monkeypatch, capsys, transcript, "sid-z")
+
+    assert HookState("sid-z").get_checked_in_activity() == 5
+
+
+def test_add_activity_without_check_in_is_not_taken_by_full_scan(state_dir, tmp_path, monkeypatch, capsys):
+    """check-in系がcheck_in=Falseのadd_activityだけなら、全走査でもそれをcheck-in先にしない。"""
+    transcript = tmp_path / "t.jsonl"
+    _append(
+        transcript,
+        {"type": "user", "message": {"content": "start"}},
+        *_add_activity("a1", 9, check_in=False),
+    )
+    _run_stop(monkeypatch, capsys, transcript, "sid-w")
+
+    assert HookState("sid-w").get_checked_in_activity() is None

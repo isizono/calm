@@ -272,12 +272,12 @@ def _update_checked_in_activity(
     """直近のcheck_in/add_activityイベントからactivity_idを抽出し、checked_in_activityを更新する。
 
     add_activityは作成と同時にcheck_inするため、check_in(A)の後にadd_activity(B)が
-    あればBを採る。add_activityイベントにactivity_idが無い（結果が読めなかった）
+    あればBを採る。check_in=Falseで作っただけのadd_activityは数えない。add_activityイベントにactivity_idが無い（結果が読めなかった）
     ときと、check-in系イベントが1件もactivity_idを持たないときはtranscriptを
     全走査して求める。
     """
     for e in reversed(events):
-        if e["e"] != "tool" or e.get("name") not in _CHECKIN_TOOLS:
+        if e["e"] != "tool" or e.get("name") not in _CHECKIN_TOOLS or e.get("no_check_in"):
             continue
         if e.get("name") == "check_in" and "activity_id" not in e:
             continue
