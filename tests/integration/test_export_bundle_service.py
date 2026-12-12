@@ -441,6 +441,36 @@ class TestCitationPipeline:
         assert result["masked_literals"] == 1
 
 
+    def test_untitled_decision_title_carries_composite_key_not_local_cite(self, temp_db):
+        """titleの無いdecisionの題(本文の先頭)も本文と同じく複合キー化して運ぶ。"""
+        _set_instance("team-a")
+        t = _topic()
+        d_old = _decision(t, decision="old rule")
+        d_new = _decision(t, decision="{{cite:D#" + str(d_old) + "}} を置き換える")
+
+        result = export_bundle(items=[{"type": "decision", "ids": [d_new]}])
+        manifest = _load_manifest(result["path"])
+        entry = next(e for e in manifest["entities"] if e["type"] == "decision")
+        expected = f"{{{{cite:team-a:D{d_old}}}}} を置き換える"
+        assert entry["title"] == expected
+        fm, _ = _split_frontmatter(_read(os.path.join(result["path"], entry["path"])))
+        assert fm["title"] == expected
+
+    def test_raw_local_id_in_log_title_is_not_carried_verbatim(self, temp_db):
+        """logに明示されたtitle中の生の内部参照も本文と同じ変換を通し、素のまま運ばない。"""
+        _set_instance("team-a")
+        t = _topic()
+        prev = _log(t, content="first body")
+        raw_ref = "L#" + str(prev)
+        lid = add_log(topic_id=t, title=raw_ref + " の続き", content="body", tags=DEFAULT_TAGS)["log_id"]
+
+        result = export_bundle(items=[{"type": "log", "ids": [lid]}])
+        manifest = _load_manifest(result["path"])
+        entry = next(e for e in manifest["entities"] if e["type"] == "log")
+        assert entry["title"] == f"{{{{cite:team-a:L{prev}}}}} の続き"
+        assert any(r["key"] == f"team-a:L{prev}" for r in result["unresolved_refs"])
+
+
 class TestBundleNamePathGuard:
     def test_traversal_like_bundle_name_stays_within_export_dir(self, temp_db, tmp_path):
         _set_instance("team-a")

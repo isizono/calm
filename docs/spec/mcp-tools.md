@@ -234,11 +234,14 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 親topicの自動同梱: 選択されたdecision/logのbelongs_to先topicは必ずバンドルに含まれる（機械規則、ユーザー裁定を経ない）。activityには適用しない（activityは常に明示選択のみが対象）。
 - supersede先: 選択decisionのsupersede先（kind='replaces'）が選択集合外の場合、既定（`include_supersede_targets=False`）ではエッジ情報（複合キー）のみを運び実体は同梱しない。
 - 本文内参照の3段パイプライン: (1) 生の`X#NNN`参照を`{{cite:X#NNN}}`へ正規化（DB不在なら`[deleted X#NNN]`） (2) 参照先を複合キー形式へ書き換え（選択集合外でも書き換える。DB不在なら`[deleted X#NNN]`） (3) `#`省略形式等の残存生リテラルをマスク。マスク件数は`masked_literals`で返る。
+- decision/logのtitleも同じパイプラインに通す。titleが空のものは、表示と同じ規則（decisionは本文先頭80字、logは30字）で変換後の本文から導いたtitleを運ぶ。
 - `selection`は`manifest.yaml`の`selection`フィールドにそのまま書き込まれるだけで、読み取り側の実装は無い。
 
 **import_bundle**:
 - dry_run: (a) 再importの冪等性（hash一致は変化なし、不一致はtopic/activity/materialなら上書き候補・decision/logは本文を書き換えないので常にskip+警告） (b) ネイティブ重複の疑い（新規分のembedding類似検索。サーバー未起動時は`degraded=True`で継続） (c) タグ衝突（merge/create/archived_hit/alias_hitの4区分。domainタグ・notes持ちは`review_required`）を判定する。
-- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。ローカルで取り下げ済みの記録は更新しない（`skip_reasons.locally_retracted`に数える）。decision/logは`resolutions`の`on_upstream_change: "overwrite"`や`entity_overrides`の`import`を指定しても更新せず、`warnings`に`append_only_not_overwritten`を返す。タグ紐付けは追加のみ（外れたタグは削除しない）。
+- タグの検証: バンドルのタグと`resolutions.tag_renames`の行き先は、通常の書き込みと同じ検証（名前空間・空の名前）にかける。dry_runは不正なバンドルのタグを4区分に入れず`warnings`に`invalid_tag`で返す。applyは改名後に使うタグか改名の行き先が不正なら、何も書かずに`VALIDATION_ERROR`を返す。
+- タグnotesの上限: 新規タグへのnotes設定や既存タグへの差分追記が上限（4000字）を超えて伸びる場合、applyはそのタグのnotesを書かずに`warnings`へ`tag_notes_over_ceiling`を返し、取り込み自体は進める。dry_runも同じタグを`warnings`で予告する。
+- apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決できた本文citationは`{{cite:X#NNN}}`（import先のid）に書き換える。decision/logのtitleも本文と同じく書き換え、本文先頭から導いたtitle（export側が空のtitleに運ぶもの）は明示titleとして保存しない。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。ローカルで取り下げ済みの記録は更新しない（`skip_reasons.locally_retracted`に数える）。decision/logは`resolutions`の`on_upstream_change: "overwrite"`や`entity_overrides`の`import`を指定しても更新せず、`warnings`に`append_only_not_overwritten`を返す。タグ紐付けは追加のみ（外れたタグは削除しない）。
 
 ---
 

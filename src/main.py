@@ -1967,7 +1967,9 @@ def import_bundle(
 
     Returns:
         dry_run: {format_version_ok, bundle_id, source_instance, summary: {type: {status: n}}, upstream_changed,
-            tag_report, duplicates_suspected, dangling_refs, degraded, load_errors}
+            tag_report, duplicates_suspected, dangling_refs, degraded, warnings, load_errors}。warningsは
+            不正なタグ（invalid_tag。tag_renamesで有効なタグへ写さないとapplyはVALIDATION_ERROR）と、
+            notesが上限を超えるため追記しないタグ（tag_notes_over_ceiling）
         apply: {format_version_ok, bundle_id, source_instance, created/updated/skipped: {type: n}, skip_reasons,
             created_edges, dropped_edges, unresolved_body_refs, warnings, load_errors}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"INSTANCE_ID_NOT_SET"|"DATABASE_ERROR", "message": str}}

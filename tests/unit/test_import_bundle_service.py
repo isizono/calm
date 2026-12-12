@@ -70,7 +70,7 @@ class TestRewriteBodyLine:
     def test_resolvable_reference_is_rewritten_to_local_cite(self):
         line = "See {{cite:team-a:M12}} for details."
         rewritten, count = _rewrite_body_line(line, lambda k: ("material", 7), {})
-        assert rewritten == "See {{cite:M7}} for details."
+        assert rewritten == "See {{cite:M#7}} for details."
         assert count == 0
 
     def test_unresolvable_reference_is_replaced_with_title(self):

@@ -32,6 +32,7 @@ from src.services import material_service
 from src.services.citations_pure import (
     _CITE_PATTERN,
     OWNER_TEXT_FIELDS,
+    TITLE_FALLBACK,
     TYPE_CODE_TO_NAME,
     TYPE_NAME_TO_CODE,
     TYPE_TO_TABLE,
@@ -690,7 +691,21 @@ def export_bundle(
                 entity_refs.extend(refs)
                 total_masked += masked
 
-            converted_title = converted_fields.get("title", title_raw)
+            if "title" in converted_fields:
+                converted_title = converted_fields["title"]
+            else:
+                # decision/logのtitleは引用抽出の対象外だが、本文と同じくexport元の内部参照を
+                # 素のまま運ばないよう同じパイプラインに通す。titleが空のときは、表示と同じ
+                # 規則(本文先頭)で変換後の本文から導く(import側はこの一致を見て導出titleを
+                # 明示titleとして保存しない)。
+                explicit_title = row_d.get("title") or ""
+                if explicit_title.strip():
+                    converted_title, refs, masked = _export_body_pipeline(conn, explicit_title, instance_id)
+                    entity_refs.extend(refs)
+                    total_masked += masked
+                else:
+                    main_text = converted_fields.get("decision" if etype == "decision" else "content", "")
+                    converted_title = main_text[: TITLE_FALLBACK[etype][1]]
 
             for target_type, target_id, _key in entity_refs:
                 if (target_type, target_id) not in selected:

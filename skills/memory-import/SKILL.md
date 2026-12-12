@@ -19,6 +19,7 @@ description: 【必須】他のcalmインスタンスが書き出したexportバ
    3. `upstream_changed`(上流で変更されたdecision/log): decision/logは本文を書き換えないので取り込まれない。1件ずつ中身を展開して知らせ、上流の新しい内容を採るなら取り込み後に新しいdecision/logとして書いて置き換える
    4. `duplicates_suspected`(ネイティブ重複疑い): 各要素は`{key, title, similar: [{type, id_raw, title, score}]}`(snippetは含まれない)。持ち込み側・ローカル側それぞれのタイトルを並べて提示し、タイトルだけで同一性が判断できない場合は`get_by_ids`でローカル側の本文を取得してから個別裁定する(「そのままimport」「importしてrelatedを張る」「skip」)。**保存した+要約だけで裁定を求めない**
    5. `dangling_refs`: 件数と代表例を提示する。「送り手に該当エンティティの追加exportを頼む」選択肢があることも伝える
+   6. `warnings`: `invalid_tag`(こちらの規則で作れないタグ)は`tag_renames`で有効なタグへ写さないとapplyが拒否されるので、写し先を決めてから進む。`tag_notes_over_ceiling`はnotesが上限を超えるため追記されないタグで、取り込み自体は進む。必要なら取り込み後にnotesを整理して追記する
 6. 裁定結果を`resolutions`(`tag_renames` / `on_upstream_change` / `entity_overrides`)に畳んで`import_bundle(mode="apply")`を1回呼ぶ
 7. **結果報告**: 型別`created`/`updated`/`skipped`件数、`created_edges`/`dropped_edges`。取り込んだtopicと既存のローカルtopicとの関連付け(`add_relation`)を能動的に提案する
 8. import実行の経緯を`add_logs`で記録する(recording skillの基準に従う)
