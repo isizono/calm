@@ -167,7 +167,7 @@ def main() -> None:
     print("## DB\n")
     print("\n".join(db_section(a.db)))
     print()
-    tool_total = Counter()
+    tool_total: Counter[str] = Counter()
     for f in a.reports.glob("*/*.jsonl"):
         tool_total.update(short(c) for c in read_session(f)["calls"])
     print("## 道具の使用回数（全セッション）\n")
