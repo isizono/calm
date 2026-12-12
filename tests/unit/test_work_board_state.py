@@ -256,3 +256,105 @@ def test_conditions_tied_to_records_or_open_asks_are_not_offered_for_resolving()
     ]}
     board = _board(_item(1, "human", "human", goal=goal))
     assert [c["id"] for c in board.resolvable_conditions(board.current)] == [63, 64]
+
+
+def test_enter_in_the_stuck_and_all_views_opens_the_tree_at_that_work():
+    """Enter は止まってる所・全部の表示ではツリーに切り替え、選んでいた作業をツリーで選ぶ
+    （同じ表示の同じ行を選び直すだけで終わらない）。絞り込みもツリー側で外す。"""
+    items = (
+        _item(1, "children", children=[2]),
+        _item(2, "stalled", hours=50, parents=[1]),
+        _item(3, "stalled", hours=10),
+    )
+    board = _board(*items)
+    board.handle_key("@")  # 人の番だけ（該当なし）→ 外してから選ぶ
+    board.handle_key("@")
+    board.handle_key("/")
+    for ch in "作業2":
+        board.handle_key(ch)
+    board.handle_key("ENTER")
+    assert (board.view, board.current["id"]) == (st.VIEW_STUCK, 2)
+    board.handle_key("ENTER")
+    assert board.view == st.VIEW_TREE
+    assert board.current["id"] == 2
+    assert board.query == ""
+    assert _ids(board) == [1, 2, 3]
+
+    board = _board(*items, view=st.VIEW_ALL)
+    board.jump_to(3)
+    board.handle_key("ENTER")
+    assert (board.view, board.current["id"]) == (st.VIEW_TREE, 3)
+
+
+def test_selection_stays_near_its_row_when_the_selected_work_leaves_the_view():
+    """選んでいた作業が読み直しで消えたら、先頭へ飛ばず同じ位置（はみ出すなら最後）の行を選ぶ。"""
+    items = [_item(i, "stalled", hours=100 - i) for i in range(1, 7)]
+    board = _board(*items)
+    for _ in range(4):
+        board.handle_key("DOWN")
+    assert board.current["id"] == 5
+    board.set_board({"activities": [i for i in items if i["id"] != 5], "counts": {"stalled": 5}, "kind_labels": LABELS})
+    assert board.current["id"] == 6
+    board.set_board({"activities": items[:2], "counts": {"stalled": 2}, "kind_labels": LABELS})
+    assert board.current["id"] == 2
+
+
+def test_end_and_home_in_the_detail_pane_scroll_the_detail_and_keep_the_selection():
+    board = _board(_item(1, "stalled", hours=50), _item(2, "stalled", hours=40), _item(3, "stalled", hours=30))
+    board.handle_key("TAB")
+    board.handle_key("DOWN")
+    board.handle_key("END")
+    assert board.current["id"] == 1
+    assert board.scroll > 1
+    board.handle_key("HOME")
+    assert (board.current["id"], board.scroll) == (1, 0)
+
+
+def test_all_view_count_matches_its_rows_whether_resting_is_hidden_or_shown():
+    items = (
+        _item(1, "children", children=[2]),
+        _item(2, "resting", status="snoozed", parents=[1]),
+        _item(3, "resting", status="shelved"),
+        _item(4, "done", status="completed"),
+    )
+    hidden = _board(*items, view=st.VIEW_ALL)
+    assert (hidden.view_count(st.VIEW_ALL), len(hidden.rows)) == (1, 1)
+    shown = _board(*items, view=st.VIEW_ALL, include_resting=True)
+    assert (shown.view_count(st.VIEW_ALL), len(shown.rows)) == (3, 3)
+
+
+def test_g_before_the_records_arrive_says_they_are_still_loading():
+    board = _board(_item(1, "stalled"))
+    assert board.needs_progress() == 1
+    assert board.handle_key("g") == []
+    assert board.message == ("記録をまだ読んでいる。読めてからもう一度 g を押して", st.INFO)
+    board.set_progress(1, {"logs": [], "error": "届かない"})
+    assert board.handle_key("g") == []
+    assert board.message == ("記録を読めなかったのでPRが分からない（r で読み直す）", st.WARN)
+    board.set_progress(1, {"logs": [], "prs": []})
+    board.handle_key("g")
+    assert board.message == ("この作業の記録にPRのURLが無い", st.WARN)
+
+
+def test_tree_filter_shows_the_path_to_a_deep_match_and_checks_each_work_once(monkeypatch):
+    """ツリーの絞り込みは、合う作業へ下りていく祖先を残す。打つたびに作り直すので、
+    作業ごとに部分木を辿り直さず、1回の作り直しで各作業を1度だけ照らす。"""
+    n = 40
+    items = [
+        _item(i, "children", children=[i + 1] if i < n else [], parents=[i - 1] if i > 1 else [], title=f"段{i}")
+        for i in range(1, n + 1)
+    ]
+    items.append(_item(n + 1, "stalled", title="ほか"))
+    board = _board(*items, view=st.VIEW_TREE)
+    calls: list[int] = []
+    original = st.BoardState._matches
+
+    def spy(self, item):
+        calls.append(item["id"])
+        return original(self, item)
+
+    monkeypatch.setattr(st.BoardState, "_matches", spy)
+    board.query = f"段{n}"
+    board.rebuild()
+    assert _ids(board) == list(range(1, n + 1))
+    assert sorted(calls) == list(range(1, n + 2))
