@@ -74,6 +74,24 @@ class TestRejectedAlternativeSplit:
         parsed = parse_precedent_sections(reason)
         assert parsed["rejected_alternatives"] == [{"alternative": "案Y", "reason": "理由Y"}]
 
+    def test_fullwidth_separator_before_halfwidth_wins(self):
+        """全角の区切りが先にあれば、理由の中の半角 `: ` では切らない。"""
+        reason = "却下案:\n- B案：既存APIを壊す。例: get_foo の戻り値が変わる\n"
+        parsed = parse_precedent_sections(reason)
+        assert parsed["rejected_alternatives"] == [
+            {"alternative": "B案", "reason": "既存APIを壊す。例: get_foo の戻り値が変わる"}
+        ]
+
+    def test_halfwidth_separator_before_fullwidth_wins(self):
+        reason = "却下案:\n- C案: 遅い。注：計測済み\n"
+        parsed = parse_precedent_sections(reason)
+        assert parsed["rejected_alternatives"] == [{"alternative": "C案", "reason": "遅い。注：計測済み"}]
+
+    def test_adjacent_check_splits_at_the_first_separator(self):
+        reason = "本文\n\n隣接確認:\n- 実行時：hookが起動する。注: Windowsでは別\n"
+        parsed = parse_precedent_sections(reason)
+        assert parsed["adjacent_check"] == [{"axis": "実行時", "note": "hookが起動する。注: Windowsでは別"}]
+
     def test_no_separator_is_alternative_only(self):
         reason = "却下案:\n- 単に案の要約だけ\n"
         parsed = parse_precedent_sections(reason)
