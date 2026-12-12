@@ -472,6 +472,9 @@ def get_activities(
             tag_ids = resolve_tag_ids(conn, parsed_tags)
             if not tag_ids or len(tag_ids) < len(parsed_tags):
                 return {"activities": [], "total_count": 0}
+            # エイリアスとそのcanonicalを両方指定すると同じIDが並ぶ。重複したままだと
+            # HAVING COUNT(DISTINCT tag_id)が指定数に届かず何も返らないため畳む
+            tag_ids = list(dict.fromkeys(tag_ids))
             tag_placeholders = ",".join("?" * len(tag_ids))
 
             activity_ids_rows = conn.execute(
