@@ -166,7 +166,7 @@ def apply_flavor_to_entity_dict(
         flavor: 展開フォーマット
         conn: DB 接続
         id_key: dict 内の ID キー名 (デフォルト "id"。material_id 等の場合は上書き)
-        attach_citations: True のとき citations_in/citations_out を追加
+        attach_citations: True のとき citations_in/citations_out を追加（どちらも空なら両方付けない）
 
     Returns:
         改変済み dict (同オブジェクト)
@@ -181,8 +181,10 @@ def apply_flavor_to_entity_dict(
         entity_id = _extract_entity_id(d, entity_type, id_key)
         if entity_id is not None:
             io = _get_in_out_with_conn(conn, entity_type, entity_id)
-            d["citations_out"] = io["out"]
-            d["citations_in"] = io["in"]
+            # 引用が片方でもあれば両方を付け、どちらも無いときは空配列2つを運ばない
+            if io["out"] or io["in"]:
+                d["citations_out"] = io["out"]
+                d["citations_in"] = io["in"]
     return d
 
 

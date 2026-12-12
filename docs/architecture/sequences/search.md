@@ -112,10 +112,10 @@ sequenceDiagram
 24-26. **RRF統合**: `_compute_adaptive_weights` がFTSヒット数/ベクトルヒット数の比率（0.2 / 0.5 を境界）で `(w_fts, w_vec)` を `(0.5,1.5) / (0.8,1.2) / (1.0,1.0)` に切り替える。各ソースは1始まりランクで `w / (RRF_K + rank)` を加算（RRF_K=60、W_TAG=0.5）。最大スコア `Σ w_i / (RRF_K + 1)` で割って0〜1に正規化する。
 27-29. **recency boost**: 各itemの type に応じて `TYPE_TO_TABLE` で正本テーブルから `created_at` をバッチ取得し、`recency_factor = max(exp(-age_days * RATE), FLOOR)` を乗算する。乗算後にスコア降順で再ソートする（注: 正規化済みスコアの解釈は崩れる）。
 30. `total_count` を確定後、 `results[offset:offset+limit]` で切り詰める。
-31-35. **snippet付与**: typeごとに `SNIPPET_SOURCE` で本文カラムを引き先頭200文字を付ける。material は `"title: content"` 形式。**tags付与**: topic/activity/material は `get_entity_tags_batch`、decision/log は `get_effective_tags_batch_by_ids`（topic_tagsからのUNION継承）。
+31-35. **snippet付与**: typeごとに `SNIPPET_SOURCE` で本文カラムを引き先頭200文字を付ける。titleは結果に別に付くので繰り返さない（decisionは本文の頭がtitleと同じならその分を除き、titleの無いdecisionはsnippetが空になる。materialはcontentだけ）。**tags付与**: topic/activity/material は `get_entity_tags_batch`、decision/log は `get_effective_tags_batch_by_ids`（topic_tagsからのUNION継承）。
 36-37. `include_details=True` のとき、上位10件にtype別詳細（topic: description+recent_decisions最大3件（取り下げ済みを除く） / activity: description+status / decision: decision+reason / log: content先頭500字 / material: なし）を付ける。
 38-40. **nearby_tags計算**: `offset=0` のときのみ、結果のタグから5タグテーブルでself-joinし、結果に含まれない素タグの共起件数上位5件（namespace付き除外）を返す。
-41. ツール層は `tags` 指定があったとき `_maybe_inject_tag_notes` で結果に `tag_notes` を注入する（セッション内初回タグのみ）。
+41. ツール層は各結果から `score` と同値の `final_score` を落とし、`score` を小数3桁に丸める（`final_score` はサービスの結果に残り、telemetryと聞き返し検出が読む）。`tags` 指定があったとき `_maybe_inject_tag_notes` で結果に `tag_notes` を注入する（セッション内初回タグのみ）。
 
 ## 4. 入力・出力
 
