@@ -46,6 +46,7 @@ from src.services import material_service
 from src.services.activity_service import REAL_STATUSES
 from src.services.citations_pure import (
     OWNER_TEXT_FIELDS,
+    TITLE_FALLBACK,
     TYPE_CODE_TO_NAME,
     TYPE_NAME_TO_CODE,
     TYPE_TO_TABLE,
@@ -71,11 +72,13 @@ from src.services.relation_service import (
 )
 from src.services.retract_service import _delete_search_index_entry
 from src.services.tag_service import (
+    _TAG_NOTES_RATCHET_CEILING,
     _set_tag_notes_by_id_with_conn,
     ensure_tag_ids,
     get_entity_tags,
     link_tags,
     parse_tag,
+    validate_and_parse_tags,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,13 +114,23 @@ APPEND_ONLY_TYPES = frozenset({"decision", "log"})
 # --- バンドル読み込み ---
 
 
+class _ManifestLoadError(ValueError):
+    """manifest.yamlはあるが読めない(YAMLとして壊れている・mappingでない)。"""
+
+
 def _load_manifest(bundle_root: str) -> dict | None:
+    """manifest.yamlを読む。無ければNone、読めなければ_ManifestLoadErrorを送出する。"""
     manifest_path = os.path.join(bundle_root, "manifest.yaml")
     if not os.path.isfile(manifest_path):
         return None
-    with open(manifest_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    return data if isinstance(data, dict) else None
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raise _ManifestLoadError(f"manifest.yaml could not be parsed: {e}") from e
+    if not isinstance(data, dict):
+        raise _ManifestLoadError("manifest.yaml must be a mapping")
+    return data
 
 
 def _split_frontmatter(text: str) -> tuple[dict, str] | None:
@@ -128,7 +141,10 @@ def _split_frontmatter(text: str) -> tuple[dict, str] | None:
         return None
     fm_text = text[4:end]
     body = text[end + len("\n---\n") :]
-    fm = yaml.safe_load(fm_text)
+    try:
+        fm = yaml.safe_load(fm_text)
+    except yaml.YAMLError:
+        return None
     if not isinstance(fm, dict):
         return None
     return fm, body
@@ -423,22 +439,115 @@ def _notes_diff(local_notes: str, incoming_notes: str) -> str:
     return "\n".join(added)
 
 
+def _merged_tag_notes(local_notes: str, incoming_notes: str) -> str | None:
+    """既存notesへincoming notesの差分行を追記した結果を返す(追記する行が無ければNone)。"""
+    diff = _notes_diff(local_notes, incoming_notes)
+    if not diff:
+        return None
+    return f"{local_notes}\n\n{diff}" if local_notes else diff
+
+
+def _notes_write_exceeds_ceiling(old_notes: str | None, new_notes: str) -> bool:
+    """tags.notesのラチェット天井(DBトリガー0066)に拒否される書き込みかを返す。
+
+    天井を超え、かつ既存より長くなる書き込みだけが拒否される(トリガーと同じ条件)。
+    """
+    return len(new_notes) > _TAG_NOTES_RATCHET_CEILING and len(new_notes) > len(old_notes or "")
+
+
+def _tag_notes_over_ceiling_warning(tag: str, created: bool) -> dict:
+    if created:
+        message = (
+            f"incoming notes for {tag} exceed {_TAG_NOTES_RATCHET_CEILING} chars; "
+            "the tag is created without notes"
+        )
+    else:
+        message = (
+            f"merging incoming notes into {tag} would exceed {_TAG_NOTES_RATCHET_CEILING} chars; "
+            "local notes are kept as they are"
+        )
+    return {"kind": "tag_notes_over_ceiling", "tag": tag, "message": message}
+
+
+def _invalid_tag_reason(tag) -> str | None:
+    """通常の書き込み経路と同じ検証(validate_and_parse_tags)にかけ、不正なら理由を返す。"""
+    if not isinstance(tag, str) or not tag.strip():
+        return f"tag must be a non-empty string: {tag!r}"
+    parsed = validate_and_parse_tags([tag])
+    if isinstance(parsed, dict):
+        return parsed["error"]["message"]
+    if parsed != [parse_tag(tag)]:
+        return f"tag must not have surrounding whitespace: {tag!r}"
+    return None
+
+
+def _entity_tag_values(fm: dict) -> list:
+    tags = fm.get("tags") or []
+    return tags if isinstance(tags, list) else [tags]
+
+
+def _invalid_bundle_tag_warnings(parsed_entities: dict[str, dict]) -> list[dict]:
+    """バンドルのfrontmatterにある不正なタグを、タグごとに1件の警告にする(dry_run用)。"""
+    reasons: dict[str, tuple[object, str]] = {}
+    for parsed in parsed_entities.values():
+        for tag in _entity_tag_values(parsed["fm"]):
+            reason = _invalid_tag_reason(tag)
+            if reason is not None:
+                reasons.setdefault(repr(tag), (tag, reason))
+    return [
+        {
+            "kind": "invalid_tag",
+            "tag": tag,
+            "message": f"{reason} (map it to a valid tag with resolutions.tag_renames)",
+        }
+        for _key, (tag, reason) in sorted(reasons.items())
+    ]
+
+
+def _tag_problems_for_apply(parsed_entities: dict[str, dict], tag_renames) -> list[str]:
+    """apply前に、改名後に使うタグとtag_renamesの行き先を検証し、問題の一覧を返す。"""
+    if not isinstance(tag_renames, dict):
+        return ["resolutions.tag_renames must be a mapping"]
+    problems: list[str] = []
+    for raw, target in sorted(tag_renames.items(), key=lambda kv: repr(kv[0])):
+        reason = _invalid_tag_reason(target)
+        if reason is not None:
+            problems.append(f"tag_renames target for {raw!r}: {reason}")
+    seen: set[str] = set()
+    for parsed in parsed_entities.values():
+        for tag in _entity_tag_values(parsed["fm"]):
+            if isinstance(tag, str) and tag in tag_renames:
+                continue
+            reason = _invalid_tag_reason(tag)
+            if reason is not None and repr(tag) not in seen:
+                seen.add(repr(tag))
+                problems.append(f"bundle tag {tag!r}: {reason} (map it with resolutions.tag_renames)")
+    return problems
+
+
 def _build_tag_report_with_conn(
     conn: sqlite3.Connection,
     parsed_entities: dict[str, dict],
     tag_definitions: list,
-) -> dict:
+) -> tuple[dict, list[dict]]:
     """バンドルが使う全タグをローカルDBの状態で4区分する。
 
     merge(既存合流)・create(新規作成)・alias_hit(エイリアス該当)のエントリには、
     タグ同名異義のAI一次判定材料としてreview_required・local/incomingのsample_titles・
     使用数を付す。alias_hitの同名異義判定は解決先canonicalタグに対して行う。
+    不正なタグ(_invalid_tag_reason)は区分に入れない(別途invalid_tag警告で知らせる)。
+
+    Returns:
+        (tag_report, warnings)。warningsはapplyでnotesを書けない(ラチェット天井を超える)
+        タグのtag_notes_over_ceiling警告で、applyが返す警告と同じ形。
     """
     bundle_tag_usage: dict[str, list[dict]] = defaultdict(list)
     for key, parsed in parsed_entities.items():
         fm = parsed["fm"]
         title = fm.get("title") or key
-        for tag_str in fm.get("tags") or []:
+        for tag_str in _entity_tag_values(fm):
+            if _invalid_tag_reason(tag_str) is not None:
+                continue
             bundle_tag_usage[tag_str].append({"key": key, "title": title})
 
     tag_notes_incoming: dict[str, str] = {
@@ -446,7 +555,7 @@ def _build_tag_report_with_conn(
     }
 
     if not bundle_tag_usage:
-        return {"merge": [], "create": [], "archived_hit": [], "alias_hit": []}
+        return {"merge": [], "create": [], "archived_hit": [], "alias_hit": []}, []
 
     parsed_map = {t: parse_tag(t) for t in bundle_tag_usage}
     placeholders = " OR ".join("(namespace = ? AND name = ?)" for _ in parsed_map)
@@ -472,6 +581,7 @@ def _build_tag_report_with_conn(
     create: list[dict] = []
     archived_hit: list[dict] = []
     alias_hit: list[dict] = []
+    warnings: list[dict] = []
 
     for tag_str in sorted(bundle_tag_usage.keys()):
         ns, name = parsed_map[tag_str]
@@ -484,6 +594,8 @@ def _build_tag_report_with_conn(
         local = local_by_key.get((ns, name))
 
         if local is None:
+            if incoming_notes and _notes_write_exceeds_ceiling(None, incoming_notes):
+                warnings.append(_tag_notes_over_ceiling_warning(tag_str, created=True))
             review_required = ns == _REVIEW_REQUIRED_NAMESPACE or bool(incoming_notes)
             create.append(
                 {
@@ -536,6 +648,10 @@ def _build_tag_report_with_conn(
             notes_diff = incoming_notes
         else:
             notes_diff = None
+        if incoming_notes:
+            merged = _merged_tag_notes(local_notes or "", incoming_notes)
+            if merged is not None and _notes_write_exceeds_ceiling(local_notes, merged):
+                warnings.append(_tag_notes_over_ceiling_warning(tag_str, created=False))
         merge.append(
             {
                 "tag": tag_str,
@@ -546,7 +662,7 @@ def _build_tag_report_with_conn(
             }
         )
 
-    return {"merge": merge, "create": create, "archived_hit": archived_hit, "alias_hit": alias_hit}
+    return {"merge": merge, "create": create, "archived_hit": archived_hit, "alias_hit": alias_hit}, warnings
 
 
 # --- ネイティブ重複疑い検知 ---
@@ -707,7 +823,7 @@ def _rewrite_body_line(
         local = resolve(key)
         if local is not None:
             etype, local_id = local
-            out.append("{{cite:" + f"{TYPE_NAME_TO_CODE[etype]}{local_id}" + "}}")
+            out.append("{{cite:" + f"{TYPE_NAME_TO_CODE[etype]}#{local_id}" + "}}")
         else:
             title = title_by_key.get(key, key)
             out.append(UNRESOLVED_REF_TEMPLATE.format(title=title))
@@ -746,7 +862,7 @@ def _resolve_and_apply_tags_with_conn(
     all_tag_strings: set[str],
     tag_notes_incoming: dict[str, str],
     tag_renames: dict[str, str],
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[dict]]:
     """バンドルが使う全タグを解決し、新規作成タグにはincoming notesを設定、
     プレーンな既存タグ(archived/aliasを除く)には差分行のみ追記する
     (dry_runのtag_report新規作成/既存合流カテゴリと同じ扱いをapply時に実行する)。
@@ -754,11 +870,15 @@ def _resolve_and_apply_tags_with_conn(
     tag_renamesはresolutions.tag_renamesの{incoming_tag: local_tag}マップ。
     アーカイブ済み・エイリアス済みタグへはnotesを書き込まない(dry_runのレポートでも
     notes差分の対象外のため、レビューされていない書き込みをしないようにする)。
+    notesの書き込みがラチェット天井(4000字)を超えて伸びる場合は書かずに警告へ回す
+    (DBトリガーに拒否されて取り込み全体が失敗するのを避ける)。
 
     Returns:
-        {raw_tag_string: local_tag_id}(rawはバンドルのfrontmatterが使う変換前の文字列)
+        ({raw_tag_string: local_tag_id}, warnings)
+        rawはバンドルのfrontmatterが使う変換前の文字列
     """
     result: dict[str, int] = {}
+    warnings: list[dict] = []
     for raw in sorted(all_tag_strings):
         effective = tag_renames.get(raw, raw)
         ns, name = parse_tag(effective)
@@ -771,23 +891,28 @@ def _resolve_and_apply_tags_with_conn(
         if row is None:
             tag_id = ensure_tag_ids(conn, [(ns, name)])[0]
             if incoming_notes:
-                _set_tag_notes_by_id_with_conn(
-                    conn, tag_id, incoming_notes, touch_notes_updated_at=True
-                )
+                if _notes_write_exceeds_ceiling(None, incoming_notes):
+                    warnings.append(_tag_notes_over_ceiling_warning(raw, created=True))
+                else:
+                    _set_tag_notes_by_id_with_conn(
+                        conn, tag_id, incoming_notes, touch_notes_updated_at=True
+                    )
             result[raw] = tag_id
             continue
 
         if row["canonical_id"] is None and row["archived_at"] is None and incoming_notes:
             local_notes = row["notes"] or ""
-            diff = _notes_diff(local_notes, incoming_notes)
-            if diff:
-                merged = f"{local_notes}\n\n{diff}" if local_notes else diff
-                _set_tag_notes_by_id_with_conn(
-                    conn, row["id"], merged, touch_notes_updated_at=True
-                )
+            merged = _merged_tag_notes(local_notes, incoming_notes)
+            if merged is not None:
+                if _notes_write_exceeds_ceiling(local_notes, merged):
+                    warnings.append(_tag_notes_over_ceiling_warning(raw, created=False))
+                else:
+                    _set_tag_notes_by_id_with_conn(
+                        conn, row["id"], merged, touch_notes_updated_at=True
+                    )
 
         result[raw] = row["canonical_id"] if row["canonical_id"] is not None else row["id"]
-    return result
+    return result, warnings
 
 
 # --- apply: エンティティ行のcreate/update ---
@@ -870,6 +995,22 @@ def _find_locally_retracted_update_keys_with_conn(
     return keys
 
 
+def _stored_append_only_title(etype: str, fm: dict, fields: dict[str, str]) -> str | None:
+    """decision/logのimport先に保存するtitleを返す(保存しないならNone)。
+
+    titleの無いdecision/logは、表示のとき本文先頭(TITLE_FALLBACK)をtitleとして
+    使う。export側はそれと同じ規則で導いたtitleを運ぶので、本文先頭と一致するtitleは
+    明示titleとして保存せず、import先でも本文から導かせる。
+    """
+    title = fm.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    main_text = fields.get("decision" if etype == "decision" else "content", "")
+    if title == main_text[: TITLE_FALLBACK[etype][1]]:
+        return None
+    return title
+
+
 def _create_entity_row_with_conn(
     conn: sqlite3.Connection, etype: str, fm: dict, fields: dict[str, str], title_raw: str
 ) -> int:
@@ -898,12 +1039,12 @@ def _create_entity_row_with_conn(
     elif etype == "decision":
         cur = conn.execute(
             "INSERT INTO decisions (decision, reason, title) VALUES (?, ?, ?)",
-            (fields.get("decision", ""), fields.get("reason", ""), fm.get("title")),
+            (fields.get("decision", ""), fields.get("reason", ""), _stored_append_only_title(etype, fm, fields)),
         )
     elif etype == "log":
         cur = conn.execute(
             "INSERT INTO discussion_logs (content, title) VALUES (?, ?)",
-            (fields.get("content", ""), fm.get("title") or ""),
+            (fields.get("content", ""), _stored_append_only_title(etype, fm, fields) or ""),
         )
     else:
         raise ValueError(f"unsupported entity type: {etype}")
@@ -1021,19 +1162,26 @@ def _apply_bundle_with_conn(
     on_upstream_change: dict[str, str] = resolutions.get("on_upstream_change") or {}
     entity_overrides: dict = resolutions.get("entity_overrides") or {}
 
+    # 改名後に使うタグを通常の書き込みと同じ検証にかけ、不正なら何も書かずに止める
+    tag_problems = _tag_problems_for_apply(parsed_entities, tag_renames)
+    if tag_problems:
+        return {"error": {"code": "VALIDATION_ERROR", "message": "invalid tags: " + "; ".join(tag_problems)}}
+
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
     # --- タグ解決・作成・notesマージ(create/update本体より先に全タグを解決する) ---
     all_tag_strings: set[str] = set()
     for parsed in parsed_entities.values():
-        for t in parsed["fm"].get("tags") or []:
+        for t in _entity_tag_values(parsed["fm"]):
             all_tag_strings.add(t)
     tag_notes_incoming = {
         d["tag"]: d["notes"]
         for d in (manifest.get("tag_definitions") or [])
         if isinstance(d, dict) and d.get("tag")
     }
-    tag_id_by_raw = _resolve_and_apply_tags_with_conn(conn, all_tag_strings, tag_notes_incoming, tag_renames)
+    tag_id_by_raw, tag_warnings = _resolve_and_apply_tags_with_conn(
+        conn, all_tag_strings, tag_notes_incoming, tag_renames
+    )
 
     # --- 操作決定 + skip集計 ---
     actions: dict[str, str] = {
@@ -1096,7 +1244,7 @@ def _apply_bundle_with_conn(
                 _update_entity_row_with_conn(conn, etype, local_id, fm, fields, title_raw)
                 updated_counts[etype] += 1
 
-            entity_tag_ids = [tag_id_by_raw[t] for t in (fm.get("tags") or []) if t in tag_id_by_raw]
+            entity_tag_ids = [tag_id_by_raw[t] for t in _entity_tag_values(fm) if t in tag_id_by_raw]
             junction, col = _JUNCTION[etype]
             link_tags(conn, junction, col, local_id, entity_tag_ids)
 
@@ -1111,6 +1259,7 @@ def _apply_bundle_with_conn(
     created_edges = 0
     dropped_edges = 0
     warnings: list[dict] = _refused_overwrite_warnings(classifications, on_upstream_change, entity_overrides)
+    warnings.extend(tag_warnings)
 
     # 出自記録が指すローカルの相手が消えているなど、端が存在しない関係は張らずに数える
     for key, (etype, local_id) in created_local_id.items():
@@ -1229,6 +1378,15 @@ def _apply_bundle_with_conn(
         elif etype == "log":
             conn.execute(f"UPDATE {table} SET content = ? WHERE id = ?", (owner_fields["content"], local_id))
 
+        # decision/logのtitleは引用抽出の対象外だが、export元の参照を含みうるので同じく書き換える
+        if etype in APPEND_ONLY_TYPES:
+            stored_title = _stored_append_only_title(etype, fm, fields)
+            if stored_title is not None:
+                rewritten_title, count = _rewrite_body_text(stored_title, _resolve, title_by_key)
+                unresolved_body_refs += count
+                if rewritten_title != stored_title:
+                    conn.execute(f"UPDATE {table} SET title = ? WHERE id = ?", (rewritten_title, local_id))
+
         upsert_citations_for_owner_with_conn(conn, etype, local_id, **owner_fields)
         final_fields_by_key[key] = owner_fields
 
@@ -1335,7 +1493,10 @@ def import_bundle(
             }
         }
 
-    manifest = _load_manifest(expanded)
+    try:
+        manifest = _load_manifest(expanded)
+    except _ManifestLoadError as e:
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
     if manifest is None:
         return {"error": {"code": "NOT_FOUND", "message": f"manifest.yaml not found under {expanded}"}}
 
@@ -1404,7 +1565,8 @@ def import_bundle(
             parsed_entities, bundle_keys, provenance_by_origin, self_instance_id
         )
 
-        tag_report = _build_tag_report_with_conn(conn, parsed_entities, tag_definitions)
+        tag_report, tag_notes_warnings = _build_tag_report_with_conn(conn, parsed_entities, tag_definitions)
+        warnings = _invalid_bundle_tag_warnings(parsed_entities) + tag_notes_warnings
 
         duplicates_suspected: list[dict] = []
         degraded = False
@@ -1433,6 +1595,7 @@ def import_bundle(
             "duplicates_suspected": duplicates_suspected,
             "dangling_refs": dangling_refs,
             "degraded": degraded,
+            "warnings": warnings,
             "load_errors": load_errors,
         }
     except Exception as e:

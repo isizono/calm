@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -463,11 +464,20 @@ def _pragma_foreign_key_check(db_path) -> list:
         conn.close()
 
 
+def _fk_violation_counts(violations: list) -> Counter:
+    """foreign_key_checkの結果を(子テーブル, 親テーブル)ごとの件数に畳む。
+
+    行のrowidや外部キー番号はテーブルの作り直しで変わりうるので比較に使わない。
+    """
+    return Counter((row[0], row[2]) for row in violations)
+
+
 def dry_run_migrations(db_path: str, pending) -> DryRunResult:
     """実DBのコピーに対してpendingを適用し、成功判定する。実DBには一切触れない。
 
     成功判定: (i) 全pendingが例外なく適用完了, (ii) integrity_checkがok,
-    (iii) foreign_key_checkが空, (iv) HEALTH_CHECK_TABLESの行数減少が
+    (iii) foreign_key_checkに適用前のコピーに無かった違反が増えていない（FKを有効にしない
+    接続で書かれた孤児行など、migrationと無関係に元からある違反では失敗させない）, (iv) HEALTH_CHECK_TABLESの行数減少が
     SNAPSHOT_ANOMALY_THRESHOLD以上のテーブルがあり、かつpending中に破壊的変更が
     未宣言（`-- destructive:`ヘッダ無し）のmigrationが含まれる場合は失敗扱いにする
     （意図しないデータ破壊と宣言済みのデータ整理を区別する）。
@@ -486,6 +496,7 @@ def dry_run_migrations(db_path: str, pending) -> DryRunResult:
     try:
         before_counts = get_row_counts(db_path)
         _copy_db_file(db_path, tmp_db_path)
+        fk_before = _fk_violation_counts(_pragma_foreign_key_check(tmp_db_path))
 
         tmp_backend = _vec_backend(str(tmp_db_path))
         tmp_backend.init_database()
@@ -505,10 +516,11 @@ def dry_run_migrations(db_path: str, pending) -> DryRunResult:
         if not integrity_ok:
             return DryRunResult(ok=False, error=f"PRAGMA integrity_check failed: {integrity_result}")
 
-        fk_violations = _pragma_foreign_key_check(tmp_db_path)
-        if fk_violations:
+        fk_after = _fk_violation_counts(_pragma_foreign_key_check(tmp_db_path))
+        new_fk_violations = sum((fk_after - fk_before).values())
+        if new_fk_violations:
             return DryRunResult(
-                ok=False, error=f"PRAGMA foreign_key_check: {len(fk_violations)} 件の違反を検出"
+                ok=False, error=f"PRAGMA foreign_key_check: {new_fk_violations} 件の新しい違反を検出"
             )
 
         after_counts = get_row_counts(str(tmp_db_path))

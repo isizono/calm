@@ -199,6 +199,34 @@ class TestValidation:
         assert result["error"]["code"] == "NOT_FOUND"
 
 
+    def test_malformed_manifest_yaml_is_validation_error(self, dbs, tmp_path):
+        db_a, db_b = dbs
+        _switch_db(db_b)
+        bundle_dir = tmp_path / "broken_bundle"
+        bundle_dir.mkdir()
+        (bundle_dir / "manifest.yaml").write_text("format: [unclosed\n", encoding="utf-8")
+        result = import_bundle(str(bundle_dir), mode="dry_run")
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert "manifest.yaml" in result["error"]["message"]
+
+    def test_malformed_frontmatter_yaml_is_reported_as_load_error(self, dbs, mock_embedding_server):
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(title="Broken Front")
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+        md_path = os.path.join(bundle["path"], "materials")
+        md_file = os.path.join(md_path, os.listdir(md_path)[0])
+        with open(md_file, "w", encoding="utf-8") as f:
+            f.write("---\ntitle: [unclosed\n---\n\nbody\n")
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        result = import_bundle(bundle["path"], mode="dry_run", skip_duplicate_check=True)
+        assert "error" not in result
+        assert result["load_errors"] == [{"key": f"team-a:M{m1}", "error": "malformed_frontmatter"}]
+
+
 class TestInstanceIdGate:
     def test_import_without_instance_id_fails(self, dbs, tmp_path):
         db_a, db_b = dbs
@@ -768,6 +796,102 @@ class TestApplyReferenceResolution:
         assert "「Outside The Bundle」(未取り込みの外部記録)" in row["content"]
         assert "{{cite:" not in row["content"]
 
+    def test_apply_rewrites_in_bundle_body_citation_to_parseable_local_cite(self, dbs, mock_embedding_server):
+        """バンドル内を指す本文citationは`{{cite:X#NNN}}`形式で書き戻し、引用として張られる。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m2 = _material(title="Cited Target", content="target body")
+        m1 = _material(title="Citer", content="see {{cite:M#" + str(m2) + "}} here")
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1, m2]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        _material(title="Local Filler One")
+        _material(title="Local Filler Two")
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+        assert result["unresolved_body_refs"] == 0
+
+        conn = get_connection(load_vec=False)
+        try:
+            citer = conn.execute("SELECT id, content FROM materials WHERE title = 'Citer'").fetchone()
+            target = conn.execute("SELECT id FROM materials WHERE title = 'Cited Target'").fetchone()
+            cites = conn.execute(
+                "SELECT target_type, target_id FROM citations WHERE owner_type = 'material' AND owner_id = ?",
+                (citer["id"],),
+            ).fetchall()
+        finally:
+            conn.close()
+        assert citer["content"] == "see {{cite:M#" + str(target["id"]) + "}} here"
+        assert [tuple(r) for r in cites] == [("material", target["id"])]
+
+    def test_apply_resolves_cite_in_untitled_decision_title_to_imported_record(
+        self, dbs, mock_embedding_server
+    ):
+        """titleの無いdecisionは、本文先頭から導くtitleに含まれる参照もimport先のidで解決される。
+
+        export元のローカルidのまま題に残ると、import先では無関係な別のdecisionを指してしまう。
+        """
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t = _topic()
+        for i in range(3):
+            _decision(t, decision=f"filler {i}")
+        d_old = _decision(t, decision="old rule")
+        d_new = _decision(t, decision="{{cite:D#" + str(d_old) + "}} を置き換える")
+        bundle = export_bundle(items=[{"type": "decision", "ids": [d_old, d_new]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        tb = _topic("Local Topic")
+        for i in range(5):
+            _decision(tb, decision=f"unrelated local {i}")
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+
+        conn = get_connection(load_vec=False)
+        try:
+            old_row = conn.execute("SELECT id FROM decisions WHERE decision = 'old rule'").fetchone()
+            new_row = conn.execute(
+                "SELECT title, decision, COALESCE(NULLIF(TRIM(title), ''), substr(decision, 1, 80)) AS shown "
+                "FROM decisions WHERE decision LIKE '%を置き換える'"
+            ).fetchone()
+        finally:
+            conn.close()
+        expected = "{{cite:D#" + str(old_row["id"]) + "}} を置き換える"
+        assert new_row["decision"] == expected
+        assert new_row["shown"] == expected
+
+    def test_apply_rewrites_cite_in_explicit_log_title(self, dbs, mock_embedding_server):
+        """logに明示されたtitle中の参照も、本文と同じくimport先で解決し直す。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        t = _topic()
+        prev = add_log(topic_id=t, title="first", content="first body", tags=DEFAULT_TAGS)["log_id"]
+        nxt = add_log(topic_id=t, title="L#" + str(prev) + " の続き", content="second body", tags=DEFAULT_TAGS)[
+            "log_id"
+        ]
+        bundle = export_bundle(items=[{"type": "log", "ids": [prev, nxt]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        tb = _topic("Local Topic")
+        for i in range(4):
+            _log(tb, content=f"local {i}")
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+
+        conn = get_connection(load_vec=False)
+        try:
+            first = conn.execute("SELECT id FROM discussion_logs WHERE content = 'first body'").fetchone()
+            second = conn.execute("SELECT title FROM discussion_logs WHERE content = 'second body'").fetchone()
+        finally:
+            conn.close()
+        assert second["title"] == "{{cite:L#" + str(first["id"]) + "}} の続き"
+
     def test_apply_resolves_related_reference_within_same_bundle(self, dbs, mock_embedding_server):
         db_a, db_b = dbs
         _switch_db(db_a)
@@ -894,6 +1018,99 @@ class TestApplyTags:
         assert renamed is not None
         assert original is None
         assert linked is not None
+
+
+    def test_apply_skips_notes_merge_over_ceiling_and_imports_the_rest(self, dbs, mock_embedding_server):
+        """notesの追記で上限(4000字)を超えるタグは追記せず警告に上げ、取り込み全体は進める。
+
+        dry_runも同じタグを警告で予告する。
+        """
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(title="Incoming", tags=["domain:shared-tag"])
+        update_tag("domain:shared-tag", notes="\n".join(f"incoming line {i}" for i in range(150)))
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        _material(title="Local User", tags=["domain:shared-tag"])
+        local_notes = "\n".join(f"local line {i}" for i in range(180))
+        update_tag("domain:shared-tag", notes=local_notes)
+
+        dry = import_bundle(bundle["path"], mode="dry_run", skip_duplicate_check=True)
+        assert "error" not in dry
+        assert [(w["kind"], w["tag"]) for w in dry["warnings"]] == [("tag_notes_over_ceiling", "domain:shared-tag")]
+
+        result = import_bundle(bundle["path"], mode="apply")
+        assert "error" not in result
+        assert result["created"] == {"material": 1}
+        assert [(w["kind"], w["tag"]) for w in result["warnings"]] == [
+            ("tag_notes_over_ceiling", "domain:shared-tag")
+        ]
+
+        conn = get_connection(load_vec=False)
+        try:
+            row = conn.execute(
+                "SELECT notes FROM tags WHERE namespace = 'domain' AND name = 'shared-tag'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["notes"] == local_notes
+
+    def test_apply_rejects_invalid_tag_rename_target_before_writing(self, dbs, mock_embedding_server):
+        """tag_renamesの行き先は通常の書き込みと同じ検証にかけ、不正ならVALIDATION_ERRORで何も書かない。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(tags=["domain:api"])
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        before_materials = _count_rows("materials")
+        before_tags = _count_rows("tags")
+        result = import_bundle(
+            bundle["path"], mode="apply", resolutions={"tag_renames": {"domain:api": "nosuchns:"}}
+        )
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert "nosuchns:" in result["error"]["message"]
+        assert _count_rows("materials") == before_materials
+        assert _count_rows("tags") == before_tags
+
+    def test_invalid_bundle_tag_is_reported_in_dry_run_and_rejected_in_apply(
+        self, dbs, mock_embedding_server
+    ):
+        """バンドル側の不正なタグはdry_runで警告し、改名されないままのapplyは拒否する。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        m1 = _material(tags=["domain:api"])
+        bundle = export_bundle(items=[{"type": "material", "ids": [m1]}])
+        # 送り手の版が新しい等で、こちらに無い名前空間のタグが来た状況を作る
+        md_path = os.path.join(bundle["path"], "materials")
+        md_file = os.path.join(md_path, os.listdir(md_path)[0])
+        with open(md_file, encoding="utf-8") as f:
+            text = f.read()
+        with open(md_file, "w", encoding="utf-8") as f:
+            f.write(text.replace("- domain:api", "- futurens:api"))
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        dry = import_bundle(bundle["path"], mode="dry_run", skip_duplicate_check=True)
+        assert "error" not in dry
+        assert [(w["kind"], w["tag"]) for w in dry["warnings"]] == [("invalid_tag", "futurens:api")]
+        assert all(e["tag"] != "futurens:api" for entries in dry["tag_report"].values() for e in entries)
+
+        rejected = import_bundle(bundle["path"], mode="apply")
+        assert rejected["error"]["code"] == "VALIDATION_ERROR"
+        assert _count_rows("materials") == 0
+
+        renamed = import_bundle(
+            bundle["path"], mode="apply", resolutions={"tag_renames": {"futurens:api": "domain:api"}}
+        )
+        assert "error" not in renamed
+        assert renamed["created"] == {"material": 1}
 
 
 class TestApplySearchIndexing:

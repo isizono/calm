@@ -1953,8 +1953,8 @@ def import_bundle(
     dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは常にskip+
     警告）・ネイティブ重複の疑い（embedding未起動ならdegraded=True）・タグ衝突（domainタグ・notes持ちは
     review_required）を判定する。applyは参照を解決し、解決不能な本文citationは「{title}」に置換、エッジは
-    張らずに数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
-    タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.mdの2.37節。
+    張らずに数える。activityは明示選択のみで、上書き時はローカルのstatus/retracted_atを保持する。
+    タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.md 2.37節。
 
     Args:
         bundle_path: export_bundleが書き出したバンドルディレクトリ（manifest.yamlを直下に持つ）。
@@ -1967,7 +1967,7 @@ def import_bundle(
 
     Returns:
         dry_run: {format_version_ok, bundle_id, source_instance, summary: {type: {status: n}}, upstream_changed,
-            tag_report, duplicates_suspected, dangling_refs, degraded, load_errors}
+            tag_report, duplicates_suspected, dangling_refs, degraded, warnings, load_errors}
         apply: {format_version_ok, bundle_id, source_instance, created/updated/skipped: {type: n}, skip_reasons,
             created_edges, dropped_edges, unresolved_body_refs, warnings, load_errors}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"INSTANCE_ID_NOT_SET"|"DATABASE_ERROR", "message": str}}
