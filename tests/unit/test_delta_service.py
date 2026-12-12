@@ -166,8 +166,14 @@ def test_compute_delta_returns_new_entities_after_watermark(temp_db, scope_topic
     finally:
         conn.close()
 
-    assert delta["new_decisions"] == [{"id": d_new["decision_id"], "title": "new decision"}]
-    assert delta["new_logs"] == [{"id": l_new["log_id"], "title": "New Log Title"}]
+    assert delta["new_decisions"] == [{
+        "id": d_new["decision_id"], "title": "new decision",
+        "topic_id": scope_topic, "topic_title": "Scope Topic",
+    }]
+    assert delta["new_logs"] == [{
+        "id": l_new["log_id"], "title": "New Log Title",
+        "topic_id": scope_topic, "topic_title": "Scope Topic",
+    }]
     assert delta["new_materials"] == [{"id": m_new["material_id"], "title": "New Material"}]
 
     # 古いエンティティは拾わない
@@ -287,3 +293,66 @@ def test_compute_delta_includes_material_via_activity_scope(temp_db, scope_topic
     assert delta_with_activity["new_materials"] == [
         {"id": m_new["material_id"], "title": "Material via activity"}
     ]
+
+
+def test_compute_delta_labels_each_record_with_its_own_topic(temp_db, scope_topic, other_topic):
+    """スコープに複数topicがあるとき、decision/logの各要素に、その記録が属する
+    topicのidとタイトルが付くことを確認する（通知を受けた側が、別の話題の記録を
+    自分の作業の重複と取り違えないため）。
+    """
+    conn = get_connection()
+    try:
+        wm = get_baseline(conn)
+    finally:
+        conn.close()
+
+    d_scope = add_decision("scope decision", "reason", topic_id=scope_topic)
+    d_other = add_decision("other decision", "reason", topic_id=other_topic)
+    l_other = add_log(topic_id=other_topic, content="other log", title="Other Log")
+
+    conn = get_connection()
+    try:
+        delta = compute_delta(conn, [scope_topic, other_topic], activity_id=None, wm=wm)
+    finally:
+        conn.close()
+
+    by_id = {d["id"]: d for d in delta["new_decisions"]}
+    assert by_id[d_scope["decision_id"]]["topic_id"] == scope_topic
+    assert by_id[d_scope["decision_id"]]["topic_title"] == "Scope Topic"
+    assert by_id[d_other["decision_id"]]["topic_id"] == other_topic
+    assert by_id[d_other["decision_id"]]["topic_title"] == "Other Topic"
+    assert delta["new_logs"] == [{
+        "id": l_other["log_id"], "title": "Other Log",
+        "topic_id": other_topic, "topic_title": "Other Topic",
+    }]
+
+
+def test_compute_delta_record_in_two_scope_topics_is_listed_once(temp_db, scope_topic, other_topic):
+    """1件の記録がスコープ内の2つのtopicに属していても1行にまとまり、
+    代表のtopicはidの小さい方になることを確認する（fixtureの作成順により
+    scope_topicの方がidが小さい）。
+    """
+    assert scope_topic < other_topic
+    conn = get_connection()
+    try:
+        wm = get_baseline(conn)
+    finally:
+        conn.close()
+
+    d = add_decision("shared decision", "reason", topic_id=scope_topic)
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type)"
+            " VALUES ('decision', ?, 'topic', ?, 'belongs_to')",
+            (d["decision_id"], other_topic),
+        )
+        conn.commit()
+        delta = compute_delta(conn, [scope_topic, other_topic], activity_id=None, wm=wm)
+    finally:
+        conn.close()
+
+    assert delta["new_decisions"] == [{
+        "id": d["decision_id"], "title": "shared decision",
+        "topic_id": scope_topic, "topic_title": "Scope Topic",
+    }]

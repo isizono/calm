@@ -448,21 +448,21 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
           docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
-        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す（namespace規約は
-          docs/architecture/invariants.mdの「タグnamespace」節）
+        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
-        - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
-          （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
+        - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
+        - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
+          recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
+          新規作成
+        - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
-        layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
-        precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions、supersedes指定の
-        要素にはsupersedes（とpinが移ればpins_transferred）。形状の詳細は
-        docs/spec/mcp-tools.md 2.3節
+        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
+        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
+        propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -1116,31 +1116,35 @@ def update_activity(
     closed_reason: str | None = None,
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
+    stop_reason: str | None = None,
+    stop_holder: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
-    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="ユーザーが完了を宣言")
+    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="完了")
 
-    snoozedのactivityをstatus指定なしで更新すると自動でstatus="pending"へ復活する（snoozedのまま更新はできない）。
-    紐づくgoalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でclosed_by="goal_judge"）。
+    snoozedをstatus指定なしで更新するとstatus="pending"へ復活する。
+    goalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でgoal_judge）。
 
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
         title: 新しいタイトル（35字以内）
-        description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
-            無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
+        description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
+            書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
-        closed_by: 閉じた意思の主体（"user"|"claude"|"external"、"auto"は不可）。status="completed"と同時のときだけ
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
-        move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
+        move_asks_to: このactivityを止めている未決着askの付け替え先（完了済み不可）
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
+        stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
+        stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
 
     Returns:
-        更新後のアクティビティ。completed済みへ再度completedとclosed_by/closed_reasonを渡しても1回目の値を
-        保持し、closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
-        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
-        止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
+        更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
+        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
+        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
+        付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
@@ -1148,6 +1152,7 @@ def update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
+        stop_reason=stop_reason, stop_holder=stop_holder,
     )
 
 
@@ -1541,7 +1546,7 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
     各セクションに flavor 展開を適用する (in-place)。
 
     anchor.activity・anchor.pinned・context.topics/activities/materials/
-    decisions/latest_log・catalog.logs/map・control.goalの各セクションを持つ。
+    decisions/latest_log・catalog.logs/map・control.goal/new_logsの各セクションを持つ。
     各 snippet には raw 境界調整 → flavor 展開、entity 詳細は dict 単位で展開。
     """
     with contextlib.closing(get_connection()) as conn:
@@ -1583,6 +1588,9 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
 
         control = result.get("control") or {}
         _apply_flavor_to_goal_block(control.get("goal"), flavor, conn)
+        new_logs = control.get("new_logs")
+        for item in (new_logs.get("items") if isinstance(new_logs, dict) else None) or []:
+            _flavor_snippet(item, flavor, conn)
 
 
 def _apply_flavor_to_pinned(pinned: object, flavor: citation_renderer.Flavor, conn) -> None:
@@ -2401,12 +2409,12 @@ def audit_workflow(
 def find_answers(question: str) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
-    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件返す。
-    語の一致で決定論的に引く（同義語をまとめ、ありふれた語と、待ちを言い直しただけの記録は除く）。
-    答えが分かれば聞かずに進める。
+    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件と、
+    同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。
 
     Returns:
-        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}
+        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?}
     """
     conn = get_connection()
     try:
@@ -2430,6 +2438,7 @@ def add_ask(
     choices: list[str] | None = None,
     notify: bool = True,
     condition_ids: list[int] | None = None,
+    recommended: str | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
@@ -2438,11 +2447,10 @@ def add_ask(
 
     同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
     （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    詳細はdocs/spec/mcp-tools.mdの2.35節。similar_asksで同型の問いに一貫した裁定が続いていれば、
+    similar_asksで同型の問いに一貫した裁定が続いていれば、
     `ask-distill` skillでメタaskの起票を検討する。
 
-    notify=Trueのaskが回答・処理済みになると、Claude CodeではCALMのhookがこのセッションを起こす
-    （Monitor不要）。push未着でも次回のcheck_in/get_asksで拾える（正はpull）。
+    notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
 
     Args:
         question: 問い本文（空不可、500字以内）
@@ -2455,11 +2463,12 @@ def add_ask(
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
         condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
             このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
+        recommended: 推奨（choicesがあればそのどれか）
 
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。notify_pathは
-        未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
+        各最大3件、embeddingサーバー未起動時は空）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
@@ -2473,6 +2482,7 @@ def add_ask(
         session_id=get_caller_session_id(),
         notify=notify,
         condition_ids=condition_ids,
+        recommended=recommended,
     )
 
 
@@ -2533,7 +2543,7 @@ def get_asks(
 # resolve_askのactionごとに受け付ける引数（ask_id/action以外）。和集合はresolve_askの
 # シグネチャと一致させる（tests/unit/test_resolve_ask_tool.pyが検証する）。
 _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
-    "answer": frozenset({"answer_body"}),
+    "answer": frozenset({"answer_body", "decision_id", "decided_by"}),
     "triage": frozenset(
         {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
     ),
@@ -2558,36 +2568,36 @@ def resolve_ask(
     tags: list[str] | None = None,
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
+    decision_id: int | None = None,
+    decided_by: str | None = None,
 ) -> dict:
     """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
 
     actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
     - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
-      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する
+      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する。decision_idを渡すと記録済みの
+      その決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。一般化ルールの発効は
+      一般化ルールの発効は
       メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
     - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
-      同一内容の再postは5分間拒否。similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。statusを問わず
-      呼べるが、要求元セッションが2件以上のaskは拒否
+      similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
+      2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
-        ask_id: 対象ask ID
-        action: "answer"|"triage"|"withdraw"|"unsubscribe"
-        answer_body: answerで必須。回答本文（空不可、8000字以内）
-        verdict: triageで必須。"promote"|"dismiss"
-        decision: promoteで必須。生成するdecisionの内容
-        reason: promoteではdecisionの理由（必須）。withdrawでは取り下げ理由（必須。自己裁定なら根拠のask/decision）
-        title: promote時のdecisionの見出し（35字以内）
-        tags: promote時のdecisionのタグ
-        topic_id: promoteで必須。decisionを紐付けるトピックID
+        answer_body: answerで必須（decision_id指定時は任意）。回答本文（8000字以内）
+        decision_id / decided_by: answerで任意。答えた決定と誰が決めたか（human|claude）
+        verdict: triageで必須
+        decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
+            title（35字以内）・tagsは任意。reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
 
     Returns:
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
+            （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
         withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
@@ -2605,6 +2615,14 @@ def resolve_ask(
         )
     session_id = get_caller_session_id()
     if action == "answer":
+        if decision_id is not None:
+            return ask_service.settle_with_decision(
+                ask_id, decision_id, answer_body=answer_body, decided_by=decided_by,
+                session_id=session_id,
+            )
+        if decided_by is not None:
+            # 決定に結ばない回答で誰が選んだかは分からないとして残す（askボードから答えたものだけhuman）
+            return _resolve_ask_error("decided_by is taken only with decision_id")
         if answer_body is None:
             return _resolve_ask_error("answer_body is required for action='answer'")
         return ask_service.answer_ask(ask_id, answer_body, session_id=session_id)
@@ -2782,6 +2800,9 @@ async def http_get_asks(request: Request) -> JSONResponse:
     kind = request.query_params.get("kind")
     if kind is not None:
         kwargs["kind"] = kind
+    origin = request.query_params.get("origin")
+    if origin is not None:
+        kwargs["origin"] = origin
     raw_triage = request.query_params.get("triage_pending_only")
     if raw_triage is not None:
         triage_pending_only = _parse_bool_param(raw_triage)
@@ -2804,7 +2825,9 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     answer_body = await _read_string_field(request, "answer_body")
     if isinstance(answer_body, JSONResponse):
         return answer_body
-    result = ask_service.answer_ask(ask_id, answer_body, session_id="dashboard")
+    result = ask_service.answer_ask(
+        ask_id, answer_body, session_id="dashboard", decided_by="human"
+    )
     return _ask_result_response(result, "http_answer_ask")
 
 
@@ -2941,6 +2964,34 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
         kwargs["closed_reason"] = (reason or "").strip() or "作業ボードから完了にした"
     result = activity_service.update_activity(activity_id, **kwargs)
     return _board_result_response(result, "http_set_activity_status")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/stop-reason", methods=["POST"])
+async def http_set_stop_reason(request: Request) -> JSONResponse:
+    """手元の見回り（scripts/patrol.py）が、止まっている理由と誰の手かを書き置く。
+
+    書いた主体は見回り（patrol）に固定する。作業者が自分で書くときはMCPのupdate_activityを使う。
+    reasonが空文字なら書かれた理由を消す。activityのupdated_atは変えない。作業者の理由がまだ
+    生きている、またはseen_touch_at（読んだときのlast_touch_at）の後に作業が触られていれば409。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    reason = body.get("reason")
+    holder = body.get("holder")
+    seen = body.get("seen_touch_at")
+    if not isinstance(reason, str) or any(v is not None and not isinstance(v, str) for v in (holder, seen)):
+        return _validation_response("reason must be a string; holder and seen_touch_at strings or null")
+    result = activity_service.set_stop_reason(
+        activity_id, reason, holder or None, source="patrol", seen_touch_at=seen
+    )
+    return _board_result_response(result, "http_set_stop_reason")
 
 
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])

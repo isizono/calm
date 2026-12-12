@@ -162,6 +162,11 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                recommended:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -1959,6 +1964,16 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                decision_id:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
+                decided_by:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - ask_id
               - action
@@ -2474,6 +2489,16 @@ paths:
                   - items:
                       type: integer
                     type: array
+                  - type: 'null'
+                  default: null
+                stop_reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                stop_holder:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:

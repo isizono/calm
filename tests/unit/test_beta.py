@@ -54,7 +54,8 @@ def test_instructions_do_not_depend_on_beta_features(monkeypatch):
 
 
 def test_hooks_name_registered_beta_features():
-    from hooks import absent_ask_hook, idle_sweep_hook
+    from hooks import absent_ask_hook, idle_sweep_hook, session_start_hook
 
     for module in (absent_ask_hook, idle_sweep_hook):
         assert module.BETA_FEATURE in beta.BETA_FEATURES
+    assert session_start_hook.IMPROVEMENT_NOTES_BETA_FEATURE in beta.BETA_FEATURES

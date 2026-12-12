@@ -1,7 +1,7 @@
 """PostToolUse hook: セッション自身が処理したaskで、そのセッションを起こさない。
 
 処理とみなすのは、resolve_ask（回答・振り分け・取り下げ・通知解除）と、
-add_decisions / add_logs の resolves で答えを記録して閉じたもの。
+add_decisions / add_logs の resolves、add_decisions の answers_asks で答えを記録して閉じたもの。
 
 自分で回答・振り分け・取り下げ・通知解除したaskは、自分はもう知っている。そのまま
 だと、回答待ちのhook（ask_answer_rewake_hook.py・absent_ask_hook.py・
@@ -73,20 +73,23 @@ def _response_failed(tool_response) -> bool:
 def _has_resolves(tool_input) -> bool:
     items = tool_input.get("items") if isinstance(tool_input, dict) else None
     return isinstance(items, list) and any(
-        isinstance(i, dict) and i.get("resolves") for i in items
+        isinstance(i, dict) and (i.get("resolves") or i.get("answers_asks")) for i in items
     )
 
 
 def _created_with_resolves(tool_response) -> list[int]:
-    """add_decisions / add_logs の戻りから、resolvesで条件を閉じた記録のidを拾う。"""
+    """add_decisions / add_logs の戻りから、resolves・answers_asksでaskや条件を閉じた記録のidを拾う。"""
     out: list[int] = []
     for value in _response_values(tool_response) or []:
         if not isinstance(value, dict):
             continue
         for item in value.get("created") or []:
-            if not isinstance(item, dict) or not item.get("resolved_conditions"):
+            if not isinstance(item, dict) or not (
+                item.get("resolved_conditions") or item.get("answered_asks")
+            ):
                 continue
-            raw = item.get("id_raw", item.get("id"))
+            # add_decisionsの作った要素はdecision_idで返る（id_raw/idは古い形・他の記録向け）
+            raw = item.get("decision_id", item.get("id_raw", item.get("id")))
             if isinstance(raw, int) and not isinstance(raw, bool):
                 out.append(raw)
     return out

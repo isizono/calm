@@ -7,7 +7,7 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
+    control: goal, new_logs, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
     env:     tag_notes, subjects, hints, coverage, session, flow_guide
@@ -96,6 +96,13 @@ _DECISION_CANDIDATES_GUIDE = (
 
 # control.dependenciesの上限。
 DEPENDENCIES_MAX = 10
+
+# control.new_logs（子を持つアクティビティで、前回のcheck_in以降に届いたログ）の上限件数と
+# 1件あたりのtitleの上限文字数。超えた分は件数（more）とget_logsへのポインタにする。
+NEW_LOGS_MAX = 5
+NEW_LOG_TITLE_MAX_CHARS = 80
+# moreのときnextに並べる、出しきれなかったログのidの上限（新しい順）
+NEW_LOGS_POINTER_MAX = 10
 
 # env.hintsの上限（即時配達hintのみ。7月仕様の値を踏襲）。
 HINTS_MAX = 5
@@ -200,6 +207,93 @@ def _cap_handover(items: list[dict], overflow: int, overflow_activity_ids: list[
     return result
 
 
+def _has_child_activities(conn: sqlite3.Connection, activity_id: int) -> bool:
+    """このアクティビティの判定前のgoalに、別のアクティビティ（子）へ結んだ条件があるか。
+
+    同じgoalを共有するアクティビティ同士（set_goalのgoal_idで相乗りしたもの）は子に数えない。
+    """
+    row = conn.execute(
+        """
+        SELECT 1 FROM goal_activities ga
+        JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
+        JOIN goal_conditions gc ON gc.goal_id = ga.goal_id
+        WHERE ga.activity_id = ? AND gc.bound_type = 'activity' AND gc.bound_id IS NOT NULL
+          AND gc.bound_id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = ga.goal_id)
+        LIMIT 1
+        """,
+        (activity_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _collect_new_logs(
+    conn: sqlite3.Connection, activity: dict, topic_ids: list[int]
+) -> tuple[dict | None, int | None]:
+    """子を持つアクティビティについて、前回のcheck_in以降に届いたログを集める。
+
+    「アクティビティに届いたログ」は、check_inがこのアクティビティのログとして出すものと同じ
+    （直接関連するtopicに属する、取り消していないログ）。子の作業をするセッションは報告を
+    そこへadd_logsで書く。
+
+    読んだ位置（activities.last_read_log_id）は、読んだ時点のログ全体の最大のidにする。
+    ログのidは書いた順に増えるので、「そのidより大きい」は「前回読んだ後に書かれた」になり、
+    後からtopicを関連づけても、そのtopicの前回より前のログは届いたことにならない。
+    位置がNULLなら、今の最大のidから数え始めるだけで何も出さない（初回に過去のログが溢れないため）。
+
+    Returns: (control.new_logsに置く枠 | None, 読んだ位置を進める先のid | None)。
+        子が無ければ (None, None)。
+    """
+    if not _has_child_activities(conn, activity["id"]):
+        return None, None
+    row = conn.execute("SELECT MAX(id) FROM discussion_logs").fetchone()
+    latest_id = row[0] if row and row[0] is not None else 0
+    last_read = activity.get("last_read_log_id")
+    if last_read is None or not topic_ids:
+        return None, latest_id
+    placeholders = ",".join("?" * len(topic_ids))
+    scope = f"""
+        FROM discussion_logs l
+        WHERE l.retracted_at IS NULL AND l.id > ? AND l.id <= ? AND l.id IN (
+            SELECT r.source_id FROM relations r
+            WHERE r.source_type = 'log' AND r.target_type = 'topic'
+              AND r.relation_type = 'belongs_to' AND r.target_id IN ({placeholders})
+        )
+    """
+    params = (last_read, latest_id, *topic_ids)
+    total = conn.execute(f"SELECT COUNT(*) {scope}", params).fetchone()[0]
+    if total == 0:
+        return None, latest_id
+    rows = conn.execute(
+        f"SELECT l.id, l.title, substr(l.content, 1, 50) AS head, l.created_at {scope} ORDER BY l.id DESC LIMIT ?",
+        (*params, NEW_LOGS_MAX + NEW_LOGS_POINTER_MAX),
+    ).fetchall()
+    items = []
+    for r in rows[:NEW_LOGS_MAX]:
+        title = r["title"] or r["head"] or ""
+        item = {"id": r["id"], "title": title[:NEW_LOG_TITLE_MAX_CHARS], "created_at": r["created_at"]}
+        strip_entity_id_inplace(item)
+        items.append(item)
+    block: dict = {"items": items}
+    if total > NEW_LOGS_MAX:
+        block["more"] = total - NEW_LOGS_MAX
+        rest = [{"type": "log", "id": r["id"]} for r in rows[NEW_LOGS_MAX:]]
+        block["next"] = {"tool": "get_by_ids", "args": {"items": rest}}
+    return block, latest_id
+
+
+def _advance_last_read_log(conn: sqlite3.Connection, activity_id: int, log_id: int) -> None:
+    """読んだ位置を進める（戻さない）。失敗してもcheck_inは止めない。"""
+    try:
+        conn.execute(
+            "UPDATE activities SET last_read_log_id = MAX(COALESCE(last_read_log_id, 0), ?) WHERE id = ?",
+            (log_id, activity_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.warning("Failed to advance last_read_log_id of activity %d", activity_id, exc_info=True)
+
+
 def _cap_dependencies(dependencies: list[dict], activity_id: int):
     """DEPENDENCIES_MAX件へ絞る。超えた分は件数とget_mapへのポインタにする
     （黙って落とさない）。超過が無ければ素のリストのまま返す。
@@ -275,6 +369,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     ).fetchone()
     total_materials = total_materials_row[0] if total_materials_row else 0
     total_logs = (1 if latest_log else 0) + len(logs_catalog_full)
+    new_logs, read_up_to = _collect_new_logs(conn, activity, direct["topic"])
 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
     # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
@@ -294,6 +389,8 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
+        "new_logs": new_logs,
+        "read_up_to": read_up_to,
         "catalog_map": catalog_map_full[:CATALOG_MAP_MAX],
         "coverage": {
             "decisions": f"{len(recent_decisions)}/{total_decisions}",
@@ -554,6 +651,7 @@ def collect_and_assemble(
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "new_logs": static["new_logs"],
                 "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
                 "later_records": waiting_records,
                 "later_records_hint": wait_evidence_service.HINT if waiting_records else None,
@@ -599,6 +697,15 @@ def collect_and_assemble(
 
         if finalize is not None:
             result = finalize(result)
+
+        # 読んだ位置は応答を組み立て終えてから進める。届いたログの枠が最後まで残ったとき
+        # だけ（予算で削られた・失敗したときは次のcheck_inで出し直す）。NULLからの数え始めは
+        # 枠が無くても進める
+        read_up_to = static["read_up_to"]
+        if read_up_to is not None:
+            shown = static["new_logs"] is None or isinstance(result.get("control", {}).get("new_logs"), dict)
+            if shown:
+                _advance_last_read_log(conn, activity_id, read_up_to)
 
         try:
             session_ledger_service.record_checkin(bridge_id, activity_id)

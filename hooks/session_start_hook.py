@@ -1229,6 +1229,25 @@ def _build_oneoff_autoclose_section(conn, session_id: str | None = None, source:
     return "\n".join(lines) + "\n"
 
 
+IMPROVEMENT_NOTES_BETA_FEATURE = "improvement-notes"
+
+_IMPROVEMENT_NOTES_TEXT = (
+    "CALMを使っていて「ここはこう動いてほしい」「この道具は使いにくい」と感じたら、"
+    "作業を止めずにその場で report_signal(kind=\"friction\") に残す。"
+    "summaryに気づいたこと、detailに起きたこと、context.suggestion にどう変えるとよいかを書く。"
+    "残した案は定期の改善スキャンが拾って直す。\n"
+)
+
+
+def _build_improvement_notes_section(
+    conn, session_id: str | None = None, source: str | None = None, **_kwargs  # 全セクション共通シグネチャ
+) -> str:
+    """ベータ improvement-notes が有効なときだけ、改善案をfrictionに残す案内を返す。DBは読まない。"""
+    from src import beta
+
+    return _IMPROVEMENT_NOTES_TEXT if beta.is_enabled(IMPROVEMENT_NOTES_BETA_FEATURE) else ""
+
+
 # セクション登録レジストリ。priorityは既存builders順（出力順）をそのまま踏襲する。
 # budget_charsは各セクションの宣言予算（文字数）で、実出力がこれを超えた場合
 # compose()側でハード切り詰めされる（詳細はinjection_compositor.pyのdocstring参照）。
@@ -1242,11 +1261,12 @@ _SECTIONS: list[Section] = [
     Section("signals", _build_signals_section, config.INJECTION_BUDGET_SIGNALS_CHARS, priority=40),
     Section("open_asks", _build_open_asks_section, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, priority=41),
     Section("ask_notify", _build_ask_notify_section, config.INJECTION_BUDGET_ASK_NOTIFY_CHARS, priority=45),
+    Section("improvement_notes", _build_improvement_notes_section, config.INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS, priority=50),
     Section("transcript_path", _build_transcript_path_section, config.INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS, priority=60),
 ]
 
 # リモート接続（CALM_URL）のときに組み立てるセクション。DBを使わないものだけ。
-_REMOTE_SECTIONS: list[Section] = [s for s in _SECTIONS if s.name == "transcript_path"]
+_REMOTE_SECTIONS: list[Section] = [s for s in _SECTIONS if s.name in ("improvement_notes", "transcript_path")]
 _REMOTE_NOTICE = (
     "CALMにリモート接続しているため、起動時の作業・askの一覧は出していない。"
     "get_overviewとcheck_inで取得する。\n"

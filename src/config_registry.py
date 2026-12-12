@@ -87,6 +87,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_INJECTION_BUDGET_VERSION_CHECK", "300", "SessionStart注入の版チェック節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400", "SessionStart注入の自動クローズ節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300", "SessionStart注入の検索健全性節の予算（文字数）", "internal"),
+    EnvVar("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300", "SessionStart注入の改善案の案内節の予算（文字数）", "internal"),
     EnvVar("CALM_ACTIVITIES_BUDGET_CHARS", "10000", "get_activities応答全体の予算（文字数）", "internal"),
     EnvVar("CALM_TOTAL_INJECTION_BUDGET_CHARS", "12000", "SessionStart注入全体の上限（文字数）。各節の予算の合計以下にする", "internal"),
     EnvVar("CALM_PRECEDENT_ROUTING_CANDIDATES", "10", "pull_precedentsのtopic KNN候補数", "internal"),
@@ -124,6 +125,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_BASE_URL", None, "リモートサーバーの公開URL（リモート起動時に必須）", "internal"),
     EnvVar("CALM_ALLOWED_USERS", None, "リモートサーバーに入れるGitHubユーザー（リモート起動時に必須）", "internal"),
     EnvVar("CALM_PENDING_DIR", None, "bg依頼文ラッパーが、CALMに書けない内容を退避する場所", "internal"),
+    EnvVar("CALM_PATROL_LLM_URL", None, "見回りの定期ジョブ（scripts/patrol.py）が止まっている理由の分類に使う、OpenAI互換のチャットAPIの宛先（例: http://192.0.2.10:8080）。未設定なら分類せず件数だけ数える", "internal"),
+    EnvVar("CALM_PATROL_LLM_MODEL", None, "見回りの分類に使うモデル名。モデル名を求めるAPIのときだけ設定する", "internal"),
     # --- emergency ---
     EnvVar("CALM_HABITS_RULES_EXPORT", "1", "0でhabits投影を止める。止めると投影済みファイルはプレースホルダのまま更新されない", "emergency"),
     EnvVar("CALM_MIGRATION_SNAPSHOT", "1", "0でマイグレーション前のスナップショット取得を止める", "emergency"),

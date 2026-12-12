@@ -17,6 +17,7 @@ from src.services.goal_service import judge_goal, set_goal, update_goal
 from src.services.material_service import add_material, get_material
 from src.services.retract_service import retract
 from src.services.signal_service import record_signal, update_signal
+from src.services.topic_service import add_topic
 
 # autouseのfixtureが差し替える前の、サービス側の定義。
 _DEFINED_LOG_PATH = wa.PREBLOCK_LOG_PATH
@@ -339,6 +340,24 @@ class TestAutoAskNoise:
 
         assert finding["count"] == 1
         assert finding["severity"] != "high"
+
+    def test_inline_judgment_is_counted_in_neither_share_nor_total(self, temp_db):
+        """その場で決めた判断（origin=inline）は決定のタグを写すので、自動askのタグが付いても数えない。"""
+        from src.services import decision_service
+        activity = _activity()
+        _ask("自動", activity, tags=["domain:test", "stop-escalation"])
+        _ask("手動", activity)
+        topic = add_topic(title="t", description="d", tags=["domain:test", "stop-escalation"])["topic_id"]
+        created = decision_service.add_decisions([{
+            "topic_id": topic, "decision": "Aにする", "reason": "r", "title": "Aにする",
+            "ask": {"decided_by": "human", "question": "その場の問い"},
+        }])
+        assert created["errors"] == []
+
+        finding = _only(_audit("auto_ask_noise"))
+
+        assert finding["count"] == 1
+        assert finding["why"].startswith("期間内のask 2件のうち1件（50%）")
 
     def test_no_auto_ask_in_window_yields_no_finding(self, temp_db):
         _ask("期間外", _activity(), tags=["domain:test", "stop-escalation"], created=_ago(days=8))
