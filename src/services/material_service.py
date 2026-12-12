@@ -46,7 +46,6 @@ def _material_to_response(material: dict, tags: list[str]) -> dict:
         "source": material["source"],
         "tags": tags,
         "created_at": material["created_at"],
-        "hint": "contentの先頭1-2文は内容の説明・要約にしてください（check-in時にsnippetとして表示されます）",
     }
     if material.get("retracted_at"):
         result["retracted_at"] = material["retracted_at"]

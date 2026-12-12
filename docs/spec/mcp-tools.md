@@ -125,7 +125,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 | budget_chars | int | no | null | 本文展開の文字数予算。省略時はconfig既定値（`get_config()`の`precedent_budget_chars`で確認可） |
 | include_materials | bool | no | true | decision/topicに紐づくmaterialカタログを同時展開する（30件で打ち切り、超過時`materials_truncated=true`） |
 
-**返り値**: `{guarantee, routing, topics, budget, truncated, materials_truncated}`。`guarantee`は`enumerated`（routing成立・全件列挙完了）/ `routing_miss`（近傍topicなし）/ `routing_unavailable`（embeddingサーバー停止）のいずれか。`routing.mode`は`vector`（embedding routingで解決）/ `explicit`（topic_ids指定でrouting skip）/ `unavailable`（embeddingサーバー停止でrouting不能）。`routing.candidates`は各`{topic_id_raw, title, distance, selected}`（topic_ids指定時はdistanceなし。存在しないtopic_idを指定した場合は`{topic_id_raw, error: "not_found"}`）。`topics[].decisions`各要素は`detail="full"`（本文展開）または`detail="index"`（id/title等のみ、`get_by_ids`で本文追補可）。`detail="full"`のdecisionには`archived_tags`（{tag, archived_reason}の配列、該当なしでも空配列で常に付く）が付く。`detail="index"`のdecisionはtags自体を持たないためarchived_tagsも付かない。`budget`は本文予算（`budget_chars`）の配分結果（`limit/used/full/index_only`）に加え、レスポンス全体の実測文字数が実サイズ上限（既定32000字、`CALM_PRECEDENT_RESPONSE_CHARS_MAX`）を超えた場合の追加降格結果を`response_chars`（`{limit, measured, demoted}`）として持つ。full itemは配分順の逆順で`detail="index"`へ`demoted`件数分降格され、それでも超過するときは`topics[].materials`が`{type, id_raw, title}`のみへ縮退し`materials_truncated=true`になる。`response_chars`は`guarantee=enumerated`かつ対象decisionが1件以上のときのみ付与され、`routing_miss`/`routing_unavailable`時や対象topicのdecisionが0件のときは`budget`に`response_chars`キー自体が無い（この場合の状態は`guarantee`が既に開示している）。
+**返り値**: `{guarantee, routing, topics, budget, truncated, materials_truncated}`。`guarantee`は`enumerated`（routing成立・全件列挙完了）/ `routing_miss`（近傍topicなし）/ `routing_unavailable`（embeddingサーバー停止）のいずれか。`routing.mode`は`vector`（embedding routingで解決）/ `explicit`（topic_ids指定でrouting skip）/ `unavailable`（embeddingサーバー停止でrouting不能）。`routing.candidates`は各`{topic_id_raw, title, distance, selected}`（topic_ids指定時はdistanceなし。存在しないtopic_idを指定した場合は`{topic_id_raw, error: "not_found"}`）。`topics[].decisions`各要素は`detail="full"`（本文展開）または`detail="index"`（id/title等のみ、`get_by_ids`で本文追補可）。`detail="full"`のdecisionには`archived_tags`（{tag, archived_reason}の配列、該当なしでも空配列で常に付く）が付く。`detail="index"`のdecisionはtags自体を持たないためarchived_tagsも付かない。`budget`は本文予算（`budget_chars`）の配分結果（`limit/used/full/index_only`）に加え、レスポンス全体の実測文字数が実サイズ上限（既定32000字、`CALM_PRECEDENT_RESPONSE_CHARS_MAX`）を超えた場合の追加降格結果を`response_chars`（`{limit, measured, demoted}`）として持つ。full itemは配分順の逆順で`detail="index"`へ`demoted`件数分降格され、それでも超過するときは`topics[].materials`が`{type, id_raw, title}`のみへ縮退し`materials_truncated=true`になる。`response_chars.measured`はflavorの展開・`tag_notes`・`archived_tags`を足した後の、ツールが返す応答全体の字数（降格の判定はサービス層でそれらを足す前の字数で行うため、`measured`が`limit`を超えることがある）。`response_chars`は`guarantee=enumerated`かつ対象decisionが1件以上のときのみ付与され、`routing_miss`/`routing_unavailable`時や対象topicのdecisionが0件のときは`budget`に`response_chars`キー自体が無い（この場合の状態は`guarantee`が既に開示している）。
 `topics[].decisions`の`material_ids`/`linked_decision_ids`はdecision↔material間の関連付けを表す。
 **動作**: `search`がランクtop-Nの確率的発見であるのに対し、本ツールは選ばれたtopicの非retract decisionを全件（最低でも索引粒度で）応答に含めることを保証する。ただし題か本文が`[議論中]`で始まるdecision（未決の論点をdecisionとして残していた旧運用の行。今は`add_decisions`が受け付けない）は判例ではないので含めず、`decisions_total`にも数えない。read-only（statusを更新する副作用なし）。
 **関連**: 設計・裁定の前に近傍topicの判例を網羅確認したい場面で`get_decisions`/`check_in`のChoose節から参照される。
@@ -182,7 +182,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 **同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、`context`と最終出現時刻は今回の値で上書きする。`kind`/`choices`/`notify`/`recommended`は今回渡した値を無視して初回投入時の値を保持する。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
 
-**判断の履歴（推奨・選ばれた答え・誰が選んだか）**: `recommended`（任意、選ぶ前に勧めた答え）を渡すと残す。`choices`があればそのどれかと一致しなければならず（外れるとVALIDATION_ERROR）、無ければ自由文（500字以内）。回答が`choices`のどれかと完全に一致すれば、それを`chosen`（選ばれた答え）に残す。誰が選んだか（`decided_by`）は、ダッシュボードのPOST API（`/api/asks/{id}/answer`）で答えたときだけ`'human'`にする。`resolve_ask`のanswerはツールを呼んだClaudeが人の答えを書き写したのか自分で選んだのかを区別できないので、記録の`resolves`でopenのaskが答えられたときと同じく`decided_by`を空（分からない）のままにし、決定に残すときに同じitemの`ask`（2.3）で`"human"`か`"claude"`と書く。`get_asks`の各askは`origin`（`inbox`=受け箱に積んだ問い、`inline`=その場で決めて`add_decisions`の`ask`で残した判断）・`recommended`・`chosen`・`decided_by`と、`choices`があり推奨と選ばれた答えの両方があるときだけ真偽の入る`overrode_recommendation`（推奨を覆したか。片方でも無いか、`choices`の無い問いならnull。選択肢の無い問いの推奨・答えは自由文で、言い回しの違いを覆したと数えないため）を持つ。`include_stats`の集計には`by_origin`が付き、`by_status`と直近30日の件数には両方のoriginが入る。
+**判断の履歴（推奨・選ばれた答え・誰が選んだか）**: `recommended`（任意、選ぶ前に勧めた答え）を渡すと残す。`choices`があればそのどれかと一致しなければならず（外れるとVALIDATION_ERROR）、無ければ自由文（500字以内）。回答が`choices`のどれかと完全に一致すれば、それを`chosen`（選ばれた答え）に残す。誰が選んだか（`decided_by`）は、ダッシュボードのPOST API（`/api/asks/{id}/answer`）で答えたときだけ`'human'`にする。`resolve_ask`のanswerはツールを呼んだClaudeが人の答えを書き写したのか自分で選んだのかを区別できないので、記録の`resolves`でopenのaskが答えられたときと同じく`decided_by`を空（分からない）のままにし、決定に残すときに同じitemの`ask`（2.3）で`"human"`か`"claude"`と書く。`get_asks`の各askは`origin`（`inbox`=受け箱に積んだ問い、`inline`=その場で決めて`add_decisions`の`ask`で残した判断）・`recommended`・`chosen`・`decided_by`と、`choices`があり推奨と選ばれた答えの両方があるときだけ真偽の入る`overrode_recommendation`（推奨を覆したか。片方でも無いか、`choices`の無い問いならnull。選択肢の無い問いの推奨・答えは自由文で、言い回しの違いを覆したと数えないため）を持つ。`get_asks`の応答では、値がnullの項目（未回答の`answer_body`、`promoted_decision_id_raw`、`recommended`等）はキーごと省く。`choices`と`overrode_recommendation`だけはnullでも付く。`include_stats`の集計には`by_origin`が付き、`by_status`と直近30日の件数には両方のoriginが入る。
 
 **goalの人の条件への結びつけ**: 人を待つ状態の正本はgoalの人の条件（`actor='human'`）なので、askはそのどれかの束縛先になる。askの行を書いたのと同じトランザクションで次を行い、結んだ条件を`goal_conditions`（各`{condition_id_raw, goal_handle, created}`）として返す。
 - `condition_ids`を渡したとき: それらの条件をこのaskに束縛する（`bound={type:'ask', id}`）。条件はopen・`actor='human'`・未判定のgoalのもので、まだ何にも束縛されていない（かこのaskに束縛済みの）ものに限り、外れるとVALIDATION_ERRORでask自体も作られない。足す条件は無い
@@ -304,6 +304,14 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
 
+### 4.2b 読み出し応答で省くキー
+読み手が値を使わないキーは応答に含めない。
+- `search`: 各結果の`score`は小数3桁に丸める。`score`と同値の`final_score`は返さない（サービス層の結果には残り、telemetryと聞き返し検出が読む）。`snippet`はtitleと重なる頭を除いた本文の先頭200字で、titleの無いdecisionでは空になる（titleが本文そのもののため）
+- `get_timeline`: `replaces`/`replaced_by`（各`{type, id_raw}`）は置き換えの関係があるdecisionにだけ付く
+- `get_asks`: 値がnullの項目はキーごと省く（2.35節）
+- 引用の関係（`citations_out`/`citations_in`）: 「flavor共通引数」節
+- `get_by_ids`/`get_material`のmaterialには、本文の書き方の案内（`hint`）を付けない（書き方は`add_material`/`update_material`の引数説明にある）
+
 ### 4.3 上限値
 - 一括追加系（`add_logs` / `add_decisions`）: 最大10件
 - `get_by_ids`: 最大20件
@@ -313,6 +321,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `get_map`: max_depth上限10。取り消し済みのdecision/log/materialは返さず、経由にも使わず、topicの`materials_count`にも数えない
 - `get_timeline`: カーソルの`before`は'T'区切りやタイムゾーン付きのISO 8601も受け、UTCに直して比べる
 - `get_signals`: limit最大100
+- 読み取り系（`get_topics` / `get_logs` / `get_decisions` / `get_activities` / `pull_precedents`）の応答に添える`tag_notes`: 合計6,000字（`CALM_CHECKIN_TAG_NOTES_CAP_CHARS`、check_inの`env.tag_notes`と同じ天井）。超えると大きいnotesから順に、天井超過を示す1行ポインタへ縮める。読み取り系は配信済みの印を読み書きしないので、畳んだタグの扱いはcheck_inと違い印に影響しない
 
 ---
 
@@ -341,6 +350,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 | `raw` | 無加工（テンプレのまま） | 無加工 | 生データが必要な特殊用途（再エクスポート等） |
 | `internal`（既定） | `<title> (X#NNN)` 形式。IDを保持 | `[deleted X#NNN]` / `[retracted X#NNN]` | エージェントが結果を保持し、以降のtool呼び出しにIDで追跡させたい場合 |
 | `readable` | `<title>` 形式。IDなし | `[deleted item]` / `[retracted item]` | 人間への最終出力（CALM内部識別子を露出させたくない場合） |
+
+これらのツールが返すエンティティには、引用の関係があるときだけ`citations_out`（本文が引用している記録）と`citations_in`（この記録を引用している記録）が付く。どちらも無いエンティティには両方のキーが無い。
 
 選定基準: ユーザーに提示する最終出力なら`readable`、エージェントが内部処理を続けるなら`internal`、生データのままの特殊用途のみ`raw`。コードブロック内やエスケープ済み（`\{{cite:...}}`）のテンプレートはどのflavorでも展開されない。コードブロックは、開いた柵と同じ文字（```` ``` ```` か `~~~`）で同じ長さ以上の柵の行でだけ閉じる。
 

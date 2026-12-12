@@ -96,7 +96,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_CHECKIN_BUDGET_CHARS", "10000", "check_in応答全体の予算（文字数）", "internal"),
     EnvVar("CALM_CHECKIN_PINNED_MAX_ITEMS", "10", "check_inのpinnedで本文ごと出す件数の上限（decision・log・material合計）。pinnedは全体予算に数えない", "internal"),
     EnvVar("CALM_CHECKIN_CONTROL_CAP_CHARS", "3000", "check_inの制御信号枠の天井（文字数）", "internal"),
-    EnvVar("CALM_CHECKIN_TAG_NOTES_CAP_CHARS", "6000", "check_inのtag notes枠の天井（文字数）", "internal"),
+    EnvVar("CALM_CHECKIN_TAG_NOTES_CAP_CHARS", "6000", "check_inと読み取り系ツールのtag notes枠の天井（文字数）", "internal"),
     EnvVar("CALM_CHECKIN_HARD_MAX_CHARS", "32000", "check_in応答の実用上限（文字数）", "internal"),
     # --- internal: embedding・launcher・セッション・配備 ---
     EnvVar("CALM_INSTALLED_PLUGINS_PATH", None, "installed_plugins.jsonのパス（未設定なら~/.claude/plugins/installed_plugins.json）", "internal"),

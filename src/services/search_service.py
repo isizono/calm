@@ -55,6 +55,7 @@ SNIPPET_SOURCE = {
     'decision': ('decisions', 'decision'),
     'activity': ('activities', 'description'),
     'log': ('discussion_logs', 'content'),
+    'material': ('materials', 'content'),
 }
 
 SNIPPET_MAX_LEN = 200
@@ -269,11 +270,29 @@ def _expand_query_with_tags(keywords: list[str]) -> list[str]:
     return expanded
 
 
+# decision本文の先頭からtitleを除いたあと、続きの頭に残る区切りとして読み飛ばす文字
+_TITLE_SEPARATOR_CHARS = " \t\r\n　。、．，.,:：;；-‐—―・"
+
+
+def _strip_repeated_title(body: str, title: str) -> str:
+    """decision本文がtitleと同じかtitleで始まるとき、繰り返し分を除いた残りを返す。
+
+    titleを省いたdecisionはtitleが本文そのもの（COALESCE(title, decision)）になり、
+    titleと同じ文で本文を書き出すdecisionも多いため、snippetが同じ文を二度運ばないようにする。
+    titleが本文の先頭と一致しなければ本文をそのまま返す。
+    """
+    if not title or not body.startswith(title):
+        return body
+    return body[len(title):].lstrip(_TITLE_SEPARATOR_CHARS)
+
+
 def _attach_snippets(results: list[dict]) -> None:
     """検索結果にsnippetを付与する（in-place）。
 
     typeごとにバッチクエリでsnippetソースを取得し、先頭SNIPPET_MAX_LEN文字を
-    snippetフィールドとして付与する。
+    snippetフィールドとして付与する。titleは結果に別に付くので、snippetには繰り返さない
+    （decisionは本文の頭がtitleと同じならその分を除く。titleの無いdecisionはtitleが
+    本文そのものなのでsnippetは空になる）。
     logのtitleが空の場合はcontentの先頭50文字をフォールバック表示する。
     """
     # typeごとにグループ化
@@ -282,25 +301,6 @@ def _attach_snippets(results: list[dict]) -> None:
         by_type.setdefault(item["type"], []).append(item)
 
     for type_name, items in by_type.items():
-        if type_name == "material":
-            # material: title優先snippet ("title: content[:残り]" 形式)
-            ids = [item["id"] for item in items]
-            placeholders = ",".join("?" * len(ids))
-            rows = execute_query(
-                f"SELECT id, title, content FROM materials WHERE id IN ({placeholders})",
-                tuple(ids),
-            )
-            snippet_map: dict[int, str] = {}
-            for r in rows:
-                title = r["title"] or ""
-                content = r["content"] or ""
-                prefix = f"{title}: "
-                remaining = max(0, SNIPPET_MAX_LEN - len(prefix))
-                snippet_map[r["id"]] = prefix + content[:remaining]
-            for item in items:
-                item["snippet"] = snippet_map.get(item["id"], "")
-            continue
-
         if type_name not in SNIPPET_SOURCE:
             for item in items:
                 item["snippet"] = ""
@@ -312,7 +312,14 @@ def _attach_snippets(results: list[dict]) -> None:
             f"SELECT id, {column} FROM {table} WHERE id IN ({placeholders})",
             tuple(ids),
         )
-        snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
+        if type_name == "decision":
+            title_map = {item["id"]: item.get("title") or "" for item in items}
+            snippet_map = {
+                r["id"]: _strip_repeated_title(r[column] or "", title_map.get(r["id"], ""))[:SNIPPET_MAX_LEN]
+                for r in rows
+            }
+        else:
+            snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
         for item in items:
             item["snippet"] = snippet_map.get(item["id"], "")
 
@@ -2142,8 +2149,9 @@ def search(
           - rrf_normalized: 3寄与の合計を理論最大値で割った正規化済み値（0〜1、recency適用前）
           - recency_factor: created_atに基づく指数減衰係数（0〜1）
           - archived_factor: 全タグがarchivedのアイテムに適用した降格係数（それ以外は1.0）
-        既存 score フィールドは final_score と同値で互換のため残置されている。
-        snippetは各typeの対応するソースカラムの先頭200文字（materialはtitle優先表示）。
+        既存 score フィールドは final_score と同値で互換のため残置されている（MCPのsearchツールは
+        final_scoreを落とし、scoreを小数3桁に丸めて返す）。
+        snippetは各typeの対応するソースカラムの先頭200文字（titleと重なる頭は除く）。
         tagsはエンティティに紐づくタグ文字列のリスト。
         archived（bool）とarchived_tags（配列）は全アイテムに常に付く。全タグがarchivedの
         アイテムのみarchived: True・archived_tagsにそのタグ一覧が入り、final_scoreが
@@ -2550,13 +2558,9 @@ def _record_injection_telemetry_async(
     return [thread]
 
 
-# 記録=クエリ添付のmanifest用スニペットソース対応表。SNIPPET_SOURCEと違いmaterialも
-# 同型の (table, column) で扱う（"title: content"のprefix結合はしない。manifestは
-# title/snippetを別フィールドで持つため、prefix結合は文字予算の無駄な重複になる）。
-_RELATED_RECORDS_SNIPPET_SOURCE: dict[str, tuple[str, str]] = {
-    **SNIPPET_SOURCE,
-    "material": ("materials", "content"),
-}
+# 記録=クエリ添付のmanifest用スニペットソース対応表。materialも他の型と同じく本文列だけを
+# 引く（manifestはtitle/snippetを別フィールドで持つため、titleを前置すると文字予算の重複になる）。
+_RELATED_RECORDS_SNIPPET_SOURCE: dict[str, tuple[str, str]] = dict(SNIPPET_SOURCE)
 
 
 def _fetch_related_records_snippets(keys: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
@@ -2835,7 +2839,6 @@ def _format_row(
             "source": data["source"],
             "tags": tags,
             "created_at": data["created_at"],
-            "hint": "contentの先頭1-2文は内容の説明・要約にしてください（check-in時にsnippetとして表示されます）",
         }
         if data.get("retracted_at"):
             result["retracted_at"] = data["retracted_at"]

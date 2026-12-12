@@ -120,7 +120,7 @@ _FLOW_GUIDE_COMPACT = (
     "logsにあることが多い）。キーワード探索はsearch、結果の本文取得はget_by_ids"
     "（search結果のチェリーピック・参照先の一括取得・IDで聞かれたときに使う）。"
     "長期的に参照し続けるエンティティ（ユビキタス言語のmaterial、方針を決める"
-    "decision等）はupdate_pinでピン留めする。関連構造の俯瞰はget_map、時系列の"
+    "decision等）はadd_pinでピン留めする。関連構造の俯瞰はget_map、時系列の"
     "変遷はget_timelineで追える。supersedes・depends_onリレーション"
     "（add_relationで設定）は差し替えやブロッカーの管理に使う。"
 )

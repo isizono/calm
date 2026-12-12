@@ -23,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import config_registry
+from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
@@ -72,6 +73,7 @@ from src.services.checkin_tier_service import (
 from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
+    fold_read_tag_notes,
     get_archived_tags_for_strings,
     require_domain_tag,
 )
@@ -160,6 +162,10 @@ def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = T
     with contextlib.closing(get_connection()) as conn:
         notes = collect_tag_notes_for_injection(conn, tag_strings, session_id=session_id, mark=mark)
     if notes:
+        if not mark:
+            # 読み取り経路は各ツールの字数予算の後に足すため、check_inのtag_notesと
+            # 同じ天井で畳んで応答が際限なく膨らまないようにする
+            fold_read_tag_notes(notes, CHECKIN_TAG_NOTES_CAP_CHARS)
         result["tag_notes"] = notes
     return result
 
@@ -655,7 +661,26 @@ def pull_precedents(
         if all_tags:
             _maybe_inject_tag_notes(result, sorted(all_tags), mark=False)
         _attach_archived_tags_per_item(full_decisions, sorted(all_tags))
+        _remeasure_precedent_response(result)
     return result
+
+
+def _remeasure_precedent_response(result: dict) -> None:
+    """pull_precedentsのbudget.response_chars.measuredを、ツールが返す応答全体の字数に直す（in-place）。
+
+    サービス層の実測はflavor展開・tag_notes・archived_tagsを足す前の値のため、
+    そのままでは応答全体の字数より小さくなる。measured自身の桁数で字数が
+    変わりうるので、書き込んだ値で測り直して収束させる。
+    """
+    budget = result.get("budget")
+    response_chars = budget.get("response_chars") if isinstance(budget, dict) else None
+    if not isinstance(response_chars, dict):
+        return
+    for _ in range(3):
+        measured = response_budget.measure_chars(result)
+        if response_chars.get("measured") == measured:
+            return
+        response_chars["measured"] = measured
 
 
 def _apply_flavor_to_pull_precedents_result(result: dict, flavor: citation_renderer.Flavor) -> None:
@@ -734,6 +759,7 @@ def search(
         domain, date_after, date_before, caller_session_id=get_caller_session_id(),
     )
     if "error" not in result:
+        _compact_search_scores(result.get("results", []))
         _apply_flavor_to_snippets(result.get("results", []), flavor)
     if "error" not in result and tags:
         _maybe_inject_tag_notes(result, tags)
@@ -743,6 +769,19 @@ def search(
         all_tags = _collect_result_tags(result.get("results", []))
         _attach_archived_tags_summary(result, all_tags)
     return result
+
+
+def _compact_search_scores(results: list[dict]) -> None:
+    """search応答の各結果からscoreと同値のfinal_scoreを落とし、scoreを小数3桁に丸める（in-place）。
+
+    final_scoreはサービス層の並べ替え・telemetry・聞き返し検出が読むため、
+    サービスの結果には残し、ツールの応答でだけ落とす。
+    """
+    for item in results:
+        item.pop("final_score", None)
+        score = item.get("score")
+        if isinstance(score, float):
+            item["score"] = round(score, 3)
 
 
 @mcp.tool()
@@ -1104,6 +1143,9 @@ def get_activities(
         # archived_tags/tag_notesはその後に残ったactivitiesだけから集める
         # （トリムで消えたアクティビティのタグを残さないため）
         result = response_budget.apply_budget(result, ACTIVITIES_BUDGET_POLICY)
+        if not any("later_records" in a for a in result.get("activities", [])):
+            # later_recordsを持つ活動が予算で切られたら、読み方の説明だけが残らないようにする
+            result.pop("later_records_hint", None)
         all_tags = _collect_result_tags(result.get("activities", []))
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
@@ -2202,6 +2244,11 @@ def get_timeline(
         entity_types=entity_types, before=before,
         limit=limit, order=order,
     )
+    if "error" not in result:
+        for item in result.get("items", []) or []:
+            for key in ("replaces", "replaced_by"):
+                if item.get(key) is None:
+                    item.pop(key, None)
     if "error" not in result and flavor != "raw":
         with contextlib.closing(get_connection()) as conn:
             for item in result.get("items", []) or []:
@@ -2532,7 +2579,7 @@ def get_asks(
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
     同じ回答が次のSessionStart/UserPromptSubmitでもう一度表示されることがある。
     """
-    return ask_service.get_asks(
+    result = ask_service.get_asks(
         status=status,
         blocking_activity_id=blocking_activity_id,
         triage_pending_only=triage_pending_only,
@@ -2544,6 +2591,25 @@ def get_asks(
         include_stats=include_stats,
         order=order,
     )
+    if "error" not in result:
+        for ask in result.get("asks", []):
+            _drop_null_ask_fields(ask)
+    return result
+
+
+# get_asksの応答でnullでも残すキー。choicesとoverrode_recommendationは
+# nullであること自体（選択肢の無い問い・比べられない問い）を返り値として約束している
+_ASK_NULL_KEPT_KEYS = frozenset({"choices", "overrode_recommendation"})
+
+
+def _drop_null_ask_fields(ask: dict) -> None:
+    """get_asksの1件から値がnullのキーを落とす（in-place）。
+
+    openのaskでは回答・振り分け・取り下げの列がすべてnullで、1件の半分近くを占める。
+    hookとaskボードはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
+    """
+    for key in [k for k, v in ask.items() if v is None and k not in _ASK_NULL_KEPT_KEYS]:
+        del ask[key]
 
 
 # resolve_askのactionごとに受け付ける引数（ask_id/action以外）。和集合はresolve_askの
