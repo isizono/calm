@@ -17,6 +17,9 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
       - activity_idから1段の関連にあるtopic
       - それらのtopicに関連する、素タグ `board`（namespace=''）の付いたtopic
 
+    `board` を別のタグのエイリアスにした場合は、付け替わった先（canonical）のタグを
+    boardとして扱う（エイリアス化でtopic_tagsがcanonical側へ移るため）。
+
     2段目をboardタグで絞るのは、topic同士の関連をタグ無しでたどると、関係の薄い
     topicの記録まで毎回のスコープに混ざるため。
 
@@ -36,7 +39,8 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
         FROM relations_view rv
         JOIN direct d ON rv.source_type = 'topic' AND rv.source_id = d.topic_id
         JOIN topic_tags tt ON tt.topic_id = rv.target_id
-        JOIN tags t ON t.id = tt.tag_id AND t.namespace = '' AND t.name = 'board'
+            AND tt.tag_id = (SELECT COALESCE(b.canonical_id, b.id) FROM tags b
+                             WHERE b.namespace = '' AND b.name = 'board')
         WHERE rv.target_type = 'topic'
         """,
         (activity_id,),
