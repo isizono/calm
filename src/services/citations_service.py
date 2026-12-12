@@ -155,7 +155,8 @@ def _resolve_targets(
     題が空の decision / log は本文の先頭 (TITLE_FALLBACK) を題の代わりにする。本文は
     変換済みで `{{cite:...}}` を含みうるので、含まれる引用は引かれた側の題に置き換えて
     から切る（テンプレをそのまま運ぶと、表示で入れ子が展開されず内部IDが出る）。
-    置き換えは1段だけで、その先の引用は外す。
+    置き換えは1段だけで、その先の引用は外す。題そのものに引用がある記録（変換済みの
+    資材の題、本文から作ったlogの自動の題）も同じく、引かれた側の題に置き換える。
 
     Returns:
         {(type, id): {"title": str|None, "deleted": bool, "retracted": bool}}
@@ -167,6 +168,7 @@ def _resolve_targets(
         by_type.setdefault(t, set()).add(i)
     out: dict[tuple[str, int], dict] = {}
     fallback_bodies: dict[tuple[str, int], str] = {}
+    cited_titles: dict[tuple[str, int], str] = {}
     for t, ids in by_type.items():
         table = TYPE_TO_TABLE[t]
         fallback = TITLE_FALLBACK.get(t)
@@ -191,16 +193,18 @@ def _resolve_targets(
             }
             if row["title"] is None and row["fallback_body"] is not None:
                 fallback_bodies[(t, row["id"])] = row["fallback_body"]
+            elif row["title"] and "{{cite:" in row["title"]:
+                cited_titles[(t, row["id"])] = row["title"]
         # 未発見 = 物理削除済
         for missing in ids - found_ids:
             out[(t, missing)] = {"title": None, "deleted": True, "retracted": False}
 
-    if fallback_bodies:
+    if fallback_bodies or cited_titles:
         nested: dict[tuple[str, int], dict] = {}
         if _expand_nested:
             nested_pairs = {
                 (TYPE_CODE_TO_NAME[m.group(1)], int(m.group(2)))
-                for body in fallback_bodies.values()
+                for body in (*fallback_bodies.values(), *cited_titles.values())
                 for m in _CITE_PATTERN.finditer(body)
             }
             nested = _resolve_targets(conn, list(nested_pairs), _expand_nested=False)
@@ -212,6 +216,8 @@ def _resolve_targets(
         for key, body in fallback_bodies.items():
             limit = TITLE_FALLBACK[key[0]][1]
             out[key]["title"] = _CITE_PATTERN.sub(_nested_title, body)[:limit]
+        for key, title in cited_titles.items():
+            out[key]["title"] = _CITE_PATTERN.sub(_nested_title, title)
     return out
 
 

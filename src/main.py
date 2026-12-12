@@ -258,7 +258,10 @@ def _apply_flavor_to_single(
 
 
 def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavor) -> None:
-    """検索結果 snippet 群に raw 境界調整 → flavor 展開を適用 (in-place)。"""
+    """検索結果 snippet 群に raw 境界調整 → flavor 展開を適用 (in-place)。
+
+    題に引用を含む結果（変換済みの資材の題、本文から作ったlogの自動の題）は題も展開する。
+    """
     if not items or flavor == "raw":
         return
     with contextlib.closing(get_connection()) as conn:
@@ -268,6 +271,9 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 item["snippet"] = citation_renderer.apply_flavor_to_snippet(
                     snippet, flavor, conn
                 )
+            title = item.get("title")
+            if isinstance(title, str) and "{{cite:" in title:
+                item["title"] = citation_renderer.expand(title, flavor, conn)
 
 
 class _FullDocstringMCP(FastMCP):

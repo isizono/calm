@@ -370,3 +370,35 @@ class TestReadableTitlesDoNotLeakTemplates:
         add_logs([{"topic_id": topic_id, "content": f"D#{d} の検討メモ\n本文"}])
         out = tool_get_logs("topic", topic_id, flavor="readable")
         assert out["logs"][0]["title"] == "基準 の検討メモ"
+
+    def test_citation_to_auto_titled_log_expands_template_in_title(self, temp_db, topic_id):
+        """自動の題に引用を持つlogを引くと、題の中の引用も引かれた側の題に置き換えて表示する"""
+        from src.main import get_decisions as tool_get_decisions
+
+        d = add_decisions([{"topic_id": topic_id, "decision": "基準の決定", "reason": "r", "title": "基準"}])[
+            "created"
+        ][0]["decision_id"]
+        log_id = add_logs([{"topic_id": topic_id, "content": f"D#{d} の検討メモ\n本文"}])["created"][0]["log_id"]
+        add_decisions([{"topic_id": topic_id, "decision": "outer", "reason": f"L#{log_id} を見た"}])
+
+        readable = tool_get_decisions("topic", topic_id, flavor="readable")
+        outer = [x for x in readable["decisions"] if x["decision"] == "outer"][0]
+        assert outer["reason"] == "基準 の検討メモ を見た"
+
+        internal = tool_get_decisions("topic", topic_id, flavor="internal")
+        outer_internal = [x for x in internal["decisions"] if x["decision"] == "outer"][0]
+        assert outer_internal["reason"] == f"基準 の検討メモ (L#{log_id}) を見た"
+
+    def test_search_result_title_with_template_is_expanded(self, temp_db, topic_id):
+        """searchの結果の題に引用があれば、snippetと同じくflavorで展開する"""
+        from src.main import search as tool_search
+
+        d = add_decisions([{"topic_id": topic_id, "decision": "基準の決定", "reason": "r", "title": "基準"}])[
+            "created"
+        ][0]["decision_id"]
+        add_logs([{"topic_id": topic_id, "content": f"D#{d} の検討メモ\n本文"}])
+
+        readable = tool_search("検討メモ", entity_type="log", flavor="readable")
+        assert [r["title"] for r in readable["results"]] == ["基準 の検討メモ"]
+        raw = tool_search("検討メモ", entity_type="log", flavor="raw")
+        assert [r["title"] for r in raw["results"]] == [f"{{{{cite:D#{d}}}}} の検討メモ"]
