@@ -5,7 +5,8 @@ cursesに依存しない。行は (文字列, 様式) の区切りの並びで�
 リスト・引用・罫線・コードブロック・**強調**・`コード`。
 
 折り返しは表示幅（全角=2）で自前に行う。英数字の語は1行に収まるなら途中で切らない。
-句読点・閉じ括弧が行頭に来るときは、直前の1文字を次の行へ送る（簡易の禁則）。
+句読点・閉じ括弧が行頭に来るときは、直前の1文字（語）を次の行へ送る（簡易の禁則）。
+送ると次の行の幅を超えるときは送らない。タブ・制御文字は端末へ渡さない（コードのタブは空白に開く）。
 箇条書きと番号付きリストの2行目以降は記号の幅だけ字下げする（ぶら下げ）。
 """
 from __future__ import annotations
@@ -54,9 +55,12 @@ def text_width(text: str) -> int:
 
 
 def truncate(text: str, width: int, ellipsis: str = "…") -> str:
-    """表示幅widthに収まるように末尾を切り、切ったときはellipsisを付ける。"""
+    """表示幅widthに収まるように末尾を切り、切ったときはellipsisを付ける。
+
+    端末へそのまま渡せない制御文字は除く（描画はどれもここを通る）。"""
     if width <= 0:
         return ""
+    text = _screen_safe(text)
     if text_width(text) <= width:
         return text
     room = width - text_width(ellipsis)
@@ -88,10 +92,30 @@ def parse_inline(text: str, base: str = NORMAL) -> list[Segment]:
     return [seg for seg in segments if seg[0]]
 
 
+_TAB_SIZE = 4
+# 貼った端末の出力に残る色などの指定（ESC [ … 終端文字）。中身ごと落とす
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _screen_safe(text: str) -> str:
+    """端末へそのまま渡せない文字を除く。
+
+    cursesはタブを次のタブ位置まで進め、そのほかの制御文字を「^[」のような2桁で描くが、
+    表示幅ではどれも0と数えるので、描いた位置と数えた幅がずれる。空白類の制御文字
+    （タブ・改行など）は空白1つに、それ以外は落とす。色などの指定（ESC [ …）は中身ごと落とす。"""
+    if not any(unicodedata.category(ch) == "Cc" for ch in text):
+        return text
+    text = _ANSI_CSI_RE.sub("", text)
+    return "".join(
+        (" " if ch.isspace() else "") if unicodedata.category(ch) == "Cc" else ch for ch in text
+    )
+
+
 def _units(segments: list[Segment]) -> list[list[tuple[str, str]]]:
     """折り返しの単位に分ける。英数字の語は1単位、それ以外は1文字1単位。"""
     units: list[list[tuple[str, str]]] = []
     for text, style in segments:
+        text = _screen_safe(text)
         pos = 0
         for match in _ASCII_WORD_RE.finditer(text):
             for ch in text[pos : match.start()]:
@@ -162,7 +186,12 @@ def wrap_segments(
                 used += cw
             continue
         carry: list[list[tuple[str, str]]] = []
-        if unit[0][0] in _NO_LINE_START and len(current) > 1:
+        if (
+            unit[0][0] in _NO_LINE_START
+            and len(current) > 1
+            and _unit_width(current[-1]) + w <= full_room
+        ):
+            # 送った語と句読点で次の行の幅を超えるなら送らない（句読点が行頭に来るほうを取る）
             carry.append(current.pop())
         if not current and not lines:
             # 1行目に何も置けないまま折り返さない（幅が極端に狭いとき）
@@ -211,7 +240,8 @@ def render_markdown(text: str, width: int) -> list[Line]:
             in_code = not in_code
             continue
         if in_code:
-            out.extend(wrap_segments([(line or " ", CODE)], width, ("  ", NORMAL)))
+            # コードのタブは行頭からの桁で空白に開いて字下げを保つ（ほかの行のタブは折り返しで空白にする）
+            out.extend(wrap_segments([(line.expandtabs(_TAB_SIZE) or " ", CODE)], width, ("  ", NORMAL)))
             continue
         if not line.strip():
             blank()

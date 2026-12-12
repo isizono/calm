@@ -226,3 +226,21 @@ def test_print_list_prints_one_row_per_ask(capsys):
     assert out[1].startswith("#7")
     assert out[1].endswith("【請求書の送付】送ってよいか")
     assert render.text_width(out[1]) <= 60
+
+
+def test_punctuation_carry_never_pushes_a_line_past_the_width():
+    """行頭禁則で直前の語を次の行へ送ると幅を超えるときは、送らずに句読点を行頭に置く。"""
+    lines = [render.plain(x) for x in render.wrap_segments([("(abcdefghi。", render.NORMAL)], 10)]
+    assert lines == ["(abcdefghi", "。"]
+    lines = [render.plain(x) for x in render.wrap_segments([("あいうえお。", render.NORMAL)], 10)]
+    assert lines == ["あいうえ", "お。"]
+
+
+def test_tabs_and_control_characters_do_not_reach_the_screen():
+    """タブは空白に開き、色の指定は中身ごと、そのほかの制御文字は落とす（cursesが動かす桁と数えた幅がずれないように）。"""
+    lines = [render.plain(x) for x in render.render_markdown("```\n\tif x:\n\t\treturn 1\n```", 40)]
+    assert lines == ["      if x:", "          return 1"]
+    lines = [render.plain(x) for x in render.wrap_segments([("a\tb\x1b[31mc\x07d\re", render.NORMAL)], 40)]
+    assert lines == ["a bcd e"]
+    # 1行に切って描く側（一覧の行・見出し）も同じ
+    assert render.truncate("題名\tの\x1bつづき", 40) == "題名 のつづき"
