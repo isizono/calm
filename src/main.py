@@ -2378,9 +2378,7 @@ def update_signal(
         成功時: {"signal": {...}}（更新後の行。idはid_rawとして返り、
             session_id/fingerprintは含まない。refs/promoted_id/context内参照の
             id_raw化も含め、get_signalsと同じ整形）
-        失敗時: {"error": {"code": ..., "message": ...}}。newへ戻す行と同じ内容の
-            new行が別にある（再発で新しく記録された）場合はCONFLICTで、その行の
-            idをmessageに含める（そちらをトリアージする）
+        失敗時: {"error": {"code": ..., "message": ...}}
     """
     return signal_service.update_signal(
         signal_id, status, promoted_type=promoted_type, promoted_id=promoted_id
