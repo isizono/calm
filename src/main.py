@@ -758,7 +758,7 @@ def detect_reask_candidates(
 
     Args:
         transcript_path: transcript JSONLのパス
-        max_candidates: 抽出段階の上限件数。excluded_reason付きの候補は数えない（デフォルト50）
+        max_candidates: 抽出段階の上限件数（デフォルト50）
         search_top_n: search実行対象とする候補の上限件数（excluded_reason付きを除いた先頭N件、デフォルト8）
         search_limit: 候補1件あたりのsearch呼び出しのlimit（デフォルト10）
         score_threshold: candidates[].top_hitsに残す最小final_score（デフォルト0.4）
