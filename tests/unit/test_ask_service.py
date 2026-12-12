@@ -995,6 +995,43 @@ class TestSimilarSuggestions:
         assert any(item["id"] == r1["id"] for item in r2["similar_asks"])
 
 
+    def test_embedding_failure_after_commit_still_returns_the_created_ask(self, temp_db, monkeypatch):
+        """askを確定した後のembedding書き込みが失敗しても、作ったaskのidを成功として返す。
+
+        sqlite-vecが読めずask_vecが無い環境を、表を消して再現する。エラーを返すと呼び出し側は
+        何も作られていないと受け取り、取り下げも辿りもできないaskが残る。
+        """
+        import src.services.embedding_service as emb
+
+        monkeypatch.setattr(emb, "_encode_batch", lambda texts, prefix: [[0.001] * 384 for _ in texts])
+        monkeypatch.setattr(emb, "_server_initialized", True)
+        monkeypatch.setattr(emb, "_backfill_done", True)
+        conn = get_connection()
+        try:
+            conn.execute("DROP TABLE ask_vec")
+            conn.commit()
+        finally:
+            conn.close()
+
+        act = _make_activity()
+        result = ak.add_ask("どっち?", tags=["domain:test"], blocks=[act], notify=False)
+
+        assert "error" not in result, result
+        assert result["similar_precedents"] == []
+        assert result["similar_asks"] == []
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT id, status FROM asks").fetchone()
+            tags = [r["name"] for r in conn.execute(
+                "SELECT t.name FROM ask_tags at JOIN tags t ON t.id = at.tag_id WHERE at.ask_id = ?",
+                (result["id"],),
+            )]
+        finally:
+            conn.close()
+        assert (row["id"], row["status"]) == (result["id"], "open")
+        assert tags == ["test"]
+
+
 @pytest.fixture
 def ask_notify_dir(tmp_path, monkeypatch):
     """CALM_ASK_NOTIFY_DIRをtmp_path配下に切り替える（notify_path書き込みの

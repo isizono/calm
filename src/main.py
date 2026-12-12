@@ -2469,9 +2469,9 @@ def add_ask(
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
         （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embeddingサーバー未起動時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
-        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
+        各最大3件、embeddingサーバー未起動時やembeddingの保存・検索に失敗したときは空）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。ask作成後にタグ解決などが失敗した
+        場合は"id"も含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(
         question,

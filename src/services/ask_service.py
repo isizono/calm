@@ -11,6 +11,7 @@ AIエージェントが人間の判断を待つ問いを1件積み、人間が�
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 
 from src.db import get_connection, row_to_dict
@@ -30,6 +31,8 @@ from src.services.tag_service import (
     resolve_tags,
     validate_and_parse_tags,
 )
+
+logger = logging.getLogger(__name__)
 
 QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
@@ -588,10 +591,13 @@ def add_ask(
             Claude Codeでは通常CALMのhookが検知して呼び出し元セッションを
             起こすため、直接tailする必要はない。
             ファイルはこの時点では存在しない場合がある）
-        失敗時: {"error": {"code": ..., "message": ...}}（ask作成後にタグ解決が
+        失敗時: {"error": {"code": ..., "message": ...}}（ask作成後にタグ解決・紐付けが
             失敗した場合は "id" も含む。ask自体は作成済みでタグは空のまま残る）
+        ask作成後のembedding・近傍検索・答え候補は補助なので、失敗してもログに残して成功として
+        返す（similar_precedents/similar_asksは空、答え候補は付かない）。
     """
     conn = get_connection()
+    created_id: int | None = None
     try:
         result = add_ask_with_conn(
             conn,
@@ -612,6 +618,7 @@ def add_ask(
         conn.commit()
 
         ask_id = result["id"]
+        created_id = ask_id
         if not result["goal_unlinked"]:
             result.pop("goal_unlinked")
         else:
@@ -630,22 +637,35 @@ def add_ask(
             link_tags(conn, "ask_tags", "ask_id", ask_id, tag_ids)
             conn.commit()
 
+        # ここから先は補助。askはもう確定しているので、失敗しても成功として返す
+        # （エラーを返すと、呼び出し側は作られたaskを知らないまま作り直す）
         similar_precedents: list = []
         similar_asks: list = []
-        embedding = encode_document(question.strip())
-        if embedding is not None:
-            insert_ask_embedding_with_conn(conn, ask_id, embedding)
-            conn.commit()
-            similar_precedents = search_service.find_similar_decisions(embedding=embedding, limit=3)
-            similar_asks = search_service.find_similar_asks(embedding=embedding, exclude_id=ask_id, limit=3)
+        try:
+            embedding = encode_document(question.strip())
+            if embedding is not None:
+                insert_ask_embedding_with_conn(conn, ask_id, embedding)
+                conn.commit()
+                similar_precedents = search_service.find_similar_decisions(embedding=embedding, limit=3)
+                similar_asks = search_service.find_similar_asks(embedding=embedding, exclude_id=ask_id, limit=3)
+        except Exception:
+            conn.rollback()
+            similar_precedents, similar_asks = [], []
+            logger.warning("add_ask: embedding/similar search failed for ask %s", ask_id, exc_info=True)
 
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
-        _attach_answer_candidates(conn, result, question)
+        try:
+            _attach_answer_candidates(conn, result, question)
+        except Exception:
+            logger.warning("add_ask: answer candidates failed for ask %s", ask_id, exc_info=True)
         return result
     except Exception as e:
         conn.rollback()
-        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+        error: dict = {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+        if created_id is not None:
+            error["id"] = created_id
+        return error
     finally:
         conn.close()
 
