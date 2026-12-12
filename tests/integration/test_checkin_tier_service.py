@@ -189,6 +189,22 @@ class TestCheckInFlowGuide:
         assert "flow_guide" in result["env"]
         assert "get_decisions" in result["env"]["flow_guide"]
 
+    def test_flow_guide_names_only_registered_tools(self, activity_id):
+        """flow_guideが案内するツール名（snake_caseの語。リレーション種別は除く）は、
+        すべてMCPに登録されたツールである（存在しないツール名へ誘導しない）。"""
+        import asyncio
+        import re
+
+        from src.main import mcp
+        from src.services.relation_service import VALID_RELATION_TYPES
+
+        guide = collect_and_assemble(activity_id, session_id="sess-1")["env"]["flow_guide"]
+        tool_names = {t.name for t in asyncio.run(mcp.list_tools())}
+        named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", guide)) - VALID_RELATION_TYPES
+
+        assert named
+        assert named - tool_names == set()
+
     def test_flow_guide_absent_on_second_call_same_session(self, activity_id):
         """同一セッションの2回目以降のcheck_inではenv.flow_guideが含まれない"""
         collect_and_assemble(activity_id, session_id="sess-1")
