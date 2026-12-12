@@ -472,6 +472,21 @@ class TestGetAsks:
         assert [a["id_raw"] for a in result["asks"]] == [ask_id]
         assert result["total_count"] == 1
 
+    def test_tags_filter_alias_and_canonical_together(self, temp_db):
+        """別名と正規名を両方渡しても、同じタグとして絞り込む（0件にならない）"""
+        from src.services.tag_service import update_tag
+
+        act = _make_activity()
+        ak.add_ask("q1", tags=["domain:test", "urgent"], blocks=[act])
+        ak.add_ask("q2", tags=["domain:test"], blocks=[act])
+        ak.add_ask("q3", tags=["domain:test", "hurry"], blocks=[act])
+        assert "error" not in update_tag("hurry", canonical="urgent")
+
+        result = ak.get_asks(status=None, tags=["hurry", "urgent"])
+
+        assert result["total_count"] == 2
+        assert sorted(a["question"] for a in result["asks"]) == ["q1", "q3"]
+
     def test_tags_filter_no_match_returns_empty(self, temp_db):
         act = _make_activity()
         ak.add_ask("q1", tags=["domain:test"], blocks=[act])

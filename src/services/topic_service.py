@@ -329,6 +329,9 @@ def get_topics(
                 tag_ids = resolve_tag_ids(conn, parsed_tags)
                 if not tag_ids or len(tag_ids) < len(parsed_tags):
                     return {"topics": [], "total_count": 0}
+                # 別名と正規名を両方渡すと同じ正規IDが2回返る。重複を残すと
+                # HAVING COUNT(DISTINCT tag_id) が件数に届かず0件になる
+                tag_ids = list(dict.fromkeys(tag_ids))
                 placeholders = ",".join("?" * len(tag_ids))
 
                 topic_ids_rows = conn.execute(
