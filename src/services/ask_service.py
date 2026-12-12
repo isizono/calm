@@ -1206,7 +1206,7 @@ def settle_by_record_with_conn(
 
     auto_reason = f"答えは{label}「{title}」に記録済み（{RESOLVES_CLOSED_MARK}）"
     if record_type == "decision":
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE asks
             SET status = 'promoted', triage = 'promote', triaged_at = CURRENT_TIMESTAMP,
@@ -1216,7 +1216,7 @@ def settle_by_record_with_conn(
             (session_id, record_id, auto_reason, ask_id),
         )
     else:
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE asks
             SET status = 'dismissed', triage = 'dismiss', triaged_at = CURRENT_TIMESTAMP,
@@ -1225,6 +1225,9 @@ def settle_by_record_with_conn(
             """,
             (session_id, auto_reason, ask_id),
         )
+    if cursor.rowcount == 0:
+        # 読んでから書くまでに別セッションが振り分けた
+        return _validation_error(f"ask id={ask_id} is no longer awaiting triage")
     close_ask_conditions_with_conn(
         conn, ask_id, state="satisfied",
         note=_close_note(SETTLED_BY_RESOLVES_NOTE, f"{label}「{title}」"),
@@ -1340,13 +1343,17 @@ def settle_with_decision(
         return _validation_error(f"decided_by must be one of {list(VALID_DECIDED_BY)}")
     conn = get_connection()
     try:
+        # 状態を確かめてから書くまでを、別セッションの振り分けと直列化する
+        conn.execute("BEGIN IMMEDIATE")
         if conn.execute(
             "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NULL", (decision_id,)
         ).fetchone() is None:
+            conn.rollback()
             return _validation_error(f"decision {decision_id} not found (or retracted)")
         try:
             check_settleable_by_decision_with_conn(conn, ask_id)
         except ValueError as e:
+            conn.rollback()
             return _validation_error(str(e))
         settled = settle_by_record_with_conn(
             conn, ask_id, "decision", decision_id, session_id=session_id,
