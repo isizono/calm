@@ -1412,6 +1412,35 @@ class TestGetMapDecisionLogFilter:
         assert "decision" not in types_in_result
 
 
+class TestGetMapRetractedExcluded:
+    """get_mapは取り消し済みの記録をノードにも経由にも使わず、materials_countにも数えない"""
+
+    def test_retracted_material_not_returned_or_counted(self, entities_with_decision_log):
+        e = entities_with_decision_log
+        add_relation("material", e["m1"], [{"type": "topic", "ids": [e["t1"]]}])
+        add_relation("material", e["m2"], [{"type": "topic", "ids": [e["t1"]]}])
+        retract("material", [e["m1"]])
+
+        result = get_map("topic", e["t1"], min_depth=0, max_depth=1)
+
+        ids_in_result = {(ent["type"], ent["id_raw"]) for ent in result["entities"]}
+        assert ("material", e["m1"]) not in ids_in_result
+        assert ("material", e["m2"]) in ids_in_result
+        t1_entity = [ent for ent in result["entities"] if ent["id_raw"] == e["t1"]][0]
+        assert t1_entity["materials_count"] == 1
+
+    def test_retracted_decision_not_used_as_bridge(self, entities_with_decision_log):
+        e = entities_with_decision_log
+        add_relation("topic", e["t1"], [{"type": "decision", "ids": [e["d1"]]}])
+        add_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t2"]]}])
+        retract("decision", [e["d1"]])
+
+        result = get_map("topic", e["t1"], min_depth=0, max_depth=2)
+
+        ids_in_result = {(ent["type"], ent["id_raw"]) for ent in result["entities"]}
+        assert ("topic", e["t2"]) not in ids_in_result
+
+
 class TestSupersedesPinTransfer:
     """supersedesリレーション追加時のpin自動引き継ぎテスト"""
 

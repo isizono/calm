@@ -103,7 +103,7 @@ def count_decisions_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) ->
 
 
 def count_materials_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) -> dict[int, int]:
-    """トピックごとに直接紐づくmaterials件数を取得する。
+    """トピックごとに直接紐づくmaterials件数を取得する（取り消し済みは数えない）。
 
     material→topic の親帰属は relations.relation_type='belongs_to' で表現される
     (正規化制約により source=material, target=topic で格納)。
@@ -119,13 +119,14 @@ def count_materials_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) ->
     placeholders = ",".join("?" * len(topic_ids))
     rows = conn.execute(
         f"""
-        SELECT target_id AS topic_id, COUNT(*) AS cnt
-        FROM relations
-        WHERE source_type = 'material'
-          AND target_type = 'topic'
-          AND relation_type = 'belongs_to'
-          AND target_id IN ({placeholders})
-        GROUP BY target_id
+        SELECT r.target_id AS topic_id, COUNT(*) AS cnt
+        FROM relations r
+        JOIN materials m ON m.id = r.source_id AND m.retracted_at IS NULL
+        WHERE r.source_type = 'material'
+          AND r.target_type = 'topic'
+          AND r.relation_type = 'belongs_to'
+          AND r.target_id IN ({placeholders})
+        GROUP BY r.target_id
         """,
         tuple(topic_ids),
     ).fetchall()

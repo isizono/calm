@@ -786,6 +786,7 @@ def _traverse_relations_with_conn(
     max_depth: int,
     catalog_types: set[str],
     min_depth: int = 0,
+    exclude_retracted: bool = False,
 ) -> list[dict]:
     """conn共有版: 再帰CTEでrelations_viewと同じ辺を辿り、到達可能な(type, id, depth)を返す。
 
@@ -799,6 +800,8 @@ def _traverse_relations_with_conn(
         max_depth: 最大深度
         catalog_types: 最終的にカタログへ含める entity_type の集合
         min_depth: 最小深度（デフォルト0）
+        exclude_retracted: Trueなら取り消し済みのdecision/log/materialへは進まない
+            （カタログにも経由にも使わない）。起点はそのまま扱う
 
     Returns:
         [{"entity_type": str, "entity_id": int, "depth": int}, ...]（(type, id)で重複なし）
@@ -814,6 +817,20 @@ def _traverse_relations_with_conn(
     type_list = sorted(catalog_types)
     type_placeholders = ",".join("?" * len(type_list))
 
+    def _not_retracted(type_expr: str, id_expr: str) -> str:
+        # 次に進む先が取り消し済みのdecision/log/materialなら辺を辿らない
+        if not exclude_retracted:
+            return ""
+        return f"""
+              AND NOT (
+                ({type_expr} = 'decision' AND EXISTS (
+                    SELECT 1 FROM decisions x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'log' AND EXISTS (
+                    SELECT 1 FROM discussion_logs x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'material' AND EXISTS (
+                    SELECT 1 FROM materials x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+              )"""
+
     rows = conn.execute(
         f"""
         WITH RECURSIVE reachable(entity_type, entity_id, depth) AS (
@@ -827,13 +844,13 @@ def _traverse_relations_with_conn(
             FROM reachable re
             JOIN relations r
               ON r.source_type = re.entity_type AND r.source_id = re.entity_id
-            WHERE re.depth < ? AND r.relation_type <> 'about'
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.target_type", "r.target_id")}
             UNION
             SELECT r.source_type, r.source_id, re.depth + 1
             FROM reachable re
             JOIN relations r
               ON r.target_type = re.entity_type AND r.target_id = re.entity_id
-            WHERE re.depth < ? AND r.relation_type <> 'about'
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.source_type", "r.source_id")}
             UNION
             SELECT 'activity', ad.dependency_id, re.depth + 1
             FROM reachable re
@@ -843,7 +860,7 @@ def _traverse_relations_with_conn(
             SELECT 'decision', ds.target_id, re.depth + 1
             FROM reachable re
             JOIN decision_supersedes ds ON ds.source_id = re.entity_id
-            WHERE re.depth < ? AND re.entity_type = 'decision'
+            WHERE re.depth < ? AND re.entity_type = 'decision'{_not_retracted("'decision'", "ds.target_id")}
         )
         SELECT DISTINCT entity_type, entity_id, MIN(depth) AS depth
         FROM reachable
@@ -923,6 +940,7 @@ def _get_map_with_conn(
 
     decision/logは_traverse_relations_with_connの走査（経由ノード）には使われるが、
     catalog_typesを{topic, activity, material}に絞っているため返却カタログには含まれない。
+    取り消し済みのdecision/log/materialは、ノードにも経由にも使わない。
     """
     rows = _traverse_relations_with_conn(
         conn,
@@ -930,6 +948,7 @@ def _get_map_with_conn(
         max_depth,
         catalog_types={"topic", "activity", "material"},
         min_depth=min_depth,
+        exclude_retracted=True,
     )
 
     # エンティティのタイプ別にIDを収集

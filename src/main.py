@@ -1825,6 +1825,7 @@ def get_map(
 
     再帰的にリレーションを辿り、指定深度範囲のエンティティをカタログ形式で返す。
     decision/logノードはグラフ走査の経由ノードとして使用するが、返却カタログにはtopic/activity/materialのみ含める。
+    取り消し済みのdecision/log/materialは返さず、経由にも使わず、topicのmaterials_countにも数えない。
     check-in時の2次カタログと同じロジックを使用。
 
     Args:
