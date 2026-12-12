@@ -141,3 +141,48 @@ def test_a_recover_that_raises_is_reported_as_unreachable():
     url = f"http://127.0.0.1:{_free_port()}"
     with pytest.raises(AskBoardError, match="届かない"):
         AskClient(url, recover=broken_recover).list_asks("open")
+
+
+def _serve_raw_once(payload: bytes) -> tuple[str, threading.Thread, list[bytes]]:
+    """1回だけ受けて、決まったバイト列をそのまま返して切る（壊れた応答の代わり）。"""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    received: list[bytes] = []
+
+    def run() -> None:
+        conn, _ = listener.accept()
+        received.append(conn.recv(65536))
+        conn.sendall(payload)
+        conn.close()
+        listener.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return f"http://127.0.0.1:{listener.getsockname()[1]}", thread, received
+
+
+_CUT_SHORT = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"asks\": ["
+_NOT_UTF8 = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n\xff\xfe"
+
+
+@pytest.mark.parametrize("payload, message", [(_CUT_SHORT, "途中で切れた"), (_NOT_UTF8, "JSONでない")], ids=["cut_short", "not_utf8"])
+def test_a_broken_reply_to_a_read_is_a_board_error(payload, message):
+    """本文が途中で切れた（サーバーの再起動等）・UTF-8でない応答は、画面を落とさずエラーとして出す。"""
+    url, thread, _ = _serve_raw_once(payload)
+    try:
+        with pytest.raises(AskBoardError, match=message):
+            AskClient(url, timeout=5).list_asks("open")
+    finally:
+        thread.join(5)
+
+
+@pytest.mark.parametrize("payload", [_CUT_SHORT, _NOT_UTF8], ids=["cut_short", "not_utf8"])
+def test_a_broken_reply_to_a_write_says_it_may_have_gone_through(payload):
+    url, thread, received = _serve_raw_once(payload)
+    try:
+        with pytest.raises(AskBoardError, match="送れたかは分からない"):
+            AskClient(url, timeout=5).answer(5, "はい")
+    finally:
+        thread.join(5)
+    assert received[0].startswith(b"POST /api/asks/5/answer")

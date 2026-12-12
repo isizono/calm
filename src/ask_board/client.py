@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -97,8 +98,20 @@ class AskClient:
                     f"送れたかは分からないので、一覧を読み直して確かめて: {e}"
                 ) from e
             raise _Unreachable(e) from e
-        except json.JSONDecodeError as e:
-            raise AskBoardError(f"サーバーの応答がJSONでない: {e}") from e
+        except http.client.HTTPException as e:
+            # 応答の途中で切れた（サーバーの再起動等）。書き込みはサーバーに届いて処理されたかもしれない
+            raise AskBoardError(
+                f"CALMサーバー（{self.base_url}）の応答が途中で切れた。{self._maybe_sent(method)}"
+                f"{type(e).__name__}"
+            ) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise AskBoardError(f"サーバーの応答がJSONでない。{self._maybe_sent(method)}{e}") from e
+
+    @staticmethod
+    def _maybe_sent(method: str) -> str:
+        if method == "GET":
+            return "読み直して: "
+        return "送れたかは分からないので、一覧を読み直して確かめて: "
 
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
