@@ -3456,6 +3456,27 @@ def _setup_server_logging(db_path: str) -> Path:
     return log_dir
 
 
+# 止めた直後に起動し直したとき、終了処理中の旧サーバーがポートとロックを
+# 手放すのを待つ最大秒数。
+_PREVIOUS_SERVER_EXIT_WAIT_SEC = 10.0
+
+
+def _wait_for_port_free(host: str, port: int, wait_sec: float) -> bool:
+    """ポートにbindできるまで最大wait_sec秒待つ。bindできたらTrue。"""
+    import time
+
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((host, port))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+
 if __name__ == "__main__":
     import argparse
     import signal
@@ -3484,16 +3505,14 @@ if __name__ == "__main__":
         # 起動時の後始末で閉じたりしないため。
         from src.infra.lock_file import acquire, release
 
-        # ポートの空き確認
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind((HTTP_HOST, HTTP_PORT))
-        except OSError as exc:
+        # ポートの空き確認。止めた直後に起動し直したとき、終了処理中の旧サーバーが
+        # まだポートを持っていることがあるため、少しの間空くのを待つ。
+        if not _wait_for_port_free(HTTP_HOST, HTTP_PORT, _PREVIOUS_SERVER_EXIT_WAIT_SEC):
             logger.error(f"Port {HTTP_PORT} is already in use")
-            raise SystemExit(1) from exc
+            raise SystemExit(1)
 
-        # ロックファイル取得
-        if not acquire(HTTP_PORT):
+        # ロックファイル取得（同じく終了処理中の旧サーバーのロックは消えるのを待つ）
+        if not acquire(HTTP_PORT, wait_sec=_PREVIOUS_SERVER_EXIT_WAIT_SEC):
             logger.error("Failed to acquire lock file. Another server may be running.")
             raise SystemExit(1)
 
