@@ -152,8 +152,9 @@ class TestCheckIn:
             assert "created_at" in m
             assert "content" not in m
             assert m["source"] == "テスト用データ"
-        assert materials[0]["snippet"] == "# 設計\n詳細内容"
-        assert materials[1]["snippet"] == "# 調査\n結果内容"
+        # 新しい順（後から作った資材が先頭）
+        assert materials[0]["snippet"] == "# 調査\n結果内容"
+        assert materials[1]["snippet"] == "# 設計\n詳細内容"
 
     def test_check_in_materials_snippet_truncated(self, activity_id):
         """materialsのsnippetが200文字に切り詰められる"""
@@ -572,6 +573,65 @@ class TestCheckInCoverage:
         assert len(result["anchor"]["pinned"]["decisions"]) == 1
         # coverageは関連topic配下のdecisionのみ: 通常1件/全体1件。pin注入分は加算されない
         assert result["env"]["coverage"]["decisions"] == "1/1"
+
+
+class TestCheckInCapsKeepNewest:
+    """context.materials・context.activitiesの件数上限と予算の切り詰めは、どちらも
+    リストの末尾から落とす。新しい順に並べ、古いものから落ちるようにする。"""
+
+    def test_materials_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        ids = [
+            add_material(
+                f"資材{i}", "内容", DEFAULT_TAGS, "src",
+                related=[{"type": "activity", "ids": [activity_id]}],
+            )["material_id"]
+            for i in range(checkin_tier_service.MATERIALS_MAX + 3)
+        ]
+        conn = get_connection()
+        try:
+            for n, mid in enumerate(ids):
+                conn.execute(
+                    "UPDATE materials SET created_at = datetime('2026-01-01', ? || ' hours') WHERE id = ?",
+                    (str(n), mid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [m["id_raw"] for m in result["context"]["materials"]]
+        assert shown == list(reversed(ids))[: checkin_tier_service.MATERIALS_MAX]
+        assert result["env"]["coverage"]["materials"] == (
+            f"{checkin_tier_service.MATERIALS_MAX}/{len(ids)}"
+        )
+
+    def test_related_activities_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        others = [
+            add_activity(title=f"関連{i}", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+            for i in range(checkin_tier_service.RELATED_ACTIVITIES_MAX + 3)
+        ]
+        add_relation("activity", activity_id, [{"type": "activity", "ids": others}])
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [a["id_raw"] for a in result["context"]["activities"]]
+        assert shown == list(reversed(others))[: checkin_tier_service.RELATED_ACTIVITIES_MAX]
+
+    def test_materials_coverage_excludes_retracted(self, activity_id):
+        """取り下げた資材はcontext.materialsにもcoverageの分母にも数えない。"""
+        keep = add_material(
+            "残す", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        gone = add_material(
+            "取り下げる", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        retract("material", [gone])
+
+        result = collect_and_assemble(activity_id)
+
+        assert [m["id_raw"] for m in result["context"]["materials"]] == [keep]
+        assert result["env"]["coverage"]["materials"] == "1/1"
 
 
 class TestCheckInLogsCatalog:

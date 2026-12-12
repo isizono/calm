@@ -68,7 +68,7 @@ from src.services.tag_service import (
 
 logger = logging.getLogger(__name__)
 
-# 件数の上限（末尾＝新しい順リストの後方を切り捨てる）。
+# 件数の上限。どれも新しい順に並べたリストの後方（古い側）を切り捨てる。
 RELATED_ACTIVITIES_MAX = 20
 MATERIALS_MAX = 20
 CATALOG_LOGS_MAX = 30
@@ -358,13 +358,16 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         *_get_unpromoted_decision_candidates(conn, activity_id, direct["topic"], DECISION_CANDIDATES_MAX)
     )
 
-    materials_full = get_materials_by_relation_with_conn(conn, activity_id)
+    materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
     recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
     latest_log, logs_catalog_full = _get_logs_catalog_from_topics(conn, direct["topic"])
 
     total_decisions = _count_decisions_from_topics(conn, direct["topic"])
     total_materials_row = conn.execute(
-        "SELECT COUNT(*) FROM relations WHERE source_type = 'activity' AND source_id = ? AND target_type = 'material'",
+        """SELECT COUNT(*) FROM relations r
+           JOIN materials m ON m.id = r.target_id
+           WHERE r.source_type = 'activity' AND r.source_id = ? AND r.target_type = 'material'
+             AND m.retracted_at IS NULL""",
         (activity_id,),
     ).fetchone()
     total_materials = total_materials_row[0] if total_materials_row else 0
@@ -385,7 +388,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "dependencies": dependencies,
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
-        "materials": materials_full[:MATERIALS_MAX],
+        "materials": materials,
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
@@ -394,7 +397,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "catalog_map": catalog_map_full[:CATALOG_MAP_MAX],
         "coverage": {
             "decisions": f"{len(recent_decisions)}/{total_decisions}",
-            "materials": f"{min(len(materials_full), MATERIALS_MAX)}/{total_materials}",
+            "materials": f"{len(materials)}/{total_materials}",
             "logs": f"{1 if latest_log else 0}/{total_logs}",
         },
     }
