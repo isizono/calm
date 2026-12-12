@@ -984,3 +984,78 @@ class TestFindAnswers:
         assert created["answer_candidates"][0]["id_raw"] == r["qwen"]
         assert created["answer_candidates_hint"] == we.ANSWER_HINT
         assert "answer_candidates" not in nothing
+
+
+class TestIndexCounts:
+    """語の出現件数（止め語・ありふれた語・珍しさの判定に使う）を、行を取り出さずに数える。"""
+
+    def test_count_equals_the_number_of_records_hits_returns(self, temp_db):
+        _SleepFailureCase()
+        conn = get_connection()
+        try:
+            items = we.condition_items(conn, [r[0] for r in conn.execute("SELECT id FROM goal_conditions")])
+            concepts = {c for item in items for c in we._concepts(item.text) + we._concepts(item.context)}
+            # 同義語の組（言い方ごとの一致を和集合にする）、記録に出ない語、FTSの演算子に見える語も含める
+            concepts |= {group[0] for group in we._SYNONYMS}
+            concepts |= {"存在しない語", '"quote"', "a*b", "NEAR(x y)", "AND NOT", "OR"}
+
+            counted = {c: we._Index(conn).count(c) for c in concepts}
+            fetched = {c: len(we._Index(conn).hits(c)) for c in concepts}
+        finally:
+            conn.close()
+
+        assert counted == fetched
+        assert counted["存在しない語"] == 0
+        assert counted["Linux"] > 0
+
+
+class TestSharedIndexInOverview:
+    """get_overview の待ちの節は、goalの条件とask（ページとmetaの保証）で1つの語の索引を共有する。"""
+
+    def _waits(self) -> int:
+        """人の条件の待ちと、条件に束縛されていないopenのaskを1件ずつ作る。"""
+        _filler(30)
+        activity = _activity("ベンチマークの作業")
+        goal_service.set_goal(activity, {"new": {"handle": "bench", "statement": "s", "conditions": [
+            {"statement": "ベンチマークのグラフィックを人が見た", "actor": "human"},
+        ]}})
+        _execute("UPDATE goal_conditions SET updated_at = ?", (_ago(days=5),))
+        ask_id = ask_service.add_ask(question="ベンチマークのグラフィックを見てもらえますか",
+                                     blocks=[_activity("待つ作業")], tags=["domain:test"])["id"]
+        _execute("UPDATE asks SET first_seen_at = ? WHERE id = ?", (_ago(days=5), ask_id))
+        return ask_id
+
+    def test_the_word_index_is_built_once_per_overview(self, temp_db, monkeypatch):
+        self._waits()
+        later = _log(_topic("別の話"), "ベンチマークをグラフィックで見た")
+        built = []
+        original_init = we._Index.__init__
+
+        def spy(self, conn):
+            built.append(1)
+            original_init(self, conn)
+
+        monkeypatch.setattr(we._Index, "__init__", spy)
+
+        section = overview_service.get_overview()["awaiting_human"]
+
+        assert [r["id_raw"] for r in section["items"][0]["later_records"]] == [later]
+        (cond,) = section["goal_human_waiting"]["items"]
+        assert [r["id_raw"] for r in cond["later_records"]] == [later]
+        assert len(built) == 1
+
+    def test_records_written_after_an_overview_are_seen_by_the_next_call(self, temp_db):
+        ask_id = self._waits()
+        before = overview_service.get_overview()["awaiting_human"]
+        assert "later_records" not in before["items"][0]
+
+        later = _log(_topic("別の話"), "ベンチマークをグラフィックで見た")
+
+        conn = get_connection()
+        try:
+            found = we.later_records_for_asks(conn, [ask_id])
+        finally:
+            conn.close()
+        assert [r["id_raw"] for r in found[ask_id]] == [later]
+        after = overview_service.get_overview()["awaiting_human"]
+        assert [r["id_raw"] for r in after["items"][0]["later_records"]] == [later]

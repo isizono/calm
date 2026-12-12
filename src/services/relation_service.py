@@ -758,7 +758,7 @@ def _traverse_relations_with_conn(
     catalog_types: set[str],
     min_depth: int = 0,
 ) -> list[dict]:
-    """conn共有版: 再帰CTEでrelations_viewを辿り、到達可能な(type, id, depth)を返す。
+    """conn共有版: 再帰CTEでrelations_viewと同じ辺を辿り、到達可能な(type, id, depth)を返す。
 
     複数rootsを起点にでき（同一エンティティが複数経路で到達する場合はMIN(depth)を採用）、
     catalog_typesで最終的にカタログへ含める型を絞る。decision/logを経由ノードとしてのみ
@@ -789,19 +789,39 @@ def _traverse_relations_with_conn(
         f"""
         WITH RECURSIVE reachable(entity_type, entity_id, depth) AS (
             VALUES {values_clause}
+            -- relations_viewの4本の脚を再帰項として直接書く。ビュー（UNION ALLの複合）に
+            -- 再帰CTEを結合すると、ビュー全体を毎回実体化して自動インデックスを張るため、
+            -- relationsの件数に比例して遅くなる。辿る辺の集合はビューと同じにする
+            -- （ビューの定義を変えたらここも揃える。テストがビューとの一致を見ている）。
             UNION
             SELECT r.target_type, r.target_id, re.depth + 1
             FROM reachable re
-            JOIN relations_view r
+            JOIN relations r
               ON r.source_type = re.entity_type AND r.source_id = re.entity_id
-            WHERE re.depth < ?
+            WHERE re.depth < ? AND r.relation_type <> 'about'
+            UNION
+            SELECT r.source_type, r.source_id, re.depth + 1
+            FROM reachable re
+            JOIN relations r
+              ON r.target_type = re.entity_type AND r.target_id = re.entity_id
+            WHERE re.depth < ? AND r.relation_type <> 'about'
+            UNION
+            SELECT 'activity', ad.dependency_id, re.depth + 1
+            FROM reachable re
+            JOIN activity_dependencies ad ON ad.dependent_id = re.entity_id
+            WHERE re.depth < ? AND re.entity_type = 'activity'
+            UNION
+            SELECT 'decision', ds.target_id, re.depth + 1
+            FROM reachable re
+            JOIN decision_supersedes ds ON ds.source_id = re.entity_id
+            WHERE re.depth < ? AND re.entity_type = 'decision'
         )
         SELECT DISTINCT entity_type, entity_id, MIN(depth) AS depth
         FROM reachable
         WHERE depth >= ? AND entity_type IN ({type_placeholders})
         GROUP BY entity_type, entity_id
         """,
-        (*root_params, max_depth, min_depth, *type_list),
+        (*root_params, max_depth, max_depth, max_depth, max_depth, min_depth, *type_list),
     ).fetchall()
 
     return [

@@ -40,6 +40,8 @@ relationsで2段以内にある記録。待ち始めから6時間以内の記録
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import re
 import sqlite3
@@ -144,6 +146,36 @@ def _fts_phrase(keyword: str) -> str:
     return '"' + keyword.replace('"', '""') + '"'
 
 
+_SHARED_INDEX: contextvars.ContextVar[dict | None] = contextvars.ContextVar("_SHARED_INDEX", default=None)
+
+
+@contextlib.contextmanager
+def shared_index():
+    """この中で作る_Indexを1つにして、語ごとの検索結果を共有する。
+
+    記録を書かない1回のツール呼び出しの中だけで使う（共有した結果は、中で書いた記録を
+    反映しない）。get_overviewはgoalの条件とask（ページとmetaの保証の2回）で別々に
+    find_later_recordsを呼ぶので、共有しないと同じ語のFTS検索を何度も繰り返す。
+    """
+    token = _SHARED_INDEX.set({})
+    try:
+        yield
+    finally:
+        _SHARED_INDEX.reset(token)
+
+
+def _index_for(conn: sqlite3.Connection) -> _Index:
+    """shared_index() の中ならそこで共有する_Indexを、外なら新しい_Indexを返す。"""
+    shared = _SHARED_INDEX.get()
+    if shared is None:
+        return _Index(conn)
+    index = shared.get("index")
+    if index is None:
+        index = shared["index"] = _Index(conn)
+    index.conn = conn  # 呼び出しごとに接続が違う（前の接続は閉じている）ので差し替える
+    return index
+
+
 class _Index:
     """1回の呼び出しの中で、語ごとの検索結果を使い回す。"""
 
@@ -151,6 +183,7 @@ class _Index:
         self.conn = conn
         self.total = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
+        self._counts: dict[str, int] = {}
 
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
@@ -173,14 +206,40 @@ class _Index:
             self._hits[concept] = found
         return self._hits[concept]
 
+    def count(self, concept: str) -> int:
+        """len(hits(concept)) と同じ値を、行を取り出さずに数える。
+
+        止め語・ありふれた語・珍しさの判定は件数しか使わないので、ありふれた語で数千行を
+        取り出さずに済ませる。search_index は (source_type, source_id) が UNIQUE なので、
+        FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
+        （記録の異なり数）と等しい。
+        """
+        if concept in self._hits:
+            return len(self._hits[concept])
+        if concept not in self._counts:
+            forms = _forms(concept)
+            union = " UNION ".join(
+                "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH ?" for _ in forms
+            )
+            try:
+                n = self.conn.execute(
+                    f"SELECT COUNT(*) FROM ({union}) u JOIN search_index si ON si.id = u.rowid",
+                    tuple(_fts_phrase(f) for f in forms),
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                # 1つの言い方だけが構文エラーになる場合の扱いを hits() と揃えるため、そちらに任せる
+                n = len(self.hits(concept))
+            self._counts[concept] = n
+        return self._counts[concept]
+
     def is_stop(self, concept: str) -> bool:
-        return len(self.hits(concept)) > max(self.total * _STOP_RATIO, _STOP_MIN)
+        return self.count(concept) > max(self.total * _STOP_RATIO, _STOP_MIN)
 
     def is_common(self, concept: str) -> bool:
-        return len(self.hits(concept)) > max(self.total * _COMMON_RATIO, _COMMON_MIN)
+        return self.count(concept) > max(self.total * _COMMON_RATIO, _COMMON_MIN)
 
     def idf(self, concept: str) -> float:
-        return math.log((self.total + 1) / (len(self.hits(concept)) + 1))
+        return math.log((self.total + 1) / (self.count(concept) + 1))
 
 
 def _parent_activities(conn: sqlite3.Connection, activity_ids: list[int]) -> set[int]:
@@ -281,7 +340,7 @@ def _plan(index: _Index, item: WaitItem) -> _Plan:
     subject = [c for c in context if c in rare and c not in own]
     concepts = list(dict.fromkeys(own + context))
     # 珍しい語を優先して、引く語の数を抑える。項目の文の語は必ず残す
-    extra = sorted((c for c in concepts if c not in own), key=lambda c: len(index.hits(c)))
+    extra = sorted((c for c in concepts if c not in own), key=lambda c: index.count(c))
     keep = (own + extra)[: max(_MAX_KEYWORDS, len(own))]
     return _Plan(own=own, subject=[c for c in subject if c in keep], rare=rare & set(keep), all_concepts=keep)
 
@@ -314,7 +373,7 @@ def _restates_the_wait(index: _Index, plan: _Plan, matched: list[str], text: str
     割合の分母には、どの記録にも出ない語を入れない（質問の「大丈夫」のような語が分母に入ると、
     待ちを言い直した報告でも8割に届かなくなる）。
     """
-    present = [c for c in plan.own if index.hits(c)]
+    present = [c for c in plan.own if index.count(c)]
     if len(present) < _RESTATE_MIN:
         return False
     own_matched = sum(c in matched for c in present)
@@ -349,7 +408,7 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
     """
     if not items:
         return {}
-    index = _Index(conn)
+    index = _index_for(conn)
     if index.total == 0:
         return {}
 
@@ -623,7 +682,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
         excerpt}]}。見つからなければ records は空。
     """
-    index = _Index(conn)
+    index = _index_for(conn)
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     plan = _plan(index, item)
     result: dict = {"concepts": plan.own, "records": []}
@@ -685,7 +744,7 @@ def past_judgments(conn: sqlite3.Connection, question: str, limit: int = _PAST_J
         {"past_judgments": [...], "past_judgments_summary": {...}, "past_judgments_hint": str}。
         合うaskが無ければ空のdict。
     """
-    index = _Index(conn)
+    index = _index_for(conn)
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     result: dict = {}
     _attach_past_judgments(conn, index, _plan(index, item), question, result, limit)
@@ -880,7 +939,7 @@ def open_asks_answered_by(
     if not candidates:
         return {}
 
-    index = _Index(conn)
+    index = _index_for(conn)
     if index.total == 0:
         return {}
     result: dict[tuple[str, int], list[dict]] = {}

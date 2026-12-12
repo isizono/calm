@@ -6,13 +6,14 @@ import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import sqlite_vec
-from yoyo import default_migration_table, read_migrations
-from yoyo.backends import SQLiteBackend
-from yoyo.connections import parse_uri
+from typing import TYPE_CHECKING, Any
 
 from src.env_compat import env_get
+
+# sqlite_vec（numpyを引く）とyoyoは使う関数の中で読み込む。hookはget_db_pathだけを
+# 使うことが多く、モジュールの先頭で読むと import src.db のたびに約100msかかる。
+if TYPE_CHECKING:
+    from yoyo.backends import SQLiteBackend
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,8 @@ def verify_sqlite_vec() -> None:
             )
             raise SystemExit(1) from exc
 
+        import sqlite_vec
+
         # Step 2: sqlite_vec.load()の成否チェック（パターンB: ネイティブ拡張非互換）
         try:
             sqlite_vec.load(conn)
@@ -113,6 +116,8 @@ def get_connection(load_vec: bool = True) -> sqlite3.Connection:
 
 def load_sqlite_vec(conn: sqlite3.Connection) -> None:
     """sqlite-vec拡張をコネクションにロードする"""
+    import sqlite_vec
+
     conn.enable_load_extension(True)
     try:
         sqlite_vec.load(conn)
@@ -120,20 +125,47 @@ def load_sqlite_vec(conn: sqlite3.Connection) -> None:
         conn.enable_load_extension(False)
 
 
-class _VecSQLiteBackend(SQLiteBackend):
-    """sqlite-vec拡張をロードするSQLiteBackend
+_BACKEND_CLS: "type[SQLiteBackend] | None" = None
+
+
+def _backend_cls() -> "type[SQLiteBackend]":
+    """sqlite-vec拡張をロードするSQLiteBackendのクラスを返す（yoyoは初回呼び出しで読み込む）。
 
     yoyoの内部API（SQLiteBackend, parse_uri, default_migration_table）に依存。
     pyproject.tomlでyoyo-migrationsのメジャーバージョンをピン留めすること。
     """
+    global _BACKEND_CLS
+    if _BACKEND_CLS is None:
+        from yoyo.backends import SQLiteBackend
 
-    def connect(self, dburi) -> sqlite3.Connection:
-        conn = super().connect(dburi)
-        try:
-            load_sqlite_vec(conn)
-        except Exception:
-            logger.warning("sqlite-vec could not be loaded. Vector search will be unavailable.")
-        return conn
+        class _VecSQLiteBackend(SQLiteBackend):
+            """sqlite-vec拡張をロードするSQLiteBackend"""
+
+            def connect(self, dburi) -> sqlite3.Connection:
+                conn = super().connect(dburi)
+                try:
+                    load_sqlite_vec(conn)
+                except Exception:
+                    logger.warning("sqlite-vec could not be loaded. Vector search will be unavailable.")
+                return conn
+
+        _BACKEND_CLS = _VecSQLiteBackend
+    return _BACKEND_CLS
+
+
+def _vec_backend(path: str) -> "SQLiteBackend":
+    """pathのDBに対する、sqlite-vec拡張をロードするyoyoのbackendを作る。"""
+    from yoyo import default_migration_table
+    from yoyo.connections import parse_uri
+
+    return _backend_cls()(parse_uri(f"sqlite:///{path}"), default_migration_table)
+
+
+def __getattr__(name: str) -> Any:
+    # `from src.db import _VecSQLiteBackend`（マイグレーションのテスト）を、yoyoを遅延読み込みにした後も通す
+    if name == "_VecSQLiteBackend":
+        return _backend_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _apply_migrations() -> None:
@@ -145,8 +177,9 @@ def _apply_migrations() -> None:
     dry-runが失敗した場合、実DBには一切変更を加えずに停止する。
     """
     db_path = get_db_path()
-    parsed = parse_uri(f"sqlite:///{db_path}")
-    backend = _VecSQLiteBackend(parsed, default_migration_table)
+    from yoyo import read_migrations
+
+    backend = _vec_backend(db_path)
     try:
         backend.init_database()
         migrations = read_migrations(str(MIGRATIONS_DIR))
@@ -192,12 +225,12 @@ def _apply_migrations() -> None:
         backend.connection.close()
 
 
-def _is_fresh_database(backend: "_VecSQLiteBackend") -> bool:
+def _is_fresh_database(backend: "SQLiteBackend") -> bool:
     """適用済みmigrationが1件も無ければ新規DBとみなす（守るべきデータが無い）。"""
     return len(backend.get_applied_migration_hashes()) == 0
 
 
-def _apply_sequentially(backend: "_VecSQLiteBackend", migrations) -> tuple[str | None, Exception | None]:
+def _apply_sequentially(backend: "SQLiteBackend", migrations) -> tuple[str | None, Exception | None]:
     """migrationsを1件ずつ適用する。
 
     yoyoのapply_migrations()を使わず手動でループするのは、例外発生時にどのmigration
@@ -213,7 +246,7 @@ def _apply_sequentially(backend: "_VecSQLiteBackend", migrations) -> tuple[str |
 
 
 def _apply_pending_and_record(
-    backend: "_VecSQLiteBackend", pending, *, guide_snapshot_path: str | None = None
+    backend: "SQLiteBackend", pending, *, guide_snapshot_path: str | None = None
 ) -> None:
     """pendingを本適用し、migration_ledgerが存在すれば内容ハッシュを記録する。
 
@@ -323,7 +356,7 @@ def _record_content_hashes(conn: sqlite3.Connection, migrations) -> None:
     conn.commit()
 
 
-def _backfill_migration_ledger(conn: sqlite3.Connection, backend: "_VecSQLiteBackend", migrations) -> None:
+def _backfill_migration_ledger(conn: sqlite3.Connection, backend: "SQLiteBackend", migrations) -> None:
     """ledger未登録の既存適用済みmigrationを、現存ファイルの内容ハッシュで埋める。
 
     「現在のファイルが適用当時のものである」ことを仮定する。ledger導入時の一括登録と、
@@ -454,8 +487,7 @@ def dry_run_migrations(db_path: str, pending) -> DryRunResult:
         before_counts = get_row_counts(db_path)
         _copy_db_file(db_path, tmp_db_path)
 
-        parsed = parse_uri(f"sqlite:///{tmp_db_path}")
-        tmp_backend = _VecSQLiteBackend(parsed, default_migration_table)
+        tmp_backend = _vec_backend(str(tmp_db_path))
         tmp_backend.init_database()
         try:
             # コピー元の実DBが安全化パイプライン自身のbackend.lock()保持中にコピーされるため、
@@ -521,6 +553,28 @@ def _run_dry_run_gate(db_path: str, pending, snapshot_path: str | None) -> None:
     )
     logger.error(message)
     raise SystemExit(1)
+
+
+def refresh_planner_stats() -> None:
+    """クエリプランナの統計（sqlite_stat1）を取り直す。サーバー起動時に1回呼ぶ。
+
+    統計が無いと、SQLiteはインデックスの選び方を推測で決め、絞り込みの弱いインデックスから
+    全件近くを舐める計画を選ぶことがある（実運用規模のDBで、種別で絞った検索に数秒かかった）。
+    PRAGMA optimize は、SQLite 3.45では開いたばかりの接続から呼ぶと何も解析しない
+    （後のmigrationで増えた表や、件数が大きく増えた表の統計が古いまま残る）ので、
+    毎回 ANALYZE を流す。実運用規模のDBで数十ms。
+
+    ベストエフォート: 失敗しても起動は続ける（統計が無くても結果は同じで、遅くなるだけ）。
+    """
+    try:
+        conn = get_connection()
+        try:
+            conn.execute("ANALYZE")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("ANALYZE failed; queries keep running without planner statistics", exc_info=True)
 
 
 def init_database() -> None:

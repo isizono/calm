@@ -563,7 +563,8 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
         conn.close()
 
     try:
-        awaiting_human = _collect_awaiting_human(limit=limit, now=now)
+        with wait_evidence_service.shared_index():
+            awaiting_human = _collect_awaiting_human(limit=limit, now=now)
     except Exception as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     if "error" in awaiting_human:
