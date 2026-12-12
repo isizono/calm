@@ -7,6 +7,7 @@ from src.db import get_connection
 from src.services.precedent_pull_service import route_topics
 from src.services.relation_service import (
     RelationEndpointNotFoundError,
+    RetractedSupersedeSourceError,
     supersede_decisions_with_conn,
 )
 from src.services.retract_service import retract
@@ -63,6 +64,9 @@ def resolve_destabilization(
     - resolution="retracted": targetを実際にretractする（decisions.retracted_atを更新）。
       既存のretract_service.retract経路を再利用する。
 
+    (source_decision_id, target_decision_id)の間にdestabilizesの辺が無ければ何も書かずNOT_FOUND。
+    revisedで改訂先がtarget自身、または取り消し済みの決定ならVALIDATION_ERROR。
+
     同一(source_decision_id, target_decision_id)への2回目以降の呼び出しは、
     PRIMARY KEY制約による重複INSERTを避けるため事前チェックで検出し、
     resolution行を追加せず"already_resolved": trueを返す（冪等）。
@@ -94,9 +98,35 @@ def resolve_destabilization(
                 "message": "revised_to_decision_id is required when resolution='revised'",
             }
         }
+    if resolution == "revised" and revised_to_decision_id == target_decision_id:
+        # 自分自身を置き換える辺は張られない（黙って飛ばされる）ので、解消行だけが残ってしまう
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "revised_to_decision_id must differ from target_decision_id",
+            }
+        }
 
     conn = get_connection()
     try:
+        # 解消するのは実在する揺らぎの辺だけ。辺の無い組に解消行を書くと、後から同じ組に
+        # 張った揺らぎが最初から解消済みに見え、retracted なら無関係な決定を取り消してしまう。
+        edge = conn.execute(
+            "SELECT 1 FROM decision_supersedes "
+            "WHERE source_id = ? AND target_id = ? AND kind = 'destabilizes'",
+            (source_decision_id, target_decision_id),
+        ).fetchone()
+        if edge is None:
+            return {
+                "error": {
+                    "code": "NOT_FOUND",
+                    "message": (
+                        f"no destabilizes edge from decision {source_decision_id} "
+                        f"to decision {target_decision_id}"
+                    ),
+                }
+            }
+
         # 既存resolution行の有無を確認（重複INSERTはPK制約でIntegrityErrorになるため事前チェック）。
         # SELECTのみなのでこの時点ではconnは書き込みトランザクションを開始していない。
         existing = conn.execute(
@@ -165,6 +195,10 @@ def resolve_destabilization(
     except RelationEndpointNotFoundError as e:
         conn.rollback()
         return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+    except RetractedSupersedeSourceError as e:
+        # 取り消し済みの決定を改訂先にはできない（置き換えに数えないのにpinだけが移る）
+        conn.rollback()
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
     except ValueError as e:
         # 置き換えの辺が循環になる（targetが既に新結論を置き換えている等）
         conn.rollback()

@@ -205,7 +205,7 @@ def compute_destabilization_info_batch(
 ) -> dict[int, dict]:
     """複数 decision に対して未resolveな destabilization 情報を一括算出する。
 
-    decision_supersedes の kind='destabilizes' エッジのうち、
+    decision_supersedes の kind='destabilizes' エッジのうち、source が取り下げられておらず、
     decision_destabilization_resolutions に該当行が無い（未resolve）ものだけを target
     decision 単位で集計する。destabilizes エッジが1本も無い、または全て resolve 済みの
     decision は返り値dictにキー自体を含めない（呼び出し側は `if did in result` で判定する）。
@@ -223,8 +223,11 @@ def compute_destabilization_info_batch(
 
     placeholders = ",".join("?" * len(decision_ids))
     edge_rows = conn.execute(
-        f"SELECT source_id, target_id, created_at FROM decision_supersedes "
-        f"WHERE kind = 'destabilizes' AND target_id IN ({placeholders})",
+        # 取り下げた揺らぎ元は数えない（置き換えの「生きた置き換え」と同じく、誤りとして
+        # 取り下げた起点の揺らぎは消える。取り下げを戻せばまた数える）
+        f"SELECT ds.source_id, ds.target_id, ds.created_at FROM decision_supersedes ds "
+        f"JOIN decisions s ON s.id = ds.source_id AND s.retracted_at IS NULL "
+        f"WHERE ds.kind = 'destabilizes' AND ds.target_id IN ({placeholders})",
         tuple(decision_ids),
     ).fetchall()
     if not edge_rows:

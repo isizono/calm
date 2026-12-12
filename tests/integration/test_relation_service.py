@@ -1693,6 +1693,35 @@ class TestSupersedesPinTransfer:
             conn.close()
 
 
+    def test_retracted_source_rejected_and_pins_stay(self, entities_with_decision_log):
+        """取り消し済みのdecisionをsupersedesの新しい側にするとVALIDATION_ERRORで、
+        辺も張らずpinも旧decisionに残る"""
+        e = entities_with_decision_log
+        add_pin("activity", e["a1"], "decision", e["d1"])
+        retract("decision", [e["d2"]])
+
+        result = add_relation(
+            "decision", e["d2"], [{"type": "decision", "ids": [e["d1"]]}],
+            relation_type="supersedes",
+        )
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        conn = get_connection()
+        try:
+            pins = [
+                tuple(r) for r in conn.execute(
+                    "SELECT source_type, source_id, target_type, target_id FROM pins"
+                ).fetchall()
+            ]
+            edges = conn.execute(
+                "SELECT COUNT(*) FROM decision_supersedes WHERE source_id = ?", (e["d2"],)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert pins == [("activity", e["a1"], "decision", e["d1"])]
+        assert edges == 0
+
+
 class TestFKLossImpact:
     """FK制約がないことによる影響テスト"""
 

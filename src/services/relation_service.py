@@ -33,6 +33,29 @@ class RelationEndpointNotFoundError(LookupError):
         self.entity_id = entity_id
 
 
+def _ensure_living_supersede_source_with_conn(conn: sqlite3.Connection, source_id: int) -> None:
+    """置き換えの新しい側が取り消し済みなら RetractedSupersedeSourceError。
+
+    インポートは出どころの履歴（取り消し済みの後継からの辺）をそのまま写すので、これを通さない。
+    """
+    if conn.execute(
+        "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NOT NULL", (source_id,)
+    ).fetchone():
+        raise RetractedSupersedeSourceError(source_id)
+
+
+class RetractedSupersedeSourceError(ValueError):
+    """取り消し済みの決定を、置き換え（supersedes）の新しい側にしようとした。
+
+    取り消した後継は置き換えに数えない（生きた置き換え）ので、張っても古い決定は有効なまま。
+    それなのに pin だけが取り消し済みの側へ移ってしまうため、辺を張る前に拒否する。
+    """
+
+    def __init__(self, decision_id: int):
+        super().__init__(f"decision {decision_id} is retracted and cannot supersede other decisions")
+        self.decision_id = decision_id
+
+
 class LastMembershipError(ValueError):
     """decision/log の唯一の topic 所属を外そうとした。"""
 
@@ -446,11 +469,13 @@ def supersede_decisions_with_conn(
 
     add_relation(relation_type="supersedes") と同じ副作用（pin の付け替え、増えたときの
     両端の updated_at）を持つ。add_decisions の supersedes と、揺らぎの「改訂」の解決が使う。
-    端が無ければ RelationEndpointNotFoundError、循環なら ValueError。
+    端が無ければ RelationEndpointNotFoundError、source が取り消し済みなら RetractedSupersedeSourceError
+    （ValueError の派生）、循環なら ValueError。
 
     Returns:
         (追加件数, pin付け替え件数)
     """
+    _ensure_living_supersede_source_with_conn(conn, source_id)
     added, pins_transferred = _add_supersedes_with_conn(conn, source_id, target_ids)
     if added > 0:
         _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
@@ -617,6 +642,7 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
         elif relation_type == "supersedes":
             added = 0
             pins_transferred = 0
+            _ensure_living_supersede_source_with_conn(conn, source_id)
             for target in targets:
                 a, p = _add_supersedes_with_conn(conn, source_id, target["ids"])
                 added += a
@@ -649,6 +675,9 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
     except RelationEndpointNotFoundError as e:
         conn.rollback()
         return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+    except RetractedSupersedeSourceError as e:
+        conn.rollback()
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
     except ValueError as e:
         conn.rollback()
         logger.warning(f"add_relation rejected: {e}")

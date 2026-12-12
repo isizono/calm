@@ -255,7 +255,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `destabilization: {destabilized_by: [source_id, ...], unresolved_count: int, latest_source: source_id | null, sources: [{decision_id, title, created_at, kind_reason}, ...]}`
   （`get_decisions`/`get_by_ids`/`check_in`のanchor.pinned.decisions/`pull_precedents`の読み出し応答のみに付く算出フィールド。
   未resolveなdestabilizesエッジ（`add_relation(relation_type="destabilizes")`で登録、`resolve_destabilization`で解消）を
-  1本以上持つ場合のみ付与され、無ければキー自体が無い。`destabilized_by`と`sources`は`created_at`昇順、
+  1本以上持つ場合のみ付与され、無ければキー自体が無い。揺らぎ元のdecisionが取り下げられた辺は数えない（取り下げを戻せばまた数える）。`destabilized_by`と`sources`は`created_at`昇順、
   `latest_source`は最新のsource decisionのid。`is_superseded`/`supersede_chain`（結論の置き換え）とは独立に併記され、両方成立しうる）
 
 ---
@@ -294,6 +294,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `add_topic` / `add_activity` / `add_material`、およびタグを全置換する`update_activity(tags=)` / `update_material(tags=)`は、タグに`domain:`が1つも無ければ`DOMAIN_TAG_REQUIRED`で拒否する（ツールの入口で見る。サーバー自身が作る記録＝点検の資材・tag notesの退避は対象外）。判定は別名を解決した後で行い、domainタグの別名になっている素タグも数える。タグの全置換では、置換前の記録にもdomainが無ければdomainの無い置換を通す（domainを持つ記録からdomainを外す置換だけを拒否する。domainの無い古い記録で、読んだタグを付け替える呼び出しを止めないため）。decision/logは所属topicのタグを継承するので、明示タグには求めない。
 - `add_logs`は`add_decisions`と同じく`topic_id`必須（無ければitemエラー）。
 - `remove_relation`は、decision/logの唯一のtopic所属を外す削除を何も消さずに`LAST_TOPIC_MEMBERSHIP`で拒否する。付け替えは新しいtopicを足してから古いtopicを外す。
+- `add_relation(relation_type="supersedes")`と`resolve_destabilization(resolution="revised")`の改訂先は、取り下げ済みのdecisionを置き換えの新しい側にできず、何も書かずに`VALIDATION_ERROR`を返す（取り下げた後継は置き換えに数えないのに、古いdecisionのpinだけが移ってしまうため）。インポートは出どころの辺をそのまま写すので対象外。
+- `resolve_destabilization`は、(source, target)の間にdestabilizesの辺が無ければ何も書かず（`retracted`でもtargetを取り下げず）に`NOT_FOUND`を返す。`revised`の改訂先がtarget自身なら`VALIDATION_ERROR`。
 - `add_relation`（すべてのrelation_type）と、作成時の`related`は、両端のどちらかが存在しなければ何も書かずに`NOT_FOUND`を返す。インポートでは張らずに`dropped_edges`に数え、所属topicを1つも張れなかったdecision/logは作ったうえで`warnings`に`no_topic_membership`を返す。`set_subject`の`link`は以前から相手の実在を確かめる。
 
 ### 4.2 取り消し済みエンティティの扱い
