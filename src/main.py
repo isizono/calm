@@ -3156,16 +3156,24 @@ def get_feedback_entries(
     name: str | None = None,
     query: str | None = None,
     include_deleted: bool = False,
+    detail: Literal["full", "summary"] = "full",
+    timing: str | None = None,
+    strength: str | None = None,
+    tool: str | None = None,
+    needs_attention: bool = False,
 ) -> dict:
     """Choose: 躓きを踏まえて自分に配達しているフィードバックエントリを読みたいとき（get feedback entries）。
 
-    write_feedback_entryでupdate/deleteする前には必ずこれを呼び、返ってきた
-    read_markを渡すこと(印が古いと拒否される)。
+    write_feedback_entryでupdate/deleteする前に呼び、read_markを渡す(古いと拒否)。
+    見渡すだけならdetail="summary"(ノート本文・ref・conditionを省く。docs/spec/mcp-tools.md 2.39)。
 
     Args:
-        name: 完全一致で1件に絞る
-        query: body/refへの部分一致検索
-        include_deleted: Trueで削除済み(deleted_at IS NOT NULL)も含める
+        name: 完全一致
+        query: 空白区切りの語のAND(name/body/ref/condition/ノート本文への部分一致)
+        include_deleted: Trueで削除済みも含める
+        timing, strength: その値に絞る
+        tool: conditionのtoolがこのツール名に当たるもの
+        needs_attention: Trueで未処理の躓き・未配達・押し切り過半のものだけ
 
     Returns:
         {"ok": true, "entries": [{"id", "name", "body", "ref", "strength", "timing",
@@ -3173,7 +3181,16 @@ def get_feedback_entries(
          "created_at", "updated_at", "notes": [{"kind","body","created_at"}, ...],
          "read_mark": int}, ...]}
     """
-    return feedback_service.get_feedback_entries(name=name, query=query, include_deleted=include_deleted)
+    return feedback_service.get_feedback_entries(
+        name=name,
+        query=query,
+        include_deleted=include_deleted,
+        detail=detail,
+        timing=timing,
+        strength=strength,
+        tool=tool,
+        needs_attention=needs_attention,
+    )
 
 
 @mcp.tool()
@@ -3189,29 +3206,24 @@ def write_feedback_entry(
 ) -> dict:
     """Choose: フィードバックエントリを作る・直す・消すとき（write/create/update/delete a feedback entry）。
 
-    create/updateはbody/strength/timing/conditionを全て渡す(部分更新ではなく
-    全置き換え)。update・deleteと、削除済み名前へのcreate(復活)はread_mark
-    必須(get_feedback_entriesで取得した値をそのまま渡す)。名前が未使用の
-    通常のcreateだけread_mark不要。
+    createはbody/strength/timing/conditionを全て渡す(全件ならcondition={})。updateは
+    渡した項目だけ変える(ref=""で消す)。update・delete・削除済み名前へのcreate(復活)は
+    get_feedback_entriesのread_mark必須。
 
     Args:
         name: 英小文字・数字・ハイフンのみ
         action: "create" | "update" | "delete"
-        body: エントリ本文(50字以内の一言。新規作成と本文を変える更新に掛かる。長い説明はrefへ)
-        ref: 参照(任意、500字以内)
+        body: 50字以内の一言(長い説明はrefへ)
+        ref: 参照(500字以内)
         strength: "notify"(知らせる) | "block"(止める、timing='pre_tool'必須)
         timing: "utterance"(発話時) | "tool_fail"(ツール失敗時) | "pre_tool"(実行直前)
-            | "output"(自分の直前の出力文に語があったとき。次のUserPromptSubmitで届く。
-            照合対象は前回以降のassistantのtextブロックだけ。fieldは'text'固定、toolはnull。
-            同じセッションで同じエントリは5ターンに1回まで。notify専用)
+            | "output"(自分の直前の出力文。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
-            (all は0〜3要素、dictまたはJSON文字列)。timingごとのfield予約名は
-            get_feedback_entriesで既存エントリを見て確認すること。pre_tool・tool_failでは
-            "$cwd"(作業ディレクトリ)と"$repo"(先頭のcd先かcwdのorigin。owner/name)も使える
-        read_mark: update/delete/復活のときは対象エントリの最新read_mark必須
+            (allは0〜3要素)。toolはツール名全体への正規表現。fieldの規則は docs/spec/mcp-tools.md 2.39
+        read_mark: 対象エントリの最新read_mark
 
     Returns:
-        成功時: {"ok": true, "entry": {...}}(get_feedback_entriesの1件と同形)
+        成功時: {"ok": true, "entry": {...}(get_feedback_entriesの1件と同形)}。任意でwarnings・similar(2.39)
         失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
             |"CONFLICT"|"DUPLICATE"|"DATABASE_ERROR", "message", "fix"}}
     """
@@ -3231,8 +3243,7 @@ def write_feedback_entry(
 def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) -> dict:
     """Choose: フィードバックエントリに観測・経緯を書き足したいとき（add a note to a feedback entry）。
 
-    read_mark不要でいつでも書ける。削除済みエントリにも足せる(観測記録は
-    削除後も続けられる)。
+    read_mark不要。削除済みエントリにも足せる。
 
     Args:
         name: 対象エントリの名前
@@ -3241,7 +3252,7 @@ def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) ->
 
     Returns:
         成功時: {"ok": true, "note": {"kind","body","created_at"}, "read_mark": int,
-            "hint": str(任意。未処理の躓きが3件以上のときだけ付く)}
+            "hint": str(任意。最後のnoteより後の躓きが1件以上で付く)}
         失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
             |"DATABASE_ERROR", "message", "fix"}}
     """

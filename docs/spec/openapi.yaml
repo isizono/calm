@@ -1107,6 +1107,30 @@ paths:
                 include_deleted:
                   default: false
                   type: boolean
+                detail:
+                  default: full
+                  enum:
+                  - full
+                  - summary
+                  type: string
+                timing:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                strength:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                tool:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                needs_attention:
+                  default: false
+                  type: boolean
               type: object
       responses:
         '200':

@@ -12,7 +12,7 @@ last-synced-migration: 0077
 
 このドキュメントはツール横断の約束事と、docstringに収まらない返り値の形状だけを置く。各ツールの引数・返り値・用途は `src/main.py` の `@mcp.tool` デコレータ付き関数のdocstringが正本である。
 
-- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状・挙動の詳細（2.3・2.18・2.32・2.34〜2.37・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
+- docstringにはクライアント側で2,048字を超えると切り詰められる制約があるため、収まりきらない返り値の形状・挙動の詳細（2.3・2.18・2.32・2.34〜2.39・3.2）と、複数ツールが共通で参照する約束事（「flavor共通引数」・4章）をここに置く。docstringから「詳細は本書の○節」と名指しされた節だけを残しており、節番号は参照元と対応するため変えない。
 - 全ツールの一覧・引数表は `docs/spec/openapi.yaml`（`scripts/generate_openapi.py` が `mcp.list_tools()` から自動生成し、CIで乖離を検出する）と `docs/reference.md` を使う。
 - ツール名・引数名・型名は外部APIとして直接参照されるためそのまま英語表記で残す。本文は常体（だ・である調）。
 - CALM内部ID（D#/M#/A#/L#/T#）は本文では使わず、論理名（decision/material/activity/log/topic）で書く。
@@ -242,6 +242,39 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - タグの検証: バンドルのタグと`resolutions.tag_renames`の行き先は、通常の書き込みと同じ検証（名前空間・空の名前）にかける。dry_runは不正なバンドルのタグを4区分に入れず`warnings`に`invalid_tag`で返す。applyは改名後に使うタグか改名の行き先が不正なら、何も書かずに`VALIDATION_ERROR`を返す。
 - タグnotesの上限: 新規タグへのnotes設定や既存タグへの差分追記が上限（4000字）を超えて伸びる場合、applyはそのタグのnotesを書かずに`warnings`へ`tag_notes_over_ceiling`を返し、取り込み自体は進める。dry_runも同じタグを`warnings`で予告する。
 - apply: 全参照（belongs_to/related/supersedes/depends_on・本文中cite）をバンドル内→provenance逆引き→自インスタンス出生→解決不能の順で解決する。解決できた本文citationは`{{cite:X#NNN}}`（import先のid）に書き換える。decision/logのtitleも本文と同じく書き換え、本文先頭から導いたtitle（export側が空のtitleに運ぶもの）は明示titleとして保存しない。解決不能な本文citationは「{title}」（未取り込みの外部記録）に置換し、frontmatterのエッジは解決不能なら張らず件数のみ計上する。新規エンティティの`created_at`はimport実行時刻（originの値は`import_provenance.origin_created_at`に保持）。activityは明示選択のみが対象で、新規作成時はstatusをバンドルの値のまま採用し、既存を上書き更新するときはローカルのstatus/retracted_atを保持する。ローカルで取り下げ済みの記録は更新しない（`skip_reasons.locally_retracted`に数える）。decision/logは`resolutions`の`on_upstream_change: "overwrite"`や`entity_overrides`の`import`を指定しても更新せず、`warnings`に`append_only_not_overwritten`を返す。タグ紐付けは追加のみ（外れたタグは削除しない）。
+
+### 2.39 get_feedback_entries / write_feedback_entry / add_feedback_note
+
+**condition の規則**（評価の実装は `src/services/feedback_rules.py`）:
+- `tool`: ツール名全体への正規表現（`re.fullmatch`）。記号を含まない名前はそのまま完全一致になる（`"Bash"`）。`"mcp__calm__.*"`のように書けば前方一致にもできる。前後の空白は除いて保存し、正規表現として読めなければ`VALIDATION_ERROR`。`timing`が`utterance`・`output`ならnull固定。
+- `field`は`timing`ごとに決まる:
+  - `utterance`: `"prompt"`固定（人の発話。他セッションの中継・バックグラウンドタスクの通知など人の発話でないターンには配達しない）
+  - `output`: `"text"`固定。照合対象は前回照合以降のassistantのtextブロックだけで、同じセッションで同じエントリは5ターンに1回まで
+  - `tool_fail`: `"error"`（エラー本文）、`"$cwd"`（作業ディレクトリ）、`"$repo"`（先頭の`cd X`があればX、無ければcwdのgitリモートoriginを`owner/name`にしたもの）、またはtool_inputのドットパス（`"command"`・`"file_path"`など）
+  - `pre_tool`: `"$cwd"`・`"$repo"`・tool_inputのドットパス（エラー本文は無い）
+  - 解決できないfieldの節は「不一致」になる。hookはツールの出力を受け取らないので、`output`・`stdout`などは決して当たらない
+- `strength="block"`で`all=[]`のとき、`tool`がnullか、どのツールにも当たる正規表現（`".*"`など）なら拒否する（無条件で全ツール呼び出しを止めてしまうため）。
+
+**get_feedback_entries**:
+- `query`は空白で区切った語のAND。各語は name・body・ref・condition（JSON文字列）・ノート本文のどれかに含まれれば当たる。`%`と`_`は文字どおりに扱う。
+- `tool`はconditionの`tool`がその名前に当たるエントリに絞る（`tool`がnullのエントリは含めない）。`timing`・`strength`は完全一致。
+- `needs_attention=True`は次のどれかに当たるものだけを返す: 最後のnoteより後のstumbleがある、一度も配達されていない、10回以上配達して半分を超えて押し切られている。
+- `detail="summary"`の各件は `{"name", "body", "strength", "timing", "tool", "delivered_count", "overridden_count", "pending_stumbles", "notes_count", "read_mark"}`（ref・notes・conditionを省く）。`read_mark`はfullと同じ値なので、そのままupdate・deleteに使える。
+- `updated_at`はエントリを書き換えた時刻（作成・更新・削除・復活）。配達・押し切りでは動かない。
+
+**write_feedback_entry**:
+- create（復活を含む）は`body`・`strength`・`timing`・`condition`を全て渡す。`condition`を渡さないと`VALIDATION_ERROR`（そのtimingのすべてに当てるなら明示的に`{}`を渡す）。
+- updateは渡した項目だけを変え、渡さなかった項目は今の値を保つ（`ref=""`はrefを消す）。`strength`・`timing`だけを変えたときも、保った`condition`を新しい`timing`で検査し直す。変える項目を1つも渡さないと`VALIDATION_ERROR`。
+- 成功時の任意キー:
+  - `warnings`: 書き込みは通したが当たらない見込みの条件の説明（hookが受け取らない出力側のfield、`pre_tool`の`"error"`、組み込みツールを名指ししたときにそのtool_inputに無いキー、人の発話でないターンの目印を含む`utterance`の正規表現）
+  - `similar`: createのとき、似た有効なエントリ（name・body・refの文字3-gramのJaccardが0.5以上）を最大3件 `[{"name", "body", "score"}]`。重複していないかを確かめ、同じ内容なら既存へnoteを足して新しい方を消す
+- 失敗時の添え物（`error`の中）:
+  - `DUPLICATE`（使用中の名前へのcreate）と、削除済みの名前への`read_mark`無しのcreate（`VALIDATION_ERROR`）には、既存エントリの`read_mark`と`notes`が付く。notesを読んでから、updateまたは復活にそのread_markを渡す
+  - 削除済みのエントリへのupdate・deleteの`NOT_FOUND`は削除済みであることを伝える。存在しない名前の`NOT_FOUND`は、近い名前（削除済みを含む）があれば`candidates`（最大3件）を付ける
+
+**add_feedback_note**:
+- 存在しない名前の`NOT_FOUND`は、write_feedback_entryと同じく近い名前を`candidates`に付ける。
+- `hint`は最後のnoteより後のstumbleが1件以上あるとき付く。
 
 ---
 
