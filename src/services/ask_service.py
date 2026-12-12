@@ -878,6 +878,8 @@ def get_asks_with_conn(
                 if include_stats:
                     empty_result["stats"] = _compute_ask_stats(conn)
                 return empty_result
+            # 別名と正規のタグを両方渡すと同じidが並ぶ。重ねたままだと COUNT(DISTINCT) が届かない
+            tag_ids = list(dict.fromkeys(tag_ids))
             tag_placeholders = ",".join("?" * len(tag_ids))
             ask_ids_rows = conn.execute(
                 f"""

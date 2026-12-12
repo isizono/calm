@@ -455,6 +455,23 @@ class TestGetAsks:
         assert result["total_count"] == 1
         assert result["asks"][0]["question"] == "q2"
 
+    def test_tags_filter_alias_and_its_canonical_together_still_match(self, temp_db):
+        """別名のタグとその正規のタグを両方渡しても、同じタグを2回言っただけなので当たる。"""
+        act = _make_activity()
+        ask_id = ak.add_ask("q1", tags=["domain:test", "cache"], blocks=[act])["id"]
+        conn = get_connection()
+        try:
+            canonical = conn.execute("SELECT id FROM tags WHERE namespace = '' AND name = 'cache'").fetchone()["id"]
+            conn.execute("INSERT INTO tags (namespace, name, canonical_id) VALUES ('', 'caching', ?)", (canonical,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = ak.get_asks(status=None, tags=["caching", "cache"])
+
+        assert [a["id_raw"] for a in result["asks"]] == [ask_id]
+        assert result["total_count"] == 1
+
     def test_tags_filter_no_match_returns_empty(self, temp_db):
         act = _make_activity()
         ak.add_ask("q1", tags=["domain:test"], blocks=[act])
