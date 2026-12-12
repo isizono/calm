@@ -141,6 +141,8 @@ def _is_marker_active(notes: str, marker: str, allow_permanent: bool = True) -> 
     日付付きの出現は素のmarkerを部分文字列として含む（prefix関係）ため、日付付き
     パターンを先に検出して本文から除去してから素のmarker判定を行う。これを怠ると
     期限切れの日付付きマーカーが恒久マーカーとして誤って残り続けてしまう。
+    日付の書き方が正規表現に合わない `<marker>-until:...` も同じ理由で除去する
+    （不正な日付を恒久抑制として扱わない）。
 
     allow_permanent=Falseを渡すと素のmarkerによる恒久抑制を認めず、日付付きの
     期限付き抑制のみを判定する（notes_over_budgetのように、恒久的な抑制を許すべき
@@ -156,7 +158,7 @@ def _is_marker_active(notes: str, marker: str, allow_permanent: bool = True) -> 
             return True
     if not allow_permanent:
         return False
-    remainder = pattern.sub("", notes)
+    remainder = re.sub(re.escape(marker) + re.escape(_DATED_MARKER_SUFFIX) + r"\S*", "", notes)
     return marker in remainder
 
 
@@ -444,7 +446,7 @@ def _get_hints_for_tag(conn: sqlite3.Connection, tag_id: int) -> list[Hint]:
 def _get_pinned_material_max_time(
     conn: sqlite3.Connection, tag_id: int
 ) -> str | None:
-    """tagにpinされたmaterialの最終更新時刻T (複数あればmax)。"""
+    """tagにpinされたmaterialの最終更新時刻T (複数あればmax)。取り下げたmaterialは数えない。"""
     # MAX() は集約関数なのでマッチ行ゼロでも1行 (t=NULL) を返す。
     # よって row[\"t\"] が None の場合がpin不在を表す。
     row = conn.execute(
@@ -454,6 +456,7 @@ def _get_pinned_material_max_time(
         JOIN materials m ON m.id = p.target_id
         WHERE p.source_type = 'tag' AND p.source_id = ?
           AND p.target_type = 'material'
+          AND m.retracted_at IS NULL
         """,
         (tag_id,),
     ).fetchone()
