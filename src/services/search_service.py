@@ -604,6 +604,9 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
     n_tags = len(tag_ids)
     placeholders = ",".join("?" * n_tags)
 
+    # topic 経由の継承は CROSS JOIN で topic_tags（指定タグの索引）を外側に固定する。
+    # 普通の JOIN だと統計の無い DB で relations の belongs_to を全走査する順になる。
+
     cte_body = f"""tag_filtered AS (
         -- topic (直接タグ)
         SELECT 'topic' AS source_type, topic_id AS source_id FROM (
@@ -624,10 +627,10 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
         -- decision (UNION継承)
         SELECT 'decision', decision_id FROM (
             SELECT d.id AS decision_id, tt.tag_id
-            FROM decisions d
-            JOIN relations r ON r.source_type='decision' AND r.source_id=d.id
-                            AND r.target_type='topic' AND r.relation_type='belongs_to'
-            JOIN topic_tags tt ON tt.topic_id = r.target_id
+            FROM topic_tags tt
+            CROSS JOIN relations r ON r.target_type='topic' AND r.target_id = tt.topic_id
+                            AND r.source_type='decision' AND r.relation_type='belongs_to'
+            CROSS JOIN decisions d ON d.id = r.source_id
             WHERE tt.tag_id IN ({placeholders})
             UNION
             SELECT dt.decision_id, dt.tag_id
@@ -638,10 +641,10 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
         -- log (UNION継承)
         SELECT 'log', log_id FROM (
             SELECT dl.id AS log_id, tt.tag_id
-            FROM discussion_logs dl
-            JOIN relations r ON r.source_type='log' AND r.source_id=dl.id
-                            AND r.target_type='topic' AND r.relation_type='belongs_to'
-            JOIN topic_tags tt ON tt.topic_id = r.target_id
+            FROM topic_tags tt
+            CROSS JOIN relations r ON r.target_type='topic' AND r.target_id = tt.topic_id
+                            AND r.source_type='log' AND r.relation_type='belongs_to'
+            CROSS JOIN discussion_logs dl ON dl.id = r.source_id
             WHERE tt.tag_id IN ({placeholders})
             UNION
             SELECT lt.log_id, lt.tag_id
@@ -1362,6 +1365,9 @@ def tag_like_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict
     # matched: LIKE に一致したタグ。別名タグは記録の紐付けが canonical 側へ付け替わって
     # いるため canonical の id に読み替える。件数に上限を設けず SQL 内で受け渡すので、
     # パラメータ数の上限も気にしなくてよい。
+    # topic 経由の2本は CROSS JOIN で topic_tags を外側に固定する。普通の JOIN だと
+    # 統計の無い DB で relations の belongs_to を全走査してから topic_tags を引く順に
+    # なり、一致したタグが数件しかない普通の検索でも毎回数十ミリ秒かかる。
     # タグ絞り込み(tag_ids)があるときは、FTS / ベクトルと同じ tag_filtered（全指定タグを
     # 持つ記録の集合）で候補を絞る。一致したタグが指定タグに含まれるかどうかでは絞らない。
     ctes = [
@@ -1381,14 +1387,14 @@ def tag_like_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict
         UNION
         SELECT 'decision', r2.source_id
         FROM topic_tags tt2
-        JOIN relations r2 ON r2.target_type = 'topic' AND r2.target_id = tt2.topic_id
+        CROSS JOIN relations r2 ON r2.target_type = 'topic' AND r2.target_id = tt2.topic_id
                          AND r2.source_type = 'decision' AND r2.relation_type = 'belongs_to'
         WHERE tt2.tag_id IN matched
           AND EXISTS (SELECT 1 FROM decisions d WHERE d.id = r2.source_id)
         UNION
         SELECT 'log', r3.source_id
         FROM topic_tags tt3
-        JOIN relations r3 ON r3.target_type = 'topic' AND r3.target_id = tt3.topic_id
+        CROSS JOIN relations r3 ON r3.target_type = 'topic' AND r3.target_id = tt3.topic_id
                          AND r3.source_type = 'log' AND r3.relation_type = 'belongs_to'
         WHERE tt3.tag_id IN matched
           AND EXISTS (SELECT 1 FROM discussion_logs dl WHERE dl.id = r3.source_id)
