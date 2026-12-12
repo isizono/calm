@@ -3281,7 +3281,14 @@ async def health(_request: Request) -> JSONResponse:
 # セッションエンドポイント（HTTPモード用カスタムルート）
 @mcp.custom_route("/session/register", methods=["POST"])
 async def session_register(request: Request) -> JSONResponse:
-    """セッション登録エンドポイント"""
+    """セッション登録エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
@@ -3334,7 +3341,14 @@ async def session_register(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/session/unregister", methods=["POST"])
 async def session_unregister(request: Request) -> JSONResponse:
-    """セッション解除エンドポイント"""
+    """セッション解除エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
