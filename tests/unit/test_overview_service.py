@@ -266,7 +266,7 @@ class TestAwaitingHumanGoalConditions:
     def _set_cond_updated_at(self, value):
         conn = get_connection()
         try:
-            conn.execute("UPDATE goal_conditions SET updated_at = ?", (value,))
+            conn.execute("UPDATE goal_conditions SET created_at = ?, updated_at = ?", (value, value))
             conn.commit()
         finally:
             conn.close()
@@ -392,8 +392,8 @@ class TestAwaitingHumanGoalConditions:
         ])
         conn = get_connection()
         try:
-            conn.execute("UPDATE goal_conditions SET updated_at = ? WHERE statement = 'old'", (_days_ago(5),))
-            conn.execute("UPDATE goal_conditions SET updated_at = ? WHERE statement = 'new'", (_days_ago(1),))
+            conn.execute("UPDATE goal_conditions SET created_at = ? WHERE statement = 'old'", (_days_ago(5),))
+            conn.execute("UPDATE goal_conditions SET created_at = ? WHERE statement = 'new'", (_days_ago(1),))
             conn.commit()
         finally:
             conn.close()
@@ -401,6 +401,22 @@ class TestAwaitingHumanGoalConditions:
         items = ov.get_overview()["awaiting_human"]["goal_human_waiting"]["items"]
 
         assert [i["statement"] for i in items] == ["old", "new"]
+
+    def test_days_open_is_not_reset_by_binding_an_ask_to_the_condition(self, temp_db):
+        """待ちが続いたまま条件にaskを結んでも（updated_atは動く）、経過日数は待ち始めから数える。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-bound", [{"statement": "人が見る", "actor": "human"}])
+        self._set_cond_updated_at(_days_ago(9))
+        conn = get_connection()
+        try:
+            cond_id = conn.execute("SELECT id FROM goal_conditions").fetchone()["id"]
+        finally:
+            conn.close()
+
+        ask_service.add_ask("見てもらえましたか", tags=["domain:test"], blocks=[act], condition_ids=[cond_id])
+
+        items = ov.get_overview()["awaiting_human"]["goal_human_waiting"]["items"]
+        assert [(i["statement"], i["days_open"]) for i in items] == [("人が見る", 9)]
 
     def test_goal_with_several_activities_lists_each_condition_once(self, temp_db):
         from src.services.goal_service import set_goal

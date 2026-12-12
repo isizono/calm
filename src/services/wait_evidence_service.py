@@ -544,6 +544,11 @@ HUMAN_WAIT_CONDITION_WHERE = """
     ))
 """
 
+# 人待ちの条件（エイリアス gc）が待ち始めた時刻の近似。条件を作った時刻から数え、
+# 一度満たしてから開き直した条件は最後に満たした時刻から数える。updated_at は
+# ask を結ぶ・note を直すといった待ちが続いたままの操作でも動くので使わない。
+HUMAN_WAIT_SINCE_SQL = "MAX(gc.created_at, COALESCE(gc.last_satisfied_at, gc.created_at))"
+
 
 def ask_bound_to_human_wait_sql(alias: str) -> str:
     """alias の ask が、人待ちとして数える条件（HUMAN_WAIT_CONDITION_WHERE）に束縛されているかの SQL 式。"""
