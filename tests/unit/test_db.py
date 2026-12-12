@@ -162,3 +162,19 @@ def test_inserted_row_id_raises_when_nothing_inserted():
     conn = sqlite3.connect(":memory:")
     with pytest.raises(RuntimeError, match="row id"):
         inserted_row_id(conn.cursor())
+
+
+def test_vec_sqlite_backend_is_still_importable_and_loads_sqlite_vec(temp_db):
+    """yoyoを遅延読み込みにしても、`from src.db import _VecSQLiteBackend` で得たbackendはsqlite-vecを読む"""
+    from yoyo import default_migration_table
+    from yoyo.backends import SQLiteBackend
+    from yoyo.connections import parse_uri
+
+    from src.db import _VecSQLiteBackend
+
+    assert issubclass(_VecSQLiteBackend, SQLiteBackend)
+    backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{temp_db}"), default_migration_table)
+    try:
+        assert backend.connection.execute("SELECT vec_version()").fetchone()[0].startswith("v")
+    finally:
+        backend.connection.close()
