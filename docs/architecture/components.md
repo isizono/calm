@@ -102,7 +102,7 @@ graph TB
 
 ### 3.1 永続化基盤
 
-- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード
+- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード。サーバー（手元のHTTPサーバー・リモートサーバー）の起動時にマイグレーションの後で `ANALYZE` を流し、クエリプランナの統計（`sqlite_stat1`）を取り直す（`refresh_planner_stats`。失敗しても起動は続ける）。sqlite_vecとyoyoは使う関数の中で読み込み、`import src.db` だけのhookに読み込みの時間を払わせない
 - `src/config.py`: DB_PATH等の環境設定
 - 永続化先のDB実体は `~/.claude/.claude-code-memory/discussion.db`（auto-memoryに記録あり）
 

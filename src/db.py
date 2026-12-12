@@ -555,6 +555,28 @@ def _run_dry_run_gate(db_path: str, pending, snapshot_path: str | None) -> None:
     raise SystemExit(1)
 
 
+def refresh_planner_stats() -> None:
+    """クエリプランナの統計（sqlite_stat1）を取り直す。サーバー起動時に1回呼ぶ。
+
+    統計が無いと、SQLiteはインデックスの選び方を推測で決め、絞り込みの弱いインデックスから
+    全件近くを舐める計画を選ぶことがある（実運用規模のDBで、種別で絞った検索に数秒かかった）。
+    PRAGMA optimize は、SQLite 3.45では開いたばかりの接続から呼ぶと何も解析しない
+    （後のmigrationで増えた表や、件数が大きく増えた表の統計が古いまま残る）ので、
+    毎回 ANALYZE を流す。実運用規模のDBで数十ms。
+
+    ベストエフォート: 失敗しても起動は続ける（統計が無くても結果は同じで、遅くなるだけ）。
+    """
+    try:
+        conn = get_connection()
+        try:
+            conn.execute("ANALYZE")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("ANALYZE failed; queries keep running without planner statistics", exc_info=True)
+
+
 def init_database() -> None:
     """データベースを初期化する（マイグレーション適用と初期データ投入）"""
     _apply_migrations()

@@ -3488,7 +3488,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    from src.db import get_db_path, init_database, verify_sqlite_vec
+    from src.db import (
+        get_db_path,
+        init_database,
+        refresh_planner_stats,
+        verify_sqlite_vec,
+    )
 
     if args.transport == "http":
         # verify_sqlite_vec/init_databaseより前にログをファイルへ永続化する。
@@ -3516,6 +3521,7 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+    refresh_planner_stats()
 
     from src.config import removed_settings_in_use
 

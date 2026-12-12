@@ -22,7 +22,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
 
-from src.db import init_database, verify_sqlite_vec
+from src.db import init_database, refresh_planner_stats, verify_sqlite_vec
 from src.env_compat import env_get, env_names
 from src.main import build_instructions
 from src.main import mcp as internal_mcp
@@ -137,6 +137,7 @@ if __name__ == "__main__":
 
     verify_sqlite_vec()
     init_database()
+    refresh_planner_stats()
 
     from src.config import removed_settings_in_use
 
