@@ -541,6 +541,40 @@ class TestUpdateSignal:
         result = ss.update_signal(999999, "triaged")
         assert result["error"]["code"] == "NOT_FOUND"
 
+    def test_reopen_conflicts_with_newer_open_row_of_same_fingerprint(self, temp_db):
+        """dismissed後に同じ現象が再発して新しいnew行ができていると、古い行をnewへ戻せない
+
+        同じ内容の未トリアージ行は1つに限るため、衝突は入力の問題としてCONFLICTで返し、
+        どちらの行も変えない（DB障害を示すDATABASE_ERRORで返さない）。
+        """
+        first = ss.record_signal("friction", "boom", source="tool:x")
+        ss.update_signal(first["id"], "dismissed")
+        second = ss.record_signal("friction", "boom", source="tool:x")
+        assert second["id"] != first["id"]
+
+        result = ss.update_signal(first["id"], "new")
+
+        assert result["error"]["code"] == "CONFLICT"
+        assert f"id={second['id']}" in result["error"]["message"]
+        conn = get_connection()
+        try:
+            statuses = dict(conn.execute(
+                "SELECT id, status FROM signal_events WHERE id IN (?, ?)",
+                (first["id"], second["id"]),
+            ).fetchall())
+        finally:
+            conn.close()
+        assert statuses == {first["id"]: "dismissed", second["id"]: "new"}
+
+    def test_reopen_without_open_duplicate_succeeds(self, temp_db):
+        """同じ内容の未トリアージ行が無ければ、dismissedの行をnewへ戻せる"""
+        first = ss.record_signal("friction", "boom", source="tool:x")
+        ss.update_signal(first["id"], "dismissed")
+
+        result = ss.update_signal(first["id"], "new")
+
+        assert result["signal"]["status"] == "new"
+
     def _set_last_seen_at(self, signal_id, value):
         conn = get_connection()
         try:
