@@ -47,6 +47,20 @@ def _seed_activities(db_path: str, count: int) -> None:
         conn.close()
 
 
+def _insert_orphan_dependency(db_path: str, dependent_id: int, dependency_id: int) -> None:
+    """外部キー検査を切った接続で、参照先の無い依存行を書く(既存DBに残る孤児行を模す)。"""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO activity_dependencies (dependent_id, dependency_id) VALUES (?, ?)",
+            (dependent_id, dependency_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class TestDryRunMigrationsSuccess:
     def test_empty_pending_is_ok(self, temp_db):
         result = db.dry_run_migrations(temp_db, [])
@@ -109,6 +123,33 @@ class TestDryRunMigrationsFailure:
         result = db.dry_run_migrations(temp_db, pending)
         assert result.ok is False
         assert "foreign_key_check" in result.error
+
+    def test_preexisting_fk_violation_does_not_fail_unrelated_migration(self, temp_db, tmp_path):
+        """FKを有効にしない接続で書かれた孤児行が元からあっても、無関係なmigrationは通す。"""
+        _insert_orphan_dependency(temp_db, 999999, 999998)
+        mig_dir = tmp_path / "migs_unrelated"
+        mig_dir.mkdir()
+        _write_migration(mig_dir, "9004_probe_unrelated.sql", "CREATE TABLE dryrun_probe_unrelated (id INTEGER PRIMARY KEY);")
+        pending = _read_pending(mig_dir)
+
+        result = db.dry_run_migrations(temp_db, pending)
+        assert result.ok is True, result.error
+
+    def test_new_fk_violation_fails_even_with_preexisting_ones(self, temp_db, tmp_path):
+        _insert_orphan_dependency(temp_db, 999999, 999998)
+        mig_dir = tmp_path / "migs_fk_more"
+        mig_dir.mkdir()
+        _write_migration(
+            mig_dir,
+            "9005_probe_more_fk_violation.sql",
+            "INSERT INTO activity_dependencies (dependent_id, dependency_id) VALUES (999997, 999996);",
+        )
+        pending = _read_pending(mig_dir)
+
+        result = db.dry_run_migrations(temp_db, pending)
+        assert result.ok is False
+        # 新しい1行は依存元・依存先の2本の外部キーをそれぞれ破る(元からある孤児行の2件は数えない)
+        assert result.error == "PRAGMA foreign_key_check: 2 件の新しい違反を検出"
 
     def test_undeclared_destructive_regression_fails(self, temp_db, tmp_path, monkeypatch):
         monkeypatch.setattr(config, "SNAPSHOT_ANOMALY_THRESHOLD", 2)
