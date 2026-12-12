@@ -3,8 +3,8 @@ search/precedent/fetch/citation telemetryの集計・guard_block件数
 
 signal_events テーブル（記録先は品質投資コンポーネントの signal_service が正）、
 search_telemetry/precedent_telemetry/fetch_telemetry/citation_event_log の各
-telemetryテーブル、GO判定パッケージの機械可読ブロック（go_package.py extract /
-shadow-report が出力するJSON。--packages-file で受ける）を読み、率指標を計算する、
+telemetryテーブル、GO判定パッケージの機械可読ブロック（go_package.py extract が出力する
+JSONオブジェクト1件、またはその配列。--packages-file で受ける）を読み、率指標を計算する、
 この種の集計の唯一の実装体。生データを読むだけで、閾値判定・昇格判定は行わない。
 
 Usage:
@@ -17,6 +17,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 
 # プロジェクトルートをパスに追加（src.db等の参照用）
@@ -51,10 +52,14 @@ _NO_WRITER_CODE_KINDS = frozenset({"precedent_miss", "precedent_misapplied", "bo
 def _connect(db_path: str) -> sqlite3.Connection:
     """読み取り専用の軽量接続を作る（sqlite-vec拡張のロードは不要なため素の sqlite3 を使う）。
 
+    URI `mode=ro` で開くので、存在しないパスを渡しても空のDBファイルを作らず
+    sqlite3.OperationalError になる。URI で特別な意味を持つ `?` `#` `%` を含むパスも
+    開けるよう、パスは百分率エンコードしてから埋め込む。
     他の DB 接続経路（src.db.get_connection / sanitize hook）に揃えて busy_timeout を
     設定し、WAL チェックポイント等での一時ロックに即エラーを返さずリトライ待機させる。
     """
-    conn = sqlite3.connect(db_path)
+    escaped = urllib.parse.quote(db_path, safe="/\\:")
+    conn = sqlite3.connect(f"file:{escaped}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
@@ -477,7 +482,7 @@ def compute_metrics(
     Args:
         db_path: signal_events を含む SQLite DB のパス
         window_days: 集計対象期間（日数）。None のとき全期間を対象にする
-        packages: go_package.py extract/shadow-report が出力する go-package
+        packages: go_package.py extract が出力する go-package
             機械可読ブロックの一覧（パース済み）。None のとき pull hit率・誤類推率は
             件数のみ返し、率は計算しない
 
@@ -515,14 +520,21 @@ def compute_metrics(
 def load_packages(packages_file: str | None) -> list[dict] | None:
     """--packages-file を読み込みパースする。未指定時は None を返す。
 
-    ファイルは go-package 機械可読ブロックの JSON 配列でなければならない。
+    ファイルは go-package 機械可読ブロックの JSON 配列か、go_package.py extract が出力する
+    ブロック1件（`kind: go-package` の JSON オブジェクト）でなければならない。
+    shadow-report の集計結果はブロックではないので受けない。
     """
     if packages_file is None:
         return None
     text = Path(packages_file).read_text(encoding="utf-8")
     data = json.loads(text)
+    if isinstance(data, dict) and data.get("kind") == "go-package":
+        data = [data]
     if not isinstance(data, list):
-        raise ValueError("--packages-file must contain a JSON array of go-package blocks")
+        raise ValueError(
+            "--packages-file must contain a go-package block (go_package.py extract output) "
+            "or a JSON array of them"
+        )
     if not all(isinstance(item, dict) for item in data):
         raise ValueError("--packages-file の各要素は go-package オブジェクト(JSON object)でなければなりません")
     return data
@@ -658,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="JSON形式で出力する")
     parser.add_argument(
         "--packages-file", type=str, default=None,
-        help="go_package.py extract/shadow-report が出力するgo-package機械可読ブロックのJSON配列ファイル",
+        help="go_package.py extract が出力するgo-package機械可読ブロック（1件、またはその JSON 配列）のファイル",
     )
     args = parser.parse_args(argv)
 
@@ -681,6 +693,9 @@ def main(argv: list[str] | None = None) -> int:
     # TypeError として現れるため、素の traceback を出さず制御されたエラーに変換する。
     try:
         metrics = compute_metrics(db_path, window_days=window_days, packages=packages)
+    except sqlite3.OperationalError as e:
+        print(f"DBを読めません（{db_path}）: {e}", file=sys.stderr)
+        return 1
     except (AttributeError, TypeError) as e:
         print(f"--packages-file のデータ形式が不正です: {e}", file=sys.stderr)
         return 1

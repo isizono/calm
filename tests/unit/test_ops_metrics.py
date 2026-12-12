@@ -701,6 +701,25 @@ class TestLoadPackages:
         with pytest.raises(ValueError):
             load_packages(str(packages_file))
 
+    def test_load_packages_accepts_single_extract_output(self, tmp_path):
+        """go_package.py extract が出力する単一の go-package オブジェクトも1件として受ける。"""
+        block = {"schema_version": 1, "kind": "go-package", "precedents": [], "pull": {"presented": []}}
+        packages_file = tmp_path / "extract.json"
+        packages_file.write_text(json.dumps(block), encoding="utf-8")
+
+        assert load_packages(str(packages_file)) == [block]
+
+    def test_load_packages_rejects_shadow_report_output(self, tmp_path):
+        """shadow-report の集計結果は package ブロックではないので受けない。"""
+        packages_file = tmp_path / "report.json"
+        packages_file.write_text(
+            json.dumps({"total_packages": 0, "reviewed_packages": 0, "divergence_counts": {}}),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError):
+            load_packages(str(packages_file))
+
     def test_load_packages_rejects_non_dict_element(self, tmp_path):
         packages_file = tmp_path / "packages.json"
         packages_file.write_text(json.dumps([{"precedents": []}, 42]), encoding="utf-8")
@@ -780,3 +799,27 @@ class TestMainCli:
 
         assert exit_code == 1
         assert "データ形式が不正" in capsys.readouterr().err
+
+
+    def test_main_does_not_create_db_for_missing_path(self, tmp_path, capsys):
+        """--db に存在しないパスを渡しても空のDBファイルを作らず、エラーで終える。"""
+        missing = tmp_path / "typo.db"
+
+        exit_code = main(["--db", str(missing)])
+
+        assert exit_code == 1
+        assert not missing.exists()
+        assert "DBを読めません" in capsys.readouterr().err
+
+    def test_main_reads_db_whose_path_has_uri_special_characters(self, temp_db, tmp_path, capsys):
+        """DBパスに ? # % を含んでも、そのファイルを読み取り専用で開いて集計する。"""
+        import shutil
+
+        ss.record_signal("contradiction", "a vs b", source="agent", context={"resolution": "unresolved"})
+        odd = tmp_path / "a?b#c%41.db"
+        shutil.copyfile(temp_db, odd)
+
+        exit_code = main(["--db", str(odd), "--json", "--window-days", "0"])
+
+        assert exit_code == 0
+        assert json.loads(capsys.readouterr().out)["contradiction"]["count"] == 1

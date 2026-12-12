@@ -121,6 +121,22 @@ class TestReadOnlyConnection:
             conn.close()
 
 
+    def test_readonly_connection_opens_path_with_uri_special_characters(self, topic, temp_db, tmp_path):
+        """DBパスに ? # % を含んでも、別のファイルではなくそのファイルを開く。"""
+        import shutil
+
+        add_decision("d1", PLAIN_REASON, topic_id=topic["topic_id"], tags=DEFAULT_TAGS)
+        odd = tmp_path / "a?b#c%41.db"
+        shutil.copyfile(temp_db, odd)
+
+        conn = _open_readonly_connection(str(odd))
+        try:
+            assert conn.execute("SELECT decision FROM decisions").fetchall()[0]["decision"] == "d1"
+        finally:
+            conn.close()
+        assert not (tmp_path / "a").exists()
+
+
 class TestCategorizeWarning:
     def test_known_prefixes_mapped(self):
         assert _categorize_warning("empty section: 却下案:") == "empty_section"
