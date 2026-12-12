@@ -1211,6 +1211,27 @@ def settle_by_record_with_conn(
     return {"answered": answered, "_notify_wanted": notify_wanted}
 
 
+def _meta_ask_refusal(ask_id: int, by_what: str) -> str:
+    return (
+        f"ask {ask_id} is a meta ask; settle it with resolve_ask(action=\"triage\") "
+        f"after rule placement, not by linking {by_what}"
+    )
+
+
+def check_not_waiting_meta_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> None:
+    """resolves で閉じる条件の束縛先が、まだ振り分けていないメタ ask なら ValueError。
+
+    resolves は束縛先の ask を振り分け済みまで進める（settle_by_record_with_conn）。メタ ask は
+    answers_asks と同じく、人の promote 裁定と配置を経ずに振り分けない。もう閉じたメタ ask は
+    振り分けが起きないので通す。
+    """
+    row = conn.execute("SELECT kind, status, triage FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    if row is None or row["kind"] != "meta":
+        return
+    if row["status"] == "open" or (row["status"] == "answered" and row["triage"] is None):
+        raise ValueError(_meta_ask_refusal(ask_id, "a record via resolves"))
+
+
 def check_settleable_by_decision_with_conn(
     conn: sqlite3.Connection, ask_id: int, settled_to: frozenset[int] = frozenset()
 ) -> bool:
@@ -1229,10 +1250,7 @@ def check_settleable_by_decision_with_conn(
     if row is None:
         raise ValueError(f"ask {ask_id} not found")
     if row["kind"] == "meta":
-        raise ValueError(
-            f"ask {ask_id} is a meta ask; settle it with resolve_ask(action=\"triage\") "
-            "after rule placement, not by linking a decision"
-        )
+        raise ValueError(_meta_ask_refusal(ask_id, "a decision"))
     if row["status"] == "promoted" and row["promoted_decision_id"] in settled_to:
         return False
     if not (row["status"] == "open" or (row["status"] == "answered" and row["triage"] is None)):

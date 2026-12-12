@@ -252,6 +252,43 @@ class TestResolvesOnAddDecisions:
         assert "closed" in result["errors"][0]["error"]["message"]
 
 
+class TestResolvesRefusesMetaAsk:
+    """メタask（一般化ルールの承認依頼）は人のpromote裁定と配置を経て閉じるので、resolvesでは振り分けない。"""
+
+    def _meta_ask_condition(self, answered: bool = False):
+        _, (cond_id,) = _goal_with([HUMAN], handle="g-meta")
+        ask_id = ak.add_ask(
+            "このルールを格上げしてよい?", tags=["domain:test"], blocks=None, kind="meta",
+            notify=False, condition_ids=[cond_id],
+        )["id"]
+        if answered:
+            ak.answer_ask(ask_id, "格上げしてよい")
+        return ask_id, cond_id
+
+    def test_decision_resolves_on_open_meta_ask_is_item_error(self, temp_db):
+        ask_id, cond_id = self._meta_ask_condition()
+        before = _count("decisions")
+        result = add_decisions(
+            [{"topic_id": _topic(), "decision": "格上げする", "reason": "r", "resolves": [cond_id]}]
+        )
+        assert result["created"] == []
+        assert result["errors"][0]["error"]["code"] == "ITEM_ERROR"
+        assert "meta ask" in result["errors"][0]["error"]["message"]
+        assert _count("decisions") == before
+        assert _ask(ask_id)["status"] == "open"
+        row = _cond(cond_id)
+        assert (row["state"], row["bound_type"], row["bound_id"]) == ("open", "ask", ask_id)
+
+    def test_log_resolves_on_answered_meta_ask_is_item_error(self, temp_db):
+        ask_id, cond_id = self._meta_ask_condition(answered=True)
+        result = _log("格上げの件を話した", resolves=[cond_id])
+        assert result["created"] == []
+        assert result["errors"][0]["error"]["code"] == "ITEM_ERROR"
+        ask = _ask(ask_id)
+        assert (ask["status"], ask["triage"]) == ("answered", None)
+        assert _cond(cond_id)["state"] == "open"
+
+
 class TestHumanSatisfiedRule:
     def test_human_satisfied_without_evidence_rejected(self, temp_db):
         goal_id, (cond_id,) = _goal_with([HUMAN])
