@@ -19,10 +19,9 @@ run_dirはコマンドライン引数で受け取る（記録役のcwdは全セ�
 
 メインのtranscriptはClaudeCodeHarnessの差分読み（`read_transcript_entries_
 from_offset`）を使わず、本モジュール内で改めてバイト単位に読み直す。
-harness側は読みかけの末尾行（改行未到達）の分もオフセットへ含めてしまう
-契約のため、そのまま使うと書きかけの行を「読了済み」として飲み込み、
-完成を待たずに消えてしまう。1エントリの正規化（`to_entry`）だけは
-ClaudeCodeHarnessを再利用する。
+片の区切りに1行ごとの終端オフセットが要るのに対し、harness側は読んだ
+範囲全体の終端オフセットしか返さないため。1エントリの正規化（`to_entry`）
+だけはClaudeCodeHarnessを再利用する。
 
 tmux・flockに依存するためWindowsには移植しない。`main()`はWindowsでは
 何もせず即座に戻る。`import fcntl`はその手前に到達しないコード
