@@ -297,3 +297,76 @@ class TestCitationsInOut:
         assert io["out"] == [
             {"type": "material", "id": 9999, "title": None, "deleted": True}
         ]
+
+
+class TestReadableTitlesDoNotLeakTemplates:
+    """題の代わりや切り詰めた説明が、citation テンプレの途中で切れたり、引かれた側の
+    テンプレをそのまま運んだりして、readable に内部ID・テンプレの断片を出さないこと"""
+
+    _LEAK = ("{{", "}}", "cite:", "M#", "D#")
+
+    def _assert_no_leak(self, text: str) -> None:
+        assert not [s for s in self._LEAK if s in text], text
+
+    def _material(self, activity_id: int, title: str = "資材X") -> int:
+        return add_material(
+            title=title, content="body", tags=DEFAULT_TAGS, source="x",
+            related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+
+    def test_untitled_decision_display_title_not_cut_inside_template(
+        self, temp_db, topic_id, activity_id
+    ):
+        """題の無いdecisionの表示題（本文の先頭50字）がテンプレの途中で切れない"""
+        from src.main import get_decisions as tool_get_decisions
+
+        m = self._material(activity_id)
+        add_decisions([{
+            "topic_id": topic_id, "decision": "x" * 44 + f" M#{m} を参照して決めた", "reason": "r",
+        }])
+        out = tool_get_decisions("topic", topic_id, flavor="readable")
+        title = out["decisions"][0]["title"]
+        self._assert_no_leak(title)
+        assert title == "x" * 44 + " "
+
+    def test_topic_description_not_cut_inside_template(self, temp_db, activity_id):
+        """get_topicsの説明の切り詰めがテンプレの途中で切れない"""
+        from src.main import get_topics as tool_get_topics
+
+        m = self._material(activity_id)
+        add_topic(title="長い説明", description="y" * 194 + f" M#{m} を見る", tags=DEFAULT_TAGS)
+        out = tool_get_topics(flavor="readable")
+        topic = [t for t in out["topics"] if t["title"] == "長い説明"][0]
+        self._assert_no_leak(topic["description"])
+        assert topic["description"].startswith("y" * 194 + " ")
+        assert topic["description_truncated"] is True
+
+    def test_citation_to_untitled_decision_renders_nested_title(
+        self, temp_db, topic_id, activity_id
+    ):
+        """題の無いdecisionを引くと、その本文中の引用も題に展開して表示する"""
+        from src.main import get_decisions as tool_get_decisions
+
+        m = self._material(activity_id, title="設計書")
+        inner = add_decisions([{"topic_id": topic_id, "decision": f"M#{m} に従う", "reason": "r"}])[
+            "created"
+        ][0]["decision_id"]
+        add_decisions([{"topic_id": topic_id, "decision": "outer", "reason": f"D#{inner} を前提にした"}])
+        out = tool_get_decisions("topic", topic_id, flavor="readable")
+        outer = [d for d in out["decisions"] if d["decision"] == "outer"][0]
+        assert outer["reason"] == "設計書 に従う を前提にした"
+
+        internal = tool_get_decisions("topic", topic_id, flavor="internal")
+        outer_internal = [d for d in internal["decisions"] if d["decision"] == "outer"][0]
+        assert outer_internal["reason"] == f"設計書 に従う (D#{inner}) を前提にした"
+
+    def test_untitled_log_auto_title_is_converted(self, temp_db, topic_id):
+        """logの題を省いたときの自動の題も、本文と同じく生IDを引用に変換する"""
+        from src.main import get_logs as tool_get_logs
+
+        d = add_decisions([{"topic_id": topic_id, "decision": "基準の決定", "reason": "r", "title": "基準"}])[
+            "created"
+        ][0]["decision_id"]
+        add_logs([{"topic_id": topic_id, "content": f"D#{d} の検討メモ\n本文"}])
+        out = tool_get_logs("topic", topic_id, flavor="readable")
+        assert out["logs"][0]["title"] == "基準 の検討メモ"

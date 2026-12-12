@@ -51,6 +51,7 @@ from src.services.citations_pure import (
     TYPE_TO_TABLE,
     TYPE_TO_TITLE_EXPR,
     TYPES_WITH_RETRACT,
+    FenceTracker,
 )
 from src.services.citations_service import upsert_citations_for_owner_with_conn
 from src.services.embedding_service import (
@@ -212,13 +213,9 @@ def _extract_composite_refs(text: str) -> list[str]:
     """本文から`{{cite:<composite_key>}}`形式の参照キーを出現順に抽出する
     (フェンスコードブロック・インラインバッククォート区間は除外する)。"""
     keys: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             continue
         for m in _iter_composite_cite_matches(raw_line):
             keys.append(f"{m.group(1)}:{m.group(2)}{m.group(3)}")
@@ -729,15 +726,10 @@ def _rewrite_body_text(text: str, resolve, title_by_key: dict[str, str]) -> tupl
     if not text:
         return text, 0
     out_lines: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     total = 0
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            out_lines.append(raw_line)
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             out_lines.append(raw_line)
             continue
         new_line, count = _rewrite_body_line(raw_line, resolve, title_by_key)

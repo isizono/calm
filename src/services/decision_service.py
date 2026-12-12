@@ -6,6 +6,7 @@ from typing import Any, cast
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import subject_service, wait_evidence_service
 from src.services.budget_service import count_entities_for_topics
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
@@ -567,7 +568,7 @@ def _build_decision_item(
     付与する（未resolveな destabilizes エッジが1本も無い decision にはキー自体を付けない）。
     省略時（precedent_cluster_service 等、destabilization 非対応の呼出元）は付与しない。
     """
-    display_title = dec.get("title") or (dec["decision"] or "")[:50]
+    display_title = dec.get("title") or truncate_keeping_cites(dec["decision"] or "", 50)
     supersede_info = supersede_map.get(
         dec["id"], {"is_superseded": False, "supersede_chain": [dec["id"]]}
     )

@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
@@ -400,7 +401,7 @@ def get_topics(
                 item = {
                     "id": topic["id"],
                     "title": topic["title"],
-                    "description": full_description[:TOPIC_DESC_MAX_LEN],
+                    "description": truncate_keeping_cites(full_description, TOPIC_DESC_MAX_LEN),
                     "tags": tags_map.get(topic["id"], []),
                     "created_at": topic["created_at"],
                 }

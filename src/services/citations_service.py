@@ -11,13 +11,17 @@ upsert_citations_for_owner_with_conn / get_in_out 等) を提供する。
 X は M/D/L/A/T のいずれかで、それぞれ material/decision/log/activity/topic に対応する。
 """
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
 from src.db import get_connection, inserted_row_id
 from src.services.citations_pure import (
+    _CITE_PATTERN,
     OWNER_TEXT_FIELDS,
+    TITLE_FALLBACK,
+    TYPE_CODE_TO_NAME,
     TYPE_TO_TABLE,
     TYPE_TO_TITLE_EXPR,
     TYPES_WITH_RETRACT,
@@ -141,9 +145,17 @@ def upsert_citations_for_owner_with_conn(
 
 
 def _resolve_targets(
-    conn: sqlite3.Connection, pairs: list[tuple[str, int]]
+    conn: sqlite3.Connection,
+    pairs: list[tuple[str, int]],
+    *,
+    _expand_nested: bool = True,
 ) -> dict[tuple[str, int], dict]:
     """(type, id) の集合に対し、現在の DB から title / deleted / retracted を取得する。
+
+    題が空の decision / log は本文の先頭 (TITLE_FALLBACK) を題の代わりにする。本文は
+    変換済みで `{{cite:...}}` を含みうるので、含まれる引用は引かれた側の題に置き換えて
+    から切る（テンプレをそのまま運ぶと、表示で入れ子が展開されず内部IDが出る）。
+    置き換えは1段だけで、その先の引用は外す。
 
     Returns:
         {(type, id): {"title": str|None, "deleted": bool, "retracted": bool}}
@@ -154,14 +166,19 @@ def _resolve_targets(
     for t, i in pairs:
         by_type.setdefault(t, set()).add(i)
     out: dict[tuple[str, int], dict] = {}
+    fallback_bodies: dict[tuple[str, int], str] = {}
     for t, ids in by_type.items():
         table = TYPE_TO_TABLE[t]
-        title_expr = TYPE_TO_TITLE_EXPR[t]
+        fallback = TITLE_FALLBACK.get(t)
+        if fallback is not None:
+            title_select = f"NULLIF(TRIM(title), '') AS title, {fallback[0]} AS fallback_body"
+        else:
+            title_select = f"{TYPE_TO_TITLE_EXPR[t]} AS title, NULL AS fallback_body"
         placeholders = ",".join(["?"] * len(ids))
         has_retract = t in TYPES_WITH_RETRACT
         retract_expr = "retracted_at" if has_retract else "NULL"
         query = (
-            f"SELECT id, {title_expr} AS title, {retract_expr} AS retracted_at "
+            f"SELECT id, {title_select}, {retract_expr} AS retracted_at "
             f"FROM {table} WHERE id IN ({placeholders})"
         )
         found_ids: set[int] = set()
@@ -172,9 +189,29 @@ def _resolve_targets(
                 "deleted": False,
                 "retracted": bool(row["retracted_at"]) if has_retract else False,
             }
+            if row["title"] is None and row["fallback_body"] is not None:
+                fallback_bodies[(t, row["id"])] = row["fallback_body"]
         # 未発見 = 物理削除済
         for missing in ids - found_ids:
             out[(t, missing)] = {"title": None, "deleted": True, "retracted": False}
+
+    if fallback_bodies:
+        nested: dict[tuple[str, int], dict] = {}
+        if _expand_nested:
+            nested_pairs = {
+                (TYPE_CODE_TO_NAME[m.group(1)], int(m.group(2)))
+                for body in fallback_bodies.values()
+                for m in _CITE_PATTERN.finditer(body)
+            }
+            nested = _resolve_targets(conn, list(nested_pairs), _expand_nested=False)
+
+        def _nested_title(m: "re.Match[str]") -> str:
+            meta = nested.get((TYPE_CODE_TO_NAME[m.group(1)], int(m.group(2))))
+            return (meta or {}).get("title") or ""
+
+        for key, body in fallback_bodies.items():
+            limit = TITLE_FALLBACK[key[0]][1]
+            out[key]["title"] = _CITE_PATTERN.sub(_nested_title, body)[:limit]
     return out
 
 
