@@ -60,6 +60,31 @@ def test_derive_scope_includes_direct_and_board_tagged_related_topics(temp_db, s
     assert set(scope) == {scope_topic, board_tid}
 
 
+def test_derive_scope_keeps_board_semantics_after_board_is_aliased(temp_db, scope_topic):
+    """boardを別タグのエイリアスにすると、topicのタグ付けはエイリアス先へ移る。
+    それでもboard付きだったtopicは2段目のスコープに入り続ける。"""
+    from src.services.tag_service import update_tag
+
+    activity_id = add_activity(
+        title="Scope Activity", description="d", tags=["domain:test"],
+        related=[{"type": "topic", "ids": [scope_topic]}], check_in=False,
+    )["activity_id"]
+    add_topic(title="掲示板タグを作る", description="d", tags=["domain:test", "掲示板"])
+    board_tid = add_topic(title="Board Topic", description="d", tags=["domain:test", "board"])["topic_id"]
+    add_relation("topic", scope_topic, [{"type": "topic", "ids": [board_tid]}])
+    plain_tid = add_topic(title="Plain Related Topic", description="d", tags=["domain:test"])["topic_id"]
+    add_relation("topic", scope_topic, [{"type": "topic", "ids": [plain_tid]}])
+
+    assert "error" not in update_tag("board", canonical="掲示板")
+
+    conn = get_connection()
+    try:
+        scope = derive_scope(conn, activity_id)
+    finally:
+        conn.close()
+    assert set(scope) == {scope_topic, board_tid}
+
+
 def test_derive_scope_does_not_extend_through_chained_board_topics(temp_db, scope_topic):
     """boardタグ付きtopicがさらに別のboardタグ付きtopicと関連していても、
     3段目のtopicはスコープに含まれないことを確認する（2段構成の境界）。

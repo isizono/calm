@@ -225,6 +225,15 @@ class TestFileStateRoundtrip:
 
         assert state.status == "absent"
 
+    def test_absent_when_file_is_not_valid_utf8(self, tmp_path):
+        """他ツールの途中書き込み等で不正なUTF-8になったファイルも、読み取り不能として'absent'になる。"""
+        path = tmp_path / "broken.md"
+        path.write_bytes(b"<!-- cc-memory:habits-projection format=1\n\xff\xfe broken\n")
+
+        state = habit_projection.read_file_state(path)
+
+        assert state.status == "absent"
+
     def test_absent_when_metadata_comment_missing(self, tmp_path):
         path = tmp_path / "broken.md"
         path.write_text("# 振る舞い\n\n本文のみ、メタデータコメントなし\n", encoding="utf-8")
@@ -259,6 +268,60 @@ class TestExport:
         habit_projection.export()
 
         assert list(projection_path.parent.glob(".cc-memory-habits-*.tmp")) == []
+
+    def test_non_utf8_existing_file_is_rewritten(self, temp_db, projection_path):
+        """既存ファイルが不正なUTF-8でも例外にせず、DBの内容で書き直す。"""
+        add_habit("書き直されるhabit")
+        projection_path.write_bytes(b"\xff\xfe\x00garbage")
+
+        result = habit_projection.export()
+
+        assert result["status"] == "written"
+        assert "書き直されるhabit" in projection_path.read_text(encoding="utf-8")
+
+    def test_concurrent_export_does_not_leave_the_older_body_last(self, temp_db, projection_path, monkeypatch):
+        """先に本文を組み立てたexportが、後から書かれた新しい本文を上書きしない。
+
+        1本目のexportが本文を組み立てた直後で止まっている間に、別のhabitをcommitして
+        2本目のexportを走らせる。直列化されていないと2本目が新しい本文を書いた後に
+        1本目が古い本文で上書きし、2本目のhabitがファイルから消える。
+        """
+        add_habit("先に作ったhabit")
+        original_render = habit_projection.render_body
+        first_rendered = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def spy_render(conn):
+            body = original_render(conn)
+            calls.append(body)
+            if len(calls) == 1:
+                first_rendered.set()
+                release_first.wait(timeout=5)
+            return body
+
+        monkeypatch.setattr(habit_projection, "render_body", spy_render)
+
+        first = threading.Thread(target=habit_projection.export)
+        first.start()
+        assert first_rendered.wait(timeout=5)
+
+        conn = get_connection()
+        try:
+            conn.execute("INSERT INTO habits (content) VALUES ('後から作ったhabit')")
+            conn.commit()
+        finally:
+            conn.close()
+        second = threading.Thread(target=habit_projection.export)
+        second.start()
+        second.join(timeout=0.5)
+        release_first.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+        content = projection_path.read_text(encoding="utf-8")
+        assert "先に作ったhabit" in content
+        assert "後から作ったhabit" in content
 
     def test_write_failure_returns_failed_status_without_raising(self, temp_db, tmp_path, monkeypatch):
         """書込失敗をchmodでなく「配置先が既にディレクトリ」で作る。
@@ -319,9 +382,17 @@ class TestExport:
         results = []
         errors = []
 
+        conn = get_connection()
+        try:
+            body = habit_projection.render_body(conn)
+        finally:
+            conn.close()
+
+        # export()は本文の組み立てと書き込みをロックで直列化するので、書き込み経路
+        # （exportとverify_and_healが共有する_write）を直接並行に呼んで一時ファイル名を確かめる
         def worker():
             try:
-                results.append(habit_projection.export(force=True))
+                results.append(habit_projection._write(body, force=True))
             except Exception as e:  # pragma: no cover - 発生したら即バグ
                 errors.append(e)
 
@@ -455,6 +526,37 @@ class TestVerifyAndHeal:
         assert result["status"] == "disabled"
         assert not projection_path.exists()
 
+    def test_disabled_overwrites_existing_projection_with_placeholder(self, temp_db, projection_path, monkeypatch):
+        """kill switchを立てた後のSessionStartで、停止前の本文が残ったファイルをプレースホルダにする
+        （残すとClaude Codeが古いhabitsを読み込み続ける）。"""
+        add_habit("止めたはずのhabit")
+        monkeypatch.setattr(config, "HABITS_RULES_EXPORT_ENABLED", False)
+
+        conn = get_connection()
+        try:
+            result = habit_projection.verify_and_heal(conn)
+        finally:
+            conn.close()
+
+        assert result["status"] == "disabled"
+        content = projection_path.read_text(encoding="utf-8")
+        assert "止めたはずのhabit" not in content
+        assert "投影は停止中" in content
+
+    def test_non_utf8_file_heals_as_absent(self, temp_db, projection_path):
+        """不正なUTF-8のファイルでも例外にせず、'absent'として作り直す。"""
+        add_habit("作り直されるhabit")
+        projection_path.write_bytes(b"<!-- cc-memory:habits-projection format=1\n\xff\xfe broken\n")
+
+        conn = get_connection()
+        try:
+            result = habit_projection.verify_and_heal(conn)
+        finally:
+            conn.close()
+
+        assert result["status"] == "healed_absent"
+        assert "作り直されるhabit" in projection_path.read_text(encoding="utf-8")
+
     def test_healed_absent_returns_always_contents_and_manifest_for_reuse(self, temp_db, projection_path):
         """healed_absentはalways_contents/manifestを併せて返す（hook側の
         フォールバック注入がDBへ再クエリせず再利用するための値）"""
@@ -566,6 +668,31 @@ class TestWritePathIntegration:
         get_habits(habit_id=habit_id)
 
         assert projection_path.stat().st_mtime == mtime_before
+
+    def test_get_habits_recall_of_decayed_habit_refreshes_projection(self, temp_db, projection_path):
+        """減衰してマニフェストから外れていたhabitをget_habits(habit_id)で引くと、
+        DB上はマニフェストへ戻るので、投影ファイルにも戻す。"""
+        conn = get_connection()
+        try:
+            _clear_seed_habits(conn)
+        finally:
+            conn.close()
+        habit_id = add_habit("ずっと前に作った振る舞い")["habit_id"]
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE habits SET created_at = datetime('now', '-200 days'), last_recalled_at = NULL WHERE id = ?",
+                (habit_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        habit_projection.export(force=True)
+        assert f"habit_id={habit_id}" not in projection_path.read_text(encoding="utf-8")
+
+        get_habits(habit_id=habit_id)
+
+        assert f"habit_id={habit_id}" in projection_path.read_text(encoding="utf-8")
 
     def test_add_habit_succeeds_even_when_export_raises(self, temp_db, monkeypatch):
         monkeypatch.setattr(

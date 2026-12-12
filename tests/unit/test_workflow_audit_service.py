@@ -268,7 +268,7 @@ class TestHumanWaitAge:
         ask_old = _ask("## 概要\n- 古い質問", activity, created=_ago(days=9))
         ask_new = _ask("新しい質問", activity, created=_ago(days=2))
         _, (cond,) = _goal(_activity("g"), "wait-goal", ("人が確かめる", "human"))
-        _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=5), cond))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?", (_ago(days=5), _ago(days=5), cond))
 
         finding = _only(_audit("human_wait_age"))
 
@@ -303,12 +303,33 @@ class TestHumanWaitAge:
 
     def test_fix_hint_points_to_goal_when_the_oldest_is_a_condition(self, temp_db):
         goal_id, (cond,) = _goal(_activity("g"), "old-goal", ("人の条件", "human"))
-        _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=20), cond))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?", (_ago(days=20), _ago(days=20), cond))
 
         finding = _only(_audit("human_wait_age"))
 
         assert finding["severity"] == "medium"
         assert finding["fix_hint"] == {"tool": "get_goal", "args": {"goal_id": goal_id}}
+
+    def test_binding_an_ask_does_not_reset_the_wait_age(self, temp_db):
+        """待ちが続いたまま条件にaskを結んでも（updated_atは動く）、待ち日数は待ち始めから数える。"""
+        activity = _activity()
+        _, (cond,) = _goal(activity, "bound-goal", ("人が確かめる", "human"))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?",
+                 (_ago(days=40), _ago(days=40), cond))
+
+        add_ask(question="確かめてもらえましたか", blocks=[activity], tags=["domain:test"], condition_ids=[cond])
+
+        finding = _only(_audit("human_wait_age"))
+        assert [(e["id_raw"], e["age_days"]) for e in finding["examples"]] == [(cond, 40)]
+
+    def test_reopened_condition_counts_from_when_it_was_last_satisfied(self, temp_db):
+        """満たしてから開き直した条件は、作った時刻ではなく最後に満たした時刻から数える。"""
+        _, (cond,) = _goal(_activity("g"), "reopened-goal", ("人の条件", "human"))
+        _execute("UPDATE goal_conditions SET created_at = ?, last_satisfied_at = ?, updated_at = ? WHERE id = ?",
+                 (_ago(days=40), _ago(days=3), _ago(days=1), cond))
+
+        finding = _only(_audit("human_wait_age"))
+        assert [(e["id_raw"], e["age_days"]) for e in finding["examples"]] == [(cond, 3)]
 
 
 class TestAutoAskNoise:

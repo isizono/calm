@@ -228,10 +228,16 @@ def get_habits(active: bool = True, habit_id: int | None = None) -> dict:
                 "status": habit["status"],
             })
 
-        return {
+        result = {
             "habits": habits,
             "total_count": len(habits),
         }
+        if habit_id is not None:
+            # last_recalled_atの更新で、減衰してマニフェストから外れていたhabitが
+            # 戻りうる。投影ファイルにも反映する（本文が変わらなければハッシュ一致で書かない）
+            from src.services import habit_projection
+            habit_projection.export_and_annotate(result)
+        return result
 
     except Exception as e:
         return {
@@ -433,12 +439,17 @@ def update_habit(
 
     conn = get_connection()
     try:
+        # 存在チェックとalwaysプールのラチェット検査を書き込みと同じトランザクションで
+        # 行う。DEFERREDのままだと並行する2つの昇格が同じ変更前合計を読んで両方通り、
+        # プールがmax(変更前合計, 定員)を超えうる
+        conn.execute("BEGIN IMMEDIATE")
         # 存在チェック
         row = conn.execute(
             "SELECT * FROM habits WHERE id = ?",
             (habit_id,),
         ).fetchone()
         if not row:
+            conn.rollback()
             return {
                 "error": {
                     "code": "NOT_FOUND",
@@ -458,6 +469,7 @@ def update_habit(
             status=status,
         )
         if gate_error is not None:
+            conn.rollback()
             return gate_error
 
         # 動的SQL構築

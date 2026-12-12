@@ -3,6 +3,7 @@
 ファイルの取り込み・退避は tmp_path の下に .claude/skills・.claude/rules を作って試す。
 退避先（DBのあるディレクトリの下）は temp_db の一時ディレクトリに入る。
 """
+import os
 import sqlite3
 from pathlib import Path
 
@@ -314,6 +315,73 @@ class TestImportFile:
         )
         assert result["card"]["kind"] == "rule"
         assert result["card"]["title"] == "old-rule"
+
+    def test_import_skill_under_symlinked_skills_dir(self, temp_db, tmp_path):
+        """~/.claude/skills を dotfiles へのリンクで置く構成でも、Claude Code が読む場所を指せば取り込める。"""
+        real = tmp_path / "dotfiles" / "skills" / "deploy"
+        real.mkdir(parents=True)
+        (real / "SKILL.md").write_text("---\nname: deploy\ndescription: デプロイ手順\n---\n本文\n", encoding="utf-8")
+        claude = tmp_path / "home" / ".claude"
+        claude.mkdir(parents=True)
+        os.symlink(tmp_path / "dotfiles" / "skills", claude / "skills")
+
+        result = _import("deploy", claude / "skills" / "deploy")
+
+        assert result["card"]["kind"] == "skill"
+        assert _card_row("deploy")["source_path"] == str(real.resolve())
+
+    def test_import_rule_under_symlinked_rules_dir(self, temp_db, tmp_path):
+        real = tmp_path / "dotfiles" / "rules"
+        real.mkdir(parents=True)
+        (real / "style.md").write_text("# 書き方\n本文\n", encoding="utf-8")
+        claude = tmp_path / "home" / ".claude"
+        claude.mkdir(parents=True)
+        os.symlink(real, claude / "rules")
+
+        result = _import("style", claude / "rules" / "style.md", summary="書き方のルール")
+
+        assert result["card"]["kind"] == "rule"
+        assert _card_row("style")["source_path"] == str((real / "style.md").resolve())
+
+    def test_symlinked_skill_dir_itself_is_still_rejected(self, temp_db, tmp_path):
+        real = tmp_path / "elsewhere" / "deploy"
+        real.mkdir(parents=True)
+        (real / "SKILL.md").write_text("x", encoding="utf-8")
+        skills = tmp_path / ".claude" / "skills"
+        skills.mkdir(parents=True)
+        os.symlink(real, skills / "deploy")
+
+        result = _import("deploy", skills / "deploy")
+
+        assert result["error"]["code"] == "FILE_ERROR"
+
+    def test_symlinked_skill_dir_via_skill_md_is_still_rejected(self, temp_db, tmp_path):
+        """SKILL.md を指しても、その親（skill のディレクトリ）がリンクなら扱わない。"""
+        real = tmp_path / "elsewhere" / "deploy"
+        real.mkdir(parents=True)
+        (real / "SKILL.md").write_text("x", encoding="utf-8")
+        skills = tmp_path / ".claude" / "skills"
+        skills.mkdir(parents=True)
+        os.symlink(real, skills / "deploy")
+
+        result = _import("deploy", skills / "deploy" / "SKILL.md")
+
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert _card_row("deploy") is None
+
+    def test_dotdot_through_symlink_does_not_count_as_under_rules(self, temp_db, tmp_path):
+        """rules の下のリンクを '..' で抜けた先は、字面が rules の下に見えても扱わない。"""
+        outside = tmp_path / "outside"
+        (outside / "inner").mkdir(parents=True)
+        (outside / "secret.md").write_text("# 外\n", encoding="utf-8")
+        rules = tmp_path / ".claude" / "rules"
+        rules.mkdir(parents=True)
+        os.symlink(outside / "inner", rules / "link")
+
+        result = _import("secret", str(rules / "link") + "/../secret.md", summary="外のファイル")
+
+        assert result["error"]["code"] == "FILE_ERROR"
+        assert (outside / "secret.md").exists()
 
     @pytest.mark.parametrize(
         "relative",

@@ -410,14 +410,15 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
     全てcompleted・shelvedか、属するactivityが1件も無い（activityの削除で
     goal_activitiesが空になった）ならstale（作業は閉じたのにgoalが未判定）。
     activityは1件だけ添える（waitingは未完了のうち最小id、staleは最小id、
-    属するactivityが無ければNone）。経過日数は条件のupdated_at
-    から数える（条件に開いた時刻の列が無く、最後に動いた時刻での近似。条件の
-    編集でリセットされる）。どちらも古い順。total_countはlimitに依らない。
+    属するactivityが無ければNone）。経過日数は条件を作った時刻（開き直した
+    条件は最後に満たした時刻）から数える（wait_evidence_service.HUMAN_WAIT_SINCE_SQL。
+    askを結ぶ・noteを直すといった待ちが続いたままの操作では数え直さない）。どちらも古い順。total_countはlimitに依らない。
     """
     finished = {"completed", "shelved"}
     rows = conn.execute(
         """
-        SELECT gc.id AS cond_id, gc.statement, gc.updated_at, gc.bound_type, gc.bound_id,
+        SELECT gc.id AS cond_id, gc.statement, """ + wait_evidence_service.HUMAN_WAIT_SINCE_SQL + """ AS since,
+               gc.bound_type, gc.bound_id,
                g.handle AS goal_handle,
                a.id AS act_id, a.title, a.status
         FROM goal_conditions gc
@@ -425,7 +426,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
         LEFT JOIN goal_activities ga ON ga.goal_id = gc.goal_id
         LEFT JOIN activities a ON a.id = ga.activity_id
         WHERE """ + wait_evidence_service.HUMAN_WAIT_CONDITION_WHERE + """
-        ORDER BY gc.updated_at ASC, gc.id ASC, a.id ASC
+        ORDER BY since ASC, gc.id ASC, a.id ASC
         """
     ).fetchall()
 
@@ -446,7 +447,7 @@ def _collect_goal_human_conditions(conn: sqlite3.Connection, *, limit: int, now:
             "id": r["cond_id"],
             "statement": r["statement"],
             "goal_handle": r["goal_handle"],
-            "days_open": _days_since(r["updated_at"], now),
+            "days_open": _days_since(r["since"], now),
             "activity": activity,
         }
         if r["bound_type"] == "ask":
