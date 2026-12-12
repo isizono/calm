@@ -163,6 +163,8 @@ class TestDebounceRevertNoShutdown:
 class TestExcludedDirs:
     EXCLUDED_DIR_NAMES = [
         "__pycache__", ".venv", ".git", ".pytest_cache", ".in_use", ".trees",
+        # 開発ツールのキャッシュ。リポジトリ直下でlintや型検査を回すと書き換わる
+        ".ruff_cache", ".mypy_cache",
     ]
 
     def test_excluded_dir_names_do_not_affect_hash_at_any_depth(self, tmp_path):

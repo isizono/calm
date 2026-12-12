@@ -48,11 +48,15 @@ DEBOUNCE_ENV = "CALM_STALENESS_DEBOUNCE_SEC"
 # ファイルが作成・削除される運用中ディレクトリで、除外しないと他セッションの
 # 接続/切断のたびに陳腐化と誤検知し「1時間おきに無条件で自死する」有害な
 # 挙動になる（実機検証済み）。
+# `.ruff_cache` `.mypy_cache` は開発ツールのキャッシュで、リポジトリ直下で
+# lintや型検査を回すたびに書き換わる。コードの更新ではないので刈る。
 EXCLUDED_DIR_NAMES = frozenset({
     "__pycache__",
     ".venv",
     ".git",
     ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
     ".in_use",
     ".trees",
 })
