@@ -144,10 +144,11 @@ def _extract_revert_section(pr_body: str) -> str:
 def _extract_revert_declaration(pr_body: str) -> str | None:
     """PR body の `## Revert` セクションから R1/R2 の自己申告を読み取る。
 
-    テンプレのガイドコメントをそのまま残した(R1/R2 両方が文中に出る)場合や
-    どちらも書かれていない場合は None を返し、突き合わせを行わない。
+    テンプレのガイドコメント(`<!-- ... -->`)は除いてから読む。コメントの外に
+    R1/R2 の両方が書かれている場合やどちらも書かれていない場合は None を返し、
+    突き合わせを行わない。
     """
-    section = _extract_revert_section(pr_body)
+    section = re.sub(r"<!--.*?-->", "", _extract_revert_section(pr_body), flags=re.S)
     has_r1 = re.search(r"\bR1\b", section) is not None
     has_r2 = re.search(r"\bR2\b", section) is not None
     if has_r1 and not has_r2:
@@ -234,14 +235,34 @@ def _load_pr_context() -> tuple[str, int, str, list[str], str]:
     return repo, int(pr_number), pr_body, labels, base_ref
 
 
+def _iter_paginated_items(text: str) -> list:
+    """`gh api --paginate` の出力を要素の列に平らにする。
+
+    複数ページあると gh は各ページの JSON 配列を `[...][...]` と連結して出すため、
+    1つの JSON として読めない。先頭から JSON 値を順に読み、配列は要素へ展開する。
+    """
+    decoder = json.JSONDecoder()
+    items: list = []
+    pos = 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            return items
+        value, pos = decoder.raw_decode(text, pos)
+        if isinstance(value, list):
+            items.extend(value)
+        else:
+            items.append(value)
+
+
 def _find_existing_comment(repo: str, pr_number: int) -> int | None:
     result = subprocess.run(
         ["gh", "api", f"repos/{repo}/issues/{pr_number}/comments", "--paginate"],
         capture_output=True,
         check=True,
     )
-    comments = json.loads(result.stdout.decode("utf-8"))
-    for comment in comments:
+    for comment in _iter_paginated_items(result.stdout.decode("utf-8")):
         if isinstance(comment, dict) and PR_SIZE_COMMENT_MARKER in (comment.get("body") or ""):
             return comment["id"]
     return None

@@ -217,6 +217,20 @@ def test_check_revert_mismatch_untouched_template_guide_is_ambiguous():
     assert check_revert_mismatch(body, migrations_touched=True) is None
 
 
+def test_check_revert_mismatch_reads_declaration_below_kept_template_guide():
+    """テンプレのガイドコメント(R1/R2 両方を含む)を残したまま R1 と書いた本文でも、
+    コメントの外の申告を読んで migration 接触との食い違いを指摘する。"""
+    body = (
+        "## Revert\n\n<!--\n"
+        "R1: migration 非接触。revert commit のみで戻る。\n"
+        "R2: migration 接触。戻し方(スナップショット復元 or 逆 migration)を具体的に書く。\n"
+        "-->\n\nR1\n"
+    )
+    note = check_revert_mismatch(body, migrations_touched=True)
+    assert note is not None
+    assert note.startswith("Revert 分類が R1(migration 非接触)と申告されていますが")
+
+
 def test_check_revert_mismatch_no_revert_section_is_none():
     body = "## 概要\n\n何か\n"
     assert check_revert_mismatch(body, migrations_touched=True) is None
@@ -351,6 +365,28 @@ def test_upsert_pr_comment_creates_new_when_none_exists(monkeypatch):
     post_calls = [c for c in calls if "POST" in c]
     assert len(post_calls) == 1
     assert "repos/owner/repo/issues/42/comments" in post_calls[0]
+
+
+def test_upsert_pr_comment_finds_existing_on_later_page(monkeypatch):
+    """`gh api --paginate` が複数ページを `[...][...]` と連結して出しても、
+    2ページ目以降にある既存コメントを見つけて PATCH する(新規投稿で重複させない)。"""
+    calls: list[list[str]] = []
+    page1 = [{"id": i, "body": "other"} for i in range(1, 31)]
+    page2 = [{"id": 999, "body": f"{PR_SIZE_COMMENT_MARKER}\nold"}]
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["gh", "api"] and "--paginate" in cmd:
+            return _FakeCompletedProcess(stdout=(json.dumps(page1) + "\n" + json.dumps(page2)).encode("utf-8"))
+        return _FakeCompletedProcess()
+
+    monkeypatch.setattr("scripts.pr_size_check.subprocess.run", fake_run)
+    upsert_pr_comment("owner/repo", 42, "new body")
+
+    assert [c for c in calls if "POST" in c] == []
+    patch_calls = [c for c in calls if "PATCH" in c]
+    assert len(patch_calls) == 1
+    assert "repos/owner/repo/issues/comments/999" in patch_calls[0]
 
 
 def test_upsert_pr_comment_patches_existing(monkeypatch):
