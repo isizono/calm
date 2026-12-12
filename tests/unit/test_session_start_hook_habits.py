@@ -8,6 +8,8 @@ failed_stale/failed_absent の分岐（バグ修正確認）・body再利用に�
 クエリの回避（効率性修正確認）・SessionStart(source=compact) 時の強制再注入
 （マージ前ゲート対応確認）を、実DB往復なしで決定論的に検証する。
 """
+import pytest
+
 from hooks import session_start_hook
 from src.db import get_connection
 from src.services import habit_projection
@@ -251,3 +253,44 @@ class TestBuildHabitsSectionCompactSource:
 
         assert result_default == ""
         assert result_startup == ""
+
+
+class TestBuildHabitsSectionCodex:
+    """Codexは ~/.claude/rules を読まないため、投影ファイルの鮮度に関わらずalways層を全文注入する"""
+
+    @pytest.mark.parametrize("status", ["fresh", "healed_stale"])
+    def test_codex_gets_full_always_layer(self, temp_db, monkeypatch, status):
+        monkeypatch.setenv("CALM_HARNESS", "codex")
+        monkeypatch.setattr(
+            habit_projection,
+            "verify_and_heal",
+            lambda conn: {
+                "status": status,
+                "body": "x",
+                "always_contents": ["常時の振る舞いA"],
+                "manifest": [],
+            },
+        )
+        conn = get_connection()
+        try:
+            result = session_start_hook._build_habits_section(conn, source="startup")
+        finally:
+            conn.close()
+
+        assert result == "# 振る舞い\n- 常時の振る舞いA\n"
+
+    def test_claude_code_keeps_fresh_empty(self, temp_db, monkeypatch):
+        """CALM_HARNESS未設定（Claude Code）ではfresh時は従来通り何も注入しない"""
+        monkeypatch.delenv("CALM_HARNESS", raising=False)
+        monkeypatch.setattr(
+            habit_projection,
+            "verify_and_heal",
+            lambda conn: {"status": "fresh", "body": "x", "always_contents": ["常時の振る舞いA"], "manifest": []},
+        )
+        conn = get_connection()
+        try:
+            result = session_start_hook._build_habits_section(conn, source="startup")
+        finally:
+            conn.close()
+
+        assert result == ""
