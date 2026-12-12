@@ -418,7 +418,7 @@ def add_logs(items: list[dict]) -> dict:
         - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
-          activity/decision等に束縛済み・束縛先が振り分け前のメタaskならitemエラー
+          activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
@@ -1213,8 +1213,7 @@ def update_goal(
     答えを書いた記録で閉じるならadd_logs/add_decisionsのresolvesが1回で済む。
 
     reopen_reasonは判定済みgoalをclosed=0に、判定時に自動でwaivedにした条件をopen(noteも元)に、
-    goal_judgeで閉じたactivityをpendingに戻し(判定済みの間に束縛先のaskが閉じた条件は、
-    askの状態に合わせて閉じる)、signal_events(goal_rollback)に積んでから
+    goal_judgeで閉じたactivityをpendingに戻し、signal_events(goal_rollback)に積んでから
     changes/statementを適用する(単独でも可)。
 
     Args:
@@ -2469,9 +2468,9 @@ def add_ask(
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
         （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embeddingサーバー未起動時やembeddingの保存・検索に失敗したときは空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。ask作成後にタグ解決などが失敗した
-        場合は"id"も含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
+        各最大3件、embedding不調時は空）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
+        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(
         question,
