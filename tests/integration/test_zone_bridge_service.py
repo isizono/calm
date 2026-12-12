@@ -26,7 +26,7 @@ class FakeZone:
     def put_document(self, doc: Document) -> Document:
         key = f"{doc.space}:{doc.path}"
         current = self.docs.get(key)
-        if current is not None and doc.base_version != current.version:
+        if current is not None and doc.base_version and doc.base_version != current.version:
             raise Conflict(409, "VERSION_CONFLICT", "先に変わっている")
         self.puts.append(doc)
         self.docs[key] = doc
@@ -143,6 +143,36 @@ class TestPublish:
         assert fake.docs["team:memo.md"].body == "別の中身\n"
         assert zone._load_state()["team:memo.md"]["version"] == before
 
+    def test_failure_on_one_entry_keeps_what_was_already_pushed(self, fake, tmp_path, monkeypatch):
+        a, b = _material(title="A"), _material(title="B")
+        _write_list(tmp_path, f"space: team\ncalm:material:{a} a.md\ncalm:material:{b} b.md\n")
+        real_put = fake.put_document
+
+        def put(doc):
+            if doc.path == "b.md":
+                raise RuntimeError("途中で落ちた")
+            return real_put(doc)
+
+        monkeypatch.setattr(fake, "put_document", put)
+        report = zone.publish(client=fake)
+
+        assert report["pushed"] == ["team:a.md"]
+        assert report["errors"][0]["target"] == "team:b.md"
+        assert set(zone._load_state()) == {"team:a.md"}
+
+    def test_conflict_with_the_same_version_counts_as_pushed(self, fake, tmp_path):
+        mid = _material(content="一版目")
+        _write_list(tmp_path, f"space: team\ncalm:material:{mid} memo.md\n")
+        zone.publish(client=fake)
+        # 前回の上げは届いていたが、状態ファイルに書く前に止まっていた
+        pushed = fake.docs["team:memo.md"]
+        zone._save_state({"team:memo.md": {"version": "sha256:old", "source": pushed.source}})
+
+        report = zone.publish(client=fake)
+
+        assert report["pushed"] == ["team:memo.md"] and not report.get("conflicts")
+        assert zone._load_state()["team:memo.md"]["version"] == pushed.version
+
     def test_dry_run_touches_nothing(self, fake, tmp_path):
         mid = _material()
         _write_list(tmp_path, f"space: team\ncalm:material:{mid} memo.md\n")
@@ -192,6 +222,18 @@ class TestEditRequests:
         # 取り込んだ中身は次の上げ直しで載る
         assert zone.publish(client=fake)["pushed"] == ["team:memo.md"]
         assert fake.docs["team:memo.md"].body == "直した本文\n"
+
+    def test_merge_refuses_material_with_internal_references(self, fake, tmp_path):
+        other = _material(title="別の資材")
+        mid, doc = self._published_material(fake, tmp_path, content=f"詳しくは M#{other} を見る")
+        before = get_material(mid)["content"]
+        fake.edit_requests["e1"] = EditRequest(space="team", path="memo.md", base_version=doc.version, body="x\n")
+
+        result = zone.merge_edit_request("e1")
+
+        assert result["error"]["code"] == "HAS_REFERENCES"
+        assert get_material(mid)["content"] == before
+        assert fake.closed == []
 
     def test_merge_stops_when_local_changed(self, fake, tmp_path):
         from src.services.material_service import update_material

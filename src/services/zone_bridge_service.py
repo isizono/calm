@@ -210,7 +210,10 @@ def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
     """一覧に従って、変わったものを上げ、一覧から外れたものを下ろす。
 
     上げるときは、前回上げた版を Base-Version に付ける。zone側で先に変わっていれば
-    （担当が替わった等）409が返るので、上書きせず conflicts に積む。
+    409が返るので、上書きせず conflicts に積む（zoneの今の版が上げようとした版と同じなら、
+    前回の上げが届いていたとみなして済みにする）。zone側で担当が別の人に替わっていると
+    403が返り、errors に積む。
+    状態ファイルは1件上げるたび・下ろすたびに書き、途中で止まっても上げた分は覚えておく。
     """
     report = PublishReport(dry_run=dry_run)
     list_path = publish_list_path()
@@ -256,12 +259,14 @@ def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
             try:
                 client.put_document(doc)  # type: ignore[union-attr]
             except Conflict as e:
-                report.conflicts.append({"target": entry.target, "message": e.message})
-                continue
-            except (ZoneError, OSError) as e:
+                if not _already_there(client, doc):
+                    report.conflicts.append({"target": entry.target, "message": e.message})
+                    continue
+            except Exception as e:  # noqa: BLE001 — 1件の失敗で残りを止めない
                 report.errors.append({"target": entry.target, "message": str(e)})
                 continue
             state[entry.target] = {"version": doc.version, "source": doc.source}
+            _save_state(state)
             report.pushed.append(entry.target)
 
         for target in sorted(set(state) - wanted):
@@ -275,15 +280,21 @@ def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
                 if e.status != 404:
                     report.errors.append({"target": target, "message": str(e)})
                     continue
-            except OSError as e:
+            except Exception as e:  # noqa: BLE001
                 report.errors.append({"target": target, "message": str(e)})
                 continue
             del state[target]
-            report.removed.append(target)
-
-        if not dry_run:
             _save_state(state)
+            report.removed.append(target)
     return report.to_dict()
+
+
+def _already_there(client, doc: Document) -> bool:
+    """409のとき、zoneの今の版が上げようとした版と同じか（前回の上げが届いていたか）。"""
+    try:
+        return client.get_document(doc.space, doc.path).version == doc.version
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # --- 質問・取り寄せ・受け箱 ---
@@ -394,6 +405,10 @@ def merge_edit_request(request_id: str) -> dict:
             return {"error": {"code": "NOT_FOUND", "message": f"出どころ {source} が無い"}}
         if compute_version(*current) != req.base_version:
             return {"error": {"code": "CONFLICT", "message": "手元が依頼のもとにした版から変わっている"}}
+        if _has_internal_references(material_id):
+            # zoneには参照を題名だけにした形で載っている。依頼の本文で上書きすると参照が消える。
+            return {"error": {"code": "HAS_REFERENCES",
+                              "message": "この資材は他の記録への参照を含むので、依頼の中身を見て手で直す"}}
         from src.services.material_service import update_material
 
         result = update_material(material_id, content=req.body, title=(req.title or None))
@@ -413,6 +428,18 @@ def merge_edit_request(request_id: str) -> dict:
 
     closed = client.close_edit_request(request_id, STATUS_MERGED)
     return {"id": closed.id, "status": closed.status, "source": source}
+
+
+def _has_internal_references(material_id: int) -> bool:
+    conn = get_connection(load_vec=False)
+    try:
+        rows = _fetch_rows_for_type_with_conn(conn, "material", [material_id])
+        if not rows:
+            return False
+        raw = (row_to_dict(rows[0]).get("content") or "").strip()
+        return _readable(conn, raw).strip() != raw
+    finally:
+        conn.close()
 
 
 def reject_edit_request(request_id: str, note: str = "") -> dict:

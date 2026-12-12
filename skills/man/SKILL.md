@@ -320,6 +320,10 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 | `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
+| `CALM_ZONE_URL` | （なし） | チームの公式文書置き場（zone）のURL。設定したときだけzoneの道具が出る。詳しくは`docs/zone.md` |
+| `CALM_ZONE_TOKEN` | （なし） | zoneのWeb画面で発行したトークン |
+| `CALM_ZONE_PUBLISH_LIST` | `<DBと同じフォルダ>/zone-publish.txt` | zoneに載せるものを並べた一覧ファイルのパス |
+| `CALM_ZONE_SYNC_INTERVAL` | `300` | zoneへの上げ直しを何秒ごとにするか。0で自動の上げ直しをしない |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
