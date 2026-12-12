@@ -3508,15 +3508,16 @@ if __name__ == "__main__":
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
         # セッションマネージャー初期化
-        _session_manager = SessionManager(
+        _session_manager = _manager = SessionManager(
             on_session_removed=lambda sid, reason: session_ledger_service.mark_ended(sid, reason),
         )
 
-        def _shutdown_server() -> bool:
+        def _shutdown_server(still_wanted: Callable[[], bool] | None = None) -> bool:
             """ウォッチドッグから呼ばれるシャットダウンハンドラ
 
             処理中のMCPリクエストが無いときだけSIGINTを送る。待ち上限内に
-            捌けなければ送らずFalseを返す。
+            捌けなければ送らずFalseを返す。still_wantedは送る直前に停止の理由が
+            まだあるかを確かめる（shutdown_when_idle参照）。
 
             os.kill(os.getpid(), signal.SIGINT)はWindowsではTerminateProcess
             相当になりfinallyのrelease()が走らない。signal.raise_signalは
@@ -3527,9 +3528,13 @@ if __name__ == "__main__":
                 logger.info("Shutdown triggered by watchdog, sending SIGINT")
                 signal.raise_signal(signal.SIGINT)
 
-            return shutdown_when_idle(_send)
+            return shutdown_when_idle(_send, still_wanted=still_wanted)
 
-        _session_manager.set_shutdown_callback(_shutdown_server)
+        # セッション0件での停止は、処理中のリクエストを待つ間に新しいセッションが
+        # 登録されたら見送る（繋いだばかりのセッションからサーバーを消さないため）。
+        _session_manager.set_shutdown_callback(
+            lambda: _shutdown_server(still_wanted=lambda: _manager.active_count == 0)
+        )
         _session_manager.start_watchdog()
 
         # ファイル陳腐化検知ウォッチドッグ（プラグイン更新後に古いコードで動き続けない
