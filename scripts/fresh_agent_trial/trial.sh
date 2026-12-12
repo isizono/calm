@@ -64,6 +64,18 @@ guard() {
 
 listening() { lsof -ti "tcp:$1" -sTCP:LISTEN 2>/dev/null || true; }
 
+# HOMEを差し替えると、macOSではいつものログインが見えなくなる。お試し用のトークンを
+# 本人がキーチェーンに入れてあれば、ここで読んでお試しのClaudeだけに渡す（画面にもファイルにも出さない）。
+KEYCHAIN_ITEM="calm-trial-oauth-token"
+load_trial_token() {
+  if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
+    local token
+    if token="$(security find-generic-password -a "${USER:-$(id -un)}" -s "${KEYCHAIN_ITEM}" -w 2>/dev/null)" && [ -n "${token}" ]; then
+      export CLAUDE_CODE_OAUTH_TOKEN="${token}"
+    fi
+  fi
+}
+
 # お試し環境の中で1コマンド動かす。HOMEをお試しのものにし、環境変数は PASS_ENV だけを引き継ぐ。
 # 依存のキャッシュ（uv・埋め込みモデル）だけは本物を使い回す。
 in_trial() {
@@ -199,7 +211,8 @@ EOF
   verdict="$(up_check_verdict "${TRIAL_REPORTS}/up-check.jsonl")"
   case "${verdict}" in
     "ok connected") ;;
-    ng*) echo "trial: お試しのHOMEではClaudeが動かなかった（ログインが引き継がれない可能性）。${TRIAL_REPORTS}/up-check.err を見て" >&2
+    ng*) echo "trial: お試しのHOMEではClaudeが動かなかった（ログインが引き継がれない可能性）。${TRIAL_REPORTS}/up-check.jsonl を見て" >&2
+         echo "trial: macOSなら、お試し用のトークンをキーチェーンの ${KEYCHAIN_ITEM} に入れてから回す（docs/fresh-agent-trial.md）" >&2
          echo "trial: 環境は残してある。片付けは down" >&2; exit 2 ;;
     *) echo "trial: CALMにつながらなかった（${verdict#* }）。${TRIAL_REPORTS}/up-check.jsonl を見て。片付けは down" >&2; exit 2 ;;
   esac
@@ -319,6 +332,8 @@ cmd_all() {
   fi
   cmd_down --keep-reports
 }
+
+load_trial_token
 
 case "${1:-}" in
   up) shift; cmd_up "$@" ;;

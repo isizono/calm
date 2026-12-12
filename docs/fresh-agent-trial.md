@@ -33,7 +33,18 @@ scripts/fresh_agent_trial/trial.sh all --ref <試すブランチ>
 
 `--ref`はoriginにあればoriginの最新を使う（本番のマシンの手元のブランチは古いことが多いため）。手元にしかないブランチと`HEAD`は手元を使う。まだコミットしていない変更は入らない。
 
-立ち上げの最後に、お試しのHOMEで1セッション動かし、Claudeが動くこと・お試しのCALMにつながること・お試しのポートでサーバーが上がったことを確かめる（このセッションの分だけ、お試しのDBに記録が入る）。Claudeが動かなかったら、お試しのHOMEにログインが引き継がれていない。`/tmp/calm-trial/reports/up-check.err`を見る。macOSでは、HOMEを差し替えるとログイン情報が見つからないことがある。そのときは`claude setup-token`で作ったトークンを`CLAUDE_CODE_OAUTH_TOKEN`に入れてから動かす（`trial.sh`はこの変数をお試しに引き継ぐ）。ログイン情報をファイルに書き出して渡す手は使わない。
+立ち上げの最後に、お試しのHOMEで1セッション動かし、Claudeが動くこと・お試しのCALMにつながること・お試しのポートでサーバーが上がったことを確かめる（このセッションの分だけ、お試しのDBに記録が入る）。
+
+### ログイン
+
+macOSではHOMEを差し替えるといつものログインが見えなくなり、立ち上げの確認で「Not logged in」になって止まる。お試し用のトークンを一度だけ本人が作り、キーチェーンに入れておく。
+
+```sh
+claude setup-token
+security add-generic-password -a "$USER" -s calm-trial-oauth-token -w
+```
+
+2行目は貼り付けを求めてくるので、1行目で出たトークンを貼る。`trial.sh`は`CLAUDE_CODE_OAUTH_TOKEN`が無いときだけこの項目を読み、お試しのClaudeにだけ渡す。トークンは画面にもファイルにも出さない。要らなくなったら`security delete-generic-password -s calm-trial-oauth-token`で消す。`CLAUDE_CODE_OAUTH_TOKEN`を自分で入れて動かしてもよい。
 
 ## シナリオ
 
