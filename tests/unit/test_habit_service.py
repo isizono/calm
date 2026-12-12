@@ -1,5 +1,6 @@
 """habit_serviceのユニットテスト"""
 import sqlite3
+import threading
 
 import pytest
 
@@ -913,6 +914,61 @@ class TestAlwaysPromotionGate:
 
         assert "error" not in result
         assert result["content"] == "あ" * 95
+
+    def test_concurrent_promotions_cannot_both_pass_the_pool_ratchet(self, temp_db, monkeypatch):
+        """2つの昇格が並行しても、同じ変更前合計を読んで両方通ることはない。
+
+        1本目がプール合計を読んだ直後で止まっている間に2本目を走らせる。検査と書き込みが
+        同じ書き込みトランザクションに入っていないと、2本目も同じ合計を読んで通り、
+        プールが定員を超える。
+        """
+        from src.services import habit_service
+
+        conn = get_connection()
+        try:
+            _neutralize_seed_always_pool(conn)
+            _make_always(conn, "あ" * (ALWAYS_POOL_CAPACITY - 80))
+        finally:
+            conn.close()
+        first_id = add_habit("い" * 50)["habit_id"]
+        second_id = add_habit("う" * 50)["habit_id"]
+
+        original_total = habit_service._always_pool_total_with_conn
+        first_read = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def spy_total(conn):
+            total = original_total(conn)
+            calls.append(total)
+            if len(calls) == 1:
+                first_read.set()
+                release_first.wait(timeout=5)
+            return total
+
+        monkeypatch.setattr(habit_service, "_always_pool_total_with_conn", spy_total)
+        results = {}
+        first = threading.Thread(target=lambda: results.update(first=update_habit(first_id, trigger_mode="always")))
+        second = threading.Thread(target=lambda: results.update(second=update_habit(second_id, trigger_mode="always")))
+        first.start()
+        assert first_read.wait(timeout=5)
+        second.start()
+        second.join(timeout=0.5)
+        release_first.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+        assert results["first"]["trigger_mode"] == "always"
+        assert results["second"]["error"]["code"] == "VALIDATION_ERROR"
+        conn = get_connection()
+        try:
+            total = conn.execute(
+                "SELECT SUM(LENGTH(content)) AS t FROM habits "
+                "WHERE active = 1 AND status = 'active' AND trigger_mode = 'always'"
+            ).fetchone()["t"]
+        finally:
+            conn.close()
+        assert total == ALWAYS_POOL_CAPACITY - 30
 
 
 class TestArchivedAlwaysHabit:
