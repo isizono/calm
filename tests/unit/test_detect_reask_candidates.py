@@ -268,6 +268,21 @@ class TestMalformedLines:
 
         assert len(candidates) == 2
 
+    def test_non_object_json_lines_are_skipped(self, tmp_path):
+        """JSONとしては読めるがオブジェクトでない行（数値・配列・null）も不正行として飛ばす。"""
+        lines = [
+            "123",
+            "[]",
+            "null",
+            json.dumps(_user_text("これ前に決めなかったっけ"), ensure_ascii=False),
+        ]
+        path = _write_raw(tmp_path, lines)
+        candidates = extract_candidates(path)
+
+        assert [(c["kind"], c["text"], c["turn"]) for c in candidates] == [
+            ("user_correction", "これ前に決めなかったっけ", 0)
+        ]
+
 
 # --- 網羅性の指摘: 複数tool_use / 複数question / question欠落 / turn / context_snippet ---
 
@@ -361,6 +376,59 @@ class TestContextSnippet:
         candidates = extract_candidates(path)
 
         assert candidates[0]["context_snippet"] == "これ前に決めなかったっけ?"
+
+
+class TestCodexRollout:
+    def test_user_correction_in_codex_rollout_is_extracted(self, make_transcript):
+        """Codex の rollout（event_msg/item_completed の UserMessage）でもユーザー訂正発話を拾う。"""
+        entries = [
+            {"type": "session_meta", "payload": {"id": "s"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": "これ前に決めなかったっけ"}]},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "また同じ話してる"}]},
+                },
+            },
+        ]
+        path = make_transcript(entries)
+        candidates = extract_candidates(path)
+
+        assert candidates == [
+            {
+                "kind": "user_correction",
+                "turn": 1,
+                "text": "これ前に決めなかったっけ",
+                "context_snippet": "これ前に決めなかったっけ",
+            }
+        ]
+
+
+class TestCapCountsOnlyEligible:
+    def test_excluded_candidates_do_not_use_up_the_cap(self, make_transcript):
+        """除外辞書に当たる候補は上限に数えず、その後ろの通常候補まで読み進める。"""
+        entries = [_assistant_ask([{"question": f"どっちがいい？{i}"}]) for i in range(3)]
+        entries.append(_assistant_ask([{"question": "前回の保存先はどこでしたか"}]))
+        path = make_transcript(entries)
+        candidates = extract_candidates(path, max_candidates=3)
+
+        assert [c["text"] for c in candidates if "excluded_reason" not in c] == ["前回の保存先はどこでしたか"]
+        assert [c["excluded_reason"] for c in candidates if "excluded_reason" in c] == ["opinion_request"] * 3
+
+    def test_excluded_candidates_are_kept_up_to_the_cap(self, make_transcript):
+        """除外候補の保持も上限件数までに抑え、巨大なtranscriptでもメモリが増え続けない。"""
+        entries = [_assistant_ask([{"question": f"どっちがいい？{i}"}]) for i in range(10)]
+        path = make_transcript(entries)
+        candidates = extract_candidates(path, max_candidates=3)
+
+        assert [c["text"] for c in candidates] == ["どっちがいい？0", "どっちがいい？1", "どっちがいい？2"]
 
 
 class TestTurnNumbering:
