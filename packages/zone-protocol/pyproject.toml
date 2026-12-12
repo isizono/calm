@@ -1,0 +1,13 @@
+[project]
+name = "zone-protocol"
+version = "1.0.0"
+description = "ZONE/1: CALMとzone（チームの公式文書置き場）がやり取りするメッセージの形と経路"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

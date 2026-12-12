@@ -3368,6 +3368,12 @@ async def session_unregister(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+# zone（チームの公式文書置き場）のツール。CALM_ZONE_URL が設定されているときだけ登録する
+from src.zone_tools import register_zone_tools  # noqa: E402
+
+register_zone_tools(mcp, start_sync=False)
+
+
 # サーバー起動
 from src.http_config import HTTP_HOST, HTTP_PORT  # noqa: E402
 
@@ -3547,6 +3553,9 @@ if __name__ == "__main__":
 
         try:
             _start_embedding_warmup()
+            from src.services.zone_bridge_service import start_sync_thread as _start_zone_sync
+
+            _start_zone_sync()
             logger.info(f"Starting HTTP server on {HTTP_HOST}:{HTTP_PORT}")
             mcp.run(
                 transport="http",

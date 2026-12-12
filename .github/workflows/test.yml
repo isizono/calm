@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - name: unit
-            path: tests/unit tests/test_migrations tests/services
+            path: tests/unit tests/test_migrations tests/services packages/zone-protocol/tests
           - name: integration-e2e
             path: tests/integration tests/e2e
 
