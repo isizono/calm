@@ -304,7 +304,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 ### 4.3 上限値
 - 一括追加系（`add_logs` / `add_decisions`）: 最大10件
 - `get_by_ids`: 最大20件
-- `get_logs` / `get_decisions`: limit最大30
+- `get_logs` / `get_decisions`: limit最大30（1未満は`INVALID_PARAMETER`）
 - `search`: limit最大50
 - `get_timeline`: limit最大100
 - `get_map`: max_depth上限10

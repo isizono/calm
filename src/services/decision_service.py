@@ -641,6 +641,10 @@ def get_decisions(
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
+    if limit < 1:
+        # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
+        return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
+
     conn = get_connection()
     try:
         # limitを30件に制限
