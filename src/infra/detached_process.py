@@ -266,4 +266,12 @@ def popen_detached(
     """親から切り離した子プロセスを起動する。envがNoneなら親の環境変数を引き継ぐ。"""
     if sys.platform == "win32":
         return _popen_detached_windows(args, cwd, stdout, stderr, env)
-    return subprocess.Popen(args, cwd=cwd, stdout=stdout, stderr=stderr, start_new_session=True, env=env)
+    return subprocess.Popen(
+        args,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=stderr,
+        start_new_session=True,
+        env=env,
+    )

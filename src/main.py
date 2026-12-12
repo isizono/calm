@@ -3281,7 +3281,14 @@ async def health(_request: Request) -> JSONResponse:
 # セッションエンドポイント（HTTPモード用カスタムルート）
 @mcp.custom_route("/session/register", methods=["POST"])
 async def session_register(request: Request) -> JSONResponse:
-    """セッション登録エンドポイント"""
+    """セッション登録エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
@@ -3334,7 +3341,14 @@ async def session_register(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/session/unregister", methods=["POST"])
 async def session_unregister(request: Request) -> JSONResponse:
-    """セッション解除エンドポイント"""
+    """セッション解除エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
@@ -3440,6 +3454,27 @@ def _setup_server_logging(db_path: str) -> Path:
     return log_dir
 
 
+# 止めた直後に起動し直したとき、終了処理中の旧サーバーがポートとロックを
+# 手放すのを待つ最大秒数。
+_PREVIOUS_SERVER_EXIT_WAIT_SEC = 10.0
+
+
+def _wait_for_port_free(host: str, port: int, wait_sec: float) -> bool:
+    """ポートにbindできるまで最大wait_sec秒待つ。bindできたらTrue。"""
+    import time
+
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((host, port))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+
 if __name__ == "__main__":
     import argparse
     import signal
@@ -3462,6 +3497,23 @@ if __name__ == "__main__":
         _log_dir = _setup_server_logging(get_db_path())
         logger.info("Server log persisted to %s", _log_dir / "server.log")
 
+        # 既に別のサーバーが動いている（または起動中の）とき、DBに触れる前に
+        # 終了する。後から起動して終了するだけの重複プロセスが、動いている
+        # サーバーの下でmigrationを当てたり、そのサーバーのセッション行を
+        # 起動時の後始末で閉じたりしないため。
+        from src.infra.lock_file import acquire, release
+
+        # ポートの空き確認。止めた直後に起動し直したとき、終了処理中の旧サーバーが
+        # まだポートを持っていることがあるため、少しの間空くのを待つ。
+        if not _wait_for_port_free(HTTP_HOST, HTTP_PORT, _PREVIOUS_SERVER_EXIT_WAIT_SEC):
+            logger.error(f"Port {HTTP_PORT} is already in use")
+            raise SystemExit(1)
+
+        # ロックファイル取得（同じく終了処理中の旧サーバーのロックは消えるのを待つ）
+        if not acquire(HTTP_PORT, wait_sec=_PREVIOUS_SERVER_EXIT_WAIT_SEC):
+            logger.error("Failed to acquire lock file. Another server may be running.")
+            raise SystemExit(1)
+
     verify_sqlite_vec()
     init_database()
 
@@ -3471,7 +3523,6 @@ if __name__ == "__main__":
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     if args.transport == "http":
-        from src.infra.lock_file import acquire, release
         from src.infra.session_manager import SessionManager, read_liveness_timeout_sec
 
         # 前のサーバープロセスの時代からended_atが空のまま残っているsessions行を
@@ -3489,29 +3540,17 @@ if __name__ == "__main__":
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
-        # ポートの空き確認
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind((HTTP_HOST, HTTP_PORT))
-        except OSError as exc:
-            logger.error(f"Port {HTTP_PORT} is already in use")
-            raise SystemExit(1) from exc
-
-        # ロックファイル取得
-        if not acquire(HTTP_PORT):
-            logger.error("Failed to acquire lock file. Another server may be running.")
-            raise SystemExit(1)
-
         # セッションマネージャー初期化
-        _session_manager = SessionManager(
+        _session_manager = _manager = SessionManager(
             on_session_removed=lambda sid, reason: session_ledger_service.mark_ended(sid, reason),
         )
 
-        def _shutdown_server() -> bool:
+        def _shutdown_server(still_wanted: Callable[[], bool] | None = None) -> bool:
             """ウォッチドッグから呼ばれるシャットダウンハンドラ
 
             処理中のMCPリクエストが無いときだけSIGINTを送る。待ち上限内に
-            捌けなければ送らずFalseを返す。
+            捌けなければ送らずFalseを返す。still_wantedは送る直前に停止の理由が
+            まだあるかを確かめる（shutdown_when_idle参照）。
 
             os.kill(os.getpid(), signal.SIGINT)はWindowsではTerminateProcess
             相当になりfinallyのrelease()が走らない。signal.raise_signalは
@@ -3522,9 +3561,13 @@ if __name__ == "__main__":
                 logger.info("Shutdown triggered by watchdog, sending SIGINT")
                 signal.raise_signal(signal.SIGINT)
 
-            return shutdown_when_idle(_send)
+            return shutdown_when_idle(_send, still_wanted=still_wanted)
 
-        _session_manager.set_shutdown_callback(_shutdown_server)
+        # セッション0件での停止は、処理中のリクエストを待つ間に新しいセッションが
+        # 登録されたら見送る（繋いだばかりのセッションからサーバーを消さないため）。
+        _session_manager.set_shutdown_callback(
+            lambda: _shutdown_server(still_wanted=lambda: _manager.active_count == 0)
+        )
         _session_manager.start_watchdog()
 
         # ファイル陳腐化検知ウォッチドッグ（プラグイン更新後に古いコードで動き続けない

@@ -88,4 +88,4 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
 ### 4.3 返り値
 
 - 成功時: `{"signal": {...}}`（更新後の行。id は `id_raw` として返り、`session_id`/`fingerprint` は含まない。`refs`/`promoted_id`/`context` 内参照の `id_raw` 化も含め、`get_signals` と同じ整形）
-- 失敗時: `{"error": {"code": ..., "message": ...}}`
+- 失敗時: `{"error": {"code": ..., "message": ...}}`。`new` へ戻す行と同じ内容の `new` 行が別にある（再発で新しく記録された）場合は `CONFLICT` で、その行の id を `message` に含める（そちらをトリアージする）

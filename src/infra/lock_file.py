@@ -8,6 +8,7 @@ import logging
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import TypedDict
 
@@ -28,15 +29,22 @@ class LockInfo(TypedDict):
     start_time: str | None
 
 
-def acquire(port: int) -> bool:
+def acquire(port: int, wait_sec: float = 0.0) -> bool:
     """ロックファイルをアトミックに作成する。
 
     open('x')（O_CREAT | O_EXCL）でアトミックな排他作成を行う。
-    既にファイルが存在する場合はstale判定を行い、staleなら削除して再試行する。
-    プロセスが生存中であればFalseを返す。
+    既にファイルが存在する場合はstale判定（`is_lock_stale`）を行い、staleなら
+    削除して再試行する。記録した起動時刻のまま持ち主が生きていれば、ポートが
+    まだlistenしていない（起動中か終了処理中の）場合もFalseを返す。
+
+    `wait_sec`を渡すと、持ち主が生きていてポートが閉じている間はその秒数まで
+    持ち主の終了を待つ。止めた直後に起動し直す手順で、終了処理中の旧サーバーの
+    ロックに当たって起動に失敗しないため。待つ間にポートがlistenし始めたら
+    （起動中だった持ち主が立ち上がったら）すぐFalseを返す。
 
     Args:
         port: サーバーのポート番号
+        wait_sec: 生きている持ち主の終了を待つ最大秒数（既定0: 待たない）
 
     Returns:
         ロック取得に成功した場合True
@@ -55,8 +63,19 @@ def acquire(port: int) -> bool:
 
     # ファイルが既に存在する場合、stale判定
     existing = read()
-    if existing is not None and is_process_alive(existing["pid"]):
-        # PIDが生きていてもポートに応答がなければstale（PID再利用対策）
+    if existing is not None and is_lock_stale(existing):
+        logger.info(f"Removing stale lock file: pid={existing['pid']} (process gone or pid reused)")
+    elif existing is not None and existing.get("start_time") is not None:
+        # 記録した起動時刻のまま生きているプロセスは、ポートがまだ閉じていても
+        # 持ち主とみなす（ロックを取ってからlistenするまでの間の起動中サーバーの
+        # ロックを奪わないため）。終了処理中の持ち主ならwait_secまで消えるのを待つ。
+        if not _wait_for_holder_exit(existing, wait_sec):
+            logger.warning(f"Server already running or starting: pid={existing['pid']}")
+            return False
+        logger.info(f"Previous lock holder exited: pid={existing['pid']}")
+    elif existing is not None:
+        # 起動時刻が記録されていない（旧形式）ロックはPID再利用を見分けられない
+        # ため、ポートに応答があるときだけ持ち主が生きているとみなす。
         if is_port_listening(existing["port"]):
             logger.warning(
                 f"Server already running: pid={existing['pid']}, port={existing['port']}"
@@ -65,14 +84,35 @@ def acquire(port: int) -> bool:
         logger.info(
             f"Removing stale lock file: pid={existing['pid']} alive but port {existing['port']} not listening"
         )
-    elif existing is not None:
-        logger.info(f"Removing stale lock file: pid={existing['pid']} (process dead)")
     try:
         LOCK_FILE.unlink(missing_ok=True)
     except OSError:
         pass
 
     return _try_create_exclusive(info)
+
+
+def _wait_for_holder_exit(holder: LockInfo, wait_sec: float) -> bool:
+    """生きている持ち主がロックを手放すかプロセスごと消えるのを待つ。
+
+    持ち主が消えた（ロックファイルが無い・staleになった）らTrue。期限切れ、
+    待つ間に別のプロセスがロックを取った、または持ち主のポートがlistenし
+    始めたらFalse。
+    """
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        time.sleep(_HOLDER_POLL_SEC)
+        current = read()
+        if current is None or (current["pid"] == holder["pid"] and is_lock_stale(current)):
+            return True
+        if current["pid"] != holder["pid"]:
+            return False
+        if is_port_listening(current["port"]):
+            return False
+    return False
+
+
+_HOLDER_POLL_SEC = 0.2
 
 
 def _try_create_exclusive(info: LockInfo) -> bool:

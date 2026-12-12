@@ -8,7 +8,6 @@ stdinからのJSON-RPCメッセージをStreamable HTTP経由で転送する。
 import asyncio
 import atexit
 import contextlib
-import itertools
 import json
 import logging
 import os
@@ -116,6 +115,9 @@ MAX_RETRIES: int | None = _read_max_retries()
 # backoff 上限（秒）。指数的に伸びる sleep を一定でキャップし、
 # 長時間のHTTPサーバー復旧待ちでもリトライ間隔を上限内に抑える。
 BACKOFF_CAP_SEC = 60
+
+# bridgeの接続時間を測る時計（テストで差し替えられるよう名前を介して呼ぶ）
+_monotonic = time.monotonic
 
 # bridge identity ヘッダ名。全MCPリクエストに付与し、calm server 再起動を
 # またいで安定な呼び出し元識別子として src/infra/session_identity.py が読む。
@@ -412,23 +414,32 @@ def _ensure_server_running(root: tuple[Path, str] | None = None) -> bool:
     # いる場合はstale lockとして削除し、新規起動する（ポートの生死はここでは
     # 見ない。acquire()とmcp.run()の間にポート未listenの窓があり、ここで
     # ポートを見ると起動直後の正常なサーバーをstale誤判定しうるため）。
+    # 待機中も、自分で起動していない間はロックを読み直す。停止処理中の旧サーバー
+    # （ポートは閉じたがロックはまだ残っている）を見て待ちに入った場合、その
+    # ロックが消えた時点で起動しないと、誰もサーバーを起動しないまま待ち切ってしまう。
     from src.infra.lock_file import LOCK_FILE, is_lock_stale
     from src.infra.lock_file import read as read_lock
 
-    lock_info = read_lock()
-    if lock_info is not None and is_lock_stale(lock_info):
-        logger.info(f"Removing stale lock file: pid={lock_info['pid']}")
-        try:
-            LOCK_FILE.unlink(missing_ok=True)
-        except OSError as e:
-            logger.warning(f"Failed to remove stale lock file: {e}")
-        lock_info = None
-    if lock_info is None:
-        started = _start_http_server(root) if root is not None else _start_http_server()
-        if not started:
+    def _lock_holder_alive() -> bool:
+        lock_info = read_lock()
+        if lock_info is None:
             return False
+        if is_lock_stale(lock_info):
+            logger.info(f"Removing stale lock file: pid={lock_info['pid']}")
+            try:
+                LOCK_FILE.unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning(f"Failed to remove stale lock file: {e}")
+            return False
+        return True
+
+    started = False
     # 最大30秒待機（0.5秒間隔 x 60回）
     for _ in range(60):
+        if not started and not _lock_holder_alive():
+            if not (_start_http_server(root) if root is not None else _start_http_server()):
+                return False
+            started = True
         time.sleep(0.5)
         if _is_server_running():
             logger.info("HTTP server is ready")
@@ -562,6 +573,9 @@ class _StdinBridgeState:
         self.outbound: asyncio.Queue = asyncio.Queue()
         self.pending_ids: set = set()
         self.stdin_eof = asyncio.Event()
+        # サーバーからstdoutへ届けたメッセージの累計。リトライループが、切れた
+        # bridgeが健全に動いていたか（連続失敗に数えるか）の判定に使う。
+        self.delivered_count = 0
         # initializeで合意したプロトコル版。SDKのtransportは自分で拾わないため、
         # 以降の送信に MCP-Protocol-Version ヘッダを付けるのに使う。
         self.initialize_id: int | str | None = None
@@ -943,6 +957,7 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                         ):
                             state.protocol_version = message.result.get("protocolVersion")
                         _write_message_to_stdout(message)
+                        state.delivered_count += 1
                 except anyio.ClosedResourceError:
                     pass
                 except Exception:
@@ -1029,16 +1044,41 @@ async def _run_retry_loop() -> None:
     スレッドが古い（既に閉じた）ループを参照したまま残ってしまう
     （作り直すべきなのはHTTP接続側だけ）。
 
-    サーバー側切断時は自動でリトライする。MAX_RETRIES が None なら無限、
-    数値指定なら最大 MAX_RETRIES 回。stdin EOF（Claude Code終了）時は即座に終了する。
+    サーバー側切断・HTTPサーバーの起動失敗・（ローカルの）セッション登録失敗時は
+    バックオフを挟んで自動でリトライする。MAX_RETRIES が None なら無限、数値指定
+    なら連続失敗が MAX_RETRIES 回まで（健全に動いたbridgeが切れたときは数え直す）。
+    stdin EOF（Claude Code終了）時は即座に終了する。
     """
     state = _StdinBridgeState()
     reader_task = asyncio.ensure_future(_stdin_reader_task(state))
     try:
         max_retries = MAX_RETRIES
         retries_label = "inf" if max_retries is None else str(max_retries)
+        # 連続失敗の回数。健全に動いたbridgeが切れたときは数え直す
+        # （サーバー再起動をまたぐたびにバックオフが伸びたり、MAX_RETRIESを
+        # 生涯の切断回数で使い切ったりしないため）。
+        failures = 0
 
-        for attempt in itertools.count():
+        async def wait_before_retry(reason: str, *args: object) -> bool:
+            """失敗を1回数えてバックオフを待つ。上限を超えていればFalseを返す。
+
+            reasonとargsはログの書式とその引数（後ろにリトライの待ち秒数と回数を足す）。
+            """
+            nonlocal failures
+            failures += 1
+            if max_retries is not None and failures > max_retries:
+                return False
+            backoff = min(2**failures, BACKOFF_CAP_SEC)
+            logger.warning(
+                reason + ", retrying in %ds (%d/%s)", *args, backoff, failures, retries_label,
+            )
+            # backoff全体を待ち切らず、stdin EOFが先に来たら即座に抜ける
+            # （そのままループ先頭のEOFチェックで終了する）。
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(state.stdin_eof.wait(), timeout=backoff)
+            return True
+
+        while True:
             # stdin EOFが既に確定していれば、以降のサーバー起動待ち・登録・bridge
             # 再接続は一切行わずここで終了する（バックオフ中にEOFへ達した場合の
             # 次回入り口もここ）。
@@ -1046,20 +1086,27 @@ async def _run_retry_loop() -> None:
                 break
 
             # 1. HTTPサーバーの起動確認（ローカルのみ。リモートはOAuth等の制約があるためスキップ）
+            #    起動できなかった場合もbridgeの切断と同じくバックオフを挟んでやり直し、
+            #    連続失敗がMAX_RETRIESを超えたときだけ終了する。
             if _IS_LOCAL and not await asyncio.to_thread(_ensure_server_running):
                 logger.error("Failed to ensure HTTP server is running")
-                sys.exit(1)
+                if not await wait_before_retry("HTTP server is not running"):
+                    sys.exit(1)
+                continue
 
             # 2. セッション登録（ローカル/リモート問わず試行する）。
-            #    ローカルは登録失敗を致命エラーとして扱う（ローカルサーバーは常に
-            #    このAPIを持つため、失敗は異常事態）。リモートは接続先がセッション
-            #    APIを持たない場合があるため、警告ログのみで続行する（bridge identity
-            #    ヘッダによる declaration/inbox 安定化自体はセッション登録の成否に
-            #    依存しない。ただしこの場合 lease_loop の生存ゲート対象には含まれない）。
+            #    ローカルは登録失敗を異常事態として扱い、bridgeへ進まずバックオフを
+            #    挟んでやり直す（ローカルサーバーは常にこのAPIを持つため）。リモートは
+            #    接続先がセッションAPIを持たない場合があるため、警告ログのみで続行する
+            #    （bridge identityヘッダによる declaration/inbox 安定化自体はセッション
+            #    登録の成否に依存しない。ただしこの場合 lease_loop の生存ゲート対象には
+            #    含まれない）。
             registered = await asyncio.to_thread(_register_session)
             if _IS_LOCAL and not registered:
                 logger.error("Failed to register session")
-                sys.exit(1)
+                if not await wait_before_retry("Session register failed"):
+                    sys.exit(1)
+                continue
             if not _IS_LOCAL and not registered:
                 logger.warning(
                     "Session register failed (destination may not support "
@@ -1067,6 +1114,8 @@ async def _run_retry_loop() -> None:
                 )
 
             # 3. stdio <-> HTTP ブリッジ起動
+            delivered_before = state.delivered_count
+            started_at = _monotonic()
             try:
                 await _bridge(state)
                 break  # stdin EOF → 正常終了
@@ -1088,18 +1137,16 @@ async def _run_retry_loop() -> None:
                 # このbridge実行中に送信済みで応答の無かったリクエストへは、
                 # リトライの成否に関わらずここでエラー応答を返す。
                 _fail_pending_requests(state, "CALM server connection lost")
-                if max_retries is not None and attempt >= max_retries:
+                # 応答を1件でも届けた、またはバックオフ上限より長く繋がっていた
+                # bridgeは健全に動いていたとみなし、連続失敗を数え直す。
+                if (
+                    state.delivered_count > delivered_before
+                    or _monotonic() - started_at >= BACKOFF_CAP_SEC
+                ):
+                    failures = 0
+                if not await wait_before_retry("Bridge failed (%s)", e):
                     logger.error("Bridge failed, max retries (%d) exceeded: %s", max_retries, e)
                     break
-                backoff = min(2 ** (attempt + 1), BACKOFF_CAP_SEC)
-                logger.warning(
-                    "Bridge failed (%s), retrying in %ds (%d/%s)",
-                    e, backoff, attempt + 1, retries_label,
-                )
-                # backoff全体を待ち切らず、stdin EOFが先に来たら即座に抜ける
-                # （そのままループ先頭のEOFチェックで終了する）。
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(state.stdin_eof.wait(), timeout=backoff)
     finally:
         reader_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
