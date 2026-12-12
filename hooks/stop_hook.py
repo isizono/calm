@@ -269,15 +269,27 @@ def _turns_since_last_recording(events: list[dict], current_turn: int) -> int:
 def _update_checked_in_activity(
     state: HookState, events: list[dict], transcript_path: str, harness: Harness
 ) -> None:
-    """check_inイベントからactivity_idを抽出し、checked_in_activityを更新する。"""
-    # check_inイベントからactivity_idを取得
-    for e in reversed(events):
-        if e["e"] == "tool" and e.get("name") == "check_in" and "activity_id" in e:
-            state.set_checked_in_activity(e["activity_id"])
-            _update_checked_in_at(state, e.get("ts"))
-            return
+    """直近のcheck_in/add_activityイベントからactivity_idを抽出し、checked_in_activityを更新する。
 
-    # フォールバック: transcript全走査（add_activityのtool_result対応）
+    add_activityは作成と同時にcheck_inするため、check_in(A)の後にadd_activity(B)が
+    あればBを採る。add_activityイベントにactivity_idが無い（結果が読めなかった）
+    ときと、check-in系イベントが1件もactivity_idを持たないときはtranscriptを
+    全走査して求める。
+    """
+    for e in reversed(events):
+        if e["e"] != "tool" or e.get("name") not in _CHECKIN_TOOLS:
+            continue
+        if e.get("name") == "check_in" and "activity_id" not in e:
+            continue
+        if "activity_id" in e:
+            aid = e["activity_id"]
+            changed = state.get_checked_in_activity() != aid
+            state.set_checked_in_activity(aid)
+            _update_checked_in_at(state, e.get("ts"), reset=changed and e.get("name") == "add_activity")
+            return
+        break
+
+    # フォールバック: transcript全走査（add_activityの結果をイベントから読めなかった場合）
     aid = extract_last_activity_id(harness.read_transcript_entries(transcript_path))
     if aid is not None:
         if state.get_checked_in_activity() != aid:
