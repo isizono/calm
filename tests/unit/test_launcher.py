@@ -525,6 +525,41 @@ class TestEnsureServerRunningStaleLock:
         assert start_calls["count"] == 1
 
 
+    def test_starts_server_when_lock_disappears_while_waiting(self, monkeypatch, tmp_path):
+        """起動待ちの間に旧サーバーのロックが消えたら、待ちを続けずに自分で起動する
+
+        停止処理中の旧サーバー（ポートは閉じたがロックはまだ残っている）を見て待ちに
+        入った後、そのロックが消えれば誰もサーバーを起動しないまま30秒が過ぎてしまう。
+        """
+        from src.infra import lock_file
+
+        lock_path = tmp_path / "server.lock"
+        lock_path.write_text('{"pid": 99999999, "port": 52837}', encoding="utf-8")
+        monkeypatch.setattr(lock_file, "LOCK_FILE", lock_path)
+        monkeypatch.setattr(lock_file, "is_process_alive", lambda pid: True)
+
+        sleeps = {"n": 0}
+
+        def fake_sleep(_):
+            sleeps["n"] += 1
+            if sleeps["n"] == 2:
+                # 旧サーバーが停止処理を終えてロックを消した
+                lock_path.unlink()
+
+        started = {"n": 0}
+
+        def fake_start():
+            started["n"] += 1
+            return True
+
+        monkeypatch.setattr(launcher.time, "sleep", fake_sleep)
+        monkeypatch.setattr(launcher, "_start_http_server", fake_start)
+        monkeypatch.setattr(launcher, "_is_server_running", lambda: started["n"] > 0)
+
+        assert launcher._ensure_server_running() is True
+        assert started["n"] == 1
+
+
 class TestCurrentHarnessName:
     """launcherがセッション台帳へ申告するharness名の判定。
 
@@ -2499,6 +2534,117 @@ class TestMainRetryLoop:
         )
         launcher.main()
         assert call_count["bridge"] == 6
+
+    def test_backoff_resets_after_bridge_delivered_messages(self, monkeypatch):
+        """応答を届けた（健全だった）接続が切れたあとは、最初のバックオフ（2秒）から待ち直す
+
+        サーバーの再起動のたびに切断が起きても、間に健全な接続を挟んでいれば
+        連続失敗ではない。生涯の切断回数でバックオフを伸ばすと、何度か再起動を
+        経たlauncherは毎回上限の60秒待ってから繋ぎ直すことになる。
+        """
+        calls = {"n": 0}
+
+        async def healthy_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 7:
+                return None
+            # サーバーからの応答を1件以上stdoutへ届けてから切られる
+            state.delivered_count += 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=None)
+        monkeypatch.setattr(launcher, "_bridge", healthy_then_lost)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2] * 7
+        assert calls["n"] == 8
+
+    def test_backoff_resets_after_long_lived_bridge(self, monkeypatch):
+        """応答が無くても、バックオフ上限より長く繋がっていた接続の切断は連続失敗に数えない
+
+        応答の往来が無い待機中のセッションでも、サーバー再起動をまたぐたびに
+        バックオフが伸びていかないことを保証する。
+        """
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(launcher, "_monotonic", lambda: clock["now"])
+        calls = {"n": 0}
+
+        async def idle_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 4:
+                return None
+            clock["now"] += launcher.BACKOFF_CAP_SEC + 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=None)
+        monkeypatch.setattr(launcher, "_bridge", idle_then_lost)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2, 2, 2, 2]
+
+    def test_max_retries_counts_consecutive_failures_only(self, monkeypatch):
+        """MAX_RETRIESは連続失敗の上限で、間に健全な接続を挟んだ切断は数え直す
+
+        max_retries=1でも、毎回応答を届けてから切られる接続は諦めずに繋ぎ直し、
+        stdin EOFで正常終了するまで続く。
+        """
+        calls = {"n": 0}
+
+        async def healthy_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 3:
+                return None
+            state.delivered_count += 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=1)
+        monkeypatch.setattr(launcher, "_bridge", healthy_then_lost)
+        launcher.main()
+        assert calls["n"] == 4
+
+    def test_server_start_failure_retries_with_backoff(self, monkeypatch):
+        """HTTPサーバーの起動確認に失敗しても終了せず、バックオフを挟んで起動確認からやり直す"""
+        ensure_results = [False, False, True]
+        ensure_calls = {"n": 0}
+
+        def flaky_ensure():
+            ensure_calls["n"] += 1
+            return ensure_results.pop(0)
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=None)
+        monkeypatch.setattr(launcher, "_ensure_server_running", flaky_ensure)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert ensure_calls["n"] == 3
+        assert sleep_values == [2, 4]
+        assert call_count["bridge"] == 1
+
+    def test_server_start_failure_exits_when_retries_exhausted(self, monkeypatch):
+        """起動確認の失敗がMAX_RETRIESを超えて続いたらsys.exit(1)で終了する"""
+        ensure_calls = {"n": 0}
+
+        def always_fail():
+            ensure_calls["n"] += 1
+            return False
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=2)
+        monkeypatch.setattr(launcher, "_ensure_server_running", always_fail)
+        with pytest.raises(SystemExit) as exc_info:
+            launcher.main()
+        assert exc_info.value.code == 1
+        assert ensure_calls["n"] == 3  # 初回 + 2回のリトライ
+        assert call_count["bridge"] == 0
+
+    def test_local_register_failure_retries_with_backoff(self, monkeypatch):
+        """ローカルでセッション登録に失敗しても終了せず、バックオフを挟んでやり直す"""
+        register_results = [False, True]
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=None)
+        monkeypatch.setattr(launcher, "_register_session", lambda: register_results.pop(0))
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2]
+        assert call_count["bridge"] == 1
 
     def test_registers_sigbreak_alongside_sigterm_when_present(self, monkeypatch):
         """SIGBREAK（Windows専用、存在する場合のみ）をSIGTERMと同じハンドラで登録する"""
