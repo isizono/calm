@@ -62,6 +62,8 @@ _UNRESOLVABLE_BOUND_TYPES = ("activity", "decision", "log", "material")
 RESTING_STATUSES = ("snoozed", "shelved")
 # 状態を変えるキー。まとめて届いたときは受け付けない
 _WRITE_KEYS = frozenset({"s", "S", "p", "U"})
+# 詳細を末尾まで送るときのscroll。描画側が行数に合わせて詰める
+_SCROLL_END = 1 << 30
 
 
 FOCUS_LIST = "list"
@@ -190,8 +192,13 @@ class BoardState:
         if view == VIEW_STUCK:
             return sum(1 for i in self.items.values() if i.get("stuck"))
         if view == VIEW_ALL:
-            return sum(1 for i in self.items.values() if i.get("status") != "completed")
+            hidden = self._hidden_in_all()
+            return sum(1 for i in self.items.values() if i.get("status") not in hidden)
         return None
+
+    def _hidden_in_all(self) -> set[str]:
+        """全部の表示に出さないstatus。寝かせた作業は、寝かせを出していないときも親・子としては届く。"""
+        return {"completed"} if self.include_resting else {"completed", *RESTING_STATUSES}
 
     def set_message(self, text: str, level: str = INFO) -> None:
         self.message = (text, level)
@@ -235,11 +242,11 @@ class BoardState:
                 pool = [i for i in self.items.values() if i.get("stuck")]
                 key = stuck_sort_key
             else:
-                hidden = {"completed"} if self.include_resting else {"completed", *RESTING_STATUSES}
+                hidden = self._hidden_in_all()
                 pool = [i for i in self.items.values() if i.get("status") not in hidden]
                 key = all_sort_key
             self.rows = [Row(id=i["id"]) for i in sorted((i for i in pool if self._matches(i)), key=key)]
-        self.index = 0
+        # 選んでいた作業が見えなくなったら、先頭へ飛ばず同じ位置（はみ出すなら最後）の行を選ぶ
         if keep is not None:
             for n, row in enumerate(self.rows):
                 if row.id == keep:
@@ -264,13 +271,22 @@ class BoardState:
                 return True
         return False
 
-    def _subtree_matches(self, node: int, seen: set[int]) -> bool:
-        if node in seen:
-            return False
-        seen.add(node)
-        if self._matches(self.items[node]):
-            return True
-        return any(self._subtree_matches(k, seen) for k in self._children_of(node))
+    def _leading_to_matches(self, children: dict[int, list[int]]) -> set[int]:
+        """絞り込みに合う作業と、ツリーでそこへ下りていける作業（祖先）の集まり。
+
+        合う作業から子→親の向きに1回だけ辿る（作業ごとに部分木を辿り直さない）。"""
+        parents: dict[int, list[int]] = {}
+        for node, kids in children.items():
+            for kid in kids:
+                parents.setdefault(kid, []).append(node)
+        found = {node for node in children if self._matches(self.items[node])}
+        stack = list(found)
+        while stack:
+            for parent in parents.get(stack.pop(), []):
+                if parent not in found:
+                    found.add(parent)
+                    stack.append(parent)
+        return found
 
     def _tree_rows(self) -> list[Row]:
         rows: list[Row] = []
@@ -284,13 +300,18 @@ class BoardState:
             roots.append(item["id"])
         roots.sort(key=lambda i: all_sort_key(self.items[i]))
         filtering = self.filters_active()
+        children: dict[int, list[int]] = {}
+        shown: set[int] = set()
+        if filtering:
+            children = {node: self._children_of(node) for node in self.items}
+            shown = self._leading_to_matches(children)
 
         def walk(node: int, depth: int, guides: tuple[bool, ...], last: bool, path: frozenset[int]) -> None:
-            if filtering and not self._subtree_matches(node, set()):
+            if filtering and node not in shown:
                 return
-            kids = [k for k in self._children_of(node) if k not in path]
+            kids = [k for k in (children[node] if filtering else self._children_of(node)) if k not in path]
             if filtering:
-                kids = [k for k in kids if self._subtree_matches(k, set())]
+                kids = [k for k in kids if k in shown]
             expanded = node not in self.collapsed
             rows.append(Row(id=node, depth=depth, expandable=bool(kids), expanded=expanded, last=last, guides=guides))
             if not expanded:
@@ -298,7 +319,7 @@ class BoardState:
             for n, kid in enumerate(kids):
                 walk(kid, depth + 1, (*guides, not last) if depth > 0 else guides, n == len(kids) - 1, path | {kid})
 
-        roots = [r for r in roots if not filtering or self._subtree_matches(r, set())]
+        roots = [r for r in roots if not filtering or r in shown]
         for root in roots:
             walk(root, 0, (), True, frozenset({root}))
         return rows
@@ -360,7 +381,18 @@ class BoardState:
         if view == self.view:
             return
         self.view = view
+        # 選んでいた作業が新しい表示に無ければ先頭から
+        self.index = 0
         self.rebuild()
+
+    def _open_in_tree(self, activity_id: int) -> None:
+        """ツリーに切り替えて、その作業を選ぶ。絞り込みは外す（親子の並びの中で見るため）。"""
+        self.view = VIEW_TREE
+        self.kind_filter = self.holder_filter = self.domain_filter = None
+        self.query = ""
+        self.index = 0
+        self.rebuild()
+        self.jump_to(activity_id)
 
     # ---- キー ----
 
@@ -386,11 +418,16 @@ class BoardState:
         if key == "?":
             self.mode = HELP
             return []
-        if self.focus == FOCUS_DETAIL and key in ("DOWN", "j", "UP", "k", "PGDN", "PGUP", "HOME"):
+        if self.focus == FOCUS_DETAIL and key in ("DOWN", "j", "UP", "k", "PGDN", "PGUP", "HOME", "END"):
             step = {"DOWN": 1, "j": 1, "UP": -1, "k": -1}.get(key, max(self.page - 2, 1))
             if key in ("PGUP", "UP", "k"):
                 step = -abs(step)
-            self.scroll = 0 if key == "HOME" else max(self.scroll + step, 0)
+            if key == "HOME":
+                self.scroll = 0
+            elif key == "END":
+                self.scroll = _SCROLL_END
+            else:
+                self.scroll = max(self.scroll + step, 0)
             return []
         if key in ("DOWN", "j"):
             self._move(1)
@@ -425,7 +462,7 @@ class BoardState:
                 if self.view == VIEW_TREE:
                     self._toggle()
                 else:
-                    self.jump_to(item["id"])
+                    self._open_in_tree(item["id"])
         elif key == "f":
             self._cycle_kind(1)
         elif key == "F":
@@ -438,8 +475,14 @@ class BoardState:
             self.set_message("人が持っている所だけ" if self.holder_filter else "担い手の絞り込みを外した")
         elif key == "g":
             if item is not None:
-                prs = (self.progress.get(item["id"]) or {}).get("prs") or []
-                if not prs:
+                progress = self.progress.get(item["id"])
+                prs = (progress or {}).get("prs") or []
+                if progress is None:
+                    # 記録はキーが止まったときに読むので、選んだ直後はまだ分からない
+                    self.set_message("記録をまだ読んでいる。読めてからもう一度 g を押して")
+                elif progress.get("error"):
+                    self.set_message("記録を読めなかったのでPRが分からない（r で読み直す）", WARN)
+                elif not prs:
                     self.set_message("この作業の記録にPRのURLが無い", WARN)
                 else:
                     return [Effect("pr_status", activity_id=item["id"])]
