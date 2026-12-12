@@ -32,8 +32,9 @@ def acquire(port: int) -> bool:
     """ロックファイルをアトミックに作成する。
 
     open('x')（O_CREAT | O_EXCL）でアトミックな排他作成を行う。
-    既にファイルが存在する場合はstale判定を行い、staleなら削除して再試行する。
-    プロセスが生存中であればFalseを返す。
+    既にファイルが存在する場合はstale判定（`is_lock_stale`）を行い、staleなら
+    削除して再試行する。記録した起動時刻のまま持ち主が生きていれば、ポートが
+    まだlistenしていない（起動中の）場合もFalseを返す。
 
     Args:
         port: サーバーのポート番号
@@ -55,8 +56,17 @@ def acquire(port: int) -> bool:
 
     # ファイルが既に存在する場合、stale判定
     existing = read()
-    if existing is not None and is_process_alive(existing["pid"]):
-        # PIDが生きていてもポートに応答がなければstale（PID再利用対策）
+    if existing is not None and is_lock_stale(existing):
+        logger.info(f"Removing stale lock file: pid={existing['pid']} (process gone or pid reused)")
+    elif existing is not None and existing.get("start_time") is not None:
+        # 記録した起動時刻のまま生きているプロセスは、ポートがまだ閉じていても
+        # 持ち主とみなす（ロックを取ってからlistenするまでの間の起動中サーバーの
+        # ロックを奪わないため）。
+        logger.warning(f"Server already running or starting: pid={existing['pid']}")
+        return False
+    elif existing is not None:
+        # 起動時刻が記録されていない（旧形式）ロックはPID再利用を見分けられない
+        # ため、ポートに応答があるときだけ持ち主が生きているとみなす。
         if is_port_listening(existing["port"]):
             logger.warning(
                 f"Server already running: pid={existing['pid']}, port={existing['port']}"
@@ -65,8 +75,6 @@ def acquire(port: int) -> bool:
         logger.info(
             f"Removing stale lock file: pid={existing['pid']} alive but port {existing['port']} not listening"
         )
-    elif existing is not None:
-        logger.info(f"Removing stale lock file: pid={existing['pid']} (process dead)")
     try:
         LOCK_FILE.unlink(missing_ok=True)
     except OSError:
