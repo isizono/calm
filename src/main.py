@@ -2187,8 +2187,8 @@ def get_timeline(
     Args:
         topic_id: トピックID（activity_idと排他）
         activity_id: アクティビティID（topic_idと排他）
+        entity_types: 取得するエンティティ型のリスト（"decision","log","material"のサブセット、未指定で全型）
         before: ページネーション用カーソル（ISO 8601形式のcreated_at。'T'区切りやタイムゾーン付きも可で、UTCに直して比べる）
-        before: ページネーション用カーソル（ISO 8601形式のcreated_at）
         limit: 取得件数上限（デフォルト50、最大100）
         order: ソート方向（"desc"または"asc"、デフォルト"desc"）
         flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
