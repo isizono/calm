@@ -658,6 +658,123 @@ class TestPreToolUse:
         assert _row("danger-3")["overridden_count"] == 1
 
 
+def _backdate_updated_at(name: str) -> None:
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE feedback_entries SET updated_at = '2020-01-01 00:00:00' WHERE name = ?", (name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestDeliveryDoesNotTouchUpdatedAt:
+    """配達・押し切りは回数だけを数え、updated_at（エントリを書き換えた時刻）は動かさない。"""
+
+    def test_utterance_delivery_keeps_updated_at(self, db, capsys):
+        _create_entry(
+            "deliver-me",
+            body="配達される本文",
+            condition={"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "foo"}]},
+        )
+        _backdate_updated_at("deliver-me")
+
+        out = _run_main_with_event(
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt_id": "p", "prompt": "foo bar"},
+            capsys,
+        )
+
+        assert "配達される本文" in out["hookSpecificOutput"]["additionalContext"]
+        row = _row("deliver-me")
+        assert row["delivered_count"] == 1
+        assert row["updated_at"] == "2020-01-01 00:00:00"
+
+    def test_tool_fail_delivery_keeps_updated_at(self, db, capsys):
+        _create_entry(
+            "fail-me", timing="tool_fail",
+            condition={"tool": "Bash", "all": [{"field": "error", "op": "regex", "value": "boom"}]},
+        )
+        _backdate_updated_at("fail-me")
+
+        _run_main_with_event(
+            {"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "Bash",
+             "tool_input": {"command": "x"}, "error": "boom"},
+            capsys,
+        )
+
+        row = _row("fail-me")
+        assert row["delivered_count"] == 1
+        assert row["updated_at"] == "2020-01-01 00:00:00"
+
+    def test_block_and_override_keep_updated_at(self, db, capsys):
+        _create_entry("danger", strength="block", timing="pre_tool", condition={"tool": "Bash", "all": []})
+        _backdate_updated_at("danger")
+        event = {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+                 "tool_input": {"command": "rm -rf /"}}
+
+        _run_main_with_event(event, capsys)
+        _run_main_with_event(event, capsys)
+
+        row = _row("danger")
+        assert (row["delivered_count"], row["overridden_count"]) == (1, 1)
+        assert row["updated_at"] == "2020-01-01 00:00:00"
+
+
+class TestBlockOverrideRateHint:
+    def test_deny_reason_suggests_review_when_overridden_more_than_half(self, db, capsys):
+        """10回以上止めて半分を超えて押し切られているblockは、止めるときに見直しを促す。"""
+        _create_entry("noisy", strength="block", timing="pre_tool", condition={"tool": "Bash", "all": []})
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE feedback_entries SET delivered_count = 10, overridden_count = 6 WHERE name = 'noisy'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = _run_main_with_event(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+             "tool_input": {"command": "ls"}},
+            capsys,
+        )
+
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "押し切り6/10回" in reason
+
+    def test_deny_reason_has_no_override_line_when_rarely_overridden(self, db, capsys):
+        _create_entry("quiet", strength="block", timing="pre_tool", condition={"tool": "Bash", "all": []})
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE feedback_entries SET delivered_count = 10, overridden_count = 2 WHERE name = 'quiet'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = _run_main_with_event(
+            {"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+             "tool_input": {"command": "ls"}},
+            capsys,
+        )
+
+        assert "押し切り" not in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+class TestToolRegexCondition:
+    def test_tool_fail_entry_with_tool_regex_is_delivered(self, db, capsys):
+        """toolを正規表現で書いたエントリが、MCPツールの失敗に届く。"""
+        _create_entry(
+            "calm-session", body="セッションIDを確かめる", timing="tool_fail",
+            condition={"tool": "mcp__claude_ai_calm__.*",
+                       "all": [{"field": "error", "op": "regex", "value": "Missing session ID"}]},
+        )
+
+        out = _run_main_with_event(
+            {"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "mcp__claude_ai_calm__check_in",
+             "tool_input": {}, "error": "Missing session ID"},
+            capsys,
+        )
+
+        assert "セッションIDを確かめる" in out["hookSpecificOutput"]["additionalContext"]
+
+
 class TestMaintenanceHintReviewLine:
     def test_review_line_appears_only_on_10th_delivery(self, db, capsys):
         _create_entry("stump-a", body="躓きメモ", condition={"tool": None, "all": []})

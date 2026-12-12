@@ -10,18 +10,16 @@ from __future__ import annotations
 
 import re
 
-_NONHUMAN_TURN_MARKERS = re.compile(
-    "|".join(
-        re.escape(marker)
-        for marker in (
-            "Another Claude session sent a message:",
-            "<agent-message",
-            "<cross-session-message",
-            "<task-notification",
-            "[SYSTEM NOTIFICATION",
-        )
-    )
+# feedback_serviceが、人の発話でないターンにしか当たらない発話条件を見分けるのにも使う。
+NONHUMAN_TURN_MARKERS = (
+    "Another Claude session sent a message:",
+    "<agent-message",
+    "<cross-session-message",
+    "<task-notification",
+    "[SYSTEM NOTIFICATION",
 )
+
+_NONHUMAN_TURN_MARKERS = re.compile("|".join(re.escape(marker) for marker in NONHUMAN_TURN_MARKERS))
 
 
 def is_nonhuman_turn(prompt: object) -> bool:

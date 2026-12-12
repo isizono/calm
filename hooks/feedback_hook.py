@@ -14,6 +14,9 @@ mode値が不正のいずれも mode='off' 相当としてfail-open（何も出�
 サブエージェント発（agent_type付き）の呼び出しでも、エントリ本文は配達する。
 出さないのは、ノート・エントリの書き込みを促す行（手入れの行・bootstrapの促し）
 だけである（書き込みを禁止されたサブエージェントには実行できないため）。
+
+配達・押し切りで数えるのは delivered_count・overridden_count だけで、updated_at は
+動かさない（updated_at はエントリを書き換えた時刻として残す）。
 UserPromptSubmitでは、agent_typeの有無に関わらず、プロンプトが人間の発話でない
 ターン（hooks/turn_origin.py参照）のときは発話タイミングの配達を止める。
 
@@ -152,7 +155,7 @@ def _select_shown(
 def _deliver(conn: sqlite3.Connection, session_id: str, prompt_id: str, shown: list[tuple[sqlite3.Row, str]]) -> None:
     for entry, _text in shown:
         conn.execute(
-            "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
             (entry["id"],),
         )
         conn.execute(
@@ -276,7 +279,7 @@ def _output_candidates(conn: sqlite3.Connection, session_id: str, transcript_pat
 def _mark_output_delivered(conn: sqlite3.Connection, session_id: str, shown: list[tuple[sqlite3.Row, str]]) -> None:
     for entry, _text in shown:
         conn.execute(
-            "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
             (entry["id"],),
         )
         conn.execute(
@@ -461,7 +464,10 @@ def _deny_renderer(event: dict):
 
     def render(entry: sqlite3.Row) -> str:
         line = f"- {entry['body']}"
-        hint = maintenance_hint(entry["delivered_count"] + 1, entry["pending_stumbles"]) if with_hint else ""
+        hint = (
+            maintenance_hint(entry["delivered_count"] + 1, entry["pending_stumbles"], entry["overridden_count"])
+            if with_hint else ""
+        )
         return line + ("\n" + hint if hint else "")
 
     return render
@@ -509,7 +515,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
                     (session_id, entry["id"]),
                 )
                 conn.execute(
-                    "UPDATE feedback_entries SET overridden_count = overridden_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    "UPDATE feedback_entries SET overridden_count = overridden_count + 1 WHERE id = ?",
                     (entry["id"],),
                 )
             else:
@@ -533,7 +539,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
         shown = _select_shown(blocking, budget_chars=PRE_TOOL_BUDGET_CHARS, render=_deny_renderer(event))
         for entry, _text in shown:
             conn.execute(
-                "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
                 (entry["id"],),
             )
         conn.commit()

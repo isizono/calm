@@ -11,6 +11,7 @@ from src.services.feedback_rules import (
     evaluate_condition,
     maintenance_hint,
     parse_condition,
+    unresolvable_field_warnings,
     validate_condition,
 )
 
@@ -247,6 +248,81 @@ class TestEvaluateConditionToolMatch:
         cond = {"tool": "Bash", "all": []}
         assert not evaluate_condition(cond, timing="utterance", prompt_text="hello")
 
+    def test_tool_regex_matches_whole_tool_name(self):
+        """toolはツール名全体への正規表現。MCPツール群を1件で指せる。"""
+        cond = validate_condition(
+            {"tool": "mcp__claude_ai_calm__.*", "all": [{"field": "error", "op": "regex", "value": "Missing session ID"}]},
+            strength="notify", timing="tool_fail",
+        )
+        assert evaluate_condition(
+            cond, timing="tool_fail", tool_name="mcp__claude_ai_calm__check_in", error_text="Missing session ID"
+        )
+        assert not evaluate_condition(
+            cond, timing="tool_fail", tool_name="mcp__other__check_in", error_text="Missing session ID"
+        )
+
+    def test_plain_tool_name_does_not_match_as_prefix(self):
+        """記号を含まない名前は完全一致のまま（BashがBashOutputに当たらない）。"""
+        cond = {"tool": "Bash", "all": []}
+        assert not evaluate_condition(cond, timing="pre_tool", tool_name="BashOutput", tool_input={})
+
+    def test_stored_tool_that_is_not_a_regex_falls_back_to_equality(self):
+        """正規表現を検査する前に書かれた保存済みのtoolは、文字どおりの一致で比べる。"""
+        cond = {"tool": "Bash(", "all": []}
+        assert evaluate_condition(cond, timing="pre_tool", tool_name="Bash(", tool_input={})
+        assert not evaluate_condition(cond, timing="pre_tool", tool_name="Bash", tool_input={})
+
+
+class TestValidateConditionTool:
+    def test_surrounding_whitespace_is_stripped(self):
+        """'Bash ' を保存すると'Bash'に当たらず、blockが黙って効かなくなるので除いて保存する。"""
+        cond = validate_condition({"tool": " Bash ", "all": []}, strength="block", timing="pre_tool")
+        assert cond == {"tool": "Bash", "all": []}
+        assert evaluate_condition(cond, timing="pre_tool", tool_name="Bash", tool_input={})
+
+    def test_invalid_tool_regex_rejected(self):
+        with pytest.raises(ConditionError):
+            validate_condition({"tool": "mcp__(", "all": []}, strength="notify", timing="tool_fail")
+
+    @pytest.mark.parametrize("tool", [".*", ".+", "\\w+"])
+    def test_block_with_match_all_tool_and_empty_all_rejected(self, tool):
+        """どのツールにも当たる正規表現でallが空のblockは、tool=nullと同じく無条件で全ツールを止めるので拒否する。"""
+        with pytest.raises(ConditionError):
+            validate_condition({"tool": tool, "all": []}, strength="block", timing="pre_tool")
+
+    def test_block_with_narrow_tool_regex_and_empty_all_accepted(self):
+        cond = validate_condition({"tool": "mcp__calm__.*", "all": []}, strength="block", timing="pre_tool")
+        assert cond["tool"] == "mcp__calm__.*"
+
+
+class TestUnresolvableFieldWarnings:
+    def test_output_field_on_tool_fail_is_warned(self):
+        """hookはツールの出力を受け取らないので、'output'は決して解決されない。"""
+        cond = {"tool": "Bash", "all": [{"field": "output", "op": "regex", "value": "Bootstrap failed"}]}
+        warnings = unresolvable_field_warnings(cond, timing="tool_fail")
+        assert len(warnings) == 1
+        assert "'output'" in warnings[0]
+
+    def test_error_field_on_pre_tool_is_warned(self):
+        cond = {"tool": "Bash", "all": [{"field": "error", "op": "regex", "value": "x"}]}
+        assert len(unresolvable_field_warnings(cond, timing="pre_tool")) == 1
+
+    def test_key_missing_from_known_tool_input_is_warned(self):
+        cond = {"tool": "Bash", "all": [{"field": "cmd", "op": "regex", "value": "rm"}]}
+        warnings = unresolvable_field_warnings(cond, timing="pre_tool")
+        assert len(warnings) == 1
+        assert "command" in warnings[0]
+
+    @pytest.mark.parametrize("cond, timing", [
+        ({"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "rm"}]}, "pre_tool"),
+        ({"tool": "Bash", "all": [{"field": "error", "op": "regex", "value": "x"}]}, "tool_fail"),
+        ({"tool": None, "all": [{"field": "$repo", "op": "regex", "value": "a/b"}]}, "pre_tool"),
+        ({"tool": "mcp__x__y", "all": [{"field": "payload.id", "op": "regex", "value": "1"}]}, "pre_tool"),
+        ({"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "x"}]}, "utterance"),
+    ])
+    def test_resolvable_fields_are_not_warned(self, cond, timing):
+        assert unresolvable_field_warnings(cond, timing=timing) == []
+
 
 class TestEvaluateConditionUtteranceAndToolFail:
     def test_utterance_prompt_field_matches(self):
@@ -327,6 +403,15 @@ class TestMaintenanceHint:
 
     def test_no_pending_stumbles_returns_empty(self):
         assert maintenance_hint(1, 0) == ""
+
+    def test_override_line_when_block_is_overridden_more_than_half(self):
+        """10回以上配達して半分を超えて押し切られたblockには、見直しの行を添える。"""
+        result = maintenance_hint(11, 0, overridden_count=6)
+        assert "押し切り6/10回" in result
+
+    def test_no_override_line_at_half_or_before_ten_deliveries(self):
+        assert maintenance_hint(11, 0, overridden_count=5) == ""
+        assert maintenance_hint(10, 0, overridden_count=9) == maintenance_hint(10, 0)
 
     def test_both_conditions_join_review_then_promote_no_edge_newlines(self):
         result = maintenance_hint(10, 1)
