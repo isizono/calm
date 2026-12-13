@@ -134,6 +134,18 @@ class TestNonMetaTitleDisplay:
         assert "昨日決めた件、進めていい?" in result
         assert "回答済み未捌き" in result
 
+    def test_pending_asks_are_listed_up_to_five(self, temp_db):
+        conn = get_connection()
+        try:
+            for i in range(7):
+                _answer_ask(conn, _seed_ask(conn, f"回答済みの質問{i}"))
+            conn.commit()
+            result = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+
+        assert sum(f"回答済みの質問{i}" in result for i in range(7)) == 5
+
     def test_promoted_ask_not_shown_as_pending(self, temp_db):
         """triage_ask(action="promote")でpromote済み（status='promoted'、
         triage='promote'）になったaskは回答済み未捌きバケットに含まれない"""

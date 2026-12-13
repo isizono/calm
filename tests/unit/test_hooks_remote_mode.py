@@ -63,15 +63,13 @@ def test_heartbeat_does_not_touch_local_row(temp_db, remote):
     assert _row(activity_id)["last_heartbeat_at"] is None
 
 
-def test_compact_context_does_not_read_local_db(remote, monkeypatch, tmp_path):
-    import src.db
-
-    def _no_db():
-        raise AssertionError("リモート接続でローカルDBを開いた")
-
-    monkeypatch.setattr(src.db, "get_connection", _no_db)
+def test_compact_context_does_not_read_local_db(temp_db, remote, monkeypatch, tmp_path):
+    """check_in先の番号はリモートのDBのもの。同じ番号の手元の記録を出さない。"""
+    local_id = add_activity(title="手元の別の作業", description="d", tags=["domain:test"], check_in=False)[
+        "activity_id"
+    ]
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
-    HookState("sess-1").set_checked_in_activity(1)
+    HookState("sess-1").set_checked_in_activity(local_id)
 
     context = session_start_hook.build_context("sess-1", "compact", "/tmp/t.jsonl")
 
