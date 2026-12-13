@@ -21,7 +21,7 @@ check_inの応答には、config.PEER_NUDGE_ENABLEDがTrueのときに限り、c
 を宛先候補として同梱する（呼び出した本人の応答に見せるだけで、他セッションへは
 何も送らない）。判定待ちの宛先候補が既に同梱されている応答には重ねない。
 
-宛先候補を算出した呼び出しは、早期returnを含めdestination_telemetryに1行残す。
+記録が有効な場合、宛先候補を算出した呼び出しは、早期returnを含めdestination_telemetryに1行残す。
 算出に入る前の安価な早期return（対象外ツール・judge_readyでない等）は残さない。
 """
 from __future__ import annotations
@@ -126,7 +126,7 @@ _TELEMETRY_INSERT = (
 def _record_outcomes(tool_name: str, outcomes: list[tuple[str, _Outcome | None]]) -> None:
     """算出結果を、1回の呼び出しにつき接続1本・commit1回でまとめて残す。書込失敗は応答に影響させない。"""
     computed = [(path, outcome) for path, outcome in outcomes if outcome is not None]
-    if not computed:
+    if not computed or not config.telemetry_enabled():
         return
     session_id = get_caller_session_id()
     try:

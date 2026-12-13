@@ -2322,8 +2322,10 @@ def _record_telemetry_async(table: str, payload: dict) -> threading.Thread | Non
         payload: カラム名 → 値 の dict。JSON エンコードが必要な値は `_JsonCol` で包む。
 
     Returns:
-        起動した daemon Thread。起動に失敗した場合は None。
+        起動した daemon Thread。起動に失敗した場合と、記録が無効な場合は None。
     """
+    if not config.telemetry_enabled():
+        return None
     allowed = _TELEMETRY_WRITABLE_COLUMNS.get(table)
     assert allowed is not None, f"unknown telemetry table: {table!r}"
     unknown_columns = set(payload) - allowed
@@ -2499,11 +2501,11 @@ def _record_injection_telemetry_async(
             と突合するために記録する。None のとき NULL で記録する。
 
     Returns:
-        起動した daemon Thread を含むリスト（attachments が空でなければ要素数は常に1、
-        全件をまとめて書く1本の thread を指す）。attachments が空、または thread の起動
-        自体に失敗した場合は空リスト。
+        起動した daemon Thread を含むリスト（記録が有効で attachments が空でなければ要素数は常に1、
+        全件をまとめて書く1本の thread を指す）。attachments が空、記録が無効、または
+        thread の起動自体に失敗した場合は空リスト。
     """
-    if not attachments:
+    if not attachments or not config.telemetry_enabled():
         return []
 
     columns = (

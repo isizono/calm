@@ -15,6 +15,7 @@ import threading
 
 from sqlite_vec import serialize_float32
 
+from src import config
 from src.config import (
     PRECEDENT_BUDGET_CHARS,
     PRECEDENT_RESPONSE_CHARS_MAX,
@@ -719,8 +720,10 @@ def _record_precedent_telemetry_async(
     """pull_precedents 呼出の telemetry を別スレッドで非同期書込する。
 
     書込失敗（シリアライズ・DB・スレッド起動のいずれも）は呼出元の応答を壊さず
-    logger.warning に握りつぶす。
+    logger.warning に握りつぶす。記録が無効な場合は何もせず None を返す。
     """
+    if not config.telemetry_enabled():
+        return None
 
     def _write() -> None:
         try:
