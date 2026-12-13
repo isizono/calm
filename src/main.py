@@ -24,13 +24,15 @@ from starlette.responses import JSONResponse
 
 from src import config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
-from src.db import get_connection
+from src.db import get_connection, get_db_path
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
 from src.services import (
     activity_service,
     ask_service,
+    backup_service,
     budget_service,
+    checkin_notices_service,
     citation_renderer,
     decision_service,
     destabilization_service,
@@ -40,6 +42,7 @@ from src.services import (
     export_candidate_service,
     feedback_service,
     goal_service,
+    habit_projection,
     habit_service,
     import_bundle_service,
     instance_service,
@@ -146,6 +149,40 @@ def build_instructions(remote: bool = False) -> str:
     if remote:
         return f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}"
     return RULES
+
+
+INSTRUCTIONS_MAX_CHARS = 2048
+
+
+def build_instructions_with_habits(always_contents: list[str], remote: bool = False) -> str:
+    """利用ガイドの後ろに、always層のhabitを1件1行で足す。全体はINSTRUCTIONS_MAX_CHARS以内。
+
+    利用ガイドを先に置く（クライアントが途中で切っても利用ガイドが残るように）。
+    利用ガイドだけで上限を超えるときは、上限で切ってhabitは足さない。habitが
+    入り切らない分は行の途中で切らず、残り件数の1行に置き換える。
+    """
+    rules = build_instructions(remote)
+    if len(rules) >= INSTRUCTIONS_MAX_CHARS:
+        return rules[:INSTRUCTIONS_MAX_CHARS]
+    if not always_contents:
+        return rules
+    lines = [f"- {' '.join(content.split())}" for content in always_contents]
+    head = f"{rules}\n## 振る舞い\n\n"
+    text = head + "\n".join(lines) + "\n"
+    if len(text) <= INSTRUCTIONS_MAX_CHARS:
+        return text
+
+    room = INSTRUCTIONS_MAX_CHARS - len(head) - len(f"- 他{len(lines)}件 → get_habits\n")
+    if room < 0:
+        return rules
+    kept: list[str] = []
+    for line in lines:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    kept.append(f"- 他{len(lines) - len(kept)}件 → get_habits")
+    return head + "\n".join(kept) + "\n"
 
 
 def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = True) -> dict:
@@ -313,8 +350,49 @@ class _FullDocstringMCP(FastMCP):
 # ストリームが処理中リクエストに数えられ、陳腐化時の自動再起動が進まなくなる。
 fastmcp.settings.enable_subscriptions_listen = False
 
-# MCPサーバーを作成
+# MCPサーバーを作成（import時点ではDBを開かないため、habitは起動時に足す）
 mcp = _FullDocstringMCP("calm", instructions=build_instructions())
+
+# instructionsを配るリモートサーバー。mountでは内側のinstructionsが渡らないため、
+# serve_instructions_toで外側を登録する
+_remote_servers: list[FastMCP] = []
+_always_habits: list[str] = []
+
+
+def serve_instructions_to(server: FastMCP) -> None:
+    """serverにもリモート向けの利用ガイドとhabitを持たせ、以後の入れ直しの対象にする。"""
+    server.instructions = build_instructions_with_habits(_always_habits, remote=True)
+    _remote_servers.append(server)
+
+
+def refresh_instructions() -> None:
+    """always層のhabitをDBから読み直してinstructionsに入れる。"""
+    with contextlib.closing(get_connection()) as conn:
+        _always_habits[:] = habit_service.get_active_habit_contents_with_conn(conn)
+    mcp.instructions = build_instructions_with_habits(_always_habits)
+    for server in _remote_servers:
+        server.instructions = build_instructions_with_habits(_always_habits, remote=True)
+
+
+def run_startup_tasks(*, heal_habit_projection: bool) -> None:
+    """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
+
+    heal_habit_projectionは、check_inで投影ファイル（~/.claude/rules配下）の鮮度修復を
+    行うか。起動しただけでは投影ファイルに触れない。
+    """
+    checkin_notices_service.heal_habit_projection = heal_habit_projection
+    habit_projection.add_commit_listener(refresh_instructions)
+    try:
+        refresh_instructions()
+    except Exception:
+        logger.exception("failed to add habits to instructions")
+
+    try:
+        warning = backup_service.check_health_and_snapshot(get_db_path())
+        if warning:
+            logger.warning(warning)
+    except Exception:
+        logger.exception("DB health check / snapshot failed")
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -795,8 +873,8 @@ def detect_reask_candidates(
     """
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
     transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
-    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはSessionStart時にコンテキストへ
-    注入されたものをそのまま渡す。
+    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはコンテキストにある
+    「このセッションのtranscript path」の値をそのまま渡す。
 
     「この既存記録があれば聞き返しは不要だったか」の主観判定とreport_signalの呼び出しは
     このtoolの範囲外（呼び出し側であるskills/sync-memory/SKILL.mdのステップ5が担う）。
@@ -1085,6 +1163,8 @@ def add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
         check_in_finalize=_finalize_nested_checkin_result,
     )
+    if "check_in_result" in result:
+        _attach_checkin_extras_on_success(result["check_in_result"])
     if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
         # _maybe_inject_tag_notesは不要（二重注入防止）
@@ -1558,15 +1638,26 @@ def check_in(
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
-        env.session.alias_collisionがtrueならユーザーに伝える
+        env.session.alias_collisionがtrueならユーザーに伝える。
     """
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()
     # 最終化（flavor適用+全体予算）もcheck_inの巻き戻しの範囲に入れる
-    return _check_in(
+    result = _check_in(
         activity_id, session_id=session_id,
         finalize=lambda result: _finalize_checkin_result(result, flavor),
     )
+    _attach_checkin_extras_on_success(result)
+    return result
+
+
+def _attach_checkin_extras_on_success(result: dict) -> None:
+    """check_inの成功が決まってから一覧と通知を足す（失敗で巻き戻る前に出し済みにしない）。
+
+    足す分はcheck_inの全体予算の外。
+    """
+    if "error" not in result:
+        checkin_notices_service.attach_checkin_extras(result)
 
 
 def _finalize_checkin_result(
@@ -2383,7 +2474,7 @@ def get_signals(
         status: フィルタ対象のstatus（"new"|"triaged"|"promoted"|"dismissed"）。
             null指定で全status横断（文字列"null"も大小文字不問で同じ）。デフォルトは未トリアージの"new"のみ
         kind: フィルタ対象のkind（予約9種またはcustom:<名前>）。null指定（文字列"null"も大小文字不問で同じ）で全kind横断。
-            custom の個別名はSessionStartの内訳表示ではcustom N 1件に畳まれるため、
+            custom の個別名はcheck_inの内訳表示ではcustom N 1件に畳まれるため、
             include_stats=Trueの集計で見る
         ids: 指定時はこのsignal idの集合だけに絞る（他のフィルタとAND条件）。
             get_asksのids同様、空配列はids条件なし扱い。この経路はdetailを
@@ -2577,7 +2668,7 @@ def get_asks(
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
-    同じ回答が次のSessionStart/UserPromptSubmitでもう一度表示されることがある。
+    同じ回答が次のUserPromptSubmitでもう一度表示されることがある。
     """
     result = ask_service.get_asks(
         status=status,
@@ -3572,7 +3663,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     from src.db import (
-        get_db_path,
         init_database,
         refresh_planner_stats,
         verify_sqlite_vec,
@@ -3610,6 +3700,8 @@ if __name__ == "__main__":
 
     for _name, _note in removed_settings_in_use():
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
+
+    run_startup_tasks(heal_habit_projection=True)
 
     if args.transport == "http":
         from src.infra.session_manager import SessionManager, read_liveness_timeout_sec

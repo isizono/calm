@@ -1,23 +1,19 @@
-"""hooks/session_start_hook.py の open_asks セクション（_build_open_asks_section）
-専用のユニットテスト。
+"""check_inのenv.noticesのopen ask節（_build_open_asks_section）のユニットテスト。
 
 open askと回答済み未捌き（status='answered' AND triage未了）askをkind別
-（メタ/非メタ）にタイトル表示するセクションの振る舞いを検証する。E2E経由の
-subprocess呼び出し（tests/e2e/test_session_start_hook.py）ではなく、関数を
-直接importしテスト用DBのconnをそのまま渡す（他の_build_*_sectionユニット
-テストと同じ方式）。
+（メタ/非メタ）にタイトル表示する節を、テスト用DBのconnを渡して直接検証する。
 """
 import pytest
 
-from hooks.session_start_hook import (
+from src import config
+from src.db import get_connection
+from src.services import ask_service
+from src.services.checkin_notices_service import (
     _ASK_SERVICE_MAX_LIMIT,
     _OPEN_ASKS_GLOBAL_CTA,
     _build_open_asks_section,
     _section_text_len,
 )
-from src import config
-from src.db import get_connection
-from src.services import ask_service
 from src.services.topic_service import add_topic
 
 
@@ -137,6 +133,18 @@ class TestNonMetaTitleDisplay:
             conn.close()
         assert "昨日決めた件、進めていい?" in result
         assert "回答済み未捌き" in result
+
+    def test_pending_asks_are_listed_up_to_five(self, temp_db):
+        conn = get_connection()
+        try:
+            for i in range(7):
+                _answer_ask(conn, _seed_ask(conn, f"回答済みの質問{i}"))
+            conn.commit()
+            result = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+
+        assert sum(f"回答済みの質問{i}" in result for i in range(7)) == 5
 
     def test_promoted_ask_not_shown_as_pending(self, temp_db):
         """triage_ask(action="promote")でpromote済み（status='promoted'、

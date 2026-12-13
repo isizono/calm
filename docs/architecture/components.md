@@ -184,8 +184,8 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
-| `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア |
-| `hooks/session_start_hook.py` | SessionStart（`*`） | habits投影ファイルの鮮度検証+縮退フォールバック、一回きりの相談・調査と止まった作業（ベータ）の自動クローズ、アクティビティダッシュボード注入、鮮度警告 |
+| `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
+| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置とtranscript pathの表示。Codexでは常時の振る舞いの全文も出す |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
@@ -205,8 +205,8 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `hooks/hook_state.py`: 状態ファイル群（`block_count` / `transcript_offset` / `current_turn` / `checked_in_activity`）と events.jsonl の読み書きを一元化（`HookState` クラス）。永続化先は `~/.claude/.claude-code-memory/state/`
 - `hooks/hook_transcript.py`: transcriptの差分抽出
 - `hooks/heartbeat.py`: `stop_hook`から呼ばれるheartbeat更新の隔離モジュール（独立したhookイベントではない）
-- `hooks/remote_mode.py`: リモート接続（`CALM_URL`）の判定。リモート接続では記録と番号がリモートのDBにあるため、ローカルDBを読み書きするhookの処理（起動時注入の作業一覧・ask・一回きりの作業の自動クローズ・スナップショット、heartbeat、feedback、askの見張りと通知、ID表示のタイトル差し込み、生ID参照の変換、記録役のtopic候補、signalの記録）を飛ばす。hookをサーバー経由にするまでの当座の手当て。判定はhookのプロセスの環境変数を見るので、`CALM_URL`はClaude Code（Codex）を起動するシェルの環境に置く。MCPサーバー個別のenv（`claude mcp add -e`、Codexの`[mcp_servers.*.env]`）にだけ書くとlauncherはリモートへつなぐがhookからは見えず、ローカルDBを読み書きする。claude.aiのコネクタとローカルのプラグインhookを一緒に使う構成も判定できない
-- `hooks/readable_id_format.py` / `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
+- `hooks/remote_mode.py`: リモート接続（`CALM_URL`）の判定。リモート接続では記録と番号がリモートのDBにあるため、ローカルDBを読み書きするhookの処理（圧縮直後の立ち位置表示、heartbeat、feedback、askの見張りと通知、ID表示のタイトル差し込み、生ID参照の変換、記録役のtopic候補、signalの記録）を飛ばす。hookをサーバー経由にするまでの当座の手当て。判定はhookのプロセスの環境変数を見るので、`CALM_URL`はClaude Code（Codex）を起動するシェルの環境に置く。MCPサーバー個別のenv（`claude mcp add -e`、Codexの`[mcp_servers.*.env]`）にだけ書くとlauncherはリモートへつなぐがhookからは見えず、ローカルDBを読み書きする。claude.aiのコネクタとローカルのプラグインhookを一緒に使う構成も判定できない
+- `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
 - `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理（二重起動の防止と生死の確認に使う。記録役が付いていてもStop hookの記録催促は止めない）
 - `hooks/recorder_watch.py`: 記録役セッションの見張り（Stop hook、asyncRewake）。プラグイン共通の`hooks/hooks.json`には登録せず、記録役の実行ディレクトリにだけ動的生成されたsettings.json経由でサブプロセス起動される
 
@@ -245,7 +245,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 ### 4.3 フロー層 service
 
 - `src/services/checkin_tier_service.py`: check-inの本体実装。アクティビティに紐づく tag-notes・資材カタログ・pinned・関連decisions・recent logs を anchor/control/context/catalog/env の5枠に分けて一括取得し、coverage と recompose hints を計算する (recompose hint は HintService 経由)。`src/services/checkin_queries.py` はこのモジュールと差分通知middlewareが共有するクエリヘルパーと`checkin_scope`のみを持つ
-- `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査と、止まった作業（ベータ機能 stale-autoclose、続いているプロジェクトでないdomainのin_progress・pending）のactivityを判定して閉じる（`closed_by='auto'`）。SessionStart hookが一覧を組み立てる前に呼ぶ。未判定のgoalには触れない
+- `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査と、止まった作業（ベータ機能 stale-autoclose、続いているプロジェクトでないdomainのin_progress・pending）のactivityを判定して閉じる（`closed_by='auto'`）。check_inの通知を組むとき、一覧より前に呼ぶ（check_in中のアクティビティは閉じない）。未判定のgoalには触れない
 - `src/services/hint_service.py`: hint一元化（`get_hints(scope, target_id) -> list[Hint]`）。recompose_bootstrap / recompose_delta / logs_sparse / direction_overflow / activity_cleanup / notes_over_budget を統一フォーマット（`Hint`型）で返す。follow_up_after_decision / record_missingはevents.jsonl状態が必要なため本module自体では判定せず、Stop hookが生成しつつtype名だけ本moduleに合わせて統一する。delivery_hint で immediate (check_in 同期注入) と deferred (Stop hook → events.jsonl → UserPromptSubmit 注入) を分岐する
 - `src/services/habit_service.py`: habitのCRUD。書き込み後は`habit_projection`経由で`~/.claude/rules`配下の自動生成ファイルへ投影する。`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェストとして投影される
 
@@ -253,7 +253,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 ```
 SessionStart        → hook_state clear / session_start_hook / sanitize_backfill_hook
-                       → 状態クリア / アクティビティダッシュボード・鮮度警告注入 / transcript差分backfill
+                       → 状態クリア / compact時の立ち位置表示（Codexは振る舞いの全文も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床

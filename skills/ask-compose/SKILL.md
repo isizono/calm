@@ -177,7 +177,7 @@ Claude Codeでは、`add_ask`を呼んだ直後からCALMのhookが裏で回答�
 
 積んだaskが、その後の会話の途中で実質決着していると気づいたとき（ユーザーが別の場で同じ件に答えた、議論の中で結論が出た、など）は、その時点で答えを `add_decisions` で決定事項に記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける。未回答のaskは同じ書き込みで回答済み・振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。askを開いたまま残すと、完了したactivityにぶら下がって誰にも届かない待ちになる。
 
-hookが待つのは最長で約24時間。それを過ぎた場合や、セッションを閉じて開き直した（resume）場合、hookの無いハーネス（Codex等）では、SessionStart/UserPromptSubmit hookがこのセッションの登録したaskの解決状況を毎ターン確認して知らせる。待っていたhookがすでに起こして知らせた回答は、こちらでは重ねて出さない。`notify=False`で積んだaskは知らせない（同じ問いをほかのセッションも積んでいれば知らせる）。
+hookが待つのは最長で約24時間。それを過ぎた場合や、セッションを閉じて開き直した（resume）場合、hookの無いハーネス（Codex等）では、UserPromptSubmit hookがこのセッションの登録したaskの解決状況を毎ターン確認して知らせる。待っていたhookがすでに起こして知らせた回答は、こちらでは重ねて出さない。`notify=False`で積んだaskは知らせない（同じ問いをほかのセッションも積んでいれば知らせる）。
 
 ## ask-distillとの境界
 

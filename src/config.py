@@ -24,9 +24,9 @@ STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
 GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", "6"))
 
 # --- Active Context 表示 ---
-# SessionStart一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
+# アクティビティ一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
 TIER2_MAX_AGE_DAYS: int = int(env_get("CALM_TIER2_MAX_AGE_DAYS", "7"))
-# SessionStart一覧の階層2（優先）に出すアクティビティ件数の上限。負値は末尾スライスになり意図と逆になるため0に丸める
+# アクティビティ一覧の階層2（優先）に出すアクティビティ件数の上限。負値は末尾スライスになり意図と逆になるため0に丸める
 TIER2_MAX_ITEMS: int = max(0, int(env_get("CALM_TIER2_MAX_ITEMS", "5")))
 # pinned アクティビティが階層2表示を維持できる updated_at 上限（日）。
 # 超過すると階層2から外れ固定ナビの未表示件数句に計上される（pin自体は残る）
@@ -42,7 +42,7 @@ RECENCY_DECAY_FLOOR: float = float(env_get("CALM_RECENCY_DECAY_FLOOR", "0.15"))
 RECENCY_DECAY_FLOOR_DECISION_LIVE: float = float(env_get("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7"))
 
 # --- Snapshot ---
-# SessionStart の検索の健全性チェックが全文索引を照合する間隔にも使う（search_health_service）
+# check_inの通知の検索の健全性チェックが全文索引を照合する間隔にも使う（search_health_service）
 SNAPSHOT_INTERVAL_HOURS: int = int(env_get("CALM_SNAPSHOT_INTERVAL", "12"))
 SNAPSHOT_MAX_COUNT: int = int(env_get("CALM_SNAPSHOT_MAX_COUNT", "5"))
 SNAPSHOT_ANOMALY_THRESHOLD: int = int(env_get("CALM_SNAPSHOT_ANOMALY_THRESHOLD", "100"))
@@ -157,14 +157,10 @@ ASK_RECEIVER: str = _parse_ask_receiver(env_get("CALM_ASK_RECEIVER", "auto"))
 # 一度に人に見せるaskの件数（重要な順の先頭から。残りは件数だけ）。0〜10、不正な値は3
 ASK_SHOW_LIMIT: int = _parse_ask_show_limit(env_get("CALM_ASK_SHOW_LIMIT", "3"))
 
-# --- SessionStart injection compositor（各セクションの宣言予算） ---
-INJECTION_BUDGET_SNAPSHOT_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SNAPSHOT", "1500"))
+# --- check_inのenv.dashboard / env.notices（各節の宣言予算） ---
 INJECTION_BUDGET_ACTIVITIES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ACTIVITIES", "4000"))
-INJECTION_BUDGET_HABITS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_HABITS", "2500"))
 INJECTION_BUDGET_SIGNALS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SIGNALS", "500"))
 INJECTION_BUDGET_OPEN_ASKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_OPEN_ASKS", "1200"))
-INJECTION_BUDGET_ASK_NOTIFY_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ASK_NOTIFY", "600"))
-INJECTION_BUDGET_TRANSCRIPT_PATH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_TRANSCRIPT_PATH", "200"))
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
 INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))

@@ -492,7 +492,7 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
     if stale:
         state.remove_tracked_ask_ids(_withdraw(stale, SUPERSEDED_REASON, session_id))
     if not session_ended:
-        # 待っているこのhookが途切れても、次の発話・SessionStartの一覧で知らせられるように
+        # 待っているこのhookが途切れても、次の発話の一覧で知らせられるように
         state.add_tracked_ask_ids([ask_id])
     return ask_id
 

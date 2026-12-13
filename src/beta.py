@@ -40,7 +40,7 @@ BETA_FEATURES: dict[str, str] = {
     ),
     "stale-autoclose": (
         "続いているプロジェクトでないdomainの止まった作業（in_progress・pending・期限切れsnoozed）を、"
-        "動きの無い日数が CALM_STALE_AUTOCLOSE_DAYS に達したらセッション開始時に自動で閉じる。"
+        "動きの無い日数が CALM_STALE_AUTOCLOSE_DAYS に達したら最初のcheck_inで自動で閉じる。"
         "CALM開発のように作る仕事が続くdomainの作業と、askボードに出ている作業は残す"
     ),
     "skill-cards": (
@@ -48,7 +48,7 @@ BETA_FEATURES: dict[str, str] = {
         "sync-memory がその場で通った手順をカードに書く"
     ),
     "improvement-notes": (
-        "セッション開始時に、気づいた改善案をfrictionシグナルに残すよう一言添える"
+        "最初のcheck_inで、気づいた改善案をfrictionシグナルに残すよう一言添える"
     ),
 }
 

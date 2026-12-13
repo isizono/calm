@@ -13,7 +13,7 @@ X-Calm-Bridge-Session-Id ヘッダとして全 MCP リクエストに同梱す�
 改名前の旧ヘッダ X-CC-Memory-Bridge-Session-Id も受理する（改名前の launcher が
 接続したままの移行期間用）。
 
-SessionStart hook（hooks/session_start_hook.py）は Claude Code CLI が直接
+hook プロセスは Claude Code CLI が直接
 起動する独立プロセスであり、MCP リクエストコンテキスト自体を持たないため
 上記ヘッダ方式では identity を解決できない。一方で launcher プロセスと hook
 プロセスは、どちらも hooks.json / .mcp.json の起動経路（uv ラッパー1枚を
@@ -143,17 +143,16 @@ def get_caller_session_id() -> str | None:
         # HTTPリクエストの外（stdio・メモリ内の接続・テスト）は、接続ごとに1つの値になる
         return _ephemeral_session_id()
 
+    bridge_id = get_bridge_session_id()
+    if bridge_id:
+        return bridge_id
+
     try:
         from fastmcp.server.dependencies import get_http_headers
 
         headers = get_http_headers(include={MCP_SESSION_HEADER})
     except Exception:
         return None
-
-    for header in (BRIDGE_SESSION_HEADER, LEGACY_BRIDGE_SESSION_HEADER):
-        stable_id = headers.get(header)
-        if isinstance(stable_id, str) and stable_id.strip():
-            return stable_id.strip()
     # 起動器を通らないHTTPの呼び出し元（コネクタ・プラグイン無しの直接接続）。
     # 従来の初期化で張った接続にはセッションIDがあり、接続の間は変わらない。
     # 2026-07-28のプロトコルやstatelessの接続には無く、ctx.session_idは
@@ -161,6 +160,22 @@ def get_caller_session_id() -> str | None:
     negotiated = headers.get(MCP_SESSION_HEADER)
     if isinstance(negotiated, str) and negotiated.strip():
         return negotiated.strip()
+    return None
+
+
+def get_bridge_session_id() -> str | None:
+    """launcherがヘッダで送る識別子。ヘッダを送らない呼び出し元ならNone。"""
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers()
+    except Exception:
+        return None
+
+    for header in (BRIDGE_SESSION_HEADER, LEGACY_BRIDGE_SESSION_HEADER):
+        stable_id = headers.get(header)
+        if isinstance(stable_id, str) and stable_id.strip():
+            return stable_id.strip()
     return None
 
 
@@ -420,7 +435,7 @@ def resolve_identity_by_ancestry(pid: int | None = None) -> str | None:
     """自プロセスの祖先 pid チェーンから、同じ Claude Code CLI プロセスを
     親に持つ launcher の identity（session_id）を解決する。
 
-    MCP リクエストコンテキストを持たない呼び出し元（SessionStart hook 等）
+    MCP リクエストコンテキストを持たない呼び出し元（hook 等）
     専用のフォールバック経路。get_caller_session_id() のヘッダ/ctx.session_id
     経路が使えるコンテキスト（実際の MCP ツール呼び出し）では、そちらが
     launcher とは別プロセス（calm HTTP server）で動くため祖先チェーンに

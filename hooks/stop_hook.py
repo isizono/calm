@@ -141,6 +141,8 @@ def main() -> None:
         reason = _closing_checkin_reason(state, all_events, current_turn, has_checkin=has_checkin)
         if reason is not None:
             state.increment_block_count()
+            if transcript_path:
+                reason += f"\nこのセッションのtranscript path: {transcript_path}"
             harness.emit_block(reason)
             return
 

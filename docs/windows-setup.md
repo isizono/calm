@@ -180,7 +180,7 @@ claude mcp list
 
 今使っているターミナルウィンドウ（Claude Codeのセッション）を閉じ、**新しいターミナルウィンドウで`claude`を起動し直す**（同じウィンドウで`/exit`してから`claude`を起動すると、このセッション内で設定した環境変数を引き継がないことがある。プラグインもセッション開始時にしか読み込まれないため、いずれにせよ再起動が要る）。
 
-別のPowerShellウィンドウから以下を確認する（Claude Codeの中で`!`を付けて実行すると既定ではGit Bash経由になり、PowerShellのコマンドとしては動かないため）。
+投影ファイルはサーバーの起動だけでは作られないため、新しいセッションでcheck_inを1回行ってから、別のPowerShellウィンドウで以下を確認する（Claude Codeの中で`!`を付けて実行すると既定ではGit Bash経由になり、PowerShellのコマンドとしては動かないため）。
 
 ```powershell
 Test-Path "$env:USERPROFILE\.claude\rules\cc-memory-habits.md"

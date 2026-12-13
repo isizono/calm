@@ -1,14 +1,15 @@
-"""hooks/session_start_hook.py の自動クローズセクションのテスト
+"""check_inのenv.noticesの自動クローズ節のテスト
 
-判定と閉じ方そのものは test_oneoff_autoclose_service.py が見る。ここではhookへの
-組み込み（一覧より前に閉じる・1回だけ出す・予算・無効化・失敗しても起動が続く）を見る。
+判定と閉じ方そのものは test_oneoff_autoclose_service.py が見る。ここではcheck_inへの
+組み込み（一覧より前に閉じる・1回だけ出す・予算・無効化・check_in中の作業は閉じない・
+失敗してもcheck_inが続く）を見る。
 """
 import pytest
 
 import src.services.embedding_service as emb
-from hooks import session_start_hook
 from src import config
 from src.db import get_connection
+from src.services import checkin_notices_service
 from src.services.activity_service import add_activity, update_activity
 
 _HEADING = "# 自動で閉じたアクティビティ"
@@ -34,6 +35,13 @@ def _stale_oneoff(title: str, days: int = 20) -> int:
     return activity_id
 
 
+def _build(activity_id: int | None = None) -> str:
+    """呼び出し元を特定できないcheck_inが受け取るnoticesとdashboardを連結して返す。"""
+    result = {"anchor": {"activity": {"id_raw": activity_id}}}
+    checkin_notices_service.attach_checkin_extras(result)
+    return "\n".join(result["env"].get(key, "") for key in ("notices", "dashboard"))
+
+
 def _execute(sql: str, params=()) -> None:
     conn = get_connection()
     try:
@@ -57,8 +65,8 @@ def test_closed_ones_are_shown_once_before_the_list_and_leave_it(temp_db):
     stale = _stale_oneoff("観葉植物の相談")
     _stale_oneoff("まだ動いている相談", days=2)
 
-    first = session_start_hook._build_session_context()
-    second = session_start_hook._build_session_context()
+    first = _build()
+    second = _build()
 
     heading, listing = first.index(_HEADING), first.index(_LIST_HEADING)
     assert heading < listing
@@ -72,14 +80,14 @@ def test_closed_ones_are_shown_once_before_the_list_and_leave_it(temp_db):
 def test_nothing_is_shown_when_nothing_closed(temp_db):
     _stale_oneoff("新しい相談", days=2)
 
-    assert _HEADING not in session_start_hook._build_session_context()
+    assert _HEADING not in _build()
 
 
 def test_zero_days_disables(temp_db, monkeypatch):
     stale = _stale_oneoff("観葉植物の相談")
     monkeypatch.setattr(config, "ONEOFF_AUTOCLOSE_DAYS", 0)
 
-    assert _HEADING not in session_start_hook._build_session_context()
+    assert _HEADING not in _build()
     assert _status(stale) == "in_progress"
 
 
@@ -88,7 +96,7 @@ def test_many_closed_ones_fit_in_the_budget_with_the_rest_counted(temp_db):
 
     conn = get_connection()
     try:
-        text = session_start_hook._build_oneoff_autoclose_section(conn)
+        text = checkin_notices_service._build_oneoff_autoclose_section(conn)
     finally:
         conn.close()
 
@@ -99,14 +107,14 @@ def test_many_closed_ones_fit_in_the_budget_with_the_rest_counted(temp_db):
     assert {_status(i) for i in ids} == {"shelved"}
 
 
-def test_partial_failure_shows_only_the_closed_and_startup_continues(temp_db):
+def test_partial_failure_shows_only_the_closed_and_check_in_continues(temp_db):
     broken, ok = _stale_oneoff("閉じられない相談"), _stale_oneoff("閉じられる相談")
     _execute(
         f"CREATE TRIGGER fail_one BEFORE UPDATE ON activities WHEN OLD.id = {broken} "
         "BEGIN SELECT RAISE(ABORT, 'broken'); END"
     )
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     section = text[text.index(_HEADING) : text.index(_LIST_HEADING)]
     assert "閉じられる相談（shelved）" in section
@@ -114,11 +122,11 @@ def test_partial_failure_shows_only_the_closed_and_startup_continues(temp_db):
     assert (_status(broken), _status(ok)) == ("in_progress", "shelved")
 
 
-def test_startup_continues_when_selection_itself_fails(temp_db):
+def test_check_in_continues_when_selection_itself_fails(temp_db):
     stale = _stale_oneoff("観葉植物の相談")
     _execute("ALTER TABLE ask_blocks RENAME TO ask_blocks_gone")
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     assert _LIST_HEADING in text
     assert _HEADING not in text
@@ -147,7 +155,7 @@ def test_stale_work_is_left_alone_unless_the_beta_is_on(temp_db, monkeypatch):
     monkeypatch.delenv("CALM_BETA", raising=False)
     target = _stale_work("棚を組み立てる")
 
-    assert _HEADING not in session_start_hook._build_session_context()
+    assert _HEADING not in _build()
     assert _status(target) == "pending"
 
 
@@ -157,7 +165,7 @@ def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
     work = _stale_work("棚を組み立てる")
     fresh = _stale_work("まだ動いている作業", days=5)
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     section = text[text.index(_HEADING) : text.index(_LIST_HEADING)]
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in section
@@ -171,7 +179,7 @@ def test_stale_work_zero_days_disables(temp_db, monkeypatch):
     monkeypatch.setattr(config, "STALE_AUTOCLOSE_DAYS", 0)
     target = _stale_work("棚を組み立てる")
 
-    session_start_hook._build_session_context()
+    _build()
 
     assert _status(target) == "pending"
 
@@ -184,10 +192,10 @@ def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch)
         raise RuntimeError("broken")
 
     monkeypatch.setattr(
-        session_start_hook.oneoff_autoclose_service, "close_stale_work_with_conn", boom
+        checkin_notices_service.oneoff_autoclose_service, "close_stale_work_with_conn", boom
     )
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in text[text.index(_HEADING) :]
 
@@ -196,7 +204,7 @@ def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, monkeyp
     monkeypatch.setenv("CALM_BETA", "stale-autoclose")
     _stale_oneoff("観葉植物の相談")
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     assert "一回きりの相談・調査を閉じた" in text[text.index(_HEADING) :]
 
@@ -206,8 +214,28 @@ def test_note_does_not_say_one_offs_only_when_stale_work_was_closed(temp_db, mon
     _stale_oneoff("観葉植物の相談")
     _stale_work("棚を組み立てる")
 
-    text = session_start_hook._build_session_context()
+    text = _build()
 
     section = text[text.index(_HEADING) :]
     assert "棚を組み立てる" in section
     assert "一回きりの相談・調査を閉じた" not in section
+
+
+def test_the_activity_being_checked_in_is_never_closed(temp_db):
+    current = _stale_oneoff("再開する相談")
+    other = _stale_oneoff("止まった相談")
+
+    text = _build(current)
+
+    assert (_status(current), _status(other)) == ("in_progress", "shelved")
+    assert "再開する相談（shelved）" not in text
+
+
+def test_the_work_being_checked_in_is_never_closed_as_stale(temp_db, monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+    current = _stale_work("再開する作業", status="in_progress")
+
+    text = _build(current)
+
+    assert _status(current) == "in_progress"
+    assert _HEADING not in text
