@@ -351,7 +351,8 @@ def verify_and_heal(conn) -> dict:
                     |"failed_absent"|"failed_stale",
          "body": <レンダリング済み本文>,
          "always_contents": <always層の全文リスト> | None,
-         "manifest": <intelligently層マニフェスト> | None}
+         "manifest": <intelligently層マニフェスト> | None,
+         "message": <書き込みに失敗した理由（healed_*/failed_*のときのキー。成功はNone）>}
         # disabled以外はalways_contents/manifestを常にリストで返す。
     """
     if not config.HABITS_RULES_EXPORT_ENABLED:
@@ -367,7 +368,10 @@ def verify_and_heal(conn) -> dict:
     if state.status == "absent":
         result = _write(body, force=True)
         status = "healed_absent" if result["status"] != "failed" else "failed_absent"
-        return {"status": status, "body": body, "always_contents": always_contents, "manifest": manifest}
+        return {
+            "status": status, "body": body, "always_contents": always_contents, "manifest": manifest,
+            "message": result.get("message"),
+        }
 
     if state.body_hash == h_db and state.meta_hash == h_db:
         return {"status": "fresh", "body": body, "always_contents": always_contents, "manifest": manifest}
@@ -379,4 +383,7 @@ def verify_and_heal(conn) -> dict:
 
     result = _write(body, force=True)
     status = "healed_stale" if result["status"] != "failed" else "failed_stale"
-    return {"status": status, "body": body, "always_contents": always_contents, "manifest": manifest}
+    return {
+        "status": status, "body": body, "always_contents": always_contents, "manifest": manifest,
+        "message": result.get("message"),
+    }

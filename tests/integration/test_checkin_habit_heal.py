@@ -9,6 +9,7 @@ import src.main as main
 from src import config
 from src.services import checkin_notices_service, habit_projection
 from src.services.activity_service import add_activity
+from src.services.signal_service import get_signals
 
 _OLD = "古い投影ファイル\n"
 
@@ -72,3 +73,21 @@ def test_check_in_succeeds_when_healing_fails(projection, monkeypatch):
     env = _check_in(monkeypatch, "bridge-a")["env"]
 
     assert env["dashboard"]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_write_failure_is_signaled_and_check_in_succeeds(projection, monkeypatch, existing):
+    main.run_startup_tasks(heal_habit_projection=True)
+    if not existing:
+        projection.unlink()
+
+    def deny(*args):
+        raise PermissionError("書き込めない")
+
+    monkeypatch.setattr(habit_projection, "replace_retrying", deny)
+
+    env = _check_in(monkeypatch, "bridge-a")["env"]
+
+    assert env["dashboard"]
+    summaries = [s["summary"] for s in get_signals(kind="machine_error")["signals"]]
+    assert "habits projection heal failed: 書き込めない" in summaries

@@ -544,7 +544,9 @@ heal_habit_projection = False
 
 def _heal_habit_projection(conn) -> None:
     try:
-        habit_projection.verify_and_heal(conn)
+        healed = habit_projection.verify_and_heal(conn)
+        if healed["status"].startswith("failed"):
+            raise OSError(healed["message"])
     except Exception as e:
         logger.warning("habits projection verify_and_heal failed", exc_info=True)
         capture_signal_safe(
