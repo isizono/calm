@@ -505,7 +505,9 @@ class HookState:
     # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
     # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
     # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
-    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"})
+    # recording_obligation_fired（記録義務の注意は1セッションに1回）も残す。消すと
+    # resumeのたびに同じ注意がもう一度出る。
+    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired"})
 
     @classmethod
     def clear_session(cls, session_id: str, *, preserve: set[str] | None = None) -> None:

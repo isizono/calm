@@ -616,6 +616,25 @@ class TestClearCliResumeKeepsAskTracking:
         assert state.get_delivered_ask_ids() == {2}
         assert state.get_current_turn() == 0
 
+    def test_resume_keeps_undelivered_nudge_and_recording_obligation_fired(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-resume-nudge")
+        state.set_recording_obligation_fired()
+        state.set_transcript_offset(99)
+        state.append_events(
+            [
+                {"e": "tool", "name": "add_logs", "turn": 1},
+                {"e": "nudge", "type": "record_missing", "turn": 2, "consumed": True},
+                {"e": "nudge", "type": "logs_sparse", "turn": 3, "message": "m"},
+            ]
+        )
+
+        assert self._run_clear(tmp_path, "cli-resume-nudge", "resume").returncode == 0
+
+        assert state.read_events() == [{"e": "nudge", "type": "logs_sparse", "turn": 3, "message": "m"}]
+        assert state.get_recording_obligation_fired() is True
+        assert state.get_transcript_offset() == 0
+
     def test_startup_clears_ask_tracking(self, tmp_path, monkeypatch):
         monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
         state = HookState("cli-startup-sess")
