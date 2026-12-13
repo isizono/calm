@@ -152,6 +152,7 @@ def test_oneoff_idle_for_14_days_is_selected(conn):
             "status": "shelved",
             "evidence": "成果の記録なし",
             "idle_days": 14,
+            "kind": "oneoff",
         }
     ]
 

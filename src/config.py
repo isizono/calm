@@ -17,6 +17,7 @@ HEARTBEAT_TIMEOUT_MINUTES: int = int(env_get("CALM_HEARTBEAT_TIMEOUT", "20"))
 SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
 # 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
 ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
+STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
