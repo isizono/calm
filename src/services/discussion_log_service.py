@@ -6,6 +6,7 @@ from typing import Any
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import subject_service
 from src.services.budget_service import count_entities_for_topics
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
@@ -31,9 +32,12 @@ from src.services.tag_service import (
 
 
 def _auto_generate_title(content: str) -> str | None:
-    """contentの先頭行からtitleを自動生成する。生成できない場合はNoneを返す。"""
+    """contentの先頭行からtitleを自動生成する。生成できない場合はNoneを返す。
+
+    50字で切るとき、`{{cite:X#NNN}}` の途中では切らない（テンプレの手前で切る）。
+    """
     first_line = re.split(r'\n|\\n', content.strip(), maxsplit=1)[0].strip()
-    title = first_line[:50] if len(first_line) > 50 else first_line
+    title = truncate_keeping_cites(first_line, 50)
     return title if title else None
 
 
@@ -98,7 +102,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 resolves = parse_resolves(item.get("resolves"))
 
                 # title自動生成
-                if not title or not title.strip():
+                title_is_auto = not title or not title.strip()
+                if title_is_auto:
                     title = _auto_generate_title(content)
                     if not title:
                         raise ValueError("title and content cannot both be empty")
@@ -150,6 +155,14 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     table="discussion_logs",
                 )
                 content = converted["content"]
+                if title_is_auto:
+                    # 自動の題は変換後の本文から作り直す（生IDを題に残すと表示で展開されない）
+                    regenerated = _auto_generate_title(content or "")
+                    if regenerated and regenerated != title:
+                        title = regenerated
+                        conn.execute(
+                            "UPDATE discussion_logs SET title = ? WHERE id = ?", (title, log_id)
+                        )
 
                 # 本文中の {{cite:X#NNN}} を citations テーブルに保存
                 upsert_citations_for_owner_with_conn(
@@ -297,6 +310,10 @@ def get_logs(
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
+    if limit < 1:
+        # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
+        return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
+
     conn = get_connection()
     try:
         # limitを30件に制限
@@ -341,7 +358,7 @@ def get_logs(
             for row in rows:
                 log = row_to_dict(row)
                 # title fallback: title が空なら content の先頭 50 文字
-                display_title = log["title"] or (log["content"] or "")[:50]
+                display_title = log["title"] or truncate_keeping_cites(log["content"] or "", 50)
                 item = {
                     "id": log["id"],
                     "topic_id": include_topic_id,
@@ -419,7 +436,7 @@ def get_logs(
             for row in rows:
                 log = row_to_dict(row)
                 # title fallback: title が空なら content の先頭 50 文字
-                display_title = log["title"] or (log["content"] or "")[:50]
+                display_title = log["title"] or truncate_keeping_cites(log["content"] or "", 50)
                 item = {
                     "id": log["id"],
                     "title": display_title,

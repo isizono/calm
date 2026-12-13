@@ -39,8 +39,8 @@ _PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
-from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
 from src.services.internal_id_patterns import FULLWORD_TO_CODE  # noqa: E402
 
@@ -62,7 +62,6 @@ _ID_FRAGMENT = (
 )
 _COMBINED_PATTERN = re.compile(_ID_FRAGMENT)
 
-DEFAULT_DB_PATH = pathlib.Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 TITLE_MAX = 40
 _COLON_CHARS = (":", "：")
 _BRACKET_TAG_RE = re.compile(r"^\[[^\]]*\]\s*")
@@ -82,7 +81,7 @@ CODE_TO_TABLE: dict[str, tuple[str, bool]] = {
 
 
 def _db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _strip_prefix(title: str) -> str:

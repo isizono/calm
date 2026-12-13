@@ -316,3 +316,58 @@ def test_vector_retrieve_or_mode_filter_first_merges_min_distance_across_keyword
         "title": "or recall target",
         "distance": pytest.approx(distance_to_b, abs=1e-6),
     }]
+
+
+def test_vector_retrieve_fetch_limit_over_knn_cap_still_returns_hits(temp_db, mock_embedding_model):
+    """fetch_limit が sqlite-vec の k の上限(4096)を超えても、エラーにせずヒットを返す。
+
+    大きな offset で fetch_limit = (offset + limit) * 5 が 4096 を超えると、KNN が
+    "k value in knn query too large" で失敗し、検索全体が DATABASE_ERROR になっていた。
+    """
+    add_topic(title="vector item", description="some vector body", tags=DEFAULT_TAGS)
+
+    conn = get_connection()
+    try:
+        ctx = _make_ctx(keywords=("vector body",), fts_keywords=("vector body",), fetch_limit=4550)
+        result = vector_retrieve(ctx, conn)
+    finally:
+        conn.close()
+
+    assert result is not None
+    assert [r["title"] for r in result] == ["vector item"]
+
+
+def test_search_large_offset_returns_page_instead_of_database_error(temp_db, mock_embedding_model):
+    """offset が大きい検索は、該当ページが空でもエラーにならず空ページを返す。"""
+    add_topic(title="vector item", description="some vector body", tags=DEFAULT_TAGS)
+
+    result = search_service.search("vector body", limit=10, offset=900)
+
+    assert "error" not in result, result
+    assert result["results"] == []
+
+
+def test_vector_retrieve_returns_none_when_knn_query_fails(temp_db, monkeypatch):
+    """KNN の SQL が失敗したとき（埋め込みの次元が索引と食い違う等）は None を返し、縮退させる。
+
+    sqlite3.Error を捕まえずに送出していたため、ベクトル側の失敗で FTS の結果まで失い、
+    検索全体が DATABASE_ERROR になっていた。
+    """
+    add_topic(title="dim topic", description="dimension mismatch body", tags=DEFAULT_TAGS)
+    # embedding サーバーが索引と違う次元のベクトルを返す状況（モデル差し替え直後など）
+    monkeypatch.setattr(emb, "_encode_batch", lambda texts, prefix: [[0.1] * 8 for _ in texts])
+    monkeypatch.setattr(emb, "_server_initialized", True)
+    monkeypatch.setattr(emb, "_backfill_done", True)
+
+    conn = get_connection()
+    try:
+        ctx = _make_ctx(keywords=("dimension",), fts_keywords=("dimension",))
+        result = vector_retrieve(ctx, conn)
+    finally:
+        conn.close()
+    assert result is None
+
+    searched = search_service.search("dimension mismatch")
+    assert "error" not in searched, searched
+    assert searched["degraded"] is True
+    assert [r["title"] for r in searched["results"]] == ["dim topic"]

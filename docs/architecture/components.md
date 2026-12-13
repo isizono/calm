@@ -102,7 +102,7 @@ graph TB
 
 ### 3.1 永続化基盤
 
-- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード
+- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード。サーバー（手元のHTTPサーバー・リモートサーバー）の起動時にマイグレーションの後で `ANALYZE` を流し、クエリプランナの統計（`sqlite_stat1`）を取り直す（`refresh_planner_stats`。失敗しても起動は続ける）。sqlite_vecとyoyoは使う関数の中で読み込み、`import src.db` だけのhookに読み込みの時間を払わせない
 - `src/config.py`: DB_PATH等の環境設定
 - 永続化先のDB実体は `~/.claude/.claude-code-memory/discussion.db`（auto-memoryに記録あり）
 
@@ -147,7 +147,7 @@ graph TB
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
-- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
+- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
 
 ### 3.3b エクスポート・インポート基盤
 
@@ -193,11 +193,11 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
-| `hooks/sanitize_tool_result_hook.py` | PostToolUse（`*`。calmツール以外は素通し） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
+| `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
 | `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る） |
 | `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
-| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない）。同じ発話には1回だけ |
+| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |
 
 共通基盤:
@@ -235,7 +235,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `skills/memory-export`: 他インスタンスへ渡すexportバンドルの作成ガイド
 - `skills/memory-import`: 他インスタンスのexportバンドルの衝突裁定・取り込みガイド
 - `skills/ask-compose` / `skills/ask-answer` / `skills/ask-distill` / `skills/ask-watch`: 判断委譲（asks）の起票構成・回答・同型メタask起票・滞留監視
-- `skills/board`: Claude同士の非同期のやり取り（質問・周知・意見募集・事前の声かけ）を掲示板トピックへの投稿としてガイド
+- `skills/board`: Claude同士の非同期のやり取りに使う掲示板トピックの扱い方をガイド。使い方は立てたClaudeが決めてトピックの説明に書く
 - `skills/project-setup` / `skills/coding-project-setup`: 新規domainの知識フレームセットアップ
 - `skills/restart`: MCPサーバーの強制再起動
 - `skills/rule-placement`: 一般化ルールの配信経路（habits/tag-notes/rules等）判定

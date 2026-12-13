@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -31,7 +32,12 @@ VIEW_LABELS = {
 
 
 class AskBoardError(Exception):
-    """サーバーに届かない・サーバーが断った、を表す。messageは画面にそのまま出す。"""
+    """サーバーに届かない・サーバーが断った、を表す。messageは画面にそのまま出す。
+
+    statusはサーバーが断ったときのHTTPの状態コード（届かなかったときはNone）。
+    """
+
+    status: int | None = None
 
 
 class AskClient:
@@ -81,7 +87,9 @@ class AskClient:
             with self._opener.open(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            raise AskBoardError(_describe_http_error(e)) from e
+            refused = AskBoardError(_describe_http_error(e))
+            refused.status = e.code
+            raise refused from e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             # 届いたかどうか分からない書き込み（タイムアウト）は再送しない
             if method != "GET" and not _is_refused(e):
@@ -90,8 +98,20 @@ class AskClient:
                     f"送れたかは分からないので、一覧を読み直して確かめて: {e}"
                 ) from e
             raise _Unreachable(e) from e
-        except json.JSONDecodeError as e:
-            raise AskBoardError(f"サーバーの応答がJSONでない: {e}") from e
+        except http.client.HTTPException as e:
+            # 応答の途中で切れた（サーバーの再起動等）。書き込みはサーバーに届いて処理されたかもしれない
+            raise AskBoardError(
+                f"CALMサーバー（{self.base_url}）の応答が途中で切れた。{self._maybe_sent(method)}"
+                f"{type(e).__name__}"
+            ) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise AskBoardError(f"サーバーの応答がJSONでない。{self._maybe_sent(method)}{e}") from e
+
+    @staticmethod
+    def _maybe_sent(method: str) -> str:
+        if method == "GET":
+            return "読み直して: "
+        return "送れたかは分からないので、一覧を読み直して確かめて: "
 
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
@@ -100,7 +120,8 @@ class AskClient:
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
         elif view == VIEW_RECENT:
-            params = {"status": "null", "limit": 50}
+            # その場で決めて決定と一緒に残した判断（origin=inline）は受け箱の問いではないので並べない
+            params = {"status": "null", "origin": "inbox", "limit": 50}
         else:
             raise ValueError(f"unknown view: {view}")
         result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))

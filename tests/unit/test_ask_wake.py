@@ -401,8 +401,25 @@ class TestSelfActionByRecords:
             A,
             "add_decisions",
             {"items": [{"decision": "d", "resolves": [1]}]},
-            {"created": [{"id_raw": 4242, "resolved_conditions": [{"id_raw": 1}]}], "errors": []},
+            {"created": [{"decision_id": 4242, "resolved_conditions": [{"id_raw": 1}]}], "errors": []},
         )
+        assert ask_id in HookState(A).get_delivered_ask_ids()
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_decision_with_answers_asks_marks_closed_ask_and_claims(self):
+        """add_decisionsのanswers_asksで閉じたaskも、実際の応答の形から引ける。"""
+        from src.services import decision_service
+        from src.services.topic_service import add_topic
+
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).set_checked_in_activity(act)
+        topic_id = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+        tool_input = {"items": [{"topic_id": topic_id, "decision": "d", "reason": "r",
+                                 "answers_asks": [ask_id]}]}
+        response = decision_service.add_decisions(tool_input["items"])
+        assert response["created"][0]["answered_asks"] == [ask_id]
+        self._run(A, "add_decisions", tool_input, response)
         assert ask_id in HookState(A).get_delivered_ask_ids()
         assert ask_wake.is_claimed(ask_id)
 
@@ -430,5 +447,5 @@ class TestSelfActionByRecords:
         ask_id = _ask(act)
         HookState(A).set_checked_in_activity(act)
         self._close_with_decision(act, ask_id)
-        self._run(A, "add_decisions", {"items": [{"decision": "d"}]}, {"created": [{"id_raw": 4242}]})
+        self._run(A, "add_decisions", {"items": [{"decision": "d"}]}, {"created": [{"decision_id": 4242}]})
         assert not ask_wake.is_claimed(ask_id)

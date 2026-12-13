@@ -169,8 +169,10 @@ erDiagram
 - caller_session_id カラムは 0048 で追加されたが、0057 で削除された（§6）
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
 - closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査や、（ベータ機能 stale-autoclose が有効なとき）30日以上動きの無い止まった作業を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
+- stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
+- last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -266,6 +268,7 @@ namespace + name による分類タグ。
   search 等の取得系では削除せずラベル付きで下位表示するための退役フラグ
 - 0064 で last_injected_at 追加。tag notes の遭遇時注入（`collect_tag_notes_for_injection`）が
   実際に notes を全文配信した実績を記録し、レンダー時decay述語（`is_decay_eligible`）の入力に使う。
+  check_in では応答を返せたときだけ書く（失敗した check_in では書かない）。
   作成から `TAG_NOTES_DECAY_DAYS`（既定180日）を超え、かつこの値も同日数を超えて更新されていない
   タグは自動注入時に notes 全文の代わりに1行ポインタ文言へ縮退する
 - 0066 で、notes が4000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否する
@@ -423,6 +426,7 @@ tags テーブル用の sqlite-vec 仮想テーブル（384次元、`distance_me
 補足:
 - 仮想テーブルのため FK 制約不可。`tags.id` を rowid として運用するが整合性はアプリ層任せ
 - 0081でL2からcosineへ再構築した（vec_indexと同じ理由）。同migrationで`backfill_tag_embeddings`を起動時バックフィル経路に接続し、実DBで長らく空だったこのテーブルへの埋め直しが初めて配線された
+- 記録の書き込み（topic / decision / log / activity / material）で新しく作られたタグは、記録本文の埋め込みを保存した直後に名前の埋め込みを入れる（`embedding_service._embed_missing_entity_tags`）。`update_tag` の rename は旧名の行を消し、新しい名前で入れ直す。embeddingサーバー停止中に入れられなかった行は、サーバーへ再び繋がったときに走るバックフィルが埋める（バックフィルはプロセス起動後の初回接続に加え、接続できなかったことがあった後の再接続でも走る）
 
 関連 migration: 0009, 0081_vec_cosine_rebuild
 
@@ -511,8 +515,9 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
+- 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
@@ -714,6 +719,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 補足:
 - 対象は`recompose_bootstrap` / `recompose_delta` / `activity_cleanup`の3種のみ（他のhint種別は自動クールダウンの対象外）
+- check_inでは、応答の`env.hints`に実際に載せたhintの分だけ、応答を返せたときに書く（件数の上限で落としたhint・失敗したcheck_inでは書かない）
 - 導入前は同じ役割をtags.notes本文への追記で担っていたが、notesはmigration 0066のラチェット天井(4000字)を持つため、既に天井を超えているタグでは追記がIntegrityErrorで拒否され、hintが判定のたびに再発火し続ける不具合があった。本テーブルはnotesとは別の保存先に持つことでこの天井の影響を受けない
 - 人間やAIがtags.notesへ手で書く抑制マーカー（`<marker>` / `<marker>-until:YYYY-MM-DD`）は従来どおりnotes本文で読む。本テーブルは自動クールダウン専用で、手書きマーカーとは独立に判定しOR条件で合算する
 - 導入前からnotes本文に残っている自動マーカーは本テーブルへ移行しない（読み取りは従来のnotes経路のまま機能するため）

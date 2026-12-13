@@ -69,7 +69,11 @@ class _FakePsutilProcess:
 
 
 def test_posix_uses_start_new_session(monkeypatch):
-    """POSIXではstart_new_session=Trueを渡し、Windows専用kwargsは渡さない"""
+    """POSIXではstart_new_session=Trueを渡し、Windows専用kwargsは渡さない。
+
+    stdinはDEVNULLにする。親（launcher）のstdinはClaude CodeとのMCPのstdioパイプで、
+    引き継ぐと常駐サーバーがそのパイプの読み口を持ち続けてしまう。
+    """
     monkeypatch.setattr(detached_process.sys, "platform", "darwin")
     monkeypatch.setattr(subprocess, "Popen", _FakePopen)
 
@@ -77,7 +81,7 @@ def test_posix_uses_start_new_session(monkeypatch):
 
     assert proc.kwargs["start_new_session"] is True
     assert "creationflags" not in proc.kwargs
-    assert "stdin" not in proc.kwargs
+    assert proc.kwargs["stdin"] == subprocess.DEVNULL
     assert proc.kwargs["cwd"] == "/tmp"
     assert proc.kwargs["stdout"] == subprocess.DEVNULL
     assert proc.kwargs["stderr"] == subprocess.DEVNULL

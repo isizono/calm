@@ -87,6 +87,13 @@ _init_lock = threading.Lock()
 _backfill_started = False
 _backfill_thread: threading.Thread | None = None
 
+# サーバーに繋がらなかった（記録の埋め込みを作れなかった）ことがあるか。立っていれば、
+# 次にサーバーへ繋がったとき、済んだはずのバックフィルをもう一度走らせて、停止中に
+# 書かれた記録・タグの埋め込みを拾う。バックフィルのスレッド自身の失敗では立てない。_ensure_initialized の中では _init_lock 保持中に
+# 読み書きし、_encode_batch の失敗経路ではロック無しで立てる（_server_initialized と同じく
+# bool の代入のみ）。
+_backfill_rearm = False
+
 # spawn 直列化ロック。FastMCP は sync ツールを threadpool で並行実行するため、
 # ロックなしだとサーバー停止中の並行呼び出しが全スレッド分の embedding_server を
 # spawn する（各子プロセスがモデルロード分のメモリを確保する）。
@@ -305,8 +312,13 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
             return result["embeddings"]
     except Exception as e:
         logger.warning(f"encode_batch failed: {e}")
-        global _server_initialized
+        global _server_initialized, _backfill_rearm
         _server_initialized = False
+        # バックフィル自身の失敗では立てない。立てると、同じチャンクが毎回失敗する
+        # （CPU推論が60秒を超える等）とき、検索・書き込みのたびにバックフィルが
+        # 走り直し、失敗するリクエストを埋め込みサーバーへ送り続ける
+        if threading.current_thread() is not _backfill_thread:
+            _backfill_rearm = True
         return None
 
 
@@ -329,23 +341,34 @@ def _run_backfill() -> None:
 
 
 def _ensure_initialized() -> bool:
-    """サーバー起動確認を行い、バックフィルを一度だけdaemon threadで起動する。
+    """サーバー起動確認を行い、バックフィルをdaemon threadで起動する。
 
+    バックフィルはプロセスで一度走らせ、その後はサーバーに繋がらなかったことがあった
+    （`_backfill_rearm`）ときだけ、次に繋がった時点でもう一度走らせる。
     `_init_lock` で全体を保護する。ロック無しだと、サーバー復帰直後の並行呼び出しが
     `_server_initialized` 更新前に互いをすり抜け、バックフィルを多重起動しうる。
     バックフィル自体は起動するだけでこの関数の戻りを待たせない（同期実行しない）。
     """
-    global _server_initialized, _backfill_started, _backfill_thread
+    global _server_initialized, _backfill_started, _backfill_thread, _backfill_done, _backfill_rearm
     with _init_lock:
         if _server_initialized:
             return True
         running = _ensure_server_running()
         if running:
             _server_initialized = True
+            if _backfill_rearm and _backfill_done:
+                # 停止中に書かれた記録は埋め込みを持たないので、済んだバックフィルを
+                # もう一度走らせて拾う（バックフィルは埋め込みの無い行だけを対象にする）。
+                # 前のバックフィルが走っている間は、それが終わった後の次の復帰で拾う。
+                _backfill_done = False
+                _backfill_started = False
             if not _backfill_done and not _backfill_started:
+                _backfill_rearm = False
                 _backfill_started = True
                 _backfill_thread = threading.Thread(target=_run_backfill, daemon=True)
                 _backfill_thread.start()
+        else:
+            _backfill_rearm = True
         return running
 
 
@@ -408,10 +431,61 @@ def generate_and_store_embedding(source_type: str, source_id: int, text: str) ->
                     update_embedding(search_index_id, embedding)
                 else:
                     insert_embedding(search_index_id, embedding)
+                _embed_missing_entity_tags(source_type, source_id)
                 return embedding
     except Exception as e:
         logger.warning(f"Failed to generate embedding for {source_type} {source_id}: {e}")
     return None
+
+
+# 記録に直接付くタグの中間テーブル (table, 記録の列)
+_ENTITY_TAG_JUNCTIONS = {
+    "topic": ("topic_tags", "topic_id"),
+    "activity": ("activity_tags", "activity_id"),
+    "decision": ("decision_tags", "decision_id"),
+    "log": ("log_tags", "log_id"),
+    "material": ("material_tags", "material_id"),
+}
+
+
+def _embed_missing_entity_tags(source_type: str, source_id: int) -> None:
+    """記録に直接付いたタグのうち tag_vec に行の無いものへ、名前の埋め込みを入れる。失敗してもraiseしない。
+
+    topic / decision / log / activity / material の書き込みで新しく作られたタグ（ensure_tag_ids は
+    埋め込みを作らない）を、次の再起動のバックフィルを待たずに Query Expansion・search_tags の
+    ベクトル枠・resolve_tags のあいまい統合に載せるため、記録本文の埋め込みを保存した直後に呼ぶ。
+    既に tag_vec を持つタグは埋め込み直さない。
+    """
+    junction = _ENTITY_TAG_JUNCTIONS.get(source_type)
+    if junction is None:
+        return
+    table, column = junction
+    try:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.name
+                FROM {table} x
+                JOIN tags t ON t.id = x.tag_id
+                LEFT JOIN tag_vec tv ON tv.rowid = t.id
+                WHERE x.{column} = ? AND tv.rowid IS NULL
+                """,
+                (source_id,),
+            ).fetchall()
+            items = [(row["id"], row["name"]) for row in rows if row["name"]]
+            if not items:
+                return
+            embeddings = _encode_batch([name for _, name in items], "document")
+            if embeddings is None:
+                return
+            for (tag_id, _), embedding in zip(items, embeddings, strict=False):
+                _insert_tag_embedding_row(conn, tag_id, embedding)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"Failed to embed new tags for {source_type} {source_id}: {e}")
 
 
 def _insert_embedding_row(conn, search_index_id: int, embedding: list[float]) -> None:
@@ -484,7 +558,7 @@ _ENTITY_TEXT_QUERIES = {
 def regenerate_embedding(source_type: str, source_id: int) -> None:
     """エンティティのembeddingをタグ含有テキストで再生成する。
 
-    タグ変更時に呼び出される。失敗してもraiseしない。
+    タグ変更時に呼び出される。topic は topic_vec も同じベクトルで書き直す。失敗してもraiseしない。
     """
     if source_type not in _ENTITY_TEXT_QUERIES:
         return
@@ -500,7 +574,12 @@ def regenerate_embedding(source_type: str, source_id: int) -> None:
             tag_text = _get_entity_tag_text(conn, source_type, source_id)
             text = build_embedding_text(field1, field2, tag_text)
             if text:
-                generate_and_store_embedding(source_type, source_id, text)
+                embedding = generate_and_store_embedding(source_type, source_id, text)
+                # topic_vec は topic の vec_index の埋め込みの複製。片方だけ作り直すと
+                # 判例ルーティングが古いタグ文のベクトルで動くため、同じベクトルで揃える
+                if source_type == "topic" and embedding is not None:
+                    insert_topic_embedding_with_conn(conn, source_id, embedding)
+                    conn.commit()
         finally:
             conn.close()
     except Exception as e:

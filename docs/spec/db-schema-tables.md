@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0100）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0103）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -27,6 +27,11 @@
 | closed_at | TIMESTAMP | YES | `NULL` | — |
 | closed_reason | TEXT | YES | `NULL` | — |
 | closed_by | TEXT | YES | `NULL` | — |
+| stop_reason | TEXT | YES | `NULL` | — |
+| stop_holder | TEXT | YES | `NULL` | — |
+| stop_reason_source | TEXT | YES | `NULL` | — |
+| stop_reason_at | TEXT | YES | `NULL` | — |
+| last_read_log_id | INTEGER | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -44,7 +49,9 @@ CREATE TABLE "activities" (
   last_heartbeat_at TEXT
 , last_heartbeat_session_id TEXT, closed_at TIMESTAMP DEFAULT NULL, closed_reason TEXT DEFAULT NULL, closed_by TEXT DEFAULT NULL
     CHECK (closed_by IS NULL
-           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)))
+           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
+    CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL)
 ```
 
 </details>
@@ -289,6 +296,10 @@ CREATE TABLE "ask_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 | kind | TEXT | NO | `'ask'` | — |
 | choices | TEXT | YES | — | — |
 | notify_wanted | INTEGER | NO | `1` | — |
+| origin | TEXT | NO | `'inbox'` | — |
+| recommended | TEXT | YES | — | — |
+| chosen | TEXT | YES | — | — |
+| decided_by | TEXT | YES | — | — |
 
 インデックス:
 - `idx_asks_triage_pending` ON `asks`(last_seen_at)
@@ -327,7 +338,9 @@ CREATE TABLE asks (
     first_seen_session_id  TEXT,
     last_seen_session_id   TEXT, kind TEXT NOT NULL DEFAULT 'ask'
     CHECK (kind IN ('ask', 'meta')), choices TEXT, notify_wanted INTEGER NOT NULL DEFAULT 1
-  CHECK (notify_wanted IN (0, 1)),
+  CHECK (notify_wanted IN (0, 1)), origin TEXT NOT NULL DEFAULT 'inbox'
+  CHECK (origin IN ('inbox', 'inline')), recommended TEXT, chosen TEXT, decided_by TEXT
+  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')),
 
     CHECK (
         (status IN ('open','withdrawn'))

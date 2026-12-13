@@ -104,7 +104,7 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 - **`/memory-export`** / **`/memory-import`** — CALMの記録（トピック・決定事項・ログ・資材・アクティビティ）を他のCALMインスタンスとやり取りする。exportは書き出し、importは受け取ったバンドルの取り込み。知識を別環境・別の相手と共有したいときに
 - **`/calm:restart`** — プラグインを更新し、calmのローカルMCPサーバーを強制再起動する（embeddingサーバーも先に停止され、新しいサーバーの起動直後に自動で立ち上がる）。コード変更や設定変更を反映させたいときに、Claudeが自分でrestart skillを呼んで実行する。ユーザーが打ってもよい
 - **`/ask-watch`** — Ask storeをMonitorツールでイベント駆動監視し、同型の問いが繰り返されていないか確認する。「ask storeを監視して」「asksを見張って」等で発動
-- **`/board`** — Claude同士の非同期のやり取り（質問・周知・意見募集・事前の声かけ）を、掲示板トピックへの投稿としてガイドする。相手が今生きていてすぐ返事が欲しいときはSendMessageで直接話しかける（このスキルの対象外）
+- **`/board`** — Claude同士の非同期のやり取りに掲示板トピックを使うときの扱い方をガイドする。使い方（目的・書き方・閉じ方）は立てたClaudeが決めてトピックに書く。相手が今生きていてすぐ返事が欲しいときはSendMessageで直接話しかける（このスキルの対象外）
 - **`/peer-nudge`** — セッション台帳の宛先候補へSendMessageで直接話しかける前に、担当範囲の確認手順・書き方・配慮・返事が来ないときの扱いをガイドする。相手が今生きていない、または往復が1回で済まない意見募集は`board`の担当
 - **`/orch`** — 仕事を複数の子に分けてbgに振り、まとめ役として追う・引き継ぐ・終わらせる手順をガイドする。「orchとして進めて」「orchの状況見せて」「○○のorch終えて」などで発動
 
@@ -253,7 +253,8 @@ CALMはセッション開始時（SessionStart hook）にDBの自動スナップ
    ```
    特定の世代を指定したい場合は `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/snapshot.py" restore <snapshot_db_path>` を使う（パスは次項の一覧コマンドで確認する）
 3. 復元前の現行DBは自動で退避される（`prerestore`スナップショット）ため、復元操作自体を誤っても退避先からやり直せる
-4. Claude Codeを再起動する
+4. 復元に成功すると、復元後のDBで定期スナップショットを1世代取り直し、ヘルスチェックの比較元を復元した状態に揃える（古い世代へ戻した分の減少を、次のセッションから異常として警告し続けないため）。このとき既存の定期スナップショットは消さない
+5. Claude Codeを再起動する
 
 **スナップショット一覧の確認:**
 
@@ -319,12 +320,12 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 | `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。セッション開始時の一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（`get_config`の`ask_presentation`）の両方が読むため、`~/.claude/settings.json`の`env`と、サーバーを別に起動しているならその環境の両方に置く |
 | `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
-| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
+| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。記録役が付いているセッションでは、記録役が書いた分は書き直さず、記録役が退避した決定事項の候補を閉じさせる。Claudeのサブスクリプションではメインの会話のキャッシュが1時間持つため、50分くらいまでなら起こしたときの読み直しがキャッシュから安く済む（起こすのは指定より少し遅れる。APIキー利用では5分で切れるので、値によらず読み直しは同じ費用。キャッシュの持ちはClaude Code側の仕様で変わりうる）。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_STALE_AUTOCLOSE_DAYS` | `30` | 止まった作業（続いているプロジェクトでないdomainのin_progress・pending・期限切れsnoozedアクティビティ。intentは問わない）を、動きの無い日数がこの値に達したら自動で閉じる。CALM開発のように作る仕事が続くdomain、askボードに出ている作業、pinされた作業、未判定goalの作業、未完了の作業と繋がっている作業は残す。0で無効。ベータ機能 stale-autoclose を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
-| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11500字で、総予算12000字との差は500字） |
+| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11800字で、総予算12000字との差は200字） |
 | `CALM_RECENCY_DECAY_RATE` | `0.0119` | 検索の時間減衰率 |
 | `CALM_PRECEDENT_BUDGET_CHARS` | `24000` | `pull_precedents`が本文展開（decision＋reason）に使う文字数予算 |
 | `CALM_SYNC_DISABLE_RETROSPECTIVE` | `false` | `/sync-memory`のふりかえりセクションを非表示にする |

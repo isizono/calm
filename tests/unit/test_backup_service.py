@@ -246,6 +246,28 @@ class TestListSnapshots:
         assert created_ats == sorted(created_ats, reverse=True)
 
 
+class TestLatestJson:
+    def test_counter_suffix_is_ordered_numerically(self, temp_db):
+        """同一秒に取った連番付きスナップショットは、_10を_2より新しいものとして扱う。"""
+        periodic_dir = bs.snapshot_dir_for(temp_db, "periodic")
+        _touch_snapshot(periodic_dir, "discussion_20260101_000000", "2026-01-01T00:00:00+00:00")
+        _touch_snapshot(periodic_dir, "discussion_20260101_000000_2", "2026-01-01T00:00:00.2+00:00")
+        _touch_snapshot(periodic_dir, "discussion_20260101_000000_10", "2026-01-01T00:00:00.10+00:00")
+
+        latest = bs._get_latest_json(periodic_dir)
+        assert latest["created_at"] == "2026-01-01T00:00:00.10+00:00"
+
+    def test_rotation_removes_numerically_oldest_counter_first(self, temp_db):
+        manual_dir = bs.snapshot_dir_for(temp_db, "manual")
+        for stem in ("discussion_20260101_000000", "discussion_20260101_000000_2", "discussion_20260101_000000_10"):
+            _touch_snapshot(manual_dir, stem, "2026-01-01T00:00:00+00:00", kind="manual")
+
+        bs._rotate_snapshots(manual_dir, max_snapshots=1)
+
+        remaining = [p.name for p in manual_dir.glob("discussion_*.db")]
+        assert remaining == ["discussion_20260101_000000_10.db"]
+
+
 class TestVerifySnapshot:
     def test_valid_snapshot_is_ok(self, temp_db):
         path = bs.take_snapshot(temp_db, kind="manual")
@@ -274,6 +296,25 @@ class TestVerifySnapshot:
 
         result = bs.verify_snapshot(str(garbage))
         assert result["ok"] is False
+
+
+    def test_path_with_uri_special_characters_is_verified(self, temp_db, tmp_path):
+        """?・#・%を含むパスでも、そのファイル自体を読み取り専用で開いて検証する。
+
+        URIへそのまま埋め込むと`?`以降がクエリと読まれ、手前で切れた別パスに空DBを
+        作って開き、中身の無いDBを「ok」と報告してしまう。
+        """
+        _seed_activities(temp_db, 3)
+        path = bs.take_snapshot(temp_db, kind="manual")
+        odd_dir = tmp_path / "odd?dir#with%chars"
+        odd_dir.mkdir()
+        copied = odd_dir / "snap.db"
+        copied.write_bytes(path.read_bytes())
+
+        result = bs.verify_snapshot(str(copied))
+        assert result["ok"] is True
+        assert result["row_counts"]["activities"] == 3
+        assert not (tmp_path / "odd").exists()
 
 
 class TestSchemaCompatibility:
@@ -344,6 +385,45 @@ class TestRestoreRoundTrip:
         bs.restore_snapshot(p1, temp_db)
         assert Path(p1).exists()  # 復元元は保護され生存している
         assert bs.get_row_counts(temp_db)["activities"] == 5  # 無警告のデータ消失が起きていない
+
+
+class TestRestoreRefreshesHealthBaseline:
+    def test_health_check_is_healthy_after_restoring_older_snapshot(self, temp_db):
+        """古い世代へ復元した後は、復元した状態がヘルスチェックの新しい基準になる。
+
+        基準が復元前の多い行数のまま残ると、以後のSessionStartで異常減少の警告が出続け、
+        警告中は新しい定期スナップショットも取られないので基準が動かなくなる。
+        """
+        _seed_activities(temp_db, 5)
+        old_snapshot = bs.take_snapshot(temp_db, kind="periodic")
+        _seed_activities(temp_db, 150)
+        bs.take_snapshot(temp_db, kind="periodic")
+        assert bs.get_row_counts(temp_db)["activities"] == 155
+
+        result = bs.restore_snapshot(str(old_snapshot), temp_db)
+
+        assert bs.get_row_counts(temp_db)["activities"] == 5
+        health = bs.health_check(temp_db)
+        assert health.is_healthy, health.warnings
+        assert health.previous_counts["activities"] == 5
+        assert result.baseline_snapshot_path is not None
+        baseline_meta = json.loads(Path(result.baseline_snapshot_path).with_suffix(".json").read_text(encoding="utf-8"))
+        assert baseline_meta["kind"] == "periodic"
+        assert baseline_meta["row_counts"]["activities"] == 5
+        assert old_snapshot.exists()
+
+    def test_baseline_snapshot_keeps_existing_periodic_generations(self, temp_db):
+        """基準の1世代を足しても、復元候補になる既存の定期スナップショットを消さない。"""
+        _seed_activities(temp_db, 3)
+        periodic = [bs.take_snapshot(temp_db, kind="periodic") for _ in range(bs.KIND_QUOTAS["periodic"])]
+        daily_dir = bs.snapshot_dir_for(temp_db, "daily")
+        before_daily = sorted(p.name for p in daily_dir.glob("discussion_*.db"))
+
+        result = bs.restore_snapshot(str(periodic[-1]), temp_db)
+
+        assert all(p.exists() for p in periodic)
+        assert Path(result.baseline_snapshot_path).exists()
+        assert sorted(p.name for p in daily_dir.glob("discussion_*.db")) == before_daily
 
 
 class TestRestoreServerRunningGuard:

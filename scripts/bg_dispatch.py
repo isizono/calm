@@ -16,7 +16,7 @@ goalは依頼の前に発注側がset_goalで作っておく想定。--goal-hand
 
 1. add_activityをcheck_in=Falseで呼び、子のアクティビティを作る
 2. 子のアクティビティにset_goalでgoalを作る
-3. orchのgoalにupdate_goal(op="add")で、子のアクティビティへ束縛した条件を足す
+3. orchのgoalにupdate_goal(goal_id, changes=[{"op": "add", ...}])で、子のアクティビティへ束縛した条件を足す
 
 orchは子にcheck_inせず、get_goalで子のgoalを読む(check_inすると子にorchの
 heartbeatが付いてしまい、止まっているかどうかの判定が壊れる)。

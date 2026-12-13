@@ -558,7 +558,10 @@ class BoardApp:
 
 
 # 数の帯で色を決めるための、止まり方ごとのふつうの担い手
-_KIND_HOLDER = {"ask": "human", "human": "human", "external": "external", "close": "claude", "judge": "claude"}
+_KIND_HOLDER = {
+    "ask": "human", "human": "human", "external": "external", "close": "claude", "judge": "claude",
+    "unstarted": "claude",
+}
 
 
 def _hints(pairs: list[tuple[str, str]]) -> render.Line:

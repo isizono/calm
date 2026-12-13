@@ -17,13 +17,16 @@ from src.infra.session_manager import SessionManager
 from src.services import session_ledger_service
 
 
-def _post_request(path: str, body: dict) -> Request:
+def _post_request(path: str, body: dict, origin: str | None = None) -> Request:
     data = json.dumps(body).encode()
+    headers = [(b"content-type", b"application/json")]
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
     scope = {
         "type": "http",
         "method": "POST",
         "path": path,
-        "headers": [(b"content-type", b"application/json")],
+        "headers": headers,
         "query_string": b"",
     }
     sent = False
@@ -174,3 +177,48 @@ class TestSessionUnregisterEndpoint:
         row = _fetch_session("s1")
         assert row["ended_at"] is not None
         assert row["ended_reason"] == "unregister"
+
+
+class TestSessionEndpointsOriginCheck:
+    """ブラウザの別サイトのページから、セッションの登録・解除を受け付けない。
+
+    launcherやaskボードはOriginヘッダを付けずに送るので、その経路は従来どおり通る。
+    """
+
+    def test_register_from_foreign_origin_is_rejected(self, temp_db, session_manager):
+        response = asyncio.run(
+            main_module.session_register(
+                _post_request(
+                    "/session/register", {"session_id": "s1"}, origin="https://evil.example.com",
+                )
+            )
+        )
+        assert response.status_code == 403
+        assert json.loads(response.body)["error"]["code"] == "FORBIDDEN"
+        assert session_manager.session_ids == set()
+        assert _fetch_session("s1") is None
+
+    def test_unregister_from_foreign_origin_is_rejected(self, temp_db, session_manager):
+        session_manager.register("s1")
+        response = asyncio.run(
+            main_module.session_unregister(
+                _post_request(
+                    "/session/unregister", {"session_id": "s1"}, origin="https://evil.example.com",
+                )
+            )
+        )
+        assert response.status_code == 403
+        assert json.loads(response.body)["error"]["code"] == "FORBIDDEN"
+        assert session_manager.session_ids == {"s1"}
+
+    def test_register_from_localhost_origin_passes(self, temp_db, session_manager, monkeypatch):
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        response = asyncio.run(
+            main_module.session_register(
+                _post_request(
+                    "/session/register", {"session_id": "s1"}, origin="http://localhost:3000",
+                )
+            )
+        )
+        assert response.status_code == 200
+        assert session_manager.session_ids == {"s1"}

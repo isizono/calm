@@ -49,6 +49,25 @@ def test_transcript_utterances_keep_only_human_turns_deduped(tmp_path):
     assert texts == ["これがそろそろ出るから", "割り込み: これが寝るね", "画像つきで結論的に"]
 
 
+def test_transcript_utterances_skip_non_object_lines_and_null_fields(tmp_path):
+    """オブジェクトでない行や message / attachment が null の行で走査全体を止めず、読み飛ばす。"""
+    root = tmp_path / "projects"
+    path = root / "proj" / "s.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "\n".join([
+            "123",
+            "[]",
+            json.dumps({"type": "user", "message": None}),
+            json.dumps({"type": "attachment", "attachment": None}),
+            json.dumps(_user("u1", "こんにちは"), ensure_ascii=False),
+        ]),
+        encoding="utf-8",
+    )
+    assert [t for _, _, t in iter_transcript_utterances(root)] == ["こんにちは"]
+    assert list(iter_delivered(root, "何か")) == []
+
+
 def test_match_uses_hook_regex_semantics(tmp_path):
     hits = match_utterances("これが(そろそろ)?(出る|寝る)", iter_transcript_utterances(_projects(tmp_path)))
     assert [t for _, _, t in hits] == ["これがそろそろ出るから", "割り込み: これが寝るね"]

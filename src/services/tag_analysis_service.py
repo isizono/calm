@@ -15,6 +15,7 @@ _JUNCTION_TABLES = [
     ("activity_tags", "activity_id"),
     ("decision_tags", "decision_id"),
     ("log_tags", "log_id"),
+    ("material_tags", "material_id"),
 ]
 
 # クラスタリングのPMI閾値

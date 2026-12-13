@@ -40,6 +40,8 @@ relationsで2段以内にある記録。待ち始めから6時間以内の記録
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import re
 import sqlite3
@@ -144,6 +146,36 @@ def _fts_phrase(keyword: str) -> str:
     return '"' + keyword.replace('"', '""') + '"'
 
 
+_SHARED_INDEX: contextvars.ContextVar[dict | None] = contextvars.ContextVar("_SHARED_INDEX", default=None)
+
+
+@contextlib.contextmanager
+def shared_index():
+    """この中で作る_Indexを1つにして、語ごとの検索結果を共有する。
+
+    記録を書かない1回のツール呼び出しの中だけで使う（共有した結果は、中で書いた記録を
+    反映しない）。get_overviewはgoalの条件とask（ページとmetaの保証の2回）で別々に
+    find_later_recordsを呼ぶので、共有しないと同じ語のFTS検索を何度も繰り返す。
+    """
+    token = _SHARED_INDEX.set({})
+    try:
+        yield
+    finally:
+        _SHARED_INDEX.reset(token)
+
+
+def _index_for(conn: sqlite3.Connection) -> _Index:
+    """shared_index() の中ならそこで共有する_Indexを、外なら新しい_Indexを返す。"""
+    shared = _SHARED_INDEX.get()
+    if shared is None:
+        return _Index(conn)
+    index = shared.get("index")
+    if index is None:
+        index = shared["index"] = _Index(conn)
+    index.conn = conn  # 呼び出しごとに接続が違う（前の接続は閉じている）ので差し替える
+    return index
+
+
 class _Index:
     """1回の呼び出しの中で、語ごとの検索結果を使い回す。"""
 
@@ -151,6 +183,7 @@ class _Index:
         self.conn = conn
         self.total = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
+        self._counts: dict[str, int] = {}
 
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
@@ -173,14 +206,40 @@ class _Index:
             self._hits[concept] = found
         return self._hits[concept]
 
+    def count(self, concept: str) -> int:
+        """len(hits(concept)) と同じ値を、行を取り出さずに数える。
+
+        止め語・ありふれた語・珍しさの判定は件数しか使わないので、ありふれた語で数千行を
+        取り出さずに済ませる。search_index は (source_type, source_id) が UNIQUE なので、
+        FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
+        （記録の異なり数）と等しい。
+        """
+        if concept in self._hits:
+            return len(self._hits[concept])
+        if concept not in self._counts:
+            forms = _forms(concept)
+            union = " UNION ".join(
+                "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH ?" for _ in forms
+            )
+            try:
+                n = self.conn.execute(
+                    f"SELECT COUNT(*) FROM ({union}) u JOIN search_index si ON si.id = u.rowid",
+                    tuple(_fts_phrase(f) for f in forms),
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                # 1つの言い方だけが構文エラーになる場合の扱いを hits() と揃えるため、そちらに任せる
+                n = len(self.hits(concept))
+            self._counts[concept] = n
+        return self._counts[concept]
+
     def is_stop(self, concept: str) -> bool:
-        return len(self.hits(concept)) > max(self.total * _STOP_RATIO, _STOP_MIN)
+        return self.count(concept) > max(self.total * _STOP_RATIO, _STOP_MIN)
 
     def is_common(self, concept: str) -> bool:
-        return len(self.hits(concept)) > max(self.total * _COMMON_RATIO, _COMMON_MIN)
+        return self.count(concept) > max(self.total * _COMMON_RATIO, _COMMON_MIN)
 
     def idf(self, concept: str) -> float:
-        return math.log((self.total + 1) / (len(self.hits(concept)) + 1))
+        return math.log((self.total + 1) / (self.count(concept) + 1))
 
 
 def _parent_activities(conn: sqlite3.Connection, activity_ids: list[int]) -> set[int]:
@@ -281,7 +340,7 @@ def _plan(index: _Index, item: WaitItem) -> _Plan:
     subject = [c for c in context if c in rare and c not in own]
     concepts = list(dict.fromkeys(own + context))
     # 珍しい語を優先して、引く語の数を抑える。項目の文の語は必ず残す
-    extra = sorted((c for c in concepts if c not in own), key=lambda c: len(index.hits(c)))
+    extra = sorted((c for c in concepts if c not in own), key=lambda c: index.count(c))
     keep = (own + extra)[: max(_MAX_KEYWORDS, len(own))]
     return _Plan(own=own, subject=[c for c in subject if c in keep], rare=rare & set(keep), all_concepts=keep)
 
@@ -314,7 +373,7 @@ def _restates_the_wait(index: _Index, plan: _Plan, matched: list[str], text: str
     割合の分母には、どの記録にも出ない語を入れない（質問の「大丈夫」のような語が分母に入ると、
     待ちを言い直した報告でも8割に届かなくなる）。
     """
-    present = [c for c in plan.own if index.hits(c)]
+    present = [c for c in plan.own if index.count(c)]
     if len(present) < _RESTATE_MIN:
         return False
     own_matched = sum(c in matched for c in present)
@@ -349,7 +408,7 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
     """
     if not items:
         return {}
-    index = _Index(conn)
+    index = _index_for(conn)
     if index.total == 0:
         return {}
 
@@ -484,6 +543,11 @@ HUMAN_WAIT_CONDITION_WHERE = """
         SELECT 1 FROM asks answered WHERE answered.id = gc.bound_id AND answered.status = 'answered'
     ))
 """
+
+# 人待ちの条件（エイリアス gc）が待ち始めた時刻の近似。条件を作った時刻から数え、
+# 一度満たしてから開き直した条件は最後に満たした時刻から数える。updated_at は
+# ask を結ぶ・note を直すといった待ちが続いたままの操作でも動くので使わない。
+HUMAN_WAIT_SINCE_SQL = "MAX(gc.created_at, COALESCE(gc.last_satisfied_at, gc.created_at))"
 
 
 def ask_bound_to_human_wait_sql(alias: str) -> str:
@@ -623,10 +687,11 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
         excerpt}]}。見つからなければ records は空。
     """
-    index = _Index(conn)
+    index = _index_for(conn)
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     plan = _plan(index, item)
     result: dict = {"concepts": plan.own, "records": []}
+    _attach_past_judgments(conn, index, plan, question, result)
     if index.total == 0 or not plan.own or not plan.rare:
         return result
     needed = min(_MIN_MATCHED, len(plan.own))
@@ -655,6 +720,135 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
     return result
 
 
+PAST_JUDGMENTS_HINT = (
+    "past_judgmentsは、同じ語を含む問いに過去に出た判断（選ばれた答え・誰が選んだか・勧めた答えが覆されたか）。"
+    "語が重なっただけで同じ問いとは限らない。same_question=trueで人が選んだ（decided_by=human）答えがあり、"
+    "問いの背景（いまの状況・選択肢）もその時と変わっていなければ、"
+    "聞かずにその答えで進める（add_askで積んだ後ならresolve_ask(action=\"withdraw\")で取り下げる）。"
+    "Claudeが選んだ（claude）・誰が選んだか分からない（null）判断や、別の問いの判断は、答えとして流用しない。"
+    "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
+    "委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない）"
+)
+_PAST_JUDGMENTS_MAX = 3
+# 突き合わせる答えの出たaskの数の上限（新しい順）
+_PAST_JUDGMENTS_SCAN_MAX = 500
+_ANSWER_CHARS = 120
+
+
+def past_judgments(conn: sqlite3.Connection, question: str, limit: int = _PAST_JUDGMENTS_MAX) -> dict:
+    """質問の文と同じ語を含む、過去に答えの出たaskの判断履歴を返す。
+
+    人に聞く前に、似た問いで誰が選んだか（人かClaudeか）・勧めた答えが覆されたかを見るため。
+    照合の語はfind_answersと同じ規則（捨てる語・ありふれた語）で選び、相手はaskの問いの1行
+    （「決めてほしいこと」の行、自動askの作業の頭書きは除く）から取った語と語単位で比べる
+    （open_asks_answered_byと同じ。全文検索のような部分一致はしない）。見るのは振り分け済み
+    （promoted）と回答済み（answered）のask（kind='ask'）を新しい順に _PAST_JUDGMENTS_SCAN_MAX 件まで。
+    見送り（dismissed）・取り下げは判断ではないので数えず、答えを書いた決定が取り消されたaskも除く。
+
+    Returns:
+        {"past_judgments": [...], "past_judgments_summary": {...}, "past_judgments_hint": str}。
+        合うaskが無ければ空のdict。
+    """
+    index = _index_for(conn)
+    item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
+    result: dict = {}
+    _attach_past_judgments(conn, index, _plan(index, item), question, result, limit)
+    return result
+
+
+def _attach_past_judgments(
+    conn: sqlite3.Connection,
+    index: _Index,
+    plan: _Plan,
+    question: str,
+    result: dict,
+    limit: int = _PAST_JUDGMENTS_MAX,
+) -> None:
+    """past_judgmentsの本体（in-place）。合うaskが無ければ何も足さない。
+
+    問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
+    askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
+    same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
+    次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。最大limit件を返し、内訳は合った全件で数える。
+    """
+    from src.services.ask_service import overrode_recommendation
+    from src.services.dedup_helpers import compute_fingerprint16, normalize_text
+
+    own_lower: dict[str, str] = {}
+    for c in plan.own:
+        own_lower.setdefault(c.lower(), c)
+    # 使える語が無い・珍しい語が無い問いでも、同じ問い（指紋が一致）だけは引く
+    by_words = bool(own_lower) and bool(plan.rare)
+    needed = min(_MIN_MATCHED, len(own_lower))
+    fingerprint = compute_fingerprint16(normalize_text(question))
+    rows = conn.execute(
+        """
+        SELECT a.id, a.question, a.fingerprint
+        FROM asks a
+        LEFT JOIN decisions d ON d.id = a.promoted_decision_id
+        WHERE a.status IN ('promoted', 'answered') AND a.kind = 'ask' AND d.retracted_at IS NULL
+        ORDER BY a.answered_at DESC, a.id DESC
+        LIMIT ?
+        """,
+        (_PAST_JUDGMENTS_SCAN_MAX,),
+    ).fetchall()
+    hits: dict[int, tuple[tuple, str, list[str], bool]] = {}
+    for order, row in enumerate(rows):
+        line = _strip_work_head(_question_line(row["question"]))
+        words = {c.lower() for c in _concepts(line)}
+        matched = [c for w, c in own_lower.items() if w in words]
+        same = row["fingerprint"] == fingerprint
+        if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
+            continue
+        hits[row["id"]] = ((same, sum(index.idf(c) for c in matched), -order), line, matched, same)
+    if not hits:
+        return
+    placeholders = ",".join("?" * len(hits))
+    details = {
+        r["id"]: r
+        for r in conn.execute(
+            f"""
+            SELECT id, answer_body, choices, chosen, recommended, decided_by, origin,
+                   answered_at, promoted_decision_id
+            FROM asks WHERE id IN ({placeholders})
+            """,
+            tuple(hits),
+        )
+    }
+    entries = []
+    for ask_id in sorted(hits, key=lambda i: hits[i][0], reverse=True):
+        _, line, matched, same = hits[ask_id]
+        row = details[ask_id]
+        chosen = row["chosen"]
+        answer = chosen if chosen is not None else " ".join((row["answer_body"] or "").split())
+        entries.append({
+            "id_raw": ask_id,
+            "question": _short(line),
+            "same_question": same,
+            "answer": answer[:_ANSWER_CHARS] + ("…" if len(answer) > _ANSWER_CHARS else ""),
+            "decided_by": row["decided_by"],
+            "recommended": row["recommended"],
+            "overrode_recommendation": overrode_recommendation(row["choices"], row["recommended"], chosen),
+            "origin": row["origin"],
+            "answered_at": row["answered_at"],
+            "decision_id_raw": row["promoted_decision_id"],
+            "matched": matched,
+        })
+    by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
+    for e in entries:
+        by[e["decided_by"] if e["decided_by"] in by else "unknown"] += 1
+    compared = [e for e in entries if e["overrode_recommendation"] is not None]
+    result["past_judgments"] = entries[:limit]
+    result["past_judgments_summary"] = {
+        "count": len(entries),
+        "same_question": sum(1 for e in entries if e["same_question"]),
+        "decided_by": by,
+        "with_recommendation": len(compared),
+        "overrode_recommendation": sum(1 for e in compared if e["overrode_recommendation"]),
+    }
+    result["past_judgments_hint"] = PAST_JUDGMENTS_HINT
+
+
 def _excerpt(text: str, concepts: list[str]) -> str:
     """最初に合った語のあたりを切り出す。"""
     flat = " ".join(text.split())
@@ -680,9 +874,10 @@ def later_records_for_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict
 SETTLES_HINT = (
     "open_asks_this_may_answerは、まだ回答待ちのaskのうち、いま書いた記録と珍しい語を2つ以上共有するもの。"
     "別の場で答えが出たaskを開いたままにしないため、問いを読み、この記録が答えになっていれば"
-    "resolve_ask(action=\"answer\", answer_body=決まった中身を1〜2行で)で回答する（積んだセッションが"
-    "回答で起き、振り分けもいつもどおり進む）。askがgoalの条件に結ばれているなら、update_goalで"
-    "その条件の束縛をこの記録に張り替えて閉じてもよい。答えになっていなければ何もしない"
+    "resolve_ask(action=\"answer\", ask_id=そのask, decision_id=いま書いた決定のid, decided_by=決めたのが"
+    "人ならhuman)で、そのaskをその決定に振り分けて閉じる（新しい決定は作らない。積んだセッションは回答で起きる）。"
+    "次からは、記録する前に同じ話のaskを探し、add_decisionsのitemのanswers_asksに渡せば同じ書き込みで閉じる。"
+    "答えになっていなければ何もしない"
 )
 _SETTLES_MAX_ASKS = 3
 # 書き込みのたびに語へ分ける開いたaskの数の上限（新しい順）。それより古い開いたaskは、
@@ -749,7 +944,7 @@ def open_asks_answered_by(
     if not candidates:
         return {}
 
-    index = _Index(conn)
+    index = _index_for(conn)
     if index.total == 0:
         return {}
     result: dict[tuple[str, int], list[dict]] = {}

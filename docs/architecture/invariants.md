@@ -12,7 +12,7 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 - DB側にCHECK制約は無く、検証はPython層のみで行う（`migrations/0039_extend_tag_namespace.sql` でDB側のCHECK制約は撤去済み）。namespace追加にmigrationは不要
 - `layer` namespaceの値は当面 `direction` のみ運用する（`layer:direction`）。他の値（例: `layer:precedent`）は未定義。判例＝direction以外の全decisionであり、デフォルト側にタグは不要（タグは例外側にだけ付ける）
 - `layer:direction` は decision に直付けされたときのみ方向性decisionとして扱われる（`decision_tags` への直接紐付けが判定条件。topic経由の継承タグでは`direction_service.get_direction_decisions`の対象にならない。継承はdomain絞り込みの条件としてのみ使われる）
-- 素タグ `board`（namespace=''）は、差分通知のスコープ拡張の起点として特別な意味を持つ（`delta_service.derive_scope`）。activityから1段の関連にあるtopicに加えて、それらのtopicに関連する`board`タグ付きtopicもスコープに含まれる（2段目まで。`board`同士がさらに連鎖しても3段目には広がらない）。複数セッションが同じ議論に後から合流する運用（掲示板的な使い方）を想定したタグで、topic作成側が意図的に付ける
+- 素タグ `board`（namespace=''）は、差分通知のスコープ拡張の起点として特別な意味を持つ（`delta_service.derive_scope`）。activityから1段の関連にあるtopicに加えて、それらのtopicに関連する`board`タグ付きtopicもスコープに含まれる（2段目まで。`board`同士がさらに連鎖しても3段目には広がらない）。`board`を別のタグのエイリアスにした場合は、付け替わった先のタグが同じ役割を引き継ぐ。複数セッションが同じ議論に後から合流する運用（掲示板的な使い方）を想定したタグで、topic作成側が意図的に付ける
 
 ---
 
@@ -57,11 +57,11 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 
 | # | 誰が | 何を | きっかけ | 戻し方 | 主体の記録 |
 |---|---|---|---|---|---|
-| 7 | `src/services/goal_service.py` の `update_goal_with_conn` | 判定済みの goal を未判定に戻し、判定時に自動で見送った条件を open に戻して（見送ったときの `checked_at`・`checked_by` は消す）、`closed_by='goal_judge'` で閉じた activity を pending に戻す | `update_goal(reopen_reason=...)` | 判定し直す | signal `goal_rollback`（理由と、戻す前の判定）。activity の `closed_by` は `'goal_judge'` のまま |
+| 7 | `src/services/goal_service.py` の `update_goal_with_conn`（ask の条件は `src/services/ask_service.py` の `close_conditions_of_closed_asks_with_conn`） | 判定済みの goal を未判定に戻し、判定時に自動で見送った条件を open に戻して（見送ったときの `checked_at`・`checked_by` は消す）、`closed_by='goal_judge'` で閉じた activity を pending に戻す。戻した条件のうち、束縛先の ask が判定済みの間に閉じていたものは、その時に閉じていたら 9b がしたのと同じ形で閉じる（promoted は satisfied にして束縛を昇格した決定へ、dismissed は satisfied、withdrawn は 9 で足した条件を waived・`condition_ids` で結んだ条件は束縛を外して open のまま）。答えも取り下げも済んだ問いを人待ちに戻さないため | `update_goal(reopen_reason=...)` | 判定し直す | signal `goal_rollback`（理由と、戻す前の判定）。activity の `closed_by` は `'goal_judge'` のまま。ask の状態に合わせて閉じた条件は `note` の頭の目印（`goalの差し戻しで` で始まる）、`checked_at`、`checked_by='claude'` |
 | 8 | `src/services/goal_service.py` の `_auto_waive_open_conditions` | 残っている open の条件を waived にする | `judge_goal`。判定より前から残っていたものは保守スクリプト `scripts/waive_closed_goal_leftovers.py --apply` | 差し戻し（上の 7）で open に戻る | `note` の頭の目印（判定時と保守スクリプトで別の目印）、`checked_at`、`checked_by`（判定時は判定者が session なら claude、human なら human。保守スクリプトは claude） |
 | 9 | `src/services/ask_service.py` の `_link_goal_conditions_with_conn` | blocks の作業が紐づく未判定の goal に、問いを文にした open の人の条件を足し、その ask に束縛する（同じ問いの再投稿では足さない） | `condition_ids` を渡さない `add_ask` | `update_goal` でその条件を waived にする（条件を消す操作は無い） | `note` の印（`askの起票で自動で足した`）。印の有無で、下の 9b の取り下げが見送るか束縛を外すだけかが決まる |
 | 9b | `src/services/ask_service.py` の `close_ask_conditions_with_conn`（`triage_ask_with_conn`・`withdraw_ask_with_conn`・`settle_by_record_with_conn` から呼ぶ） | ask に束縛された、未判定の goal の open の条件を閉じる。triage の promote は satisfied にして束縛を昇格した決定へ、dismiss は satisfied、withdraw は 9 で足した条件を waived・`condition_ids` で結んだ既存の条件は束縛を外して open のまま、`resolves` は同じ ask に結ばれたほかの goal の条件を satisfied にして束縛をその記録へ | ask を閉じたとき（`resolve_ask` の triage・withdraw、`resolves` での振り分け） | `update_goal` で open に戻す | `note` の頭の目印（どの経路で閉じたかと理由）、`checked_at`、`checked_by='claude'` |
-| 10 | `src/services/ask_service.py` の `settle_by_record_with_conn`（`src/services/condition_resolution.py` から呼ぶ） | ask に束縛された条件を閉じた記録で、その ask を answered にし、続けて promoted（決定の記録）か dismissed（ログの記録）にする。回答済みで未振り分けの ask も同じく閉じる | `add_decisions` / `add_logs` の `resolves` が、ask に束縛された条件を閉じたとき | ask の状態は戻らない（ask の訂正は新しい行という作りのため）。答えを直すときは同じ問いを `add_ask` で起票し直し、条件は `update_goal` で open に戻す | `answered_session_id`・`triaged_session_id`（呼び出したセッション）、回答本文と `triage_reason`（promote でも書く）の「resolvesで閉じた」の文（記録の題を書く） |
+| 10 | `src/services/ask_service.py` の `settle_by_record_with_conn`（`src/services/condition_resolution.py` から呼ぶ） | ask に束縛された条件を閉じた記録で、その ask を answered にし、続けて promoted（決定の記録）か dismissed（ログの記録）にする。回答済みで未振り分けの ask も同じく閉じる | `add_decisions` / `add_logs` の `resolves` が、ask に束縛された条件を閉じたとき（束縛先が振り分け前のメタ ask なら、条件ごと item をエラーにして閉じない） | ask の状態は戻らない（ask の訂正は新しい行という作りのため）。答えを直すときは同じ問いを `add_ask` で起票し直し、条件は `update_goal` で open に戻す | `answered_session_id`・`triaged_session_id`（呼び出したセッション）、回答本文と `triage_reason`（promote でも書く）の「resolvesで閉じた」の文（記録の題を書く） |
 | 11 | `src/services/ask_service.py` の `add_ask_with_conn` | open の同じ問い（同じ fingerprint）の `occurrence_count` を足し、`context` を新しい値で上書きする | 同じ問いの再投稿 | `context` は戻らない | `last_seen_session_id`・`last_seen_at` |
 | 12 | `src/services/ask_service.py` の `withdraw_ask_with_conn` | その ask の `ask_blocks`（止めている作業とのつながり）を消す | `resolve_ask` の withdraw | 戻らない | `withdrawn_session_id`・`withdraw_reason`（ask の側） |
 
@@ -71,7 +71,7 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 |---|---|---|---|---|---|
 | 13 | `src/services/subject_service.py` の `autolink_in_write_with_conn` | 新しく書いた記録と対象（`set_subject` で登録した機械・repo）を `about` でつなぐ | `add_activity` / `add_decisions` / `add_logs` / `add_material` で、本文に対象の自動リンク用の別名が出たとき | `set_subject` の unlink | 無い（手で張ったつながりと区別できない） |
 | 14 | `src/services/destabilization_service.py` の `resolve_destabilization` | 改訂先の決定から元の決定へ置き換え（`replaces`）の辺を張る | `resolve_destabilization(resolution='revised')` | `remove_relation` | 解決の行（`resolution='revised'`・`revised_to_decision_id`） |
-| 15 | `src/services/relation_service.py` の `supersede_decisions_with_conn`（`src/services/pin_service.py` の `_transfer_pins_with_conn`） | 置き換えられた決定に付いていたピンを、置き換えた決定へ移す | 置き換えの辺を張ったとき（`add_relation(supersedes)`、`add_decisions` の `supersedes`、上の 14） | `remove_relation` ではピンは戻らない。`add_pin`・`remove_pin` で付け直す | 無い（移したピンは元のピンの `created_at` を引き継ぐ）。**方針（戻せて、自動と分かる記録が残る）の例外**。移したピンを記録する場所が今の表に無く、直すには置き換えの辺の表を作り直す必要がある |
+| 15 | `src/services/relation_service.py` の `supersede_decisions_with_conn`（`src/services/pin_service.py` の `_transfer_pins_with_conn`） | 置き換えられた決定に付いていたピンを、置き換えた決定へ移す | 置き換えの辺を張ったとき（`add_relation(supersedes)`、`add_decisions` の `supersedes`、上の 14）。置き換える側が取り下げ済みなら辺もピンの移動も起きない（`VALIDATION_ERROR`） | `remove_relation` ではピンは戻らない。`add_pin`・`remove_pin` で付け直す | 無い（移したピンは元のピンの `created_at` を引き継ぐ）。**方針（戻せて、自動と分かる記録が残る）の例外**。移したピンを記録する場所が今の表に無く、直すには置き換えの辺の表を作り直す必要がある |
 
 ### セッション
 

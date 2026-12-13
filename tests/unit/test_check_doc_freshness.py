@@ -314,6 +314,39 @@ def test_check_doc_watch_migrations_fresh_when_synced(tmp_path, temp_db):
     assert reasons == []
 
 
+def test_check_doc_treats_decisions_on_sync_day_as_synced(tmp_path, temp_db):
+    """last-synced は日付なので、同期した日のうちに作られた decision・supersede は同期済みとして数えない。
+    数えると、同期して last-synced を当日に書き換えても翌日まで stale のままになる。"""
+    topic = add_topic(title="t", description="d", tags=["domain:sync-day"])
+    topic_id = topic["topic_id"]
+    same_day = add_decision("same day", "reason", topic_id, tags=["domain:sync-day"])
+    _tag_decision(same_day["decision_id"], "layer", "direction")
+    _set_created_at("decisions", same_day["decision_id"], "2026-07-04 23:30:00")
+    older = add_decision("older", "reason", topic_id, tags=["domain:sync-day"])
+    _tag_decision(older["decision_id"], "layer", "direction")
+    _set_created_at("decisions", older["decision_id"], "2026-07-01 00:00:00")
+    _add_supersede(same_day["decision_id"], older["decision_id"], created_at="2026-07-04 23:30:00")
+    marker = DocMarker(
+        path=Path("dummy.md"),
+        watch_tags=["domain:sync-day"],
+        watch_direction=True,
+        last_synced="2026-07-04",
+    )
+
+    conn = get_connection()
+    try:
+        assert check_doc(conn, tmp_path, marker) == []
+        next_day = add_decision("next day", "reason", topic_id, tags=["domain:sync-day"])
+        _tag_decision(next_day["decision_id"], "layer", "direction")
+        _set_created_at("decisions", next_day["decision_id"], "2026-07-05 00:00:00")
+        assert check_doc(conn, tmp_path, marker) == [
+            "watch-tags 'domain:sync-day' 該当の decision が 1 件増加",
+            "layer:direction の追加・supersede が 1 件発生",
+        ]
+    finally:
+        conn.close()
+
+
 def test_run_skips_docs_without_marker_and_flags_stale_doc(tmp_path, temp_db):
     docs_root = tmp_path / "docs"
     docs_root.mkdir()

@@ -309,12 +309,25 @@ def _scoped_ids(
 def _inject(result: Any, delta: dict) -> None:
     lines = ["📨 [デルタ通知] check-in以降、関連トピックに新しい記録が追加されました。"]
     for d in delta["new_decisions"]:
-        lines.append(f"  - decision: {d['title']}（get_decisionsで取得可）")
+        lines.append(f"  - decision: {d['title']}{_topic_label(d)}（get_decisionsで取得可）")
     for log in delta["new_logs"]:
-        lines.append(f"  - log: {log['title']}")
+        lines.append(f"  - log: {log['title']}{_topic_label(log)}")
     for m in delta["new_materials"]:
         lines.append(f"  - material: {m['title']}（get_materialで取得可）")
-    lines.append("ユーザーへの応答を返す前に、内容を確認してください。")
+    if delta["new_decisions"] or delta["new_logs"]:
+        lines.append(
+            "ユーザーへの応答を返す前に、内容を確認してください。同じトピックでも"
+            "別の作業の記録が混ざるので、重複や並行着手と決める前に中身を見てください。"
+        )
+    else:
+        lines.append("ユーザーへの応答を返す前に、内容を確認してください。")
     result.content.append(TextContent(type="text", text="\n".join(lines)))
     if result.structured_content is not None:
         result.structured_content["delta"] = delta
+
+
+def _topic_label(item: dict) -> str:
+    """通知の1行に添える「どのtopicの記録か」の表示。タイトルが無ければ空文字
+    （内部idは本文に出さない）。"""
+    title = item.get("topic_title")
+    return f"〔トピック: {title}〕" if title else ""

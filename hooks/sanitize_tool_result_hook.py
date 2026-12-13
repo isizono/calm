@@ -37,6 +37,7 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from hooks.citation_event_log import log_event
+from hooks.hook_db_path import resolve_db_path
 from hooks.hook_transcript import _is_calm_tool
 from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
@@ -47,7 +48,6 @@ from src.services.citations_pure import (
     convert_raw_to_cite,
 )
 
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 # 実プロジェクトの name は "calm" (旧 "claude-code-memory")。両方を受け入れる。
 _REPO_PROJECT_NAMES = ("claude-code-memory", "calm")
 
@@ -79,7 +79,7 @@ def _is_in_calm_repo(cwd: str | None) -> bool:
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _sanitize_content(content: str, db_path: str) -> tuple[str, dict]:

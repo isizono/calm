@@ -14,7 +14,7 @@ ask store（人間の判断待ちの問いのインボックス）に対して�
 
 サーバー全体のASGIアプリに、`Host`ヘッダを`localhost`または`127.0.0.1`（いずれもポート番号を含めない完全一致）に限定するチェックを適用している。それ以外の`Host`を送るリクエストは`/api/asks`系を含む全エンドポイントで`400`（プレーンテキストの`Invalid host header`）を返す。これはDNS rebinding（攻撃者が自ドメインをブラウザに一時的に`127.0.0.1`へ解決させ、same-origin扱いのリクエストを送らせる手法）対策で、ブラウザのsame-origin GETは次段の`Origin`チェックを素通りしうるため、`Host`側で別途塞いでいる。
 
-`/api/asks`系のエンドポイントはすべて、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。
+`/api/asks`系のエンドポイントはすべて、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。セッションの登録・解除（`POST /session/register`・`POST /session/unregister`）も同じ`Origin`チェックを行う（launcherやaskボードは`Origin`ヘッダを付けずに送るため影響しない）。
 
 ダッシュボードが本APIと別オリジン（別ポート等）で動く構成を想定し、CORSも許可している。許可オリジンはOriginチェックと同じ`http://localhost:*`・`http://127.0.0.1:*`に限定しており、ワイルドカード（`*`）による全許可はしていない。許可メソッドは`GET`/`POST`/`OPTIONS`、許可ヘッダは`Content-Type`のみ、`Access-Control-Allow-Credentials`は付与しない（Cookie等の資格情報を伴うクロスオリジンリクエストは想定しない）。Host検証・CORS設定はいずれもfastmcpの`mcp.run(..., middleware=[...])`経由でStarletteのミドルウェアをサーバー全体のASGIアプリに適用する形で組み込まれており、`/api/asks`系以外のエンドポイントにも同じlocalhost限定の許可範囲が及ぶ。ミドルウェアの適用順はHost検証が外側（先）、CORSが内側（後）で、許可外Hostのリクエストはpreflightを含めCORS層に到達する前に拒否される。
 
@@ -31,6 +31,7 @@ open状態のask一覧を取得する。
 | status | no | `open` | `open`/`answered`/`promoted`/`dismissed`/`withdrawn`のいずれか。文字列`null`で全状態 |
 | triage_pending_only | no | `false` | `true`で回答済みかつ振り分け前（promote/dismiss前）のaskだけを返す。`true`/`false`（`1`/`0`・`yes`/`no`も可）以外は400 |
 | kind | no | なし | `ask`か`meta`で種類を絞る |
+| origin | no | なし | `inbox`（受け箱に積んだ問い）か`inline`（その場で決めて決定と一緒に残した判断）で絞る。それ以外は400 |
 | limit | no | 20 | 取得件数上限（最大100件）。省略時はサービス層のデフォルト値がそのまま適用される |
 | offset | no | 0 | 取得開始位置（ページネーション用） |
 
@@ -61,7 +62,7 @@ open状態のask一覧を取得する。
 }
 ```
 
-`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
+`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（`choices`があり、推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
 
 **レスポンス（400 / 403 / 500）**
 
@@ -69,7 +70,7 @@ open状態のask一覧を取得する。
 {"error": {"code": "VALIDATION_ERROR", "message": "..."}}
 ```
 
-`status`が不正な値のとき・`limit`/`offset`が整数として解釈できない値のときは400（`VALIDATION_ERROR`）、`Origin`ヘッダが許可外のときは403（`FORBIDDEN`、詳細は上記「Hostチェック / Originチェック / CORS」参照）、DB起因のエラーは500（`DATABASE_ERROR`）。`DATABASE_ERROR`の`message`は内部情報を含まない一般化された文言（`"internal error"`）を返す。詳細はサーバー側のログにのみ出力される。`Host`ヘッダが許可外のときは400（プレーンテキストの`Invalid host header`。JSON形式ではない）を返し、他の400系と区別できる。
+`status`・`origin`が不正な値のとき・`limit`/`offset`が整数として解釈できない値のときは400（`VALIDATION_ERROR`）、`Origin`ヘッダが許可外のときは403（`FORBIDDEN`、詳細は上記「Hostチェック / Originチェック / CORS」参照）、DB起因のエラーは500（`DATABASE_ERROR`）。`DATABASE_ERROR`の`message`は内部情報を含まない一般化された文言（`"internal error"`）を返す。詳細はサーバー側のログにのみ出力される。`Host`ヘッダが許可外のときは400（プレーンテキストの`Invalid host header`。JSON形式ではない）を返し、他の400系と区別できる。
 
 ### POST /api/asks/{ask_id}/answer
 
@@ -87,7 +88,7 @@ open状態のaskに1回だけ回答する。
 {"answer_body": "案Aで進めてください"}
 ```
 
-`answer_body`は空文字列不可・8000字以内の自由文字列。`choices`で選択肢が提示されていても、このエンドポイントが受け取るのは常にフリーテキストであり、選択肢の値をそのまま送るかどうかはクライアント側の判断に委ねられる。
+`answer_body`は空文字列不可・8000字以内の自由文字列。`choices`で選択肢が提示されていても、このエンドポイントが受け取るのは常にフリーテキストであり、選択肢の値をそのまま送るかどうかはクライアント側の判断に委ねられる。ここで答えたaskは、選んだのは人（`decided_by`=`human`）として記録され、`answer_body`が`choices`のどれかと完全に一致すればそれが`chosen`になる。MCPツールの`resolve_ask`で答えたaskは、選んだ人が分からない（`null`）まま残る。
 
 **レスポンス（200）**
 

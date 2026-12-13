@@ -31,9 +31,11 @@ from src.harness import select_harness  # noqa: E402
 
 # `claude --bg` の実起動を、コマンド先頭語としての `claude` の位置でのみ検出する。
 # 対象になるのはコマンド先頭、または `;`/`&&`/`||`/`|`/`&`/`(`/改行の直後に来る
-# `claude`。変数代入 (`FOO=bar`) や `exec`/`command`/`nohup` の前置きは読み飛ばし、
+# `claude`。変数代入 (`FOO=bar`) や `exec`/`command`/`nohup`/`env`/`time`/`sudo`/
+# `nice` の前置き (そのオプションと、`env` の後の変数代入を含む) は読み飛ばし、
 # `/usr/local/bin/claude` や `claude.exe` のようなパス・拡張子付き指定は basename
-# で判定する。`bash -c '...'` / `sh -c "..."` / `zsh -c ...` / `pwsh -c/-Command ...` /
+# で判定する。`bash -c '...'` / `sh -c "..."` / `zsh -c ...` (`bash -lc` のように
+# `c` を含む結合した短いフラグも含む) / `pwsh -c/-Command ...` /
 # `powershell -c/-Command ...` はその引数を同じ判定に再帰的にかける。
 # shlex (posix クォート解釈) でトークン化するため、`grep "claude --bg" file` の
 # ような文字列としての参照はマッチしない。変数に格納したバイナリ経由の起動
@@ -47,11 +49,25 @@ from src.harness import select_harness  # noqa: E402
 # よる行継続は非対応。いずれも fail-open (deny しない) に倒れるだけなので安全側
 # である。
 _SEGMENT_BOUNDARY_TOKENS = frozenset({";", "&&", "||", "|", "&", "("})
-_LEADING_SKIP_WORDS = frozenset({"exec", "command", "nohup"})
+# 後ろに実行するコマンドを取る前置きコマンドと、そのうち次のトークンを値として
+# 取るオプション。オプションは `-` 始まりのトークンとして読み飛ばす。
+_PREFIX_OPTIONS_WITH_VALUE: dict[str, frozenset[str]] = {
+    "exec": frozenset({"-a"}),
+    "command": frozenset(),
+    "nohup": frozenset(),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "time": frozenset({"-o", "--output", "-f", "--format"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
+                       "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type",
+                       "-U", "--other-user"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+}
 _SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell"})
 # bashの`-C`はnoclobberという既存の別フラグなので、`-c`以外も受け付ける
 # 大文字小文字非依存の判定はpwsh/powershellだけに絞る。
 _POWERSHELL_INTERPRETERS = frozenset({"pwsh", "powershell"})
+# sh系の `-c` は `-lc`・`-ec` のように他の短いフラグと結合して書かれることが多い。
+_SH_COMMAND_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 _VAR_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SHELL_TOOL_NAMES = frozenset({"Bash", "PowerShell"})
 
@@ -63,13 +79,31 @@ def _basename(token: str) -> str:
     return name
 
 
+def _skip_leading_prefixes(tokens: list[str]) -> int:
+    """変数代入と前置きコマンド (オプション込み) を読み飛ばし、実際の先頭語の位置を返す。"""
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if _VAR_ASSIGNMENT_RE.match(token):
+            idx += 1
+            continue
+        options_with_value = _PREFIX_OPTIONS_WITH_VALUE.get(_basename(token))
+        if options_with_value is None:
+            break
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            option = tokens[idx]
+            idx += 1
+            if option == "--":
+                break
+            if option in options_with_value:
+                idx += 1
+    return idx
+
+
 def _segment_spawns_bg(tokens: list[str]) -> bool:
     """`;`/`&&`等で区切られた1コマンド分のトークン列が `claude --bg` 起動かどうか。"""
-    idx = 0
-    while idx < len(tokens) and (
-        tokens[idx] in _LEADING_SKIP_WORDS or _VAR_ASSIGNMENT_RE.match(tokens[idx])
-    ):
-        idx += 1
+    idx = _skip_leading_prefixes(tokens)
     if idx >= len(tokens):
         return False
     leading = _basename(tokens[idx]).lower()
@@ -79,7 +113,7 @@ def _segment_spawns_bg(tokens: list[str]) -> bool:
     if leading in _POWERSHELL_INTERPRETERS:
         c_idx = next((i for i, tok in enumerate(rest) if tok.lower() in ("-c", "-command")), None)
     elif leading in _SHELL_INTERPRETERS:
-        c_idx = rest.index("-c") if "-c" in rest else None
+        c_idx = next((i for i, tok in enumerate(rest) if _SH_COMMAND_FLAG_RE.match(tok)), None)
     else:
         c_idx = None
     if c_idx is not None and c_idx + 1 < len(rest):

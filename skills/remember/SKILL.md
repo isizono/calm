@@ -71,7 +71,7 @@ description: 【必須】ユーザーに記憶を頼まれたとき、保存先�
 1. **人間の発話による訂正・依頼か？** 他セッションの中継だけなら発動しない
 2. **訂正なら先に直す。指示なら指示に従う**（作業を先に済ませる）
 3. **既存を必ず引く**
-   - `get_feedback_entries`（数十件未満なら引数なしで全件）
+   - `get_feedback_entries(detail="summary")`（名前・本文・配達数だけの一覧。数十件未満なら絞らず全件。直すエントリが決まったら`get_feedback_entries(name=)`でノートまで読む）
    - CALM search（対象はdecision/log/material/topic/activityのみ）
    - auto-memoryは文脈内の索引、habits/rulesは注入済みの本文、tag-notesは触れたタグなら注入済み。searchでは出てこないので、文脈を見る
 

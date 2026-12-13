@@ -23,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import config_registry
+from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection
 from src.env_compat import env_get
 from src.infra.session_identity import get_caller_session_id
@@ -72,6 +73,7 @@ from src.services.checkin_tier_service import (
 from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
+    fold_read_tag_notes,
     get_archived_tags_for_strings,
     require_domain_tag,
 )
@@ -89,8 +91,9 @@ from src.skill_catalog import build_skill_provider
 logger = logging.getLogger(__name__)
 
 
-# Instructions injected into the MCP server
-RULES = """# CALM 利用ガイド
+# Instructions injected into the MCP server。リモート向けの版は頼み方の節の後ろに注記を挟むので、
+# その位置で前後に分けて持つ（RULESは前後をつないだもの）
+_RULES_HEAD = """# CALM 利用ガイド
 
 CALMは過去の会話の文脈（トピック・決定事項・ログ・アクティビティ・資材）を取得・記録し、次のセッションへ引き継ぐツール群です。
 
@@ -113,7 +116,8 @@ CALMは過去の会話の文脈（トピック・決定事項・ログ・アク�
 
 ## 人に返事や作業を頼むとき
 
-応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。
+応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。"""
+_RULES_TAIL = """
 
 ## 内部識別子を外に出さない
 
@@ -125,10 +129,22 @@ CALMが記録に振る内部の番号・記号は、発話・コミット・PR�
 
 詳細はcalm:man skillを参照してください。
 """
+RULES = _RULES_HEAD + _RULES_TAIL
 
 
-def build_instructions() -> str:
-    """MCP instructionsを返す"""
+# リモート（コネクタ。CALM_URLでリモートへつなぐプラグインも同じ指示文を受け取る）では、依頼欄を
+# askにするhookも、askの回答でセッションを起こすhookも動かない。頼み方の節の後ろにそのことを足す
+_REMOTE_ASK_NOTE = (
+    "このつなぎ方（リモート接続）ではCALMのhookが動かないので、依頼欄がaskになって受け箱へ回ることも、"
+    "回答でセッションが起こされることもありません。離席中の人の判断や作業を待つなら`add_ask`で積み"
+    "（止める作業を`blocks`に）、回答は自動では届かないので`check_in`か`get_asks`で確かめます。"
+)
+
+
+def build_instructions(remote: bool = False) -> str:
+    """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す"""
+    if remote:
+        return f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}"
     return RULES
 
 
@@ -146,6 +162,10 @@ def _maybe_inject_tag_notes(result: dict, tag_strings: list[str], mark: bool = T
     with contextlib.closing(get_connection()) as conn:
         notes = collect_tag_notes_for_injection(conn, tag_strings, session_id=session_id, mark=mark)
     if notes:
+        if not mark:
+            # 読み取り経路は各ツールの字数予算の後に足すため、check_inのtag_notesと
+            # 同じ天井で畳んで応答が際限なく膨らまないようにする
+            fold_read_tag_notes(notes, CHECKIN_TAG_NOTES_CAP_CHARS)
         result["tag_notes"] = notes
     return result
 
@@ -244,7 +264,10 @@ def _apply_flavor_to_single(
 
 
 def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavor) -> None:
-    """検索結果 snippet 群に raw 境界調整 → flavor 展開を適用 (in-place)。"""
+    """検索結果 snippet 群に raw 境界調整 → flavor 展開を適用 (in-place)。
+
+    題に引用を含む結果（変換済みの資材の題、本文から作ったlogの自動の題）は題も展開する。
+    """
     if not items or flavor == "raw":
         return
     with contextlib.closing(get_connection()) as conn:
@@ -254,6 +277,9 @@ def _apply_flavor_to_snippets(items: list[dict], flavor: citation_renderer.Flavo
                 item["snippet"] = citation_renderer.apply_flavor_to_snippet(
                     snippet, flavor, conn
                 )
+            title = item.get("title")
+            if isinstance(title, str) and "{{cite:" in title:
+                item["title"] = citation_renderer.expand(title, flavor, conn)
 
 
 class _FullDocstringMCP(FastMCP):
@@ -404,7 +430,7 @@ def add_logs(items: list[dict]) -> dict:
         - tags (list[str], optional): 省略時はtopicのタグを継承。domain:/intent:/素タグ
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
-          activity/decision等に束縛済みならitemエラー
+          activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
@@ -434,21 +460,21 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
           docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
-        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す（namespace規約は
-          docs/architecture/invariants.mdの「タグnamespace」節）
+        - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
           tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
-        - supersedes (list[int]): この決定が置き換える古いdecisionのid。作成と同時に置き換えの印を張る
-          （add_relation(supersedes)と同じ。古い合意を覆したら必ず付ける）。無いidならその要素はエラー
+        - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
+        - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
+          recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
+          新規作成
+        - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は既存decisionとの矛盾・重複に気づくための導線。
-        layer:direction要素にはexisting_direction_decisions/direction_note、定型節にはprecedent（書式ゆれは
-        precedent_warnings）が付く（soft validationで作成は拒否しない）。propagate_toの伝搬失敗時は
-        propagation_failedが付く（decisionは作成済み）。resolves指定の要素にはresolved_conditions、supersedes指定の
-        要素にはsupersedes（とpinが移ればpins_transferred）。形状の詳細は
-        docs/spec/mcp-tools.md 2.3節
+        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
+        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
+        propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -635,7 +661,26 @@ def pull_precedents(
         if all_tags:
             _maybe_inject_tag_notes(result, sorted(all_tags), mark=False)
         _attach_archived_tags_per_item(full_decisions, sorted(all_tags))
+        _remeasure_precedent_response(result)
     return result
+
+
+def _remeasure_precedent_response(result: dict) -> None:
+    """pull_precedentsのbudget.response_chars.measuredを、ツールが返す応答全体の字数に直す（in-place）。
+
+    サービス層の実測はflavor展開・tag_notes・archived_tagsを足す前の値のため、
+    そのままでは応答全体の字数より小さくなる。measured自身の桁数で字数が
+    変わりうるので、書き込んだ値で測り直して収束させる。
+    """
+    budget = result.get("budget")
+    response_chars = budget.get("response_chars") if isinstance(budget, dict) else None
+    if not isinstance(response_chars, dict):
+        return
+    for _ in range(3):
+        measured = response_budget.measure_chars(result)
+        if response_chars.get("measured") == measured:
+            return
+        response_chars["measured"] = measured
 
 
 def _apply_flavor_to_pull_precedents_result(result: dict, flavor: citation_renderer.Flavor) -> None:
@@ -714,6 +759,7 @@ def search(
         domain, date_after, date_before, caller_session_id=get_caller_session_id(),
     )
     if "error" not in result:
+        _compact_search_scores(result.get("results", []))
         _apply_flavor_to_snippets(result.get("results", []), flavor)
     if "error" not in result and tags:
         _maybe_inject_tag_notes(result, tags)
@@ -723,6 +769,19 @@ def search(
         all_tags = _collect_result_tags(result.get("results", []))
         _attach_archived_tags_summary(result, all_tags)
     return result
+
+
+def _compact_search_scores(results: list[dict]) -> None:
+    """search応答の各結果からscoreと同値のfinal_scoreを落とし、scoreを小数3桁に丸める（in-place）。
+
+    final_scoreはサービス層の並べ替え・telemetry・聞き返し検出が読むため、
+    サービスの結果には残し、ツールの応答でだけ落とす。
+    """
+    for item in results:
+        item.pop("final_score", None)
+        score = item.get("score")
+        if isinstance(score, float):
+            item["score"] = round(score, 3)
 
 
 @mcp.tool()
@@ -1084,6 +1143,9 @@ def get_activities(
         # archived_tags/tag_notesはその後に残ったactivitiesだけから集める
         # （トリムで消えたアクティビティのタグを残さないため）
         result = response_budget.apply_budget(result, ACTIVITIES_BUDGET_POLICY)
+        if not any("later_records" in a for a in result.get("activities", [])):
+            # later_recordsを持つ活動が予算で切られたら、読み方の説明だけが残らないようにする
+            result.pop("later_records_hint", None)
         all_tags = _collect_result_tags(result.get("activities", []))
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
@@ -1102,31 +1164,35 @@ def update_activity(
     closed_reason: str | None = None,
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
+    stop_reason: str | None = None,
+    stop_holder: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
-    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="ユーザーが完了を宣言")
+    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="完了")
 
-    snoozedのactivityをstatus指定なしで更新すると自動でstatus="pending"へ復活する（snoozedのまま更新はできない）。
-    紐づくgoalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でclosed_by="goal_judge"）。
+    snoozedをstatus指定なしで更新するとstatus="pending"へ復活する。
+    goalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でgoal_judge）。
 
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
         title: 新しいタイトル（35字以内）
-        description: 新しい説明。get_activitiesが切って返した値（現在値の先頭200字。末尾の「…」・前後の空白は
-            無視）はVALIDATION_ERROR。書き換える前はget_by_idsで全文を取る
+        description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
+            書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
-        closed_by: 閉じた意思の主体（"user"|"claude"|"external"、"auto"は不可）。status="completed"と同時のときだけ
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
-        move_asks_to: このactivityを止めている未決着ask（open・回答済み未triage）の付け替え先（完了済み不可）
+        move_asks_to: このactivityを止めている未決着askの付け替え先（完了済み不可）
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
+        stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
+        stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
 
     Returns:
-        更新後のアクティビティ。completed済みへ再度completedとclosed_by/closed_reasonを渡しても1回目の値を
-        保持し、closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
-        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}。拒否はしない）、
-        止めている未決着ask（付け替え後の残り）をpending_asks、付け替えたaskをmoved_asksに返す（完了は止めない）
+        更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
+        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
+        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
+        付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
@@ -1134,6 +1200,7 @@ def update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
+        stop_reason=stop_reason, stop_holder=stop_holder,
     )
 
 
@@ -1287,13 +1354,13 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     """Choose: 「今何が進んでいて、次に何をすべきか」をユーザーに一望で見せたいとき（get overview of activities and asks）。
 
     DBの現状から5節を1回で集計する。読み取り専用（get_activitiesのようなsnoozed自動復活も起こさない）。
-    - working: heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内
-    - stalled: in_progressのまま12時間以上触られていないもの。hours_idleと、最後のセッションが終わったか
-      （session_ended、不明はnull）つきで新しく止まった順。止まった作業はここで拾い直す
-    - recently_done: completedかつ更新日時がdays日以内（更新日時で近似するので「今週の完了数」として語らない）
+    - working: heartbeatが生きているか、12時間以内に触られたin_progress
+    - stalled: in_progressのまま12時間以上触られていないもの（hours_idle・session_endedつき、新しく止まった順）。
+      止まった作業はここで拾い直す。誰の手で止まっているかはget_work_board
+    - recently_done: days日以内の完了（更新日時で近似するので「今週の完了数」として語らない）
     - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
-      閉じたがgoalが未判定のgoal_human_stale。束縛したaskのidを添える）。itemsは条件に束縛されないopen ask、
-      回答済み未トリアージのtriage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず必ず含む）
+      閉じたがgoalが未判定のgoal_human_stale）。itemsは条件に束縛されないopen ask、回答済み未トリアージは
+      triage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず含む）
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
@@ -1306,6 +1373,25 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
     return overview_service.get_overview(days=days, limit=limit)
+
+
+@mcp.tool()
+def get_work_board(holder: str | None = None, include_all: bool = False, limit: int = 20) -> dict:
+    """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
+
+    開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
+    id・title・status・stop{kind, label, holder, reason, since, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
+    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
+
+    Args:
+        holder: "human"|"claude"|"external"で絞る
+        include_all: Trueで止まっていない作業も含める
+        limit: 既定20、最大100
+
+    Returns:
+        {generated_at, counts, stuck_by_holder, total_count, activities}
+    """
+    return work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
 
 
 @mcp.tool()
@@ -1427,36 +1513,20 @@ def export_material(
     """
     Choose: 資材の全文を calm 外で参照したい（obsidian vault に置く / docs リポに commit する / third-party レビュー用に配布する）とき（export a material to a file）。calm 内で読むだけなら get_material、複数種別を横断で全文取得したいなら get_by_ids。
 
-    資材を YAML frontmatter + h1 + content 形式の md ファイルとして出力する。
+    資材を「---で囲んだYAML frontmatter、# <title>、content」の md ファイルとして出力する。
+    frontmatter には資材のメタ情報（識別子・title・tags・source・関連エンティティ・created_at・updated_at）を
+    含み、往復同期の鍵として資材IDを保持する。
 
-    出力ファイル構造:
-        ---
-        <YAML frontmatter>
-        ---
-
-        # <title>
-
-        <content>
-
-    frontmatter には資材のメタ情報（識別子・title・tags・source・関連エンティティ・
-    created_at・updated_at）を含む。往復同期の鍵として資材IDを frontmatter に保持する。
-
-    dest_path の 3 パターン振り分け:
-    - 省略時: ~/cc-memory-export/M-{id}-{title-slug}.md に出力
-    - 既存ディレクトリを指定: そのディレクトリ配下に M-{id}-{title-slug}.md として出力
-    - ファイルパスを指定: そのパスをそのまま使用（親ディレクトリは自動作成）
-
-    書き込み先は ~/cc-memory-export 配下に限定される。配下外を指す dest_path
-    （シンボリックリンク経由の脱出を含む）は VALIDATION_ERROR で拒否され、
-    ファイルもディレクトリも作成されない。calm 管理外の場所（obsidian vault や
-    docs リポ等）へ置きたい場合は、この配下に出力してから移動する。
+    dest_path は、省略時は ~/cc-memory-export/M-{id}-{title-slug}.md、既存ディレクトリならその配下に同じ名前、
+    ファイルパスならそのまま（親ディレクトリは自動作成）。書き込み先は ~/cc-memory-export 配下に限り、
+    配下外（シンボリックリンク経由の脱出を含む）は VALIDATION_ERROR で拒否し、何も作らない。
+    calm 管理外の場所（obsidian vault や docs リポ等）へは、この配下に出力してから移動する。
 
     上書き確認はしない。既存ファイルは無警告で上書きされる（戻り値の overwritten で通知）。
 
     Args:
         material_id: 資材のID
-        dest_path: 出力先パス（optional）。省略/ディレクトリ/ファイルパスで振り分ける。
-            指定する場合は ~/cc-memory-export 配下でなければならない
+        dest_path: 出力先パス（optional。上のとおり振り分ける）
 
     Returns:
         成功時: {"path": 絶対パス, "overwritten": 既存ファイルを上書きしたか, "material_id": ID, "title": タイトル}
@@ -1524,7 +1594,7 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
     各セクションに flavor 展開を適用する (in-place)。
 
     anchor.activity・anchor.pinned・context.topics/activities/materials/
-    decisions/latest_log・catalog.logs/map・control.goalの各セクションを持つ。
+    decisions/latest_log・catalog.logs/map・control.goal/new_logsの各セクションを持つ。
     各 snippet には raw 境界調整 → flavor 展開、entity 詳細は dict 単位で展開。
     """
     with contextlib.closing(get_connection()) as conn:
@@ -1566,6 +1636,9 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
 
         control = result.get("control") or {}
         _apply_flavor_to_goal_block(control.get("goal"), flavor, conn)
+        new_logs = control.get("new_logs")
+        for item in (new_logs.get("items") if isinstance(new_logs, dict) else None) or []:
+            _flavor_snippet(item, flavor, conn)
 
 
 def _apply_flavor_to_pinned(pinned: object, flavor: citation_renderer.Flavor, conn) -> None:
@@ -1922,8 +1995,8 @@ def import_bundle(
     dry_runは再importの冪等性（hash不一致はtopic/activity/materialなら上書き候補、decision/logは常にskip+
     警告）・ネイティブ重複の疑い（embedding未起動ならdegraded=True）・タグ衝突（domainタグ・notes持ちは
     review_required）を判定する。applyは参照を解決し、解決不能な本文citationは「{title}」に置換、エッジは
-    張らずに数える。activityは明示選択のみで、既存の上書き時はローカルのstatus/retracted_atを保持する。
-    タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.mdの2.37節。
+    張らずに数える。activityは明示選択のみで、上書き時はローカルのstatus/retracted_atを保持する。
+    タグ紐付けは追加のみ。詳細はdocs/spec/mcp-tools.md 2.37節。
 
     Args:
         bundle_path: export_bundleが書き出したバンドルディレクトリ（manifest.yamlを直下に持つ）。
@@ -1936,7 +2009,7 @@ def import_bundle(
 
     Returns:
         dry_run: {format_version_ok, bundle_id, source_instance, summary: {type: {status: n}}, upstream_changed,
-            tag_report, duplicates_suspected, dangling_refs, degraded, load_errors}
+            tag_report, duplicates_suspected, dangling_refs, degraded, warnings, load_errors}
         apply: {format_version_ok, bundle_id, source_instance, created/updated/skipped: {type: n}, skip_reasons,
             created_edges, dropped_edges, unresolved_body_refs, warnings, load_errors}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"INSTANCE_ID_NOT_SET"|"DATABASE_ERROR", "message": str}}
@@ -2171,6 +2244,11 @@ def get_timeline(
         entity_types=entity_types, before=before,
         limit=limit, order=order,
     )
+    if "error" not in result:
+        for item in result.get("items", []) or []:
+            for key in ("replaces", "replaced_by"):
+                if item.get(key) is None:
+                    item.pop(key, None)
     if "error" not in result and flavor != "raw":
         with contextlib.closing(get_connection()) as conn:
             for item in result.get("items", []) or []:
@@ -2315,17 +2393,13 @@ def get_signals(
         include_stats: Trueのとき kind×status のクロス集計と直近30日サマリを付与
 
     Returns:
-        成功時: {"signals": [...], "total_count": int, "stats": {...}(include_stats時のみ),
-            "next": [{"tool": "get_signals", "args": {"ids": [...], "status": null}}]
-            (下記の切り詰めが発生した行がある場合のみ)}
-        失敗時: {"error": {"code": ..., "message": ...}}
-        各signalのidは他のget系ツールと同様id_rawとして返る（idキー自体は含まない）。
-        refs内の各要素のid・promoted_id・context内にネストした参照（missed_ids等）も
-        同じ変換で対応する`{id_key}_raw`に退避される。
-        session_id/fingerprintは記録側の内部相関・dedup専用フィールドのため含まない。
-        idsを指定しない一覧では、各行のdetailが300字を超える場合は300字に切り詰め
-        detail_truncated: trueを付与する（DB上の値は変わらない）。全文が必要なら
-        返ってきたidsをnextに従ってget_signals(ids=[...], status=null)で取り直す
+        成功時: {signals, total_count, stats（include_stats時のみ）, next（下記の切り詰めがあった
+        ときだけ。[{"tool": "get_signals", "args": {"ids": [...], "status": null}}]）}
+        失敗時: {"error": {"code", "message"}}
+        各signalのidはid_rawで返る（idキーは無い）。refsの各要素のid・promoted_id・contextにネストした参照
+        （missed_ids等）も`{id_key}_raw`に退避される。session_id・fingerprintは内部相関・dedup用で含まない。
+        idsを指定しない一覧では、300字を超えるdetailを300字に切ってdetail_truncated: trueを付ける
+        （DBの値は変わらない）。全文はnextに従って取り直す
     """
     return signal_service.get_signals(
         status=status, kind=kind, ids=ids, limit=limit, offset=offset,
@@ -2388,12 +2462,12 @@ def audit_workflow(
 def find_answers(question: str) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
-    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件返す。
-    語の一致で決定論的に引く（同義語をまとめ、ありふれた語と、待ちを言い直しただけの記録は除く）。
-    答えが分かれば聞かずに進める。
+    質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に最大5件と、
+    同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。
 
     Returns:
-        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}]}
+        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?}
     """
     conn = get_connection()
     try:
@@ -2417,6 +2491,7 @@ def add_ask(
     choices: list[str] | None = None,
     notify: bool = True,
     condition_ids: list[int] | None = None,
+    recommended: str | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
@@ -2425,11 +2500,10 @@ def add_ask(
 
     同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
     （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    詳細はdocs/spec/mcp-tools.mdの2.35節。similar_asksで同型の問いに一貫した裁定が続いていれば、
+    similar_asksで同型の問いに一貫した裁定が続いていれば、
     `ask-distill` skillでメタaskの起票を検討する。
 
-    notify=Trueのaskが回答・処理済みになると、Claude CodeではCALMのhookがこのセッションを起こす
-    （Monitor不要）。push未着でも次回のcheck_in/get_asksで拾える（正はpull）。
+    notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
 
     Args:
         question: 問い本文（空不可、500字以内）
@@ -2442,12 +2516,13 @@ def add_ask(
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
         condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
             このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
+        recommended: 推奨（choicesがあればそのどれか）
 
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。notify_pathは
-        未生成のことがある。similar_*は各最大3件、embeddingサーバー未起動時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。タグ解決だけ失敗した場合は"id"も
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
+        各最大3件、embedding不調時は空）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
         含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(
@@ -2460,6 +2535,7 @@ def add_ask(
         session_id=get_caller_session_id(),
         notify=notify,
         condition_ids=condition_ids,
+        recommended=recommended,
     )
 
 
@@ -2503,7 +2579,7 @@ def get_asks(
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
     同じ回答が次のSessionStart/UserPromptSubmitでもう一度表示されることがある。
     """
-    return ask_service.get_asks(
+    result = ask_service.get_asks(
         status=status,
         blocking_activity_id=blocking_activity_id,
         triage_pending_only=triage_pending_only,
@@ -2515,12 +2591,31 @@ def get_asks(
         include_stats=include_stats,
         order=order,
     )
+    if "error" not in result:
+        for ask in result.get("asks", []):
+            _drop_null_ask_fields(ask)
+    return result
+
+
+# get_asksの応答でnullでも残すキー。choicesとoverrode_recommendationは
+# nullであること自体（選択肢の無い問い・比べられない問い）を返り値として約束している
+_ASK_NULL_KEPT_KEYS = frozenset({"choices", "overrode_recommendation"})
+
+
+def _drop_null_ask_fields(ask: dict) -> None:
+    """get_asksの1件から値がnullのキーを落とす（in-place）。
+
+    openのaskでは回答・振り分け・取り下げの列がすべてnullで、1件の半分近くを占める。
+    hookとaskボードはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
+    """
+    for key in [k for k, v in ask.items() if v is None and k not in _ASK_NULL_KEPT_KEYS]:
+        del ask[key]
 
 
 # resolve_askのactionごとに受け付ける引数（ask_id/action以外）。和集合はresolve_askの
 # シグネチャと一致させる（tests/unit/test_resolve_ask_tool.pyが検証する）。
 _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
-    "answer": frozenset({"answer_body"}),
+    "answer": frozenset({"answer_body", "decision_id", "decided_by"}),
     "triage": frozenset(
         {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
     ),
@@ -2545,36 +2640,36 @@ def resolve_ask(
     tags: list[str] | None = None,
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
+    decision_id: int | None = None,
+    decided_by: str | None = None,
 ) -> dict:
     """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
 
     actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
     - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
-      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する
+      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する。decision_idを渡すと記録済みの
+      その決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      ask_blocksは残り、決着後はcheck_inの「最近決着したask」から辿れる。一般化ルールの発効は
+      一般化ルールの発効は
       メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
     - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
-      同一内容の再postは5分間拒否。similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。statusを問わず
-      呼べるが、要求元セッションが2件以上のaskは拒否
+      similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
+      2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
-        ask_id: 対象ask ID
-        action: "answer"|"triage"|"withdraw"|"unsubscribe"
-        answer_body: answerで必須。回答本文（空不可、8000字以内）
-        verdict: triageで必須。"promote"|"dismiss"
-        decision: promoteで必須。生成するdecisionの内容
-        reason: promoteではdecisionの理由（必須）。withdrawでは取り下げ理由（必須。自己裁定なら根拠のask/decision）
-        title: promote時のdecisionの見出し（35字以内）
-        tags: promote時のdecisionのタグ
-        topic_id: promoteで必須。decisionを紐付けるトピックID
+        answer_body: answerで必須（decision_id指定時は任意）。回答本文（8000字以内）
+        decision_id / decided_by: answerで任意。答えた決定と誰が決めたか（human|claude）
+        verdict: triageで必須
+        decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
+            title（35字以内）・tagsは任意。reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
 
     Returns:
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
+            （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
         withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
@@ -2592,6 +2687,14 @@ def resolve_ask(
         )
     session_id = get_caller_session_id()
     if action == "answer":
+        if decision_id is not None:
+            return ask_service.settle_with_decision(
+                ask_id, decision_id, answer_body=answer_body, decided_by=decided_by,
+                session_id=session_id,
+            )
+        if decided_by is not None:
+            # 決定に結ばない回答で誰が選んだかは分からないとして残す（askボードから答えたものだけhuman）
+            return _resolve_ask_error("decided_by is taken only with decision_id")
         if answer_body is None:
             return _resolve_ask_error("answer_body is required for action='answer'")
         return ask_service.answer_ask(ask_id, answer_body, session_id=session_id)
@@ -2769,6 +2872,9 @@ async def http_get_asks(request: Request) -> JSONResponse:
     kind = request.query_params.get("kind")
     if kind is not None:
         kwargs["kind"] = kind
+    origin = request.query_params.get("origin")
+    if origin is not None:
+        kwargs["origin"] = origin
     raw_triage = request.query_params.get("triage_pending_only")
     if raw_triage is not None:
         triage_pending_only = _parse_bool_param(raw_triage)
@@ -2791,7 +2897,9 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     answer_body = await _read_string_field(request, "answer_body")
     if isinstance(answer_body, JSONResponse):
         return answer_body
-    result = ask_service.answer_ask(ask_id, answer_body, session_id="dashboard")
+    result = ask_service.answer_ask(
+        ask_id, answer_body, session_id="dashboard", decided_by="human"
+    )
     return _ask_result_response(result, "http_answer_ask")
 
 
@@ -2930,6 +3038,34 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
     return _board_result_response(result, "http_set_activity_status")
 
 
+@mcp.custom_route("/api/activities/{activity_id}/stop-reason", methods=["POST"])
+async def http_set_stop_reason(request: Request) -> JSONResponse:
+    """手元の見回り（scripts/patrol.py）が、止まっている理由と誰の手かを書き置く。
+
+    書いた主体は見回り（patrol）に固定する。作業者が自分で書くときはMCPのupdate_activityを使う。
+    reasonが空文字なら書かれた理由を消す。activityのupdated_atは変えない。作業者の理由がまだ
+    生きている、またはseen_touch_at（読んだときのlast_touch_at）の後に作業が触られていれば409。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    reason = body.get("reason")
+    holder = body.get("holder")
+    seen = body.get("seen_touch_at")
+    if not isinstance(reason, str) or any(v is not None and not isinstance(v, str) for v in (holder, seen)):
+        return _validation_response("reason must be a string; holder and seen_touch_at strings or null")
+    result = activity_service.set_stop_reason(
+        activity_id, reason, holder or None, source="patrol", seen_touch_at=seen
+    )
+    return _board_result_response(result, "http_set_stop_reason")
+
+
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
 async def http_resolve_goal_condition(request: Request) -> JSONResponse:
     """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
@@ -2981,16 +3117,10 @@ def get_sessions() -> dict:
        「該当しなければ無視」と添えて送る
 
     Returns:
-        {"sessions": [{"name": str, "alias": str,
-                       "alias_source": "derived" | "manual",
-                       "activity_id": int | None, "activity_title": str | None,
-                       "activity_status": str | None, "cwd": str | None,
-                       "cli_session_id": str | None, "cli_pid": int | None,
-                       "is_self": bool, "updated_at": str}, ...],
-         "count": int}
-        cli_session_id と cli_pid は `claude agents --json` の sessionId と pid と
-        同じ値。updated_at 降順。呼び出し元自身の行は is_self: true（peer として
-        再掲しないこと）
+        {sessions: [{name, alias, alias_source（derived|manual）, activity_id, activity_title,
+        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at}], count}。cli_session_idと
+        cli_pidは `claude agents --json` のsessionIdとpidと同じ値。updated_at降順。呼び出し元自身の行は
+        is_self: true（peerとして再掲しないこと）
     """
     caller_session_id = get_caller_session_id()
     sessions = session_registry_service.list_sessions(self_bridge_session_id=caller_session_id)
@@ -3026,16 +3156,24 @@ def get_feedback_entries(
     name: str | None = None,
     query: str | None = None,
     include_deleted: bool = False,
+    detail: Literal["full", "summary"] = "full",
+    timing: str | None = None,
+    strength: str | None = None,
+    tool: str | None = None,
+    needs_attention: bool = False,
 ) -> dict:
     """Choose: 躓きを踏まえて自分に配達しているフィードバックエントリを読みたいとき（get feedback entries）。
 
-    write_feedback_entryでupdate/deleteする前には必ずこれを呼び、返ってきた
-    read_markを渡すこと(印が古いと拒否される)。
+    write_feedback_entryでupdate/deleteする前に呼び、read_markを渡す(古いと拒否)。
+    見渡すだけならdetail="summary"(ノート本文・ref・conditionを省く。docs/spec/mcp-tools.md 2.39)。
 
     Args:
-        name: 完全一致で1件に絞る
-        query: body/refへの部分一致検索
-        include_deleted: Trueで削除済み(deleted_at IS NOT NULL)も含める
+        name: 完全一致
+        query: 空白区切りの語のAND(name/body/ref/condition/ノート本文への部分一致)
+        include_deleted: Trueで削除済みも含める
+        timing, strength: その値に絞る
+        tool: conditionのtoolがこのツール名に当たるもの
+        needs_attention: Trueで未処理の躓き・未配達・押し切り過半のものだけ
 
     Returns:
         {"ok": true, "entries": [{"id", "name", "body", "ref", "strength", "timing",
@@ -3043,7 +3181,16 @@ def get_feedback_entries(
          "created_at", "updated_at", "notes": [{"kind","body","created_at"}, ...],
          "read_mark": int}, ...]}
     """
-    return feedback_service.get_feedback_entries(name=name, query=query, include_deleted=include_deleted)
+    return feedback_service.get_feedback_entries(
+        name=name,
+        query=query,
+        include_deleted=include_deleted,
+        detail=detail,
+        timing=timing,
+        strength=strength,
+        tool=tool,
+        needs_attention=needs_attention,
+    )
 
 
 @mcp.tool()
@@ -3059,29 +3206,24 @@ def write_feedback_entry(
 ) -> dict:
     """Choose: フィードバックエントリを作る・直す・消すとき（write/create/update/delete a feedback entry）。
 
-    create/updateはbody/strength/timing/conditionを全て渡す(部分更新ではなく
-    全置き換え)。update・deleteと、削除済み名前へのcreate(復活)はread_mark
-    必須(get_feedback_entriesで取得した値をそのまま渡す)。名前が未使用の
-    通常のcreateだけread_mark不要。
+    createはbody/strength/timing/conditionを全て渡す(全件ならcondition={})。updateは
+    渡した項目だけ変える(ref=""で消す)。update・delete・削除済み名前へのcreate(復活)は
+    get_feedback_entriesのread_mark必須。
 
     Args:
         name: 英小文字・数字・ハイフンのみ
         action: "create" | "update" | "delete"
-        body: エントリ本文(50字以内の一言。新規作成と本文を変える更新に掛かる。長い説明はrefへ)
-        ref: 参照(任意、500字以内)
+        body: 50字以内の一言(長い説明はrefへ)
+        ref: 参照(500字以内)
         strength: "notify"(知らせる) | "block"(止める、timing='pre_tool'必須)
         timing: "utterance"(発話時) | "tool_fail"(ツール失敗時) | "pre_tool"(実行直前)
-            | "output"(自分の直前の出力文に語があったとき。次のUserPromptSubmitで届く。
-            照合対象は前回以降のassistantのtextブロックだけ。fieldは'text'固定、toolはnull。
-            同じセッションで同じエントリは5ターンに1回まで。notify専用)
+            | "output"(自分の直前の出力文。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
-            (all は0〜3要素、dictまたはJSON文字列)。timingごとのfield予約名は
-            get_feedback_entriesで既存エントリを見て確認すること。pre_tool・tool_failでは
-            "$cwd"(作業ディレクトリ)と"$repo"(先頭のcd先かcwdのorigin。owner/name)も使える
-        read_mark: update/delete/復活のときは対象エントリの最新read_mark必須
+            (allは0〜3要素)。toolはツール名全体への正規表現。fieldの規則は docs/spec/mcp-tools.md 2.39
+        read_mark: 対象エントリの最新read_mark
 
     Returns:
-        成功時: {"ok": true, "entry": {...}}(get_feedback_entriesの1件と同形)
+        成功時: {"ok": true, "entry": {...}(get_feedback_entriesの1件と同形)}。任意でwarnings・similar(2.39)
         失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
             |"CONFLICT"|"DUPLICATE"|"DATABASE_ERROR", "message", "fix"}}
     """
@@ -3101,8 +3243,7 @@ def write_feedback_entry(
 def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) -> dict:
     """Choose: フィードバックエントリに観測・経緯を書き足したいとき（add a note to a feedback entry）。
 
-    read_mark不要でいつでも書ける。削除済みエントリにも足せる(観測記録は
-    削除後も続けられる)。
+    read_mark不要。削除済みエントリにも足せる。
 
     Args:
         name: 対象エントリの名前
@@ -3111,7 +3252,7 @@ def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) ->
 
     Returns:
         成功時: {"ok": true, "note": {"kind","body","created_at"}, "read_mark": int,
-            "hint": str(任意。未処理の躓きが3件以上のときだけ付く)}
+            "hint": str(任意。最後のnoteより後の躓きが1件以上で付く)}
         失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
             |"DATABASE_ERROR", "message", "fix"}}
     """
@@ -3223,7 +3364,14 @@ async def health(_request: Request) -> JSONResponse:
 # セッションエンドポイント（HTTPモード用カスタムルート）
 @mcp.custom_route("/session/register", methods=["POST"])
 async def session_register(request: Request) -> JSONResponse:
-    """セッション登録エンドポイント"""
+    """セッション登録エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
@@ -3276,7 +3424,14 @@ async def session_register(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/session/unregister", methods=["POST"])
 async def session_unregister(request: Request) -> JSONResponse:
-    """セッション解除エンドポイント"""
+    """セッション解除エンドポイント
+
+    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    ページからの送信は、/api/* と同じく_check_originで拒否する。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
     mgr = get_session_manager()
     if mgr is None:
         return JSONResponse(
@@ -3382,6 +3537,27 @@ def _setup_server_logging(db_path: str) -> Path:
     return log_dir
 
 
+# 止めた直後に起動し直したとき、終了処理中の旧サーバーがポートとロックを
+# 手放すのを待つ最大秒数。
+_PREVIOUS_SERVER_EXIT_WAIT_SEC = 10.0
+
+
+def _wait_for_port_free(host: str, port: int, wait_sec: float) -> bool:
+    """ポートにbindできるまで最大wait_sec秒待つ。bindできたらTrue。"""
+    import time
+
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((host, port))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+
 if __name__ == "__main__":
     import argparse
     import signal
@@ -3395,7 +3571,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    from src.db import get_db_path, init_database, verify_sqlite_vec
+    from src.db import (
+        get_db_path,
+        init_database,
+        refresh_planner_stats,
+        verify_sqlite_vec,
+    )
 
     if args.transport == "http":
         # verify_sqlite_vec/init_databaseより前にログをファイルへ永続化する。
@@ -3404,8 +3585,26 @@ if __name__ == "__main__":
         _log_dir = _setup_server_logging(get_db_path())
         logger.info("Server log persisted to %s", _log_dir / "server.log")
 
+        # 既に別のサーバーが動いている（または起動中の）とき、DBに触れる前に
+        # 終了する。後から起動して終了するだけの重複プロセスが、動いている
+        # サーバーの下でmigrationを当てたり、そのサーバーのセッション行を
+        # 起動時の後始末で閉じたりしないため。
+        from src.infra.lock_file import acquire, release
+
+        # ポートの空き確認。止めた直後に起動し直したとき、終了処理中の旧サーバーが
+        # まだポートを持っていることがあるため、少しの間空くのを待つ。
+        if not _wait_for_port_free(HTTP_HOST, HTTP_PORT, _PREVIOUS_SERVER_EXIT_WAIT_SEC):
+            logger.error(f"Port {HTTP_PORT} is already in use")
+            raise SystemExit(1)
+
+        # ロックファイル取得（同じく終了処理中の旧サーバーのロックは消えるのを待つ）
+        if not acquire(HTTP_PORT, wait_sec=_PREVIOUS_SERVER_EXIT_WAIT_SEC):
+            logger.error("Failed to acquire lock file. Another server may be running.")
+            raise SystemExit(1)
+
     verify_sqlite_vec()
     init_database()
+    refresh_planner_stats()
 
     from src.config import removed_settings_in_use
 
@@ -3413,7 +3612,6 @@ if __name__ == "__main__":
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     if args.transport == "http":
-        from src.infra.lock_file import acquire, release
         from src.infra.session_manager import SessionManager, read_liveness_timeout_sec
 
         # 前のサーバープロセスの時代からended_atが空のまま残っているsessions行を
@@ -3431,29 +3629,17 @@ if __name__ == "__main__":
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
-        # ポートの空き確認
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind((HTTP_HOST, HTTP_PORT))
-        except OSError as exc:
-            logger.error(f"Port {HTTP_PORT} is already in use")
-            raise SystemExit(1) from exc
-
-        # ロックファイル取得
-        if not acquire(HTTP_PORT):
-            logger.error("Failed to acquire lock file. Another server may be running.")
-            raise SystemExit(1)
-
         # セッションマネージャー初期化
-        _session_manager = SessionManager(
+        _session_manager = _manager = SessionManager(
             on_session_removed=lambda sid, reason: session_ledger_service.mark_ended(sid, reason),
         )
 
-        def _shutdown_server() -> bool:
+        def _shutdown_server(still_wanted: Callable[[], bool] | None = None) -> bool:
             """ウォッチドッグから呼ばれるシャットダウンハンドラ
 
             処理中のMCPリクエストが無いときだけSIGINTを送る。待ち上限内に
-            捌けなければ送らずFalseを返す。
+            捌けなければ送らずFalseを返す。still_wantedは送る直前に停止の理由が
+            まだあるかを確かめる（shutdown_when_idle参照）。
 
             os.kill(os.getpid(), signal.SIGINT)はWindowsではTerminateProcess
             相当になりfinallyのrelease()が走らない。signal.raise_signalは
@@ -3464,9 +3650,13 @@ if __name__ == "__main__":
                 logger.info("Shutdown triggered by watchdog, sending SIGINT")
                 signal.raise_signal(signal.SIGINT)
 
-            return shutdown_when_idle(_send)
+            return shutdown_when_idle(_send, still_wanted=still_wanted)
 
-        _session_manager.set_shutdown_callback(_shutdown_server)
+        # セッション0件での停止は、処理中のリクエストを待つ間に新しいセッションが
+        # 登録されたら見送る（繋いだばかりのセッションからサーバーを消さないため）。
+        _session_manager.set_shutdown_callback(
+            lambda: _shutdown_server(still_wanted=lambda: _manager.active_count == 0)
+        )
         _session_manager.start_watchdog()
 
         # ファイル陳腐化検知ウォッチドッグ（プラグイン更新後に古いコードで動き続けない

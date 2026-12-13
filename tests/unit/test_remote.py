@@ -166,10 +166,11 @@ def _wrap_verify(mock_verify, provider):
 
 
 class TestRemoteInstructions:
-    """リモートサーバーもローカルと同じMCP指示文を配る（mountでは引き継がれない）"""
+    """リモートサーバーはローカルの指示文に、hookが無いときの頼み方を足したものを配る
+    （mountでは指示文が引き継がれないので、自分で渡す）"""
 
-    def test_remote_server_carries_same_instructions_as_local(self, monkeypatch):
-        from src.main import build_instructions
+    def test_remote_server_carries_remote_instructions_and_local_keeps_rules(self, monkeypatch):
+        from src.main import RULES, build_instructions
         from src.main import mcp as internal_mcp
         from src.remote import create_remote_server
 
@@ -180,8 +181,34 @@ class TestRemoteInstructions:
 
         remote = create_remote_server()
 
-        assert remote.instructions
-        assert remote.instructions == internal_mcp.instructions == build_instructions()
+        assert remote.instructions == build_instructions(remote=True)
+        assert internal_mcp.instructions == build_instructions() == RULES
+        assert remote.instructions != RULES
+
+    def test_remote_instructions_only_add_the_note_at_the_end_of_the_ask_section(self):
+        """リモート版の注記は、頼み方の節の末尾に入る（ほかの節に紛れない）"""
+        from src.main import _REMOTE_ASK_NOTE, build_instructions
+
+        remote = build_instructions(remote=True)
+
+        section = remote.split("## 人に返事や作業を頼むとき", 1)[1].split("\n## ", 1)[0]
+        assert section.rstrip().endswith(_REMOTE_ASK_NOTE)
+
+    @pytest.mark.asyncio
+    async def test_remote_note_names_only_real_tools_and_add_ask_arguments(self):
+        """注記が名指すツール名・引数名は、実際に登録されたツールとadd_askの引数にある"""
+        import inspect
+        import re
+
+        from src.main import _REMOTE_ASK_NOTE, add_ask
+        from src.main import mcp as internal_mcp
+
+        named = set(re.findall(r"`([a-z_]+)`", _REMOTE_ASK_NOTE))
+        tools = {t.name for t in await internal_mcp.list_tools()}
+        params = set(inspect.signature(add_ask).parameters)
+
+        assert "add_ask" in named
+        assert named <= tools | params
 
 
 class TestRemoteHttpRoutes:

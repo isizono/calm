@@ -717,7 +717,7 @@ def cmd_shadow_report(args: argparse.Namespace) -> int:
                 "FROM materials m "
                 "JOIN material_tags mt ON mt.material_id = m.id "
                 "JOIN tags t ON t.id = mt.tag_id "
-                "WHERE t.namespace = '' AND t.name = ?",
+                "WHERE t.namespace = '' AND t.name = ? AND m.retracted_at IS NULL",
                 (GO_PACKAGE_TAG,),
             ).fetchall()
         finally:

@@ -60,15 +60,14 @@ def _split_colon_item(text: str) -> tuple[str, str, bool]:
     """箇条書き項目を `見出し: 内容` の 2 分割にする（却下案の `案: 理由`、隣接確認の
     `軸名: 内容` の両方で共用する）。
 
-    区切りが無ければ前半部分のみとし、後半は空文字にする。
+    区切りは半角 `: ` と全角 `：` のうち先に現れた方で切る（内容側に他方の区切りを
+    含んでよい）。区切りが無ければ前半部分のみとし、後半は空文字にする。
     Returns: (前半, 後半, has_separator)
     """
-    idx = text.find(": ")
-    if idx != -1:
-        return text[:idx].strip(), text[idx + 2:].strip(), True
-    idx = text.find("：")
-    if idx != -1:
-        return text[:idx].strip(), text[idx + 1:].strip(), True
+    found = [(idx, width) for idx, width in ((text.find(": "), 2), (text.find("："), 1)) if idx != -1]
+    if found:
+        idx, width = min(found)
+        return text[:idx].strip(), text[idx + width:].strip(), True
     return text.strip(), "", False
 
 

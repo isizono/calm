@@ -46,13 +46,14 @@ def mock_embedding_http(monkeypatch):
     generate_and_store_embedding / encode_document自体は実処理を素通しし、
     urllib経由のHTTP送信部分(_encode_batch)だけを差し替える
     (tests/unit/test_embedding_service.py の mock_embedding_server と同型)。
-    _encode_batch に渡された texts を captured["texts"] に記録する。
+    最初に _encode_batch に渡された texts（記録本文の埋め込み）を captured["texts"] に記録する。
+    続く呼び出し（新しいタグの名前の埋め込み）では上書きしない。
     """
     captured: dict = {}
 
     def mock_encode_batch(texts, prefix):
-        captured["texts"] = texts
-        captured["prefix"] = prefix
+        captured.setdefault("texts", texts)
+        captured.setdefault("prefix", prefix)
         return [[0.0] * EMBEDDING_DIM for _ in texts]
 
     monkeypatch.setattr(embedding_service, "_encode_batch", mock_encode_batch)

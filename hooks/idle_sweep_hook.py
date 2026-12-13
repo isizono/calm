@@ -8,6 +8,8 @@ AIが自分で回す決まりだが、Remote Controlのように開きっぱな�
 `sync-memory --minimal --silent` を回させる（記録だけして、人に見える文章は出さない。
 人が戻ったときに会話の末尾が掃除の報告だと、選択待ちなどで止まっているセッションが
 終わったように見えるため）。起こした文言とツール呼び出しの表示は画面に残る。
+記録役（scripts/recorder.py）が付いているセッションでは `--recorder` を足し、記録役が
+既に書いたログ・資材を書き直させず、記録役が退避した決定事項の候補を閉じさせる。
 
 - 最後の人の発話より後にsync-memoryを回していれば待たない（掃くものが無い）
 - 同じ人の発話に対しては1回しか起こさない。起こしたセッションがsync-memoryを
@@ -43,6 +45,7 @@ if str(_project_root) not in sys.path:
 
 from hooks.hook_state import HookState
 from hooks.hook_transcript import _extract_user_content_text, is_user_message
+from hooks.recorder_marker import is_recorder_attached
 from hooks.turn_origin import is_nonhuman_turn
 from src.env_compat import env_get
 from src.harness import select_harness
@@ -58,10 +61,14 @@ SKILL_NAME = "sync-memory"
 _SWEEP_COMMAND_RE = re.compile(r"<command-name>/?(?:[\w-]+:)?sync-memory</command-name>")
 # 起こしたときの文言。自分で起こしたターンを人の発話と数えないための目印も兼ねる
 SWEEP_MARKER = "CALM: しばらくやりとりが無いので"
+_SWEEP_FLAGS = "--minimal --silent"
+# 記録役が付いているセッションでは、記録役が書いた分を書き直させず、記録役が閉じられない
+# 決定事項の候補を閉じさせる（sync-memory skillの「記録役が付いているとき」）
+RECORDER_FLAG = "--recorder"
 _SWEEP_TEMPLATE = (
     SWEEP_MARKER
     + "（{minutes}分）、ここまでの会話の取りこぼしを掃いてください。"
-    "sync-memory skillを `--minimal --silent` で回してください。記録はいつも通り行い、"
+    "sync-memory skillを `{flags}` で回してください。記録はいつも通り行い、"
     "完了報告・ふりかえりを含め文章は一切書かずに止まってください。"
     "人が戻ったとき、会話の末尾が掃除の報告だと作業が終わったように見えるためです。"
     "ほかの作業は始めず、ユーザーへの質問もしないでください。"
@@ -258,7 +265,8 @@ def _wait(session_id: str, gen: str, key: str, minutes: int, transcript_path: st
         return 0
     gen_state.clear_idle_sweep_gen()
     state.set_idle_sweep_fired(key)
-    sys.stderr.write(_SWEEP_TEMPLATE.format(minutes=minutes) + "\n")
+    flags = _SWEEP_FLAGS + (" " + RECORDER_FLAG if is_recorder_attached(session_id) else "")
+    sys.stderr.write(_SWEEP_TEMPLATE.format(minutes=minutes, flags=flags) + "\n")
     return 2
 
 

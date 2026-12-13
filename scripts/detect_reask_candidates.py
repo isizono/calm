@@ -3,7 +3,8 @@
 
 DB非依存。sqlite・embeddingサーバー等の外部リソースには一切触らない。行ストリーム
 （`for line in f`）で読み進めるため、巨大なtranscriptでも定数メモリで完走する。
-不正な行（JSONパース不能）はスキップして処理を続行する。
+不正な行（JSONパース不能、またはJSONオブジェクトでない行）はスキップして処理を続行する。
+Claude Code の transcript と Codex の rollout の両方を読める（行の形でハーネスを見分ける）。
 
 使い方:
     uv run python scripts/detect_reask_candidates.py --transcript <path>
@@ -28,7 +29,8 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from hooks.hook_transcript import is_user_message  # noqa: E402
-from src.harness import ClaudeCodeHarness  # noqa: E402
+from src.harness import ClaudeCodeHarness, CodexHarness  # noqa: E402
+from src.harness.interface import TranscriptEntry  # noqa: E402
 
 DEFAULT_MAX_CANDIDATES = 50
 CONTEXT_SNIPPET_MAX_CHARS = 200
@@ -100,8 +102,19 @@ def _extract_option_labels(options: object) -> list[str] | None:
     return labels or None
 
 
+def _to_entry(raw: dict) -> TranscriptEntry:
+    """transcript 1行を中間表現へ正規化する。
+
+    Codex の rollout 行は `payload` を持ち、Claude Code の行は持たない。
+    行の形でハーネスを選ぶので、どちらの transcript もそのまま渡せる。
+    """
+    if "payload" in raw:
+        return CodexHarness.to_entry(raw)
+    return ClaudeCodeHarness.to_entry(raw)
+
+
 def _extract_ask_candidates(
-    entry: dict, turn: int, exclusion_rules: dict[str, list[re.Pattern]]
+    entry: TranscriptEntry, turn: int, exclusion_rules: dict[str, list[re.Pattern]]
 ) -> list[dict]:
     """assistantエントリからAskUserQuestion呼び出しの候補を抽出する。
 
@@ -109,10 +122,7 @@ def _extract_ask_candidates(
     質問が含まれることがある（実データ確認済み）。配列内の各質問を個別の候補として
     展開する。1エントリに複数のtool_useブロックが含まれる場合も全て走査する。
     """
-    message = entry.get("message", {})
-    content = message.get("content", [])
-    if not isinstance(content, list):
-        return []
+    content = entry.content
 
     results: list[dict] = []
     preceding_text_parts: list[str] = []
@@ -155,23 +165,14 @@ def _extract_ask_candidates(
     return results
 
 
-def _extract_user_text(entry: dict) -> str:
+def _extract_user_text(entry: TranscriptEntry) -> str:
     """is_user_message判定済みのuserエントリからtextブロックのみを連結して取り出す。"""
-    content = entry.get("message", {}).get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = [
-            block.get("text", "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        return " ".join(p for p in parts if p)
-    return ""
+    parts = [block.get("text", "") for block in entry.content if block.get("type") == "text"]
+    return " ".join(p for p in parts if p)
 
 
 def _extract_correction_candidate(
-    entry: dict, turn: int, correction_patterns: list[re.Pattern]
+    entry: TranscriptEntry, turn: int, correction_patterns: list[re.Pattern]
 ) -> dict | None:
     text = _extract_user_text(entry)
     if not text.strip():
@@ -195,9 +196,11 @@ def extract_candidates(
 ) -> list[dict]:
     """transcript JSONLを行ストリームで読み、候補一覧を返す。
 
-    turnはエントリの通し番号（0始まり、パース成功した行のみカウント）。
+    turnはエントリの通し番号（0始まり、JSONオブジェクトとして読めた行のみカウント）。
     同一(kind, 正規化text)の重複候補は先に見つかった方を残して1件に畳む。
-    max_candidates件に達した時点でファイル読み取りを打ち切る（定数メモリの担保）。
+    max_candidatesは除外辞書に当たらない候補の上限で、除外候補（excluded_reason付き）は
+    数えない。除外候補も別にmax_candidates件までしか保持しない。除外辞書に当たらない
+    候補がmax_candidates件に達した時点でファイル読み取りを打ち切る（定数メモリの担保）。
     """
     correction_patterns = correction_patterns if correction_patterns is not None else DEFAULT_CORRECTION_PATTERNS
     exclusion_rules = exclusion_rules if exclusion_rules is not None else DEFAULT_EXCLUSION_RULES
@@ -205,19 +208,27 @@ def extract_candidates(
     candidates: list[dict] = []
     seen: set[tuple[str, str]] = set()
     turn = 0
+    eligible_count = 0
+    excluded_count = 0
 
     def _try_add(candidate: dict) -> None:
-        if len(candidates) >= max_candidates:
+        nonlocal eligible_count, excluded_count
+        is_excluded = "excluded_reason" in candidate
+        if (excluded_count if is_excluded else eligible_count) >= max_candidates:
             return
         key = (candidate["kind"], _normalize_text(candidate["text"]))
         if key in seen:
             return
         seen.add(key)
         candidates.append(candidate)
+        if is_excluded:
+            excluded_count += 1
+        else:
+            eligible_count += 1
 
     with open(transcript_path, encoding="utf-8") as f:
         for line in f:
-            if len(candidates) >= max_candidates:
+            if eligible_count >= max_candidates:
                 break
             line = line.strip()
             if not line:
@@ -226,13 +237,15 @@ def extract_candidates(
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(entry, dict):
+                continue
 
-            entry_type = entry.get("type")
-            if entry_type == "assistant":
-                for candidate in _extract_ask_candidates(entry, turn, exclusion_rules):
+            normalized = _to_entry(entry)
+            if normalized.kind == "assistant":
+                for candidate in _extract_ask_candidates(normalized, turn, exclusion_rules):
                     _try_add(candidate)
-            elif is_user_message(ClaudeCodeHarness.to_entry(entry)):
-                correction = _extract_correction_candidate(entry, turn, correction_patterns)
+            elif is_user_message(normalized):
+                correction = _extract_correction_candidate(normalized, turn, correction_patterns)
                 if correction is not None:
                     _try_add(correction)
 
@@ -279,7 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="訂正発話辞書・除外辞書を上書きするJSONファイルパス。省略時は組み込み既定",
     )
-    parser.add_argument("--max", type=int, default=DEFAULT_MAX_CANDIDATES, help="抽出上限件数（既定50）")
+    parser.add_argument(
+        "--max", type=int, default=DEFAULT_MAX_CANDIDATES, help="抽出上限件数。除外候補は数えない（既定50）"
+    )
     args = parser.parse_args(argv)
 
     if args.dict_path:

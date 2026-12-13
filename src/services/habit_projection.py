@@ -170,6 +170,10 @@ class FileState:
 
 _ABSENT = FileState(status="absent")
 
+# export()の「DBから本文を組み立てる→書く」を直列化する。FastMCPのワーカースレッドから
+# 並行に呼ばれたとき、先に組み立てた古い本文が後から書かれて新しい本文を上書きするのを防ぐ。
+_EXPORT_LOCK = threading.Lock()
+
 
 def read_file_state(path) -> FileState:
     """投影ファイルの現在状態を読む。
@@ -181,7 +185,8 @@ def read_file_state(path) -> FileState:
     """
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # 不正なUTF-8（他ツールの途中書き込み等）もOSErrorと同じく読み取り不能として扱う
         return _ABSENT
 
     if not text.startswith(_METADATA_PREFIX):
@@ -219,12 +224,12 @@ def _write(body: str, *, force: bool) -> dict:
     """
     path = Path(config.HABITS_RULES_PATH)
 
-    if not force:
-        current = read_file_state(path)
-        if current.status == "ok" and current.body_hash == compute_hash(body):
-            return {"status": "skipped"}
-
     try:
+        if not force:
+            current = read_file_state(path)
+            if current.status == "ok" and current.body_hash == compute_hash(body):
+                return {"status": "skipped"}
+
         path.parent.mkdir(parents=True, exist_ok=True)
         now = datetime.now().astimezone()
         file_content = render_file(body, now)
@@ -274,19 +279,20 @@ def export(*, force: bool = False) -> dict:
     if not config.HABITS_RULES_EXPORT_ENABLED:
         return _write(_DISABLED_PLACEHOLDER_BODY, force=force)
 
-    try:
-        conn = get_connection()
-    except Exception as e:
-        return {"status": "failed", "message": str(e)}
+    with _EXPORT_LOCK:
+        try:
+            conn = get_connection()
+        except Exception as e:
+            return {"status": "failed", "message": str(e)}
 
-    try:
-        body = render_body(conn)
-    except Exception as e:
-        return {"status": "failed", "message": str(e)}
-    finally:
-        conn.close()
+        try:
+            body = render_body(conn)
+        except Exception as e:
+            return {"status": "failed", "message": str(e)}
+        finally:
+            conn.close()
 
-    return _write(body, force=force)
+        return _write(body, force=force)
 
 
 def export_and_annotate(result: dict) -> dict:
@@ -320,7 +326,9 @@ def verify_and_heal(conn) -> dict:
 
     kill switchが立っているときはexportを呼ばず、フォールバック注入も行わない
     （"disabled"を返す。完全停止スイッチの意味論を守る）。この場合DBに触れない
-    ため、always_contents/manifestはNone（未取得）で返す。呼び出し元
+    ため、always_contents/manifestはNone（未取得）で返す。ただし投影ファイルが
+    既に在るときは、停止前の古い本文が以後も注入され続けないようプレースホルダで
+    上書きする（既にプレースホルダならハッシュ一致で書かない。不在なら作らない）。呼び出し元
     （hook側のフォールバック注入）は、必要ならそこで自前にクエリすること。
 
     Returns:
@@ -333,6 +341,8 @@ def verify_and_heal(conn) -> dict:
         # 再実行せず再利用するためのもの（disabled以外は常にリストで返る）。
     """
     if not config.HABITS_RULES_EXPORT_ENABLED:
+        if Path(config.HABITS_RULES_PATH).exists():
+            _write(_DISABLED_PLACEHOLDER_BODY, force=False)
         return {"status": "disabled", "body": "", "always_contents": None, "manifest": None}
 
     always_contents, manifest = _fetch_habit_layers(conn)

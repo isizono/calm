@@ -17,6 +17,7 @@ from src.services.goal_service import judge_goal, set_goal, update_goal
 from src.services.material_service import add_material, get_material
 from src.services.retract_service import retract
 from src.services.signal_service import record_signal, update_signal
+from src.services.topic_service import add_topic
 
 # autouseのfixtureが差し替える前の、サービス側の定義。
 _DEFINED_LOG_PATH = wa.PREBLOCK_LOG_PATH
@@ -267,7 +268,7 @@ class TestHumanWaitAge:
         ask_old = _ask("## 概要\n- 古い質問", activity, created=_ago(days=9))
         ask_new = _ask("新しい質問", activity, created=_ago(days=2))
         _, (cond,) = _goal(_activity("g"), "wait-goal", ("人が確かめる", "human"))
-        _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=5), cond))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?", (_ago(days=5), _ago(days=5), cond))
 
         finding = _only(_audit("human_wait_age"))
 
@@ -302,12 +303,33 @@ class TestHumanWaitAge:
 
     def test_fix_hint_points_to_goal_when_the_oldest_is_a_condition(self, temp_db):
         goal_id, (cond,) = _goal(_activity("g"), "old-goal", ("人の条件", "human"))
-        _execute("UPDATE goal_conditions SET updated_at = ? WHERE id = ?", (_ago(days=20), cond))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?", (_ago(days=20), _ago(days=20), cond))
 
         finding = _only(_audit("human_wait_age"))
 
         assert finding["severity"] == "medium"
         assert finding["fix_hint"] == {"tool": "get_goal", "args": {"goal_id": goal_id}}
+
+    def test_binding_an_ask_does_not_reset_the_wait_age(self, temp_db):
+        """待ちが続いたまま条件にaskを結んでも（updated_atは動く）、待ち日数は待ち始めから数える。"""
+        activity = _activity()
+        _, (cond,) = _goal(activity, "bound-goal", ("人が確かめる", "human"))
+        _execute("UPDATE goal_conditions SET created_at = ?, updated_at = ? WHERE id = ?",
+                 (_ago(days=40), _ago(days=40), cond))
+
+        add_ask(question="確かめてもらえましたか", blocks=[activity], tags=["domain:test"], condition_ids=[cond])
+
+        finding = _only(_audit("human_wait_age"))
+        assert [(e["id_raw"], e["age_days"]) for e in finding["examples"]] == [(cond, 40)]
+
+    def test_reopened_condition_counts_from_when_it_was_last_satisfied(self, temp_db):
+        """満たしてから開き直した条件は、作った時刻ではなく最後に満たした時刻から数える。"""
+        _, (cond,) = _goal(_activity("g"), "reopened-goal", ("人の条件", "human"))
+        _execute("UPDATE goal_conditions SET created_at = ?, last_satisfied_at = ?, updated_at = ? WHERE id = ?",
+                 (_ago(days=40), _ago(days=3), _ago(days=1), cond))
+
+        finding = _only(_audit("human_wait_age"))
+        assert [(e["id_raw"], e["age_days"]) for e in finding["examples"]] == [(cond, 3)]
 
 
 class TestAutoAskNoise:
@@ -339,6 +361,24 @@ class TestAutoAskNoise:
 
         assert finding["count"] == 1
         assert finding["severity"] != "high"
+
+    def test_inline_judgment_is_counted_in_neither_share_nor_total(self, temp_db):
+        """その場で決めた判断（origin=inline）は決定のタグを写すので、自動askのタグが付いても数えない。"""
+        from src.services import decision_service
+        activity = _activity()
+        _ask("自動", activity, tags=["domain:test", "stop-escalation"])
+        _ask("手動", activity)
+        topic = add_topic(title="t", description="d", tags=["domain:test", "stop-escalation"])["topic_id"]
+        created = decision_service.add_decisions([{
+            "topic_id": topic, "decision": "Aにする", "reason": "r", "title": "Aにする",
+            "ask": {"decided_by": "human", "question": "その場の問い"},
+        }])
+        assert created["errors"] == []
+
+        finding = _only(_audit("auto_ask_noise"))
+
+        assert finding["count"] == 1
+        assert finding["why"].startswith("期間内のask 2件のうち1件（50%）")
 
     def test_no_auto_ask_in_window_yields_no_finding(self, temp_db):
         _ask("期間外", _activity(), tags=["domain:test", "stop-escalation"], created=_ago(days=8))

@@ -411,6 +411,38 @@ class TestComputeDestabilizationInfoBatch:
         assert target["decision_id"] not in result
 
 
+    def test_retracted_source_no_longer_destabilizes(self, topic_id):
+        """揺らぎ元を取り下げると、その辺は未解消として数えない（取り下げを戻せばまた数える）"""
+        target = add_decision(decision="影響先", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った軸変更", reason="r", topic_id=topic_id)["decision_id"]
+        kept = add_decision(decision="生きた軸変更", reason="r", topic_id=topic_id)["decision_id"]
+        _link_destabilizes(wrong, target)
+        _link_destabilizes(kept, target)
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            info = compute_destabilization_info_batch(conn, [target])[target]
+        finally:
+            conn.close()
+        assert info["destabilized_by"] == [kept]
+        assert info["unresolved_count"] == 1
+
+        retract("decision", [kept])
+        conn = get_connection()
+        try:
+            assert compute_destabilization_info_batch(conn, [target]) == {}
+        finally:
+            conn.close()
+
+        retract("decision", [wrong], undo=True)
+        conn = get_connection()
+        try:
+            assert compute_destabilization_info_batch(conn, [target])[target]["destabilized_by"] == [wrong]
+        finally:
+            conn.close()
+
+
 class TestSupersedeKindFilterIgnoresDestabilizes:
     """TODO1回帰: destabilizesエッジが is_superseded / supersede_chain / chain_heads に混入しないこと"""
 

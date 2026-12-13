@@ -4,7 +4,7 @@
 """
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 from src.db import get_connection
 from src.services.readable_id import strip_entity_id_inplace
@@ -33,7 +33,8 @@ def get_timeline(
         topic_id: トピックID（activity_idと排他）
         activity_id: アクティビティID（topic_idと排他）
         entity_types: 取得するエンティティ型のリスト（"decision","log","material"のサブセット、未指定で全型）
-        before: ページネーション用カーソル（ISO 8601形式のcreated_at、descでの前方ページネーション用）
+        before: ページネーション用カーソル（ISO 8601形式のcreated_at、descでの前方ページネーション用）。
+            区切りは空白でも'T'でもよく、タイムゾーン付きはUTCに直して比べる（無しはUTCとみなす）
         limit: 取得件数上限（デフォルト50、最大100）
         order: ソート方向（"desc"または"asc"、デフォルト"desc"）
 
@@ -84,7 +85,7 @@ def get_timeline(
     # before バリデーション
     if before is not None:
         try:
-            datetime.fromisoformat(before)
+            before_dt = datetime.fromisoformat(before)
         except (ValueError, TypeError):
             return {
                 "error": {
@@ -92,6 +93,13 @@ def get_timeline(
                     "message": f"Invalid before value: '{before}'. Must be ISO 8601 format (e.g. '2025-01-01 00:00:00')",
                 }
             }
+
+        # created_at は UTC の 'YYYY-MM-DD HH:MM:SS' で、比べるのは文字列。'T' 区切りや
+        # タイムゾーン付きのまま比べると時刻の順にならないので、同じ形に直しておく
+        # （秒未満があれば残す。'... HH:MM:SS' はそれより前として比べられる）
+        if before_dt.tzinfo is not None:
+            before_dt = before_dt.astimezone(UTC).replace(tzinfo=None)
+        before = before_dt.isoformat(sep=" ")
 
     # order バリデーション
     if order not in ("asc", "desc"):

@@ -37,6 +37,15 @@ class TestAnswerAskUsesStableSessionIdentity:
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"
 
+    def test_tool_answer_leaves_chooser_unknown(self, monkeypatch):
+        """ツールで答えたaskは、Claudeが人の答えを書き写したのか自分で選んだのか分からない。"""
+        stub = MagicMock(return_value={"id": 1, "status": "answered"})
+        monkeypatch.setattr(main_module.ask_service, "answer_ask", stub)
+
+        main_module.resolve_ask(1, "answer", answer_body="answer body")
+
+        assert stub.call_args.kwargs.get("decided_by") is None
+
 
 class TestTriageAskUsesStableSessionIdentity:
     def test_passes_resolved_identity_as_session_id(self, monkeypatch):

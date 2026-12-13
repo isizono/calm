@@ -37,6 +37,7 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from hooks import ask_wake
+from hooks.hook_db_path import resolve_db_path
 from hooks.hook_state import HookState
 from hooks.hook_transcript import (
     _extract_short_name,
@@ -44,11 +45,8 @@ from hooks.hook_transcript import (
     _parse_ask_id_from_result,
 )
 from hooks.remote_mode import is_remote_connection
-from src.env_compat import env_get
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
-
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 POLL_INTERVAL_SECONDS = 15
 
@@ -82,7 +80,7 @@ _OTHER_RESOLVED_TEMPLATE = (
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _extract_ask_id(tool_response) -> int | None:

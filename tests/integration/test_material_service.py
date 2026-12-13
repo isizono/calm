@@ -200,8 +200,8 @@ class TestGetMaterial:
         # activity_idが含まれないこと
         assert "activity_id" not in result
 
-    def test_get_material_has_hint(self, temp_db):
-        """get_materialのレスポンスにhintフィールドが含まれる"""
+    def test_get_material_has_no_writing_hint(self, temp_db):
+        """get_materialの読み出しには書き方の案内（hint）を付けない"""
         created = add_material(
             title="Hint Test",
             content="Content for hint test",
@@ -212,8 +212,8 @@ class TestGetMaterial:
         result = get_material(created["material_id"])
 
         assert "error" not in result
-        assert "hint" in result
-        assert "snippet" in result["hint"]
+        assert "hint" not in result
+        assert result["content"] == "Content for hint test"
 
     def test_get_material_not_found(self, temp_db):
         """存在しないmaterial_idでNOT_FOUNDエラーになる"""

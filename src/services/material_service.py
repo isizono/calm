@@ -46,7 +46,6 @@ def _material_to_response(material: dict, tags: list[str]) -> dict:
         "source": material["source"],
         "tags": tags,
         "created_at": material["created_at"],
-        "hint": "contentの先頭1-2文は内容の説明・要約にしてください（check-in時にsnippetとして表示されます）",
     }
     if material.get("retracted_at"):
         result["retracted_at"] = material["retracted_at"]
@@ -271,25 +270,29 @@ def add_material(
         conn.close()
 
 
-def get_materials_by_relation_with_conn(conn, activity_id: int) -> list[dict]:
+def get_materials_by_relation_with_conn(conn, activity_id: int, limit: int | None = None) -> list[dict]:
     """
     アクティビティにリレーションで紐づく資材一覧をカタログ形式で取得する（conn共有版）
 
     Args:
         conn: SQLiteコネクション
         activity_id: アクティビティのID
+        limit: 返す件数の上限（新しい順に数える）。Noneなら全件
 
     Returns:
-        資材カタログのリスト [{"id": int, "title": str, "snippet": str, "tags": list[str], "created_at": str}, ...]
+        資材カタログのリスト（新しい順）
+        [{"id": int, "title": str, "snippet": str, "tags": list[str], "created_at": str}, ...]
     """
+    # 本文は先頭のsnippet分だけ読む（資材の本文は長いことがあり、全件の全文を読まない）
     rows = conn.execute(
-        """SELECT m.id, m.title, m.content, m.source, m.created_at
+        """SELECT m.id, m.title, substr(m.content, 1, ?) AS head, m.source, m.created_at
            FROM materials m
            JOIN relations r ON r.source_type = 'activity' AND r.source_id = ?
                            AND r.target_type = 'material' AND r.target_id = m.id
            WHERE m.retracted_at IS NULL
-           ORDER BY m.created_at ASC""",
-        (activity_id,),
+           ORDER BY m.created_at DESC, m.id DESC
+           LIMIT ?""",
+        (SNIPPET_MAX_LEN, activity_id, -1 if limit is None else limit),
     ).fetchall()
     material_ids = [row["id"] for row in rows]
     tags_map = get_entity_tags_batch(conn, "material_tags", "material_id", material_ids) if material_ids else {}
@@ -298,7 +301,7 @@ def get_materials_by_relation_with_conn(conn, activity_id: int) -> list[dict]:
         item = {
             "id": row["id"],
             "title": row["title"],
-            "snippet": (row["content"] or "")[:SNIPPET_MAX_LEN],
+            "snippet": row["head"] or "",
             "source": row["source"],
             "tags": tags_map.get(row["id"], []),
             "created_at": row["created_at"],

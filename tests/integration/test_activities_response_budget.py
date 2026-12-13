@@ -6,6 +6,7 @@ check_inのtests/integration/test_checkin_response_budget.pyと同じ構造
 from src.config import ACTIVITIES_BUDGET_CHARS
 from src.main import get_activities as tool_get_activities
 from src.services.activity_service import ACTIVITY_DESC_MAX_LEN, add_activity
+from src.services.response_budget import measure_chars
 from src.services.tag_service import update_tag
 
 DEFAULT_TAGS = ["domain:test"]
@@ -44,6 +45,32 @@ class TestActivitiesBudget:
         assert len(cut["next"]) == 1
         assert cut["next"][0]["hint"]
         assert result["total_count"] == 60
+
+    def test_cut_stops_at_the_budget_without_a_hard_max_pass(self, temp_db):
+        """予算内に切った後、truncatedキー自体の字数でハード上限超えと判定されて
+        さらに削られることがない。残したactivitiesに1件足すと予算を超える所まで残し、
+        cutsにhard_maxは付かない。"""
+        _make_pending_activities(60)
+
+        result = tool_get_activities(status="pending", limit=60)
+
+        cut = next(c for c in result["truncated"]["cuts"] if c["section"] == "activities")
+        assert "hard_max" not in cut
+        assert "hard_max" not in result["truncated"]
+        kept = len(result["activities"])
+        assert kept == cut["kept"]
+        one_more = {
+            "activities": result["activities"] + [self._uncut_item(kept)],
+            "total_count": result["total_count"],
+        }
+        assert measure_chars(one_more) > ACTIVITIES_BUDGET_CHARS
+
+    def _uncut_item(self, index: int) -> dict:
+        """予算を当てる前のget_activitiesの並びで、index番目の要素を返す。"""
+        from src.services import activity_service
+
+        raw = activity_service.get_activities(None, "pending", 60, None, None)
+        return raw["activities"][index]
 
     def test_small_result_not_truncated(self, temp_db):
         """予算未満なら従来どおりtruncatedキーは付かず、全件そのまま返る。"""

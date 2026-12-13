@@ -17,6 +17,9 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
       - activity_idから1段の関連にあるtopic
       - それらのtopicに関連する、素タグ `board`（namespace=''）の付いたtopic
 
+    `board` を別のタグのエイリアスにした場合は、付け替わった先（canonical）のタグを
+    boardとして扱う（エイリアス化でtopic_tagsがcanonical側へ移るため）。
+
     2段目をboardタグで絞るのは、topic同士の関連をタグ無しでたどると、関係の薄い
     topicの記録まで毎回のスコープに混ざるため。
 
@@ -36,7 +39,8 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
         FROM relations_view rv
         JOIN direct d ON rv.source_type = 'topic' AND rv.source_id = d.topic_id
         JOIN topic_tags tt ON tt.topic_id = rv.target_id
-        JOIN tags t ON t.id = tt.tag_id AND t.namespace = '' AND t.name = 'board'
+            AND tt.tag_id = (SELECT COALESCE(b.canonical_id, b.id) FROM tags b
+                             WHERE b.namespace = '' AND b.name = 'board')
         WHERE rv.target_type = 'topic'
         """,
         (activity_id,),
@@ -101,6 +105,18 @@ def get_baseline(conn: sqlite3.Connection) -> dict:
     }
 
 
+def _topic_titles(conn: sqlite3.Connection, topic_ids: list[int]) -> dict[int, str]:
+    """topic_id → タイトルの辞書を返す（存在しないidは含まない）。"""
+    if not topic_ids:
+        return {}
+    placeholders = ",".join("?" * len(topic_ids))
+    rows = conn.execute(
+        f"SELECT id, title FROM discussion_topics WHERE id IN ({placeholders})",
+        topic_ids,
+    ).fetchall()
+    return {row["id"]: row["title"] or "" for row in rows}
+
+
 def compute_delta(
     conn: sqlite3.Connection,
     topic_ids: list[int],
@@ -122,8 +138,13 @@ def compute_delta(
         wm: watermark辞書。少なくとも decision_id/log_id/material_id を持つ
 
     Returns:
-        {"new_decisions": [{"id": int, "title": str}, ...],
-         "new_logs": [...], "new_materials": [...]}（空配列可）
+        {"new_decisions": [{"id": int, "title": str, "topic_id": int, "topic_title": str}, ...],
+         "new_logs": [...（decisionと同形）],
+         "new_materials": [{"id": int, "title": str}, ...]}（空配列可）
+        decision/logのtopic_id・topic_titleは、その記録が属するscope内のtopic。
+        スコープには複数のtopic（boardタグ付きtopicを含む）が入るため、通知を
+        受けた側がどの話題の記録かを見分けられるよう添える。万一scope内の複数topicに
+        属していても、1件の記録は1行にまとめる（id最小のtopicを代表として出す）。
     """
     new_decisions: list[dict] = []
     new_logs: list[dict] = []
@@ -134,35 +155,54 @@ def compute_delta(
 
         rows = conn.execute(
             f"""
-            SELECT DISTINCT d.id, d.title, d.decision
+            SELECT d.id, d.title, d.decision,
+                   MIN(r.target_id) AS topic_id
             FROM decisions d
             JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id
                             AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
                             AND r.target_id IN ({placeholders})
             WHERE d.retracted_at IS NULL AND d.id > ?
+            GROUP BY d.id
             ORDER BY d.id
             """,
             (*topic_ids, wm.get("decision_id", 0)),
         ).fetchall()
-        new_decisions = [
-            {"id": row["id"], "title": row["title"] or row["decision"]} for row in rows
-        ]
+        decision_rows = rows
 
-        rows = conn.execute(
+        log_rows = conn.execute(
             f"""
-            SELECT DISTINCT l.id, l.title, l.content
+            SELECT l.id, l.title, l.content,
+                   MIN(r.target_id) AS topic_id
             FROM discussion_logs l
             JOIN relations r ON r.source_type = 'log' AND r.source_id = l.id
                             AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
                             AND r.target_id IN ({placeholders})
             WHERE l.retracted_at IS NULL AND l.id > ?
+            GROUP BY l.id
             ORDER BY l.id
             """,
             (*topic_ids, wm.get("log_id", 0)),
         ).fetchall()
+        topic_titles = _topic_titles(
+            conn, sorted({row["topic_id"] for row in (*decision_rows, *log_rows)})
+        )
+        new_decisions = [
+            {
+                "id": row["id"],
+                "title": row["title"] or row["decision"],
+                "topic_id": row["topic_id"],
+                "topic_title": topic_titles.get(row["topic_id"], ""),
+            }
+            for row in decision_rows
+        ]
         new_logs = [
-            {"id": row["id"], "title": row["title"] or (row["content"] or "")[:LOG_TITLE_SNIPPET_LEN]}
-            for row in rows
+            {
+                "id": row["id"],
+                "title": row["title"] or (row["content"] or "")[:LOG_TITLE_SNIPPET_LEN],
+                "topic_id": row["topic_id"],
+                "topic_title": topic_titles.get(row["topic_id"], ""),
+            }
+            for row in log_rows
         ]
 
     scope_sql, scope_params = material_scope_clause(topic_ids, activity_id)

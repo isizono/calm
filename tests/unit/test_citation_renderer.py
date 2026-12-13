@@ -101,6 +101,18 @@ class TestFlavorExpand:
         assert "`{{cite:M#1}}`" in out
         assert "Design v3 (M#1)" in out
 
+    def test_tilde_line_inside_backtick_fence_does_not_close_it(self, conn):
+        """``` で開いたブロックの中の ~~~ 行ではブロックが閉じず、中のテンプレは展開しない"""
+        text = "```\n~~~\n{{cite:M#1}}\n```\nafter {{cite:M#1}}"
+        out = expand(text, "internal", conn)
+        assert out == "```\n~~~\n{{cite:M#1}}\n```\nafter Design v3 (M#1)"
+
+    def test_untitled_decision_title_expands_nested_citation(self, conn):
+        """題の無い decision を引くと、題の代わりの本文中の引用は引かれた側の題に置き換わる"""
+        conn.execute("INSERT INTO decisions VALUES (12, '{{cite:M#1}} に従う', 'r', NULL, NULL)")
+        assert expand("{{cite:D#12}}", "readable", conn) == "Design v3 に従う"
+        assert expand("{{cite:D#12}}", "internal", conn) == "Design v3 に従う (D#12)"
+
     def test_none_input_returns_empty_string(self, conn):
         assert expand(None, "internal", conn) == ""
         assert expand(None, "readable", conn) == ""
@@ -122,6 +134,16 @@ class TestSnippetBoundary:
 
     def test_no_templates_unchanged(self):
         s = "just plain text"
+        assert adjust_snippet_boundary(s) == s
+
+    def test_head_with_partial_cite_prefix_trimmed(self):
+        """先頭がテンプレの後半（`cite:D#10}}` など）なら、その閉じまでを捨てる"""
+        assert adjust_snippet_boundary("cite:D#10}} after") == " after"
+        assert adjust_snippet_boundary("0}} after") == " after"
+
+    def test_unrelated_closing_braces_at_head_kept(self):
+        """citation と関係ない `}}`（テンプレ言語など）が先に来ても、先頭を捨てない"""
+        s = "config uses {{ .Values.name }} and see {{cite:M#1}}"
         assert adjust_snippet_boundary(s) == s
 
 

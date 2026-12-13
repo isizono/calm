@@ -146,13 +146,19 @@ def extract_events(
                             "name": short_name,
                             "turn": current_turn,
                         }
-                        if short_name == "check_in":
-                            aid = block.get("input", {}).get("activity_id")
-                            if aid is not None:
-                                try:
-                                    event["activity_id"] = int(aid)
-                                except (ValueError, TypeError):
-                                    pass
+                        if short_name in _CHECKIN_TOOLS:
+                            # check_inは入力から、add_activityは対応するtool_resultから
+                            # （_drop_failed_checkin_eventsで）activity_idを載せる
+                            if short_name == "check_in":
+                                aid = block.get("input", {}).get("activity_id")
+                                if aid is not None:
+                                    try:
+                                        event["activity_id"] = int(aid)
+                                    except (ValueError, TypeError):
+                                        pass
+                            elif not _add_activity_checks_in(block):
+                                # check_in=Falseで作っただけ（子を積む等）。check-in先は変わらない
+                                event["no_check_in"] = True
                             ts = entry.raw.get("timestamp") if isinstance(entry.raw, dict) else None
                             if isinstance(ts, str) and ts:
                                 event["ts"] = ts
@@ -197,7 +203,8 @@ def _drop_failed_checkin_events(
     entry: TranscriptEntry, events: list[dict], checkin_events_by_use_id: dict[str, dict]
 ) -> None:
     """entry内のtool_resultのうち、check-in系の呼び出しが失敗したものの
-    イベントをeventsから取り除く。
+    イベントをeventsから取り除く。成功したadd_activityのイベントには、
+    結果から読めたactivity_idを載せる。
 
     tool_resultはClaude Codeではuserエントリ、Codexではtool_useと同じ
     assistantエントリに載るため、エントリの種別を問わず見る。
@@ -216,6 +223,17 @@ def _drop_failed_checkin_events(
                 if existing is event:
                     del events[idx]
                     break
+            continue
+        if event.get("name") == "add_activity" and not event.get("no_check_in"):
+            aid = _parse_activity_id_from_result(block.get("content", ""))
+            if aid is not None:
+                event["activity_id"] = aid
+
+
+def _add_activity_checks_in(block: dict) -> bool:
+    """add_activityのtool_useが作成と同時にcheck_inするか（check_inの既定はTrue）。"""
+    tool_input = block.get("input")
+    return not (isinstance(tool_input, dict) and tool_input.get("check_in") is False)
 
 
 def _is_failed_checkin_result(block: dict) -> bool:
@@ -360,7 +378,7 @@ def extract_last_activity_id(entries: list[TranscriptEntry]) -> int | None:
                         if use_id:
                             checkin_use_ids[use_id] = (aid_int, last_activity_id)
                         last_activity_id = aid_int
-                elif short == "add_activity":
+                elif short == "add_activity" and _add_activity_checks_in(block):
                     use_id = block.get("id")
                     if use_id:
                         add_activity_use_ids.add(use_id)
