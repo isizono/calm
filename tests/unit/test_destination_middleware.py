@@ -802,7 +802,7 @@ class TestBoardInjection:
     async def test_board_topic_related_to_parent_topic_pulls_candidates_from_parent_activity(
         self, temp_db, monkeypatch
     ):
-        """質問・周知・事前の声かけでは[議論]アクティビティを立てないため、boardトピック自身へ
+        """[議論]アクティビティを立てない運用では、boardトピック自身へ
         check-inする者がいない。boardトピックとrelatedで結ばれた元トピック側のアクティビティへ
         check-inした生存中セッションが候補として拾えることを確認する。
         """
