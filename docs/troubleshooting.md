@@ -19,7 +19,7 @@
 
 1. Claude Codeで`/mcp`を実行し、calmサーバーがconnected状態であることを確認する
 2. `/man`を実行し、使い方の案内が返ってくることを確認する（MCPツール呼び出しの疎通確認を兼ねる）
-3. `~/.claude/rules/cc-memory-habits.md`が生成されていることを確認する（CALMサーバー起動時の投影の確認）
+3. `~/.claude/rules/cc-memory-habits.md`が生成されていることを確認する（投影の確認。サーバーの起動だけでは作られず、セッションの最初のcheck_inか振る舞いの追加・更新で作られる）
 4. embeddingサーバーの疎通: 検索やcheck-in等を一度実行した後、`curl http://localhost:52836/health`が`{"status": "ok"}`を返すか確認する（一度もembeddingを呼んでいない場合は未起動なので接続不可が正常）
 
 ## よくある詰まり

@@ -1,8 +1,9 @@
-"""SessionStart hook: compact直後に、このセッションの立ち位置だけを出す。
+"""SessionStart hook: compact直後に、このセッションの立ち位置を出す。
 
-sourceがcompactのときだけ、check_in済みアクティビティの題名・状態・goalのlabelと
+Codexは~/.claude/rulesを読まないため、どのsourceでも常時の振る舞いの全文を出す。
+sourceがcompactのときは、check_in済みアクティビティの題名・状態・goalのlabelと
 次の一手、transcript pathを出す（transcript pathはsync-memoryのステップ5が使う）。
-それ以外のsourceは何も出さない。DBが無い・壊れている場合も無言で正常終了する。
+Claude Codeでは、それ以外のsourceは何も出さない。DBが無い・壊れている場合も無言で正常終了する。
 """
 import json
 import os
@@ -17,7 +18,7 @@ if str(_project_root) not in sys.path:
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
-from src.harness import select_harness
+from src.harness import CodexHarness, select_harness
 
 
 def _activity_lines(activity_id: int) -> list[str]:
@@ -51,10 +52,41 @@ def _activity_lines(activity_id: int) -> list[str]:
     return lines
 
 
-def build_context(session_id: str | None, source: str | None, transcript_path: str | None) -> str:
+def _habit_lines() -> list[str]:
+    """常時の振る舞いの全文と、それ以外の件数。読めなければ空リスト。"""
+    if is_remote_connection():
+        return []
+    try:
+        from src.db import get_connection, get_db_path
+        from src.services.habit_service import (
+            get_active_habit_contents_with_conn,
+            list_intelligently_habit_manifest_with_conn,
+        )
+
+        if not Path(get_db_path()).exists():
+            return []
+        conn = get_connection()
+        try:
+            always = get_active_habit_contents_with_conn(conn)
+            others = list_intelligently_habit_manifest_with_conn(conn)
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    if not always and not others:
+        return []
+    lines = ["# 振る舞い", *(f"- {content}" for content in always)]
+    if others:
+        lines.append(f"他の振る舞い: {len(others)}件 → get_habits で確認")
+    return lines
+
+
+def build_context(
+    session_id: str | None, source: str | None, transcript_path: str | None, *, codex: bool = False
+) -> str:
+    lines = _habit_lines() if codex else []
     if source != "compact":
-        return ""
-    lines: list[str] = []
+        return "\n".join(lines)
     if session_id:
         activity_id = HookState(session_id).get_checked_in_activity()
         if activity_id is not None:
@@ -76,7 +108,10 @@ def main() -> None:
         except json.JSONDecodeError:
             payload = {}
         text = build_context(
-            payload.get("session_id"), payload.get("source"), payload.get("transcript_path")
+            payload.get("session_id"),
+            payload.get("source"),
+            payload.get("transcript_path"),
+            codex=isinstance(harness, CodexHarness),
         )
         if text:
             harness.emit_additional_context(text)

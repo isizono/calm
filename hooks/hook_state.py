@@ -415,7 +415,7 @@ class HookState:
     # --- delivered_ask_ids（このセッションに回答を知らせ終えたask_id一覧） ---
     #
     # 回答の知らせ方は二通りある。add_ask直後から待つhook（ask_answer_rewake_hook）
-    # がセッションを起こす経路と、次の発話・SessionStartで一覧に出す経路
+    # がセッションを起こす経路と、次の発話で一覧に出す経路
     # （ask_notify_section）。どちらかで知らせたらここに入れ、もう一方では
     # 出さない。Stopがtranscriptを読み直した（resume等）ときに、知らせ終えた
     # askを追跡に戻さないためにも使う。

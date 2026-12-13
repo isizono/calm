@@ -377,8 +377,10 @@ def refresh_instructions() -> None:
 def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
 
-    heal_habit_projectionは、投影ファイル（~/.claude/rules配下）の鮮度修復を行うか。
+    heal_habit_projectionは、check_inで投影ファイル（~/.claude/rules配下）の鮮度修復を
+    行うか。起動しただけでは投影ファイルに触れない。
     """
+    checkin_notices_service.heal_habit_projection = heal_habit_projection
     habit_projection.add_commit_listener(refresh_instructions)
     try:
         refresh_instructions()
@@ -391,13 +393,6 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
             logger.warning(warning)
     except Exception:
         logger.exception("DB health check / snapshot failed")
-
-    if heal_habit_projection:
-        try:
-            with contextlib.closing(get_connection()) as conn:
-                habit_projection.verify_and_heal(conn)
-        except Exception:
-            logger.exception("habits projection verify_and_heal failed")
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
@@ -1168,6 +1163,8 @@ def add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
         check_in_finalize=_finalize_nested_checkin_result,
     )
+    if "check_in_result" in result:
+        _attach_checkin_extras_on_success(result["check_in_result"])
     if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
         # _maybe_inject_tag_notesは不要（二重注入防止）
@@ -1646,10 +1643,21 @@ def check_in(
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()
     # 最終化（flavor適用+全体予算）もcheck_inの巻き戻しの範囲に入れる
-    return _check_in(
+    result = _check_in(
         activity_id, session_id=session_id,
         finalize=lambda result: _finalize_checkin_result(result, flavor),
     )
+    _attach_checkin_extras_on_success(result)
+    return result
+
+
+def _attach_checkin_extras_on_success(result: dict) -> None:
+    """check_inの成功が決まってから一覧と通知を足す（失敗で巻き戻る前に出し済みにしない）。
+
+    足す分はcheck_inの全体予算の外。
+    """
+    if "error" not in result:
+        checkin_notices_service.attach_checkin_extras(result)
 
 
 def _finalize_checkin_result(
@@ -1669,8 +1677,6 @@ def _finalize_checkin_result(
         if reserve_chars:
             policy = dataclasses.replace(policy, reserve_chars=policy.reserve_chars + reserve_chars)
         result = response_budget.apply_budget(result, policy)
-        # 全体予算の外に置くため、切り詰めの後で足す
-        checkin_notices_service.attach_checkin_extras(result)
     return result
 
 
@@ -2662,7 +2668,7 @@ def get_asks(
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
-    同じ回答が次のSessionStart/UserPromptSubmitでもう一度表示されることがある。
+    同じ回答が次のUserPromptSubmitでもう一度表示されることがある。
     """
     result = ask_service.get_asks(
         status=status,

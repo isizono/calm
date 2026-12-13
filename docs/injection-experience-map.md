@@ -2,7 +2,7 @@
 
 ## 0. 読み方
 
-本ドキュメントはAIエージェントへの自動注入面（`check_in`応答、MCP instructions、compact時のSessionStart hook）ごとに、予算（字数上限の目安）と保証種別を一覧化したものである。仕様凍結を目的とせず、注入量の膨張を検知・議論するための作業用ドキュメントとして扱う。
+本ドキュメントはAIエージェントへの自動注入面（`check_in`応答、MCP instructions、SessionStart hook）ごとに、予算（字数上限の目安）と保証種別を一覧化したものである。仕様凍結を目的とせず、注入量の膨張を検知・議論するための作業用ドキュメントとして扱う。
 
 一次情報は各注入面を実装するコード（`src/services/checkin_notices_service.py`、`src/services/dashboard_service.py`、`src/services/checkin_tier_service.py`、`src/main.py` の instructions 組み立て、`hooks/session_start_hook.py`）であり、本ドキュメントと食い違った場合はコードが正である。
 
@@ -14,7 +14,9 @@
 
 ## 1. SessionStart hook
 
-`source == "compact"` のときだけ、check-in中のアクティビティの題名・状態・goalのlabelと次の一手、transcript pathを出す（check-inが無ければtranscript pathだけ）。それ以外のsourceは何も出さない。
+`source == "compact"` のときだけ、check-in中のアクティビティの題名・状態・goalのlabelと次の一手、transcript pathを出す（check-inが無ければtranscript pathだけ）。Claude Codeでは、それ以外のsourceは何も出さない。
+
+Codexは`~/.claude/rules`を読まないため、どのsourceでも常時の振る舞いの全文（予算による打ち切りなし）と、それ以外の振る舞いの件数を出す。compactではこの後ろに上の立ち位置の表示が続く。一覧・askなどcheck_inの応答に添えるものは出さない。リモート接続（`CALM_URL`）では手元のDBを開かず、振る舞いはinstructionsに入る分だけが届く。
 
 ### check_in応答に添える一覧と通知
 

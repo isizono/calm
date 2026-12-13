@@ -6,7 +6,7 @@ from fastmcp import Client
 
 import src.main as main
 from src.db import get_connection, init_database
-from src.services import backup_service, checkin_notices_service
+from src.services import backup_service, checkin_notices_service, hint_service
 from src.services.activity_service import add_activity
 from src.services.checkin_tier_service import (
     TIER_FORM_BUDGET_POLICY,
@@ -358,6 +358,55 @@ def test_new_cli_session_on_same_bridge_gets_the_dashboard_again(activity_id, mo
     cli["id"] = "cli-2"
     assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
     assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+def test_resume_with_a_new_bridge_gets_the_dashboard_again(activity_id, monkeypatch):
+    """resumeはCLIのセッションが同じままブリッジだけが替わる。"""
+    monkeypatch.setattr(
+        checkin_notices_service.session_identity, "resolve_cli_session", lambda bridge: {"cli_session_id": "cli-1"}
+    )
+    _as_caller(monkeypatch, "bridge-a")
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+    _as_caller(monkeypatch, "bridge-b")
+    assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+@pytest.mark.parametrize("tool", ["check_in", "add_activity"])
+def test_failed_check_in_keeps_the_autoclose_notice_for_the_next_one(activity_id, monkeypatch, tool):
+    idle = add_activity(
+        title="止まっていた相談", description="d", tags=["domain:chat", "intent:discuss"], check_in=False
+    )["activity_id"]
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days') WHERE id = ?",
+            (idle,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _as_caller(monkeypatch, "bridge-a")
+    args = (
+        {"activity_id": activity_id}
+        if tool == "check_in"
+        else {"title": "新しい作業", "description": "d", "tags": ["domain:test", "intent:investigate"]}
+    )
+
+    def unwrap(response):
+        return response if tool == "check_in" else response["check_in_result"]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as m:
+        m.setattr(hint_service, "apply_hint_cooldowns_with_conn", boom)
+        failed = unwrap(_call(tool, args))
+
+    assert "error" in failed
+    assert "env" not in failed
+    env = unwrap(_call(tool, args))["env"]
+    assert "自動で閉じた" in env["notices"]
+    assert _first_dashboard(env)
 
 
 def test_unresolvable_cli_session_falls_back_to_the_bridge_once(activity_id, monkeypatch):

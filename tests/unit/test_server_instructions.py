@@ -7,7 +7,7 @@ from fastmcp import Client, FastMCP
 
 import src.main as main
 from src.db import get_connection, init_database
-from src.services import habit_projection, habit_service
+from src.services import checkin_notices_service, habit_projection, habit_service
 
 
 @pytest.fixture
@@ -31,6 +31,7 @@ def _restore_instruction_state(monkeypatch):
     monkeypatch.setattr(main, "_remote_servers", [])
     monkeypatch.setattr(main, "_always_habits", [])
     monkeypatch.setattr(habit_projection, "_commit_listeners", [])
+    monkeypatch.setattr(checkin_notices_service, "heal_habit_projection", False)
     original = main.mcp.instructions
     yield
     main.mcp.instructions = original
@@ -126,19 +127,6 @@ def test_startup_survives_broken_db(tmp_path, monkeypatch):
     main.run_startup_tasks(heal_habit_projection=True)
 
     assert main.mcp.instructions == main.RULES
-
-
-def test_startup_heals_habits_projection_only_when_asked(temp_db, monkeypatch, tmp_path):
-    import src.config as config
-
-    path = tmp_path / "projection.md"
-    monkeypatch.setattr(config, "HABITS_RULES_PATH", str(path))
-
-    main.run_startup_tasks(heal_habit_projection=False)
-    assert not path.exists()
-
-    main.run_startup_tasks(heal_habit_projection=True)
-    assert path.exists()
 
 
 @pytest.mark.parametrize("habits", [[], ["habit"]])

@@ -224,7 +224,7 @@ CALMに関する議論を始めるとき、「これはどの層の話か」を�
 - follow_up nudge: add_decisionsを呼んだが補完エンティティ（topic/logs/activity/material/tag_notes）が更新されてない時に発火
 - recompose hint: 素タグに対するrecompose-context実行のメンテナンスナッジ
 
-**habits:** 全セッション共通の行動ルール。タグやファイルに依存しない横断ルール。正はDBで、`trigger_mode='always'`は`~/.claude/rules`配下の自動生成ファイル経由で全文配信、`'intelligently'`はタイトルのみのマニフェスト表示（詳細は`get_habits(habit_id=...)`でon-demand取得）。投影ファイルの鮮度検証はローカルサーバーの起動時に行う。always層はMCPのinstructionsにも載る。
+**habits:** 全セッション共通の行動ルール。タグやファイルに依存しない横断ルール。正はDBで、`trigger_mode='always'`は`~/.claude/rules`配下の自動生成ファイル経由で全文配信、`'intelligently'`はタイトルのみのマニフェスト表示（詳細は`get_habits(habit_id=...)`でon-demand取得）。投影ファイルの鮮度検証は、手元のサーバーがセッションの最初のcheck_inで行う。Codexは`~/.claude/rules`を読まないため、SessionStartのhookが常時の全文を出す。always層はMCPのinstructionsにも載る。
 
 **tag-notes:** タグに紐づく教訓・運用ルール。そのタグに遭遇したとき（セッション内初回）にAIへ自動注入される。CLAUDE.mdのタグ版。
 

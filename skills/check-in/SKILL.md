@@ -46,7 +46,7 @@ check-in結果に `truncated` フィールドがある場合、応答が全体�
 
 - `env.alerts`: DBの異常減少の緊急警告。あれば作業より先にdb-recovery skillを発動する
 - `env.dashboard`: アクティビティ一覧の表示用markdown（「作業中（別セッション）」「優先」の階層と未表示の内訳。orchの子は親の行の下に `✓ ▷ ◷ ✕` 付きでぶら下がる）。出すときは再構成・要約せずそのまま提示する
-- `env.notices`: open ask・回答済み未捌きask、未トリアージのシグナル、検索の劣化、サーバーの版ずれ
+- `env.notices`: open ask・回答済み未捌きask、未トリアージのシグナル、検索の劣化、サーバーの版ずれ、自動で閉じたアクティビティ（閉じた回だけ）、改善案の案内（ベータ機能 improvement-notes）
 
 `dashboard`と`notices`は最初のcheck_inにだけ付く。
 

@@ -6,8 +6,8 @@
 
 不変条件: habitsテーブルをINSERT/UPDATEするサービス層関数は、commit成功後に
 export_and_annotate()を呼ぶこと（instructionsの入れ直しもここが起点になる）。
-呼び忘れても次のサーバー起動時のリコンサイル（verify_and_heal）が投影ファイルを
-自己修復するが、反映はそれまで遅れる。
+呼び忘れても、手元のサーバーではセッションの最初のcheck_inのリコンサイル
+（verify_and_heal）が投影ファイルを自己修復するが、反映はそれまで遅れる。
 """
 import hashlib
 import logging
@@ -332,7 +332,7 @@ def export_and_annotate(result: dict) -> dict:
 
 
 def verify_and_heal(conn) -> dict:
-    """投影ファイルの鮮度をDBと照合し、不一致なら自己修復する（ローカルサーバーの起動時に呼ぶ）。
+    """投影ファイルの鮮度をDBと照合し、不一致なら自己修復する（手元のサーバーのcheck_inで呼ぶ）。
 
     3値比較（ファイル本文の実ハッシュ・ファイルに記録されたハッシュ・DBから今
     レンダリングした本文のハッシュ）で fresh / stale / absent を判定する。手動編集

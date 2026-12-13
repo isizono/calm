@@ -185,7 +185,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
-| `hooks/session_start_hook.py` | SessionStart（`compact`） | check-in中のアクティビティの立ち位置とtranscript pathの表示 |
+| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置とtranscript pathの表示。Codexでは常時の振る舞いの全文も出す |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
@@ -253,7 +253,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 ```
 SessionStart        → hook_state clear / session_start_hook / sanitize_backfill_hook
-                       → 状態クリア / compact時の立ち位置表示 / transcript差分backfill
+                       → 状態クリア / compact時の立ち位置表示（Codexは振る舞いの全文も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床

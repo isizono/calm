@@ -18,7 +18,7 @@ CALMは`$HOME`配下にいくつかのファイルを生成し、hookを全イ�
 
 **hooksの登録内容とコスト**
 
-SessionStart(4スクリプト。立ち位置の表示はcompact時のみ)・Stop・UserPromptSubmit・MessageDisplayに加え、PreToolUse・PostToolUse・PostToolUseFailureは`matcher: "*"`で登録されており、**ツール呼び出し1回ごとに`uv run python`で新規プロセスが起動します**。初回の`uv run`は依存関係の解決・インストールが走るため重く、2回目以降はvenvがキャッシュされるため起動コストは小さくなります。PreToolUseの内部IDリーク防止hookは、cwd上方の`pyproject.toml`の`[project].name`がCALM自身のプロジェクト名と一致する場合のみ実際にブロック判定を行うため、通常のユーザープロジェクトでは判定自体は常にno-opで通過します（プロセス起動自体は発生します）。
+SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codexは振る舞いの全文を毎回出す)・Stop・UserPromptSubmit・MessageDisplayに加え、PreToolUse・PostToolUse・PostToolUseFailureは`matcher: "*"`で登録されており、**ツール呼び出し1回ごとに`uv run python`で新規プロセスが起動します**。初回の`uv run`は依存関係の解決・インストールが走るため重く、2回目以降はvenvがキャッシュされるため起動コストは小さくなります。PreToolUseの内部IDリーク防止hookは、cwd上方の`pyproject.toml`の`[project].name`がCALM自身のプロジェクト名と一致する場合のみ実際にブロック判定を行うため、通常のユーザープロジェクトでは判定自体は常にno-opで通過します（プロセス起動自体は発生します）。
 
 **無効化スイッチ**
 

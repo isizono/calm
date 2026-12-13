@@ -19,6 +19,7 @@ from src.services import (
     ask_service,
     backup_service,
     dashboard_service,
+    habit_projection,
     oneoff_autoclose_service,
 )
 from src.services.injection_compositor import Section, compose
@@ -509,17 +510,15 @@ def _cli_session_id(caller_id: str | None) -> str | None:
 
 
 def _shown_key(caller_id: str | None, cli_session_id: str | None) -> str | None:
-    """出し済みの管理キー。CLIのセッションが解決できればそれ、できなければブリッジ。
+    """出し済みの管理キー。ブリッジと、解決できたCLIのセッションの組。
 
-    同じブリッジ（同じlauncher）で/clearやresumeをするとCLIのセッションだけが
-    替わるため、解決できるときはCLIのセッションを優先する。呼び出し元を特定
+    /clearはCLIのセッションだけが替わり、resumeは同じCLIのセッションのまま
+    ブリッジ（launcher）が替わるので、どちらでも出し直す。呼び出し元を特定
     できないときはNone（毎回出す）。
     """
     if caller_id is None:
         return None
-    if cli_session_id is not None:
-        return f"cli:{cli_session_id}"
-    return f"bridge:{caller_id}"
+    return f"{caller_id}|{cli_session_id}"
 
 
 def _already_shown(key: str | None) -> bool:
@@ -538,6 +537,21 @@ def _mark_shown(key: str | None) -> None:
         _shown_callers[key] = True
 
 
+# habitsの投影ファイルをcheck_inで直すか。起動器のヘッダはリモートサーバーへも届くため、
+# 呼び出し元の特定とは別に、手元のサーバーの起動処理だけが真にする
+heal_habit_projection = False
+
+
+def _heal_habit_projection(conn) -> None:
+    try:
+        habit_projection.verify_and_heal(conn)
+    except Exception as e:
+        logger.warning("habits projection verify_and_heal failed", exc_info=True)
+        capture_signal_safe(
+            kind="machine_error", summary=f"habits projection heal failed: {e}"[:200], source="checkin:habits"
+        )
+
+
 def _build_overview(activity_id: int | None) -> dict[str, str]:
     """このセッションで最初のcheck_inなら一覧と通知を組んで返す。
 
@@ -553,6 +567,8 @@ def _build_overview(activity_id: int | None) -> dict[str, str]:
     failures: list[str] = []
     conn = get_connection()
     try:
+        if key is not None and heal_habit_projection:
+            _heal_habit_projection(conn)
         # noticesを先に組む（自動で閉じたものを一覧に出さない）
         built = {
             "notices": compose(conn, session_id, _notice_sections(activity_id), failures),

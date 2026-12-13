@@ -7,9 +7,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_local_entrypoint_takes_snapshot_and_heals_habits_projection(tmp_path):
+def test_local_entrypoint_takes_snapshot_and_leaves_habits_projection(tmp_path):
     db_path = tmp_path / "t.db"
     projection = tmp_path / "habits.md"
+    projection.write_text("既存の投影ファイル\n", encoding="utf-8")
     env = {
         **os.environ,
         "DISCUSSION_DB_PATH": str(db_path),
@@ -29,4 +30,4 @@ def test_local_entrypoint_takes_snapshot_and_heals_habits_projection(tmp_path):
 
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert list((tmp_path / "snapshots").glob("discussion_*.db"))
-    assert projection.exists()
+    assert projection.read_text(encoding="utf-8") == "既存の投影ファイル\n"
