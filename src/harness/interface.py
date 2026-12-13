@@ -30,7 +30,7 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 | ファイル | ハーネス依存箇所 | 対応メソッド |
 |---|---|---|
 | session_start_hook.py | stdin JSON (session_id/source/transcript_path) | read_hook_input |
-| | hookSpecificOutput.additionalContext | emit_additional_context |
+| | hookSpecificOutput.additionalContext / 空JSON `{}` | emit_additional_context / emit_empty |
 | stop_hook.py | stdin JSON (session_id/transcript_path) | read_hook_input |
 | | `{"decision": "block", "reason"}` / 空JSON `{}`（承認）出力 | emit_block / emit_approve |
 | | transcriptバイトオフセット差分読み | read_transcript_entries_from_offset |

@@ -24,7 +24,7 @@ from fastmcp.server.auth.providers.github import GitHubProvider
 
 from src.db import init_database, refresh_planner_stats, verify_sqlite_vec
 from src.env_compat import env_get, env_names
-from src.main import build_instructions
+from src.main import build_instructions, run_startup_tasks, serve_instructions_to
 from src.main import mcp as internal_mcp
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,7 @@ def create_remote_server() -> FastMCP:
     # 頼み方を足したリモート向けの版を渡す
     remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions(remote=True))
     remote.mount(internal_mcp)
+    serve_instructions_to(remote)
     return remote
 
 
@@ -143,6 +144,8 @@ if __name__ == "__main__":
 
     for _name, _note in removed_settings_in_use():
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
+
+    run_startup_tasks(heal_habit_projection=False)
 
     server = create_remote_server()
     _start_staleness_watchdog()

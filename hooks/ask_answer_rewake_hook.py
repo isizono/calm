@@ -168,7 +168,7 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
             except Exception:  # noqa: BLE001  起こすかどうかを変えない
                 pass
         if code == 2:
-            # 起こして知らせたので、次の発話・SessionStartの一覧（ask_notify_section）
+            # 起こして知らせたので、次の発話の一覧（ask_notify_section）
             # では同じ回答を出さない。記録に失敗しても起こす（起床文はもう書いた）
             ask_wake.mark_delivered_best_effort(HookState(session_id), [ask_id])
         return code
@@ -206,7 +206,7 @@ def _wait_for_resolution(ask_id: int, session_id: str, *, sleep, now) -> int:
                 if claude_pid is not None and not is_process_alive(claude_pid):
                     return 0
                 if ask_id in HookState(session_id).get_delivered_ask_ids():
-                    # 次の発話・SessionStartの一覧で先に知らせ済み（自分で処理した分も含む）
+                    # 次の発話の一覧で先に知らせ済み（自分で処理した分も含む）
                     return 0
                 # このaskが止めている作業で最後にターンを終えた窓の待機が生きていれば、
                 # そちらが起きる（hooks/ask_wake.py）。譲った間も、引き取られるか

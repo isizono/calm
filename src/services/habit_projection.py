@@ -5,9 +5,9 @@
 保護されず、次回の export / verify_and_heal で上書きされる。
 
 不変条件: habitsテーブルをINSERT/UPDATEするサービス層関数は、commit成功後に
-export()（または export_and_annotate()）を呼ぶこと。呼び忘れても次のセッション
-開始時のリコンサイル（verify_and_heal）が自己修復するため事故にはならないが、
-反映が1セッション分遅れる。
+export_and_annotate()を呼ぶこと（instructionsの入れ直しもここが起点になる）。
+呼び忘れても、手元のサーバーではセッションの最初のcheck_inのリコンサイル
+（verify_and_heal）が投影ファイルを自己修復するが、反映はそれまで遅れる。
 """
 import hashlib
 import logging
@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -295,6 +296,15 @@ def export(*, force: bool = False) -> dict:
         return _write(body, force=force)
 
 
+_commit_listeners: list[Callable[[], None]] = []
+
+
+def add_commit_listener(listener: Callable[[], None]) -> None:
+    """habitのDBコミット（export_and_annotate呼び出し）のたびに呼ぶ関数を登録する。"""
+    if listener not in _commit_listeners:
+        _commit_listeners.append(listener)
+
+
 def export_and_annotate(result: dict) -> dict:
     """DBコミット成功後のexport共通呼び出し口。
 
@@ -303,6 +313,12 @@ def export_and_annotate(result: dict) -> dict:
     （resultの他のキー・呼び出し元の成否には影響させない）。戻り値は常にexportの
     結果dict。
     """
+    for listener in _commit_listeners:
+        try:
+            listener()
+        except Exception:
+            logger.warning("habit commit listener failed", exc_info=True)
+
     try:
         proj = export()
     except Exception as e:
@@ -316,7 +332,7 @@ def export_and_annotate(result: dict) -> dict:
 
 
 def verify_and_heal(conn) -> dict:
-    """投影ファイルの鮮度をDBと照合し、不一致なら自己修復する（SessionStart hook専用）。
+    """投影ファイルの鮮度をDBと照合し、不一致なら自己修復する（手元のサーバーのcheck_inで呼ぶ）。
 
     3値比較（ファイル本文の実ハッシュ・ファイルに記録されたハッシュ・DBから今
     レンダリングした本文のハッシュ）で fresh / stale / absent を判定する。手動編集
@@ -324,21 +340,20 @@ def verify_and_heal(conn) -> dict:
     一致するがDBとは不一致）は、どちらも「DB内容で上書き」という同じ処置になるため
     stale系として1つに扱う。
 
-    kill switchが立っているときはexportを呼ばず、フォールバック注入も行わない
-    （"disabled"を返す。完全停止スイッチの意味論を守る）。この場合DBに触れない
-    ため、always_contents/manifestはNone（未取得）で返す。ただし投影ファイルが
-    既に在るときは、停止前の古い本文が以後も注入され続けないようプレースホルダで
-    上書きする（既にプレースホルダならハッシュ一致で書かない。不在なら作らない）。呼び出し元
-    （hook側のフォールバック注入）は、必要ならそこで自前にクエリすること。
+    kill switchが立っているときはexportを呼ばない（"disabled"を返す。完全停止
+    スイッチの意味論を守る）。この場合DBに触れないため、always_contents/manifestは
+    None（未取得）で返す。ただし投影ファイルが既に在るときは、停止前の古い本文が
+    以後も注入され続けないようプレースホルダで上書きする（既にプレースホルダなら
+    ハッシュ一致で書かない。不在なら作らない）。
 
     Returns:
         {"status": "disabled"|"fresh"|"healed_absent"|"healed_stale"
                     |"failed_absent"|"failed_stale",
          "body": <レンダリング済み本文>,
          "always_contents": <always層の全文リスト> | None,
-         "manifest": <intelligently層マニフェスト> | None}
-        # body/always_contents/manifestはhookがフォールバック注入時にDBクエリを
-        # 再実行せず再利用するためのもの（disabled以外は常にリストで返る）。
+         "manifest": <intelligently層マニフェスト> | None,
+         "message": <書き込みに失敗した理由（healed_*/failed_*のときのキー。成功はNone）>}
+        # disabled以外はalways_contents/manifestを常にリストで返す。
     """
     if not config.HABITS_RULES_EXPORT_ENABLED:
         if Path(config.HABITS_RULES_PATH).exists():
@@ -353,7 +368,10 @@ def verify_and_heal(conn) -> dict:
     if state.status == "absent":
         result = _write(body, force=True)
         status = "healed_absent" if result["status"] != "failed" else "failed_absent"
-        return {"status": status, "body": body, "always_contents": always_contents, "manifest": manifest}
+        return {
+            "status": status, "body": body, "always_contents": always_contents, "manifest": manifest,
+            "message": result.get("message"),
+        }
 
     if state.body_hash == h_db and state.meta_hash == h_db:
         return {"status": "fresh", "body": body, "always_contents": always_contents, "manifest": manifest}
@@ -365,4 +383,7 @@ def verify_and_heal(conn) -> dict:
 
     result = _write(body, force=True)
     status = "healed_stale" if result["status"] != "failed" else "failed_stale"
-    return {"status": status, "body": body, "always_contents": always_contents, "manifest": manifest}
+    return {
+        "status": status, "body": body, "always_contents": always_contents, "manifest": manifest,
+        "message": result.get("message"),
+    }

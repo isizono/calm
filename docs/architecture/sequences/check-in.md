@@ -14,6 +14,7 @@ check-inは、特定のアクティビティに紐づいた文脈（関連トピ
 - 呼び出し元: `check-in` スキル、または明示的なエージェント呼び出し
 - 主な責務: 関連エンティティの集約取得、status自動更新（in_progress化）、tag_notes注入、coverage算出、recomposeナッジ生成、summary文字列生成
 - 副作用: アクティビティのstatusがin_progress以外であればin_progressへ更新される
+- 応答の最終化（flavor適用と全体予算）の後で、`checkin_notices_service` が `env.alerts`（DB異常減少）と、最初の呼び出しに限り `env.dashboard`（アクティビティ一覧）・`env.notices`（ask・シグナル等）を足す。定期スナップショットもこのとき取る
 
 ## 2. 主要シーケンス
 
@@ -190,5 +191,4 @@ sequenceDiagram
 - **coverageを先頭キーに置く設計は強み**（S6）の一方で、coverageが「3呼び」（search → get_by_ids → get_material）のループを誘発する一因になっているという指摘がP4にあった。本変更で `get_by_ids` の material レスポンスに `content` / `source` を同梱し、2呼びに短縮済み。
 - **hint生成は`hint_service`に統一済み**（P8は解消）。recompose系のhintは`_get_hints_for_tag`/`_get_hints_for_activity`（tag単位、domain:限定、初回30/増分100）に一本化されており、並走する別実装は存在しない（`docs/architecture/components.md` §3.6参照）。
 - **update_activityが別コネクション**で独立コミットされる（既存APIの制約）。check_inのトランザクションとは独立しており、片方だけ成功するケースがあり得る。
-- **SessionStartのトピック別グルーピング合意（D#2464-2466）と現状実装の乖離**（P7）。check-in skillのactivity選択UI体験に直接影響する。
 - **recompose hintsの閾値**（初回30 / 増分100）は暫定値であり、運用フィードバックで調整する前提。テレメトリ基盤（Pr7）がないため定量根拠を得る手段が現状ない。

@@ -6,7 +6,6 @@ get_activities の is_heartbeat_active, _build_activities_section の別セッ�
 import pytest
 
 import src.services.embedding_service as emb
-from hooks.session_start_hook import _build_activities_section
 from src.db import get_connection
 from src.services import session_registry_service
 from src.services.activity_service import (
@@ -15,6 +14,7 @@ from src.services.activity_service import (
     get_activities,
     update_activity,
 )
+from src.services.dashboard_service import _build_activities_section
 from src.services.pin_service import add_pin
 from src.services.topic_service import add_topic
 from tests.helpers import (

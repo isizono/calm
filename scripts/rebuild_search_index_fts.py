@@ -2,7 +2,7 @@
 """全文索引（search_index_fts）を全量で作り直す保守CLI
 
 `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/rebuild_search_index_fts.py"`
-として実行する。SessionStart の検索の健全性チェックが「対応行の無い行」を報告したときの
+として実行する。check_in の通知の検索の健全性チェックが「対応行の無い行」を報告したときの
 直し方で、migration 0097 と同じ作り直しをいつでも呼べるようにしたもの。「取り下げ済みで残る行」
 （retract が索引から消すようになる前に取り下げた記録）も、作り直しの前に vec_index ごと消す。
 

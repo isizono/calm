@@ -356,7 +356,7 @@ class HookState:
     #
     # add_ask/resolve_ask(unsubscribe)の呼び出し検出（hooks/hook_transcript.py
     # extract_ask_registrations）はStop hookが行い、その結果をここに反映する。
-    # SessionStart/UserPromptSubmit hookはここに記録されたask_id一覧を使って
+    # UserPromptSubmit hookはここに記録されたask_id一覧を使って
     # get_asksへ直接問い合わせるだけで、identity解決（resolve_identity_by_
     # ancestry等）には一切触れない。
 
@@ -415,7 +415,7 @@ class HookState:
     # --- delivered_ask_ids（このセッションに回答を知らせ終えたask_id一覧） ---
     #
     # 回答の知らせ方は二通りある。add_ask直後から待つhook（ask_answer_rewake_hook）
-    # がセッションを起こす経路と、次の発話・SessionStartで一覧に出す経路
+    # がセッションを起こす経路と、次の発話で一覧に出す経路
     # （ask_notify_section）。どちらかで知らせたらここに入れ、もう一方では
     # 出さない。Stopがtranscriptを読み直した（resume等）ときに、知らせ終えた
     # askを追跡に戻さないためにも使う。
@@ -495,7 +495,11 @@ class HookState:
     # 同じ発話でもう一度起こしてしまう。
     # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
     # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
+    # checked_in_activity / checked_in_at は、compact直後のSessionStart hookが立ち位置を
+    # 出すのに読む。SessionStartのhookは並列に走るため、消してからStopに復元させる順序には
+    # 頼れない。
     COMPACT_PRESERVE = frozenset({
+        "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids",

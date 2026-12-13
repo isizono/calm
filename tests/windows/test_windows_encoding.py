@@ -245,7 +245,7 @@ def test_session_start_hook_survives_cp932_stdio(tmp_path):
     payload = {
         "session_id": "windows-repro-session",
         "hook_event_name": "SessionStart",
-        "source": "startup",
+        "source": "compact",
         "_test_marker": "日本語のテスト文字列 — em dash を含む",
     }
     result = _run_hook_under_cp932("hooks/session_start_hook.py", payload, tmp_path, db_path)
