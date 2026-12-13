@@ -172,13 +172,26 @@ class TestAddRelation:
         assert "error" in result
         assert result["error"]["code"] == "VALIDATION_ERROR"
 
-    def test_add_relation_nonexistent_id_succeeds(self, sample_entities):
-        """存在しないIDへのリレーション追加はrelationsテーブルでは成功する（FK制約なし）"""
+    def test_add_relation_nonexistent_target_is_rejected(self, sample_entities):
+        """存在しないIDへのリレーション追加はNOT_FOUNDで、何も書かれない"""
         e = sample_entities
-        result = add_relation("topic", e["t1"], [{"type": "topic", "ids": [99999]}])
+        result = add_relation("topic", e["t1"], [{"type": "topic", "ids": [e["t2"], 99999]}])
 
-        assert "error" not in result
-        assert result["added"] == 1
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM relations").fetchone()[0]
+        finally:
+            conn.close()
+        # 実在するt2の分も含め、1行も書かれない
+        assert count == 0
+
+    def test_add_relation_nonexistent_source_is_rejected(self, sample_entities):
+        """存在しない起点からのリレーション追加はNOT_FOUND"""
+        e = sample_entities
+        result = add_relation("material", 99999, [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert result["error"]["code"] == "NOT_FOUND"
 
     def test_add_relation_normalizes_order(self, sample_entities):
         """topic_id_1 < topic_id_2に正規化される"""
@@ -1399,6 +1412,35 @@ class TestGetMapDecisionLogFilter:
         assert "decision" not in types_in_result
 
 
+class TestGetMapRetractedExcluded:
+    """get_mapは取り消し済みの記録をノードにも経由にも使わず、materials_countにも数えない"""
+
+    def test_retracted_material_not_returned_or_counted(self, entities_with_decision_log):
+        e = entities_with_decision_log
+        add_relation("material", e["m1"], [{"type": "topic", "ids": [e["t1"]]}])
+        add_relation("material", e["m2"], [{"type": "topic", "ids": [e["t1"]]}])
+        retract("material", [e["m1"]])
+
+        result = get_map("topic", e["t1"], min_depth=0, max_depth=1)
+
+        ids_in_result = {(ent["type"], ent["id_raw"]) for ent in result["entities"]}
+        assert ("material", e["m1"]) not in ids_in_result
+        assert ("material", e["m2"]) in ids_in_result
+        t1_entity = [ent for ent in result["entities"] if ent["id_raw"] == e["t1"]][0]
+        assert t1_entity["materials_count"] == 1
+
+    def test_retracted_decision_not_used_as_bridge(self, entities_with_decision_log):
+        e = entities_with_decision_log
+        add_relation("topic", e["t1"], [{"type": "decision", "ids": [e["d1"]]}])
+        add_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t2"]]}])
+        retract("decision", [e["d1"]])
+
+        result = get_map("topic", e["t1"], min_depth=0, max_depth=2)
+
+        ids_in_result = {(ent["type"], ent["id_raw"]) for ent in result["entities"]}
+        assert ("topic", e["t2"]) not in ids_in_result
+
+
 class TestSupersedesPinTransfer:
     """supersedesリレーション追加時のpin自動引き継ぎテスト"""
 
@@ -1680,14 +1722,53 @@ class TestSupersedesPinTransfer:
             conn.close()
 
 
+    def test_retracted_source_rejected_and_pins_stay(self, entities_with_decision_log):
+        """取り消し済みのdecisionをsupersedesの新しい側にするとVALIDATION_ERRORで、
+        辺も張らずpinも旧decisionに残る"""
+        e = entities_with_decision_log
+        add_pin("activity", e["a1"], "decision", e["d1"])
+        retract("decision", [e["d2"]])
+
+        result = add_relation(
+            "decision", e["d2"], [{"type": "decision", "ids": [e["d1"]]}],
+            relation_type="supersedes",
+        )
+
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        conn = get_connection()
+        try:
+            pins = [
+                tuple(r) for r in conn.execute(
+                    "SELECT source_type, source_id, target_type, target_id FROM pins"
+                ).fetchall()
+            ]
+            edges = conn.execute(
+                "SELECT COUNT(*) FROM decision_supersedes WHERE source_id = ?", (e["d2"],)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert pins == [("activity", e["a1"], "decision", e["d1"])]
+        assert edges == 0
+
+
 class TestFKLossImpact:
     """FK制約がないことによる影響テスト"""
 
     def test_nonexistent_id_relation_excluded_from_get_map(self, entities_with_decision_log):
         """存在しないIDへのリレーション追加後、get_mapで正しく除外される"""
         e = entities_with_decision_log
-        # 存在するtopicと存在しないtopicの両方にリレーションを追加
-        add_relation("topic", e["t1"], [{"type": "topic", "ids": [99999, e["t2"]]}])
+        # 存在しない相手への関係はadd_relationでは書けないので、過去に残った行を直接置く
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type) "
+                "VALUES ('topic', ?, 'topic', 99999, 'related')",
+                (e["t1"],),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        add_relation("topic", e["t1"], [{"type": "topic", "ids": [e["t2"]]}])
 
         result = get_map("topic", e["t1"], min_depth=1, max_depth=1)
 
@@ -1697,3 +1778,258 @@ class TestFKLossImpact:
         assert ("topic", 99999) not in ids_in_result
         # 存在するt2は含まれる
         assert ("topic", e["t2"]) in ids_in_result
+
+
+class TestRecordShapeChecks:
+    """記録の形の検査: 唯一の所属の削除拒否・存在しない相手への関係拒否"""
+
+    def _belongs_to_count(self, child_type, child_id):
+        conn = get_connection()
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM relations WHERE source_type = ? AND source_id = ? "
+                "AND target_type = 'topic' AND relation_type = 'belongs_to'",
+                (child_type, child_id),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("child", ["d1", "l1"])
+    def test_removing_only_membership_is_rejected(self, entities_with_decision_log, child):
+        """decision/logの唯一のtopic所属は外せず、行も残る"""
+        e = entities_with_decision_log
+        child_type = "decision" if child.startswith("d") else "log"
+        result = remove_relation(child_type, e[child], [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count(child_type, e[child]) == 1
+
+    def test_removing_only_membership_from_topic_side_is_rejected(self, entities_with_decision_log):
+        """topic側から指定しても唯一の所属は外せない"""
+        e = entities_with_decision_log
+        result = remove_relation("topic", e["t2"], [{"type": "decision", "ids": [e["d3"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count("decision", e["d3"]) == 1
+
+    def test_moving_membership_add_then_remove_succeeds(self, entities_with_decision_log):
+        """新しいtopicを足してから古いtopicを外す付け替えはできる"""
+        e = entities_with_decision_log
+        added = add_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t2"]]}])
+        assert added["added"] == 1
+
+        result = remove_relation("decision", e["d1"], [{"type": "topic", "ids": [e["t1"]]}])
+
+        assert "error" not in result
+        assert result["removed"] == 1
+        assert self._belongs_to_count("decision", e["d1"]) == 1
+
+    def test_removing_all_memberships_at_once_is_rejected(self, entities_with_decision_log):
+        """2つの所属を1回で両方外す削除も拒否され、どちらも残る"""
+        e = entities_with_decision_log
+        add_relation("log", e["l1"], [{"type": "topic", "ids": [e["t2"]]}])
+
+        result = remove_relation("log", e["l1"], [{"type": "topic", "ids": [e["t1"], e["t2"]]}])
+
+        assert result["error"]["code"] == "LAST_TOPIC_MEMBERSHIP"
+        assert self._belongs_to_count("log", e["l1"]) == 2
+
+    def test_supersedes_to_nonexistent_decision_is_rejected(self, entities_with_decision_log):
+        """存在しないdecisionへのsupersedesはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "decision", e["d1"], [{"type": "decision", "ids": [99999]}], relation_type="supersedes"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM decision_supersedes").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+
+    def test_destabilizes_to_nonexistent_decision_is_rejected(self, entities_with_decision_log):
+        """存在しないdecisionへのdestabilizesはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "decision", e["d1"], [{"type": "decision", "ids": [99999]}], relation_type="destabilizes"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+
+    def test_depends_on_nonexistent_activity_is_rejected(self, entities_with_decision_log):
+        """存在しないactivityへのdepends_onはNOT_FOUND"""
+        e = entities_with_decision_log
+        result = add_relation(
+            "activity", e["a1"], [{"type": "activity", "ids": [99999]}], relation_type="depends_on"
+        )
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM activity_dependencies").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+
+    def test_relation_to_retracted_record_is_still_allowed(self, entities_with_decision_log):
+        """取り下げ済みでも行が実在すれば関係は張れる（存在の検査だけ）"""
+        e = entities_with_decision_log
+        retract_decision(e["d2"])
+        result = add_relation("topic", e["t2"], [{"type": "decision", "ids": [e["d2"]]}])
+
+        assert "error" not in result
+
+    @pytest.mark.parametrize("kind", ["topic", "activity", "material"])
+    def test_create_with_related_to_missing_record_is_rejected(self, entities_with_decision_log, kind):
+        """作成時のrelatedに存在しない相手があればNOT_FOUNDで、記録自体も作られない"""
+        from src.services.activity_service import add_activity
+        from src.services.material_service import add_material
+        from src.services.topic_service import add_topic
+
+        related = [{"type": "decision", "ids": [99999]}]
+        tables = {"topic": "discussion_topics", "activity": "activities", "material": "materials"}
+        conn = get_connection()
+        try:
+            before = conn.execute(f"SELECT COUNT(*) FROM {tables[kind]}").fetchone()[0]
+        finally:
+            conn.close()
+
+        if kind == "topic":
+            result = add_topic("New topic", "desc", ["domain:test"], related=related)
+        elif kind == "activity":
+            result = add_activity(
+                "New activity", "desc", ["domain:test", "intent:design"], related=related, check_in=False
+            )
+        else:
+            result = add_material("New material", "content", ["domain:test"], "test", related=related)
+
+        assert result["error"]["code"] == "NOT_FOUND"
+        conn = get_connection()
+        try:
+            after = conn.execute(f"SELECT COUNT(*) FROM {tables[kind]}").fetchone()[0]
+        finally:
+            conn.close()
+        assert after == before
+
+
+class TestTraverseMatchesRelationsView:
+    """_traverse_relations_with_conn は relations_view と同じ辺を辿る。
+
+    再帰CTEはビューを使わずに4本の脚（relationsの両向き・作業の依存・決定の置き換え）を
+    直接書いている。ビューの定義と食い違う（向きを取り違える・'about'を除き忘れる・
+    脚を書き漏らす）と、ここで落ちる。
+    """
+
+    @staticmethod
+    def _reference(conn, root, max_depth, min_depth, types):
+        """relations_view を1段ずつ辿って求めた期待値。
+
+        d段目に居られる記録を全部集め（閉路で起点に戻る道も数える）、min_depth以上の段のうち
+        いちばん浅い段をその記録の深さにする。
+        """
+        edges: dict[tuple[str, int], set[tuple[str, int]]] = {}
+        for r in conn.execute("SELECT source_type, source_id, target_type, target_id FROM relations_view"):
+            edges.setdefault((r[0], r[1]), set()).add((r[2], r[3]))
+        depth: dict[tuple[str, int], int] = {}
+        level = {root}
+        for d in range(max_depth + 1):
+            if d >= min_depth:
+                for node in level:
+                    depth.setdefault(node, d)
+            level = {to for node in level for to in edges.get(node, ())}
+        return sorted((t, i, d) for (t, i), d in depth.items() if t in types)
+
+    @pytest.fixture
+    def graph(self, temp_db):
+        """4種の辺と、辿らない'about'の辺を混ぜた小さなグラフ。"""
+        import random
+
+        rng = random.Random(20261212)
+        conn = get_connection()
+        try:
+            nodes: dict[str, list[int]] = {
+                "topic": [_create_topic(conn, f"T{i}") for i in range(6)],
+                "activity": [_create_activity(conn, f"A{i}") for i in range(8)],
+                "material": [_create_material(conn, f"M{i}") for i in range(4)],
+                "decision": [
+                    conn.execute(
+                        "INSERT INTO decisions (decision, reason) VALUES (?, 'r')", (f"D{i}",)
+                    ).lastrowid
+                    for i in range(8)
+                ],
+                "log": [
+                    conn.execute(
+                        "INSERT INTO discussion_logs (title, content) VALUES (?, 'c')", (f"L{i}",)
+                    ).lastrowid
+                    for i in range(5)
+                ],
+            }
+            all_nodes = [(t, i) for t, ids in nodes.items() for i in ids]
+            for _ in range(40):
+                a, b = rng.sample(all_nodes, 2)
+                if (a[0], a[1]) > (b[0], b[1]):
+                    a, b = b, a
+                conn.execute(
+                    "INSERT OR IGNORE INTO relations (source_type, source_id, target_type, target_id, relation_type)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (a[0], a[1], b[0], b[1], rng.choice(["related", "belongs_to"])),
+                )
+            for _ in range(10):
+                a, b = rng.sample(nodes["activity"], 2)
+                conn.execute(
+                    "INSERT OR IGNORE INTO activity_dependencies (dependent_id, dependency_id) VALUES (?, ?)", (a, b)
+                )
+            for _ in range(8):
+                a, b = rng.sample(nodes["decision"], 2)
+                conn.execute(
+                    "INSERT OR IGNORE INTO decision_supersedes (source_id, target_id, kind) VALUES (?, ?, ?)",
+                    (a, b, rng.choice(["replaces", "destabilizes"])),
+                )
+            # 'about'（記録→対象）は辿らない。同じ対象を指す記録どうしがつながって見えてはいけない
+            subject_id = conn.execute(
+                "INSERT INTO subjects (kind, handle, name) VALUES ('machine', 'box', 'Box')"
+            ).lastrowid
+            for t, i in [("activity", nodes["activity"][0]), ("decision", nodes["decision"][0]),
+                         ("log", nodes["log"][0]), ("material", nodes["material"][0])]:
+                conn.execute(
+                    "INSERT INTO relations (source_type, source_id, target_type, target_id, relation_type)"
+                    " VALUES (?, ?, 'subject', ?, 'about')",
+                    (t, i, subject_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return all_nodes
+
+    @pytest.mark.parametrize("max_depth", [1, 2, 3])
+    def test_reachable_set_and_depths_match_the_view(self, graph, max_depth):
+        from src.services.relation_service import _traverse_relations_with_conn
+
+        types = {"topic", "activity", "material", "decision", "log"}
+        conn = get_connection()
+        try:
+            for root in graph:
+                got = sorted(
+                    (d["entity_type"], d["entity_id"], d["depth"])
+                    for d in _traverse_relations_with_conn(conn, [root], max_depth, types)
+                )
+                assert got == self._reference(conn, root, max_depth, 0, types), root
+        finally:
+            conn.close()
+
+    def test_min_depth_and_catalog_types_filter_like_the_view(self, graph):
+        from src.services.relation_service import _traverse_relations_with_conn
+
+        types = {"topic", "material"}
+        conn = get_connection()
+        try:
+            for root in graph:
+                got = sorted(
+                    (d["entity_type"], d["entity_id"], d["depth"])
+                    for d in _traverse_relations_with_conn(conn, [root], 3, types, min_depth=1)
+                )
+                assert got == self._reference(conn, root, 3, 1, types), root
+        finally:
+            conn.close()

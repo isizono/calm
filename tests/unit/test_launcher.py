@@ -5,6 +5,7 @@ stdio <-> HTTP ブリッジは統合テストで検証する。
 """
 import asyncio
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -524,6 +525,41 @@ class TestEnsureServerRunningStaleLock:
         assert start_calls["count"] == 1
 
 
+    def test_starts_server_when_lock_disappears_while_waiting(self, monkeypatch, tmp_path):
+        """起動待ちの間に旧サーバーのロックが消えたら、待ちを続けずに自分で起動する
+
+        停止処理中の旧サーバー（ポートは閉じたがロックはまだ残っている）を見て待ちに
+        入った後、そのロックが消えれば誰もサーバーを起動しないまま30秒が過ぎてしまう。
+        """
+        from src.infra import lock_file
+
+        lock_path = tmp_path / "server.lock"
+        lock_path.write_text('{"pid": 99999999, "port": 52837}', encoding="utf-8")
+        monkeypatch.setattr(lock_file, "LOCK_FILE", lock_path)
+        monkeypatch.setattr(lock_file, "is_process_alive", lambda pid: True)
+
+        sleeps = {"n": 0}
+
+        def fake_sleep(_):
+            sleeps["n"] += 1
+            if sleeps["n"] == 2:
+                # 旧サーバーが停止処理を終えてロックを消した
+                lock_path.unlink()
+
+        started = {"n": 0}
+
+        def fake_start():
+            started["n"] += 1
+            return True
+
+        monkeypatch.setattr(launcher.time, "sleep", fake_sleep)
+        monkeypatch.setattr(launcher, "_start_http_server", fake_start)
+        monkeypatch.setattr(launcher, "_is_server_running", lambda: started["n"] > 0)
+
+        assert launcher._ensure_server_running() is True
+        assert started["n"] == 1
+
+
 class TestCurrentHarnessName:
     """launcherがセッション台帳へ申告するharness名の判定。
 
@@ -853,6 +889,123 @@ class TestBridgeSessionTermination:
         assert captured["terminate_on_close"] is True
 
 
+class TestBridgeProtocolVersionHeader:
+    """_bridge: initializeで合意した版を、以降の送信のヘッダに載せる。
+
+    SDKのtransportは素通しのメッセージからは版を拾わないため、載せ忘れるとサーバーは
+    古い版のクライアントとして扱う。
+    """
+
+    def test_stamps_negotiated_version_after_initialize(self, monkeypatch):
+        import types as std_types
+        from contextlib import asynccontextmanager
+
+        import anyio
+        import mcp.client.streamable_http as streamable_http_module
+        from mcp import types
+        from mcp.shared.message import SessionMessage
+
+        sent: list = []
+        state = launcher._StdinBridgeState()
+
+        def request(request_id: int, method: str):
+            return SessionMessage(
+                types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+            )
+
+        @asynccontextmanager
+        async def fake_client(**kwargs):
+            read_send, read_recv = anyio.create_memory_object_stream(10)
+            write_send, write_recv = anyio.create_memory_object_stream(10)
+
+            async def serve() -> None:
+                async for session_msg in write_recv:
+                    sent.append(session_msg)
+                    if session_msg.message.method == "initialize":
+                        await read_send.send(
+                            SessionMessage(
+                                types.JSONRPCResponse(
+                                    jsonrpc="2.0",
+                                    id=session_msg.message.id,
+                                    result={"protocolVersion": "2025-11-25"},
+                                )
+                            )
+                        )
+                        while state.protocol_version is None:
+                            await anyio.sleep(0.01)
+                        state.outbound.put_nowait(request(2, "tools/list"))
+                        state.outbound.put_nowait(None)
+                await read_send.aclose()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(serve)
+                yield (read_recv, write_send)
+
+        monkeypatch.setattr(streamable_http_module, "streamable_http_client", fake_client)
+        monkeypatch.setattr(
+            launcher.sys, "stdout", std_types.SimpleNamespace(buffer=io.BytesIO())
+        )
+        state.outbound.put_nowait(request(1, "initialize"))
+
+        asyncio.run(asyncio.wait_for(launcher._bridge(state), timeout=5.0))
+
+        assert sent[0].metadata is None
+        assert sent[1].metadata.headers == {"mcp-protocol-version": "2025-11-25"}
+
+
+class TestBridgeLargeSseEvent:
+    """_bridge: SDK既定の1MiBを超える1件のSSEイベントも、切れずにstdoutへ届く。"""
+
+    def test_event_over_default_sse_limit_reaches_stdout(self, monkeypatch):
+        import io
+        import types as std_types
+
+        import httpx2
+
+        payload = "x" * (2 * 1024 * 1024)
+        body = "event: message\ndata: " + json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"payload": payload}}
+        ) + "\n\n"
+
+        def handler(request):
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=body.encode()
+            )
+
+        real_client = httpx2.AsyncClient
+        monkeypatch.setattr(
+            httpx2,
+            "AsyncClient",
+            lambda **kwargs: real_client(transport=httpx2.MockTransport(handler), **kwargs),
+        )
+        out = io.BytesIO()
+        monkeypatch.setattr(launcher.sys, "stdout", std_types.SimpleNamespace(buffer=out))
+        monkeypatch.setattr(launcher, "HEARTBEAT_INTERVAL_SEC", 1000.0)
+
+        async def run() -> None:
+            from mcp import types
+            from mcp.shared.message import SessionMessage
+
+            state = launcher._StdinBridgeState()
+            state.outbound.put_nowait(
+                SessionMessage(types.JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/call"))
+            )
+
+            async def eof_after_response() -> None:
+                while 1 in state.pending_ids or not out.getvalue():
+                    await asyncio.sleep(0.02)
+                state.outbound.put_nowait(None)
+
+            task = asyncio.ensure_future(eof_after_response())
+            await asyncio.wait_for(launcher._bridge(state), timeout=15)
+            await task
+
+        asyncio.run(run())
+
+        (line,) = out.getvalue().decode("utf-8").splitlines()
+        assert json.loads(line)["result"]["payload"] == payload
+
+
 class TestBridgeIdentityHeader:
     """_bridge: 全MCPリクエストに bridge identity ヘッダを付与することの検証"""
 
@@ -963,11 +1116,8 @@ class TestHeartbeatLoop:
             _read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, _write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await _read_send.aclose()
                 await _write_recv.aclose()
@@ -1035,9 +1185,6 @@ class TestBridgeStdinEofWithHeartbeat:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _mirror_write_closure() -> None:
                 # write_stream（queue_to_server が stdin EOF 後に aclose する側）
                 # のクローズを検知したら read_stream 側も閉じる。
@@ -1050,7 +1197,7 @@ class TestBridgeStdinEofWithHeartbeat:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_mirror_write_closure)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1128,11 +1275,8 @@ class TestBridgeStdinEofGraceTimeout:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -1183,14 +1327,11 @@ class TestServerToStdoutConsecutiveExceptionCap:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             for _ in range(5):
                 await read_send.send(RuntimeError("stream hiccup"))
 
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -1317,9 +1458,6 @@ class TestOutboundQueuePersistsAcrossBridgeFailure:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _capture_writes() -> None:
                 try:
                     async for session_msg in write_recv:
@@ -1330,7 +1468,7 @@ class TestOutboundQueuePersistsAcrossBridgeFailure:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_capture_writes)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1388,9 +1526,6 @@ class TestPendingRequestFailsOnBridgeDisconnect:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _kill_after_send() -> None:
                 # 送信を1件確認したらread_stream側を閉じ、サーバーが応答せず
                 # 切断する状況を模す
@@ -1401,7 +1536,7 @@ class TestPendingRequestFailsOnBridgeDisconnect:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_kill_after_send)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1465,18 +1600,13 @@ class TestPendingIdsDistinguishMessageDirection:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _echo_request_with_same_id() -> None:
                 # サーバー側から、pendingにあるid=1と同じidのJSONRPCRequestを
                 # 送る。Response/Errorではないため、これを受け取ってもpending_ids
                 # からid=1が消えないはず
                 async for _ in write_recv:
-                    bogus_request = mcp_types.JSONRPCMessage(
-                        root=mcp_types.JSONRPCRequest(
-                            jsonrpc="2.0", id=1, method="server/bogus", params={}
-                        )
+                    bogus_request = mcp_types.JSONRPCRequest(
+                        jsonrpc="2.0", id=1, method="server/bogus", params={}
                     )
                     await read_send.send(SessionMessage(bogus_request))
                 await read_send.aclose()
@@ -1484,7 +1614,7 @@ class TestPendingIdsDistinguishMessageDirection:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_echo_request_with_same_id)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -1553,11 +1683,8 @@ class TestRetryLoopCancellationWhileBridgeConnected:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             try:
-                yield (read_recv, write_send, _get_session_id)
+                yield (read_recv, write_send)
             finally:
                 await read_send.aclose()
                 await write_recv.aclose()
@@ -2097,9 +2224,6 @@ class TestStdinAndRetryLoopIntegration:
             read_send, read_recv = anyio.create_memory_object_stream(10)
             write_send, write_recv = anyio.create_memory_object_stream(10)
 
-            async def _get_session_id():
-                return None
-
             async def _serve_one_then_disconnect() -> None:
                 # 1件受け取ったら切断する。1回目は応答せずに切断（サーバー側
                 # 切断を模す）、2回目以降は応答してから切断する
@@ -2107,12 +2231,10 @@ class TestStdinAndRetryLoopIntegration:
                 # ことを検証するため）。
                 async for session_msg in write_recv:
                     if call_no >= 2:
-                        req = session_msg.message.root
-                        resp = types.JSONRPCMessage(
-                            root=types.JSONRPCResponse(
+                        req = session_msg.message
+                        resp = types.JSONRPCResponse(
                                 jsonrpc="2.0", id=req.id, result={}
                             )
-                        )
                         await read_send.send(SessionMessage(resp))
                     await read_send.aclose()
                     return
@@ -2120,7 +2242,7 @@ class TestStdinAndRetryLoopIntegration:
             async with anyio.create_task_group() as watcher_tg:
                 watcher_tg.start_soon(_serve_one_then_disconnect)
                 try:
-                    yield (read_recv, write_send, _get_session_id)
+                    yield (read_recv, write_send)
                 finally:
                     await write_recv.aclose()
                     await read_recv.aclose()
@@ -2412,6 +2534,117 @@ class TestMainRetryLoop:
         )
         launcher.main()
         assert call_count["bridge"] == 6
+
+    def test_backoff_resets_after_bridge_delivered_messages(self, monkeypatch):
+        """応答を届けた（健全だった）接続が切れたあとは、最初のバックオフ（2秒）から待ち直す
+
+        サーバーの再起動のたびに切断が起きても、間に健全な接続を挟んでいれば
+        連続失敗ではない。生涯の切断回数でバックオフを伸ばすと、何度か再起動を
+        経たlauncherは毎回上限の60秒待ってから繋ぎ直すことになる。
+        """
+        calls = {"n": 0}
+
+        async def healthy_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 7:
+                return None
+            # サーバーからの応答を1件以上stdoutへ届けてから切られる
+            state.delivered_count += 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=None)
+        monkeypatch.setattr(launcher, "_bridge", healthy_then_lost)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2] * 7
+        assert calls["n"] == 8
+
+    def test_backoff_resets_after_long_lived_bridge(self, monkeypatch):
+        """応答が無くても、バックオフ上限より長く繋がっていた接続の切断は連続失敗に数えない
+
+        応答の往来が無い待機中のセッションでも、サーバー再起動をまたぐたびに
+        バックオフが伸びていかないことを保証する。
+        """
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(launcher, "_monotonic", lambda: clock["now"])
+        calls = {"n": 0}
+
+        async def idle_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 4:
+                return None
+            clock["now"] += launcher.BACKOFF_CAP_SEC + 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=None)
+        monkeypatch.setattr(launcher, "_bridge", idle_then_lost)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2, 2, 2, 2]
+
+    def test_max_retries_counts_consecutive_failures_only(self, monkeypatch):
+        """MAX_RETRIESは連続失敗の上限で、間に健全な接続を挟んだ切断は数え直す
+
+        max_retries=1でも、毎回応答を届けてから切られる接続は諦めずに繋ぎ直し、
+        stdin EOFで正常終了するまで続く。
+        """
+        calls = {"n": 0}
+
+        async def healthy_then_lost(state):
+            calls["n"] += 1
+            if calls["n"] > 3:
+                return None
+            state.delivered_count += 1
+            raise launcher.ServerDisconnected("lost")
+
+        self._setup_main(monkeypatch, [], max_retries=1)
+        monkeypatch.setattr(launcher, "_bridge", healthy_then_lost)
+        launcher.main()
+        assert calls["n"] == 4
+
+    def test_server_start_failure_retries_with_backoff(self, monkeypatch):
+        """HTTPサーバーの起動確認に失敗しても終了せず、バックオフを挟んで起動確認からやり直す"""
+        ensure_results = [False, False, True]
+        ensure_calls = {"n": 0}
+
+        def flaky_ensure():
+            ensure_calls["n"] += 1
+            return ensure_results.pop(0)
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=None)
+        monkeypatch.setattr(launcher, "_ensure_server_running", flaky_ensure)
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert ensure_calls["n"] == 3
+        assert sleep_values == [2, 4]
+        assert call_count["bridge"] == 1
+
+    def test_server_start_failure_exits_when_retries_exhausted(self, monkeypatch):
+        """起動確認の失敗がMAX_RETRIESを超えて続いたらsys.exit(1)で終了する"""
+        ensure_calls = {"n": 0}
+
+        def always_fail():
+            ensure_calls["n"] += 1
+            return False
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=2)
+        monkeypatch.setattr(launcher, "_ensure_server_running", always_fail)
+        with pytest.raises(SystemExit) as exc_info:
+            launcher.main()
+        assert exc_info.value.code == 1
+        assert ensure_calls["n"] == 3  # 初回 + 2回のリトライ
+        assert call_count["bridge"] == 0
+
+    def test_local_register_failure_retries_with_backoff(self, monkeypatch):
+        """ローカルでセッション登録に失敗しても終了せず、バックオフを挟んでやり直す"""
+        register_results = [False, True]
+
+        call_count = self._setup_main(monkeypatch, [None], max_retries=None)
+        monkeypatch.setattr(launcher, "_register_session", lambda: register_results.pop(0))
+        sleep_values = self._track_sleep(monkeypatch)
+        launcher.main()
+        assert sleep_values == [2]
+        assert call_count["bridge"] == 1
 
     def test_registers_sigbreak_alongside_sigterm_when_present(self, monkeypatch):
         """SIGBREAK（Windows専用、存在する場合のみ）をSIGTERMと同じハンドラで登録する"""

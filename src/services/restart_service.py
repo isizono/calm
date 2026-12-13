@@ -27,6 +27,7 @@ from src.infra import lock_file
 from src.infra.detached_process import DetachedProcess, popen_detached
 from src.infra.git_repo import resolve_main_repo_root
 from src.infra.lock_file import is_process_alive
+from src.infra.plugin_install import resolve_installed_plugin_root
 from src.infra.process_signature import process_start_signature
 
 # EMBEDDING_PORTはsrc.http_configから直接取る(src.services.embedding_service
@@ -44,6 +45,8 @@ DEFAULT_SYNC_TIMEOUT_SEC = 600.0
 SUBPROCESS_TIMEOUT_SEC = 5.0
 ORPHAN_MARKER_NAME = ".orphaned_at"
 PRUNE_LSOF_TIMEOUT_SEC = 15.0
+# このプロセスがimport元にしているルート。再起動先のproject_rootとは別になりうる。
+_RUNNING_ROOT = Path(__file__).resolve().parents[2]
 
 
 def find_listen_pids(port: int) -> list[int]:
@@ -398,6 +401,8 @@ def prune_orphaned_plugin_versions(project_root: Path) -> dict:
     launcherプロセス(他セッションがまだ旧バージョンから接続中)が生きている
     可能性があるため、削除直前に`lsof`でオープン中のファイルハンドルが
     無いことも確認する。
+
+    実行中の版(`_RUNNING_ROOT`)はマーカーがあっても削除しない。
     """
     removed: list[str] = []
     skipped: list[dict[str, str]] = []
@@ -412,6 +417,9 @@ def prune_orphaned_plugin_versions(project_root: Path) -> dict:
     current = project_root.resolve()
     for entry in sorted(versions_root.iterdir()):
         if not entry.is_dir() or entry.resolve() == current:
+            continue
+        if entry.resolve() == _RUNNING_ROOT:
+            skipped.append({"path": str(entry), "reason": "running version"})
             continue
         if not (entry / ORPHAN_MARKER_NAME).exists():
             skipped.append({"path": str(entry), "reason": "not marked orphaned"})
@@ -654,7 +662,17 @@ def main() -> None:
         print(json.dumps(stop_all(), ensure_ascii=False, indent=2))
         return
 
-    project_root = Path(__file__).resolve().parent.parent.parent
+    project_root = _RUNNING_ROOT
+    installed = resolve_installed_plugin_root(_RUNNING_ROOT)
+    if installed is not None and installed.resolve() != _RUNNING_ROOT:
+        project_root = installed
+        # stderrの日本語出力が再起動の前に落ちないようにする。
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8")
+        print(
+            f"実行元 {_RUNNING_ROOT} ではなく、インストール済みの版 {installed} から再起動します",
+            file=sys.stderr,
+        )
     result = restart_all(project_root)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if not result["mcp_server"]["ok"]:

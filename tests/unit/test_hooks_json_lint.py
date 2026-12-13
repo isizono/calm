@@ -32,19 +32,27 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # Codexに無いため、Codex側登録の期待値導出から除外するスクリプト。
 # ask_answer_rewake_hook.py: 待機中のhookがidleのセッションを起こす機構
 # (asyncRewake)がCodexに無く、登録しても回答を知らせられない。
+# absent_ask_hook.py / absent_ask_session_end_hook.py: 同じくasyncRewakeで
+# 返事待ちを見張る仕組みで、Codexでは待つことも起こすこともできない。
+# idle_sweep_hook.py: 同じくasyncRewakeで放置を見張ってセッションを起こす
+# 仕組みで、Codexでは待つことも起こすこともできない。
 # sanitize_backfill_hook.py: Codexのrollout recorderは書き込みハンドルを
 # 保持しており、セッション中のrename方式書き換えはappend喪失を起こすことを
 # 実機確認済み。登録してもsupports_transcript_rewrite=Falseで即exitする（#613）。
-# recorder_autostart_hook.py: 記録役はtmux + claude CLI（$CLAUDE_PID・
-# $CLAUDE_CODE_SESSION_ATTENDED）前提の機構で、Codex側に対応する仕組みが無い。
+# recorder_session_hook.py: 記録役はtmux + claude CLI（$CLAUDE_PID）前提の
+# 機構で、Codex側に対応する仕組みが無い。
 # deny_nested_bg_hook.py: 判定対象の `claude agents --json` はClaude Code CLI
 # 固有のサブコマンドで、Codexには対応するbg起動・一覧機構が無い。
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
+    "absent_ask_hook.py",
+    "absent_ask_session_end_hook.py",
+    "idle_sweep_hook.py",
+    "ask_waiter_hook.py",
     "sanitize_backfill_hook.py",
-    "recorder_autostart_hook.py",
+    "recorder_session_hook.py",
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
 }
@@ -191,6 +199,50 @@ def test_deny_nested_bg_hook_matcher_covers_bash_and_powershell():
         assert re.fullmatch(matcher, "PowerShell"), f"matcher {matcher!r} が PowerShell にマッチしない"
 
 
+def _matchers_of(script: str) -> list[str]:
+    """hooks.json で script を登録している matcher の一覧を返す。"""
+    return [
+        block.get("matcher", "*")
+        for matcher_blocks in _load_hooks_json().get("hooks", {}).values()
+        for block in matcher_blocks
+        if any(
+            script in " ".join([entry.get("command", ""), *entry.get("args", [])])
+            for entry in block.get("hooks", [])
+        )
+    ]
+
+
+def _calm_tool_names() -> list[str]:
+    """CALM 自身の MCP ツールとして届きうる名前を、preblock_hook の allowlist から導出する。
+
+    claude.ai のコネクタ名は表示名がそのまま入る（`CALM` と付ければ大文字になる）ため、
+    コネクタ経由の名前は大文字の形も含める。
+    """
+    from hooks import preblock_hook
+
+    prefixes = list(preblock_hook.ALLOWLIST_PREFIXES)
+    prefixes += [f"mcp__claude_ai_{server.upper()}__" for server in preblock_hook._SERVER_KEYS]
+    return [f"{prefix}search" for prefix in prefixes]
+
+
+@pytest.mark.parametrize("script", ["sanitize_tool_result_hook.py", "agent_identity_hook.py"])
+def test_calm_only_hook_matcher_covers_calm_tools_only(script):
+    """CALM のツール呼び出しにしか作用しない hook は、matcher も CALM のツールに絞る。
+
+    `*` のままだと Bash・Read・Edit など全ツール呼び出しのたびに hook プロセスが
+    起動してすぐ終わるだけになる。絞りすぎると、CALM 自身のツールが届く経路
+    （プラグイン・直接登録・claude.ai コネクタ）のどれかで hook が発火しなくなる。
+    Claude Code は matcher を正規表現として扱う。
+    """
+    matchers = _matchers_of(script)
+    assert matchers, f"{script} を登録している matcher ブロックが見つからない"
+    for matcher in matchers:
+        for name in _calm_tool_names():
+            assert re.fullmatch(matcher, name), f"matcher {matcher!r} が {name} にマッチしない"
+        for name in ("Bash", "Read", "Edit", "mcp__github__create_issue", "mcp__plugin_other_tools__calmness"):
+            assert not re.search(matcher, name), f"matcher {matcher!r} が CALM 以外の {name} にマッチする"
+
+
 class TestCodexHooksJsonConsistency:
     """.codex/hooks.json (Codex CLI向けのプロジェクト層hook登録) の整合性lint。
 
@@ -223,6 +275,8 @@ class TestCodexHooksJsonConsistency:
             for event, scripts in claude.items()
             if event not in _CODEX_UNSUPPORTED_EVENTS
         }
+        # 登録できるスクリプトが1本も残らないイベントは、Codex側にキーごと置かない
+        expected = {event: scripts for event, scripts in expected.items() if scripts}
         assert codex == expected
 
 

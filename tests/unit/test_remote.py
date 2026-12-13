@@ -163,3 +163,133 @@ def _wrap_verify(mock_verify, provider):
             return None
         return access_token
     return wrapped
+
+
+class TestRemoteInstructions:
+    """リモートサーバーはローカルの指示文に、hookが無いときの頼み方を足したものを配る
+    （mountでは指示文が引き継がれないので、自分で渡す）"""
+
+    def test_remote_server_carries_remote_instructions_and_local_keeps_rules(self, monkeypatch):
+        from src.main import RULES, build_instructions
+        from src.main import mcp as internal_mcp
+        from src.remote import create_remote_server
+
+        monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
+        monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
+        monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
+
+        remote = create_remote_server()
+
+        assert remote.instructions == build_instructions(remote=True)
+        assert internal_mcp.instructions == build_instructions() == RULES
+        assert remote.instructions != RULES
+
+    def test_remote_instructions_only_add_the_note_at_the_end_of_the_ask_section(self):
+        """リモート版の注記は、頼み方の節の末尾に入る（ほかの節に紛れない）"""
+        from src.main import _REMOTE_ASK_NOTE, build_instructions
+
+        remote = build_instructions(remote=True)
+
+        section = remote.split("## 人に返事や作業を頼むとき", 1)[1].split("\n## ", 1)[0]
+        assert section.rstrip().endswith(_REMOTE_ASK_NOTE)
+
+    @pytest.mark.asyncio
+    async def test_remote_note_names_only_real_tools_and_add_ask_arguments(self):
+        """注記が名指すツール名・引数名は、実際に登録されたツールとadd_askの引数にある"""
+        import inspect
+        import re
+
+        from src.main import _REMOTE_ASK_NOTE, add_ask
+        from src.main import mcp as internal_mcp
+
+        named = set(re.findall(r"`([a-z_]+)`", _REMOTE_ASK_NOTE))
+        tools = {t.name for t in await internal_mcp.list_tools()}
+        params = set(inspect.signature(add_ask).parameters)
+
+        assert "add_ask" in named
+        assert named <= tools | params
+
+
+class TestRemoteHttpRoutes:
+    """リモートは main.py の localhost 向けHTTPルートを公開しない"""
+
+    @pytest.fixture
+    def remote_app(self, monkeypatch):
+        from src.remote import create_remote_server
+
+        monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
+        monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
+        monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
+        return create_remote_server().http_app(transport="streamable-http")
+
+    def test_local_http_routes_are_not_exposed(self, remote_app):
+        """main.py の custom_route は1本もリモートのルートに載らない"""
+        from src.main import mcp as internal_mcp
+
+        local_paths = {r.path for r in internal_mcp._get_additional_http_routes()}
+        assert "/api/asks" in local_paths  # 前提: ローカルには載っている
+        remote_paths = {getattr(r, "path", None) for r in remote_app.routes}
+        assert not (local_paths & remote_paths)
+
+    def test_mcp_endpoint_is_still_exposed(self, remote_app):
+        """MCPの口と認証まわりのルートは残る"""
+        remote_paths = {getattr(r, "path", None) for r in remote_app.routes}
+        for path in (
+            "/mcp",
+            "/authorize",
+            "/token",
+            "/register",
+            "/auth/callback",
+            "/.well-known/oauth-authorization-server",
+        ):
+            assert path in remote_paths
+
+    def test_unauthenticated_requests_are_refused(self, remote_app):
+        """認証なしの要求は、ask の口では 404、MCP の口では 401"""
+        from starlette.testclient import TestClient
+
+        with TestClient(remote_app) as client:
+            assert client.get("/api/asks").status_code == 404
+            assert client.post("/api/asks/1/answer", json={"answer": "x"}).status_code == 404
+            assert client.post("/api/asks/1/withdraw", json={}).status_code == 404
+            assert client.post("/api/asks/1/dismiss", json={}).status_code == 404
+            assert client.post("/session/register", json={}).status_code == 404
+            assert client.post("/mcp", json={}).status_code == 401
+
+
+def test_start_staleness_watchdog_watches_project_root(monkeypatch):
+    """リモートも陳腐化検知を回し、起動元のプロジェクトルートを見張る"""
+    from pathlib import Path
+
+    import src.infra.staleness_watchdog as wd_mod
+    import src.remote as remote_mod
+
+    created = {}
+
+    class FakeWatchdog:
+        def __init__(self, project_root, shutdown_callback=None, **_kwargs):
+            created["root"] = project_root
+            created["callback"] = shutdown_callback
+
+        def start(self):
+            created["started"] = True
+
+    import src.infra.inflight as inflight_mod
+
+    sent = []
+    monkeypatch.setattr(inflight_mod, "shutdown_when_idle", lambda send: sent.append(send) or True)
+    raised = []
+    monkeypatch.setattr(remote_mod.signal, "raise_signal", raised.append)
+
+    monkeypatch.setattr(wd_mod, "StalenessWatchdog", FakeWatchdog)
+    remote_mod._start_staleness_watchdog()
+
+    assert created["started"] is True
+    assert created["root"] == Path(remote_mod.__file__).resolve().parent.parent
+
+    # コールバックは処理中の呼び出しが捌けるのを待ってからSIGINTを送る
+    assert created["callback"]() is True
+    sent[0]()
+    assert raised == [remote_mod.signal.SIGINT]

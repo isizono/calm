@@ -6,7 +6,10 @@
 3. transcript差分読み → イベント抽出 → events.jsonl追記
 4. events.jsonl全読み
 5. Skill Span判定 → Span中なら即approve（安全弁: MAX_SKILL_SPAN_TURNS）
-6. check-in判定（e:toolでcheck_in/add_activityが1件でもあるか、猶予あり）
+6. 終わり際のチェックイン（止める判定はこの1本だけ。_closing_checkin_reason）
+   (a) 猶予ターン以降でcheck_in/add_activityが無い
+   (b) 完了の合図があるのに、最初のcheck_in以降にadd_logsが無い
+   どちらも1セッション1回だけblockする。委任先かどうか・記録役が付いているかで分けない
 7. nudge判定 + 状態更新 → approve
 """
 import os
@@ -20,7 +23,6 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from hooks.delegate_marker import is_delegate_activity
 from hooks.heartbeat import update_heartbeat
 from hooks.hook_state import HookState
 from hooks.hook_transcript import (
@@ -30,15 +32,15 @@ from hooks.hook_transcript import (
     extract_events,
     extract_last_activity_id,
 )
-from hooks.recorder_marker import is_recorder_attached
+from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src.harness import Harness, select_harness
 
 _BLOCK_LIMIT = 1
-# ユーザー発言がちょうどこのturn数に達した瞬間にcheck-in強制blockを1回発火する
-# (one-shot等値判定、下記143行目参照)。2だと「hi」→「continue」のような2発言で
-# 終わる軽量セッションが境界値そのものに一致してしまいほぼ確実にblockされていた。
-# 3に引き上げることで2発言以内のセッションはblockを経験しない。
+# ユーザー発言がこのturn数以上になってもcheck-inが無ければcheck-in強制blockを
+# 1セッション1回だけ発火する(発火済みはHookStateの永続フラグで判定)。2だと
+# 「hi」→「continue」のような2発言で終わる軽量セッションがほぼ確実にblockされて
+# いた。3に引き上げることで2発言以内のセッションはblockを経験しない。
 _CHECKIN_DEFER_TURNS = 3
 _MAX_SKILL_SPAN_TURNS = 20
 _NUDGE_INTERVAL = 2
@@ -96,17 +98,17 @@ def main() -> None:
 
         new_events, current_turn = extract_events(new_entries, current_turn)
 
-        # add_ask/unsubscribe_askの追跡state反映。add_tracked_ask_ids/
+        # add_ask/通知解除（resolve_ask unsubscribe、旧unsubscribe_ask）の追跡state反映。add_tracked_ask_ids/
         # remove_tracked_ask_idsは冪等な集合操作のため、登録済みask_id自体が
-        # 重複して増えることはない。ただし、tracked_ask_idsはcompact時にも
-        # 温存される（_COMPACT_PRESERVE）ため、offset_was_resetでtranscript
-        # 冒頭から再読込されると、既に消費済み（表示・追跡除外済み）の
-        # ask_idがnew_entries経由で一度だけ再追跡され、次の
-        # UserPromptSubmitで再表示されることがある（自己修復し無限ループには
-        # ならない）。
+        # 重複して増えることはない。offset_was_reset（compact・resume等）で
+        # transcript冒頭から読み直したときに、回答を知らせ終えたaskを追跡に
+        # 戻して二度知らせないよう、delivered_ask_idsにあるものは足さない。
         # identity解決（resolve_identity_by_ancestry等）には一切触れない
         # （session_idはこのStop hook呼び出し自体が受け取った実session_id）。
         registered_ask_ids, unsubscribed_ask_ids = extract_ask_registrations(new_entries)
+        if registered_ask_ids:
+            delivered = state.get_delivered_ask_ids()
+            registered_ask_ids = [a for a in registered_ask_ids if a not in delivered]
         if registered_ask_ids:
             state.add_tracked_ask_ids(registered_ask_ids)
         if unsubscribed_ask_ids:
@@ -136,46 +138,13 @@ def main() -> None:
             # activity_idを抽出して保存
             _update_checked_in_activity(state, all_events, transcript_path, harness)
 
-        if not has_checkin:
-            if current_turn == _CHECKIN_DEFER_TURNS:
-                # one-shot block: 正確にdefer turnで1回だけblock
-                state.increment_block_count()
-                reason = (
-                    "アクティビティにcheck-inしてください。"
-                    "該当するものがなければadd_activityで作成してください。"
-                )
-                if transcript_path:
-                    reason += f"\nこのセッションのtranscript path: {transcript_path}"
-                harness.emit_block(reason)
-                return
-        elif (
-            not state.get_recording_obligation_fired()
-            and not (session_id and is_recorder_attached(session_id))
-            and _has_completion_signal(all_events)
-            and not _has_add_logs_since_first_checkin(all_events)
-        ):
-            # 記録義務: 完了の合図(update_goalのsatisfiedかSendMessage)があるのに、
-            # check_in以降にadd_logsが無いときに発火する。blockするのは
-            # bg_dispatch.pyで立てた委譲先(check-in中のactivityに目印がある)だけで、
-            # 人間と対話する窓口等は次のプロンプトでの注意表示(非block)に留める。
-            # 1セッションにつき1回だけ: block_count(2回連続blockしないための
-            # 短期カウンタ、approveのたびにリセットされる)には乗せず、
-            # 専用の永続フラグ(recording_obligation_fired)で一度きりに保証する。
-            # 記録役が付いているセッションは、記録の責務が記録役に移っている
-            # ため対象外にする(nudge判定の抑制と同じ扱い)。
-            state.set_recording_obligation_fired()
-            if is_delegate_activity(state.get_checked_in_activity()):
-                state.increment_block_count()
-                harness.emit_block(
-                    "完了の合図（update_goalのsatisfiedまたはSendMessage）がありますが、"
-                    "check-in以降にadd_logsが見当たりません。経緯をadd_logsで記録してから終了してください。"
-                )
-                return
-            state.append_events([{
-                "e": "nudge",
-                "type": "record_before_finish",
-                "turn": current_turn,
-            }])
+        reason = _closing_checkin_reason(state, all_events, current_turn, has_checkin=has_checkin)
+        if reason is not None:
+            state.increment_block_count()
+            if transcript_path:
+                reason += f"\nこのセッションのtranscript path: {transcript_path}"
+            harness.emit_block(reason)
+            return
 
         # 7. nudge判定 + 状態更新 + approve
         state.reset_block_count()
@@ -213,6 +182,50 @@ def _is_in_skill_span(events: list[dict], current_turn: int) -> bool:
 
     # 直近turnにskillイベントがあるか（= skillイベントがないturnが来たらSpan終了）
     return last_skill_turn >= current_turn
+
+
+_CHECKIN_MISSING_MESSAGE = (
+    "アクティビティにcheck-inしてください。"
+    "該当するものがなければadd_activityで作成してください。"
+)
+_RECORD_MISSING_MESSAGE = (
+    "完了の合図（update_goalのsatisfiedまたはSendMessage）がありますが、"
+    "check-in以降にadd_logsが見当たりません。経緯をadd_logsで記録してから終えてください。"
+    "会話を閉じるなら、その前にsync-memoryで掃いてください。"
+)
+
+
+def _closing_checkin_reason(
+    state: HookState, events: list[dict], current_turn: int, *, has_checkin: bool
+) -> str | None:
+    """終わり際のチェックインでblockする理由を返す。blockしないならNone。
+
+    hookで止めるのはこの判定だけで、次のどちらかに当たるときに止める。
+    (a) 猶予ターン（_CHECKIN_DEFER_TURNS）以降で、check_in/add_activityが無い
+    (b) 完了の合図(update_goalのsatisfiedかSendMessage)があるのに、最初の
+        check_in以降にadd_logsが無い
+    記録は話している本人がその場で書くのが本筋なので、(b)は委任先かどうか・
+    記録役が付いているかどうかで分けず、全セッションに同じ規則を当てる。
+    (a)(b)はそれぞれ専用の永続フラグで1セッション1回に限る。(a)で一度止めた
+    セッションでも、後の(b)は止める（入口と終わり際は別の抜けを見ているため）。
+    2回連続で止めない保証は呼び出し側のblock_count（_BLOCK_LIMIT）が持つ。
+    (a)の判定は等値でなく「以上」: 1回のStopの間にturnが飛んだとき(人の発話
+    以外のuserエントリ、resumeでの読み直し、猶予ターンがskill span中だった)
+    にも発火させるため。
+    """
+    if not has_checkin:
+        if current_turn >= _CHECKIN_DEFER_TURNS and not state.get_checkin_block_fired():
+            state.set_checkin_block_fired()
+            return _CHECKIN_MISSING_MESSAGE
+        return None
+    if (
+        not state.get_recording_obligation_fired()
+        and _has_completion_signal(events)
+        and not _has_add_logs_since_first_checkin(events)
+    ):
+        state.set_recording_obligation_fired()
+        return _RECORD_MISSING_MESSAGE
+    return None
 
 
 def _has_completion_signal(events: list[dict]) -> bool:
@@ -258,15 +271,27 @@ def _turns_since_last_recording(events: list[dict], current_turn: int) -> int:
 def _update_checked_in_activity(
     state: HookState, events: list[dict], transcript_path: str, harness: Harness
 ) -> None:
-    """check_inイベントからactivity_idを抽出し、checked_in_activityを更新する。"""
-    # check_inイベントからactivity_idを取得
-    for e in reversed(events):
-        if e["e"] == "tool" and e.get("name") == "check_in" and "activity_id" in e:
-            state.set_checked_in_activity(e["activity_id"])
-            _update_checked_in_at(state, e.get("ts"))
-            return
+    """直近のcheck_in/add_activityイベントからactivity_idを抽出し、checked_in_activityを更新する。
 
-    # フォールバック: transcript全走査（add_activityのtool_result対応）
+    add_activityは作成と同時にcheck_inするため、check_in(A)の後にadd_activity(B)が
+    あればBを採る。check_in=Falseで作っただけのadd_activityは数えない。add_activityイベントにactivity_idが無い（結果が読めなかった）
+    ときと、check-in系イベントが1件もactivity_idを持たないときはtranscriptを
+    全走査して求める。
+    """
+    for e in reversed(events):
+        if e["e"] != "tool" or e.get("name") not in _CHECKIN_TOOLS or e.get("no_check_in"):
+            continue
+        if e.get("name") == "check_in" and "activity_id" not in e:
+            continue
+        if "activity_id" in e:
+            aid = e["activity_id"]
+            changed = state.get_checked_in_activity() != aid
+            state.set_checked_in_activity(aid)
+            _update_checked_in_at(state, e.get("ts"), reset=changed and e.get("name") == "add_activity")
+            return
+        break
+
+    # フォールバック: transcript全走査（add_activityの結果をイベントから読めなかった場合）
     aid = extract_last_activity_id(harness.read_transcript_entries(transcript_path))
     if aid is not None:
         if state.get_checked_in_activity() != aid:
@@ -349,13 +374,9 @@ def _handle_nudges(
     nudgeフラグの代わりにnudgeイベントをevents.jsonlに追記する。
     typeはHintServiceの値域 (record_missing / follow_up_after_decision / logs_sparse) と統一する。
 
-    記録役(別セッションでlog/materialの記録を代行するプロセス)が付いている
-    セッションでは、催促の受け手が別にいるため本関数を素通りしnudgeイベント
-    自体を生成しない。check-in強制block（本関数の対象外）には影響しない。
+    記録役(長い作業の引き継ぎで付ける別セッション)が付いていても催促は止めない。
+    記録は話している本人がその場で書くのが本筋で、記録役は引き継ぎの補助に限るため。
     """
-    if session_id and is_recorder_attached(session_id):
-        return
-
     nudge_events: list[dict] = []
 
     if current_turn > 0 and current_turn % _NUDGE_INTERVAL == 0:
@@ -408,7 +429,12 @@ def _collect_logs_sparse_nudges(
     """直近turnのadd_decisions topic_idからlogs_sparse判定を行う。
 
     HintService経由でtopic scopeの遅延hint (logs_sparse) を抽出する。
+
+    リモート接続（CALM_URL）のときは判定しない。topic_idはリモートのDBの番号で、
+    ローカルDBの同じ番号のtopicは別物であり、get_hintsはcooldownも書く。
     """
+    if is_remote_connection():
+        return []
     topic_ids: list[int] = []
     seen: set[int] = set()
     for e in decision_events:

@@ -1,4 +1,6 @@
 """feedback_service（get_feedback_entries・write_feedback_entry・add_feedback_note）の単体テスト。"""
+import pytest
+
 from src.db import get_connection
 from src.services import feedback_service as fs
 
@@ -542,3 +544,256 @@ class TestBodyLimit:
             condition={"tool": None, "all": [{"field": "text", "op": "regex", "value": "x"}]},
         )
         assert result["ok"] is False
+
+
+_UTT = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "foo"}]}
+
+
+def _names(result: dict) -> list[str]:
+    return [e["name"] for e in result["entries"]]
+
+
+class TestGetFeedbackEntriesQuery:
+    def test_query_matches_entry_name(self, temp_db):
+        _create("zsh-equals-expansion", body="区切り行は引用符で囲む")
+        _create("other", body="無関係")
+        assert _names(fs.get_feedback_entries(query="zsh")) == ["zsh-equals-expansion"]
+
+    def test_query_matches_note_body(self, temp_db):
+        _create("pane-limit", body="済んだ役を止めて空ける")
+        _create("other", body="無関係")
+        fs.add_feedback_note("pane-limit", "stumble", "no space for new pane で失敗")
+        assert _names(fs.get_feedback_entries(query="no space for new pane")) == ["pane-limit"]
+
+    def test_query_matches_condition(self, temp_db):
+        _create("rm-guard", strength="block", timing="pre_tool",
+                condition={"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "rm -rf"}]})
+        _create("other", body="無関係")
+        assert _names(fs.get_feedback_entries(query="rm")) == ["rm-guard"]
+
+    def test_query_words_are_anded_across_fields(self, temp_db):
+        """空白で区切った語はそれぞれどこかに含まれればよく、全部の語を満たすものだけ返す。"""
+        _create("tmux-split", body="paneが切れる")
+        _create("tmux-other", body="別の話")
+        assert _names(fs.get_feedback_entries(query="pane tmux")) == ["tmux-split"]
+
+    @pytest.mark.parametrize("query", ["_", "%", "a_c"])
+    def test_like_wildcards_are_literal(self, temp_db, query):
+        _create("abc", body="abc の話", condition={"tool": None, "all": []})
+        _create("xyz", body="xyz", condition={"tool": None, "all": []})
+        assert _names(fs.get_feedback_entries(query=query)) == []
+
+    def test_literal_underscore_still_matches(self, temp_db):
+        _create("snake", body="tool_input を見る", condition={"tool": None, "all": []})
+        _create("other", body="toolinput", condition={"tool": None, "all": []})
+        assert _names(fs.get_feedback_entries(query="tool_input")) == ["snake"]
+
+
+class TestGetFeedbackEntriesFilters:
+    def test_summary_shape(self, temp_db):
+        _create("summed", body="一言", ref="長い経緯", strength="block", timing="pre_tool",
+                condition={"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "x"}]})
+        fs.add_feedback_note("summed", "stumble", "踏んだ")
+        note = fs.add_feedback_note("summed", "stumble", "また踏んだ")
+
+        result = fs.get_feedback_entries(detail="summary")
+
+        assert result == {"ok": True, "entries": [{
+            "name": "summed", "body": "一言", "strength": "block", "timing": "pre_tool", "tool": "Bash",
+            "delivered_count": 0, "overridden_count": 0, "pending_stumbles": 2, "notes_count": 2,
+            "read_mark": note["read_mark"],
+        }]}
+
+    def test_summary_read_mark_is_accepted_by_update(self, temp_db):
+        _create("upd")
+        fs.add_feedback_note("upd", "note", "経緯")
+        mark = fs.get_feedback_entries(name="upd", detail="summary")["entries"][0]["read_mark"]
+        assert fs.write_feedback_entry(name="upd", action="update", body="直した", read_mark=mark)["ok"] is True
+
+    def test_timing_and_strength_filters(self, temp_db):
+        _create("utt")
+        _create("fail", timing="tool_fail", condition={"tool": None, "all": []})
+        _create("blk", strength="block", timing="pre_tool", condition={"tool": "Bash", "all": []})
+        assert _names(fs.get_feedback_entries(timing="tool_fail")) == ["fail"]
+        assert _names(fs.get_feedback_entries(strength="block")) == ["blk"]
+
+    def test_tool_filter_matches_tool_regex_and_skips_null_tool(self, temp_db):
+        _create("bash-only", timing="tool_fail", condition={"tool": "Bash", "all": []})
+        _create("calm-all", timing="tool_fail", condition={"tool": "mcp__calm__.*", "all": []})
+        _create("any-tool", timing="tool_fail", condition={"tool": None, "all": []})
+        assert _names(fs.get_feedback_entries(tool="mcp__calm__search")) == ["calm-all"]
+        assert _names(fs.get_feedback_entries(tool="Bash")) == ["bash-only"]
+
+    def test_needs_attention(self, temp_db):
+        for name in ("pending", "never", "pushed", "healthy", "noted"):
+            _create(name)
+        fs.add_feedback_note("pending", "stumble", "踏んだ")
+        fs.add_feedback_note("noted", "stumble", "踏んだ")
+        fs.add_feedback_note("noted", "note", "条件を直した")
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE feedback_entries SET delivered_count = 3 WHERE name IN ('pending', 'healthy', 'noted')")
+            conn.execute("UPDATE feedback_entries SET delivered_count = 10, overridden_count = 6 WHERE name = 'pushed'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "pending", "pushed"]
+
+    @pytest.mark.parametrize("kwargs", [{"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
+    def test_invalid_filter_values_rejected(self, temp_db, kwargs):
+        result = fs.get_feedback_entries(**kwargs)
+        assert result["ok"] is False
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_query_count_does_not_grow_with_entries(self, temp_db, monkeypatch):
+        """ノートはエントリごとに引かず、件数によらず同じ回数のクエリで返す。"""
+        def count_statements() -> int:
+            statements: list[str] = []
+            original = fs.get_connection
+
+            def traced():
+                conn = original()
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            monkeypatch.setattr(fs, "get_connection", traced)
+            fs.get_feedback_entries()
+            monkeypatch.setattr(fs, "get_connection", original)
+            return len(statements)
+
+        _create("one")
+        fs.add_feedback_note("one", "note", "n")
+        single = count_statements()
+        for i in range(5):
+            _create(f"more-{i}")
+            fs.add_feedback_note(f"more-{i}", "note", "n")
+        assert count_statements() == single
+
+
+class TestWriteFeedbackEntryPartialUpdate:
+    def test_update_without_ref_keeps_ref(self, temp_db):
+        _create("keep-ref", ref="踏み跡: 大事な経緯")
+        result = fs.write_feedback_entry(name="keep-ref", action="update", body="直した本文", read_mark=0)
+        assert result["entry"]["ref"] == "踏み跡: 大事な経緯"
+
+    def test_empty_ref_clears_ref(self, temp_db):
+        _create("clear-ref", ref="消す参照")
+        result = fs.write_feedback_entry(name="clear-ref", action="update", ref="", read_mark=0)
+        assert result["entry"]["ref"] is None
+
+    def test_update_without_condition_keeps_condition(self, temp_db):
+        """conditionを省いた更新は、条件を全件当たりにせず今の条件を保つ。"""
+        _create("narrow", condition=_UTT)
+        result = fs.write_feedback_entry(name="narrow", action="update", body="直した本文", read_mark=0)
+        assert result["entry"]["condition"] == _UTT
+        assert result["entry"]["strength"] == "notify"
+        assert result["entry"]["timing"] == "utterance"
+
+    def test_update_only_condition_keeps_body(self, temp_db):
+        _create("cond-only", body="元の本文")
+        cond = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "bar"}]}
+        result = fs.write_feedback_entry(name="cond-only", action="update", condition=cond, read_mark=0)
+        assert (result["entry"]["body"], result["entry"]["condition"]) == ("元の本文", cond)
+
+    def test_timing_change_revalidates_kept_condition(self, temp_db):
+        """timingだけ変えると、保った条件を新しいtimingで検査し直す(outputのfieldは'text'だけ)。"""
+        _create("move", condition=_UTT)
+        result = fs.write_feedback_entry(name="move", action="update", timing="output", read_mark=0)
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_update_with_nothing_to_change_rejected(self, temp_db):
+        _create("idle")
+        result = fs.write_feedback_entry(name="idle", action="update", read_mark=0)
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+
+
+class TestWriteFeedbackEntryCreateCondition:
+    def test_create_without_condition_rejected(self, temp_db):
+        result = fs.write_feedback_entry(name="all-fail", action="create", body="本文", strength="notify",
+                                         timing="tool_fail")
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert fs.get_feedback_entries(include_deleted=True)["entries"] == []
+
+    def test_create_with_explicit_empty_condition_matches_all(self, temp_db):
+        result = _create("explicit-all", timing="tool_fail", condition={})
+        assert result["entry"]["condition"] == {"tool": None, "all": []}
+
+
+class TestWriteFeedbackEntryWarnings:
+    def test_unresolvable_tool_fail_field_is_warned_but_written(self, temp_db):
+        result = _create("dead-field", timing="tool_fail",
+                         condition={"tool": "Bash", "all": [{"field": "output", "op": "regex", "value": "Bootstrap"}]})
+        assert result["ok"] is True
+        assert len(result["warnings"]) == 1
+        assert "'output'" in result["warnings"][0]
+
+    def test_utterance_regex_on_nonhuman_marker_is_warned(self, temp_db):
+        cond = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "^\\s*<cross-session-message"}]}
+        result = _create("dead-utt", condition=cond)
+        assert result["ok"] is True
+        assert len(result["warnings"]) == 1
+
+    def test_update_reports_warnings_for_kept_condition_too(self, temp_db):
+        _create("dead-kept", timing="tool_fail",
+                condition={"tool": "Bash", "all": [{"field": "stdout", "op": "regex", "value": "x"}]})
+        result = fs.write_feedback_entry(name="dead-kept", action="update", body="直した", read_mark=0)
+        assert len(result["warnings"]) == 1
+
+    def test_no_warnings_key_when_condition_resolves(self, temp_db):
+        result = _create("live", condition=_UTT)
+        assert "warnings" not in result
+
+
+class TestWriteFeedbackEntrySimilar:
+    def test_create_reports_similar_existing_entry(self, temp_db):
+        _create("tmux-pane-limit", body="tmuxのpaneが足りないときは済んだ役を止める")
+        _create("unrelated", body="まったく別のこと")
+        result = _create("tmux-pane-full", body="tmuxのpaneが足りないときは済んだ役を止めて空ける")
+        assert [s["name"] for s in result["similar"]] == ["tmux-pane-limit"]
+        assert result["similar"][0]["body"] == "tmuxのpaneが足りないときは済んだ役を止める"
+
+    def test_no_similar_key_when_nothing_is_close(self, temp_db):
+        _create("tmux-pane-limit", body="tmuxのpaneが足りないときは済んだ役を止める")
+        result = _create("zsh-quote", body="区切り行は引用符で囲む")
+        assert "similar" not in result
+
+
+class TestWriteFeedbackEntryRecoveryHints:
+    def test_duplicate_returns_existing_read_mark_and_notes(self, temp_db):
+        _create("dup")
+        note = fs.add_feedback_note("dup", "stumble", "踏んだ")
+        result = _create("dup")
+        assert result["error"]["code"] == "DUPLICATE"
+        assert result["error"]["read_mark"] == note["read_mark"]
+        assert [n["body"] for n in result["error"]["notes"]] == ["踏んだ"]
+
+    def test_create_on_deleted_name_without_read_mark_says_how_to_revive(self, temp_db):
+        _create("gone")
+        fs.write_feedback_entry(name="gone", action="delete", read_mark=0)
+        result = _create("gone")
+        assert result["error"]["code"] == "VALIDATION_ERROR"
+        assert "削除済み" in result["error"]["message"]
+        assert result["error"]["read_mark"] == 0
+        revived = _create("gone", read_mark=result["error"]["read_mark"])
+        assert revived["entry"]["deleted_at"] is None
+
+    def test_update_of_deleted_entry_says_it_is_deleted(self, temp_db):
+        _create("gone")
+        fs.write_feedback_entry(name="gone", action="delete", read_mark=0)
+        result = fs.write_feedback_entry(name="gone", action="update", body="x", read_mark=0)
+        assert result["error"]["code"] == "NOT_FOUND"
+        assert "削除済み" in result["error"]["message"]
+
+    def test_add_note_not_found_suggests_close_names(self, temp_db):
+        _create("tmux-pane-limit")
+        _create("zsh-quote")
+        result = fs.add_feedback_note("tmux-pane", "stumble", "踏んだ")
+        assert result["error"]["code"] == "NOT_FOUND"
+        assert result["error"]["candidates"] == ["tmux-pane-limit"]
+
+    def test_add_note_not_found_without_close_names_has_no_candidates(self, temp_db):
+        _create("zsh-quote")
+        result = fs.add_feedback_note("kubernetes", "stumble", "踏んだ")
+        assert result["error"]["code"] == "NOT_FOUND"
+        assert "candidates" not in result["error"]

@@ -29,6 +29,12 @@ def try_capture_signal(
         detail: traceback・自由記述
     """
     try:
+        from hooks.remote_mode import is_remote_connection
+
+        if is_remote_connection():
+            # 記録はリモートにあり、ローカルDBへ書いても誰も読まない
+            print(f"signal_capture.py skipped (remote): {kind}: {summary}", file=sys.stderr)
+            return
         from src.services.signal_service import capture_signal_safe
 
         capture_signal_safe(kind=kind, summary=summary, source=source, detail=detail)
@@ -56,6 +62,10 @@ def try_capture_guard_block(
     try:
         import sqlite3
 
+        from hooks.remote_mode import is_remote_connection
+
+        if is_remote_connection():
+            return
         from src.db import get_db_path
         from src.services.signal_service import record_signal
 

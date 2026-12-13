@@ -56,7 +56,7 @@ tag notesが未設定の場合のデフォルト構成:
 ```markdown
 ---
 date: {日付}
-source_activities: [{activity_id一覧}]
+source_activities: [{元にしたアクティビティのタイトル一覧}]
 ---
 
 # {タイトル}

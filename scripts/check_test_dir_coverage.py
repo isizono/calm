@@ -2,11 +2,13 @@
 """テストピラミッド網羅チェック: `tests/` 直下の全サブディレクトリが
 `.github/workflows/*.yml` のいずれかのjobから参照されているかを検証する。
 
-参照判定は「workflow YAMLの生テキストに `tests/<サブディレクトリ名>` という
-文字列が含まれるか」の単純な文字列マッチで行う。pytestの実行パス引数・
-`--collect-only` の対象パスいずれの書き方でも検出できる一方、ディレクトリ名が
-たまたま別の文字列（コメント等）に含まれるだけでも誤って「参照あり」判定になる
-点はこの実装のトレードオフ。
+参照判定は「workflow YAMLの生テキストに `tests/<サブディレクトリ名>` というパスが
+含まれるか」の文字列マッチで行う。名前の直後が英数字・`_`・`-`・`.` の場合は別の
+ディレクトリやファイル(`tests/int` に対する `tests/integration` 等)なので参照に
+数えない。pytestの実行パス引数・`--collect-only` の対象パスいずれの書き方でも検出
+できる一方、パスがたまたま別の文字列（コメント等）に含まれるだけでも誤って
+「参照あり」判定になる点、手動起動(workflow_dispatch)だけのworkflowからの参照も
+数える点はこの実装のトレードオフ。
 
 `tests/` 直下のサブディレクトリは動的に列挙するため、新しいテストディレクトリ
 （`tests/foo/` 等）を追加してもこのスクリプト自体の変更は不要で、workflow側に
@@ -16,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -46,8 +49,12 @@ def workflow_text(workflows_dir: Path) -> str:
 
 
 def find_unreferenced_dirs(test_dirs: list[str], combined_workflow_text: str) -> list[str]:
-    """workflowテキストに `tests/<name>` を含まないディレクトリ名一覧を返す。"""
-    return [name for name in test_dirs if f"tests/{name}" not in combined_workflow_text]
+    """workflowテキストに `tests/<name>` というパスを含まないディレクトリ名一覧を返す。"""
+    return [
+        name
+        for name in test_dirs
+        if re.search(rf"tests/{re.escape(name)}(?![\w.-])", combined_workflow_text) is None
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:

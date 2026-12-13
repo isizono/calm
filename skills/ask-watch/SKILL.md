@@ -5,7 +5,7 @@ description: 人間の判断待ちaskの受け箱をMonitorで監視し、判断
 
 # ask-watch
 
-calmのask store（`add_ask`/`get_asks`/`answer_ask`/`triage_ask`/`withdraw_ask`が読み書きする、人間の判断待ちaskのインボックス）をMonitorツールでイベント駆動監視するスキル。asksテーブルの`status='open'`件数・`last_seen_at`・id集合をポーリングし、前回値から変化を検知するたびに全open askを読み直す。表面的な主題は違っても判断構造（問いの型）が同一の同型群がないかをLLM自身が判定し、見つけたら、既に同じ型のメタaskが起票済みでない限り、「この型は今後、人間に聞かずに一般化ルールとして自己裁定してよいか」を問うメタask（`kind="meta"`）を起票する。
+calmのask store（`add_ask`/`get_asks`/`resolve_ask`が読み書きする、人間の判断待ちaskのインボックス）をMonitorツールでイベント駆動監視するスキル。asksテーブルの`status='open'`件数・`last_seen_at`・id集合をポーリングし、前回値から変化を検知するたびに全open askを読み直す。表面的な主題は違っても判断構造（問いの型）が同一の同型群がないかをLLM自身が判定し、見つけたら、既に同じ型のメタaskが起票済みでない限り、「この型は今後、人間に聞かずに一般化ルールとして自己裁定してよいか」を問うメタask（`kind="meta"`）を起票する。
 
 ## 背景
 
@@ -28,7 +28,7 @@ ask storeには「同じ判断構造の問いが繰り返されたら、機械�
 以下では使用しない:
 - 1回限りのask確認（`get_asks`を直接呼ぶだけで済む、またはユーザーが今すぐ内容を見たいだけ）
 - calm自体の使い方説明（`calm:man` skillの担当）
-- 特定1件のaskへの回答（`ask-answer` skillの担当）・トリアージ作業（`triage_ask`を直接呼べば済む）
+- 特定1件のaskへの回答（`ask-answer` skillの担当）・トリアージ作業（`resolve_ask(action="triage")`を直接呼べば済む）
 
 ## ワークフロー
 
@@ -110,7 +110,7 @@ Monitorの通知には2種類ある。`ask store changed: ...`という1行を�
 - **全件精読の理由**: 差分検知（新規askのみ確認）では今回の実害（新規に増えない古い滞留の見逃し）を再発させる。そのためStep 3では既読管理を持たず、毎回`status="open"`の全件を読み直す設計にしている
 - **同型判定に閾値を埋め込まない**: 「同型何件で起票するか」を機構側の固定ロジックにはしない。判断は都度LLM自身が行う
 - **SAは起動しない**: 「読む→判断する→MCPツールを呼ぶ」だけで完結する軽量作業であり、実装コミットのような重い処理は発生しない。イベントを検知したセッション自身が判断から起票までを完結させる
-- **withdraw_ask・answer_ask・triage_askはこのループの対象外**: 人間の裁定を待つ設計を崩さないため、これらのツールはask-watchからは呼ばない。トリアージ・回答済みのask個体は`status`が`open`から変わるため、`WHERE status='open'`のポーリングでは元々検知対象に入らない
+- **resolve_ask（answer・triage・withdraw）はこのループの対象外**: 人間の裁定を待つ設計を崩さないため、ask-watchからは呼ばない。トリアージ・回答済みのask個体は`status`が`open`から変わるため、`WHERE status='open'`のポーリングでは元々検知対象に入らない
 - **重複起票防止はDBを正とする**: state fileの`filed_meta_asks`はあくまで人間向けの参考ログで、実際の重複判定は毎回`get_asks(kind="meta")`への問い合わせで行う。state fileが欠損・不整合になってもDB照会だけで正しく動く
 - **withdraw等の代行はしない**: Step 3の重複確認でpromoted済みの型に該当するopen askを見つけても、このスキルはそれを自動withdrawしたり自己裁定したりしない。観察として短報に記載するに留める
 - **メタask自体もactivityを止める**: メタaskはトリガーとなった同型askと同じblocksを引き継ぐため、同じactivityに対して判断待ちが複数件（トリガーask＋メタask）積まれる形になる。これは意図的な設計だが、運用上の観察対象でもある。open ask件数が単調増加するようなら、ask-watch側ではなく運用ルール側の見直しをユーザーに相談する

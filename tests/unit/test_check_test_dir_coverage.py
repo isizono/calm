@@ -70,9 +70,12 @@ class TestFindUnreferencedDirs:
         combined = "path: tests/unit tests/e2e\n"
         assert find_unreferenced_dirs(["unit", "e2e"], combined) == []
 
-    def test_substring_match_does_not_require_word_boundary(self):
-        # 判定はディレクトリ名を含む文字列マッチのみ。`tests/unit-extra` のような
-        # 別ディレクトリを指すつもりの記述でも `tests/unit` は「参照あり」判定に
-        # なる(意図: シンプルさ優先。誤検知より過検知緩和側に倒す設計)。
-        combined = "path: tests/unit-extra\n"
-        assert find_unreferenced_dirs(["unit"], combined) == []
+    def test_longer_directory_name_is_not_a_reference(self):
+        """`tests/integration` や `tests/unit-extra` は `tests/int` / `tests/unit` の参照に数えない。
+        前方一致で数えると、どこからも実行されないディレクトリを見逃す。"""
+        combined = "run: pytest tests/integration tests/unit-extra tests/unit.py\n"
+        assert find_unreferenced_dirs(["int", "unit"], combined) == ["int", "unit"]
+
+    def test_path_followed_by_separator_or_quote_is_a_reference(self):
+        combined = 'run: pytest tests/unit/test_x.py "tests/e2e"\npaths: [tests/services]\nrun: pytest tests/integration'
+        assert find_unreferenced_dirs(["unit", "e2e", "services", "integration"], combined) == []

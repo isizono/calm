@@ -42,24 +42,9 @@ MCPサーバーのinstructionsにあるcheck_in・アクティビティ作成・
 
 ## 記録すべき出来事の判断基準
 
-### 経緯（add_logs）
+次の表に当たる出来事を記録せよ。経緯はadd_logs、成果物はadd_materialで書け。表は話しているセッションが使う判断基準（recording skillの発動例）と同じもので、起動時にここへ差し込まれる。
 
-次のいずれかに該当する出来事を記録せよ。
-
-- 議論で3案以上を比較し、1案を採択・却下した
-- 作業で行き詰まり、解決した
-- ユーザーの明示的な指示で方針が変わった
-- バグを観察した
-- レビュー対応で複数の指摘に対応した経緯
-
-### 成果物（add_material）
-
-次のいずれかに該当する出来事を記録せよ。
-
-- 設計たたき台・ドラフトが完成した
-- 調査・試算レポートが完成した
-- 未コミットのWIP差分・中間成果物が出た
-- 比較・分析結果（比較表等）が出た
+{{RECORDING_CRITERIA}}
 
 該当するか迷ったときは、記録する側に倒せ。
 
@@ -69,6 +54,10 @@ MCPサーバーのinstructionsにあるcheck_in・アクティビティ作成・
 
 - 既存記録の確認用: `search`・`get_activities`・`get_asks`・`get_by_ids`・`get_config`・`get_decisions`・`get_feedback_entries`・`get_goal`・`get_habits`・`get_logs`・`get_map`・`get_material`・`get_overview`・`get_sessions`・`get_signals`・`get_timeline`・`get_topics`
 - 記録本体: `add_logs`・`add_material`・`add_relation`
+  - `add_logs`: 必須引数は `items`。各要素には `topic_id`・`content` が必須である
+  - `add_material`: 必須引数は `title`・`content`・`tags`・`source` である
+    - `source` には片番号を含む出典を書け（例: `source="ユーザー発言（transcript片NNNN）"`。`NNNN` は処理中の片の番号に置き換えよ）
+  - `add_relation`: 必須引数は `source_type`・`source_id`・`targets` である
 - 片ファイルの読み取り用(実行ディレクトリ配下のみ): `Read`
 
 これ以外のツールは使うな。`add_decisions`・`check_in`・`add_activity`・`add_topic`・`add_habit`・`update_tag`・`update_material`・`retract`は持っていない。

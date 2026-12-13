@@ -298,3 +298,148 @@ class TestAnchorProtectedAndHardMax:
 
         assert out["truncated"].get("cuts"), "前提が崩れている: 削る手順が一度も走っていない"
         assert out["env"]["hints"] == ["recomposeをおすすめします"]
+
+
+class TestWholeResponseStaysUnderHardMax:
+    """truncated（cutごとのnextポインタを含む）を付けた後の応答全体が、ハード上限から
+    予算後に足されるものの分を空けた字数に収まる。pinを予算の外に出したので、
+    大きなpinでハード上限の手前まで埋まるのは普通の経路になる。"""
+
+    LIMIT = cts.TIER_FORM_BUDGET_POLICY.hard_max_chars - cts.TIER_FORM_BUDGET_POLICY.reserve_chars
+
+    def _with_pins(self, count: int, body_chars: int) -> dict:
+        response = _base_response()
+        response["anchor"]["pinned"] = {
+            "materials": [
+                {"id_raw": 100 + i, "title": f"資材{i}", "content": "m" * body_chars}
+                for i in range(count)
+            ],
+        }
+        return response
+
+    def _with_many_topics_and_logs(self, response: dict, topics: int) -> dict:
+        response["context"] = {
+            "topics": [{"id_raw": 1000 + i, "title": f"トピック{i:02d}の議題"} for i in range(topics)],
+            "decisions": _long_decisions(DECISIONS_FULL_LIMIT, 300),
+        }
+        response["catalog"] = {
+            "logs": [
+                {"id_raw": 5000 + i, "title": f"ログ{i:02d}の見出し" + "l" * 60, "topic_id_raw": 1000 + i % topics}
+                for i in range(30)
+            ],
+        }
+        return response
+
+    def test_ten_pins_of_five_thousand_chars(self):
+        response = self._with_pins(10, 5000)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_three_huge_pins_with_thirty_topics(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert out["truncated"]["cuts"], "前提が崩れている: 削る手順が働いていない"
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_huge_control_with_huge_pins(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        response["control"]["asks"] = {
+            "awaiting_answer": [
+                {"id_raw": i, "question": "問い" + "q" * 4000, "last_seen_at": "2026-01-01"}
+                for i in range(5)
+            ],
+            "awaiting_triage": [],
+        }
+        assert rb.measure_chars(response["control"]) > 20_000
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert rb.measure_chars(out) <= self.LIMIT
+
+    def test_topic_pointers_in_cuts_are_capped(self):
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        logs_cut = next(c for c in out["truncated"]["cuts"] if c["section"] == "catalog.logs")
+        assert 0 < len(logs_cut["next"]) <= cts._POINTER_TOPICS_MAX
+
+    def test_falsification_without_reserve_and_final_check_would_exceed(self):
+        """truncatedを数えずに本文だけで測っていた頃の形（本文が上限ぎりぎり）だと、
+        truncatedを足した全体は上限を超える、という裏取り。"""
+        response = self._with_many_topics_and_logs(self._with_pins(3, 40_000), topics=30)
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        body = {k: v for k, v in out.items() if k != "truncated"}
+        assert rb.measure_chars(out) - rb.measure_chars(body) > 0
+
+
+def _pinned_decisions_response(count: int, reason_chars: int) -> dict:
+    return _base_response(
+        anchor={
+            "activity": _activity(),
+            "pinned": {
+                "decisions": [
+                    {"id_raw": 100 + i, "title": f"dec {i}", "reason": "r" * reason_chars}
+                    for i in range(count)
+                ]
+            },
+        },
+    )
+
+
+class TestPinnedCutAccounting:
+    """件数の上限でスタブにした後、ハード上限でさらに縮めたときのcutsの記録。"""
+
+    def test_pinned_cut_is_reported_in_a_single_row(self):
+        """件数の上限で切った行とハード上限で縮めた行を、anchor.pinnedの1行に畳む
+        （2行並ぶと先の行のkeptが古いまま残り、実際の件数と食い違う）。"""
+        out = rb.apply_budget(_pinned_decisions_response(12, 3500), cts.TIER_FORM_BUDGET_POLICY)
+        rows = [c for c in out["truncated"]["cuts"] if c["section"] == "anchor.pinned"]
+        assert len(rows) == 1
+        assert rows[0]["hard_max"] is True
+        decisions = out["anchor"]["pinned"]["decisions"]
+        full = [d for d in decisions if "reason" in d and not d.get("content_truncated")]
+        # keptは本文を全文のまま残した要素の数。件数の上限で先にスタブにした要素は数えない
+        assert rows[0]["kept"] == len(full)
+        assert rows[0]["kept"] + rows[0]["cut"] == 12
+
+
+class TestStubDictIsNotStubbedTwice:
+    def test_latest_log_stubbed_once_keeps_original_chars(self):
+        """ハード上限の2回目の削りでも、既にスタブにしたcontext.latest_logは
+        もう一度スタブにしない（charsが元の本文の字数のまま、cutは1件）。"""
+        latest_log = {"id_raw": 9, "title": "log", "content": "L" * 12000}
+        original_chars = rb.measure_chars(latest_log)
+        response = _base_response(
+            control={"goal": {"label": "undefined", "big": "g" * 40000}},
+            context={"latest_log": latest_log},
+        )
+        response["anchor"]["activity"]["description"] = "d" * 50
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        stub = out["context"]["latest_log"]
+        assert stub["chars"] == original_chars
+        assert stub["title"] == "log"
+        row = next(c for c in out["truncated"]["cuts"] if c["section"] == "context.latest_log")
+        assert row["cut"] == 1
+
+
+class TestCappedSectionFlagMeasuresTheValue:
+    def test_tag_notes_just_under_cap_raise_no_flag(self):
+        """天井はenv.tag_notesの値そのものの字数で測る。値が天井以内なら畳まず、旗も立てない。"""
+        item = {"tag": "domain:x", "notes": ""}
+        item["notes"] = "n" * (CHECKIN_TAG_NOTES_CAP_CHARS - rb.measure_chars([item]) - 5)
+        assert rb.measure_chars([item]) <= CHECKIN_TAG_NOTES_CAP_CHARS
+        response = _base_response(env={
+            "tag_notes": [dict(item)],
+            "coverage": {"decisions": "0/0", "materials": "0/0", "logs": "0/0"},
+            "session": {},
+        })
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert out["env"]["tag_notes"] == [item]
+        assert "truncated" not in out
+
+    def test_falsification_tag_notes_over_cap_raise_the_flag(self):
+        item = {"tag": "domain:x", "notes": "n" * (CHECKIN_TAG_NOTES_CAP_CHARS + 10)}
+        response = _base_response(env={
+            "tag_notes": [item],
+            "coverage": {"decisions": "0/0", "materials": "0/0", "logs": "0/0"},
+            "session": {},
+        })
+        out = rb.apply_budget(response, cts.TIER_FORM_BUDGET_POLICY)
+        assert out["truncated"]["tag_notes_over"] is True

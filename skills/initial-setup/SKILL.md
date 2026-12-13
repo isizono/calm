@@ -30,7 +30,7 @@ auto-memoryに既存のユーザーペルソナ（userタイプ）があれば�
 
 ペルソナに合わせて、次の3つだけを短く案内する。詳細は [man](../man/SKILL.md) に任せる。
 
-- 基本サイクル: 作業を始めたら `/calm:activity-start`、再開は `/calm:check-in`、終わる前に `/calm:sync-memory`
+- 基本サイクル: 作業を始めたら `/calm:activity-start`、再開は `/calm:check-in`。記録と終わり際の `/calm:sync-memory` はAIが自分で行う
 - 新しいプロジェクトを始めるときは `/calm:setup`
 - 困ったら `/calm:man`
 

@@ -18,6 +18,7 @@ from src.services.activity_service import add_activity, update_activity
 from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
 from src.services.topic_service import add_topic
+from tests.helpers import insert_legacy_open_question_decision
 
 
 def _activity(title: str = "a1") -> int:
@@ -31,6 +32,8 @@ def _decision(title: str = "決定", topic_id: int | None = None) -> int:
         topic_id = add_topic(title=f"topic-{title}-{time.time()}", description="d", tags=["domain:test"])[
             "topic_id"
         ]
+    if title.startswith("[議論中]"):
+        return insert_legacy_open_question_decision(title, topic_id)
     result = add_decisions(
         [{"topic_id": topic_id, "decision": title, "reason": "理由", "tags": ["domain:test"]}]
     )
@@ -304,6 +307,7 @@ class TestBoundStatesAsk:
             conn.close()
         assert states[("ask", open_ask)]["state"] == "pending"
         assert states[("ask", answered_ask)]["state"] == "done"
+        assert states[("ask", answered_ask)]["ask_status"] == "answered"
         assert states[("ask", promoted_ask)]["state"] == "done"
         assert states[("ask", dismissed_ask)]["state"] == "done"
         assert states[("ask", withdrawn_ask)]["state"] == "gone"
@@ -834,6 +838,21 @@ class TestRule10BoundDone:
         assert block["next"]["what"] == "「子作業が終わる」の束縛先は子のgoalが達成で閉じた。確かめてsatisfiedに書く"
 
 
+    def test_answered_untriaged_ask_points_to_triage(self, temp_db):
+        act = _activity()
+        goal_id = _new_goal(act, conditions=[{"statement": "作業を進める", "actor": "claude"}])["goal_id_raw"]
+        ask_id = _ask(act, "AとBのどちら？")
+        ak.answer_ask(ask_id, "A")
+        conn = get_connection()
+        try:
+            block = gs.build_goal_block_by_goal_id(conn, goal_id)
+        finally:
+            conn.close()
+        assert block["next"]["rule"] == 10
+        # update_goal で閉じ直させず、振り分けで条件ごと閉じさせる
+        assert "resolve_ask(action=\"triage\")" in block["next"]["what"]
+        assert "satisfiedに書く" not in block["next"]["what"]
+
 class TestRule11ClaudeTurn:
     def test_plain_claude_condition(self, temp_db):
         act = _activity()
@@ -1011,10 +1030,11 @@ class TestRule13And14:
 class TestOpenQuestions:
     def test_open_ask_and_pending_open_question_decision_appear(self, temp_db):
         act = _activity()
+        # goalが無いうちに積んだaskは人の条件に結ばれないので、未決として残る
+        _ask(act, "残ってる問い")
         goal_id = _new_goal(
             act, conditions=[{"statement": "c1", "actor": "claude", "state": "satisfied", "note": "済"}]
         )["goal_id_raw"]
-        _ask(act, "残ってる問い")
         question_decision = _decision("[議論中] 未決着の論点")
         relation_service.add_relation("activity", act, [{"type": "decision", "ids": [question_decision]}])
 
@@ -1049,11 +1069,12 @@ class TestOpenQuestions:
 
     def test_overflow_shows_count(self, temp_db):
         act = _activity()
+        # goalが無いうちに積んだaskは人の条件に結ばれないので、未決として残る
+        for i in range(4):
+            _ask(act, f"問い{i}")
         goal_id = _new_goal(
             act, conditions=[{"statement": "c1", "actor": "claude", "state": "satisfied", "note": "済"}]
         )["goal_id_raw"]
-        for i in range(4):
-            _ask(act, f"問い{i}")
         conn = get_connection()
         try:
             block = gs.build_goal_block_by_goal_id(conn, goal_id)
@@ -1197,10 +1218,11 @@ class TestGetGoal:
 
     def test_judge_ready_includes_open_questions(self, temp_db):
         act = _activity()
+        # goalが無いうちに積んだaskは人の条件に結ばれないので、未決として残る
+        _ask(act, "残ってる問い")
         goal_id = _new_goal(
             act, conditions=[{"statement": "c1", "actor": "claude", "state": "satisfied", "note": "済"}]
         )["goal_id_raw"]
-        _ask(act, "残ってる問い")
 
         by_goal = gs.get_goal(goal_id=goal_id)
         assert by_goal["label"] == "judge_ready"
@@ -1219,11 +1241,12 @@ class TestGetGoal:
 
     def test_open_questions_overflow_shows_count(self, temp_db):
         act = _activity()
+        # goalが無いうちに積んだaskは人の条件に結ばれないので、未決として残る
+        for i in range(4):
+            _ask(act, f"問い{i}")
         goal_id = _new_goal(
             act, conditions=[{"statement": "c1", "actor": "claude", "state": "satisfied", "note": "済"}]
         )["goal_id_raw"]
-        for i in range(4):
-            _ask(act, f"問い{i}")
         result = gs.get_goal(goal_id=goal_id)
         assert len(result["open_questions"]) == 3
         assert result["open_questions_more"] == 1

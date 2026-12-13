@@ -35,8 +35,14 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ)・Stop
 | 環境変数名 | デフォルト | 説明 |
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
+| `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
+| `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。セッション開始時の一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（`get_config`の`ask_presentation`）の両方が読むため、`~/.claude/settings.json`の`env`と、サーバーを別に起動しているならその環境の両方に置く |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
+| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。記録役が付いているセッションでは、記録役が書いた分は書き直さず、記録役が退避した決定事項の候補を閉じさせる。Claudeのサブスクリプションではメインの会話のキャッシュが1時間持つため、50分くらいまでなら起こしたときの読み直しがキャッシュから安く済む（起こすのは指定より少し遅れる。APIキー利用では5分で切れるので、値によらず読み直しは同じ費用。キャッシュの持ちはClaude Code側の仕様で変わりうる）。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
+| `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
+| `CALM_STALE_AUTOCLOSE_DAYS` | `30` | 止まった作業（続いているプロジェクトでないdomainのin_progress・pending・期限切れsnoozedアクティビティ。intentは問わない）を、動きの無い日数がこの値に達したら自動で閉じる。CALM開発のように作る仕事が続くdomain、askボードに出ている作業、pinされた作業、未判定goalの作業、未完了の作業と繋がっている作業は残す。0で無効。ベータ機能 stale-autoclose を有効にしたときだけ効く。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | アクティビティ一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_TIER2_MAX_ITEMS` | `5` | アクティビティ一覧の『優先』に出す件数の上限。一覧はCALMサーバーが組むため、変更はサーバーの再起動後に効く。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（`CALM_TOTAL_INJECTION_BUDGET_CHARS`（既定12000）を超える値にすると一覧が出なくなる） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
@@ -52,6 +58,22 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ)・Stop
 | `CALM_SEARCH_HEALTH_DEGRADED_RATIO` | `0.2` | 検索の縮退率がこの値以上なら異常とみなす閾値 |
 | `CALM_SEARCH_HEALTH_QE_FIRE_FLOOR` | `0.0` | クエリ拡張の発火率がこの値以下なら異常とみなす閾値 |
 | `CALM_PROJECTION_MANIFEST_MAX_ITEMS` | `30` | intelligently habitsマニフェストの掲載件数上限 |
-| `CALM_PROJECT_ROOT` | 自動解決（`CLAUDE_PLUGIN_ROOT` → `git rev-parse --git-common-dir`） | `embedding_server`を起動するプロジェクトルート。優先順位は 明示設定 → プラグイン実行時は`CLAUDE_PLUGIN_ROOT`の値から自動設定 → `embedding_server`自身の`git rev-parse --git-common-dir`解決 → いずれも失敗した場合はRuntimeError。加えて`/calm:restart`（強制再起動）実行時は、上記のいずれでも未設定であれば`restart_service`自身も同じgit-common-dir解決（gitリポジトリでなければ実行時のプロジェクトルート）で先回りして設定する。通常は自動解決されるため設定不要だが、いずれの自動解決にも失敗する環境（gitリポジトリ外かつ`CLAUDE_PLUGIN_ROOT`も未設定）では明示設定が必要 |
+| `CALM_PROJECT_ROOT` | 自動解決（`CLAUDE_PLUGIN_ROOT` → `git rev-parse --git-common-dir`） | `embedding_server`を起動するプロジェクトルート。優先順位は 明示設定 → プラグイン実行時は`CLAUDE_PLUGIN_ROOT`の値から自動設定 → `embedding_server`自身の`git rev-parse --git-common-dir`解決 → いずれも失敗した場合はRuntimeError。加えて`/calm:restart`（強制再起動）実行時は、上記のいずれでも未設定であれば`restart_service`自身も同じgit-common-dir解決（gitリポジトリでなければ再起動に使うプロジェクトルート）で先回りして設定する。通常は自動解決されるため設定不要だが、いずれの自動解決にも失敗する環境（gitリポジトリ外かつ`CLAUDE_PLUGIN_ROOT`も未設定）では明示設定が必要 |
 
 環境変数は `CALM_` 接頭辞に統一されている。旧名（`CCM_` / `CC_MEMORY_`）も当面はフォールバックとして読まれるが、新名が設定されていればそちらが優先される。
+
+### ベータ機能
+
+まだ固まっていない機能は、main に入っていても既定では動かない。使うときは `~/.claude/settings.json` の `env` に `CALM_BETA` を書き、有効にする機能の名前をカンマ区切りで並べる（例: `"CALM_BETA": "absent-ask,panes"`）。未設定ならすべて無効。hook と、Claude が Bash で動かすスクリプトはセッションの環境を受け継ぐので、書いたら新しく開いたセッションから効く（Claudeに渡す指示文はベータ機能の有無で変えないので、MCPサーバーの再起動は要らない）。一覧に無い名前は無視される。
+
+フラグは `src/beta.py` の `is_enabled` で読む。機能の一覧は同じファイルの `BETA_FEATURES` が正で、下の表はそれと揃える。
+
+| 機能名 | 中身 |
+|---|---|
+| `absent-ask` | 応答の最後の依頼欄（`## 依頼`）に人の返事が無いまましばらく経つと、依頼欄を自動でaskにして受け箱へ回し、回答が来たらセッションを起こす。待ち時間は `CALM_ABSENT_ASK_MINUTES`。無効なら依頼欄は会話の中に残るだけで、askは作られない。作り済みの自動askは、無効にした後も人がそのセッションに戻れば（発話でも `/clear` でも）取り下げられる |
+| `idle-sweep` | 人の発話が途絶えてしばらく経ったら、セッションを起こして記録の取りこぼしを無言で掃かせる。待ち時間は `CALM_IDLE_SWEEP_MINUTES` |
+| `recorder` | 記録役（別セッションで記録だけをする補助）を `scripts/recorder.py start` で付けられるようにする。記録は話しているセッションがその場で書くのが本筋で、記録役は長い作業を引き継ぐときだけ明示的に付ける。自動では付かない |
+| `panes` | 子セッション・相談役を `scripts/spawn_pane.py` で tmux の新しいウィンドウに対話セッションとして起こせるようにする（窓口が tmux の中で動いているときだけ）。ペインの子は報告のあとも残り、続きを頼める。無効なら子は bg（`claude --bg`）の単発で振り、報告したら終わる |
+| `stale-autoclose` | 止まった作業（続いているプロジェクトでないdomainの in_progress・pending・期限切れ snoozed）を、動きの無い日数が `CALM_STALE_AUTOCLOSE_DAYS`（既定30日）に達したらセッション開始時に自動で閉じ、閉じたものをその回の注入に一度だけ出す。CALM開発のように作る仕事（implement・design・fix・refactor）が4分の1以上を占めるdomainの作業、askボードに出ている作業、pinされた作業、未判定goalに紐づく作業、未完了の作業と依存・後から作られた関連で繋がる作業は残す。閉じたものは `check_in` で再開できる |
+| `improvement-notes` | セッション開始時に、使っていて気づいた改善案を作業を止めずに `report_signal(kind="friction")` へ残すよう一言添える。リモート接続でも出る。残した案は定期の改善スキャンが拾う |
+| `skill-cards` | 手順カード（手順・ワークフロー・長めのルール）を、発話に関係するときだけそのターンに届ける（`hooks/skill_card_hook.py`）。当たったカードの見出し（短いものは本文ごと）が出て、何も当たらなければ何も出ない。sync-memory が、その場で通った手順をカードに書く。カードを書く・開く・アーカイブするツール（`write_skill_card` / `get_skill_cards`）はフラグに関係なく使える |

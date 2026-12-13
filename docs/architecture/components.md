@@ -102,7 +102,7 @@ graph TB
 
 ### 3.1 永続化基盤
 
-- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード
+- `src/db.py`: SQLite接続・yoyoによるマイグレーション実行・sqlite_vec拡張ロード。サーバー（手元のHTTPサーバー・リモートサーバー）の起動時にマイグレーションの後で `ANALYZE` を流し、クエリプランナの統計（`sqlite_stat1`）を取り直す（`refresh_planner_stats`。失敗しても起動は続ける）。sqlite_vecとyoyoは使う関数の中で読み込み、`import src.db` だけのhookに読み込みの時間を払わせない
 - `src/config.py`: DB_PATH等の環境設定
 - 永続化先のDB実体は `~/.claude/.claude-code-memory/discussion.db`（auto-memoryに記録あり）
 
@@ -124,6 +124,8 @@ graph TB
 | `ask_service` | asks（判断委譲。open→answered→promoted/dismissed、open→withdrawnの状態遷移） |
 | `goal_service` | goals / goal_conditions / goal_activities（activityの終了条件） |
 | `overview_service` | 4節の窓を集計する読み取り専用サービス（activities / asks横断） |
+| `workflow_audit_service` | 詰まり・摩擦を検出器ごとに数える点検サービス（既定は読み取り専用。記録時のみ資材とsignalを書く） |
+| `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し
 
@@ -145,6 +147,7 @@ graph TB
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
+- `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
 
 ### 3.3b エクスポート・インポート基盤
 
@@ -184,14 +187,17 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
 | `hooks/session_start_hook.py` | SessionStart（`compact`） | check-in中のアクティビティの立ち位置とtranscript pathの表示 |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
-| `hooks/recorder_autostart_hook.py` | SessionStart（`*`） | `CALM_RECORDER=1`のとき記録役セッションを自動で付ける |
+| `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
 | `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理） |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
-| `hooks/sanitize_tool_result_hook.py` | PostToolUse（`*`。calmツール以外は素通し） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
-| `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたらidleセッションを起こす |
+| `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
+| `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
+| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る） |
+| `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
+| `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |
 
 共通基盤:
@@ -199,8 +205,9 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `hooks/hook_state.py`: 状態ファイル群（`block_count` / `transcript_offset` / `current_turn` / `checked_in_activity`）と events.jsonl の読み書きを一元化（`HookState` クラス）。永続化先は `~/.claude/.claude-code-memory/state/`
 - `hooks/hook_transcript.py`: transcriptの差分抽出
 - `hooks/heartbeat.py`: `stop_hook`から呼ばれるheartbeat更新の隔離モジュール（独立したhookイベントではない）
+- `hooks/remote_mode.py`: リモート接続（`CALM_URL`）の判定。リモート接続では記録と番号がリモートのDBにあるため、ローカルDBを読み書きするhookの処理（圧縮直後の立ち位置表示、heartbeat、feedback、askの見張りと通知、ID表示のタイトル差し込み、生ID参照の変換、記録役のtopic候補、signalの記録）を飛ばす。hookをサーバー経由にするまでの当座の手当て。判定はhookのプロセスの環境変数を見るので、`CALM_URL`はClaude Code（Codex）を起動するシェルの環境に置く。MCPサーバー個別のenv（`claude mcp add -e`、Codexの`[mcp_servers.*.env]`）にだけ書くとlauncherはリモートへつなぐがhookからは見えず、ローカルDBを読み書きする。claude.aiのコネクタとローカルのプラグインhookを一緒に使う構成も判定できない
 - `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
-- `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理。記録役が付いているセッションではStop hookの記録催促を抑制する
+- `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理（二重起動の防止と生死の確認に使う。記録役が付いていてもStop hookの記録催促は止めない）
 - `hooks/recorder_watch.py`: 記録役セッションの見張り（Stop hook、asyncRewake）。プラグイン共通の`hooks/hooks.json`には登録せず、記録役の実行ディレクトリにだけ動的生成されたsettings.json経由でサブプロセス起動される
 
 ### 4.2 skills/
@@ -228,7 +235,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `skills/memory-export`: 他インスタンスへ渡すexportバンドルの作成ガイド
 - `skills/memory-import`: 他インスタンスのexportバンドルの衝突裁定・取り込みガイド
 - `skills/ask-compose` / `skills/ask-answer` / `skills/ask-distill` / `skills/ask-watch`: 判断委譲（asks）の起票構成・回答・同型メタask起票・滞留監視
-- `skills/board`: Claude同士の非同期のやり取り（質問・周知・意見募集・事前の声かけ）を掲示板トピックへの投稿としてガイド
+- `skills/board`: Claude同士の非同期のやり取りに使う掲示板トピックの扱い方をガイド。使い方は立てたClaudeが決めてトピックの説明に書く
 - `skills/project-setup` / `skills/coding-project-setup`: 新規domainの知識フレームセットアップ
 - `skills/restart`: MCPサーバーの強制再起動
 - `skills/rule-placement`: 一般化ルールの配信経路（habits/tag-notes/rules等）判定
@@ -238,6 +245,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 ### 4.3 フロー層 service
 
 - `src/services/checkin_tier_service.py`: check-inの本体実装。アクティビティに紐づく tag-notes・資材カタログ・pinned・関連decisions・recent logs を anchor/control/context/catalog/env の5枠に分けて一括取得し、coverage と recompose hints を計算する (recompose hint は HintService 経由)。`src/services/checkin_queries.py` はこのモジュールと差分通知middlewareが共有するクエリヘルパーと`checkin_scope`のみを持つ
+- `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査と、止まった作業（ベータ機能 stale-autoclose、続いているプロジェクトでないdomainのin_progress・pending）のactivityを判定して閉じる（`closed_by='auto'`）。SessionStart hookが一覧を組み立てる前に呼ぶ。未判定のgoalには触れない
 - `src/services/hint_service.py`: hint一元化（`get_hints(scope, target_id) -> list[Hint]`）。recompose_bootstrap / recompose_delta / logs_sparse / direction_overflow / activity_cleanup / notes_over_budget を統一フォーマット（`Hint`型）で返す。follow_up_after_decision / record_missingはevents.jsonl状態が必要なため本module自体では判定せず、Stop hookが生成しつつtype名だけ本moduleに合わせて統一する。delivery_hint で immediate (check_in 同期注入) と deferred (Stop hook → events.jsonl → UserPromptSubmit 注入) を分岐する
 - `src/services/habit_service.py`: habitのCRUD。書き込み後は`habit_projection`経由で`~/.claude/rules`配下の自動生成ファイルへ投影する。`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェストとして投影される
 
@@ -249,7 +257,8 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
-Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。完了の合図があるのにcheck_in以降add_logsが無いときは、bg_dispatch.pyで立てた委譲先（宛先activityに目印あり）だけblockし、それ以外はrecord_before_finish nudgeに留める
+Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
+                       → idle_sweep_hook（asyncRewake、ベータ idle-sweep）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```
@@ -273,16 +282,19 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 
 ### 6.1 プロセス起動・ブリッジ
 
+- `src/ask_board/`: askを人が裁く端末のボード（curses）。`/api/asks`系のHTTP APIだけを使い、DBは開かない。既定の手元URLにつなぐときはlauncherと同じ手順でサーバーを起こし、開いている間は`/session/register`（`ledger: false`）を再送してサーバーを止めない。使い方は`docs/ask-board.md`
+- `src/work_board/`: 作業（activity）がどこで止まっているか・誰の番か・どこまで進んだかを見て、状態変更や人が判定する条件の解決をする端末のボード（curses）。`/api/activities/board`・`/api/activities/{id}/progress` などのHTTP APIだけを使い、DBは開かない。止まり方の分類は`src/services/work_board_service.py`。サーバーの起こし方と登録はask_boardの`ServerKeeper`を共有する。使い方は`docs/work-board.md`
 - `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）
 - `src/main.py`: FastMCPサーバーエントリ（HTTPモード起動の本体）
 - `src/http_config.py`: HTTPサーバー設定
 - `src/infra/session_manager.py`: HTTPセッションカウントと自動停止ウォッチドッグ。セッション数0で猶予期間後にshutdown。heartbeat途絶からliveness TTL失効までの猶予は`CALM_SESSION_LIVENESS_TIMEOUT_SEC`（既定300秒、0で無効化）
-- `src/infra/staleness_watchdog.py`: セッション数と無関係に、起動時ロードコードとディスク上の内容の乖離（プラグインアップデート）を検知して自死する経路
+- `src/infra/staleness_watchdog.py`: セッション数と無関係に、起動時ロードコードが古くなったこと（起動元の内容の変化、またはプラグイン更新によるinstallPathの付け替え）を検知して自死する経路。手元のHTTPサーバーとリモートサーバーの両方で回す
 - `src/infra/inflight.py`: 処理中MCPリクエスト数の計測と、0件になってからSIGINTを送るシャットダウンガード。両ウォッチドッグが共通のシャットダウン経路で使う
 - `src/infra/lock_file.py`: プロセス間ロック
 - `src/infra/cli_session.py`: Claude Code CLIプロセスが公開するsession fileの読み取り専用アクセサ（セッション別名解決の基盤）
 - `src/infra/git_repo.py`: git worktree配下からmain repoルートを解決する共有ユーティリティ（`launcher.py` / `restart_service.py`が利用）
 - `src/env_compat.py`: 環境変数の新旧名（`CALM_*` / 旧`CCM_*`・`CC_MEMORY_*`）フォールバック解決
+- `src/beta.py`: ベータ機能のフラグ。`CALM_BETA`に並べた機能名だけを有効にする（既定はすべて無効）。hook・scripts・サーバーのどこからでも`is_enabled`で読む
 
 ### 6.2 リモート公開
 

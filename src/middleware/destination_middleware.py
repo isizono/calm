@@ -92,7 +92,7 @@ _BOARD_TAG_QUERY = """
 
 # boardトピックとトピック同士でrelatedな(1段の)他トピックのID。board skillの
 # 手順ではboardトピックは元トピックにrelatedで結ばれ、[議論]アクティビティを
-# 立てない質問・周知・事前の声かけではboardトピック自身へcheck-inする者がいない
+# 立てない運用ではboardトピック自身へcheck-inする者がいない
 # ため、宛先候補は元トピック側で作業しているセッションから拾う必要がある。
 # relations_viewは双方向に展開済みなので正規化方向(activity<topicの並びとは
 # 別のtopic-topic間のsource_id<target_id)を気にせず引ける。
@@ -310,7 +310,7 @@ def _maybe_inject_board(result: Any) -> _Outcome | None:
         if not board_topic_ids:
             return (_REASON_NOT_BOARD_TOPIC, 0)
 
-        # 質問・周知・事前の声かけでは[議論]アクティビティを立てないため、boardトピック
+        # [議論]アクティビティを立てない運用では、boardトピック
         # 自身へcheck-inする者がいないことが多い。元トピック(1段関連)側で作業している
         # セッションも候補に含める。
         candidates = _fetch_nearby_candidates(conn, set(board_topic_ids), caller_session_id)

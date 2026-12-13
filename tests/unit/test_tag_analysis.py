@@ -516,6 +516,31 @@ class TestIntegration:
                 break
         assert pair_found
 
+    def test_material_tags_counted_in_usage_and_co_occurrence(self, temp_db):
+        """material に付いたタグも使用数・共起に数える
+
+        数えていなかったため、主に material で使うタグが使用数1の孤児として報告されていた。
+        """
+        from src.services.material_service import add_material
+
+        for i in range(3):
+            add_material(
+                title=f"M{i}", content="C", source="test",
+                tags=["domain:test", "heavy-on-materials", "paired-on-materials"],
+            )
+        add_topic(title="T1", description="D", tags=["domain:test", "heavy-on-materials"])
+
+        result = analyze_tags(min_usage=2)
+        assert "error" not in result
+
+        orphan_tags = {o["tag"] for o in result["orphans"]}
+        assert "heavy-on-materials" not in orphan_tags
+        pair = next(
+            co for co in result["co_occurrences"]
+            if {co["tag_a"], co["tag_b"]} == {"heavy-on-materials", "paired-on-materials"}
+        )
+        assert pair["raw_count"] == 3
+
     def test_decision_and_log_co_occurrence(self, temp_db):
         """decision_tagsとlog_tagsでも共起が集計される"""
         topic = add_topic(title="T1", description="D", tags=["domain:test"])

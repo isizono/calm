@@ -8,7 +8,6 @@ stdinからのJSON-RPCメッセージをStreamable HTTP経由で転送する。
 import asyncio
 import atexit
 import contextlib
-import itertools
 import json
 import logging
 import os
@@ -116,6 +115,9 @@ MAX_RETRIES: int | None = _read_max_retries()
 # backoff 上限（秒）。指数的に伸びる sleep を一定でキャップし、
 # 長時間のHTTPサーバー復旧待ちでもリトライ間隔を上限内に抑える。
 BACKOFF_CAP_SEC = 60
+
+# bridgeの接続時間を測る時計（テストで差し替えられるよう名前を介して呼ぶ）
+_monotonic = time.monotonic
 
 # bridge identity ヘッダ名。全MCPリクエストに付与し、calm server 再起動を
 # またいで安定な呼び出し元識別子として src/infra/session_identity.py が読む。
@@ -360,7 +362,7 @@ def _resolve_server_stderr_target():
         stderr_log.close()
 
 
-def _start_http_server() -> bool:
+def _start_http_server(root: tuple[Path, str] | None = None) -> bool:
     """HTTPサーバーをデーモンとして起動する。
 
     起動元ルートの解決は`_resolve_server_root()`に委ねる。そのルート配下の
@@ -372,21 +374,24 @@ def _start_http_server() -> bool:
     変更しない）。
     stderrは可能ならDEVNULLではなくファイルへ向ける（肥大しないよう起動のたびに
     上書きする。蓄積した過去ログが必要になるケースは想定していない）。
+
+    rootを渡すと、そのルート（とsource）から起動する（askボードがプラグインの
+    インストール先を自分で解決して起動するとき用）。
     """
-    root, source = _resolve_server_root()
-    logger.info(f"Starting HTTP server from {source} root: {root}")
-    python = str(root / ".venv" / "bin" / "python") if source == "installed" else sys.executable
+    root_dir, source = root if root is not None else _resolve_server_root()
+    logger.info(f"Starting HTTP server from {source} root: {root_dir}")
+    python = str(root_dir / ".venv" / "bin" / "python") if source == "installed" else sys.executable
     env = os.environ.copy()
     for name in env_names("CALM_PROJECT_ROOT"):
         env.pop(name, None)
-    env["CALM_PROJECT_ROOT"] = str(root)
+    env["CALM_PROJECT_ROOT"] = str(root_dir)
     try:
         with _resolve_server_stderr_target() as stderr_target:
             popen_detached(
                 [python, "-m", "src.main", "--transport", "http"],
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_target,
-                cwd=str(root),
+                cwd=str(root_dir),
                 env=env,
             )
     except OSError as e:
@@ -396,8 +401,11 @@ def _start_http_server() -> bool:
     return True
 
 
-def _ensure_server_running() -> bool:
-    """ヘルスチェック -> 起動 -> 待機のフロー。成功でTrue、タイムアウトでFalse。"""
+def _ensure_server_running(root: tuple[Path, str] | None = None) -> bool:
+    """ヘルスチェック -> 起動 -> 待機のフロー。成功でTrue、タイムアウトでFalse。
+
+    rootは`_start_http_server`にそのまま渡す（省略時は`_resolve_server_root()`）。
+    """
     if _is_server_running():
         return True
     # ロックファイルが存在する場合、別のランチャーが起動中の可能性がある。
@@ -406,22 +414,32 @@ def _ensure_server_running() -> bool:
     # いる場合はstale lockとして削除し、新規起動する（ポートの生死はここでは
     # 見ない。acquire()とmcp.run()の間にポート未listenの窓があり、ここで
     # ポートを見ると起動直後の正常なサーバーをstale誤判定しうるため）。
+    # 待機中も、自分で起動していない間はロックを読み直す。停止処理中の旧サーバー
+    # （ポートは閉じたがロックはまだ残っている）を見て待ちに入った場合、その
+    # ロックが消えた時点で起動しないと、誰もサーバーを起動しないまま待ち切ってしまう。
     from src.infra.lock_file import LOCK_FILE, is_lock_stale
     from src.infra.lock_file import read as read_lock
 
-    lock_info = read_lock()
-    if lock_info is not None and is_lock_stale(lock_info):
-        logger.info(f"Removing stale lock file: pid={lock_info['pid']}")
-        try:
-            LOCK_FILE.unlink(missing_ok=True)
-        except OSError as e:
-            logger.warning(f"Failed to remove stale lock file: {e}")
-        lock_info = None
-    if lock_info is None:
-        if not _start_http_server():
+    def _lock_holder_alive() -> bool:
+        lock_info = read_lock()
+        if lock_info is None:
             return False
+        if is_lock_stale(lock_info):
+            logger.info(f"Removing stale lock file: pid={lock_info['pid']}")
+            try:
+                LOCK_FILE.unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning(f"Failed to remove stale lock file: {e}")
+            return False
+        return True
+
+    started = False
     # 最大30秒待機（0.5秒間隔 x 60回）
     for _ in range(60):
+        if not started and not _lock_holder_alive():
+            if not (_start_http_server(root) if root is not None else _start_http_server()):
+                return False
+            started = True
         time.sleep(0.5)
         if _is_server_running():
             logger.info("HTTP server is ready")
@@ -555,14 +573,21 @@ class _StdinBridgeState:
         self.outbound: asyncio.Queue = asyncio.Queue()
         self.pending_ids: set = set()
         self.stdin_eof = asyncio.Event()
+        # サーバーからstdoutへ届けたメッセージの累計。リトライループが、切れた
+        # bridgeが健全に動いていたか（連続失敗に数えるか）の判定に使う。
+        self.delivered_count = 0
+        # initializeで合意したプロトコル版。SDKのtransportは自分で拾わないため、
+        # 以降の送信に MCP-Protocol-Version ヘッダを付けるのに使う。
+        self.initialize_id: int | str | None = None
+        self.protocol_version: str | None = None
 
 
 def _message_id(message):
-    """JSONRPCMessageのroot（Request/Notification/Response/Error）からidを取り出す。
+    """JSONRPCMessage（Request/Notification/Response/Error）からidを取り出す。
 
     Notificationにはid自体が存在しないため、その場合はNoneを返す。
     """
-    return getattr(message.root, "id", None)
+    return getattr(message, "id", None)
 
 
 def _write_message_to_stdout(message) -> None:
@@ -577,12 +602,10 @@ def _write_jsonrpc_error(request_id, code: int, message: str) -> None:
     from mcp import types
 
     _write_message_to_stdout(
-        types.JSONRPCMessage(
-            root=types.JSONRPCError(
-                jsonrpc="2.0",
-                id=request_id,
-                error=types.ErrorData(code=code, message=message),
-            )
+        types.JSONRPCError(
+            jsonrpc="2.0",
+            id=request_id,
+            error=types.ErrorData(code=code, message=message),
         )
     )
 
@@ -611,12 +634,12 @@ def _handle_stdin_line(line: bytes, state: "_StdinBridgeState") -> None:
     from mcp.shared.message import SessionMessage
 
     try:
-        message = types.JSONRPCMessage.model_validate_json(line)
+        message = types.jsonrpc_message_adapter.validate_json(line, by_name=False)
     except Exception:
         logger.exception("Failed to parse stdin message")
         return
 
-    if getattr(message.root, "method", None) == "server/discover":
+    if getattr(message, "method", None) == "server/discover":
         request_id = _message_id(message)
         if request_id is not None:
             _write_jsonrpc_error(request_id, -32601, "Method not found")
@@ -814,13 +837,15 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 遅延import: デーモン起動ロジックはMCP SDKに依存しないため、
     # ブリッジ実行時まで重いimportを遅延させて起動速度を確保する
     import anyio
-    import httpx
+    import httpx2
     from mcp import types
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared._httpx_utils import (
         MCP_DEFAULT_SSE_READ_TIMEOUT,
         MCP_DEFAULT_TIMEOUT,
     )
+    from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
+    from mcp.shared.message import ClientMessageMetadata
 
     # stdin EOFとサーバー切断を区別するためのフラグ
     # stdin EOF: queue_to_serverが先に終了 → 正常終了
@@ -832,16 +857,16 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 呼び出し元セッション識別子の解決（src/infra/session_identity.py）が読む。
     #
     # create_mcp_http_clientはtrust_envを渡せないため、同等のデフォルト
-    # timeoutを明示してhttpx.AsyncClientを直接組み立てる。ローカルモードでは
+    # timeoutを明示してhttpx2.AsyncClientを直接組み立てる。ローカルモードでは
     # trust_env=False（環境のプロキシ設定を無視する）にする。ループバック
     # 接続が、手動プロキシ設定はあるが環境変数が無い環境で社内プロキシへ
     # 誤って送られるのを防ぐため（リモートモードはプロキシ経由が必要な
     # 場合があるため既定どおりtrust_env=Trueのままにする）。
-    http_client = httpx.AsyncClient(
+    http_client = httpx2.AsyncClient(
         headers={
             BRIDGE_SESSION_HEADER: _session_id,
         },
-        timeout=httpx.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+        timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
         trust_env=not _IS_LOCAL,
     )
     async with http_client:
@@ -854,7 +879,9 @@ async def _bridge(state: "_StdinBridgeState") -> None:
             url=MCP_ENDPOINT,
             http_client=http_client,
             terminate_on_close=True,
-        ) as (read_stream, write_stream, _get_session_id):
+            # 大きなツール結果が1件のSSEイベントで届くため、SDK既定の上限を外す。
+            max_sse_event_size=None,
+        ) as (read_stream, write_stream):
 
             async def queue_to_server() -> None:
                 """共有state.outboundキューから1件ずつ取り出し、write_streamに送る。
@@ -875,8 +902,18 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             state.outbound.put_nowait(None)
                             break
                         message = session_msg.message
-                        if isinstance(message.root, types.JSONRPCRequest):
-                            state.pending_ids.add(message.root.id)
+                        is_initialize = False
+                        if isinstance(message, types.JSONRPCRequest):
+                            state.pending_ids.add(message.id)
+                            if message.method == "initialize":
+                                is_initialize = True
+                                state.initialize_id = message.id
+                                # 版の合意前に送るメッセージにはヘッダを付けない。
+                                state.protocol_version = None
+                        if state.protocol_version and not is_initialize:
+                            session_msg.metadata = ClientMessageMetadata(
+                                headers={MCP_PROTOCOL_VERSION_HEADER: state.protocol_version}
+                            )
                         await write_stream.send(session_msg)
                 finally:
                     await write_stream.aclose()
@@ -907,9 +944,20 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             continue
                         consecutive_exceptions = 0
                         message = session_msg_or_exc.message
-                        if isinstance(message.root, (types.JSONRPCResponse, types.JSONRPCError)):
-                            state.pending_ids.discard(message.root.id)
+                        if isinstance(message, types.JSONRPCError) and message.id is None:
+                            # idの無いエラーはどのリクエストにも対応づけられず、書き出すと
+                            # idキーの欠けた行になる。
+                            logger.warning(f"Dropping error without id from server: {message.error}")
+                            continue
+                        if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)):
+                            state.pending_ids.discard(message.id)
+                        if (
+                            isinstance(message, types.JSONRPCResponse)
+                            and message.id == state.initialize_id
+                        ):
+                            state.protocol_version = message.result.get("protocolVersion")
                         _write_message_to_stdout(message)
+                        state.delivered_count += 1
                 except anyio.ClosedResourceError:
                     pass
                 except Exception:
@@ -996,16 +1044,41 @@ async def _run_retry_loop() -> None:
     スレッドが古い（既に閉じた）ループを参照したまま残ってしまう
     （作り直すべきなのはHTTP接続側だけ）。
 
-    サーバー側切断時は自動でリトライする。MAX_RETRIES が None なら無限、
-    数値指定なら最大 MAX_RETRIES 回。stdin EOF（Claude Code終了）時は即座に終了する。
+    サーバー側切断・HTTPサーバーの起動失敗・（ローカルの）セッション登録失敗時は
+    バックオフを挟んで自動でリトライする。MAX_RETRIES が None なら無限、数値指定
+    なら連続失敗が MAX_RETRIES 回まで（健全に動いたbridgeが切れたときは数え直す）。
+    stdin EOF（Claude Code終了）時は即座に終了する。
     """
     state = _StdinBridgeState()
     reader_task = asyncio.ensure_future(_stdin_reader_task(state))
     try:
         max_retries = MAX_RETRIES
         retries_label = "inf" if max_retries is None else str(max_retries)
+        # 連続失敗の回数。健全に動いたbridgeが切れたときは数え直す
+        # （サーバー再起動をまたぐたびにバックオフが伸びたり、MAX_RETRIESを
+        # 生涯の切断回数で使い切ったりしないため）。
+        failures = 0
 
-        for attempt in itertools.count():
+        async def wait_before_retry(reason: str, *args: object) -> bool:
+            """失敗を1回数えてバックオフを待つ。上限を超えていればFalseを返す。
+
+            reasonとargsはログの書式とその引数（後ろにリトライの待ち秒数と回数を足す）。
+            """
+            nonlocal failures
+            failures += 1
+            if max_retries is not None and failures > max_retries:
+                return False
+            backoff = min(2**failures, BACKOFF_CAP_SEC)
+            logger.warning(
+                reason + ", retrying in %ds (%d/%s)", *args, backoff, failures, retries_label,
+            )
+            # backoff全体を待ち切らず、stdin EOFが先に来たら即座に抜ける
+            # （そのままループ先頭のEOFチェックで終了する）。
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(state.stdin_eof.wait(), timeout=backoff)
+            return True
+
+        while True:
             # stdin EOFが既に確定していれば、以降のサーバー起動待ち・登録・bridge
             # 再接続は一切行わずここで終了する（バックオフ中にEOFへ達した場合の
             # 次回入り口もここ）。
@@ -1013,20 +1086,27 @@ async def _run_retry_loop() -> None:
                 break
 
             # 1. HTTPサーバーの起動確認（ローカルのみ。リモートはOAuth等の制約があるためスキップ）
+            #    起動できなかった場合もbridgeの切断と同じくバックオフを挟んでやり直し、
+            #    連続失敗がMAX_RETRIESを超えたときだけ終了する。
             if _IS_LOCAL and not await asyncio.to_thread(_ensure_server_running):
                 logger.error("Failed to ensure HTTP server is running")
-                sys.exit(1)
+                if not await wait_before_retry("HTTP server is not running"):
+                    sys.exit(1)
+                continue
 
             # 2. セッション登録（ローカル/リモート問わず試行する）。
-            #    ローカルは登録失敗を致命エラーとして扱う（ローカルサーバーは常に
-            #    このAPIを持つため、失敗は異常事態）。リモートは接続先がセッション
-            #    APIを持たない場合があるため、警告ログのみで続行する（bridge identity
-            #    ヘッダによる declaration/inbox 安定化自体はセッション登録の成否に
-            #    依存しない。ただしこの場合 lease_loop の生存ゲート対象には含まれない）。
+            #    ローカルは登録失敗を異常事態として扱い、bridgeへ進まずバックオフを
+            #    挟んでやり直す（ローカルサーバーは常にこのAPIを持つため）。リモートは
+            #    接続先がセッションAPIを持たない場合があるため、警告ログのみで続行する
+            #    （bridge identityヘッダによる declaration/inbox 安定化自体はセッション
+            #    登録の成否に依存しない。ただしこの場合 lease_loop の生存ゲート対象には
+            #    含まれない）。
             registered = await asyncio.to_thread(_register_session)
             if _IS_LOCAL and not registered:
                 logger.error("Failed to register session")
-                sys.exit(1)
+                if not await wait_before_retry("Session register failed"):
+                    sys.exit(1)
+                continue
             if not _IS_LOCAL and not registered:
                 logger.warning(
                     "Session register failed (destination may not support "
@@ -1034,6 +1114,8 @@ async def _run_retry_loop() -> None:
                 )
 
             # 3. stdio <-> HTTP ブリッジ起動
+            delivered_before = state.delivered_count
+            started_at = _monotonic()
             try:
                 await _bridge(state)
                 break  # stdin EOF → 正常終了
@@ -1055,18 +1137,16 @@ async def _run_retry_loop() -> None:
                 # このbridge実行中に送信済みで応答の無かったリクエストへは、
                 # リトライの成否に関わらずここでエラー応答を返す。
                 _fail_pending_requests(state, "CALM server connection lost")
-                if max_retries is not None and attempt >= max_retries:
+                # 応答を1件でも届けた、またはバックオフ上限より長く繋がっていた
+                # bridgeは健全に動いていたとみなし、連続失敗を数え直す。
+                if (
+                    state.delivered_count > delivered_before
+                    or _monotonic() - started_at >= BACKOFF_CAP_SEC
+                ):
+                    failures = 0
+                if not await wait_before_retry("Bridge failed (%s)", e):
                     logger.error("Bridge failed, max retries (%d) exceeded: %s", max_retries, e)
                     break
-                backoff = min(2 ** (attempt + 1), BACKOFF_CAP_SEC)
-                logger.warning(
-                    "Bridge failed (%s), retrying in %ds (%d/%s)",
-                    e, backoff, attempt + 1, retries_label,
-                )
-                # backoff全体を待ち切らず、stdin EOFが先に来たら即座に抜ける
-                # （そのままループ先頭のEOFチェックで終了する）。
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(state.stdin_eof.wait(), timeout=backoff)
     finally:
         reader_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

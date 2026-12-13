@@ -4,6 +4,7 @@ import sqlite3
 from collections import defaultdict
 
 from src.db import get_connection
+from src.services.citations_pure import check_target_exists
 from src.services.pin_service import bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import (
@@ -18,6 +19,52 @@ VALID_RELATION_TYPES = {"related", "depends_on", "supersedes", "belongs_to", "de
 # 親帰属パターン: 子→親 (decision/log/material/activity → topic) を表す relations 行は
 # 自動的に 'belongs_to' で書き込む。正規化制約により親が必ず target 側に来る
 _PARENT_CHILD_TYPES = {"activity", "material", "decision", "log"}
+
+# 必ず1つ以上の topic に属する種別。所属を0件にする削除は拒否する。
+_MEMBERSHIP_REQUIRED_TYPES = {"decision", "log"}
+
+
+class RelationEndpointNotFoundError(LookupError):
+    """関係の両端のどちらかが存在しない。"""
+
+    def __init__(self, entity_type: str, entity_id: int):
+        super().__init__(f"{entity_type} with id {entity_id} not found")
+        self.entity_type = entity_type
+        self.entity_id = entity_id
+
+
+def _ensure_living_supersede_source_with_conn(conn: sqlite3.Connection, source_id: int) -> None:
+    """置き換えの新しい側が取り消し済みなら RetractedSupersedeSourceError。
+
+    インポートは出どころの履歴（取り消し済みの後継からの辺）をそのまま写すので、これを通さない。
+    """
+    if conn.execute(
+        "SELECT 1 FROM decisions WHERE id = ? AND retracted_at IS NOT NULL", (source_id,)
+    ).fetchone():
+        raise RetractedSupersedeSourceError(source_id)
+
+
+class RetractedSupersedeSourceError(ValueError):
+    """取り消し済みの決定を、置き換え（supersedes）の新しい側にしようとした。
+
+    取り消した後継は置き換えに数えない（生きた置き換え）ので、張っても古い決定は有効なまま。
+    それなのに pin だけが取り消し済みの側へ移ってしまうため、辺を張る前に拒否する。
+    """
+
+    def __init__(self, decision_id: int):
+        super().__init__(f"decision {decision_id} is retracted and cannot supersede other decisions")
+        self.decision_id = decision_id
+
+
+class LastMembershipError(ValueError):
+    """decision/log の唯一の topic 所属を外そうとした。"""
+
+
+def _ensure_exists_with_conn(conn: sqlite3.Connection, entity_type: str, entity_ids) -> None:
+    """関係の端が実在することを確かめる。無ければ RelationEndpointNotFoundError。"""
+    for entity_id in entity_ids:
+        if not check_target_exists(conn, entity_type, entity_id):
+            raise RelationEndpointNotFoundError(entity_type, entity_id)
 
 
 def _resolve_relation_type(n_stype: str, n_ttype: str, requested: str) -> str:
@@ -135,6 +182,7 @@ def _add_depends_on_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     Raises:
         ValueError: 循環依存が検出された場合
     """
+    _ensure_exists_with_conn(conn, "activity", [source_id, *target_ids])
     added = 0
     for target_id in target_ids:
         # 自己参照はCHECK制約で弾かれるが、明示的にスキップ
@@ -168,7 +216,11 @@ def _add_relation_with_conn(
 
     親帰属パターン (子 → topic) は自動的に 'belongs_to' に格上げされる。
     それ以外は relation_type 引数の値 (default: 'related') で書き込む。
+    両端のどちらかが存在しなければ何も書かずに RelationEndpointNotFoundError を送出する。
     """
+    _ensure_exists_with_conn(conn, source_type, [source_id])
+    for target in targets:
+        _ensure_exists_with_conn(conn, target["type"], target["ids"])
     added = 0
     for target in targets:
         target_type = target["type"]
@@ -214,8 +266,14 @@ def _remove_depends_on_with_conn(conn: sqlite3.Connection, source_id: int, targe
 
 
 def _remove_relation_with_conn(conn: sqlite3.Connection, source_type: str, source_id: int, targets: list[dict]) -> int:
-    """conn共有版: リレーションを削除する。削除件数を返す。"""
+    """conn共有版: リレーションを削除する。削除件数を返す。
+
+    消した結果 decision/log の topic への所属が0件になるときは LastMembershipError を
+    送出する（呼び出し元がロールバックする）。付け替えは新しい topic を足してから
+    古い topic を外す。
+    """
     removed = 0
+    membership_touched: set[tuple[str, int]] = set()
     for target in targets:
         target_type = target["type"]
         for target_id in target["ids"]:
@@ -227,7 +285,21 @@ def _remove_relation_with_conn(conn: sqlite3.Connection, source_type: str, sourc
                 "DELETE FROM relations WHERE source_type = ? AND source_id = ? AND target_type = ? AND target_id = ?",
                 (n_stype, n_sid, n_ttype, n_tid),
             )
-            removed += conn.execute("SELECT changes()").fetchone()[0]
+            changed = conn.execute("SELECT changes()").fetchone()[0]
+            removed += changed
+            if changed and n_ttype == "topic" and n_stype in _MEMBERSHIP_REQUIRED_TYPES:
+                membership_touched.add((n_stype, n_sid))
+    for child_type, child_id in sorted(membership_touched):
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM relations WHERE source_type = ? AND source_id = ? "
+            "AND target_type = 'topic' AND relation_type = 'belongs_to'",
+            (child_type, child_id),
+        ).fetchone()[0]
+        if remaining == 0:
+            raise LastMembershipError(
+                f"{child_type} {child_id} would belong to no topic; "
+                "add the new topic first, then remove the old one"
+            )
     return removed
 
 
@@ -364,6 +436,7 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     # pin_service との循環import回避のためローカルimport
     from src.services.pin_service import _transfer_pins_with_conn
 
+    _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
     added = 0
     pins_transferred = 0
     for target_id in target_ids:
@@ -389,6 +462,26 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
     return added, pins_transferred
 
 
+def supersede_decisions_with_conn(
+    conn: sqlite3.Connection, source_id: int, target_ids: list[int]
+) -> tuple[int, int]:
+    """新しい decision（source）が古い decision 群を置き換える辺を、呼び出し側のトランザクションで張る。
+
+    add_relation(relation_type="supersedes") と同じ副作用（pin の付け替え、増えたときの
+    両端の updated_at）を持つ。add_decisions の supersedes と、揺らぎの「改訂」の解決が使う。
+    端が無ければ RelationEndpointNotFoundError、source が取り消し済みなら RetractedSupersedeSourceError
+    （ValueError の派生）、循環なら ValueError。
+
+    Returns:
+        (追加件数, pin付け替え件数)
+    """
+    _ensure_living_supersede_source_with_conn(conn, source_id)
+    added, pins_transferred = _add_supersedes_with_conn(conn, source_id, target_ids)
+    if added > 0:
+        _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
+    return added, pins_transferred
+
+
 def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
     """destabilizesリレーションをdecision_supersedesテーブル（kind='destabilizes'）に追加する。
 
@@ -407,6 +500,7 @@ def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target
     Raises:
         ValueError: 循環が検出された場合
     """
+    _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
     added = 0
     for target_id in target_ids:
         # 自己参照はCHECK制約で弾かれるが、明示的にスキップ
@@ -494,6 +588,7 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
             再検証が必要とマークする。"supersedes" と違いpin transferは行わず、targetの
             結論そのものは維持される。循環禁止は"supersedes"と合算して判定する
             （循環を検出した場合はCIRCULAR_DESTABILIZESエラーを返す）。
+            source・targetのどれかが存在しなければ何も書かずNOT_FOUNDを返す。
 
     Returns:
         成功時: {"added": int}
@@ -547,6 +642,7 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
         elif relation_type == "supersedes":
             added = 0
             pins_transferred = 0
+            _ensure_living_supersede_source_with_conn(conn, source_id)
             for target in targets:
                 a, p = _add_supersedes_with_conn(conn, source_id, target["ids"])
                 added += a
@@ -576,6 +672,12 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
                 _bump_endpoints_with_conn(conn, source_type, source_id, targets)
         conn.commit()
         return {"added": added}
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+    except RetractedSupersedeSourceError as e:
+        conn.rollback()
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
     except ValueError as e:
         conn.rollback()
         logger.warning(f"add_relation rejected: {e}")
@@ -611,7 +713,8 @@ def remove_relation(source_type: str, source_id: int, targets: list[dict], relat
             "destabilizes" は削除不可（下記参照）。
             それ以外（"related" / "belongs_to"）は、relation_typeの値に関わらず
             source/targetが一致するrelations行を削除する（belongs_toで書き込まれた
-            行もrelated指定で削除される）。
+            行もrelated指定で削除される）。decision/logの唯一のtopic所属を外す
+            削除は何も消さずLAST_TOPIC_MEMBERSHIPを返す。
 
     Returns:
         成功時: {"removed": int}
@@ -666,6 +769,9 @@ def remove_relation(source_type: str, source_id: int, targets: list[dict], relat
             _bump_endpoints_with_conn(conn, source_type, source_id, targets)
         conn.commit()
         return {"removed": removed}
+    except LastMembershipError as e:
+        conn.rollback()
+        return {"error": {"code": "LAST_TOPIC_MEMBERSHIP", "message": str(e)}}
     except Exception as e:
         conn.rollback()
         logger.error(f"remove_relation failed: {e}")
@@ -680,8 +786,9 @@ def _traverse_relations_with_conn(
     max_depth: int,
     catalog_types: set[str],
     min_depth: int = 0,
+    exclude_retracted: bool = False,
 ) -> list[dict]:
-    """conn共有版: 再帰CTEでrelations_viewを辿り、到達可能な(type, id, depth)を返す。
+    """conn共有版: 再帰CTEでrelations_viewと同じ辺を辿り、到達可能な(type, id, depth)を返す。
 
     複数rootsを起点にでき（同一エンティティが複数経路で到達する場合はMIN(depth)を採用）、
     catalog_typesで最終的にカタログへ含める型を絞る。decision/logを経由ノードとしてのみ
@@ -693,6 +800,8 @@ def _traverse_relations_with_conn(
         max_depth: 最大深度
         catalog_types: 最終的にカタログへ含める entity_type の集合
         min_depth: 最小深度（デフォルト0）
+        exclude_retracted: Trueなら取り消し済みのdecision/log/materialへは進まない
+            （カタログにも経由にも使わない）。起点はそのまま扱う
 
     Returns:
         [{"entity_type": str, "entity_id": int, "depth": int}, ...]（(type, id)で重複なし）
@@ -708,23 +817,57 @@ def _traverse_relations_with_conn(
     type_list = sorted(catalog_types)
     type_placeholders = ",".join("?" * len(type_list))
 
+    def _not_retracted(type_expr: str, id_expr: str) -> str:
+        # 次に進む先が取り消し済みのdecision/log/materialなら辺を辿らない
+        if not exclude_retracted:
+            return ""
+        return f"""
+              AND NOT (
+                ({type_expr} = 'decision' AND EXISTS (
+                    SELECT 1 FROM decisions x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'log' AND EXISTS (
+                    SELECT 1 FROM discussion_logs x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+                OR ({type_expr} = 'material' AND EXISTS (
+                    SELECT 1 FROM materials x WHERE x.id = {id_expr} AND x.retracted_at IS NOT NULL))
+              )"""
+
     rows = conn.execute(
         f"""
         WITH RECURSIVE reachable(entity_type, entity_id, depth) AS (
             VALUES {values_clause}
+            -- relations_viewの4本の脚を再帰項として直接書く。ビュー（UNION ALLの複合）に
+            -- 再帰CTEを結合すると、ビュー全体を毎回実体化して自動インデックスを張るため、
+            -- relationsの件数に比例して遅くなる。辿る辺の集合はビューと同じにする
+            -- （ビューの定義を変えたらここも揃える。テストがビューとの一致を見ている）。
             UNION
             SELECT r.target_type, r.target_id, re.depth + 1
             FROM reachable re
-            JOIN relations_view r
+            JOIN relations r
               ON r.source_type = re.entity_type AND r.source_id = re.entity_id
-            WHERE re.depth < ?
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.target_type", "r.target_id")}
+            UNION
+            SELECT r.source_type, r.source_id, re.depth + 1
+            FROM reachable re
+            JOIN relations r
+              ON r.target_type = re.entity_type AND r.target_id = re.entity_id
+            WHERE re.depth < ? AND r.relation_type <> 'about'{_not_retracted("r.source_type", "r.source_id")}
+            UNION
+            SELECT 'activity', ad.dependency_id, re.depth + 1
+            FROM reachable re
+            JOIN activity_dependencies ad ON ad.dependent_id = re.entity_id
+            WHERE re.depth < ? AND re.entity_type = 'activity'
+            UNION
+            SELECT 'decision', ds.target_id, re.depth + 1
+            FROM reachable re
+            JOIN decision_supersedes ds ON ds.source_id = re.entity_id
+            WHERE re.depth < ? AND re.entity_type = 'decision'{_not_retracted("'decision'", "ds.target_id")}
         )
         SELECT DISTINCT entity_type, entity_id, MIN(depth) AS depth
         FROM reachable
         WHERE depth >= ? AND entity_type IN ({type_placeholders})
         GROUP BY entity_type, entity_id
         """,
-        (*root_params, max_depth, min_depth, *type_list),
+        (*root_params, max_depth, max_depth, max_depth, max_depth, min_depth, *type_list),
     ).fetchall()
 
     return [
@@ -797,6 +940,7 @@ def _get_map_with_conn(
 
     decision/logは_traverse_relations_with_connの走査（経由ノード）には使われるが、
     catalog_typesを{topic, activity, material}に絞っているため返却カタログには含まれない。
+    取り消し済みのdecision/log/materialは、ノードにも経由にも使わない。
     """
     rows = _traverse_relations_with_conn(
         conn,
@@ -804,6 +948,7 @@ def _get_map_with_conn(
         max_depth,
         catalog_types={"topic", "activity", "material"},
         min_depth=min_depth,
+        exclude_retracted=True,
     )
 
     # エンティティのタイプ別にIDを収集

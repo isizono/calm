@@ -42,6 +42,7 @@ class InflightMiddleware(Middleware):
 def shutdown_when_idle(
     send_shutdown: Callable[[], None],
     timeout_sec: float = DEFAULT_IDLE_WAIT_SEC,
+    still_wanted: Callable[[], bool] | None = None,
 ) -> bool:
     """処理中が0件になるまで待ってから send_shutdown を呼ぶ。
 
@@ -50,6 +51,10 @@ def shutdown_when_idle(
     防げない。待機中に新規を拒否するゲートは入れない: 拒否もクライアントから見れば
     失敗で、停止を見送った場合には不要な失敗を生むため。この窓は極小で、取りこぼしは
     SIGINT直後の失敗と同じ症状になる。
+
+    still_wanted を渡すと、待ち終えて送る直前にもう一度呼び、Falseなら送らずに
+    False を返す（待つ間に停止の理由が無くなった場合。例: セッション0件での停止を
+    待つ間に新しいセッションが登録された）。
     """
     deadline = time.monotonic() + timeout_sec
     while inflight_count() > 0:
@@ -60,5 +65,8 @@ def shutdown_when_idle(
             )
             return False
         time.sleep(_POLL_SEC)
+    if still_wanted is not None and not still_wanted():
+        logger.info("Shutdown cancelled: the reason to shut down went away while waiting")
+        return False
     send_shutdown()
     return True

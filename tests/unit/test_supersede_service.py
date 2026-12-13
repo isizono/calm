@@ -411,6 +411,38 @@ class TestComputeDestabilizationInfoBatch:
         assert target["decision_id"] not in result
 
 
+    def test_retracted_source_no_longer_destabilizes(self, topic_id):
+        """揺らぎ元を取り下げると、その辺は未解消として数えない（取り下げを戻せばまた数える）"""
+        target = add_decision(decision="影響先", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った軸変更", reason="r", topic_id=topic_id)["decision_id"]
+        kept = add_decision(decision="生きた軸変更", reason="r", topic_id=topic_id)["decision_id"]
+        _link_destabilizes(wrong, target)
+        _link_destabilizes(kept, target)
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            info = compute_destabilization_info_batch(conn, [target])[target]
+        finally:
+            conn.close()
+        assert info["destabilized_by"] == [kept]
+        assert info["unresolved_count"] == 1
+
+        retract("decision", [kept])
+        conn = get_connection()
+        try:
+            assert compute_destabilization_info_batch(conn, [target]) == {}
+        finally:
+            conn.close()
+
+        retract("decision", [wrong], undo=True)
+        conn = get_connection()
+        try:
+            assert compute_destabilization_info_batch(conn, [target])[target]["destabilized_by"] == [wrong]
+        finally:
+            conn.close()
+
+
 class TestSupersedeKindFilterIgnoresDestabilizes:
     """TODO1回帰: destabilizesエッジが is_superseded / supersede_chain / chain_heads に混入しないこと"""
 
@@ -470,3 +502,58 @@ class TestSupersedeKindFilterIgnoresDestabilizes:
         assert supersede_result[target["decision_id"]]["is_superseded"] is True
         assert target["decision_id"] in destab_result
         assert destab_result[target["decision_id"]]["unresolved_count"] == 1
+
+
+class TestLivingReplacement:
+    """置き換え済みの判定は、取り下げられていない後継からの辺だけで決まる。"""
+
+    def test_retracted_successor_does_not_supersede(self, topic_id):
+        old = add_decision(decision="旧", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った後継", reason="r", topic_id=topic_id)["decision_id"]
+        _link_supersede(wrong, old)
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            single = compute_supersede_info(conn, old)
+            batch = compute_supersede_info_batch(conn, [old])[old]
+            superseded_by = get_superseded_by_batch(conn, [old])[old]
+        finally:
+            conn.close()
+
+        assert single["is_superseded"] is False
+        assert batch["is_superseded"] is False
+        assert superseded_by is None
+        # chain は取り下げ済みの後継も含めて辿る（経緯の表示）
+        assert single["supersede_chain"] == [old, wrong]
+        assert batch["supersede_chain"] == [old, wrong]
+
+    def test_living_successor_wins_over_retracted_newer_one(self, topic_id):
+        """後継が2つあり新しい方が取り下げられたら、superseded_by は生きている方を指す"""
+        old = add_decision(decision="旧", reason="r", topic_id=topic_id)["decision_id"]
+        kept = add_decision(decision="生きた後継", reason="r", topic_id=topic_id)["decision_id"]
+        wrong = add_decision(decision="誤った後継", reason="r", topic_id=topic_id)["decision_id"]
+        _link_supersede(kept, old)
+        _link_supersede(wrong, old)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE decision_supersedes SET created_at = datetime('now', '+1 minute') "
+                "WHERE source_id = ? AND target_id = ?",
+                (wrong, old),
+            )
+            conn.commit()
+            assert get_superseded_by_batch(conn, [old])[old] == wrong
+        finally:
+            conn.close()
+        retract("decision", [wrong])
+
+        conn = get_connection()
+        try:
+            superseded_by = get_superseded_by_batch(conn, [old])[old]
+            is_superseded = compute_supersede_info_batch(conn, [old])[old]["is_superseded"]
+        finally:
+            conn.close()
+
+        assert superseded_by == kept
+        assert is_superseded is True

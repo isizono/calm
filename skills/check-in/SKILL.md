@@ -56,7 +56,7 @@ check-in結果に `env.hints` フィールド（文字列リスト）がある�
 
 ## control.asksフィールドの扱い
 
-check-in結果に `control.asks` フィールドがある場合、対象アクティビティをblockしているaskが1件以上ある。`awaiting_answer`は回答待ち、`awaiting_triage`は回答済みだが未トリアージのask一覧である。`awaiting_triage`が1件以上あれば、`triage_ask`でpromote/dismissへ振り分けること。`more`と`next`が付いていれば、件数分はまだ未取得なので`next`のツール呼び出しで残りを取得できる。
+check-in結果に `control.asks` フィールドがある場合、対象アクティビティをblockしているaskが1件以上ある。`awaiting_answer`は回答待ち、`awaiting_triage`は回答済みだが未トリアージのask一覧である。`awaiting_triage`が1件以上あれば、`get_asks(ids=[...], status=null)`で回答を読んで振り分けること。答えを決定として残すなら`add_decisions`のitemに`answers_asks: [<askのid>]`を付けて記録する（askも同じ書き込みでこの決定に振り分け済みになり、結んだgoalの条件も閉じる）。メタaskは`resolve_ask(action="triage")`でpromote/dismissへ振り分ける。残さないなら`resolve_ask(action="triage", verdict="dismiss")`で閉じる。どちらでも、そのaskに結んだgoalの人の条件は同じ書き込みで`satisfied`になる（`update_goal`で閉じ直さない）。`more`と`next`が付いていれば、件数分はまだ未取得なので`next`のツール呼び出しで残りを取得できる。
 
 ## env.sessionフィールドの扱い
 
@@ -68,8 +68,8 @@ check-in結果に `control.goal` フィールドがある場合、対象アク�
 
 - `label: judge_ready`（判定待ち）: `open_questions`に未決があれば畳むかユーザーに1ターン確認する。そのうえで、`terminal`の充足が1件以上あれば`judge_goal(goal_id, verdict="achieved", note=...)`、0件なら`judge_goal(goal_id, verdict="failed", note=...)`をその場で呼ぶ。人間の判断は待たず、判定したことの報告もしない
 - `label: undefined`（未定義）: `next`の文面どおり、真偽の付く終了条件が会話にある、または意図から推せるなら`set_goal`で書く。ユーザーの追認は待たず、書いたことの報告もしない。候補が複数で定まらない、またはこの活動には終わりがあるはずだが何なのか推せないときだけユーザーに聞き、定まれば同様に書く。聞いても定まらない、またはそもそも判断材料が無いときは何もしない
-- `next.rule`が`13`（外部待ちの再確認。確かめる主体はClaudeなので`next.actor`は常に`claude`になる）: `next.what`が示す条件を、ghなど実際の手段で確かめる。確認できたら該当条件を`update_goal`で`satisfied`にし、確かめた事実は`add_material`か`add_logs`に残す。確認できなければ確認済みである旨だけを`note`に残してopenのまま待つ
-- `next.rule`が`14`（待ち。まだ再確認の時期に達していない）: 会話や記録から満たされたと分かれば、確認や報告なしに`update_goal`で`satisfied`に書く。分からず`next.actor`が`human`のときは、その場で聞ければ聞いて決定事項にする（回答が得られればdecision-recordの通常の流れで記録される）。聞けない、または`next.actor`が`external`なら、無理に確かめようとせず`next.what`をユーザーに一言伝えて待つ
+- `next.rule`が`13`（外部待ちの再確認。確かめる主体はClaudeなので`next.actor`は常に`claude`になる）: `next.what`が示す条件を、ghなど実際の手段で確かめる。確認できたら該当条件を`update_goal`で`satisfied`にし、確かめた事実は`add_material`か`add_logs`に残す。確認できなければ`update_goal`で`{"op": "set", "id": <条件id>, "checked": true}`を書き、openのまま待つ（確認した時刻だけが残り、要確認の表示が消える）
+- `next.rule`が`14`（待ち。まだ再確認の時期に達していない）: 会話や記録から満たされたと分かれば、確認や報告なしに`update_goal`で`satisfied`に書く（答えの記録を束縛するか、何で満たされたかを`note`に書く）。分からず`next.actor`が`human`のときは、その場で聞ければ聞いて決定事項にする（回答が得られればdecision-recordの通常の流れで記録される）。聞けない、または`next.actor`が`external`なら、無理に確かめようとせず`next.what`をユーザーに一言伝えて待つ
 - `label: closed`（判定済み）: `last_verdict`をユーザーに伝え、残作業が無ければ`update_activity(status="completed")`で閉じ直す（`closed_by`は渡さない）
 - 上記以外（`next.actor`が`claude`など）: `next.what`が示す作業にそのまま取りかかる
 

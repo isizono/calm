@@ -32,11 +32,13 @@ from src.services import material_service
 from src.services.citations_pure import (
     _CITE_PATTERN,
     OWNER_TEXT_FIELDS,
+    TITLE_FALLBACK,
     TYPE_CODE_TO_NAME,
     TYPE_NAME_TO_CODE,
     TYPE_TO_TABLE,
     TYPE_TO_TITLE_EXPR,
     TYPES_WITH_RETRACT,
+    FenceTracker,
     check_target_exists,
     convert_raw_to_cite,
 )
@@ -136,14 +138,9 @@ def _rewrite_composite_keys(text: str, key_of) -> tuple[str, list[tuple[str, int
     """
     out_lines: list[str] = []
     resolved: list[tuple[str, int, str]] = []
-    in_fence = False
+    fence = FenceTracker()
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            out_lines.append(raw_line)
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             out_lines.append(raw_line)
             continue
         out_lines.append(_rewrite_cite_line(raw_line, key_of, resolved))
@@ -203,15 +200,10 @@ def _mask_residual_raw_literals(text: str) -> tuple[str, int]:
     ため、ここに残るのは「安全に変換できるか判断できない」形式のみと扱う)。
     """
     out_lines: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     total = 0
     for raw_line in text.split("\n"):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            out_lines.append(raw_line)
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             out_lines.append(raw_line)
             continue
         masked_line, count = _mask_line(raw_line)
@@ -699,7 +691,21 @@ def export_bundle(
                 entity_refs.extend(refs)
                 total_masked += masked
 
-            converted_title = converted_fields.get("title", title_raw)
+            if "title" in converted_fields:
+                converted_title = converted_fields["title"]
+            else:
+                # decision/logのtitleは引用抽出の対象外だが、本文と同じくexport元の内部参照を
+                # 素のまま運ばないよう同じパイプラインに通す。titleが空のときは、表示と同じ
+                # 規則(本文先頭)で変換後の本文から導く(import側はこの一致を見て導出titleを
+                # 明示titleとして保存しない)。
+                explicit_title = row_d.get("title") or ""
+                if explicit_title.strip():
+                    converted_title, refs, masked = _export_body_pipeline(conn, explicit_title, instance_id)
+                    entity_refs.extend(refs)
+                    total_masked += masked
+                else:
+                    main_text = converted_fields.get("decision" if etype == "decision" else "content", "")
+                    converted_title = main_text[: TITLE_FALLBACK[etype][1]]
 
             for target_type, target_id, _key in entity_refs:
                 if (target_type, target_id) not in selected:

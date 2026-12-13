@@ -30,6 +30,7 @@ from src.services.hint_service import (
 )
 from src.services.material_service import add_material
 from src.services.pin_service import add_pin
+from src.services.retract_service import retract
 from src.services.tag_service import _TAG_NOTES_RATCHET_CEILING, update_tag
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision, assert_no_write_errors, force_notes_over_ceiling
@@ -251,6 +252,32 @@ class TestRecomposeBootstrap:
         update_tag(DOMAIN_TAG, notes=f"{MARKER_RECOMPOSE_GENERIC} 任意ノート")
 
         assert get_hints("tag", _tag_id(DOMAIN_TAG_NAME)) == []
+
+
+    def test_retracted_pinned_material_is_not_a_recompose_base(self, temp_db):
+        """tagにpinした統合materialを取り下げたら、統合materialが無いものとして扱い
+        recompose_bootstrapを出す（取り下げはpinを外さないので、その時刻をdeltaの
+        基準に使うと、統合が無いのにbootstrapが出なくなる）。"""
+        topic = add_topic(title="t", description="d", tags=[DOMAIN_TAG])
+        mat = add_material(title="m", content="c", tags=[DOMAIN_TAG], source="s")
+        add_pin("tag", DOMAIN_TAG, "material", mat["material_id"])
+        _set_material_updated_at(mat["material_id"], "2024-06-01 00:00:00")
+        retract("material", [mat["material_id"]])
+        for i in range(RECOMPOSE_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"d{i}", reason="r", topic_id=topic["topic_id"])
+
+        hints = get_hints("tag", _tag_id(DOMAIN_TAG_NAME))
+        assert [h["type"] for h in hints] == ["recompose_bootstrap"]
+
+    def test_malformed_dated_marker_does_not_suppress(self, temp_db):
+        """日付の書き方を誤った期限付きマーカーは無視する（恒久抑制にしない）。"""
+        topic = add_topic(title="t", description="d", tags=[DOMAIN_TAG])
+        for i in range(RECOMPOSE_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"d{i}", reason="r", topic_id=topic["topic_id"])
+        update_tag(DOMAIN_TAG, notes=f"{MARKER_RECOMPOSE_BOOTSTRAP}-until:2099/01/01")
+
+        hints = get_hints("tag", _tag_id(DOMAIN_TAG_NAME))
+        assert [h["type"] for h in hints] == ["recompose_bootstrap"]
 
 
 class TestRecomposeDelta:
@@ -613,6 +640,16 @@ class TestIsMarkerActiveHelper:
     def test_invalid_date_format_inactive(self):
         """不正な日付形式(存在しない13月99日)は無視される(フェイルオープン、抑制しない側に倒す)"""
         assert _is_marker_active(f"{MARKER_LOGS_SPARSE}-until:2026-13-99", MARKER_LOGS_SPARSE) is False
+
+    @pytest.mark.parametrize("suffix", ["2099/01/01", "2099-1-1", "来週", ""])
+    def test_malformed_dated_marker_is_not_permanent(self, suffix):
+        """日付の正規表現に合わない期限付きマーカーも、素の恒久マーカーとして誤検出されない
+        (不正な日付形式は無視する、フェイルオープン)"""
+        assert _is_marker_active(f"{MARKER_LOGS_SPARSE}-until:{suffix}", MARKER_LOGS_SPARSE) is False
+
+    def test_permanent_marker_wins_when_malformed_dated_also_present(self):
+        notes = f"{MARKER_LOGS_SPARSE}-until:来週 {MARKER_LOGS_SPARSE}"
+        assert _is_marker_active(notes, MARKER_LOGS_SPARSE) is True
 
     def test_expired_dated_marker_not_mistaken_for_permanent(self):
         """期限切れの日付付きマーカーだけが存在する場合、素の恒久マーカーとして

@@ -175,7 +175,7 @@ class TestV3PartialSuccessInvalidTopic:
 
 
 class TestV3bAddDecisionsRequiresTopicId:
-    """V3b: add_decisionsはtopic_id欠落をITEM_ERRORで拒否する（add_logsは対象外）"""
+    """V3b: add_decisionsはtopic_id欠落をITEM_ERRORで拒否する"""
 
     def test_missing_topic_id_key_rejected(self, temp_db):
         """topic_idキー自体が無いitemはITEM_ERRORになる"""
@@ -210,6 +210,22 @@ class TestV3bAddDecisionsRequiresTopicId:
         assert len(result["errors"]) == 1
         assert result["errors"][0]["index"] == 1
         assert result["errors"][0]["error"]["code"] == "ITEM_ERROR"
+
+
+class TestV3cAddLogsRequiresTopicId:
+    """V3c: add_logsもtopic_id欠落を拒否する（所属の無いログは判例の経路とタグの継承から漏れる）"""
+
+    @pytest.mark.parametrize("item", [{"content": "所属なし"}, {"topic_id": None, "content": "所属なし"}])
+    def test_missing_topic_id_rejected_and_nothing_written(self, temp_db, item):
+        result = add_logs([item])
+
+        assert result["created"] == []
+        assert [(e["index"], e["error"]["code"]) for e in result["errors"]] == [(0, "ITEM_ERROR")]
+        conn = get_connection()
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM discussion_logs").fetchone()[0] == 0
+        finally:
+            conn.close()
 
 
 # ========================================

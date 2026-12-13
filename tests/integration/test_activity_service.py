@@ -322,6 +322,29 @@ class TestGetActivities:
         titles = {t["title"] for t in result["activities"]}
         assert titles == {"Activity A", "Activity B"}
 
+    def test_get_activities_alias_and_canonical_tag_filter_matches(self, temp_db):
+        """エイリアスタグとそのcanonicalタグを両方指定しても、同じ1タグの指定として絞り込む
+        （同じタグIDが2つ並ぶと、2タグ持ちの条件になって何も返らない）"""
+        aid = add_activity(title="Tagged", description="d", tags=["domain:new-name"], check_in=False)["activity_id"]
+        add_activity(title="Other", description="d", tags=["domain:other"], check_in=False)
+        conn = get_connection()
+        try:
+            new_id = conn.execute(
+                "SELECT id FROM tags WHERE namespace = 'domain' AND name = 'new-name'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO tags (namespace, name, canonical_id) VALUES ('domain', 'old-name', ?)",
+                (new_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = get_activities(tags=["domain:old-name", "domain:new-name"], status="pending")
+
+        assert [a["id_raw"] for a in result["activities"]] == [aid]
+        assert result["total_count"] == 1
+
     def test_get_activities_no_tags_with_status_filter(self, temp_db):
         """tags未指定 + status指定で全ドメインからフィルタ"""
         activity_a = add_activity(title="Activity A", description="Desc", tags=["domain:test"], check_in=False)
@@ -377,6 +400,20 @@ class TestGetActivities:
         assert result["total_count"] == 2
         titles = [a["title"] for a in result["activities"]]
         assert titles == ["New pending", "Old pending"]
+
+    def test_get_activities_alias_and_canonical_tag_together(self, temp_db):
+        """別名と正規名を両方渡しても、同じタグとして絞り込む（0件にならない）"""
+        from src.services.tag_service import update_tag
+
+        add_activity(title="Canonical", description="Desc", tags=["domain:calm"], check_in=False)
+        add_activity(title="Legacy", description="Desc", tags=["domain:calm-legacy"], check_in=False)
+        add_activity(title="Other", description="Desc", tags=["domain:other"], check_in=False)
+        assert "error" not in update_tag("domain:calm-legacy", canonical="domain:calm")
+
+        result = get_activities(tags=["domain:calm-legacy", "domain:calm"], status="active")
+
+        assert result["total_count"] == 2
+        assert sorted(a["title"] for a in result["activities"]) == ["Canonical", "Legacy"]
 
     def test_get_activities_since_filter(self, temp_db):
         """since指定でupdated_at以降のアクティビティのみ返す"""

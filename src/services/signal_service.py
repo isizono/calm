@@ -449,7 +449,9 @@ def update_signal(
     Returns:
         {"signal": {...}}（更新後の行。get_signalsと同様idをid_rawへ退避し
         session_id/fingerprintを含まない）
-        失敗時: {"error": {"code": ..., "message": ...}}
+        失敗時: {"error": {"code": ..., "message": ...}}。newへ戻す行と同じ内容の
+        new行が別にある（再発で新しく記録された）場合はCONFLICTで、その行のidを
+        messageに含める
     """
     if status not in VALID_STATUSES:
         return {
@@ -479,7 +481,7 @@ def update_signal(
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT id FROM signal_events WHERE id = ?", (signal_id,)
+            "SELECT id, status, fingerprint FROM signal_events WHERE id = ?", (signal_id,)
         ).fetchone()
         if row is None:
             return {
@@ -488,6 +490,24 @@ def update_signal(
                     "message": f"signal_events id={signal_id} not found",
                 }
             }
+
+        # 同じfingerprintのnew行は1つに限る（部分UNIQUE索引）。dismissed等の行を
+        # newへ戻すとき、再発で別のnew行ができていれば戻せないので、その行を示す。
+        if status == "new" and row["status"] != "new":
+            other = conn.execute(
+                "SELECT id FROM signal_events WHERE fingerprint = ? AND status = 'new' AND id != ?",
+                (row["fingerprint"], signal_id),
+            ).fetchone()
+            if other is not None:
+                return {
+                    "error": {
+                        "code": "CONFLICT",
+                        "message": (
+                            f"another open signal id={other['id']} already records the same "
+                            "occurrence; triage that one instead of reopening this one"
+                        ),
+                    }
+                }
 
         if promoted_type is not None:
             table = PROMOTED_ENTITY_TABLE[promoted_type]

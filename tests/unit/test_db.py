@@ -25,13 +25,15 @@ def test_get_db_path_with_env():
         del os.environ["DISCUSSION_DB_PATH"]
 
 
-def test_get_db_path_default():
+def test_get_db_path_default(tmp_path, monkeypatch):
     """環境変数が未設定の場合、デフォルトパスを返す"""
-    if "DISCUSSION_DB_PATH" in os.environ:
-        del os.environ["DISCUSSION_DB_PATH"]
+    monkeypatch.delenv("DISCUSSION_DB_PATH", raising=False)
+    # get_db_path()は既定パスの親ディレクトリを作るので、実ホームに作らせない。
+    # WindowsのPath.home()はHOMEでなくUSERPROFILEを見るため、Path.homeごと差し替える
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
     path = get_db_path()
-    assert Path(path).parts[-2:] == (".claude-code-memory", "discussion.db")
+    assert Path(path) == tmp_path / ".claude" / ".claude-code-memory" / "discussion.db"
 
 
 def test_get_db_path_ignores_stale_config_db_path(monkeypatch):
@@ -160,3 +162,96 @@ def test_inserted_row_id_raises_when_nothing_inserted():
     conn = sqlite3.connect(":memory:")
     with pytest.raises(RuntimeError, match="row id"):
         inserted_row_id(conn.cursor())
+
+
+def _stat_rows(conn: sqlite3.Connection, table: str) -> dict[str, str]:
+    """sqlite_stat1 のその表の行（索引名 -> 統計）。"""
+    return {r[0]: r[1] for r in conn.execute("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = ?", (table,))}
+
+
+def test_refresh_planner_stats_records_row_counts_for_indexed_tables(temp_db):
+    """統計の無いDBで呼ぶと、索引のある表の件数がsqlite_stat1に入る（プランナが推測で計画を選ばなくなる）"""
+    from src.db import refresh_planner_stats
+
+    conn = get_connection()
+    try:
+        topic_ids = [
+            conn.execute(
+                "INSERT INTO discussion_topics (title, description) VALUES (?, 'd')", (f"t{i}",)
+            ).lastrowid
+            for i in range(3)
+        ]
+        conn.executemany(
+            "INSERT INTO relations (source_type, source_id, target_type, target_id) VALUES ('topic', ?, 'topic', ?)",
+            [(topic_ids[0], topic_ids[1]), (topic_ids[0], topic_ids[2]), (topic_ids[1], topic_ids[2])],
+        )
+        conn.commit()
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'").fetchone() is None
+    finally:
+        conn.close()
+
+    refresh_planner_stats()
+
+    conn = get_connection()
+    try:
+        stats = _stat_rows(conn, "relations")
+        # 先頭の数は表の件数、続く数は索引の先頭列が同じ値の行の平均件数
+        assert stats["idx_relations_target"].split()[0] == "3"
+    finally:
+        conn.close()
+
+
+def test_refresh_planner_stats_covers_a_table_added_after_the_first_run(temp_db):
+    """一度統計を取ったあとにmigrationで増えた表も、次の起動で統計が入る"""
+    from src.db import refresh_planner_stats
+
+    refresh_planner_stats()
+    conn = get_connection()
+    try:
+        conn.execute("CREATE TABLE later_table (k INTEGER, v TEXT)")
+        conn.execute("CREATE INDEX idx_later_table_k ON later_table(k)")
+        conn.executemany("INSERT INTO later_table VALUES (?, 'x')", [(i % 5,) for i in range(50)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    refresh_planner_stats()
+
+    conn = get_connection()
+    try:
+        assert _stat_rows(conn, "later_table") == {"idx_later_table_k": "50 10"}
+    finally:
+        conn.close()
+
+
+def test_refresh_planner_stats_logs_and_returns_when_the_db_cannot_be_opened(tmp_path, monkeypatch, caplog):
+    """DBを開けなくても例外を投げず、警告を残して戻る（起動を止めない）"""
+    from src.db import refresh_planner_stats
+    from src.env_compat import env_names
+
+    monkeypatch.setenv("DISCUSSION_DB_PATH", str(tmp_path))  # ディレクトリはDBとして開けない
+    for name in env_names("CALM_DB_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+    with caplog.at_level("WARNING", logger="src.db"):
+        refresh_planner_stats()
+
+    assert [r.getMessage() for r in caplog.records if r.name == "src.db"] == [
+        "ANALYZE failed; queries keep running without planner statistics"
+    ]
+
+
+def test_vec_sqlite_backend_is_still_importable_and_loads_sqlite_vec(temp_db):
+    """yoyoを遅延読み込みにしても、`from src.db import _VecSQLiteBackend` で得たbackendはsqlite-vecを読む"""
+    from yoyo import default_migration_table
+    from yoyo.backends import SQLiteBackend
+    from yoyo.connections import parse_uri
+
+    from src.db import _VecSQLiteBackend
+
+    assert issubclass(_VecSQLiteBackend, SQLiteBackend)
+    backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{temp_db}"), default_migration_table)
+    try:
+        assert backend.connection.execute("SELECT vec_version()").fetchone()[0].startswith("v")
+    finally:
+        backend.connection.close()

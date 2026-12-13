@@ -4,7 +4,7 @@ src/main.py の entity_type / source_type / target_type / entity_types
 引数が Literal[...] になっていることで、
 
 - スキーマ JSON で enum が伝播していること
-- 許容値以外を渡したとき pydantic ValidationError で弾かれること
+- 許容値以外を渡したとき FastMCP の ValidationError で弾かれること
 - 許容値を渡したときは型検証を通過し、ツール本体が実行されること
 
 を確認する。
@@ -13,7 +13,7 @@ import asyncio
 import json
 
 import pytest
-from pydantic import ValidationError
+from fastmcp.exceptions import ValidationError
 
 from src.main import mcp
 from src.services.activity_service import add_activity

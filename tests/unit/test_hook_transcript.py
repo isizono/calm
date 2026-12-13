@@ -9,6 +9,7 @@ from hooks.hook_transcript import (
     _is_calm_tool,
     extract_ask_registrations,
     extract_events,
+    extract_last_activity_id,
     get_transcript_info,
     has_context_retrieval_calls,
     has_recent_recording,
@@ -603,7 +604,7 @@ def _tool_result_entry(tool_use_id: str, content) -> dict:
 
 
 class TestExtractAskRegistrations:
-    """add_ask/unsubscribe_askの呼び出し検出（extract_ask_registrations）"""
+    """add_askと通知解除（resolve_ask unsubscribe・旧unsubscribe_ask）の呼び出し検出（extract_ask_registrations）"""
 
     def test_add_ask_result_registers_ask_id(self):
         entries = [
@@ -695,6 +696,29 @@ class TestExtractAskRegistrations:
         _, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
         assert unsubscribed == []
 
+    def test_resolve_ask_unsubscribe_is_detected_like_legacy_unsubscribe_ask(self):
+        """統合後のresolve_ask(action="unsubscribe")も旧unsubscribe_askと同じく、
+        成功応答を確認してから通知解除として拾う。"""
+        entries = [
+            _tool_use_entry(
+                f"{_LOCAL_PREFIX}resolve_ask", "use-1", {"ask_id": 7, "action": "unsubscribe"}
+            ),
+            _tool_result_entry("use-1", json.dumps({"id": 7, "notify_wanted": False})),
+        ]
+        registered, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
+        assert registered == []
+        assert unsubscribed == [7]
+
+    def test_resolve_ask_other_actions_are_not_unsubscribe(self):
+        entries = [
+            _tool_use_entry(
+                f"{_LOCAL_PREFIX}resolve_ask", "use-1", {"ask_id": 7, "action": "withdraw"}
+            ),
+            _tool_result_entry("use-1", json.dumps({"id": 7, "status": "withdrawn"})),
+        ]
+        _, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
+        assert unsubscribed == []
+
     def test_unrelated_tool_use_is_ignored(self):
         entries = [_tool_use_entry(f"{_LOCAL_PREFIX}search", "use-1", {"query": "x"})]
         registered, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
@@ -706,3 +730,70 @@ class TestExtractAskRegistrations:
         registered, unsubscribed = extract_ask_registrations([_entry(e) for e in entries])
         assert registered == []
         assert unsubscribed == []
+
+
+# --- 失敗したcheck-in系の呼び出し ---
+
+
+class TestFailedCheckinIsNotCounted:
+    """check_in・add_activityの結果がエラーなら、check-in済みのイベントにしない。"""
+
+    CHECK_IN = "mcp__plugin_calm_calm__check_in"
+    ADD_ACTIVITY = "mcp__plugin_calm_calm__add_activity"
+
+    def _events(self, raws: list[dict]) -> list[dict]:
+        events, _ = extract_events([_entry(r) for r in raws], 0)
+        return [e for e in events if e["e"] == "tool"]
+
+    def test_check_in_with_error_result_is_dropped(self):
+        raws = [
+            _make_user_entry("hi"),
+            _tool_use_entry(self.CHECK_IN, "tu_1", {"activity_id": 42}),
+            _tool_result_entry("tu_1", json.dumps({"error": {"code": "DATABASE_ERROR", "message": "x"}})),
+        ]
+        assert self._events(raws) == []
+        assert extract_last_activity_id([_entry(r) for r in raws]) is None
+
+    def test_check_in_with_is_error_flag_is_dropped(self):
+        raw_result = _tool_result_entry("tu_1", "boom")
+        raw_result["message"]["content"][0]["is_error"] = True
+        raws = [_make_user_entry("hi"), _tool_use_entry(self.CHECK_IN, "tu_1", {"activity_id": 42}), raw_result]
+        assert self._events(raws) == []
+
+    def test_failed_check_in_falls_back_to_previous_activity(self):
+        raws = [
+            _make_user_entry("hi"),
+            _tool_use_entry(self.CHECK_IN, "tu_1", {"activity_id": 7}),
+            _tool_result_entry("tu_1", json.dumps({"anchor": {"activity": {"id_raw": 7}}})),
+            _tool_use_entry(self.CHECK_IN, "tu_2", {"activity_id": 42}),
+            _tool_result_entry("tu_2", json.dumps({"error": {"code": "DATABASE_ERROR", "message": "x"}})),
+        ]
+        events = self._events(raws)
+        assert [e["activity_id"] for e in events] == [7]
+        assert extract_last_activity_id([_entry(r) for r in raws]) == 7
+
+    def test_add_activity_whose_check_in_failed_is_dropped(self):
+        raws = [
+            _make_user_entry("hi"),
+            _tool_use_entry(self.ADD_ACTIVITY, "tu_1", {"title": "t"}),
+            _tool_result_entry("tu_1", json.dumps({
+                "activity_id": 5,
+                "check_in_result": {"error": {"code": "DATABASE_ERROR", "message": "x"}},
+            })),
+        ]
+        assert self._events(raws) == []
+        assert extract_last_activity_id([_entry(r) for r in raws]) is None
+
+    def test_falsification_successful_check_in_is_kept(self):
+        raws = [
+            _make_user_entry("hi"),
+            _tool_use_entry(self.CHECK_IN, "tu_1", {"activity_id": 42}),
+            _tool_result_entry("tu_1", json.dumps({"anchor": {"activity": {"id_raw": 42}}})),
+        ]
+        assert [e["activity_id"] for e in self._events(raws)] == [42]
+        assert extract_last_activity_id([_entry(r) for r in raws]) == 42
+
+    def test_check_in_without_result_in_range_is_kept(self):
+        """結果がまだ見えない呼び出しは従来どおり数える。"""
+        raws = [_make_user_entry("hi"), _tool_use_entry(self.CHECK_IN, "tu_1", {"activity_id": 42})]
+        assert [e["activity_id"] for e in self._events(raws)] == [42]

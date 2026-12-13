@@ -4,10 +4,17 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import subject_service
 from src.services.budget_service import count_entities_for_topics
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
+)
+from src.services.condition_resolution import (
+    notify_answered_asks,
+    parse_resolves,
+    resolve_conditions_with_conn,
 )
 from src.services.embedding_service import (
     build_embedding_text,
@@ -25,9 +32,12 @@ from src.services.tag_service import (
 
 
 def _auto_generate_title(content: str) -> str | None:
-    """contentの先頭行からtitleを自動生成する。生成できない場合はNoneを返す。"""
+    """contentの先頭行からtitleを自動生成する。生成できない場合はNoneを返す。
+
+    50字で切るとき、`{{cite:X#NNN}}` の途中では切らない（テンプレの手前で切る）。
+    """
     first_line = re.split(r'\n|\\n', content.strip(), maxsplit=1)[0].strip()
-    title = first_line[:50] if len(first_line) > 50 else first_line
+    title = truncate_keeping_cites(first_line, 50)
     return title if title else None
 
 
@@ -44,6 +54,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             - content (str, 必須): 議論内容（マークダウン可）
             - title (str, optional): ログのタイトル。省略時はcontentの先頭行から自動生成
             - tags (list[str], optional): 追加タグ。省略時はtopicのタグを継承
+            - resolves (list[int], optional): このログが答えになるgoal条件のid。同じitemの中で
+              state='satisfied'・bound=(log, 新id)・checked_at=now にする。束縛先がaskなら
+              そのaskを振り分け済み（dismissed）まで進める。条件が無い・openでない・activity/decision/log/materialに
+              束縛済みのときはitemエラー（ログも作られない）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -71,6 +85,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
 
     created: list[dict[str, Any]] = []
     errors = []
+    notify_asks: list[int] = []
 
     conn = get_connection()
     try:
@@ -78,12 +93,17 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             conn.execute(f"SAVEPOINT item_{i}")
             try:
                 topic_id = item.get("topic_id")
+                if topic_id is None:
+                    # 所属の無いログは判例の経路やtopicのタグの継承から漏れる
+                    raise ValueError("topic_id is required")
                 content = item.get("content", "")
                 title = item.get("title")
                 tags = item.get("tags")
+                resolves = parse_resolves(item.get("resolves"))
 
                 # title自動生成
-                if not title or not title.strip():
+                title_is_auto = not title or not title.strip()
+                if title_is_auto:
                     title = _auto_generate_title(content)
                     if not title:
                         raise ValueError("title and content cannot both be empty")
@@ -97,15 +117,14 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     parsed_tags = parsed
 
                 # 親 topic の存在チェック (旧 FK 制約相当の不変条件を維持)
-                if topic_id is not None:
-                    exists = conn.execute(
-                        "SELECT 1 FROM discussion_topics WHERE id = ?",
-                        (topic_id,),
-                    ).fetchone()
-                    if not exists:
-                        raise sqlite3.IntegrityError(
-                            f"topic_id {topic_id} does not exist in discussion_topics"
-                        )
+                exists = conn.execute(
+                    "SELECT 1 FROM discussion_topics WHERE id = ?",
+                    (topic_id,),
+                ).fetchone()
+                if not exists:
+                    raise sqlite3.IntegrityError(
+                        f"topic_id {topic_id} does not exist in discussion_topics"
+                    )
 
                 # ログをINSERT (親 topic は relations.belongs_to で表現するため topic_id は持たせない)
                 cursor = conn.execute(
@@ -115,11 +134,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 log_id = inserted_row_id(cursor)
 
                 # 親 topic との belongs_to リレーションを記録
-                if topic_id is not None:
-                    _add_relation_with_conn(
-                        conn, "log", log_id,
-                        [{"type": "topic", "ids": [topic_id]}],
-                    )
+                _add_relation_with_conn(
+                    conn, "log", log_id,
+                    [{"type": "topic", "ids": [topic_id]}],
+                )
 
                 # タグをリンク（指定された場合のみ）
                 if parsed_tags:
@@ -137,21 +155,39 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     table="discussion_logs",
                 )
                 content = converted["content"]
+                if title_is_auto:
+                    # 自動の題は変換後の本文から作り直す（生IDを題に残すと表示で展開されない）
+                    regenerated = _auto_generate_title(content or "")
+                    if regenerated and regenerated != title:
+                        title = regenerated
+                        conn.execute(
+                            "UPDATE discussion_logs SET title = ? WHERE id = ?", (title, log_id)
+                        )
 
                 # 本文中の {{cite:X#NNN}} を citations テーブルに保存
                 upsert_citations_for_owner_with_conn(
                     conn, "log", log_id, content=content
                 )
 
+                # このログが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
+                item_notify: list[int] = []
+                resolved = resolve_conditions_with_conn(
+                    conn, resolves, "log", log_id, item_notify, session_id=caller_session_id
+                )
+
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                notify_asks.extend(item_notify)
                 # topic_id は API 互換のため返す (DB カラムは 0047 で物理削除済み、
                 # 親 topic 情報は relations.belongs_to が正)
-                created.append({
+                created_item: dict[str, Any] = {
                     "log_id": log_id,
                     "topic_id": topic_id,
                     "title": title,
                     "content": content,
-                })
+                }
+                if resolved:
+                    created_item["resolved_conditions"] = resolved
+                created.append(created_item)
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
@@ -162,7 +198,9 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     "error": {"code": error_code, "message": str(e)},
                 })
 
+        subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
+        notify_answered_asks(notify_asks)
 
         # created分の有効タグを一括取得
         if created:
@@ -272,6 +310,10 @@ def get_logs(
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
+    if limit < 1:
+        # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
+        return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
+
     conn = get_connection()
     try:
         # limitを30件に制限
@@ -316,7 +358,7 @@ def get_logs(
             for row in rows:
                 log = row_to_dict(row)
                 # title fallback: title が空なら content の先頭 50 文字
-                display_title = log["title"] or (log["content"] or "")[:50]
+                display_title = log["title"] or truncate_keeping_cites(log["content"] or "", 50)
                 item = {
                     "id": log["id"],
                     "topic_id": include_topic_id,
@@ -394,7 +436,7 @@ def get_logs(
             for row in rows:
                 log = row_to_dict(row)
                 # title fallback: title が空なら content の先頭 50 文字
-                display_title = log["title"] or (log["content"] or "")[:50]
+                display_title = log["title"] or truncate_keeping_cites(log["content"] or "", 50)
                 item = {
                     "id": log["id"],
                     "title": display_title,

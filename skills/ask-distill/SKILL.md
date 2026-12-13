@@ -29,10 +29,10 @@ user-invocable: false
    - `blocks`: 手順1で確認したトリガーaskのblocksをそのまま引き継ぐ（新設のactivityは作らない）
    - `kind`: `"meta"`（必須）
    - `tags`: トリガーaskと同じ`domain:`タグ + `"meta-ask"`
-4. **トリガーになった元のaskはopenのまま残す**: withdrawしない。「今回この場で自己裁定できるか」はルール3の別判断であり、このskillのスコープ外。
+4. **トリガーになった元のaskはopenのまま残す**: withdrawしない。「今回この場で自己裁定できるか」は別の判断（`resolve_ask`ツール説明のwithdraw項目にある、similar_asksの一貫した裁定に従う自己裁定）であり、このskillのスコープ外。
 
 ## 注意
 
 - 手順3のメタask起票は`ask-compose` skillを経由しない。本スキル自身がメタask専用の組み立て方（question/context/blocksの構成）を持つため。
-- メタaskの裁定（人間の回答）が「自己裁定してよい」であっても、一般化ルールが自動発効するわけではない。発効は人間のメタask裁定でのみ行われ、機械もLLMも勝手に発効しない（`RULES`の「## Asks（判断委譲）」節参照）。
+- メタaskの裁定（人間の回答）が「自己裁定してよい」であっても、一般化ルールが自動発効するわけではない。発効は人間のメタask裁定でのみ行われ、機械もLLMも勝手に発効しない（`resolve_ask`ツール説明のtriage項目参照）。
 - メタask自体も答え待ちの間、渡した`blocks`のactivityを止める。トリガーaskと同じblocksを渡すため、二重に答え待ちが積まれる形になるが、これは意図的（両方とも同じactivityの進行を実際に止めている判断待ちのため）。

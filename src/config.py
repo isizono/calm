@@ -15,6 +15,9 @@ DB_PATH: str | None = env_get("CALM_DB_PATH") or os.environ.get("DISCUSSION_DB_P
 # --- Activity ---
 HEARTBEAT_TIMEOUT_MINUTES: int = int(env_get("CALM_HEARTBEAT_TIMEOUT", "20"))
 SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
+# 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
+ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
+STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
@@ -39,6 +42,7 @@ RECENCY_DECAY_FLOOR: float = float(env_get("CALM_RECENCY_DECAY_FLOOR", "0.15"))
 RECENCY_DECAY_FLOOR_DECISION_LIVE: float = float(env_get("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7"))
 
 # --- Snapshot ---
+# SessionStart の検索の健全性チェックが全文索引を照合する間隔にも使う（search_health_service）
 SNAPSHOT_INTERVAL_HOURS: int = int(env_get("CALM_SNAPSHOT_INTERVAL", "12"))
 SNAPSHOT_MAX_COUNT: int = int(env_get("CALM_SNAPSHOT_MAX_COUNT", "5"))
 SNAPSHOT_ANOMALY_THRESHOLD: int = int(env_get("CALM_SNAPSHOT_ANOMALY_THRESHOLD", "100"))
@@ -65,7 +69,7 @@ SYNC_DISABLE_RETROSPECTIVE: bool = env_get("CALM_SYNC_DISABLE_RETROSPECTIVE", "f
 # 昇格する際、昇格後のプール合計文字数がこの値と昇格前合計の大きい方を超えると
 # 拒否する（プールが定員超過中でも、合計を増やさない変更は許可するラチェット）
 #
-# 注意: DB側にも独立したハード天井（2000字固定、migrations/0065、環境変数では
+# 注意: DB側にも独立したハード天井（2000字固定、migrations/0065・0098、環境変数では
 # 変更不可）がある。本値を2000以上に設定すると、このアプリ層ゲートは通過するが
 # DBトリガー側で拒否され、生のSQLiteメッセージがDATABASE_ERRORとして露出する。
 # 2000未満に収めること。
@@ -124,12 +128,36 @@ RELATED_RECORDS_SIMILARITY_THRESHOLD: float = float(
 # 最終的な上位RELATED_RECORDS_TOP_N件を確保するには候補を広めに取る必要がある。
 RELATED_RECORDS_CANDIDATE_LIMIT: int = int(env_get("CALM_RELATED_RECORDS_CANDIDATE_LIMIT", "10"))
 
+# --- askを人に見せる側の設定（get_configのask_presentationで配る） ---
+# 受け手。auto=オーケストレーターがいればそこが人に出し、いなければ受け箱。
+# orchestrator=オーケストレーターだけが出す。inbox=受け箱だけが出し、オーケストレーターは出さない
+ASK_RECEIVERS: tuple[str, ...] = ("auto", "orchestrator", "inbox")
+
+
+def _parse_ask_receiver(raw: str) -> str:
+    value = raw.strip().lower()
+    return value if value in ASK_RECEIVERS else "auto"
+
+
+def _parse_ask_show_limit(raw: str) -> int:
+    try:
+        return min(max(int(raw), 0), 10)
+    except ValueError:
+        return 3
+
+
+ASK_RECEIVER: str = _parse_ask_receiver(env_get("CALM_ASK_RECEIVER", "auto"))
+# 一度に人に見せるaskの件数（重要な順の先頭から。残りは件数だけ）。0〜10、不正な値は3
+ASK_SHOW_LIMIT: int = _parse_ask_show_limit(env_get("CALM_ASK_SHOW_LIMIT", "3"))
+
 # --- check_inのenv.dashboard / env.notices（各節の宣言予算） ---
 INJECTION_BUDGET_ACTIVITIES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ACTIVITIES", "4000"))
 INJECTION_BUDGET_SIGNALS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SIGNALS", "500"))
 INJECTION_BUDGET_OPEN_ASKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_OPEN_ASKS", "1200"))
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
+INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))
+INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が
 # セクションを追加・調整する際は必ずこの上限も合わせて見直すこと。
 TOTAL_INJECTION_BUDGET_CHARS: int = int(env_get("CALM_TOTAL_INJECTION_BUDGET_CHARS", "12000"))
@@ -160,17 +188,37 @@ PRECEDENT_ROUTING_MISS_DISTANCE: float = float(env_get("CALM_PRECEDENT_ROUTING_M
 PRECEDENT_RESPONSE_CHARS_MAX: int = int(env_get("CALM_PRECEDENT_RESPONSE_CHARS_MAX", "32000"))
 
 # --- check_in 応答の全体予算 ---
-# 応答全体（JSON文字列化後）の予算。制御信号（goal/asks/dependencies）とtag_notesは
-# 数えない（別枠、下記2定数）。
+# 応答全体（JSON文字列化後）の予算。制御信号（goal/asks/dependencies）・tag_notes・
+# subjects・pinnedは数えない（それぞれ別枠）。
 CHECKIN_BUDGET_CHARS: int = int(env_get("CALM_CHECKIN_BUDGET_CHARS", "10000"))
-# pinned専用の枠（CHECKIN_BUDGET_CHARSの内側で確保される）。
-CHECKIN_PINNED_SLOT_CHARS: int = int(env_get("CALM_CHECKIN_PINNED_SLOT_CHARS", "3000"))
+# pinnedのうち本文ごと出す件数の上限（decision・log・materialを合わせて数える）。
+# pinnedは全体予算に数えず、字数では縮めない（応答全体が実用上限を超えたときだけ縮む）。
+CHECKIN_PINNED_MAX_ITEMS: int = int(env_get("CALM_CHECKIN_PINNED_MAX_ITEMS", "10"))
 # 制御信号（goal/asks/dependencies合算）の天井。CHECKIN_BUDGET_CHARSには数えない。
 CHECKIN_CONTROL_CAP_CHARS: int = int(env_get("CALM_CHECKIN_CONTROL_CAP_CHARS", "3000"))
 # tag_notesの天井。CHECKIN_BUDGET_CHARSには数えない。
 CHECKIN_TAG_NOTES_CAP_CHARS: int = int(env_get("CALM_CHECKIN_TAG_NOTES_CAP_CHARS", "6000"))
 # 応答全体の実用上限（超過時のみactivity.descriptionを切る最後の手段）。
 CHECKIN_HARD_MAX_CHARS: int = int(env_get("CALM_CHECKIN_HARD_MAX_CHARS", "32000"))
+
+# --- 廃止した設定 ---
+# 設定されていても読まない。黙って無視すると意味が変わったことに気づけないため、
+# サーバー起動時に知らせる（removed_settings_in_use）。
+_REMOVED_SETTINGS: dict[str, str] = {
+    "CALM_CHECKIN_PINNED_SLOT_CHARS": (
+        "pinの1件ごとの字数枠は廃止した。pinは本文ごと出す件数の上限"
+        "（CALM_CHECKIN_PINNED_MAX_ITEMS）と応答全体の上限（CALM_CHECKIN_HARD_MAX_CHARS）で抑える"
+    ),
+    "CALM_RECORDER": (
+        "記録役の自動起動は廃止した。記録は話しているセッションがその場で書く。"
+        "長い作業を引き継ぐときだけ、CALM_BETAにrecorderを入れてscripts/recorder.py startで付ける"
+    ),
+}
+
+
+def removed_settings_in_use() -> list[tuple[str, str]]:
+    """設定されている廃止済みの環境変数（旧名を含む）と、その代わりの説明を返す。"""
+    return [(name, note) for name, note in _REMOVED_SETTINGS.items() if env_get(name) is not None]
 
 # --- get_activities 応答の全体予算 ---
 # 応答全体（JSON文字列化後）の予算。check_inと同じ考え方（超過時は後方を切り、

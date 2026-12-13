@@ -218,6 +218,26 @@ def test_update_without_where_fails(tmp_path):
     assert len(_findings_by_rule(result, "update-without-where")) == 1
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE OR IGNORE foo SET name = lower(name);",
+        "UPDATE OR REPLACE foo SET name = lower(name);",
+        'UPDATE "foo" SET name = lower(name);',
+        "UPDATE [foo] SET name = lower(name);",
+        "UPDATE main.foo SET name = lower(name);",
+    ],
+)
+def test_update_without_where_fails_for_or_clause_quoted_and_qualified_table(tmp_path, sql):
+    """`UPDATE OR IGNORE` / 引用符付き / スキーマ修飾の表名でも WHERE 無しの全行更新を検出する。"""
+    content = _new_migration_header() + sql + "\n"
+    p = _write_migration(tmp_path, "0049_update_all_variant.sql", content)
+    result = lint_file(p)
+    assert not lint_ok(result)
+    findings = _findings_by_rule(result, "update-without-where")
+    assert [f.severity for f in findings] == ["error"]
+
+
 def test_update_with_where_passes(tmp_path):
     content = _new_migration_header() + "UPDATE foo SET name = 'x' WHERE id = 1;\n"
     p = _write_migration(tmp_path, "0049_update_one.sql", content)

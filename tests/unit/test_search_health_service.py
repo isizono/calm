@@ -10,13 +10,25 @@
 7. max_sample を超える行数があるとき、timestamp降順で新しい側だけが対象になる
 8. degraded/qe_expansionsキーが欠けた行はサンプルから除外される
 9. degraded=Trueの行はクエリ拡張側の母集団から除外される（embedding停止との二重検知を避ける）
+10. 全文索引に search_index と合わない行（対応行の無い FTS の行、取り下げ済みなのに
+    search_index に残る行）があれば、サンプル数に関係なく異常判定（index_unhealthy）
+11. 全量の作り直し（rebuild_search_index_fts_with_conn）で孤立行が消え、生きている記録は残る
+12. check_index=False なら索引を照合しない。照合はスナップショットと同じ間隔で、前回不整合が
+    あった間は毎回（search_index_check_due）
 """
 import json
 from datetime import UTC, datetime, timedelta
 
 from src import config
 from src.db import get_connection
-from src.services.search_health_service import check_search_health
+from src.services.material_service import add_material
+from src.services.search_health_service import (
+    check_search_health,
+    count_search_index_inconsistencies,
+    rebuild_search_index_fts_with_conn,
+    record_search_index_check,
+    search_index_check_due,
+)
 
 _DEFAULTS = dict(
     window_days=7,
@@ -256,3 +268,146 @@ def test_rows_missing_expected_keys_are_excluded_from_sample(temp_db):
     # missing_keys行は除外され、残り20件のみがサンプルになる
     assert result.degraded_sample_count == 20
     assert result.qe_sample_count == 20
+
+
+def test_consistent_index_is_healthy(temp_db):
+    add_material(title="m1", content="body one", tags=["domain:test"], source="test")
+    conn = get_connection()
+    try:
+        result = check_search_health(conn, **_DEFAULTS)
+    finally:
+        conn.close()
+
+    assert result.fts_orphan_count == 0
+    assert result.retracted_indexed_count == 0
+    assert result.index_unhealthy is False
+    assert result.is_healthy is True
+
+
+def test_index_inconsistencies_are_counted_and_unhealthy(temp_db):
+    m1 = add_material(title="m1", content="body one", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        # 対応する search_index の行が無い FTS の行（孤立行）
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        # search_index から外さずに取り下げだけ立てた行
+        conn.execute("UPDATE materials SET retracted_at = '2026-01-01 00:00:00' WHERE id = ?", (m1,))
+        conn.commit()
+        result = check_search_health(conn, **_DEFAULTS)
+    finally:
+        conn.close()
+
+    assert result.fts_orphan_count == 1
+    assert result.retracted_indexed_count == 1
+    assert result.retracted_indexed_refs == [f"material {m1}"]
+    assert result.index_unhealthy is True
+    assert result.is_healthy is False
+    assert result.warnings == ["- 全文索引の不整合: 対応行の無い行1件、取り下げ済みで残る行1件"]
+
+
+def _fts_hits(conn, term: str) -> list[int]:
+    return [r[0] for r in conn.execute(
+        "SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH ?", (term,)
+    ).fetchall()]
+
+
+def test_rebuild_removes_orphans_and_keeps_live_rows(temp_db):
+    """全量の作り直しで、対応行の無い行と元の行の無い search_index 行の語が消え、生きている記録は当たり続ける"""
+    live = add_material(title="m1", content="livemarker", tags=["domain:test"], source="test")["material_id"]
+    conn = get_connection()
+    try:
+        live_si = conn.execute(
+            "SELECT id FROM search_index WHERE source_type = 'material' AND source_id = ?", (live,)
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "孤立", "orphanmarker"),
+        )
+        # 元の行が無い search_index の行（その rowid に語が残っている）
+        conn.execute(
+            "INSERT INTO search_index (id, source_type, source_id, title) VALUES (?, 'material', ?, ?)",
+            (987655, 987655, "ghost"),
+        )
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987655, "ghost", "ghostmarker"),
+        )
+        conn.commit()
+        assert count_search_index_inconsistencies(conn) == (1, 0)
+
+        inserted = rebuild_search_index_fts_with_conn(conn)
+        conn.commit()
+
+        total_si = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
+        assert inserted == total_si - 1  # 元の行の無い1行は入れない
+        assert _fts_hits(conn, "orphanmarker") == []
+        assert _fts_hits(conn, "ghostmarker") == []
+        assert _fts_hits(conn, "livemarker") == [live_si]
+        assert count_search_index_inconsistencies(conn) == (0, 0)
+    finally:
+        conn.close()
+
+
+def test_check_index_false_skips_index_scan(temp_db):
+    """check_index=False なら孤立行があっても索引は照合しない（数えず、不健全にもしない）"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO search_index_fts (rowid, title, body) VALUES (?, ?, ?)",
+            (987654, "orphan title", "orphan body"),
+        )
+        conn.commit()
+        result = check_search_health(conn, **_DEFAULTS, check_index=False)
+    finally:
+        conn.close()
+
+    assert result.index_checked is False
+    assert result.fts_orphan_count == 0
+    assert result.index_unhealthy is False
+    assert result.is_healthy is True
+    assert result.warnings == []
+
+
+class TestSearchIndexCheckDue:
+    """全文索引の照合の間引き（search_index_check_due / record_search_index_check）"""
+
+    _NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    def test_no_state_file_is_due(self, tmp_path):
+        assert search_index_check_due(tmp_path / "state.json", now=self._NOW, interval_hours=12) is True
+
+    def test_clean_result_within_interval_is_not_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=self._NOW - timedelta(hours=11))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is False
+
+    def test_clean_result_after_interval_is_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=self._NOW - timedelta(hours=12))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_unhealthy_result_is_due_every_time(self, tmp_path):
+        """前回不整合があれば、間隔内でも毎回照合する（直したあと注意が消えるのを待たせない）"""
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 1, 0, now=self._NOW - timedelta(minutes=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+        record_search_index_check(path, 0, 2, now=self._NOW - timedelta(minutes=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_broken_or_future_state_is_due(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_text("{not json", encoding="utf-8")
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+        record_search_index_check(path, 0, 0, now=self._NOW + timedelta(hours=1))
+        assert search_index_check_due(path, now=self._NOW, interval_hours=12) is True
+
+    def test_omitted_interval_falls_back_to_snapshot_interval(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "SNAPSHOT_INTERVAL_HOURS", 2)
+        path = tmp_path / "state.json"
+        record_search_index_check(path, 0, 0, now=datetime.now(UTC) - timedelta(hours=3))
+        assert search_index_check_due(path) is True
+        record_search_index_check(path, 0, 0, now=datetime.now(UTC) - timedelta(hours=1))
+        assert search_index_check_due(path) is False

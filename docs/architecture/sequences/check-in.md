@@ -113,10 +113,10 @@ sequenceDiagram
 17-18. 関連activityの概要（title, status）をバッチ取得する。
 19-20. `activity_dependencies` を引いて、依存しているactivityを `dependencies` として返す。
 21-23. pinsテーブルを引く。source=tag（このactivityの自タグ）と source=activity（自身）の和を取り、(target_type, target_id) でDISTINCT、created_at降順で並べる。decision/logは `retracted_at IS NULL` でフィルタする。target_type別に `decisions / logs / materials / topics / activities` のキーへ振り分ける（0件キーは省略）。
-24-26. `material_service.get_materials_by_relation_with_conn` がactivity直接関連のmaterialカタログを返す。
+24-26. `material_service.get_materials_by_relation_with_conn` がactivity直接関連のmaterialカタログを新しい順に最大20件返す（件数上限・予算の切り詰めはどちらも末尾＝古い側から落とす）。
 27-28. 関連topic横断の `recent_decisions` を取得する（retracted除外、ID降順、上限15件）。title優先・decision本文fallback。
 29-30. `discussion_logs` から最新1件を content付きで取得し、残りはid+titleの `logs_catalog` にする（retracted除外）。
-31-32. coverage算出用に「topic横断の全decision件数」と「activity直接関連のmaterial件数」をCOUNTする。logsは取得済み件数から組み立てる。coverageは `"N/M"` 文字列でレスポンス先頭キーとして返る。
+31-32. coverage算出用に「topic横断の全decision件数」と「activity直接関連のmaterial件数（retracted除外）」をCOUNTする。logsは取得済み件数から組み立てる。coverageは `"N/M"` 文字列でレスポンス先頭キーとして返る。
 33-35. `relation_service._get_map_with_conn` が depth=1〜2 の再帰CTEで隣接カタログを取得する。返却フィルタは topic/activity/material（decision/log は経由のみ）。
 36-40. activityのstatusがin_progress以外ならupdate_activityで自動更新する。`update_activity` は別connで独立コミットされ、失敗してもwarningだけ出してチェックインは継続する（fail-soft）。
 41-42. activityに紐づく`domain:`タグを対象に、`_get_hints_for_activity`/`_get_hints_for_tag` がpinされたmaterialの最終更新時刻Tを基準に「Tより後に追加されたdecisionが閾値以上か（メンテナッジ）」または「materialが無くてもdecision総数が閾値以上か（ブートストラップナッジ）」を判定し、`env.hints` として返す。
@@ -144,10 +144,10 @@ sequenceDiagram
 | control.asks | object | このactivityをblockしているaskをawaiting_answer/awaiting_triageに分けて最大5件 |
 | control.dependencies | array | depends_on先のactivity一覧 |
 | context.topics | array | 関連topic情報（id, title, decisions_count, materials_count） |
-| context.activities | array | 関連activity概要（id, title, status） |
+| context.activities | array | 関連activity概要（id, title, status）。新しい順に最大20件 |
 | context.decisions | array | 関連topic横断の決定事項上位15件（新しい順、retracted除外） |
 | context.latest_log | object \| null | 関連topic横断の最新ログ1件（content付き） |
-| context.materials | array | activity直接関連のmaterialカタログ |
+| context.materials | array | activity直接関連のmaterialカタログ。新しい順に最大20件（retracted除外） |
 | catalog.logs | array | latest_log以外のログカタログ |
 | catalog.map | object | 2次カタログ（隣接エンティティ） |
 | env.tag_notes | array | セッション内初回タグまたはintent:タグの教訓 |

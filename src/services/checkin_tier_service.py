@@ -7,22 +7,23 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
+    control: goal, new_logs, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
-    env:     tag_notes, hints, coverage, session, flow_guide
+    env:     tag_notes, subjects, hints, coverage, session, flow_guide
 """
 from __future__ import annotations
 
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 
 from src.config import (
     CHECKIN_BUDGET_CHARS,
     CHECKIN_CONTROL_CAP_CHARS,
     CHECKIN_HARD_MAX_CHARS,
-    CHECKIN_PINNED_SLOT_CHARS,
+    CHECKIN_PINNED_MAX_ITEMS,
     CHECKIN_TAG_NOTES_CAP_CHARS,
 )
 from src.db import get_connection, row_to_dict
@@ -34,6 +35,7 @@ from src.services import (
     hint_service,
     response_budget,
     session_ledger_service,
+    subject_service,
 )
 from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
@@ -58,15 +60,18 @@ from src.services.response_budget import (
 )
 from src.services.signal_service import record_signal
 from src.services.tag_service import (
+    TagNotesReservation,
     _fold_pointer_text,
-    collect_tag_notes_for_injection,
+    cancel_tag_notes_reservation,
+    confirm_tag_notes_reservation,
     get_entity_tags,
     release_folded_tag,
+    reserve_tag_notes_for_injection,
 )
 
 logger = logging.getLogger(__name__)
 
-# 件数の上限（末尾＝新しい順リストの後方を切り捨てる）。
+# 件数の上限。どれも新しい順に並べたリストの後方（古い側）を切り捨てる。
 RELATED_ACTIVITIES_MAX = 20
 MATERIALS_MAX = 20
 CATALOG_LOGS_MAX = 30
@@ -95,6 +100,13 @@ _DECISION_CANDIDATES_GUIDE = (
 # control.dependenciesの上限。
 DEPENDENCIES_MAX = 10
 
+# control.new_logs（子を持つアクティビティで、前回のcheck_in以降に届いたログ）の上限件数と
+# 1件あたりのtitleの上限文字数。超えた分は件数（more）とget_logsへのポインタにする。
+NEW_LOGS_MAX = 5
+NEW_LOG_TITLE_MAX_CHARS = 80
+# moreのときnextに並べる、出しきれなかったログのidの上限（新しい順）
+NEW_LOGS_POINTER_MAX = 10
+
 # env.hintsの上限（即時配達hintのみ。7月仕様の値を踏襲）。
 HINTS_MAX = 5
 
@@ -108,7 +120,7 @@ _FLOW_GUIDE_COMPACT = (
     "logsにあることが多い）。キーワード探索はsearch、結果の本文取得はget_by_ids"
     "（search結果のチェリーピック・参照先の一括取得・IDで聞かれたときに使う）。"
     "長期的に参照し続けるエンティティ（ユビキタス言語のmaterial、方針を決める"
-    "decision等）はupdate_pinでピン留めする。関連構造の俯瞰はget_map、時系列の"
+    "decision等）はadd_pinでピン留めする。関連構造の俯瞰はget_map、時系列の"
     "変遷はget_timelineで追える。supersedes・depends_onリレーション"
     "（add_relationで設定）は差し替えやブロッカーの管理に使う。"
 )
@@ -118,6 +130,7 @@ def _consume_first_call_flag(session_id: str | None) -> bool:
     """このセッションでのcheck_in初回呼び出しならTrueを返し、以後はFalseにする。
 
     session_idが解決できない（None）場合は記録を読み書きせず、毎回Trueを返す。
+    check_inが失敗したら_release_first_call_flagで戻す。
     """
     key = session_identity.delivery_key(session_id)
     if key is None:
@@ -128,6 +141,15 @@ def _consume_first_call_flag(session_id: str | None) -> bool:
         session_identity.evict_for_new_key(_greeted_sessions, _GREETED_SESSIONS_MAX)
         _greeted_sessions[key] = True
         return True
+
+
+def _release_first_call_flag(session_id: str | None) -> None:
+    """_consume_first_call_flagで消費した初回の印を戻す（flow_guideを届けられなかったとき用）。"""
+    key = session_identity.delivery_key(session_id)
+    if key is None:
+        return
+    with _greeted_sessions_lock:
+        _greeted_sessions.pop(key, None)
 
 
 def _get_dependencies(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
@@ -146,9 +168,12 @@ def _get_dependencies(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
     return result
 
 
-def _get_immediate_hints(conn: sqlite3.Connection, activity_id: int) -> list[str]:
-    hints = hint_service.get_hints_with_conn(conn, "activity", activity_id)
-    return [h["message"] for h in hints if h["delivery_hint"] == "immediate"]
+def _get_immediate_hints(conn: sqlite3.Connection, activity_id: int) -> list[hint_service.Hint]:
+    """env.hintsに出す即時配達hintをHINTS_MAX件まで返す。日次クールダウンはここでは書かず、
+    応答を届けられた後で、出したhintの分だけ書く（落としたhint・失敗したcheck_inで
+    当日の再発火を止めないため）。"""
+    hints = hint_service.get_hints_with_conn(conn, "activity", activity_id, apply_cooldowns=False)
+    return [h for h in hints if h["delivery_hint"] == "immediate"][:HINTS_MAX]
 
 
 def _cap_asks(pending_asks: dict, activity_id: int) -> dict | None:
@@ -198,6 +223,93 @@ def _cap_handover(items: list[dict], overflow: int, overflow_activity_ids: list[
     return result
 
 
+def _has_child_activities(conn: sqlite3.Connection, activity_id: int) -> bool:
+    """このアクティビティの判定前のgoalに、別のアクティビティ（子）へ結んだ条件があるか。
+
+    同じgoalを共有するアクティビティ同士（set_goalのgoal_idで相乗りしたもの）は子に数えない。
+    """
+    row = conn.execute(
+        """
+        SELECT 1 FROM goal_activities ga
+        JOIN goals g ON g.id = ga.goal_id AND g.closed = 0
+        JOIN goal_conditions gc ON gc.goal_id = ga.goal_id
+        WHERE ga.activity_id = ? AND gc.bound_type = 'activity' AND gc.bound_id IS NOT NULL
+          AND gc.bound_id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = ga.goal_id)
+        LIMIT 1
+        """,
+        (activity_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _collect_new_logs(
+    conn: sqlite3.Connection, activity: dict, topic_ids: list[int]
+) -> tuple[dict | None, int | None]:
+    """子を持つアクティビティについて、前回のcheck_in以降に届いたログを集める。
+
+    「アクティビティに届いたログ」は、check_inがこのアクティビティのログとして出すものと同じ
+    （直接関連するtopicに属する、取り消していないログ）。子の作業をするセッションは報告を
+    そこへadd_logsで書く。
+
+    読んだ位置（activities.last_read_log_id）は、読んだ時点のログ全体の最大のidにする。
+    ログのidは書いた順に増えるので、「そのidより大きい」は「前回読んだ後に書かれた」になり、
+    後からtopicを関連づけても、そのtopicの前回より前のログは届いたことにならない。
+    位置がNULLなら、今の最大のidから数え始めるだけで何も出さない（初回に過去のログが溢れないため）。
+
+    Returns: (control.new_logsに置く枠 | None, 読んだ位置を進める先のid | None)。
+        子が無ければ (None, None)。
+    """
+    if not _has_child_activities(conn, activity["id"]):
+        return None, None
+    row = conn.execute("SELECT MAX(id) FROM discussion_logs").fetchone()
+    latest_id = row[0] if row and row[0] is not None else 0
+    last_read = activity.get("last_read_log_id")
+    if last_read is None or not topic_ids:
+        return None, latest_id
+    placeholders = ",".join("?" * len(topic_ids))
+    scope = f"""
+        FROM discussion_logs l
+        WHERE l.retracted_at IS NULL AND l.id > ? AND l.id <= ? AND l.id IN (
+            SELECT r.source_id FROM relations r
+            WHERE r.source_type = 'log' AND r.target_type = 'topic'
+              AND r.relation_type = 'belongs_to' AND r.target_id IN ({placeholders})
+        )
+    """
+    params = (last_read, latest_id, *topic_ids)
+    total = conn.execute(f"SELECT COUNT(*) {scope}", params).fetchone()[0]
+    if total == 0:
+        return None, latest_id
+    rows = conn.execute(
+        f"SELECT l.id, l.title, substr(l.content, 1, 50) AS head, l.created_at {scope} ORDER BY l.id DESC LIMIT ?",
+        (*params, NEW_LOGS_MAX + NEW_LOGS_POINTER_MAX),
+    ).fetchall()
+    items = []
+    for r in rows[:NEW_LOGS_MAX]:
+        title = r["title"] or r["head"] or ""
+        item = {"id": r["id"], "title": title[:NEW_LOG_TITLE_MAX_CHARS], "created_at": r["created_at"]}
+        strip_entity_id_inplace(item)
+        items.append(item)
+    block: dict = {"items": items}
+    if total > NEW_LOGS_MAX:
+        block["more"] = total - NEW_LOGS_MAX
+        rest = [{"type": "log", "id": r["id"]} for r in rows[NEW_LOGS_MAX:]]
+        block["next"] = {"tool": "get_by_ids", "args": {"items": rest}}
+    return block, latest_id
+
+
+def _advance_last_read_log(conn: sqlite3.Connection, activity_id: int, log_id: int) -> None:
+    """読んだ位置を進める（戻さない）。失敗してもcheck_inは止めない。"""
+    try:
+        conn.execute(
+            "UPDATE activities SET last_read_log_id = MAX(COALESCE(last_read_log_id, 0), ?) WHERE id = ?",
+            (log_id, activity_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.warning("Failed to advance last_read_log_id of activity %d", activity_id, exc_info=True)
+
+
 def _cap_dependencies(dependencies: list[dict], activity_id: int):
     """DEPENDENCIES_MAX件へ絞る。超えた分は件数とget_mapへのポインタにする
     （黙って落とさない）。超過が無ければ素のリストのまま返す。
@@ -240,8 +352,10 @@ ALWAYS_INJECT_NAMESPACES = ["intent"]
 
 
 def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict | None:
-    """statusを変更する前に完結する読み取り（tag_notesの注入済み記録更新は除く）。
+    """statusを変更する前に完結する読み取り。
 
+    tag_notesはセッションの配信済みに仮登録して集める（返り値のtag_notes_reservation）。
+    last_injected_atの書き込みは応答を届けられた後で行い、失敗したら仮登録を外す。
     activityが見つからない場合はNoneを返す。
     """
     row = conn.execute("SELECT * FROM activities WHERE id = ?", (activity_id,)).fetchone()
@@ -249,9 +363,6 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         return None
     activity = row_to_dict(row)
     tags = get_entity_tags(conn, "activity_tags", "activity_id", activity_id)
-    tag_notes = collect_tag_notes_for_injection(
-        conn, tags, session_id=session_id, always_inject_namespaces=ALWAYS_INJECT_NAMESPACES
-    ) or []
 
     direct = _get_direct_relations(conn, "activity", activity_id)
     related_topics = _get_topics_info(conn, direct["topic"])
@@ -262,37 +373,53 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         *_get_unpromoted_decision_candidates(conn, activity_id, direct["topic"], DECISION_CANDIDATES_MAX)
     )
 
-    materials_full = get_materials_by_relation_with_conn(conn, activity_id)
+    materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
     recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
     latest_log, logs_catalog_full = _get_logs_catalog_from_topics(conn, direct["topic"])
 
     total_decisions = _count_decisions_from_topics(conn, direct["topic"])
     total_materials_row = conn.execute(
-        "SELECT COUNT(*) FROM relations WHERE source_type = 'activity' AND source_id = ? AND target_type = 'material'",
+        """SELECT COUNT(*) FROM relations r
+           JOIN materials m ON m.id = r.target_id
+           WHERE r.source_type = 'activity' AND r.source_id = ? AND r.target_type = 'material'
+             AND m.retracted_at IS NULL""",
         (activity_id,),
     ).fetchone()
     total_materials = total_materials_row[0] if total_materials_row else 0
     total_logs = (1 if latest_log else 0) + len(logs_catalog_full)
+    new_logs, read_up_to = _collect_new_logs(conn, activity, direct["topic"])
 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
+    # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
+    subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
+
+    # 仮登録は読み取りの最後に行う（ここより前で例外が出たとき、外す控えが呼び出し側に
+    # 渡らないまま登録だけが残らないように）
+    tag_notes_reservation = reserve_tag_notes_for_injection(
+        conn, tags, session_id=session_id, always_inject_namespaces=ALWAYS_INJECT_NAMESPACES
+    )
 
     return {
         "activity": activity,
         "tags": tags,
-        "tag_notes": tag_notes,
+        "tag_notes": tag_notes_reservation.notes or [],
+        "tag_notes_reservation": tag_notes_reservation,
+        "subjects": subjects,
         "related_topics": related_topics,
         "related_activities": related_activities[:RELATED_ACTIVITIES_MAX],
         "dependencies": dependencies,
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
-        "materials": materials_full[:MATERIALS_MAX],
+        "materials": materials,
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
+        "new_logs": new_logs,
+        "read_up_to": read_up_to,
         "catalog_map": catalog_map_full[:CATALOG_MAP_MAX],
         "coverage": {
             "decisions": f"{len(recent_decisions)}/{total_decisions}",
-            "materials": f"{min(len(materials_full), MATERIALS_MAX)}/{total_materials}",
+            "materials": f"{len(materials)}/{total_materials}",
             "logs": f"{1 if latest_log else 0}/{total_logs}",
         },
     }
@@ -318,6 +445,81 @@ def _transition_status(activity_id: int, activity: dict) -> None:
         activity["status"] = "in_progress"
 
 
+def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> None:
+    """check_inしたactivityのheartbeatを今にする。
+
+    heartbeatはStop hookが打つが、hookの無い経路（claude.aiのコネクタなど）から
+    作業していると一度も打たれず、get_overviewで「止まっている」と出てしまう
+    （D#4777）。check_inは着手・再開の宣言なので、その時点の生存とみなす。
+    statusをin_progressにできたときだけ呼ぶ（できなかったcompleted等を生きていると
+    見せないため）。書いてすぐcommitする。失敗してもcheck_inは止めず、rollbackも
+    しない（失敗した文はSQLiteが自分で取り消し、connの他の書き込みを巻き込まない）。
+    """
+    try:
+        conn.execute(
+            "UPDATE activities SET last_heartbeat_at = datetime('now'), "
+            "last_heartbeat_session_id = COALESCE(?, last_heartbeat_session_id) WHERE id = ?",
+            (session_id, activity_id),
+        )
+        conn.commit()
+    except Exception:
+        logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
+
+
+_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id")
+
+
+def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    """check_inが書き換える列（status・updated_at・heartbeat）の今の値を読む。
+
+    statusの遷移とheartbeatは応答の組み立てより先にコミットする（再オープンした
+    activityのブロックaskを拾うため）。組み立てが例外で終わったときに元へ戻す
+    ための控え。読めなければNone（戻さない）。
+    """
+    try:
+        row = conn.execute(
+            f"SELECT {', '.join(_CHECKIN_MARK_COLUMNS)} FROM activities WHERE id = ?",
+            (activity_id,),
+        ).fetchone()
+    except Exception:
+        logger.warning("Failed to read check-in marks of activity %d", activity_id, exc_info=True)
+        return None
+    return dict(row) if row is not None else None
+
+
+def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: dict, after: dict) -> None:
+    """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
+
+    呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
+    残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
+    前に読んだ値(before)へ書き戻す。戻すのは4列がcheck_inの書いた直後の値(after)の
+    ままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
+    そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
+    """
+    if before == after:
+        return
+    try:
+        conn.execute(
+            f"""
+            UPDATE activities
+            SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
+            WHERE id = ? AND {" AND ".join(f"{c} IS ?" for c in _CHECKIN_MARK_COLUMNS)}
+            """,
+            (
+                before["status"],
+                before["updated_at"],
+                before["last_heartbeat_at"],
+                before["last_heartbeat_session_id"],
+                activity_id,
+                *(after[c] for c in _CHECKIN_MARK_COLUMNS),
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.warning("Failed to restore check-in marks of activity %d", activity_id, exc_info=True)
+
+
 def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict:
     """goalブロックの組み立てを本体と別のtryで囲む。失敗しても他のキーは失わず、
 
@@ -340,23 +542,30 @@ def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: st
         return {"error": {"code": "DATABASE_ERROR", "message": "goal ブロックを組み立てられなかった"}}
 
 
-def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | None]:
+def _register_session(
+    activity_id: int, activity: dict,
+) -> tuple[dict, str | None, tuple[str, dict | None] | None]:
     """セッション別名レジストリを更新する。呼び出し元識別子を解決できない場合や
 
     予期せぬ例外が起きた場合もcheck_in本体は失敗させない。
 
-    Returns: (env.session block, bridge_id)
+    Returns: (env.session block, bridge_id, 書き換える前の行の控え)。サブエージェント
+        からの呼び出しではbridge_idをNoneにする（呼び出し側が台帳に親の作業として
+        書かないため）。控えは、check_inが後で失敗したときに行を戻すのに使う
     """
     bridge_id = None
     reg = None
+    snapshot = None
     try:
         from src.services import session_registry_service
 
         bridge_id = session_identity.get_caller_session_id()
         if session_identity.current_agent_id() is not None:
-            # サブエージェントは親の別名行を書き換えない（別名は親のセッションに紐づく）
-            return {"registered": False, "reason": "subagent"}, bridge_id
+            # サブエージェントは親の別名行も台帳の「持っている作業」も書き換えない
+            # （どちらも親のセッションに紐づく）。台帳へ書かせないためbridge_idを返さない
+            return {"registered": False, "reason": "subagent"}, None, None
         if bridge_id:
+            snapshot = session_registry_service.snapshot_checkin_entry(bridge_id)
             reg = session_registry_service.register_checkin(
                 bridge_session_id=bridge_id,
                 activity_id=activity_id,
@@ -368,11 +577,23 @@ def _register_session(activity_id: int, activity: dict) -> tuple[dict, str | Non
         reg = None
 
     if reg is None:
-        return {"registered": False, "reason": "cli_unresolved"}, bridge_id
+        return {"registered": False, "reason": "cli_unresolved"}, bridge_id, None
     return (
         {"name": reg["name"], "alias": reg["alias"], "alias_collision": reg["collided"]},
         bridge_id,
+        snapshot,
     )
+
+
+def _restore_session(activity_id: int, snapshot: tuple[str, dict | None]) -> None:
+    """check_inが失敗したとき、別名レジストリの行を書き換える前へ戻す。失敗しても
+    エラー応答は変えない。"""
+    try:
+        from src.services import session_registry_service
+
+        session_registry_service.restore_checkin_entry(snapshot, activity_id=activity_id)
+    except Exception:
+        logger.warning("Failed to restore session registry of activity %d", activity_id, exc_info=True)
 
 
 def _drop_empty(d: dict) -> dict:
@@ -380,13 +601,26 @@ def _drop_empty(d: dict) -> dict:
     return {k: v for k, v in d.items() if v not in (None, [], {})}
 
 
-def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dict:
+def collect_and_assemble(
+    activity_id: int,
+    session_id: str | None = None,
+    finalize: Callable[[dict], dict] | None = None,
+) -> dict:
     """アクティビティにcheck-inし、tier形（anchor/control/context/catalog/env）の
 
-    応答を組み立てる。全体予算の適用は行わない。
+    応答を組み立てる。全体予算の適用は行わない（finalizeに任せる）。
+
+    statusの遷移とheartbeatは組み立てより先にコミットする。組み立て・finalize
+    のどこかで例外が出たら、それらと別名レジストリの行をcheck_in前へ戻して
+    エラーを返す。「届けた」記録（tag notesの配信済みとlast_injected_at、
+    flow_guideの初回の印、hintの日次クールダウン）はfinalizeが通った後に確定し、
+    失敗したときは残さない（次のcheck_inで改めて届ける）。台帳への記録も
+    finalizeが通った後に行う。
 
     Args:
         activity_id: アクティビティID
+        finalize: 組み立てた応答に最後に当てる処理（flavorの展開・全体予算）。
+            例外は他の失敗と同じく巻き戻してエラーにする
 
     Returns:
         tier形のcheck-in結果。中身が空の枠・キーは省く（anchor.activity・
@@ -397,13 +631,23 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
     if session_id is None:
         session_id = session_identity.get_caller_session_id()
     conn = get_connection()
+    marks_before: dict | None = None
+    marks_after: dict | None = None
+    registry_before: tuple[str, dict | None] | None = None
+    tag_notes_reservation: TagNotesReservation | None = None
+    greeted = False
     try:
         static = _collect_static(conn, activity_id, session_id)
         if static is None:
             return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
+        tag_notes_reservation = static["tag_notes_reservation"]
 
         activity = static["activity"]
+        marks_before = _read_checkin_marks(conn, activity_id)
         _transition_status(activity_id, activity)
+        if activity["status"] == "in_progress":
+            _touch_heartbeat(conn, activity_id, session_id)
+        marks_after = _read_checkin_marks(conn, activity_id)
 
         immediate_hints = _get_immediate_hints(conn, activity_id)
         pending_asks = get_pending_asks_with_conn(conn, activity_id)
@@ -414,8 +658,9 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
             *ask_handover_service.get_recent_settled_asks(conn, activity_id, HANDOVER_ASKS_MAX)
         )
         goal_block = _build_goal_block(conn, activity_id, session_id)
-        session_block, bridge_id = _register_session(activity_id, activity)
-        flow_guide = _FLOW_GUIDE_COMPACT if _consume_first_call_flag(session_id) else None
+        session_block, bridge_id, registry_before = _register_session(activity_id, activity)
+        greeted = _consume_first_call_flag(session_id)
+        flow_guide = _FLOW_GUIDE_COMPACT if greeted else None
 
         activity_block = {
             "id": activity["id"],
@@ -431,9 +676,17 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         # env.sessionを常に置くという契約は、この非空性がそのまま満たす）。
         anchor = _drop_empty({"activity": activity_block, "pinned": static["pinned_targets"]})
 
+        from src.services import wait_evidence_service
+
+        waiting_records = wait_evidence_service.later_records_for_activities(conn, [activity_id]).get(activity_id)
+        unrecorded_wait = wait_evidence_service.unrecorded_waiting_activity_ids(conn, [activity_id])
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "new_logs": static["new_logs"],
+                "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
+                "later_records": waiting_records,
+                "later_records_hint": wait_evidence_service.HINT if waiting_records else None,
                 "asks": _cap_asks(pending_asks, activity_id),
                 "neighbor_asks": neighbor_asks,
                 "recent_settled_asks": recent_settled_asks,
@@ -457,7 +710,8 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
         env = _drop_empty(
             {
                 "tag_notes": static["tag_notes"],
-                "hints": immediate_hints[:HINTS_MAX],
+                "subjects": static["subjects"],
+                "hints": [h["message"] for h in immediate_hints],
                 "coverage": static["coverage"],
                 "session": session_block,
                 "flow_guide": flow_guide,
@@ -471,7 +725,24 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
             result["catalog"] = catalog
         result["env"] = env
 
+        if finalize is not None:
+            result = finalize(result)
+
+        # 応答を届けられると決まってから「届けた」記録を確定する（hintの日次クールダウン・
+        # tag notesのlast_injected_at）。ここまでに例外が出ればrollbackで消え、
+        # tag notesとflow_guideの配信済みの印もexceptで戻す
+        hint_service.apply_hint_cooldowns_with_conn(conn, immediate_hints)
+        confirm_tag_notes_reservation(conn, tag_notes_reservation)
         conn.commit()
+
+        # 読んだ位置は応答を組み立て終えてから進める。届いたログの枠が最後まで残ったとき
+        # だけ（予算で削られた・失敗したときは次のcheck_inで出し直す）。NULLからの数え始めは
+        # 枠が無くても進める
+        read_up_to = static["read_up_to"]
+        if read_up_to is not None:
+            shown = static["new_logs"] is None or isinstance(result.get("control", {}).get("new_logs"), dict)
+            if shown:
+                _advance_last_read_log(conn, activity_id, read_up_to)
 
         try:
             session_ledger_service.record_checkin(bridge_id, activity_id)
@@ -482,6 +753,14 @@ def collect_and_assemble(activity_id: int, session_id: str | None = None) -> dic
 
     except Exception as e:
         conn.rollback()
+        if tag_notes_reservation is not None:
+            cancel_tag_notes_reservation(tag_notes_reservation)
+        if greeted:
+            _release_first_call_flag(session_id)
+        if marks_before is not None and marks_after is not None:
+            _restore_checkin_marks(conn, activity_id, marks_before, marks_after)
+        if registry_before is not None:
+            _restore_session(activity_id, registry_before)
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
         conn.close()
@@ -504,12 +783,17 @@ def _activity_id(response: dict) -> int | None:
     return activity.get("id_raw") if isinstance(activity, dict) else None
 
 
+# 削った枠のポインタに並べるtopicの上限。topicが多いとポインタだけで数千字になり、
+# 応答全体の上限を食うため先頭から絞る（残りのtopicはcontext.topicsにある）。
+_POINTER_TOPICS_MAX = 5
+
+
 def _first_topic_pointer(tool: str):
-    """context.topicsの各topicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
+    """context.topicsの先頭のtopicごとに、指定toolへのポインタ一覧を組み立てる関数を返す。"""
     def _pointer(response: dict) -> list[dict]:
         return [
             {"tool": tool, "args": {"entity_type": "topic", "entity_id": tid}}
-            for tid in _topic_ids(response)
+            for tid in _topic_ids(response)[:_POINTER_TOPICS_MAX]
         ]
     return _pointer
 
@@ -526,6 +810,38 @@ def _materials_pointer(response: dict) -> list[dict]:
 
 def _activity_description_pointer(response: dict) -> list[dict]:
     return [{"tool": "get_by_ids", "args": {"items": [{"type": "activity", "id": _activity_id(response)}]}}]
+
+
+# 予算を当てた後に応答へ足されるもの（destination_middlewareの宛先候補の行と
+# structured_contentの両方）のために、ハード上限から空けておく字数。
+CHECKIN_POST_BUDGET_RESERVE_CHARS = 2000
+
+
+# env.subjects の天井。対象と事実は件数・値の長さを切って出すが、それでも長い値が
+# 重なったときに context を削らせないよう、全体予算の外で独自に抑える
+CHECKIN_SUBJECTS_CAP_CHARS = 2000
+
+
+def _fold_subjects(response: dict) -> None:
+    """env.subjects が天井を超えたら、事実の多い対象の末尾から事実を more_facts へ、
+    事実が尽きたら末尾の対象を more へ畳む（全部は get_subject で引ける）。"""
+    block = response.get("env", {}).get("subjects")
+    if not isinstance(block, dict):
+        return
+    items = block.get("items") or []
+    while items and response_budget.measure_chars(block) > CHECKIN_SUBJECTS_CAP_CHARS:
+        target = max(items, key=lambda i: len(i.get("facts") or []))
+        if target.get("facts"):
+            target["facts"].pop()
+            target["more_facts"] = target.get("more_facts", 0) + 1
+            if not target["facts"]:
+                del target["facts"]
+        else:
+            items.pop()
+            block["more"] = block.get("more", 0) + 1
+    if not items:
+        # 全部畳んだら items を残さず、対象がいくつあったかだけを出す
+        block.pop("items", None)
 
 
 def _fold_tag_notes(response: dict) -> None:
@@ -560,8 +876,14 @@ def _fold_tag_notes(response: dict) -> None:
 
 # tier形のcheck_in応答に対する予算方針。保護パス（予算に数えるが削らない）は
 # anchor.activity・context.topics・env.hints・env.session・env.coverage・
-# env.flow_guideの6つ。control全体とenv.tag_notesは全体予算10,000字には
-# 数えず、それぞれ独立の天井（3,000字・6,000字）を持つ。
+# env.flow_guideの6つ。control全体・env.tag_notes・env.subjectsは全体予算
+# 10,000字には数えず、それぞれ独立の天井（3,000字・6,000字・2,000字）を持つ。
+# controlの天井は超えたことを旗で知らせるだけで畳まない。anchor.pinnedも全体予算に
+# 数えず、本文ごと出す件数の上限だけを持つ（字数では縮めない）。応答全体が
+# CHECKIN_HARD_MAX_CHARSを超えたときだけ、pinnedの大きい要素の先頭を残して切り、
+# それでも超えればanchor.activity.descriptionを切る。この上限はtruncatedを付けた後の
+# 応答全体で見て、予算の後に足されるもの（宛先候補のmiddleware等）の分として
+# CHECKIN_POST_BUDGET_RESERVE_CHARSを空けておく。
 TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     budget_chars=CHECKIN_BUDGET_CHARS,
     hard_max_chars=CHECKIN_HARD_MAX_CHARS,
@@ -580,10 +902,14 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
             name="tag_notes", paths=("env.tag_notes",),
             cap_chars=CHECKIN_TAG_NOTES_CAP_CHARS, fold=_fold_tag_notes,
         ),
+        CappedSection(
+            name="subjects", paths=("env.subjects",),
+            cap_chars=CHECKIN_SUBJECTS_CAP_CHARS, fold=_fold_subjects,
+        ),
     ),
     pinned=PinnedPolicy(
         path="anchor.pinned",
-        slot_chars=CHECKIN_PINNED_SLOT_CHARS,
+        max_items=CHECKIN_PINNED_MAX_ITEMS,
         content_field={"decisions": "reason", "logs": "content", "materials": "content"},
         pointer=_pinned_item_pointer,
     ),
@@ -596,4 +922,5 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
         CutStep(path="context.latest_log", mode="stub_dict", coverage_key="logs", pointer=_first_topic_pointer("get_logs")),
     ),
     hard_max_pointer=_activity_description_pointer,
+    reserve_chars=CHECKIN_POST_BUDGET_RESERVE_CHARS,
 )

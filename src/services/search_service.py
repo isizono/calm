@@ -55,13 +55,10 @@ SNIPPET_SOURCE = {
     'decision': ('decisions', 'decision'),
     'activity': ('activities', 'description'),
     'log': ('discussion_logs', 'content'),
+    'material': ('materials', 'content'),
 }
 
 SNIPPET_MAX_LEN = 200
-
-# _tag_like_search: SQLiteパラメータ上限(999)超過を防ぐためのtag_id数制限
-# パラメータ数 = 2 + 7 * len(matched_tag_ids) + 1 なので、100件で最大703パラメータ
-TAG_LIKE_MAX_TAG_IDS = 100
 
 # details付与パラメータ
 DETAILS_MAX_RESULTS = 10
@@ -99,6 +96,9 @@ QE_EXCLUDE_NAMESPACES = True   # namespace付きタグを除外するか
 
 # nearby_tags パラメータ
 NEARBY_TAGS_LIMIT = 5          # 返却するnearby_tagsの最大件数
+
+# sqlite-vec の KNN クエリで指定できる k の上限
+VEC_KNN_MAX_K = 4096
 
 # RRF / recency boost 後に offset+limit で切り詰めるための拡大係数。
 # search() が retriever に渡す fetch_limit = (offset + limit) * FETCH_LIMIT_MULTIPLIER
@@ -270,11 +270,29 @@ def _expand_query_with_tags(keywords: list[str]) -> list[str]:
     return expanded
 
 
+# decision本文の先頭からtitleを除いたあと、続きの頭に残る区切りとして読み飛ばす文字
+_TITLE_SEPARATOR_CHARS = " \t\r\n　。、．，.,:：;；-‐—―・"
+
+
+def _strip_repeated_title(body: str, title: str) -> str:
+    """decision本文がtitleと同じかtitleで始まるとき、繰り返し分を除いた残りを返す。
+
+    titleを省いたdecisionはtitleが本文そのもの（COALESCE(title, decision)）になり、
+    titleと同じ文で本文を書き出すdecisionも多いため、snippetが同じ文を二度運ばないようにする。
+    titleが本文の先頭と一致しなければ本文をそのまま返す。
+    """
+    if not title or not body.startswith(title):
+        return body
+    return body[len(title):].lstrip(_TITLE_SEPARATOR_CHARS)
+
+
 def _attach_snippets(results: list[dict]) -> None:
     """検索結果にsnippetを付与する（in-place）。
 
     typeごとにバッチクエリでsnippetソースを取得し、先頭SNIPPET_MAX_LEN文字を
-    snippetフィールドとして付与する。
+    snippetフィールドとして付与する。titleは結果に別に付くので、snippetには繰り返さない
+    （decisionは本文の頭がtitleと同じならその分を除く。titleの無いdecisionはtitleが
+    本文そのものなのでsnippetは空になる）。
     logのtitleが空の場合はcontentの先頭50文字をフォールバック表示する。
     """
     # typeごとにグループ化
@@ -283,25 +301,6 @@ def _attach_snippets(results: list[dict]) -> None:
         by_type.setdefault(item["type"], []).append(item)
 
     for type_name, items in by_type.items():
-        if type_name == "material":
-            # material: title優先snippet ("title: content[:残り]" 形式)
-            ids = [item["id"] for item in items]
-            placeholders = ",".join("?" * len(ids))
-            rows = execute_query(
-                f"SELECT id, title, content FROM materials WHERE id IN ({placeholders})",
-                tuple(ids),
-            )
-            snippet_map: dict[int, str] = {}
-            for r in rows:
-                title = r["title"] or ""
-                content = r["content"] or ""
-                prefix = f"{title}: "
-                remaining = max(0, SNIPPET_MAX_LEN - len(prefix))
-                snippet_map[r["id"]] = prefix + content[:remaining]
-            for item in items:
-                item["snippet"] = snippet_map.get(item["id"], "")
-            continue
-
         if type_name not in SNIPPET_SOURCE:
             for item in items:
                 item["snippet"] = ""
@@ -313,7 +312,14 @@ def _attach_snippets(results: list[dict]) -> None:
             f"SELECT id, {column} FROM {table} WHERE id IN ({placeholders})",
             tuple(ids),
         )
-        snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
+        if type_name == "decision":
+            title_map = {item["id"]: item.get("title") or "" for item in items}
+            snippet_map = {
+                r["id"]: _strip_repeated_title(r[column] or "", title_map.get(r["id"], ""))[:SNIPPET_MAX_LEN]
+                for r in rows
+            }
+        else:
+            snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
         for item in items:
             item["snippet"] = snippet_map.get(item["id"], "")
 
@@ -328,7 +334,7 @@ def _attach_details(results: list[dict]) -> None:
     """検索結果にdetailsを付与する（in-place）。
 
     typeごとにバッチクエリで詳細情報を取得し、detailsフィールドとして付与する。
-    - topic: description(500文字制限) + recent_decisions最大3件
+    - topic: description(500文字制限) + recent_decisions最大3件（取り下げ済みの決定は除く）
     - activity: description(500文字制限) + status
     - decision: decision + reason全文
     - log: content先頭500文字
@@ -364,6 +370,7 @@ def _attach_details(results: list[dict]) -> None:
                 JOIN relations r ON r.source_type='decision' AND r.source_id=d.id
                                 AND r.target_type='topic' AND r.relation_type='belongs_to'
                 WHERE r.target_id IN ({placeholders})
+                  AND d.retracted_at IS NULL
                 """,
                 tuple(ids),
             )
@@ -597,6 +604,9 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
     n_tags = len(tag_ids)
     placeholders = ",".join("?" * n_tags)
 
+    # topic 経由の継承は CROSS JOIN で topic_tags（指定タグの索引）を外側に固定する。
+    # 普通の JOIN だと統計の無い DB で relations の belongs_to を全走査する順になる。
+
     cte_body = f"""tag_filtered AS (
         -- topic (直接タグ)
         SELECT 'topic' AS source_type, topic_id AS source_id FROM (
@@ -617,10 +627,10 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
         -- decision (UNION継承)
         SELECT 'decision', decision_id FROM (
             SELECT d.id AS decision_id, tt.tag_id
-            FROM decisions d
-            JOIN relations r ON r.source_type='decision' AND r.source_id=d.id
-                            AND r.target_type='topic' AND r.relation_type='belongs_to'
-            JOIN topic_tags tt ON tt.topic_id = r.target_id
+            FROM topic_tags tt
+            CROSS JOIN relations r ON r.target_type='topic' AND r.target_id = tt.topic_id
+                            AND r.source_type='decision' AND r.relation_type='belongs_to'
+            CROSS JOIN decisions d ON d.id = r.source_id
             WHERE tt.tag_id IN ({placeholders})
             UNION
             SELECT dt.decision_id, dt.tag_id
@@ -631,10 +641,10 @@ def _build_tag_filter_body(tag_ids: list[int]) -> tuple[str, list]:
         -- log (UNION継承)
         SELECT 'log', log_id FROM (
             SELECT dl.id AS log_id, tt.tag_id
-            FROM discussion_logs dl
-            JOIN relations r ON r.source_type='log' AND r.source_id=dl.id
-                            AND r.target_type='topic' AND r.relation_type='belongs_to'
-            JOIN topic_tags tt ON tt.topic_id = r.target_id
+            FROM topic_tags tt
+            CROSS JOIN relations r ON r.target_type='topic' AND r.target_id = tt.topic_id
+                            AND r.source_type='log' AND r.relation_type='belongs_to'
+            CROSS JOIN discussion_logs dl ON dl.id = r.source_id
             WHERE tt.tag_id IN ({placeholders})
             UNION
             SELECT lt.log_id, lt.tag_id
@@ -851,7 +861,8 @@ def vector_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict] 
         conn: 呼出元 (orchestrator) が開いた共有 SQLite コネクション。
     """
     keywords = list(ctx.keywords)
-    fetch_limit = ctx.fetch_limit
+    # sqlite-vec の KNN は k の上限が決まっており、超えると SQL エラーになる
+    fetch_limit = min(ctx.fetch_limit, VEC_KNN_MAX_K)
     tag_ids = list(ctx.tag_ids) if ctx.tag_ids else None
 
     try:
@@ -941,7 +952,9 @@ def vector_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict] 
             results.sort(key=lambda x: x["distance"])
             return results
 
-    except (ValueError, RuntimeError, OSError):
+    except (ValueError, RuntimeError, OSError, sqlite3.Error):
+        # sqlite3.Error: vec_index と埋め込みの次元の食い違い等。ベクトル側の失敗で
+        # 検索全体を落とさず、FTS / タグの結果だけで返す（縮退）
         logger.warning("Vector search failed, falling back to FTS-only", exc_info=True)
         return None
 
@@ -1343,88 +1356,73 @@ def tag_like_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict
         for p in like_patterns:
             params.extend([p, p])
 
-    matching_tags = _exec_select(
-        conn,
-        f"SELECT id FROM tags WHERE {conditions}",
-        tuple(params),
-    )
-    if not matching_tags:
-        return []
-
-    matched_tag_ids = [r["id"] for r in matching_tags]
-
-    # SQLiteパラメータ上限(999)超過を防止
-    matched_tag_ids = matched_tag_ids[:TAG_LIKE_MAX_TAG_IDS]
-
-    # tag_idsフィルタ: 指定がある場合は交差を取る
-    if tag_ids:
-        matched_tag_ids = [tid for tid in matched_tag_ids if tid in tag_ids]
-        if not matched_tag_ids:
-            return []
-
-    # マッチしたタグを持つエンティティをsearch_index経由で取得
-    tag_placeholders = ",".join("?" * len(matched_tag_ids))
-
     common_where, common_params = build_common_where(ctx, si_alias="si")
     common_where_indented = textwrap.indent(common_where, " " * 6).lstrip()
 
-    # 各中間テーブルからエンティティを収集（UNION ALL）
-    # WHERE 1=1 を起点に common_where（"AND ..." で始まる）を連結する。
+    # 候補(type, id)をタグ中間テーブル側（tag_id インデックス）から集めてから search_index へ
+    # 結合する。search_index を全走査して行ごとに相関 EXISTS を評価する形だと、統計の無い
+    # DB では全件走査になり数秒かかる。
+    # matched: LIKE に一致したタグ。別名タグは記録の紐付けが canonical 側へ付け替わって
+    # いるため canonical の id に読み替える。件数に上限を設けず SQL 内で受け渡すので、
+    # パラメータ数の上限も気にしなくてよい。
+    # topic 経由の2本は CROSS JOIN で topic_tags を外側に固定する。普通の JOIN だと
+    # 統計の無い DB で relations の belongs_to を全走査してから topic_tags を引く順に
+    # なり、一致したタグが数件しかない普通の検索でも毎回数十ミリ秒かかる。
+    # タグ絞り込み(tag_ids)があるときは、FTS / ベクトルと同じ tag_filtered（全指定タグを
+    # 持つ記録の集合）で候補を絞る。一致したタグが指定タグに含まれるかどうかでは絞らない。
+    ctes = [
+        f"""matched(tag_id) AS MATERIALIZED (
+        SELECT DISTINCT COALESCE(canonical_id, id) FROM tags WHERE {conditions}
+    )""",
+        """cand(source_type, source_id) AS (
+        SELECT 'topic', topic_id FROM topic_tags WHERE tag_id IN matched
+        UNION
+        SELECT 'activity', activity_id FROM activity_tags WHERE tag_id IN matched
+        UNION
+        SELECT 'decision', decision_id FROM decision_tags WHERE tag_id IN matched
+        UNION
+        SELECT 'log', log_id FROM log_tags WHERE tag_id IN matched
+        UNION
+        SELECT 'material', material_id FROM material_tags WHERE tag_id IN matched
+        UNION
+        SELECT 'decision', r2.source_id
+        FROM topic_tags tt2
+        CROSS JOIN relations r2 ON r2.target_type = 'topic' AND r2.target_id = tt2.topic_id
+                         AND r2.source_type = 'decision' AND r2.relation_type = 'belongs_to'
+        WHERE tt2.tag_id IN matched
+          AND EXISTS (SELECT 1 FROM decisions d WHERE d.id = r2.source_id)
+        UNION
+        SELECT 'log', r3.source_id
+        FROM topic_tags tt3
+        CROSS JOIN relations r3 ON r3.target_type = 'topic' AND r3.target_id = tt3.topic_id
+                         AND r3.source_type = 'log' AND r3.relation_type = 'belongs_to'
+        WHERE tt3.tag_id IN matched
+          AND EXISTS (SELECT 1 FROM discussion_logs dl WHERE dl.id = r3.source_id)
+    )""",
+    ]
+    query_params: list = list(params)
+    tag_filter_join = ""
+    if tag_ids:
+        tag_cte_body, tag_params = _build_tag_filter_body(tag_ids)
+        ctes.append(tag_cte_body)
+        query_params.extend(tag_params)
+        tag_filter_join = (
+            "JOIN tag_filtered tf ON tf.source_type = c.source_type AND tf.source_id = c.source_id"
+        )
+
     query = f"""
+    WITH {", ".join(ctes)}
     SELECT DISTINCT si.source_type AS type, si.source_id AS id, si.title
-    FROM search_index si
+    FROM cand c
+    JOIN search_index si ON si.source_type = c.source_type AND si.source_id = c.source_id
+    {tag_filter_join}
     WHERE 1=1
       {common_where_indented}
-      AND (
-        EXISTS (
-            SELECT 1 FROM topic_tags tt
-            WHERE tt.topic_id = si.source_id AND si.source_type = 'topic'
-              AND tt.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM activity_tags at
-            WHERE at.activity_id = si.source_id AND si.source_type = 'activity'
-              AND at.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM decision_tags dt
-            WHERE dt.decision_id = si.source_id AND si.source_type = 'decision'
-              AND dt.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM log_tags lt
-            WHERE lt.log_id = si.source_id AND si.source_type = 'log'
-              AND lt.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM material_tags mt
-            WHERE mt.material_id = si.source_id AND si.source_type = 'material'
-              AND mt.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM decisions d
-            JOIN relations r2 ON r2.source_type='decision' AND r2.source_id=d.id
-                             AND r2.target_type='topic' AND r2.relation_type='belongs_to'
-            JOIN topic_tags tt2 ON tt2.topic_id = r2.target_id
-            WHERE d.id = si.source_id AND si.source_type = 'decision'
-              AND tt2.tag_id IN ({tag_placeholders})
-        )
-        OR EXISTS (
-            SELECT 1 FROM discussion_logs dl
-            JOIN relations r3 ON r3.source_type='log' AND r3.source_id=dl.id
-                             AND r3.target_type='topic' AND r3.relation_type='belongs_to'
-            JOIN topic_tags tt3 ON tt3.topic_id = r3.target_id
-            WHERE dl.id = si.source_id AND si.source_type = 'log'
-              AND tt3.tag_id IN ({tag_placeholders})
-        )
-      )
     ORDER BY si.id DESC
     LIMIT ?
     """
-    # パラメータ: common_params + matched_tag_ids × 7 + fetch_limit
-    query_params: list = list(common_params)
-    for _ in range(7):
-        query_params.extend(matched_tag_ids)
+    # パラメータ: LIKE パターン + (tag_filtered) + common_params + fetch_limit
+    query_params.extend(common_params)
     query_params.append(ctx.fetch_limit)
 
     rows = _exec_select(conn, query, tuple(query_params))
@@ -1837,6 +1835,9 @@ def _normalize(
                 "total_count": 0,
                 "search_methods_used": [],
             })
+        # 同じタグの重複指定や、別名と canonical の併記は同じ tag_id になる。タグ絞り込みは
+        # 「異なる tag_id の数 = 指定数」で判定するため、重複を残すと必ず0件になる
+        tag_ids = list(dict.fromkeys(tag_ids))
 
     fetch_limit = (offset + limit) * FETCH_LIMIT_MULTIPLIER
 
@@ -2154,8 +2155,9 @@ def search(
           - rrf_normalized: 3寄与の合計を理論最大値で割った正規化済み値（0〜1、recency適用前）
           - recency_factor: created_atに基づく指数減衰係数（0〜1）
           - archived_factor: 全タグがarchivedのアイテムに適用した降格係数（それ以外は1.0）
-        既存 score フィールドは final_score と同値で互換のため残置されている。
-        snippetは各typeの対応するソースカラムの先頭200文字（materialはtitle優先表示）。
+        既存 score フィールドは final_score と同値で互換のため残置されている（MCPのsearchツールは
+        final_scoreを落とし、scoreを小数3桁に丸めて返す）。
+        snippetは各typeの対応するソースカラムの先頭200文字（titleと重なる頭は除く）。
         tagsはエンティティに紐づくタグ文字列のリスト。
         archived（bool）とarchived_tags（配列）は全アイテムに常に付く。全タグがarchivedの
         アイテムのみarchived: True・archived_tagsにそのタグ一覧が入り、final_scoreが
@@ -2562,13 +2564,9 @@ def _record_injection_telemetry_async(
     return [thread]
 
 
-# 記録=クエリ添付のmanifest用スニペットソース対応表。SNIPPET_SOURCEと違いmaterialも
-# 同型の (table, column) で扱う（"title: content"のprefix結合はしない。manifestは
-# title/snippetを別フィールドで持つため、prefix結合は文字予算の無駄な重複になる）。
-_RELATED_RECORDS_SNIPPET_SOURCE: dict[str, tuple[str, str]] = {
-    **SNIPPET_SOURCE,
-    "material": ("materials", "content"),
-}
+# 記録=クエリ添付のmanifest用スニペットソース対応表。materialも他の型と同じく本文列だけを
+# 引く（manifestはtitle/snippetを別フィールドで持つため、titleを前置すると文字予算の重複になる）。
+_RELATED_RECORDS_SNIPPET_SOURCE: dict[str, tuple[str, str]] = dict(SNIPPET_SOURCE)
 
 
 def _fetch_related_records_snippets(keys: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
@@ -2847,8 +2845,9 @@ def _format_row(
             "source": data["source"],
             "tags": tags,
             "created_at": data["created_at"],
-            "hint": "contentの先頭1-2文は内容の説明・要約にしてください（check-in時にsnippetとして表示されます）",
         }
+        if data.get("retracted_at"):
+            result["retracted_at"] = data["retracted_at"]
         strip_entity_id_inplace(result, id_key="material_id")
         return result
     return data
@@ -2948,6 +2947,22 @@ def get_by_id(type: str, id: int, conn=None, superseded_by_map=None, destabiliza
             conn.close()
 
 
+def _coerce_item_id(value) -> int | None:
+    """get_by_ids の id を整数に揃える。整数または整数を表す文字列だけを受け付け、それ以外は None。
+
+    bool は int のサブクラスだが id としては受け付けない。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            return int(text)
+    return None
+
+
 def get_by_ids(items: list[dict], caller_session_id: str | None = None) -> dict:
     """
     複数のtype+idペアをバッチ取得する。
@@ -2980,27 +2995,38 @@ def get_by_ids(items: list[dict], caller_session_id: str | None = None) -> dict:
         caller_session_id=caller_session_id,
     )
 
+    # id は整数に揃えてから使う。数字の文字列のまま渡すと、supersede 判定の結果(int キー)を
+    # 引き当てられず KeyError で落ちる
+    item_ids = [_coerce_item_id(item.get("id")) for item in items]
+
     conn = get_connection()
     try:
         # decision の superseded_by / destabilization は decision id を一括収集して1クエリで
         # 解決する (decision ごとに get_superseded_by_batch 等を呼ぶと N+1 になるため)
         decision_ids = [
-            item["id"]
-            for item in items
-            if item.get("type") == "decision" and item.get("id") is not None
+            item_id
+            for item, item_id in zip(items, item_ids, strict=True)
+            if item.get("type") == "decision" and item_id is not None
         ]
         superseded_by_map = get_superseded_by_batch(conn, decision_ids)
         destabilization_map = compute_destabilization_info_batch(conn, decision_ids)
 
         results = []
-        for item in items:
+        for item, item_id in zip(items, item_ids, strict=True):
             item_type = item.get("type")
-            item_id = item.get("id")
-            if item_type is None or item_id is None:
+            if item_type is None or item.get("id") is None:
                 results.append({
                     "error": {
                         "code": "VALIDATION_ERROR",
                         "message": "Each item must have 'type' and 'id' fields"
+                    }
+                })
+                continue
+            if item_id is None:
+                results.append({
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": f"'id' must be an integer, got {item.get('id')!r}"
                     }
                 })
                 continue

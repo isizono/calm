@@ -85,17 +85,6 @@ class TestRecordNudge:
         assert "直近の応答で記録ツール" in ctx
         assert "add_decisions" in ctx
 
-    def test_record_before_finish_nudge_injected_once(self, state_dir):
-        _write_events([{"e": "nudge", "type": "record_before_finish", "turn": 2}], state_dir)
-
-        first = json.loads(_run_hook({"session_id": _SESSION_ID}, state_dir).stdout)
-        ctx = first["hookSpecificOutput"]["additionalContext"]
-        assert "<system-reminder>" in ctx
-        assert "add_logs" in ctx
-
-        second = _run_hook({"session_id": _SESSION_ID}, state_dir)
-        assert json.loads(second.stdout) == {}
-
     def test_nudge_consumed_after_injection(self, state_dir):
         """nudge消費後は空JSON"""
         _write_events(
@@ -396,6 +385,50 @@ class TestAskNotify:
         # 消費済み: 追跡対象から外れている
         assert state.get_tracked_ask_ids() == []
 
+    def test_open_tracked_ask_is_reminded_once_when_the_human_returns(self, state_dir, temp_db):
+        """人が戻ったターンで、まだ開いている自分のaskを一度だけ知らせる。
+        人以外のターンでは出さず、印も付けない。"""
+        from src.services import ask_service as ak
+
+        act = self._seed_activity()
+        r1 = ak.add_ask("デプロイを今夜にするか", tags=["domain:test"], blocks=[act])
+        state = HookState(_SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+        env = {"DISCUSSION_DB_PATH": temp_db}
+
+        bg = _run_hook(
+            {
+                "session_id": _SESSION_ID,
+                "prompt": "<task-notification>\n<status>completed</status>\n</task-notification>",
+            },
+            state_dir,
+            extra_env=env,
+        )
+        assert json.loads(bg.stdout) == {}
+
+        first = _run_hook({"session_id": _SESSION_ID, "prompt": "それ今夜でいいよ"}, state_dir, extra_env=env)
+        ctx = json.loads(first.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert f"(#{r1['id']})" in ctx
+        assert state.get_reminded_open_ask_ids() == {r1["id"]}
+
+        second = _run_hook({"session_id": _SESSION_ID, "prompt": "あと別件"}, state_dir, extra_env=env)
+        assert json.loads(second.stdout) == {}
+        assert state.get_tracked_ask_ids() == [r1["id"]]
+
+    def test_open_ask_filed_without_notify_is_reminded_before_tracking_drops_it(self, state_dir, temp_db):
+        from src.services import ask_service as ak
+
+        act = self._seed_activity()
+        r1 = ak.add_ask("通知なしの問い", tags=["domain:test"], blocks=[act], notify=False)
+        HookState(_SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "戻ったよ"}, state_dir,
+            extra_env={"DISCUSSION_DB_PATH": temp_db},
+        )
+        ctx = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert f"(#{r1['id']})" in ctx
+
     def test_ask_notify_takes_priority_over_record_nudge(self, state_dir, temp_db):
         """record nudgeイベントと解決済みaskが同時に存在する場合、3.5節の
         returnで以降のnudge判定（手順4）がスキップされ、ask通知が優先される。
@@ -586,36 +619,59 @@ class TestRewriteEventsRetry:
         assert state.read_events() == [{"e": "nudge", "turn": 1, "consumed": True}]
 
 
-class TestRecorderReviveWiring:
-    """人の発話のときだけ記録役の起こし直しを試み、失敗しても他の配達を止めない。
+class TestRecorderNotRevived:
+    def test_human_prompt_does_not_start_a_recorder(self, state_dir):
+        """記録役は引き継ぎのときに明示的に付けるもので、発話の折に起こし直さない。
+        以前の自動起動の印（CALM_RECORDER=1）が環境に残っていても同じ。"""
+        env = {"CALM_RECORDER": "1", "CLAUDE_CODE_SESSION_ATTENDED": "1", "CLAUDE_PID": "999999"}
+        _run_hook({"session_id": _SESSION_ID, "prompt": "続けて", "transcript_path": "/nonexistent"},
+                  state_dir, env)
+        assert not (state_dir / "recorder_runs").exists()
 
-    CLAUDE_PIDには存在しないpidを渡すので、起こし直しの子プロセス（scripts/recorder.py start）は
-    本体の起動時刻を取れずにすぐ終わり、tmux・claudeは起動しない。試みた印は実行ディレクトリの
-    revive_attemptに残る。
+
+class TestIdleSweepCancel:
+    """発話が来たら、放置時の掃除を待っているhookを降ろす（人の発話でなくても）。"""
+
+    @pytest.mark.parametrize("prompt", ["続きお願い", "<task-notification>done</task-notification>"])
+    def test_prompt_clears_idle_sweep_gen(self, state_dir, prompt):
+        HookState(_SESSION_ID).set_idle_sweep_gen("g1")
+        HookState("pid555").set_idle_sweep_gen("g2")
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": prompt}, state_dir, extra_env={"CLAUDE_PID": "555"}
+        )
+        assert result.returncode == 0
+        assert HookState(_SESSION_ID).get_idle_sweep_gen() is None
+        assert HookState("pid555").get_idle_sweep_gen() is None
+
+
+class TestIdleSweepAndAbsentAskTogether:
+    """放置時の掃除と、返事待ちの依頼をaskにする待ちは、発話の種類で降り方が違う。
+
+    人の発話ならどちらも降りる。人以外のターン（裏の作業の報告等）では掃除の待ちだけ
+    降り、askにする依頼は次のStopへ引き継ぐ。
     """
 
-    _ENV = {"CALM_RECORDER": "1", "CLAUDE_CODE_SESSION_ATTENDED": "1", "CLAUDE_PID": "999999"}
+    def _arm(self):
+        HookState(_SESSION_ID).set_idle_sweep_gen("sweep")
+        HookState(_SESSION_ID).set_absent_ask_gen("absent")
+        HookState(_SESSION_ID).set_absent_ask_pending({"gen": "absent", "request": "Aを決めて"})
 
-    def _attempt_file(self, state_dir: Path) -> Path:
-        return state_dir / "recorder_runs" / _SESSION_ID / "revive_attempt"
+    def test_human_prompt_cancels_both(self, state_dir):
+        self._arm()
+        result = _run_hook({"session_id": _SESSION_ID, "prompt": "Aでいいよ"}, state_dir)
+        assert result.returncode == 0
+        state = HookState(_SESSION_ID)
+        assert state.get_idle_sweep_gen() is None
+        assert state.get_absent_ask_gen() is None
+        assert state.get_absent_ask_pending() is None
 
-    def test_human_prompt_attempts_revive(self, state_dir):
-        _run_hook({"session_id": _SESSION_ID, "prompt": "続けて", "transcript_path": "/nonexistent"},
-                  state_dir, self._ENV)
-        assert self._attempt_file(state_dir).exists()
-
-    def test_relayed_message_does_not_attempt_revive(self, state_dir):
-        prompt = '<cross-session-message from="x">周知</cross-session-message>'
-        _run_hook({"session_id": _SESSION_ID, "prompt": prompt, "transcript_path": "/nonexistent"},
-                  state_dir, self._ENV)
-        assert not self._attempt_file(state_dir).exists()
-
-    def test_revive_failure_does_not_stop_nudge_delivery(self, state_dir):
-        (state_dir / "recorder_runs").write_text("壊れた置き場", encoding="utf-8")
-        _write_events([{"e": "nudge", "type": "record", "turn": 1, "repeat": 1}], state_dir)
-
-        result = _run_hook({"session_id": _SESSION_ID, "prompt": "続けて", "transcript_path": "/nonexistent"},
-                           state_dir, self._ENV)
-
-        context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-        assert "記録ツール" in context
+    def test_nonhuman_turn_cancels_only_idle_sweep(self, state_dir):
+        self._arm()
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "<task-notification>done</task-notification>"}, state_dir
+        )
+        assert result.returncode == 0
+        state = HookState(_SESSION_ID)
+        assert state.get_idle_sweep_gen() is None
+        assert state.get_absent_ask_gen() == "absent"
+        assert state.get_absent_ask_pending() == {"gen": "absent", "request": "Aを決めて"}

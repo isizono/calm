@@ -374,6 +374,28 @@ class TestGetDecisionsInvalidType:
         assert result["error"]["code"] == "VALIDATION_ERROR"
 
 
+class TestLimitBelowOneRejected:
+    """limit が1未満なら件数の上限（30件）を素通りさせず INVALID_PARAMETER にする"""
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_get_logs_limit_below_one(self, topic, limit):
+        tid = topic["topic_id"]
+        add_log(topic_id=tid, title="ログ", content="内容")
+
+        result = get_logs("topic", tid, limit=limit)
+
+        assert result["error"]["code"] == "INVALID_PARAMETER"
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_get_decisions_limit_below_one(self, topic, limit):
+        tid = topic["topic_id"]
+        add_decision(topic_id=tid, decision="決定", reason="理由")
+
+        result = get_decisions("topic", tid, limit=limit)
+
+        assert result["error"]["code"] == "INVALID_PARAMETER"
+
+
 class TestGetDecisionsSupersedeMetadata:
     """get_decisions が is_superseded / is_retracted / supersede_chain を返す"""
 
