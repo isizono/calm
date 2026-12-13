@@ -14,7 +14,8 @@ _OLD = "古い投影ファイル\n"
 
 
 @pytest.fixture
-def projection(temp_db, monkeypatch):
+def projection(temp_db, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(checkin_notices_service, "heal_habit_projection", False)
     monkeypatch.setattr(main, "_always_habits", [])
     monkeypatch.setattr(main, "_remote_servers", [])

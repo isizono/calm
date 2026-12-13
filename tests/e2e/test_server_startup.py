@@ -16,6 +16,7 @@ def test_local_entrypoint_takes_snapshot_and_leaves_habits_projection(tmp_path):
         "DISCUSSION_DB_PATH": str(db_path),
         "CALM_DB_PATH": str(db_path),
         "CALM_HABITS_RULES_PATH": str(projection),
+        "HOME": str(tmp_path / "home"),
     }
 
     # stdin を閉じて起動すると、待ち受けは直後にEOFで終わる
