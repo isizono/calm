@@ -570,7 +570,7 @@ def _health_warning() -> str | None:
     """DBの異常減少の警告文を返す。調べる必要が無いcheck_inではNone。
 
     ヘルスチェックはDBが大きいほど遅いため、次のどれかのときだけ走らせる:
-    このセッションの最初のcheck_in（呼び出し元を特定できなければ毎回）、前回の結果が
+    呼び出し元を特定できるセッションの最初のcheck_in、前回の結果が
     異常（直るまで警告を出し続ける）、定期スナップショットの取得間隔を過ぎた
     （取得の前には必ず調べる）。
     """
@@ -578,7 +578,7 @@ def _health_warning() -> str | None:
     caller_id = session_identity.get_bridge_session_id()
     key = _shown_key(caller_id, _cli_session_id(caller_id))
     if not (
-        not _already_shown(key)
+        (key is not None and not _already_shown(key))
         or backup_service.last_check_was_abnormal()
         or backup_service.should_take_snapshot(db_path=db_path)
     ):

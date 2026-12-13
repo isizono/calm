@@ -217,6 +217,17 @@ def test_health_check_runs_on_first_check_in_and_when_a_snapshot_is_due(activity
     assert len(calls) == 2
 
 
+def test_unidentified_caller_is_not_health_checked_on_every_check_in(activity_id, monkeypatch):
+    _as_caller(monkeypatch, None)
+    monkeypatch.setattr(backup_service, "should_take_snapshot", lambda *a, **k: False)
+    calls = _count_health_checks(monkeypatch)
+
+    _call("check_in", {"activity_id": activity_id})
+    _call("check_in", {"activity_id": activity_id})
+
+    assert calls == []
+
+
 def test_health_check_keeps_running_while_the_last_result_was_abnormal(activity_id, monkeypatch):
     _as_caller(monkeypatch, "bridge-a")
     monkeypatch.setattr(backup_service, "should_take_snapshot", lambda *a, **k: False)

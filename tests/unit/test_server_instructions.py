@@ -6,7 +6,7 @@ import pytest
 from fastmcp import Client, FastMCP
 
 import src.main as main
-from src.db import init_database
+from src.db import get_connection, init_database
 from src.services import habit_projection, habit_service
 
 
@@ -15,6 +15,13 @@ def temp_db(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCUSSION_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.delenv("CALM_DB_PATH", raising=False)
     init_database()
+    # 初期データの振る舞いを外し、テストが足した分だけで上限を超えないようにする
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE habits SET trigger_mode = 'intelligently'")
+        conn.commit()
+    finally:
+        conn.close()
     yield os.environ["DISCUSSION_DB_PATH"]
 
 
@@ -59,7 +66,7 @@ def test_overflow_keeps_whole_lines_and_counts_the_rest():
 
     text = main.build_instructions_with_habits(habits)
 
-    assert len(text) <= main.INSTRUCTIONS_MAX_CHARS
+    assert len(text) <= 2048  # クライアントがこの字数で切る
     lines = text[len(main.RULES):].splitlines()
     kept = [line for line in lines if line.startswith("- 0")]
     assert kept == [f"- {h}" for h in habits[: len(kept)]]

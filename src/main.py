@@ -151,7 +151,7 @@ def build_instructions(remote: bool = False) -> str:
     return RULES
 
 
-INSTRUCTIONS_MAX_CHARS = 4000
+INSTRUCTIONS_MAX_CHARS = 2048
 
 
 def build_instructions_with_habits(always_contents: list[str], remote: bool = False) -> str:
