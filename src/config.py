@@ -47,6 +47,13 @@ SNAPSHOT_INTERVAL_HOURS: int = int(env_get("CALM_SNAPSHOT_INTERVAL", "12"))
 SNAPSHOT_MAX_COUNT: int = int(env_get("CALM_SNAPSHOT_MAX_COUNT", "5"))
 SNAPSHOT_ANOMALY_THRESHOLD: int = int(env_get("CALM_SNAPSHOT_ANOMALY_THRESHOLD", "100"))
 
+
+# --- Telemetry ---
+def telemetry_enabled() -> bool:
+    """検索語・取得した記録・添付の提示・宛先候補・判例の引き当ての記録を手元のDBに残すか（外部へは送らない）。"""
+    return env_get("CALM_TELEMETRY", "false").lower() in ("true", "1")
+
+
 # --- Search health（search_telemetryの直近記録からの縮退・クエリ拡張停止検知） ---
 # 集計対象ウィンドウ（日数）と、その中で見る最大件数（timestamp降順）
 SEARCH_HEALTH_WINDOW_DAYS: int = int(env_get("CALM_SEARCH_HEALTH_WINDOW_DAYS", "7"))

@@ -138,6 +138,12 @@ def _clear_ow_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _enable_telemetry(monkeypatch):
+    """利用の記録は既定で無効なので、テスト中は有効にする。既定値を検証するテストは個別に外す。"""
+    monkeypatch.setenv("CALM_TELEMETRY", "1")
+
+
+@pytest.fixture(autouse=True)
 def _synchronous_telemetry(monkeypatch):
     """search_telemetry 書込を同期実行に切り替える。
 
