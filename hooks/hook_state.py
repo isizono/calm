@@ -479,6 +479,36 @@ class HookState:
 
     # --- clear_session ---
 
+    # compact時にクリア対象から除外するprefix。tracked_ask_ids（このセッションが
+    # add_askし通知待ちで追跡中のask_id一覧）はcompactをまたいで生存すべき情報
+    # のため保持する（resumeでも保持する。下のRESUME_PRESERVE参照）。
+    # notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧）も
+    # 保持する。compactで消すと、直後のStopがtranscriptを先頭から読み直して
+    # check_in先とcheck_in時刻を元の値で復元し、知らせ済みのaskをもう一度知らせてしまう。
+    # sanitize_offset / sanitize_failure_count も同様にセッション単位の進行状態
+    # であり、compactで消すとsanitize_backfill_hookの冪等な再開とループ防止
+    # ガードがcompactごとにリセットされてしまうため保持する。
+    # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
+    # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
+    # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    # idle_sweep_fired（放置時の掃除を促した人の発話）も保持する。消すとcompact後に
+    # 同じ発話でもう一度起こしてしまう。
+    # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
+    # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
+    COMPACT_PRESERVE = frozenset({
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
+        "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
+        "ask_waiter_gen", "reminded_open_ask_ids",
+    })
+
+    # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
+    # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
+    # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
+    # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
+    # recording_obligation_fired（記録義務の注意は1セッションに1回）も残す。消すと
+    # resumeのたびに同じ注意がもう一度出る。
+    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired"})
+
     @classmethod
     def clear_session(cls, session_id: str, *, preserve: set[str] | None = None) -> None:
         """BASE_DIR内の全状態ファイルとeventsファイルを削除する。
@@ -521,6 +551,32 @@ class HookState:
             except OSError:
                 pass
 
+    @classmethod
+    def clear_for_source(cls, session_id: str, source: str | None) -> None:
+        """SessionStartのsourceに応じてセッションの状態を消す（hook_state.py clear の本体）。
+
+        - compact: COMPACT_PRESERVE のファイルを残して消す
+        - resume: RESUME_PRESERVE のファイルを残して消したうえで、まだ配達していない
+          nudgeイベントだけを書き戻す。前のターンのStopが積んだnudgeは次の
+          UserPromptSubmitで配達されるが、codex exec resume はターンごとに起動し直して
+          SessionStart(resume) が走るため、ここで消すと配達前に失われる。tool等の
+          ほかのイベントは、transcript_offset が消えるので次のStopがtranscriptの先頭から
+          作り直す（残すと二重になる）
+        - それ以外（startup・clear等）: 全部消す
+        """
+        preserve: set[str] | None = None
+        pending: list[dict] = []
+        if source == "compact":
+            preserve = set(cls.COMPACT_PRESERVE)
+        elif source == "resume":
+            preserve = set(cls.RESUME_PRESERVE)
+            pending = [
+                e for e in cls(session_id).read_events() if e.get("e") == "nudge" and not e.get("consumed")
+            ]
+        cls.clear_session(session_id, preserve=preserve)
+        if pending:
+            cls(session_id).append_events(pending)
+
 
 if __name__ == "__main__":
     import json
@@ -538,34 +594,6 @@ if __name__ == "__main__":
     if os.environ.get("HOOK_STATE_DIR"):
         HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
 
-    # compact時にクリア対象から除外するprefix。tracked_ask_ids（このセッションが
-    # add_askし通知待ちで追跡中のask_id一覧）はcompactをまたいで生存すべき情報
-    # のため保持する（resumeでも保持する。下の_RESUME_PRESERVE参照）。
-    # notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧）も
-    # 保持する。compactで消すと、直後のStopがtranscriptを先頭から読み直して
-    # check_in先とcheck_in時刻を元の値で復元し、知らせ済みのaskをもう一度知らせてしまう。
-    # sanitize_offset / sanitize_failure_count も同様にセッション単位の進行状態
-    # であり、compactで消すとsanitize_backfill_hookの冪等な再開とループ防止
-    # ガードがcompactごとにリセットされてしまうため保持する。
-    # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
-    # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
-    # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
-    # idle_sweep_fired（放置時の掃除を促した人の発話）も保持する。消すとcompact後に
-    # 同じ発話でもう一度起こしてしまう。
-    # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
-    # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
-    _COMPACT_PRESERVE = {
-        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
-        "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
-        "ask_waiter_gen", "reminded_open_ask_ids",
-    }
-
-    # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
-    # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
-    # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
-    # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
-    _RESUME_PRESERVE = {"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"}
-
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
         # 他のhookと同じく、空・JSONでない入力では何もせず抜ける
         raw = read_stdin_text()
@@ -580,14 +608,7 @@ if __name__ == "__main__":
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
-            preserve: set[str] | None
-            if source == "compact":
-                preserve = _COMPACT_PRESERVE
-            elif source == "resume":
-                preserve = _RESUME_PRESERVE
-            else:
-                preserve = None
-            HookState.clear_session(session_id, preserve=preserve)
+            HookState.clear_for_source(session_id, source)
             # /clear・resumeでsession_idが変わっても、同じプロセスで待っている
             # 放置時の掃除のhookを降ろす（hooks/idle_sweep_hook.py）
             HookState.cancel_idle_sweep(session_id)
