@@ -18,7 +18,7 @@ import os
 from unittest.mock import MagicMock
 
 import pytest
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 
 import src.config as config
 import src.middleware.destination_middleware as destination_middleware

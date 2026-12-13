@@ -193,6 +193,96 @@ class TestRegister:
             conn.close()
         assert [r["session_id"] for r in live] == ["s2"]
 
+    def test_heartbeat_revives_row_closed_by_ttl(self, temp_db, monkeypatch):
+        """TTLで閉じた行は、同じsession_idのheartbeatが届けば生存に戻る。"""
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"},
+        )
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+        session_ledger_service.mark_ended("s1", "ttl")
+
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+
+        row = _fetch_row("s1")
+        assert row["ended_at"] is None
+        assert row["ended_reason"] is None
+
+    def test_ttl_row_stays_closed_when_newer_generation_is_live(self, temp_db, monkeypatch):
+        """TTLで閉じている間に同じ会話識別子の新しい世代が立ったら、古い行は戻さない。"""
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"},
+        )
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+        session_ledger_service.mark_ended("s1", "ttl")
+        session_ledger_service.register(
+            "s2", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+
+        old = _fetch_row("s1")
+        new = _fetch_row("s2")
+        assert old["ended_reason"] == "ttl"
+        assert new["ended_at"] is None
+
+    def test_ttl_row_with_unresolved_identity_stays_closed_when_newer_generation_is_live(
+        self, temp_db, monkeypatch
+    ):
+        """今回のheartbeatで会話識別子を解決できなくても(stale)、既知の識別子で
+        新しい世代が生きているかを見て、生きていれば古い行は戻さない。"""
+        resolved = {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"}
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: resolved)
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+        session_ledger_service.mark_ended("s1", "ttl")
+        session_ledger_service.register(
+            "s2", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": None, "cli_pid": 111, "cwd": "/tmp"},
+        )
+
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+
+        old = _fetch_row("s1")
+        assert old["ended_reason"] == "ttl"
+        assert old["cli_session_id"] == "cli-1"
+        assert _fetch_row("s2")["ended_at"] is None
+
+    def test_revived_ttl_row_keeps_known_identity_when_unresolved(self, temp_db, monkeypatch):
+        resolved = {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"}
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: resolved)
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+        session_ledger_service.mark_ended("s1", "ttl")
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": None, "cli_pid": 111, "cwd": "/tmp"},
+        )
+
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-a", mode="interactive",
+        )
+
+        row = _fetch_row("s1")
+        assert row["ended_at"] is None
+        assert row["cli_session_id"] == "cli-1"
+
     def test_transient_resolve_failure_keeps_previously_resolved_identity(self, temp_db, monkeypatch):
         """resolve_cli_session()のfail-close設計により、一時的な解決失敗で既知の会話識別子をNULLに戻さない。"""
         monkeypatch.setattr(

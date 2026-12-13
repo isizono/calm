@@ -377,7 +377,7 @@ def lint_document(text: str, mode: str = "shadow", allow_placeholder: bool = Fal
     data, l1_err = extract_machine_block(text)
     if l1_err:
         errors.append(l1_err)
-    elif data.get("schema_version") != SCHEMA_VERSION:
+    elif data is not None and data.get("schema_version") != SCHEMA_VERSION:
         errors.append(f"L1: 未知の schema_version: {data.get('schema_version')!r}")
 
     body = _body_after_fence(text)
@@ -717,7 +717,7 @@ def cmd_shadow_report(args: argparse.Namespace) -> int:
                 "FROM materials m "
                 "JOIN material_tags mt ON mt.material_id = m.id "
                 "JOIN tags t ON t.id = mt.tag_id "
-                "WHERE t.namespace = '' AND t.name = ?",
+                "WHERE t.namespace = '' AND t.name = ? AND m.retracted_at IS NULL",
                 (GO_PACKAGE_TAG,),
             ).fetchall()
         finally:

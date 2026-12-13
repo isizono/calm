@@ -7,6 +7,7 @@ dependencies・recomposeナッジ・セッション別名登録・goal配線）�
 再開順序など、tier実装固有の振る舞いを確認する。
 """
 import json
+import sqlite3
 from datetime import date
 
 import pytest
@@ -151,8 +152,9 @@ class TestCheckIn:
             assert "created_at" in m
             assert "content" not in m
             assert m["source"] == "テスト用データ"
-        assert materials[0]["snippet"] == "# 設計\n詳細内容"
-        assert materials[1]["snippet"] == "# 調査\n結果内容"
+        # 新しい順（後から作った資材が先頭）
+        assert materials[0]["snippet"] == "# 調査\n結果内容"
+        assert materials[1]["snippet"] == "# 設計\n詳細内容"
 
     def test_check_in_materials_snippet_truncated(self, activity_id):
         """materialsのsnippetが200文字に切り詰められる"""
@@ -186,6 +188,22 @@ class TestCheckInFlowGuide:
         assert "error" not in result
         assert "flow_guide" in result["env"]
         assert "get_decisions" in result["env"]["flow_guide"]
+
+    def test_flow_guide_names_only_registered_tools(self, activity_id):
+        """flow_guideが案内するツール名（snake_caseの語。リレーション種別は除く）は、
+        すべてMCPに登録されたツールである（存在しないツール名へ誘導しない）。"""
+        import asyncio
+        import re
+
+        from src.main import mcp
+        from src.services.relation_service import VALID_RELATION_TYPES
+
+        guide = collect_and_assemble(activity_id, session_id="sess-1")["env"]["flow_guide"]
+        tool_names = {t.name for t in asyncio.run(mcp.list_tools())}
+        named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", guide)) - VALID_RELATION_TYPES
+
+        assert named
+        assert named - tool_names == set()
 
     def test_flow_guide_absent_on_second_call_same_session(self, activity_id):
         """同一セッションの2回目以降のcheck_inではenv.flow_guideが含まれない"""
@@ -571,6 +589,65 @@ class TestCheckInCoverage:
         assert len(result["anchor"]["pinned"]["decisions"]) == 1
         # coverageは関連topic配下のdecisionのみ: 通常1件/全体1件。pin注入分は加算されない
         assert result["env"]["coverage"]["decisions"] == "1/1"
+
+
+class TestCheckInCapsKeepNewest:
+    """context.materials・context.activitiesの件数上限と予算の切り詰めは、どちらも
+    リストの末尾から落とす。新しい順に並べ、古いものから落ちるようにする。"""
+
+    def test_materials_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        ids = [
+            add_material(
+                f"資材{i}", "内容", DEFAULT_TAGS, "src",
+                related=[{"type": "activity", "ids": [activity_id]}],
+            )["material_id"]
+            for i in range(checkin_tier_service.MATERIALS_MAX + 3)
+        ]
+        conn = get_connection()
+        try:
+            for n, mid in enumerate(ids):
+                conn.execute(
+                    "UPDATE materials SET created_at = datetime('2026-01-01', ? || ' hours') WHERE id = ?",
+                    (str(n), mid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [m["id_raw"] for m in result["context"]["materials"]]
+        assert shown == list(reversed(ids))[: checkin_tier_service.MATERIALS_MAX]
+        assert result["env"]["coverage"]["materials"] == (
+            f"{checkin_tier_service.MATERIALS_MAX}/{len(ids)}"
+        )
+
+    def test_related_activities_are_newest_first_and_cap_drops_the_oldest(self, activity_id):
+        others = [
+            add_activity(title=f"関連{i}", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+            for i in range(checkin_tier_service.RELATED_ACTIVITIES_MAX + 3)
+        ]
+        add_relation("activity", activity_id, [{"type": "activity", "ids": others}])
+
+        result = collect_and_assemble(activity_id)
+
+        shown = [a["id_raw"] for a in result["context"]["activities"]]
+        assert shown == list(reversed(others))[: checkin_tier_service.RELATED_ACTIVITIES_MAX]
+
+    def test_materials_coverage_excludes_retracted(self, activity_id):
+        """取り下げた資材はcontext.materialsにもcoverageの分母にも数えない。"""
+        keep = add_material(
+            "残す", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        gone = add_material(
+            "取り下げる", "内容", DEFAULT_TAGS, "src", related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        retract("material", [gone])
+
+        result = collect_and_assemble(activity_id)
+
+        assert [m["id_raw"] for m in result["context"]["materials"]] == [keep]
+        assert result["env"]["coverage"]["materials"] == "1/1"
 
 
 class TestCheckInLogsCatalog:
@@ -1358,6 +1435,7 @@ class TestRecomposeCooldownTransaction:
         def _boom(*args, **kwargs):
             raise RuntimeError("boom after hint generation")
 
+        original_cap_asks = checkin_tier_service._cap_asks
         monkeypatch.setattr(checkin_tier_service, "_cap_asks", _boom)
 
         result = collect_and_assemble(activity_id)
@@ -1366,8 +1444,9 @@ class TestRecomposeCooldownTransaction:
         assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) is None
 
         # マーカーがロールバックされているため、パッチを戻して再度check_inすれば
-        # hintが再発火する
-        monkeypatch.undo()
+        # hintが再発火する。monkeypatch.undo()は使わない。autouseの隔離fixtureの
+        # パッチ（DBのパス・relay・askの通知先など）まで外れ、後半が実環境に向くため
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", original_cap_asks)
         result_retry = collect_and_assemble(activity_id)
         assert "error" not in result_retry
         assert any("蓄積しています" in h for h in result_retry["env"]["hints"])
@@ -1619,6 +1698,28 @@ class TestCheckInSessionLedger:
 
         assert "error" not in result
         assert "activity" in result["anchor"]
+
+
+    def test_subagent_check_in_does_not_overwrite_parent_ledger_row(self, activity_id, monkeypatch):
+        """サブエージェントのcheck_inは、親の台帳行の「持っている作業」を書き換えない。"""
+        parent_activity = add_activity(
+            title="親の作業", description="親が持っている作業", tags=DEFAULT_TAGS, check_in=False,
+        )["activity_id"]
+        session_ledger_service.register(
+            "bridge-1", id_kind="bridge", harness=None, host="h", mode="interactive",
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-1")
+        collect_and_assemble(parent_activity)
+
+        token = session_identity.set_current_agent_id("agent-xyz")
+        try:
+            result = collect_and_assemble(activity_id)
+        finally:
+            session_identity.reset_current_agent_id(token)
+
+        assert "error" not in result
+        assert result["env"]["session"] == {"registered": False, "reason": "subagent"}
+        assert self._fetch_session("bridge-1")["last_checkin_activity_id"] == parent_activity
 
 
 class TestCheckInGoalBlock:
@@ -2038,6 +2139,271 @@ class TestStatusTransition:
         assert len(result["control"]["asks"]["awaiting_answer"]) == 1
 
 
+class TestFailedCheckInRestoresMarks:
+    """check_inが応答の組み立て中に例外で終わったら、先にコミットしたstatusの
+    遷移とheartbeatを元に戻す（呼び手に失敗を返すのに作業中のまま残さない）。"""
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id, closed_by "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, monkeypatch):
+        def boom(conn, activity_id):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", boom)
+
+    def test_pending_activity_stays_pending(self, activity_id, monkeypatch):
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_completed_activity_is_not_reopened(self, activity_id, monkeypatch):
+        update_activity(activity_id, status="completed", closed_by="claude")
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+
+    def test_in_progress_activity_keeps_previous_heartbeat(self, activity_id, monkeypatch):
+        collect_and_assemble(activity_id, session_id="sess-0")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE activities SET last_heartbeat_at = '2000-01-01 00:00:00' WHERE id = ?",
+                (activity_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = self._row(activity_id)
+        self._boom(monkeypatch)
+
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert self._row(activity_id) == before
+
+    def test_heartbeat_written_by_another_writer_meanwhile_is_kept(self, activity_id, monkeypatch):
+        # check_inの書いた後・失敗の前に、別の書き手（Stop hookの鼓動など）が生存印を
+        # 打ったら、check_in前の値で上書きせずそちらを残す
+        def heartbeat_then_boom(conn, aid):
+            other = get_connection()
+            try:
+                other.execute(
+                    "UPDATE activities SET last_heartbeat_at = '2099-01-01 00:00:00', "
+                    "last_heartbeat_session_id = 'sess-other' WHERE id = ?",
+                    (aid,),
+                )
+                other.commit()
+            finally:
+                other.close()
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_get_immediate_hints", heartbeat_then_boom)
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        row = self._row(activity_id)
+        assert row["status"] == "in_progress"
+        assert row["last_heartbeat_at"] == "2099-01-01 00:00:00"
+        assert row["last_heartbeat_session_id"] == "sess-other"
+
+
+class TestFailedFinalizeRestoresMarks:
+    """組み立ての後の最終化（flavorの展開・全体予算）で例外が出ても、statusの遷移・
+    heartbeat・別名レジストリの行をcheck_in前へ戻し、台帳にも記録しない。"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_registry_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(session_registry_service.REGISTRY_PATH_ENV, str(tmp_path / "session_aliases.json"))
+
+    def _stub_world(self, monkeypatch):
+        info = {"cli_pid": 300, "cli_session_id": "cli-f", "name": "ws-f", "cwd": None, "cli_status": None}
+        monkeypatch.setattr(
+            session_identity, "resolve_cli_session", lambda bsid: info if bsid == "bridge-f" else None
+        )
+        monkeypatch.setattr(session_registry_service, "is_process_alive", lambda pid: pid == 300)
+        monkeypatch.setattr(
+            session_registry_service.cli_session, "read_cli_session", lambda pid: info if pid == 300 else None
+        )
+        monkeypatch.setattr(session_identity, "get_caller_session_id", lambda: "bridge-f")
+
+    def _row(self, activity_id: int) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT status, updated_at, last_heartbeat_at, last_heartbeat_session_id "
+                "FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def _boom(self, result):
+        raise RuntimeError("boom")
+
+    def test_finalize_failure_restores_marks_and_registry(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        recorded = []
+        monkeypatch.setattr(
+            session_ledger_service, "record_checkin", lambda *a, **k: recorded.append(a)
+        )
+        before = self._row(activity_id)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._row(activity_id) == before
+        assert session_registry_service.list_sessions() == []
+        assert recorded == []
+
+    def test_previous_registry_row_is_put_back(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+        other = add_activity(title="前の作業", description="d", tags=DEFAULT_TAGS, check_in=False)["activity_id"]
+        collect_and_assemble(other, session_id="bridge-f")
+        rows_before = session_registry_service.list_sessions()
+
+        collect_and_assemble(activity_id, session_id="bridge-f", finalize=self._boom)
+
+        assert session_registry_service.list_sessions() == rows_before
+
+    def test_falsification_successful_finalize_keeps_the_new_row(self, activity_id, monkeypatch):
+        self._stub_world(monkeypatch)
+
+        result = collect_and_assemble(activity_id, session_id="bridge-f", finalize=lambda r: r)
+
+        assert "error" not in result
+        assert self._row(activity_id)["status"] == "in_progress"
+        assert [s["activity_id"] for s in session_registry_service.list_sessions()] == [activity_id]
+
+
+class TestFailedCheckInKeepsDeliveriesForTheNextCall:
+    """失敗したcheck_inは応答を届けていない。tag notes・flow_guide・hintのクールダウンの
+    「届けた」記録を残さず、同じセッションの次のcheck_inで改めて届ける。"""
+
+    NOTES = "このdomainの重要な教訓"
+
+    @pytest.fixture
+    def noted_activity(self, temp_db):
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO tags (namespace, name, notes) VALUES ('domain', 'noted', ?)",
+                (self.NOTES,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return add_activity(
+            title="notes付きタスク", description="d", tags=["domain:noted"], check_in=False,
+        )["activity_id"]
+
+    def _boom(self, result):
+        raise RuntimeError("finalize failed")
+
+    def _last_injected_at(self) -> str | None:
+        conn = get_connection()
+        try:
+            return conn.execute(
+                "SELECT last_injected_at FROM tags WHERE namespace = 'domain' AND name = 'noted'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_tag_notes_are_delivered_after_a_failed_finalize(self, noted_activity):
+        failed = collect_and_assemble(noted_activity, session_id="sess-d", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        assert self._last_injected_at() is None
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+        assert self._last_injected_at() is not None
+
+    def test_tag_notes_are_delivered_after_a_failed_assembly(self, noted_activity, monkeypatch):
+        original = checkin_tier_service._cap_asks
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", boom)
+        failed = collect_and_assemble(noted_activity, session_id="sess-d")
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        monkeypatch.setattr(checkin_tier_service, "_cap_asks", original)
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+
+    def test_falsification_successful_check_in_consumes_tag_notes(self, noted_activity):
+        first = collect_and_assemble(noted_activity, session_id="sess-d")
+        second = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert first["env"]["tag_notes"] == [{"tag": "domain:noted", "notes": self.NOTES}]
+        assert "tag_notes" not in second["env"]
+
+    def test_flow_guide_is_delivered_after_a_failed_finalize(self, noted_activity):
+        failed = collect_and_assemble(noted_activity, session_id="sess-d", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+
+        ok = collect_and_assemble(noted_activity, session_id="sess-d")
+
+        assert ok["env"]["flow_guide"] == checkin_tier_service._FLOW_GUIDE_COMPACT
+
+    def test_hint_cooldown_is_not_written_when_finalize_fails(self, temp_db):
+        activity_id = _make_activity_with_domain_tag()
+        topic_id = _make_topic_with_domain_tag()
+        for i in range(_RECOMPOSE_HINT_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"決定{i}", reason="理由", topic_id=topic_id)
+
+        failed = collect_and_assemble(activity_id, session_id="sess-h", finalize=self._boom)
+        assert failed["error"]["code"] == "DATABASE_ERROR"
+        assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) is None
+
+        ok = collect_and_assemble(activity_id, session_id="sess-h")
+
+        assert any("蓄積しています" in h for h in ok["env"]["hints"])
+        assert _get_cooldown_until(DOMAIN_TAG_NAME, MARKER_RECOMPOSE_BOOTSTRAP) == date.today().isoformat()
+
+
+class TestHintCooldownOnlyForDeliveredHints:
+    def test_hint_cut_by_the_cap_keeps_no_cooldown_and_comes_next_time(self, temp_db):
+        """env.hintsの件数上限で落としたhintには日次クールダウンを書かず、次のcheck_inで届ける。"""
+        names = [f"hint-cap-{i}" for i in range(checkin_tier_service.HINTS_MAX + 1)]
+        tags = [f"domain:{n}" for n in names]
+        topic = add_topic(title="多タグ", description="d", tags=tags)
+        for i in range(_RECOMPOSE_HINT_BOOTSTRAP_THRESHOLD):
+            add_decision(decision=f"決定{i}", reason="理由", topic_id=topic["topic_id"])
+        activity_id = add_activity(title="多タグの作業", description="d", tags=tags, check_in=False)["activity_id"]
+
+        first = collect_and_assemble(activity_id)
+        cooled = [n for n in names if _get_cooldown_until(n, MARKER_RECOMPOSE_BOOTSTRAP) is not None]
+        second = collect_and_assemble(activity_id)
+
+        assert len(first["env"]["hints"]) == checkin_tier_service.HINTS_MAX
+        assert len(cooled) == checkin_tier_service.HINTS_MAX
+        missed = [n for n in names if n not in cooled]
+        assert len(second["env"]["hints"]) == 1
+        assert f"tag「domain:{missed[0]}」" in second["env"]["hints"][0]
+
+
 class TestSessionAlias:
     """セッション別名レジストリへの登録を検証する。"""
 
@@ -2079,3 +2445,74 @@ class TestSessionAlias:
         result = checkin_tier_service.collect_and_assemble(activity_id, session_id="unresolved-check")
 
         assert result["env"]["session"] == {"registered": False, "reason": "cli_unresolved"}
+
+
+class TestCheckInTouchesHeartbeat:
+    """check_inは着手・再開の宣言なので、その時点のheartbeatを打つ。hookの無い
+    経路（コネクタ）からの作業が、get_overviewで止まっていると出ないようにする（D#4777）。"""
+
+    def _heartbeat(self, activity_id: int) -> tuple[str | None, str | None]:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT last_heartbeat_at, last_heartbeat_session_id FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            return row["last_heartbeat_at"], row["last_heartbeat_session_id"]
+        finally:
+            conn.close()
+
+    def test_sets_heartbeat_and_session(self, activity_id):
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        at, sid = self._heartbeat(activity_id)
+        assert at is not None
+        assert sid == "sess-1"
+
+    def test_unknown_session_keeps_the_previous_session(self, activity_id):
+        collect_and_assemble(activity_id, session_id="sess-1")
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE activities SET last_heartbeat_at = '2000-01-01 00:00:00' WHERE id = ?", (activity_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        collect_and_assemble(activity_id, session_id=None)
+
+        at, sid = self._heartbeat(activity_id)
+        assert at > "2000-01-01 00:00:00"
+        assert sid == "sess-1"
+
+    def test_failed_touch_does_not_stop_check_in(self, activity_id, monkeypatch):
+        class _FailingConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                if sql.startswith("UPDATE activities SET last_heartbeat_at"):
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        original = checkin_tier_service.get_connection
+        monkeypatch.setattr(checkin_tier_service, "get_connection", lambda: _FailingConn(original()))
+
+        result = collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert "error" not in result
+        assert result["anchor"]["activity"]["status"] == "in_progress"
+        assert self._heartbeat(activity_id) == (None, None)
+
+    def test_no_heartbeat_when_status_could_not_become_in_progress(self, activity_id, monkeypatch):
+        monkeypatch.setattr(
+            checkin_tier_service.activity_service,
+            "update_activity",
+            lambda *a, **k: {"error": {"code": "DATABASE_ERROR", "message": "boom"}},
+        )
+
+        collect_and_assemble(activity_id, session_id="sess-1")
+
+        assert self._heartbeat(activity_id) == (None, None)

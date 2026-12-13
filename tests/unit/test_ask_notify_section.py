@@ -226,3 +226,133 @@ class TestBuildAskNotifyLinesBudgetAware:
         assert long_question in lines[1]
         assert "the answer" not in lines[1]
         assert state.get_tracked_ask_ids() == []
+
+
+class TestNotifySectionSkipsWhatNeedsNoNotice:
+    def test_notify_false_ask_is_not_reported_and_untracked(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-mute", tags=["domain:test"], blocks=[act], notify=False)
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        assert build_ask_notify_lines(SESSION_ID) == []
+        assert state.get_tracked_ask_ids() == []
+
+    def test_notify_false_ask_shared_with_another_requester_is_still_reported(
+        self, temp_db, hook_state_dir
+    ):
+        act = _make_activity()
+        r1 = ak.add_ask("q-shared", tags=["domain:test"], blocks=[act], notify=False, session_id="a")
+        ak.add_ask("q-shared", tags=["domain:test"], blocks=[act], notify=True, session_id="b")
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines = build_ask_notify_lines(SESSION_ID)
+
+        assert any("q-shared" in line for line in lines)
+
+    def test_ask_shared_by_two_requesters_is_reported_even_if_both_asked_without_notice(
+        self, temp_db, hook_state_dir
+    ):
+        """通知希望はaskに1つしか持たず最初に積んだ側の値なので、2件目の要求元の希望は
+        読めない。要求元が2件以上なら、両方notify=Falseで積んでいても知らせる。"""
+        act = _make_activity()
+        r1 = ak.add_ask("q-both", tags=["domain:test"], blocks=[act], notify=False, session_id="a")
+        ak.add_ask("q-both", tags=["domain:test"], blocks=[act], notify=False, session_id="b")
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines = build_ask_notify_lines(SESSION_ID)
+
+        assert any("q-both" in line for line in lines)
+
+    def test_already_delivered_ask_is_not_reported_again(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-del", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.mark_asks_delivered([r1["id"]])
+        state.add_tracked_ask_ids([r1["id"]])  # 別のhookが追跡に足し直した場合
+
+        assert build_ask_notify_lines(SESSION_ID) == []
+
+    def test_reported_ask_is_marked_delivered(self, temp_db, hook_state_dir):
+        act = _make_activity()
+        r1 = ak.add_ask("q-d", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(r1["id"], "a")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        build_ask_notify_lines(SESSION_ID)
+
+        assert state.get_delivered_ask_ids() == {r1["id"]}
+
+
+class TestBuildOpenAskReminderLines:
+    """人が戻ったとき、このセッションが積んでまだ開いているaskを一度だけ知らせる。"""
+
+    def test_open_tracked_ask_is_listed_once(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import (
+            build_open_ask_reminder_lines,
+            mark_open_asks_reminded,
+        )
+
+        act = _make_activity()
+        r1 = ak.add_ask("# 配色\n決めてほしいこと: 青か赤か", tags=["domain:test"], blocks=[act])
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([r1["id"]])
+
+        lines, ids = build_open_ask_reminder_lines(SESSION_ID)
+        assert ids == [r1["id"]]
+        assert len(lines) == 2 and f"(#{r1['id']})" in lines[1]
+        # 印を付けるまでは何度でも同じ行を返す（出せなかった分を落とさない）
+        assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]
+
+        mark_open_asks_reminded(SESSION_ID, ids)
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+        # 追跡は続ける（回答が来たら従来どおり知らせる）
+        assert state.get_tracked_ask_ids() == [r1["id"]]
+
+    def test_closed_or_untracked_asks_are_not_listed(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+
+        act = _make_activity()
+        answered = ak.add_ask("q-answered", tags=["domain:test"], blocks=[act])
+        ak.answer_ask(answered["id"], "a")
+        ak.add_ask("q-other-session", tags=["domain:test"], blocks=[act])
+        HookState(SESSION_ID).add_tracked_ask_ids([answered["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+        assert build_open_ask_reminder_lines(None) == ([], [])
+
+    def test_merged_ask_shared_with_another_session_is_not_listed(self, temp_db, hook_state_dir):
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+        from src.db import get_connection
+
+        act = _make_activity()
+        r1 = ak.add_ask("q-shared", tags=["domain:test"], blocks=[act])
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO ask_requesters (ask_id, requester_session_id) VALUES (?, ?), (?, ?)",
+                (r1["id"], "sess-a", r1["id"], "sess-b"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        HookState(SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID) == ([], [])
+
+    def test_ask_filed_without_notify_is_still_listed(self, temp_db, hook_state_dir):
+        """通知を外したaskも人の受け箱には残るので知らせる。"""
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+
+        act = _make_activity()
+        r1 = ak.add_ask("q-muted", tags=["domain:test"], blocks=[act], notify=False)
+        HookState(SESSION_ID).add_tracked_ask_ids([r1["id"]])
+
+        assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]

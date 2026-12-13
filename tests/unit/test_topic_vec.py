@@ -71,6 +71,9 @@ def test_add_topic_does_not_double_encode(temp_db, mock_embedding_server):
     """add_topicはvec_index用に生成したembeddingをtopic_vecでも再利用し、
     topic_vec用に追加でencode_batchを呼ばない（二重エンコード無し）"""
     call_count = mock_embedding_server
+    # 新しいタグの tag_vec 用の encode を数えないよう、タグは先に作っておく
+    add_topic(title="タグを先に作る", description="d", tags=DEFAULT_TAGS)
+    call_count["n"] = 0
     add_topic(
         title="二重エンコード検証トピック",
         description="topic_vec書込のためにencode_batchが増えないことを確認する",
@@ -243,7 +246,7 @@ def test_backfill_reuses_vec_index_embedding_without_reencoding(temp_db, monkeyp
 
     topic = add_topic(title="バックフィル再利用テスト", description="テスト", tags=DEFAULT_TAGS)
     topic_id = topic["topic_id"]
-    assert call_count["n"] == 1  # add_topic時の1回のみ
+    calls_after_add = call_count["n"]  # add_topic時の分（本文と新しいタグ）
 
     # topic_vecから一旦消し、backfillで復元させる
     conn = get_connection()
@@ -257,7 +260,7 @@ def test_backfill_reuses_vec_index_embedding_without_reencoding(temp_db, monkeyp
     filled = emb.backfill_topic_embeddings()
     assert filled >= 1
     # backfillはvec_indexの既存embeddingを複製するだけで、追加のencode_batch呼び出しは発生しない
-    assert call_count["n"] == 1
+    assert call_count["n"] == calls_after_add
 
     conn = get_connection()
     try:

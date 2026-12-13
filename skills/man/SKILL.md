@@ -33,15 +33,14 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 1. **作業に着手するとき**: `/activity-start`（`/as`）でアクティビティを作成する。既存の作業を再開するときは `/check-in` で選ぶ
 2. **作業中**: AIがトピック・決定事項・ログを記録する（ユーザーが意識する必要はない）
 3. **作業が完了したとき**: `/activity-finish`（`/af`）でアクティビティを完了にする
-4. **セッション終了前**: `/sync-memory` を打つ → AIがセッション全体を振り返って記録を補完する。**自動実行はされないため、必ず手動で打つ**
+4. **終わり際**: AIが自分で `/sync-memory` を回し、セッション全体を振り返って取りこぼしを補完する（ユーザーが打つ必要はない）
 5. **次のセッション開始時**: AIが過去の記録を取得して文脈を把握する
 
-ユーザーがやることは基本的に3つ: 作業を始めたら `/activity-start`、再開するなら `/check-in`、セッションを終える前に `/sync-memory` を打つ。
+ユーザーがやることは基本的に2つ: 作業を始めたら `/activity-start`、再開するなら `/check-in`。記録はAIがその場で書き、終わり際の `/sync-memory` もAIが自分で回す。
 
-### 重要: `/sync-memory` の習慣化
+### `/sync-memory` は終わり際の掃除
 
-`/sync-memory` はセッション終了前に手動で打つ必要がある（自動では実行されない）。
-習慣化することを推奨する。記録が蓄積されれば、目に見えてAIの作業効率が上がることを実感できるはず。
+記録の本筋は、話しているAIがその場で書くこと。`/sync-memory` はその取りこぼしを終わり際に掃くもので、AIが作業の区切り・窓口を閉じる前・圧縮の前に自分で回す。ユーザーが「残しておいて」と頼んで回させてもよい。
 
 ## 主要スキル
 
@@ -78,11 +77,11 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 - もし期待していたアクティビティが一覧にない場合は、それはAIが自動生成に失敗しているということなので、AIに明示的に作成を依頼してみるとよい
 - **タイミング**: 前回の続きの作業を再開するとき
 
-### `/sync-memory` — セッション終了前に打つ
+### `/sync-memory` — 終わり際にAIが回す
 
 - セッション中の議論・決定事項・ログをAIが自動で整理・記録する
 - AIが記録し忘れた内容も、セッション全体のtranscriptを見て補完する
-- **タイミング**: セッションを終える前。長いセッションでは途中で打ってもOK。自動実行はされないため必ず手動で打つ
+- **タイミング**: AIが終わり際（作業の区切り・窓口を閉じる前・圧縮の前）に自分で回す。ユーザーが頼んで回させてもよい
 - 2回目以降に打っても、前回の記録と重複して記録されることはないので安心して使える
 
 ## その他のスキル
@@ -98,7 +97,7 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 - **`/decision-record`** — ユーザーとの合意が成立したとき、または論点が未決のまま話題が移ったときに、決定事項の記録をガイドする
 - **`/digest`** — 直近の記録を期間横断で俯瞰するダイジェストを生成する。「最近何やったっけ」「今週のまとめ」など期間ベースの振り返りに
 - **`/overview`** — 今動いているもの・最近終わったもの・人間の裁定待ち・残りの内訳を一望表示する。「今何が進んでる」「全体状況見せて」などで発動
-- **`/forget`** — 過去の記録が現状と矛盾・陳腐化していると判断したときに、撤回候補を提示してユーザー確認後に撤回する
+- **`/forget`** — 過去の記録が現状と矛盾・陳腐化していると判断したときに、撤回して報告する。撤回の権限の正本で、人に聞くのは自分の歯止めを緩める撤回（blockのエントリ・確認の手順を外す）だけ
 - **`/recording`** — セッション中に発生した経緯（log）や成果物（material）を、判断基準に沿って記録する
 - **`/ask-compose`** — `add_ask`を呼ぶ前に、question/contextをテンプレートに沿って構成する。「これ聞いといて」「離席するから後で確認して」のように非同期の判断委譲を指示したときにも発動する
 - **`/ask-distill`** — `add_ask`のsimilar_asksを見て、同型の問いが繰り返され裁定が一貫していると気づいたときに、判例をまとめてメタask（kind="meta"）を起票する
@@ -117,7 +116,7 @@ CALMは「着手 → 記録 → 完了 → 同期」のライフサイクルで�
 2. 議論の中で方針が決まる → AIが決定事項（decision）を記録
 3. 設計が固まったら `/activity-start` で作業アクティビティを作成
 4. 作業が完了したら `/activity-finish` でアクティビティを完了にする
-5. `/sync-memory` でセッション終了
+5. 終わり際にAIが `/sync-memory` で取りこぼしを掃いてセッション終了
 6. 次のセッションで `/check-in` 、もしくは「〇〇の作業の続きをしていこう」→ 前回の決定事項を把握して実装開始
 
 ### 途中で中断した作業の再開
@@ -156,9 +155,10 @@ goal機構は、アクティビティの終了条件を構造化し、いつ・�
 ### 運用の勘所がどの瞬間に効くか
 
 - **起票**（activity-start）: 終了条件を書く／不要印を付ける／何も書かない、の3択にする。雛形で埋めない。条件は真偽の付く1文で書き、Claudeが推した条件も追認を待たずそのまま書く。候補が複数で定まらない、または終わりがあるはずだが何なのか推せないときだけユーザーに聞き、定まれば書く
-- **記録の直後**（recording・decision-record）: 条件を満たしたら、その場でupdate_goalに書く。根拠のdecisionなどがあれば、同じ呼び出しで束縛も張る。それで判定待ちになったら、そのまま判定に続く
+- **記録の直後**（recording・decision-record）: 書く記録が条件の答えなら、add_logs/add_decisionsの`resolves`で同じ書き込みのうちに閉じる（束縛がその記録に向く）。使えないときはupdate_goalでsatisfiedにし、根拠の記録を同じ呼び出しで束縛する。それで判定待ちになったら、そのまま判定に続く
+- **未決の論点**（decision-record）: 結論の出ていない論点はdecisionにせず、決着を待つアクティビティのgoalに人の条件として置く。決着したら結論をadd_decisionsで記録し、`resolves`でその条件を閉じる
 - **待ち**（ask-compose・activity-finishの中断）: 会話や記録から満たされたと分かるなら確認せずsatisfiedに書く。分からない人間の判断待ちだけ、その場で聞けるなら聞いてdecisionにする。離席中・セッション跨ぎならaskにして、条件をそのaskに束縛する
-- **判定**（recording・decision-record・check-in・activity-finish・recompose-contextの全体モード）: 全条件が終端になった判定待ちの状態を見たら、そのセッションがその場でjudge_goalを呼ぶ。判定したことの報告はしない。未決（openなask・[議論中]のdecision）があれば、判定の前に畳むか1ターン聞く
+- **判定**（recording・decision-record・check-in・activity-finish・recompose-contextの全体モード）: 全条件が終端になった判定待ちの状態を見たら、そのセッションがその場でjudge_goalを呼ぶ。判定したことの報告はしない。未決（openなask・旧い置き方の`[議論中]`のdecision）があれば、判定の前に畳むか1ターン聞く
 - **整理のついで**（recompose-context）: 整理範囲に出てきた未完了のアクティビティのうち、goalが未定義のものに記録から推せる終了条件を書く（推せなければ書かない。不要印は触らない）。振ったまとめ役が推せるなら、確認なしに親のgoalへ子を束縛先にした条件を足す。推定では条件を満たさず、判定もしない
 - **事後の記録**（sync-memory）: transcriptから推せる終了条件は確認なしで書く。候補が複数で定まらない、または推せないときは書かない（事後の一括処理でユーザーに聞けないため未定義のまま残す）。外部の完了はghなど実際の手段で確かめられればsatisfiedに書き、確かめた結果で終端すればjudge_goalも呼ぶ。確かめられない推測はsatisfiedにも判定にも使わない
 
@@ -181,21 +181,15 @@ Ask storeは、だいたいこういうデータフローを提供する仕組�
 
 つまり「今すぐ答えなくていい判断」を、あなたの好きなタイミングで拾えるようにする仕組み。
 
-Ask storeの読み書き（`add_ask`・`answer_ask`・`triage_ask`・`withdraw_ask`）と完了通知ファイルの書き込みは、いずれもrelayと無関係に動作する。relay未接続時はrelay経由のクロスセッション通知が静かに省略されるだけで、ask自体の作成・回答・トリアージの成否には影響しない。
-
 ### 基本の使い方
 
 - 判断待ちが溜まっていないか気になったら「asks見せて」とAIに聞くか、`/ask-answer`で一覧して1件ずつ答えられる
 - 回答するときは、そのまま会話であなたの判断を伝えればAIが記録してくれる
-- 回答しただけではその問いが元のactivityをブロックしている状態は解除されない。解除されるのは`triage_ask`（promote/dismiss）または`withdraw_ask`が実行されたときのみで、AIの自走裁定や次回のcheck-in等で拾われるまで待つ形になる
+- 回答しただけではその問いが元のactivityをブロックしている状態は解除されない。解除されるのは`resolve_ask`のtriage（promote/dismiss）またはwithdrawが実行されたとき（答えを書いた記録の`resolves`で閉じたときも同じ）で、AIの自走裁定や次回のcheck-in等で拾われるまで待つ形になる。問いが閉じると、作業の終了条件に結ばれていた「人の答え待ち」の条件も一緒に閉じる
 
 ### どのくらいの粒度で聞かれたいかはあなたが決める
 
 「これくらいなら聞かなくていい」「これは必ず聞いてほしい」の線引きは人によって違う。自分なりの運用ルールをAIに伝えておくと、Askの粒度がその通りになっていく。
-
-### 別の手段でも答えられる
-
-calmのMCPツールを介さなくても、relayが提供するHTTP APIを直接叩けば、スマホやWebhookなど別の手段から回答を投げ込める。
 
 ## 熟練度別アドバイス
 
@@ -204,12 +198,11 @@ calmのMCPツールを介さなくても、relayが提供するHTTP APIを直接
 CALMは、セッション間で文脈を保持するためのツール。
 セッションが終われば会話は消えるが、CALMに記録された情報は次のセッションに引き継がれる。
 
-やることは基本的に3つ: 作業を始めたら **`/activity-start`**、前回の続きなら **`/check-in`**、そして **セッション終了前に `/sync-memory` を打つ**（自動実行はされないので手動で）。
+やることは基本的に2つ: 作業を始めたら **`/activity-start`**、前回の続きなら **`/check-in`**。記録はAIがその場で書き、終わり際の `/sync-memory` もAIが自分で回す。
 
 これだけで、AIがセッション中の議論・決定事項・進捗をまとめて記録する。
 次のセッションでは、AIが自動的に過去の記録を取得して文脈を把握した状態で会話を始められる。
 
-- `/sync-memory` を毎セッション終了前に打つ。これが一番重要
 - 記録が貯まるほどAIの初手精度が上がることを実感できるはず
 - 前回の続きの作業があるときは `/check-in` でアクティビティを選ぶと、関連する決定事項や経緯を一括取得できる
 
@@ -260,7 +253,8 @@ CALMはセッション開始時（SessionStart hook）にDBの自動スナップ
    ```
    特定の世代を指定したい場合は `uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/snapshot.py" restore <snapshot_db_path>` を使う（パスは次項の一覧コマンドで確認する）
 3. 復元前の現行DBは自動で退避される（`prerestore`スナップショット）ため、復元操作自体を誤っても退避先からやり直せる
-4. Claude Codeを再起動する
+4. 復元に成功すると、復元後のDBで定期スナップショットを1世代取り直し、ヘルスチェックの比較元を復元した状態に揃える（古い世代へ戻した分の減少を、次のセッションから異常として警告し続けないため）。このとき既存の定期スナップショットは消さない
+5. Claude Codeを再起動する
 
 **スナップショット一覧の確認:**
 
@@ -272,7 +266,7 @@ uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts
 
 #### サイレント劣化に気づく
 
-CALMには「壊れてもエラーにならず、静かに機能が縮退する」種類の故障がいくつかある。データ消失（前項のスナップショット異常検知）とは別に、以下の3つは気づかないまま使い続けてしまいやすい。
+CALMには「壊れてもエラーにならず、静かに機能が縮退する」種類の故障がいくつかある。データ消失（前項のスナップショット異常検知）とは別に、以下の4つは気づかないまま使い続けてしまいやすい。
 
 **embeddingサーバーの起動失敗**
 
@@ -287,6 +281,16 @@ CALMには「壊れてもエラーにならず、静かに機能が縮退する�
 
 - **気づき方**: `search`応答の`degraded`キーを見る（バリデーションエラー等でベクトル検索を試す前に結果が確定した場合はキー自体が無い）
 - **直し方**: 少し時間を置いて再検索する、または上記のembeddingサーバー再起動を行う
+
+**全文索引の不整合**
+
+キーワード検索の索引（search_index_fts）が記録と食い違うと、取り下げた記録の語で別の記録が当たる・当たるはずの記録が当たらない、といった形で静かに検索がずれる。
+
+- **気づき方**: SessionStartの「検索品質の劣化を検知」の行に「全文索引の不整合」が出る（同時に`get_signals(kind="machine_error")`にも残る）。索引の照合はスナップショットと同じ間隔（既定12時間）で1回なので、壊れてから注意が出るまで最大その間隔かかる。一度出たら、直るまで毎回照合する
+- **直し方**: どちらの種類も、次のコマンドで消える。取り下げ済みで残る行をベクトル索引ごと消してから、キーワード索引を全量で作り直す（作り直す前に`manual`のスナップショットを取る。サーバーは止めなくてよい）。取り下げ済みで残る行が少しなら、行に出ている記録をもう一度`retract`しても消える
+  ```
+  uv run --directory "${CLAUDE_PLUGIN_ROOT}" python "${CLAUDE_PLUGIN_ROOT}/scripts/rebuild_search_index_fts.py"
+  ```
 
 **hookが黙って失敗する**
 
@@ -312,10 +316,15 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 | 環境変数名 | デフォルト | 説明 |
 |-----------|-----------|------|
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
+| `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
+| `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。セッション開始時の一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、セッション開始時の一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。hookとサーバー（`get_config`の`ask_presentation`）の両方が読むため、`~/.claude/settings.json`の`env`と、サーバーを別に起動しているならその環境の両方に置く |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとセッション開始時の一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
+| `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
+| `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | SessionStart一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
-| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11100字で、総予算12000字との差は900字） |
+| `CALM_TIER2_MAX_ITEMS` | `5` | SessionStart一覧の『優先』に出す件数の上限。hookが読むため`~/.claude/settings.json`の`env`で設定する。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（各セクションの予算の合計が`CALM_TOTAL_INJECTION_BUDGET_CHARS`を超えるとcomposeがValueErrorを出す。既定の合計は11800字で、総予算12000字との差は200字） |
 | `CALM_RECENCY_DECAY_RATE` | `0.0119` | 検索の時間減衰率 |
 | `CALM_PRECEDENT_BUDGET_CHARS` | `24000` | `pull_precedents`が本文展開（decision＋reason）に使う文字数予算 |
 | `CALM_SYNC_DISABLE_RETROSPECTIVE` | `false` | `/sync-memory`のふりかえりセクションを非表示にする |
@@ -329,7 +338,7 @@ CALMの全hookはfail-open設計（1つのhookの失敗が他の操作を止め�
 | `CALM_SEARCH_HEALTH_QE_FIRE_FLOOR` | `0.0` | クエリ拡張の発火率がこの値以下なら異常とみなす閾値 |
 | `CALM_PROJECTION_MANIFEST_MAX_ITEMS` | `30` | intelligently habitsマニフェストの掲載件数上限 |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの条件のうち担い手がhuman/externalのopen条件を「要確認」とみなすまでの時間（時間） |
-| `CALM_PROJECT_ROOT` | 自動解決（`CLAUDE_PLUGIN_ROOT` → `git rev-parse --git-common-dir`） | `embedding_server`を起動するプロジェクトルート。優先順位は 明示設定 → プラグイン実行時は`CLAUDE_PLUGIN_ROOT`の値から自動設定 → `embedding_server`自身の`git rev-parse --git-common-dir`解決 → いずれも失敗した場合はRuntimeError。加えて`/calm:restart`（強制再起動）実行時は、上記のいずれでも未設定であれば`restart_service`自身も同じgit-common-dir解決（gitリポジトリでなければ実行時のプロジェクトルート）で先回りして設定する。通常は自動解決されるため設定不要だが、いずれの自動解決にも失敗する環境（gitリポジトリ外かつ`CLAUDE_PLUGIN_ROOT`も未設定）では明示設定が必要 |
+| `CALM_PROJECT_ROOT` | 自動解決（`CLAUDE_PLUGIN_ROOT` → `git rev-parse --git-common-dir`） | `embedding_server`を起動するプロジェクトルート。優先順位は 明示設定 → プラグイン実行時は`CLAUDE_PLUGIN_ROOT`の値から自動設定 → `embedding_server`自身の`git rev-parse --git-common-dir`解決 → いずれも失敗した場合はRuntimeError。加えて`/calm:restart`（強制再起動）実行時は、上記のいずれでも未設定であれば`restart_service`自身も同じgit-common-dir解決（gitリポジトリでなければ再起動に使うプロジェクトルート）で先回りして設定する。通常は自動解決されるため設定不要だが、いずれの自動解決にも失敗する環境（gitリポジトリ外かつ`CLAUDE_PLUGIN_ROOT`も未設定）では明示設定が必要 |
 
 環境変数は `CALM_` 接頭辞に統一されている。旧名（`CCM_` / `CC_MEMORY_`）も当面はフォールバックとして読まれるが、新名が設定されていればそちらが優先される。
 

@@ -1,0 +1,266 @@
+"""Stop hook: check_in中の作業を止めているaskに回答が来たら、このセッションを起こす。
+
+ターンを終えたセッションが、check_in中の作業（完了していないもの）を止めている
+askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、この作業で最後に
+ターンを終えた生きた待機が自分なら、引き取りの印を取って exit 2 で起こす
+（hooks/ask_wake.py）。質問したセッションがもう閉じていても、同じ作業を続けて
+いる窓が回答を拾える。
+
+待つのは次のask（どれも通知希望のもの）:
+- 待ち始めた後に回答・振り分けされたask（待ち始めた後に積まれたものも含む）
+- 回答済みのまま振り分けされていないask（直近7日に回答されたもの）。質問した
+  セッションが閉じていて誰も拾っていないものを、この窓が引き取る
+どの窓かが既に知らせた（引き取りの印がある）ものは待たない。回答・振り分けを
+見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
+印が付く。hooks/ask_self_action_hook.py）。
+
+check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
+積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
+読み直す（同じStopで別のhookが書くので、待ち始めは前の値のことがある）。
+次のStop（同じセッションの新しい待機）・セッションの終了で抜ける。サブエージェント・
+無人実行・リモート接続では動かない。想定外の例外はすべて握って exit 0 にする。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import filelock
+
+_project_root = Path(__file__).resolve().parents[1]
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
+
+from hooks import ask_wake
+from hooks.hook_state import HookState
+from hooks.remote_mode import is_remote_connection
+from src.harness import select_harness
+from src.infra.lock_file import is_process_alive
+
+WAIT_LIMIT_SECONDS = 86400 - 300
+PICKUP_DAYS = 7
+START_GRACE_SECONDS = 3
+START_RETRIES = 5
+
+_TEMPLATE = (
+    "CALM: この作業を止めていたask {ids} に回答がありました。"
+    "get_asks(ids=[{id_list}], status=null) で回答を読み、回答に沿って作業を続けてください。"
+    "答えを決定として残すなら add_decisions の item に resolves=[goal_conditionsでstateがopenの条件id] "
+    "を付けて記録すると、askも同じ書き込みで処理済みになります"
+    "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
+    "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"
+    "（振り分け済みのものは読むだけでよい）。"
+)
+
+
+def _connect(db_path: str) -> sqlite3.Connection | None:
+    try:
+        return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def _activity_status(db_path: str, activity_id: int) -> str | None:
+    conn = _connect(db_path)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _blocking_asks(
+    db_path: str, activity_id: int, since: float, pickup_from: float
+) -> list[tuple] | None:
+    """(id, status, fresh) のリスト。開いているもの、直近に回答されたもの、振り分け済みの
+    もの。通知希望のものだけ。freshは待ち始め（since）より後に回答されたか。"""
+    conn = _connect(db_path)
+    if conn is None:
+        return None
+    try:
+        return conn.execute(
+            f"""
+            SELECT a.id, a.status,
+                   COALESCE(a.answered_at >= datetime(?, 'unixepoch'), 0)
+            FROM asks a
+            JOIN ask_blocks b ON b.ask_id = a.id
+            WHERE b.activity_id = ? AND a.notify_wanted = 1
+              AND (a.status = 'open'
+                   OR (a.status = 'answered'
+                       AND a.answered_at >= datetime('now', '-{PICKUP_DAYS} days')
+                       AND a.answered_at >= datetime(?, 'unixepoch'))
+                   OR a.status IN ('promoted', 'dismissed'))
+            ORDER BY a.id
+            """,
+            (int(since), activity_id, int(pickup_from)),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _blocks_of(db_path: str, ask_id: int) -> list[int]:
+    conn = _connect(db_path)
+    if conn is None:
+        return []
+    try:
+        return ask_wake.ask_blocks(conn, ask_id)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _read_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def _candidates(rows: list[tuple], seen_open: set[int], done: set[int]) -> list[int]:
+    out = []
+    for ask_id, status, fresh in rows:
+        if ask_id in done:
+            continue
+        if status == "answered" or (
+            status in ("promoted", "dismissed") and (ask_id in seen_open or fresh)
+        ):
+            out.append(ask_id)
+    return out
+
+
+def _register(activity_id: int, session_id: str, gen: str, stopped_at: float) -> None:
+    """名簿に載る。ロックが取れなくても待機は続ける（次の周の生存の印で載り直す）。"""
+    try:
+        ask_wake.register_waiter(activity_id, session_id, gen, stopped_at)
+    except filelock.Timeout:
+        pass
+
+
+def wait_for_answers(
+    session_id: str, activity_id: int, gen: str, db_path: str, *, sleep, now
+) -> int:
+    state = HookState(session_id)
+    claude_pid = _read_int_env("CLAUDE_PID")
+    start = now()
+    stopped_at = start
+    seen_open: set[int] = set()
+    # 回答・振り分けを見た周。1周おいてから判定する
+    resolved_seen: set[int] = set()
+    pickup_from = ask_wake.pickup_since(start)
+    _register(activity_id, session_id, gen, start)
+    try:
+        while True:
+            if state.get_ask_waiter_gen() != gen:
+                return 0
+            if claude_pid is not None and not is_process_alive(claude_pid):
+                return 0
+            t = now()
+            current = state.get_checked_in_activity()
+            # 同じStopでcheck_in先が書き換わった（またはこのターンで別の作業へ移った）。
+            # 移った先の状態が読めない周（DBのロック等）は、移らずに次の周で読み直す
+            moved_status = (
+                _activity_status(db_path, current)
+                if current is not None and current != activity_id
+                else None
+            )
+            if moved_status == "completed":
+                return 0
+            if current is not None and moved_status is not None:
+                ask_wake.unregister_waiter(activity_id, session_id, gen)
+                activity_id = current
+                _register(activity_id, session_id, gen, stopped_at)
+                seen_open.clear()
+                resolved_seen.clear()
+            if not ask_wake.beat(activity_id, session_id, gen, t, stopped_at):
+                return 0
+            rows = _blocking_asks(db_path, activity_id, start, pickup_from)
+            if rows is not None:
+                seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
+                woke = []
+                skipped = state.get_delivered_ask_ids()
+                for ask_id in _candidates(rows, seen_open, skipped):
+                    if ask_wake.is_claimed(ask_id):
+                        continue
+                    if ask_id not in resolved_seen:
+                        resolved_seen.add(ask_id)
+                        continue
+                    try:
+                        blocks = _blocks_of(db_path, ask_id) or [activity_id]
+                        verdict = ask_wake.decide_for_waiter(ask_id, blocks, session_id, gen, t)
+                    except Exception:  # noqa: BLE001
+                        # 1件の失敗で、先に引き取った分を起こさずに終わらせない
+                        continue
+                    if verdict == "wake":
+                        woke.append(ask_id)
+                if woke:
+                    # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
+                    # （起きないと、印だけ残って誰もこの回答で起きなくなる）
+                    ask_wake.mark_delivered_best_effort(state, woke)
+                    ids = "、".join(f"#{a}" for a in woke)
+                    sys.stderr.write(
+                        _TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)) + "\n"
+                    )
+                    return 2
+            if t - start > WAIT_LIMIT_SECONDS:
+                return 0
+            sleep(ask_wake.POLL_INTERVAL_SECONDS)
+    finally:
+        ask_wake.unregister_waiter(activity_id, session_id, gen)
+
+
+def main(*, sleep=time.sleep, now=time.time) -> int:
+    try:
+        if os.environ.get("HOOK_STATE_DIR"):
+            HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
+
+        data = select_harness(hook_event_name="Stop").read_hook_input()
+        session_id = data.get("session_id")
+        if not session_id or data.get("agent_type"):
+            return 0
+        if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+            return 0
+
+        state = HookState(session_id)
+        # このStopより前に待っていた待機はここで降りる
+        gen = uuid.uuid4().hex
+        state.set_ask_waiter_gen(gen)
+        if is_remote_connection():
+            return 0
+
+        activity_id = state.get_checked_in_activity()
+        # 同じStopで別のhook（stop_hook）がcheck_in先を書くことがある（大きなtranscriptでは
+        # 数秒かかる）ので、少しずつおいて読み直す
+        for _ in range(START_RETRIES):
+            if activity_id is not None:
+                break
+            sleep(START_GRACE_SECONDS)
+            if state.get_ask_waiter_gen() != gen:
+                return 0
+            activity_id = state.get_checked_in_activity()
+        if activity_id is None:
+            return 0
+        from src.db import get_db_path
+
+        db_path = str(get_db_path())
+        if _activity_status(db_path, activity_id) in (None, "completed"):
+            return 0
+        ask_wake.cleanup_claims(now())
+        return wait_for_answers(session_id, activity_id, gen, db_path, sleep=sleep, now=now)
+    except Exception:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

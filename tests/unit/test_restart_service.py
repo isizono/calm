@@ -1060,6 +1060,26 @@ class TestPruneOrphanedPluginVersions:
         assert not orphaned.exists()
         assert current.exists()
 
+    def test_never_removes_running_version_dir_even_if_marked(self, monkeypatch, tmp_path):
+        """実行中の版が再起動先と別でも、その版は掃除の対象から外す。"""
+        versions_root = tmp_path / "calm"
+        current, running, other = (versions_root / name for name in ("new", "running", "older"))
+        current.mkdir(parents=True)
+        for path in (running, other):
+            path.mkdir()
+            (path / ".orphaned_at").write_text("1789054301708")
+        monkeypatch.setattr(restart_service, "_RUNNING_ROOT", running.resolve())
+        _no_open_handles(monkeypatch)
+
+        result = restart_service.prune_orphaned_plugin_versions(current)
+
+        assert result == {
+            "removed": [str(other)],
+            "skipped": [{"path": str(running), "reason": "running version"}],
+        }
+        assert running.exists()
+        assert not other.exists()
+
     def test_never_removes_current_version_dir_even_if_marked(self, monkeypatch, tmp_path):
         """現在使用中のディレクトリは、たとえマーカーが付いていても兄弟走査の対象にせず、
         識別子の一致だけで無条件に除外する。"""
@@ -1452,6 +1472,108 @@ class TestMainCli:
 
         with pytest.raises(SystemExit):
             restart_service.main()
+
+
+class TestMainProjectRoot:
+    """main(): 再起動に使うルートの選択を検証する"""
+
+    @pytest.fixture
+    def env(self, monkeypatch, tmp_path):
+        """一時のinstalled_plugins.jsonと、実行元の差し替え手段を用意する。"""
+        plugins_json = tmp_path / "installed_plugins.json"
+        monkeypatch.setenv("CALM_INSTALLED_PLUGINS_PATH", str(plugins_json))
+        versions = tmp_path / "plugins" / "cache" / "calm-marketplace" / "calm"
+        old = (versions / "oldver").resolve()
+        new = (versions / "newver").resolve()
+        old.mkdir(parents=True)
+        new.mkdir()
+        received = []
+
+        def fake_restart_all(project_root):
+            received.append(project_root)
+            return {"mcp_server": {"ok": True}}
+
+        monkeypatch.setattr(restart_service, "restart_all", fake_restart_all)
+        monkeypatch.setattr(restart_service.sys, "argv", ["restart_service.py"])
+        monkeypatch.setattr(restart_service, "_RUNNING_ROOT", old)
+        return SimpleNamespace(
+            plugins_json=plugins_json, old=old, new=new, tmp=tmp_path, received=received,
+        )
+
+    @staticmethod
+    def _install(env, install_path):
+        env.plugins_json.write_text(json.dumps({
+            "plugins": {"calm@calm-marketplace": [{"scope": "user", "installPath": str(install_path)}]},
+        }), encoding="utf-8")
+
+    def test_uses_installed_version_and_reports_it_on_stderr(self, env, capsys):
+        self._install(env, env.new)
+
+        restart_service.main()
+
+        out, err = capsys.readouterr()
+        assert env.received == [env.new]
+        assert len(err.splitlines()) == 1
+        assert str(env.old) in err and str(env.new) in err
+        assert json.loads(out) == {"mcp_server": {"ok": True}}
+
+    @pytest.mark.parametrize("via_symlink", [False, True])
+    def test_uses_running_root_silently_when_it_is_the_installed_one(self, env, capsys, via_symlink):
+        install_path = env.old
+        if via_symlink:
+            install_path = env.tmp / "link"
+            install_path.symlink_to(env.old, target_is_directory=True)
+        self._install(env, install_path)
+
+        restart_service.main()
+
+        assert env.received == [env.old]
+        assert capsys.readouterr().err == ""
+
+    def test_uses_running_root_for_checkout(self, env, capsys, monkeypatch):
+        checkout = (env.tmp / "workspace" / "calm").resolve()
+        checkout.mkdir(parents=True)
+        monkeypatch.setattr(restart_service, "_RUNNING_ROOT", checkout)
+        self._install(env, env.new)
+
+        restart_service.main()
+
+        assert env.received == [checkout]
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("content", [
+        json.dumps({"plugins": {"calm@calm-marketplace": [{"scope": "user", "installPath": "/no/such/dir"}]}}),
+        "{not valid json",
+        json.dumps({"plugins": {}}),
+        None,
+        b"\xff\xfe\x00broken",
+        "[]",
+    ], ids=["install_path_missing", "broken_json", "no_entry", "no_file", "not_utf8", "top_is_list"])
+    def test_falls_back_to_running_root_when_unresolvable(self, env, capsys, content):
+        if isinstance(content, bytes):
+            env.plugins_json.write_bytes(content)
+        elif content is not None:
+            env.plugins_json.write_text(content, encoding="utf-8")
+
+        restart_service.main()
+
+        assert env.received == [env.old]
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("flag", ["--status", "--stop"])
+    def test_status_and_stop_do_not_resolve(self, env, capsys, monkeypatch, flag):
+        self._install(env, env.new)
+        resolved = []
+        monkeypatch.setattr(restart_service, "resolve_installed_plugin_root", resolved.append)
+        monkeypatch.setattr(restart_service, "get_status", dict)
+        monkeypatch.setattr(restart_service, "stop_all", dict)
+        monkeypatch.setattr(restart_service.sys, "argv", ["restart_service.py", flag])
+
+        restart_service.main()
+
+        assert resolved == []
+        assert env.received == []
+        assert capsys.readouterr().err == ""
 
 
 def test_list_server_family_processes_filters_to_known_modules_and_excludes_launcher(monkeypatch):

@@ -1,6 +1,6 @@
 """overview_service の単体テスト。
 
-4節（working / recently_done / awaiting_human / backlog）の分類境界、
+5節（working / stalled / recently_done / awaiting_human / backlog）の分類境界、
 COALESCE/MAX()の落とし穴回帰検出、副作用ゼロ、
 引数バリデーション、limitの丸めと切り詰めを検証する。
 """
@@ -45,6 +45,10 @@ def _utc_str(dt: datetime) -> str:
 
 def _minutes_ago(minutes: int) -> str:
     return _utc_str(datetime.now(UTC) - timedelta(minutes=minutes))
+
+
+def _hours_ago(hours: int) -> str:
+    return _utc_str(datetime.now(UTC) - timedelta(hours=hours))
 
 
 def _days_ago(days: int) -> str:
@@ -113,8 +117,8 @@ class TestWorkingSection:
         """updated_atは古いがheartbeatが新しい場合、max()判定によりworkingに載る。"""
         act = _make_activity(status="in_progress")
         _set_updated_at(act, _days_ago(30))
-        # heartbeatはis_liveの閾値(既定20分)よりずっと古いが、days窓(7日)には収まる
-        _set_heartbeat(act, _days_ago(1))
+        # heartbeatはis_liveの閾値(既定20分)よりずっと古いが、止まったとみなす時間には収まる
+        _set_heartbeat(act, _hours_ago(ov.STALLED_AFTER_HOURS - 2))
 
         result = ov.get_overview(days=7)
 
@@ -122,7 +126,8 @@ class TestWorkingSection:
         assert working_ids == {act}
         item = result["working"]["items"][0]
         assert item["is_live"] is False
-        assert item["days_since_touch"] == 1
+        # updated_at（30日前）ではなくheartbeatの側で数えている
+        assert item["hours_since_touch"] == ov.STALLED_AFTER_HOURS - 2
 
     def test_stale_in_progress_not_hot_lands_in_backlog(self, temp_db):
         act = _make_activity(status="in_progress")
@@ -261,7 +266,7 @@ class TestAwaitingHumanGoalConditions:
     def _set_cond_updated_at(self, value):
         conn = get_connection()
         try:
-            conn.execute("UPDATE goal_conditions SET updated_at = ?", (value,))
+            conn.execute("UPDATE goal_conditions SET created_at = ?, updated_at = ?", (value, value))
             conn.commit()
         finally:
             conn.close()
@@ -285,6 +290,41 @@ class TestAwaitingHumanGoalConditions:
         assert item["activity"] == {"id_raw": act, "title": "w", "status": "in_progress"}
         assert section["goal_human_stale"]["items"] == []
 
+    def test_ask_bound_to_a_human_condition_is_shown_once_as_the_condition(self, temp_db):
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-ask", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+
+        section = ov.get_overview()["awaiting_human"]
+
+        # 人待ちの正本は条件。askは条件の側に添えて、itemsには出さない
+        assert (section["items"], section["total_count"]) == ([], 0)
+        (item,) = section["goal_human_waiting"]["items"]
+        assert (item["statement"], item["ask"]) == ("AとBどっち", {"id_raw": ask_id})
+
+    def test_condition_bound_to_an_answered_ask_is_not_a_human_wait(self, temp_db):
+        """人が答えた後、振り分けまでの間は人待ちに出さない（残りはAIの振り分け）。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-answered", [{"statement": "claudeがやる", "actor": "claude"}])
+        ask_id = ask_service.add_ask("AとBどっち", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        ask_service.answer_ask(ask_id, "A")
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert (section["items"], section["total_count"]) == ([], 0)
+        assert section["goal_human_waiting"]["items"] == []
+        assert section["goal_human_stale"]["items"] == []
+
+    def test_ask_bound_to_no_condition_is_shown_as_an_ask(self, temp_db):
+        act = _make_activity(status="in_progress")
+        ask_id = ask_service.add_ask("goalの無い作業の問い", tags=["domain:test"], blocks=[act], notify=False)["id"]
+        meta_id = ask_service.add_ask("この方針をruleにしてよい？", tags=["domain:test"], blocks=[act], kind="meta", notify=False)["id"]
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert sorted(i["id_raw"] for i in section["items"]) == sorted([ask_id, meta_id])
+        assert section["total_count"] == 2
+
     @pytest.mark.parametrize("status", ["completed", "shelved"])
     def test_open_human_condition_left_on_finished_activity_is_stale(self, temp_db, status):
         act = _make_activity(status="in_progress")
@@ -295,6 +335,25 @@ class TestAwaitingHumanGoalConditions:
 
         assert section["goal_human_waiting"]["items"] == []
         assert [i["statement"] for i in section["goal_human_stale"]["items"]] == ["閉じ忘れ"]
+
+    def test_open_human_condition_of_goal_without_activities_is_stale(self, temp_db):
+        """activityの削除（CASCADE）でgoal_activitiesが空になっても、人の条件は窓から消えない。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-orphan", [{"statement": "作業の無いgoalの待ち", "actor": "human"}])
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM activities WHERE id = ?", (act,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert section["goal_human_waiting"]["items"] == []
+        stale = section["goal_human_stale"]["items"]
+        assert [(i["statement"], i["goal_handle"], i["activity"]) for i in stale] == [
+            ("作業の無いgoalの待ち", "g-orphan", None)
+        ]
 
     def test_satisfied_human_condition_is_not_listed(self, temp_db):
         act = _make_activity(status="in_progress")
@@ -333,8 +392,8 @@ class TestAwaitingHumanGoalConditions:
         ])
         conn = get_connection()
         try:
-            conn.execute("UPDATE goal_conditions SET updated_at = ? WHERE statement = 'old'", (_days_ago(5),))
-            conn.execute("UPDATE goal_conditions SET updated_at = ? WHERE statement = 'new'", (_days_ago(1),))
+            conn.execute("UPDATE goal_conditions SET created_at = ? WHERE statement = 'old'", (_days_ago(5),))
+            conn.execute("UPDATE goal_conditions SET created_at = ? WHERE statement = 'new'", (_days_ago(1),))
             conn.commit()
         finally:
             conn.close()
@@ -342,6 +401,22 @@ class TestAwaitingHumanGoalConditions:
         items = ov.get_overview()["awaiting_human"]["goal_human_waiting"]["items"]
 
         assert [i["statement"] for i in items] == ["old", "new"]
+
+    def test_days_open_is_not_reset_by_binding_an_ask_to_the_condition(self, temp_db):
+        """待ちが続いたまま条件にaskを結んでも（updated_atは動く）、経過日数は待ち始めから数える。"""
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-bound", [{"statement": "人が見る", "actor": "human"}])
+        self._set_cond_updated_at(_days_ago(9))
+        conn = get_connection()
+        try:
+            cond_id = conn.execute("SELECT id FROM goal_conditions").fetchone()["id"]
+        finally:
+            conn.close()
+
+        ask_service.add_ask("見てもらえましたか", tags=["domain:test"], blocks=[act], condition_ids=[cond_id])
+
+        items = ov.get_overview()["awaiting_human"]["goal_human_waiting"]["items"]
+        assert [(i["statement"], i["days_open"]) for i in items] == [("人が見る", 9)]
 
     def test_goal_with_several_activities_lists_each_condition_once(self, temp_db):
         from src.services.goal_service import set_goal
@@ -361,6 +436,28 @@ class TestAwaitingHumanGoalConditions:
         waiting = section["goal_human_waiting"]
         assert waiting["total_count"] == 1
         assert waiting["items"][0]["activity"]["title"] == "live one"
+        assert section["goal_human_stale"]["total_count"] == 0
+
+    @pytest.mark.parametrize("status", ["completed", "in_progress"])
+    def test_open_human_condition_of_judged_goal_is_not_listed(self, temp_db, status):
+        from src.services.goal_service import judge_goal
+        act = _make_activity(status="in_progress")
+        self._goal(act, "g-judged", [{"statement": "人が見る", "actor": "human"}])
+        conn = get_connection()
+        try:
+            goal_id = conn.execute("SELECT id FROM goals WHERE handle='g-judged'").fetchone()["id"]
+            assert "error" not in judge_goal(goal_id, "failed", note="やめる")
+            # 判定時に条件が閉じられずopenのまま残ったDBを再現する
+            conn.execute("UPDATE goal_conditions SET state = 'open', note = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+        update_activity(act, status=status)
+        assert _get_status(act) == status
+
+        section = ov.get_overview()["awaiting_human"]
+
+        assert section["goal_human_waiting"]["total_count"] == 0
         assert section["goal_human_stale"]["total_count"] == 0
 
 
@@ -700,3 +797,110 @@ class TestExhaustiveClassification:
         # backlogはitem単位を返さないため件数で検証する
         # (stale_in_progress, pending_act, snoozed_act, shelved_actの4件)
         assert result["backlog"]["total_count"] == 4
+
+
+def _set_heartbeat_session(activity_id: int, session_id: str) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE activities SET last_heartbeat_session_id = ? WHERE id = ?", (session_id, activity_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _add_session(session_id: str, *, cli_session_id: str | None = None, ended: bool) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, cli_session_id, ended_at, ended_reason) "
+            "VALUES (?, 'bridge', ?, ?, ?)",
+            (session_id, cli_session_id, _minutes_ago(5) if ended else None, "ttl" if ended else None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestStalledSection:
+    """in_progressのまま止まった作業（D#4777）。日数の窓では数日止まった作業が
+    「進行中」と出続けたため、STALLED_AFTER_HOURS時間で切ってstalled節に出す。"""
+
+    def test_in_progress_untouched_for_hours_is_stalled_not_working(self, temp_db):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _hours_ago(ov.STALLED_AFTER_HOURS + 3))
+
+        result = ov.get_overview()
+
+        assert result["working"]["items"] == []
+        assert [i["id_raw"] for i in result["stalled"]["items"]] == [act]
+        item = result["stalled"]["items"][0]
+        assert item["hours_idle"] == ov.STALLED_AFTER_HOURS + 3
+        assert item["session_ended"] is None
+        assert result["backlog"]["stale_in_progress_count"] == result["stalled"]["total_count"] == 1
+        assert result["params"]["stalled_after_hours"] == ov.STALLED_AFTER_HOURS
+
+    def test_recent_and_live_and_pending_are_not_stalled(self, temp_db):
+        recent = _make_activity(title="recent", status="in_progress")
+        _set_updated_at(recent, _hours_ago(1))
+        live = _make_activity(title="live", status="in_progress")
+        _set_updated_at(live, _days_ago(5))
+        _set_heartbeat(live, _minutes_ago(1))
+        pending = _make_activity(title="pending")
+        _set_updated_at(pending, _days_ago(5))
+
+        result = ov.get_overview()
+
+        assert result["stalled"]["items"] == []
+        assert {i["id_raw"] for i in result["working"]["items"]} == {recent, live}
+
+    def test_newest_stalled_first_with_no_upper_bound(self, temp_db):
+        old = _make_activity(title="old", status="in_progress")
+        _set_updated_at(old, _days_ago(60))
+        today = _make_activity(title="today", status="in_progress")
+        _set_updated_at(today, _hours_ago(ov.STALLED_AFTER_HOURS + 1))
+
+        result = ov.get_overview(days=7)
+
+        assert [i["id_raw"] for i in result["stalled"]["items"]] == [today, old]
+
+    @pytest.mark.parametrize("ended", [True, False])
+    def test_session_ended_by_the_launcher_session_id(self, temp_db, ended):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _days_ago(2))
+        _set_heartbeat_session(act, "bridge-9")
+        _add_session("bridge-9", ended=ended)
+
+        assert ov.get_overview()["stalled"]["items"][0]["session_ended"] is ended
+
+    def test_resumed_conversation_is_ended_only_when_every_session_ended(self, temp_db):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _days_ago(2))
+        _set_heartbeat_session(act, "cli-7")
+        _add_session("bridge-a", cli_session_id="cli-7", ended=True)
+        _add_session("bridge-b", cli_session_id="cli-7", ended=False)
+
+        assert ov.get_overview()["stalled"]["items"][0]["session_ended"] is False
+
+    @pytest.mark.parametrize("ended", [True, False])
+    def test_session_ended_from_the_session_that_last_touched_it(self, temp_db, ended):
+        act = _make_activity(status="in_progress")
+        _set_updated_at(act, _days_ago(2))
+        _set_heartbeat(act, _days_ago(2))
+        _set_heartbeat_session(act, "cli-123")
+        _add_session("bridge-1", cli_session_id="cli-123", ended=ended)
+
+        item = ov.get_overview()["stalled"]["items"][0]
+
+        assert item["session_ended"] is ended
+
+    def test_limit_cuts_items_but_not_total_count(self, temp_db):
+        for i in range(3):
+            act = _make_activity(title=f"s{i}", status="in_progress")
+            _set_updated_at(act, _days_ago(2))
+
+        result = ov.get_overview(limit=2)
+
+        assert result["stalled"]["count"] == 2
+        assert result["stalled"]["total_count"] == 3

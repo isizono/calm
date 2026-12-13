@@ -14,6 +14,9 @@ mode値が不正のいずれも mode='off' 相当としてfail-open（何も出�
 サブエージェント発（agent_type付き）の呼び出しでも、エントリ本文は配達する。
 出さないのは、ノート・エントリの書き込みを促す行（手入れの行・bootstrapの促し）
 だけである（書き込みを禁止されたサブエージェントには実行できないため）。
+
+配達・押し切りで数えるのは delivered_count・overridden_count だけで、updated_at は
+動かさない（updated_at はエントリを書き換えた時刻として残す）。
 UserPromptSubmitでは、agent_typeの有無に関わらず、プロンプトが人間の発話でない
 ターン（hooks/turn_origin.py参照）のときは発話タイミングの配達を止める。
 
@@ -35,16 +38,15 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.hook_db_path import resolve_db_path  # noqa: E402
+from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
-from src.env_compat import env_get  # noqa: E402
 from src.harness import select_harness  # noqa: E402
 from src.services.feedback_rules import (  # noqa: E402
     PENDING_STUMBLES_SQL,
     evaluate_condition,
     maintenance_hint,
 )
-
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 MAX_SHOWN = 3
 UTTERANCE_BUDGET_CHARS = 1000
@@ -64,11 +66,17 @@ BOOTSTRAP_MESSAGE = (
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _connect() -> sqlite3.Connection | None:
-    """DB接続を試みる。失敗したらNone（呼び出し側でfail-open扱いする）。"""
+    """DB接続を試みる。失敗したらNone（呼び出し側でfail-open扱いする）。
+
+    リモート接続（CALM_URL）のときもNone。feedbackの規則はリモートのDBにあり、
+    ローカルDBの規則で判定すると別の記録に従って止めてしまう。
+    """
+    if is_remote_connection():
+        return None
     try:
         conn = sqlite3.connect(_resolve_db_path(), timeout=5.0)
         conn.row_factory = sqlite3.Row
@@ -147,7 +155,7 @@ def _select_shown(
 def _deliver(conn: sqlite3.Connection, session_id: str, prompt_id: str, shown: list[tuple[sqlite3.Row, str]]) -> None:
     for entry, _text in shown:
         conn.execute(
-            "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
             (entry["id"],),
         )
         conn.execute(
@@ -271,7 +279,7 @@ def _output_candidates(conn: sqlite3.Connection, session_id: str, transcript_pat
 def _mark_output_delivered(conn: sqlite3.Connection, session_id: str, shown: list[tuple[sqlite3.Row, str]]) -> None:
     for entry, _text in shown:
         conn.execute(
-            "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
             (entry["id"],),
         )
         conn.execute(
@@ -396,7 +404,10 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
         entries = _fetch_entries(conn, strength="notify", timing="tool_fail")
         matched = [
             e for e in entries
-            if _matches(e, timing="tool_fail", tool_name=tool_name, tool_input=tool_input, error_text=error_text)
+            if _matches(
+                e, timing="tool_fail", tool_name=tool_name, tool_input=tool_input,
+                error_text=error_text, cwd=event.get("cwd"),
+            )
         ]
 
         if not matched:
@@ -453,7 +464,10 @@ def _deny_renderer(event: dict):
 
     def render(entry: sqlite3.Row) -> str:
         line = f"- {entry['body']}"
-        hint = maintenance_hint(entry["delivered_count"] + 1, entry["pending_stumbles"]) if with_hint else ""
+        hint = (
+            maintenance_hint(entry["delivered_count"] + 1, entry["pending_stumbles"], entry["overridden_count"])
+            if with_hint else ""
+        )
         return line + ("\n" + hint if hint else "")
 
     return render
@@ -481,7 +495,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
         entries = _fetch_entries(conn, strength="block", timing="pre_tool")
         hit = [
             e for e in entries
-            if _matches(e, timing="pre_tool", tool_name=tool_name, tool_input=tool_input)
+            if _matches(e, timing="pre_tool", tool_name=tool_name, tool_input=tool_input, cwd=event.get("cwd"))
         ]
         if not hit:
             harness.emit_empty()
@@ -501,7 +515,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
                     (session_id, entry["id"]),
                 )
                 conn.execute(
-                    "UPDATE feedback_entries SET overridden_count = overridden_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    "UPDATE feedback_entries SET overridden_count = overridden_count + 1 WHERE id = ?",
                     (entry["id"],),
                 )
             else:
@@ -525,7 +539,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
         shown = _select_shown(blocking, budget_chars=PRE_TOOL_BUDGET_CHARS, render=_deny_renderer(event))
         for entry, _text in shown:
             conn.execute(
-                "UPDATE feedback_entries SET delivered_count = delivered_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
                 (entry["id"],),
             )
         conn.commit()

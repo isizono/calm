@@ -173,19 +173,35 @@ def max_migration_number(migrations_dir: Path) -> int | None:
     return max(nums) if nums else None
 
 
+_DATE_ONLY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+
+
+def _synced_until(last_synced: str | None) -> str | None:
+    """last-synced を created_at と比べる境界値にする。
+
+    last-synced は日付(`YYYY-MM-DD`)で書くので、その日のうちに作られた記録は同期済みと
+    みなし、日の終わり(`YYYY-MM-DD 23:59:59`)を境界にする。日付をそのまま境界にすると
+    文字列比較で同日の記録が「後」に入り、同期した当日は stale が消えない。
+    """
+    if last_synced is not None and _DATE_ONLY_RE.match(last_synced):
+        return f"{last_synced} 23:59:59"
+    return last_synced
+
+
 def check_doc(
     conn: sqlite3.Connection, migrations_dir: Path, marker: DocMarker
 ) -> list[str]:
     """マーカー1件分の stale 判定を行い、stale 理由の一覧を返す（空なら fresh）。"""
     reasons: list[str] = []
+    synced_until = _synced_until(marker.last_synced)
 
     for tag_str in marker.watch_tags:
-        n = count_new_tagged_decisions(conn, tag_str, marker.last_synced)
+        n = count_new_tagged_decisions(conn, tag_str, synced_until)
         if n > 0:
             reasons.append(f"watch-tags '{tag_str}' 該当の decision が {n} 件増加")
 
     if marker.watch_direction:
-        n = count_new_direction_events(conn, marker.last_synced)
+        n = count_new_direction_events(conn, synced_until)
         if n > 0:
             reasons.append(f"layer:direction の追加・supersede が {n} 件発生")
 

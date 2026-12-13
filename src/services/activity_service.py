@@ -2,10 +2,12 @@
 import logging
 import re
 import sqlite3
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_handover_service, goal_service
+from src.services import ask_handover_service, goal_service, subject_service
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     apply_raw_to_cite_conversion,
@@ -18,7 +20,11 @@ from src.services.embedding_service import (
 from src.services.pin_service import ENTITY_TABLE_MAP as PIN_ENTITY_TABLE_MAP
 from src.services.pin_service import _add_pin_with_conn, bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.signal_service import capture_signal_safe
 from src.services.tag_service import (
     ensure_tag_ids,
@@ -49,8 +55,13 @@ REAL_STATUSES = {"pending", "in_progress", "completed", "snoozed", "shelved"}
 ACTIVE_STATUSES = ("in_progress", "pending")
 # get_activities用（エイリアス含む）
 VALID_STATUSES = REAL_STATUSES | {"active"}
-# update_activityのclosed_by引数が受け付ける値（'goal_judge'はサーバー専用で引数としては受けない）
+# update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
+
+# 止まっている理由（作業ボードのstop.reasonに出す一行）を書くときの、誰の手にあるか・誰が書いたか
+STOP_HOLDERS = ("human", "claude", "external")
+STOP_REASON_SOURCES = ("worker", "patrol")
+STOP_REASON_MAX_LEN = 200
 
 # 期限切れsnoozed（updated_atがSNOOZE_DURATION_DAYSを超過）をpending相当として扱うための
 # 共通条件・表示ステータス式。SNOOZE_DURATION_DAYSはconfigの固定intであり、文字列連結でも
@@ -78,12 +89,16 @@ def _activities_next_pointer(_response: dict) -> list[dict]:
 # check_inのTIER_FORM_BUDGET_POLICYと同じ考え方（超過時は後方を切り、truncatedで
 # 示す）。activity_pathに対応するキーが応答に無いため、hard_max側のactivity.description
 # 切り詰めは常にno-opになる（budget_chars超過分はcut_stepsのtail_listのみで吸収する）。
+# ハード上限はtruncatedを付けた後の応答全体で測るため、budget_charsと同じ値にすると
+# 予算内に切った直後にtruncatedキー自体の字数で超過と判定され、もう一度削られる。
+# truncatedの分としてACTIVITIES_HARD_MAX_HEADROOM_CHARSを空けておく。
 # main.pyのget_activitiesツール側（flavor適用の後、archived_tags/tag_notes付与の前）
 # が呼ぶ。archived_tags/tag_notesはトリム後に残ったactivitiesだけから集めるため、
 # この予算には数えない。
+ACTIVITIES_HARD_MAX_HEADROOM_CHARS = 2000
 ACTIVITIES_BUDGET_POLICY = BudgetPolicy(
     budget_chars=ACTIVITIES_BUDGET_CHARS,
-    hard_max_chars=ACTIVITIES_BUDGET_CHARS,
+    hard_max_chars=ACTIVITIES_BUDGET_CHARS + ACTIVITIES_HARD_MAX_HEADROOM_CHARS,
     protected_paths=frozenset({"total_count"}),
     capped_sections=(),
     pinned=None,
@@ -201,6 +216,7 @@ def add_activity(
     related: list[dict] | None = None,
     pins: list[dict] | None = None,
     check_in: bool = True,
+    check_in_finalize: Callable[[dict, dict], dict] | None = None,
 ) -> dict:
     """
     アクティビティを作成してIDを返す
@@ -222,6 +238,8 @@ def add_activity(
             いずれかの pin が解決できない・存在しない場合、activity 自体の作成も含めて
             全体が失敗する（部分成功はしない）。
         check_in: 作成後にcheck_inを実行するか（デフォルト: True）
+        check_in_finalize: check_inの応答に最後に当てる処理。(check_in結果, 外側の結果)
+            を受け取る。check_inの巻き戻しの範囲に入る
 
     Returns:
         作成されたアクティビティ情報（check_in=Trueの場合はcheck_in_resultを含む）
@@ -313,6 +331,7 @@ def add_activity(
             for target_type, target_id in seen_targets:
                 bump_updated_at_with_conn(conn, target_type, target_id)
 
+        subject_service.autolink_in_write_with_conn(conn, [("activity", activity_id)])
         conn.commit()
 
         # タグを取得
@@ -330,6 +349,9 @@ def add_activity(
             except Exception:
                 result["available_intents"] = []
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {
@@ -354,7 +376,14 @@ def add_activity(
         from src.services.checkin_tier_service import (
             collect_and_assemble as do_check_in,
         )
-        check_in_result = do_check_in(activity_id)
+        finalize = None
+        if check_in_finalize is not None:
+            outer = dict(result)
+
+            def finalize(check_in_result: dict) -> dict:
+                return check_in_finalize(check_in_result, outer)
+
+        check_in_result = do_check_in(activity_id, finalize=finalize)
         result["check_in_result"] = check_in_result
 
     return result
@@ -443,6 +472,9 @@ def get_activities(
             tag_ids = resolve_tag_ids(conn, parsed_tags)
             if not tag_ids or len(tag_ids) < len(parsed_tags):
                 return {"activities": [], "total_count": 0}
+            # エイリアスとそのcanonicalを両方指定すると同じIDが並ぶ。重複したままだと
+            # HAVING COUNT(DISTINCT tag_id)が指定数に届かず何も返らないため畳む
+            tag_ids = list(dict.fromkeys(tag_ids))
             tag_placeholders = ",".join("?" * len(tag_ids))
 
             activity_ids_rows = conn.execute(
@@ -538,7 +570,9 @@ def get_activities(
             strip_entity_id_inplace(item)
             activities.append(item)
 
-        return {"activities": activities, "total_count": total_count}
+        result: dict = {"activities": activities, "total_count": total_count}
+        _attach_later_records(conn, result)
+        return result
 
     except Exception as e:
         return {
@@ -549,6 +583,21 @@ def get_activities(
         }
     finally:
         conn.close()
+
+
+def _attach_later_records(conn, result: dict) -> None:
+    """印だけの人待ち（askにも人の条件にも無い）の活動に、待ち始めより後の別の記録があれば足す（in-place）。"""
+    from src.services import wait_evidence_service
+
+    found = wait_evidence_service.later_records_for_activities(
+        conn, [a["id_raw"] for a in result["activities"]]
+    )
+    if not found:
+        return
+    for activity in result["activities"]:
+        if activity["id_raw"] in found:
+            activity["later_records"] = found[activity["id_raw"]]
+    result["later_records_hint"] = wait_evidence_service.HINT
 
 
 def get_active_domains_with_conn(conn) -> list[dict]:
@@ -672,6 +721,152 @@ def get_pinned_active_activities() -> list[dict]:
         conn.close()
 
 
+def _validate_stop_reason(reason: str | None, holder: str | None, source: str) -> dict | None:
+    """止まっている理由の引数を確かめる。問題なければNone。reasonが空文字なら消す指定。"""
+    if source not in STOP_REASON_SOURCES:
+        return {"error": {"code": "VALIDATION_ERROR", "message": f"source must be one of {list(STOP_REASON_SOURCES)}"}}
+    if reason is None:
+        if holder is not None:
+            return {"error": {"code": "VALIDATION_ERROR", "message": "stop_holder is only accepted together with stop_reason"}}
+        return None
+    if reason.strip() == "":
+        if holder is not None:
+            return {
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "an empty stop_reason clears the reason; do not pass stop_holder with it",
+                }
+            }
+        return None
+    if holder not in STOP_HOLDERS:
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": f"stop_holder must be one of {list(STOP_HOLDERS)} when stop_reason is given",
+            }
+        }
+    if len(_one_line(reason)) > STOP_REASON_MAX_LEN:
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": f"stop_reason must be at most {STOP_REASON_MAX_LEN} characters (one line)",
+            }
+        }
+    return None
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _stop_reason_assignments(reason: str, holder: str | None, source: str) -> tuple[list[str], list[Any]]:
+    """UPDATEのSET句に足す止まっている理由の4列。reasonが空文字なら4列ともNULLにする。"""
+    if reason.strip() == "":
+        return (
+            ["stop_reason = NULL", "stop_holder = NULL", "stop_reason_source = NULL", "stop_reason_at = NULL"],
+            [],
+        )
+    return (
+        ["stop_reason = ?", "stop_holder = ?", "stop_reason_source = ?", "stop_reason_at = CURRENT_TIMESTAMP"],
+        [_one_line(reason), holder, source],
+    )
+
+
+def _read_stop_reason(conn: sqlite3.Connection, activity_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT stop_reason, stop_holder, stop_reason_source, stop_reason_at FROM activities WHERE id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None or row["stop_reason"] is None:
+        return None
+    return {
+        "reason": row["stop_reason"],
+        "holder": row["stop_holder"],
+        "source": row["stop_reason_source"],
+        "at": row["stop_reason_at"],
+    }
+
+
+def _db_time(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _patrol_conflict(conn: sqlite3.Connection, activity_id: int, seen_touch_at: str | None) -> dict | None:
+    """見回りが書いてよいか。作業が読んだ後に動いた・作業者の理由がまだ生きている、ならCONFLICT。
+
+    作業者の理由が生きているかは作業ボードと同じ規則（書いてから
+    HEARTBEAT_TIMEOUT_MINUTESを超えて触られていなければ生きている）で見る。
+    """
+    row = conn.execute(
+        "SELECT MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS touch, stop_reason, "
+        "stop_reason_source, stop_reason_at FROM activities WHERE id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None:
+        return None  # NOT_FOUNDはUPDATEの側で返す
+    if seen_touch_at is not None and (row["touch"] or "") != seen_touch_at:
+        return {"error": {"code": "CONFLICT", "message": "the activity was touched after the board was read"}}
+    if row["stop_reason"] and row["stop_reason_source"] == "worker":
+        written, touched = _db_time(row["stop_reason_at"]), _db_time(row["touch"])
+        if written is not None and (
+            touched is None or (touched - written).total_seconds() <= HEARTBEAT_TIMEOUT_MINUTES * 60
+        ):
+            return {"error": {"code": "CONFLICT", "message": "a reason written by the worker is still current"}}
+    return None
+
+
+def set_stop_reason(
+    activity_id: int,
+    reason: str,
+    holder: str | None = None,
+    source: str = "worker",
+    seen_touch_at: str | None = None,
+) -> dict:
+    """止まっている理由を書く（作業ボードのstop.reasonに出す一行）。reasonが空文字なら消す。
+
+    holderは誰の手にあるか（human・claude・external、書くときは必須）、sourceは誰が書いたか
+    （worker＝作業者・patrol＝見回り）。書いた時刻をstop_reason_atに残す。消すときは4列とも
+    NULLにする。updated_atは変えない（理由を書き置くことは作業を進めたことにならないため）。
+
+    見回り（patrol）は、作業者がまだ生きている理由を書いていれば上書きしない。seen_touch_at
+    （見回りが読んだときの作業ボードのlast_touch_at）を渡すと、その後に作業が触られていれば
+    書かない。どちらもCONFLICTを返す。
+
+    Returns:
+        {"activity_id", "stop_reason": {reason, holder, source, at} | None}
+    """
+    if not isinstance(reason, str):
+        return {"error": {"code": "VALIDATION_ERROR", "message": "reason must be a string (empty string clears it)"}}
+    err = _validate_stop_reason(reason, holder, source)
+    if err:
+        return err
+    parts, values = _stop_reason_assignments(reason, holder, source)
+    conn = get_connection()
+    try:
+        if source == "patrol":
+            conflict = _patrol_conflict(conn, activity_id, seen_touch_at)
+            if conflict:
+                return conflict
+        cur = conn.execute(
+            f"UPDATE activities SET {', '.join(parts)} WHERE id = ?",
+            (*values, activity_id),
+        )
+        if cur.rowcount == 0:
+            return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
+        conn.commit()
+        return {"activity_id": activity_id, "stop_reason": _read_stop_reason(conn, activity_id)}
+    except Exception as e:
+        conn.rollback()
+        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+    finally:
+        conn.close()
+
+
 def update_activity(
     activity_id: int,
     status: str | None = None,
@@ -682,6 +877,8 @@ def update_activity(
     closed_reason: str | None = None,
     move_asks_to: int | None = None,
     move_ask_ids: list[int] | None = None,
+    stop_reason: str | None = None,
+    stop_holder: str | None = None,
 ) -> dict:
     """
     アクティビティを更新する（ステータス、タイトル、説明、タグを変更可能）
@@ -698,8 +895,8 @@ def update_activity(
         tags: 新しいタグ配列（optional、指定時は全置換。1個以上必須）
         closed_by: activityを閉じた意思の主体（"user"|"claude"|"external"）。
             status="completed"と同時のときだけ受け付ける。省略時、紐づくgoalが
-            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'自体は
-            引数として渡せない）
+            判定済みなら"goal_judge"がサーバー側で書かれる（'goal_judge'と、自動で
+            閉じたことを示す'auto'は引数として渡せない）
         closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
             受け付ける
         move_asks_to: このactivityを止めている未決着ask（openまたは回答済み未triage）の
@@ -708,6 +905,10 @@ def update_activity(
         move_ask_ids: move_asks_toと一緒に渡すと、そのaskだけを付け替える。省略時は
             未決着askを全件付け替える。このactivityを止めている未決着askでないidが
             あれば、何も変更せずVALIDATION_ERRORにする
+        stop_reason: 止まっている理由の一行（作業ボードのstop.reasonに出す）。空文字で消す。
+            書いた主体はworker（作業者）として残す。これだけを渡したときはupdated_atを
+            変えず、snoozedも復活させない（set_stop_reason）
+        stop_holder: stop_reasonと一緒に、誰の手にあるか（"human"|"claude"|"external"）
 
     Returns:
         更新されたアクティビティ情報。既にcompletedのactivityへstatus="completed"を
@@ -717,8 +918,16 @@ def update_activity(
         status="completed"の呼び出しでは、紐づくgoalが未判定ならgoal_hintも返す
         （拒否はしない）。同じ呼び出しで、このactivityを止めている未決着ask
         （付け替え後に残ったもの）があれば{id_raw, question, status}の一覧を
-        pending_asksに添える（完了は止めない）。付け替えたaskはmoved_asksに返す
+        pending_asksに添える（完了は止めない）。付け替えたaskはmoved_asksに返す。
+        stop_reasonを渡したときは書いた後の値をstop_reason（消したならNone）に返す
     """
+    stop_err = _validate_stop_reason(stop_reason, stop_holder, "worker")
+    if stop_err:
+        return stop_err
+    others = (status, title, description, tags, closed_by, closed_reason, move_asks_to, move_ask_ids)
+    if stop_reason is not None and all(v is None for v in others):
+        return set_stop_reason(activity_id, stop_reason, stop_holder, source="worker")
+
     if move_ask_ids is not None and move_asks_to is None:
         return {
             "error": {
@@ -741,8 +950,8 @@ def update_activity(
             "error": {
                 "code": "VALIDATION_ERROR",
                 "message": (
-                    "At least one of status, title, description, tags, or move_asks_to "
-                    "must be provided"
+                    "At least one of status, title, description, tags, move_asks_to, "
+                    "or stop_reason must be provided"
                 ),
             }
         }
@@ -935,6 +1144,11 @@ def update_activity(
             tag_ids = ensure_tag_ids(conn, parsed_tags)
             link_tags(conn, "activity_tags", "activity_id", activity_id, tag_ids)
 
+        if stop_reason is not None:
+            stop_parts, stop_values = _stop_reason_assignments(stop_reason, stop_holder, "worker")
+            set_parts.extend(stop_parts)
+            values.extend(stop_values)
+
         set_parts.append("updated_at = CURRENT_TIMESTAMP")
 
         set_clause = ", ".join(set_parts)
@@ -978,6 +1192,9 @@ def update_activity(
 
         if reclose_without_rewrite:
             result["closed_fields_unchanged"] = True
+
+        if stop_reason is not None:
+            result["stop_reason"] = _read_stop_reason(conn, activity_id)
 
         if moved_asks:
             result["moved_asks"] = moved_asks

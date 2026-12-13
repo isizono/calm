@@ -8,6 +8,7 @@ from typing import Literal
 import yaml
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import subject_service
 from src.services.citations_service import (
     apply_raw_to_cite_conversion,
     upsert_citations_for_owner_with_conn,
@@ -17,7 +18,11 @@ from src.services.embedding_service import (
     generate_and_store_embedding,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.tag_service import (
     ensure_tag_ids,
     get_entity_tags,
@@ -41,7 +46,6 @@ def _material_to_response(material: dict, tags: list[str]) -> dict:
         "source": material["source"],
         "tags": tags,
         "created_at": material["created_at"],
-        "hint": "contentの先頭1-2文は内容の説明・要約にしてください（check-in時にsnippetとして表示されます）",
     }
     if material.get("retracted_at"):
         result["retracted_at"] = material["retracted_at"]
@@ -217,6 +221,7 @@ def add_material(
             return result
 
         material_id = result["material_id"]
+        subject_service.autolink_in_write_with_conn(conn, [("material", material_id)])
         conn.commit()
 
         # embedding生成（失敗してもmaterial作成には影響しない）
@@ -242,6 +247,9 @@ def add_material(
 
         return {"material_id": material_id, "related_records": related_records}
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {
@@ -262,25 +270,29 @@ def add_material(
         conn.close()
 
 
-def get_materials_by_relation_with_conn(conn, activity_id: int) -> list[dict]:
+def get_materials_by_relation_with_conn(conn, activity_id: int, limit: int | None = None) -> list[dict]:
     """
     アクティビティにリレーションで紐づく資材一覧をカタログ形式で取得する（conn共有版）
 
     Args:
         conn: SQLiteコネクション
         activity_id: アクティビティのID
+        limit: 返す件数の上限（新しい順に数える）。Noneなら全件
 
     Returns:
-        資材カタログのリスト [{"id": int, "title": str, "snippet": str, "tags": list[str], "created_at": str}, ...]
+        資材カタログのリスト（新しい順）
+        [{"id": int, "title": str, "snippet": str, "tags": list[str], "created_at": str}, ...]
     """
+    # 本文は先頭のsnippet分だけ読む（資材の本文は長いことがあり、全件の全文を読まない）
     rows = conn.execute(
-        """SELECT m.id, m.title, m.content, m.source, m.created_at
+        """SELECT m.id, m.title, substr(m.content, 1, ?) AS head, m.source, m.created_at
            FROM materials m
            JOIN relations r ON r.source_type = 'activity' AND r.source_id = ?
                            AND r.target_type = 'material' AND r.target_id = m.id
            WHERE m.retracted_at IS NULL
-           ORDER BY m.created_at ASC""",
-        (activity_id,),
+           ORDER BY m.created_at DESC, m.id DESC
+           LIMIT ?""",
+        (SNIPPET_MAX_LEN, activity_id, -1 if limit is None else limit),
     ).fetchall()
     material_ids = [row["id"] for row in rows]
     tags_map = get_entity_tags_batch(conn, "material_tags", "material_id", material_ids) if material_ids else {}
@@ -289,7 +301,7 @@ def get_materials_by_relation_with_conn(conn, activity_id: int) -> list[dict]:
         item = {
             "id": row["id"],
             "title": row["title"],
-            "snippet": (row["content"] or "")[:SNIPPET_MAX_LEN],
+            "snippet": row["head"] or "",
             "source": row["source"],
             "tags": tags_map.get(row["id"], []),
             "created_at": row["created_at"],
@@ -386,8 +398,7 @@ def update_material(
             "SELECT * FROM materials WHERE id = ?", (material_id,)
         ).fetchone()
         if not row or row["retracted_at"] is not None:
-            # retract済みmaterialへのUPDATEは、search_index/search_index_ftsを
-            # 物理削除済みの行にUPDATEトリガーを発火させFTS5孤立行を生む原因になるため拒否する
+            # retract済みmaterialは更新させない
             # (get_material/export_material_to_fileと同じNOT_FOUND扱いに揃える)。
             return {
                 "error": {

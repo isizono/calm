@@ -22,7 +22,7 @@
           {
             "type": "command",
             "command": "uv",
-            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/recorder_autostart_hook.py"]
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/recorder_session_hook.py"]
           }
         ]
       }
@@ -35,6 +35,54 @@
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/stop_hook.py"]
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/absent_ask_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/idle_sweep_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/ask_waiter_hook.py"],
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/absent_ask_session_end_hook.py"]
           }
         ]
       }
@@ -57,6 +105,16 @@
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/feedback_hook.py"]
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/skill_card_hook.py"]
           }
         ]
       }
@@ -93,7 +151,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*calm__.*|mcp__.*cc-memory__.*",
+        "matcher": "mcp__.*([Cc][Aa][Ll][Mm]|[Cc][Cc]-[Mm][Ee][Mm][Oo][Rr][Yy])__.*",
         "hooks": [
           {
             "type": "command",
@@ -117,12 +175,22 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": "mcp__.*([Cc][Aa][Ll][Mm]|[Cc][Cc]-[Mm][Ee][Mm][Oo][Rr][Yy])__.*",
         "hooks": [
           {
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/sanitize_tool_result_hook.py"]
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*calm__(resolve_ask|add_decisions|add_logs)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/ask_self_action_hook.py"]
           }
         ]
       },

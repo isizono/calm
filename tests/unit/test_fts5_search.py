@@ -4,6 +4,7 @@ import pytest
 import src.services.embedding_service as emb
 from src.services import search_service
 from src.services.activity_service import add_activity
+from src.services.decision_service import add_decisions
 from src.services.material_service import add_material
 from src.services.topic_service import add_topic
 from tests.helpers import add_decision
@@ -320,8 +321,8 @@ def test_get_by_ids_single_material_includes_content_and_source(temp_db):
     assert item["data"]["source"] == "単体テスト"
     assert "domain:test" in item["data"]["tags"]
     assert "created_at" in item["data"]
-    # hint も同梱（get_material と整合）
-    assert "hint" in item["data"]
+    # 書き方の案内は読み出しに付けない（get_material と整合）
+    assert "hint" not in item["data"]
 
 
 def test_get_by_ids_single_not_found(temp_db):
@@ -428,13 +429,16 @@ def test_search_snippet_topic(temp_db):
 def test_search_snippet_decision(temp_db):
     """search結果のdecisionにsnippetが含まれること（ソース: decision）"""
     topic = add_topic(title="トピック", description="テスト", tags=DEFAULT_TAGS)
-    add_decision(topic_id=topic["topic_id"], decision="スニペット決定事項テスト用の内容", reason="テスト理由")
+    created = add_decisions([{
+        "topic_id": topic["topic_id"], "title": "スニペット決定事項テストの題",
+        "decision": "本文はスニペット決定事項テスト用の内容", "reason": "テスト理由",
+    }])
+    assert created["errors"] == []
     result = search_service.search(keyword="スニペット決定事項テスト")
     assert "error" not in result
     assert len(result["results"]) >= 1
     item = next(r for r in result["results"] if r["type"] == "decision")
-    assert "snippet" in item
-    assert item["snippet"] == "スニペット決定事項テスト用の内容"
+    assert item["snippet"] == "本文はスニペット決定事項テスト用の内容"
 
 
 def test_search_snippet_activity(temp_db):
@@ -911,16 +915,15 @@ def test_search_material_by_content(temp_db):
 # ========================================
 
 
-def test_search_snippet_material_title_priority(temp_db):
-    """materialのsnippetはtitle優先表示（"title: content..." 形式）"""
+def test_search_snippet_material_is_content_without_title(temp_db):
+    """materialのsnippetはcontentの先頭で、titleは前置しない（titleは結果のtitleキーで返る）"""
     add_material(title="設計書", content="ここに設計の内容が入ります", tags=DEFAULT_TAGS, source="テスト用データ")
     result = search_service.search(keyword="設計書", entity_type="material")
     assert "error" not in result
     assert len(result["results"]) >= 1
     item = next(r for r in result["results"] if r["type"] == "material")
-    assert "snippet" in item
-    assert item["snippet"].startswith("設計書: ")
-    assert "ここに設計の内容が入ります" in item["snippet"]
+    assert item["title"] == "設計書"
+    assert item["snippet"] == "ここに設計の内容が入ります"
 
 
 def test_search_snippet_material_max_length(temp_db):
@@ -990,6 +993,26 @@ def test_get_by_ids_single_material(temp_db):
     assert "domain:test" in item["data"]["tags"]
     # activity_idが含まれないこと
     assert "activity_id" not in item["data"]
+
+
+def test_get_by_ids_retracted_material_has_retracted_at(temp_db):
+    """get_by_ids: 取り下げた material には decision / log と同じく retracted_at が付き、有効なものには付かない"""
+    from src.services.retract_service import retract
+
+    withdrawn = add_material(title="取り下げる素材", content="本文", tags=["domain:test"], source="テスト")
+    alive = add_material(title="残す素材", content="本文", tags=["domain:test"], source="テスト")
+    assert "error" not in retract("material", [withdrawn["material_id"]])
+
+    result = search_service.get_by_ids([
+        {"type": "material", "id": withdrawn["material_id"]},
+        {"type": "material", "id": alive["material_id"]},
+    ])
+
+    withdrawn_data = result["results"][0]["data"]
+    alive_data = result["results"][1]["data"]
+    assert withdrawn_data["title"] == "取り下げる素材"
+    assert isinstance(withdrawn_data["retracted_at"], str) and withdrawn_data["retracted_at"]
+    assert "retracted_at" not in alive_data
 
 
 # ========================================

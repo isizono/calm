@@ -31,7 +31,10 @@ def test_registry_has_no_duplicates_and_valid_kinds():
 
 
 def test_every_env_var_read_in_code_is_registered():
-    assert _code_env_names() - _NAMES == set()
+    # 廃止した設定は、起動時に知らせるためだけに名前を持つ（台帳には載せない）
+    from src.config import _REMOVED_SETTINGS
+
+    assert _code_env_names() - _NAMES - set(_REMOVED_SETTINGS) == set()
 
 
 def test_registered_names_are_read_somewhere_in_code():

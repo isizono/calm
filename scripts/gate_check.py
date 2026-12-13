@@ -46,7 +46,9 @@ DDL_PATTERNS: tuple[str, ...] = (
 
 DESTRUCTIVE_SQL_PATTERNS: tuple[str, ...] = (
     r"(?i)\bDELETE\s+FROM\b",
-    r"(?i)\bUPDATE\s+\w+\s+SET\b",  # update_material( 等の関数名にはマッチしない
+    # update_material( 等の関数名にはマッチしない。`UPDATE OR IGNORE` 等の衝突句、
+    # 引用符/角括弧付きの表名、スキーマ修飾(main.t)も拾う。
+    r"(?i)\bUPDATE\s+(?:OR\s+\w+\s+)?(?:[\"'`\[]?\w+[\"'`\]]?\s*\.\s*)?[\"'`\[]?\w+[\"'`\]]?\s+SET\b",
     r"(?i)\bTRUNCATE\b",
 )
 
@@ -288,9 +290,45 @@ def merge_numstat_into_changes(changes: list[FileChange], numstat_rows: list[Num
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+_C_QUOTE_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote_c_style(path: str) -> str:
+    """git の C 形式クォート(core.quotepath=true の `"b/docs/\\350..."`)を元のパスへ戻す。
+
+    クォートされていなければそのまま返す。8進エスケープはバイト列として集めて UTF-8 で復号する。
+    """
+    if len(path) < 2 or not (path.startswith('"') and path.endswith('"')):
+        return path
+    body = path[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\" or i + 1 >= len(body):
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        nxt = body[i + 1]
+        if len(body[i + 1 : i + 4]) == 3 and all(c in "01234567" for c in body[i + 1 : i + 4]):
+            out.append(int(body[i + 1 : i + 4], 8))
+            i += 4
+        elif nxt in _C_QUOTE_ESCAPES:
+            out.append(_C_QUOTE_ESCAPES[nxt])
+            i += 2
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
 def _strip_diff_prefix(path: str) -> str | None:
+    # 空白を含むパスには git が `--- a/a b.py\t` のように末尾タブを付ける(クォート時も同じ)
+    if path.endswith("\t"):
+        path = path[:-1]
     if path == "/dev/null":
         return None
+    path = _unquote_c_style(path)
     if path.startswith("a/") or path.startswith("b/"):
         return path[2:]
     return path
@@ -300,6 +338,8 @@ def parse_diff_lines(diff_text: str) -> list[DiffLine]:
     """`git diff --unified=0 --no-color` の出力から追加/削除行を抽出する。
 
     文脈行が無い(unified=0)ため、パーサは +/- 行だけを追えばよい。
+    ハンクヘッダ `@@ -a,b +c,d @@` の行数 b/d を数え切るまでは、`+++ ` / `--- ` で
+    始まる行もファイルヘッダではなくハンク内の追加/削除行として扱う。
     """
     lines = diff_text.split("\n")
     result: list[DiffLine] = []
@@ -309,8 +349,26 @@ def parse_diff_lines(diff_text: str) -> list[DiffLine]:
     old_lineno: int | None = None
     new_lineno: int | None = None
     in_hunk = False
+    old_remaining = 0
+    new_remaining = 0
 
     for line in lines:
+        if in_hunk and current_path is not None and (old_remaining > 0 or new_remaining > 0):
+            if line.startswith("+") and new_remaining > 0:
+                result.append(DiffLine(path=current_path, sign="+", new_lineno=new_lineno, old_lineno=None, text=line[1:]))
+                new_lineno = (new_lineno or 0) + 1
+                new_remaining -= 1
+                continue
+            if line.startswith("-") and old_remaining > 0:
+                result.append(DiffLine(path=current_path, sign="-", new_lineno=None, old_lineno=old_lineno, text=line[1:]))
+                old_lineno = (old_lineno or 0) + 1
+                old_remaining -= 1
+                continue
+            if line.startswith("\\"):
+                continue  # "\ No newline at end of file"
+            # 行数と合わない行が来たら数え上げをやめ、以降は従来どおりヘッダ判定に任せる
+            old_remaining = 0
+            new_remaining = 0
         if line.startswith("diff --git "):
             old_path = None
             new_path = None
@@ -331,6 +389,8 @@ def parse_diff_lines(diff_text: str) -> list[DiffLine]:
                 raise ValueError(f"unparseable hunk header: {line!r}")
             old_lineno = int(m.group(1))
             new_lineno = int(m.group(3))
+            old_remaining = int(m.group(2)) if m.group(2) is not None else 1
+            new_remaining = int(m.group(4)) if m.group(4) is not None else 1
             in_hunk = True
             continue
         if not in_hunk or current_path is None:

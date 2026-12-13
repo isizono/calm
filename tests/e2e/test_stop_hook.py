@@ -295,7 +295,7 @@ class TestActivityCheckinBlock:
     """activity check-in チェック"""
 
     def test_no_checkin_after_defer_turns_blocks(self, env_setup):
-        """猶予期間後（turn==3）でcheck-in未呼出 → block"""
+        """猶予期間後（turn>=3）でcheck-in未呼出 → block"""
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -315,6 +315,41 @@ class TestActivityCheckinBlock:
         )
         assert result["decision"] == "block"
         assert "check-in" in result["reason"]
+
+    def test_turn_jumping_past_defer_turn_still_blocks(self, env_setup):
+        """1回のStopの間にturnが3を飛び越えても（resumeでの読み直し等）、未発火ならblockする"""
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        entries = []
+        for i in range(5):
+            entries.append(_make_user_entry(f"msg{i}"))
+            entries.append(_make_assistant_entry(text=f"response {i}"))
+        _write_transcript(entries, transcript)
+
+        result = _run_stop_hook(
+            str(transcript), "test-session", env_setup["env_override"],
+        )
+        assert result["decision"] == "block"
+        assert "check-in" in result["reason"]
+
+    def test_checkin_block_fires_only_once_per_session(self, env_setup):
+        """一度発火したら、check-inが無いまま後のturnが進んでも再びblockしない"""
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        entries = []
+        for i in range(3):
+            entries.append(_make_user_entry(f"msg{i}"))
+            entries.append(_make_assistant_entry(text=f"response {i}"))
+        _write_transcript(entries, transcript)
+        first = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert first["decision"] == "block"
+        # block上限による強制approveを経て、block_countはリセットされる
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert not (state_dir / "block_count_test-session").exists()
+
+        entries += [_make_user_entry("msg3"), _make_assistant_entry(text="response 3")]
+        _write_transcript(entries, transcript)
+        later = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert later == {}
 
     def test_two_turn_session_never_blocks(self, env_setup):
         """2件のユーザー発言で終わるセッション（軽量セッション）はcheck-in未呼出でもblockされない"""
@@ -398,6 +433,62 @@ class TestActivityCheckinBlock:
         assert result == {}
 
 
+class TestFailedCheckInIsNotCounted:
+    """check_inがエラーで終わったら、Stopはcheck-in済みと数えず生存印も打たない。"""
+
+    def test_failed_check_in_blocks_and_does_not_record_activity(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry(
+                    "tu_0", json.dumps({"error": {"code": "DATABASE_ERROR", "message": "x"}})
+                ),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result.get("decision") == "block"
+        assert not (state_dir / "checked_in_activity_test-session").exists()
+
+    def test_falsification_successful_check_in_is_recorded(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                CONTEXT_RETRIEVAL_ENTRY,
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__check_in"],
+                    tool_inputs=[{"activity_id": 42}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"anchor": {"activity": {"id_raw": 42}}})),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("more"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert result == {}
+        assert (state_dir / "checked_in_activity_test-session").read_text().strip() == "42"
+
+
 class TestCheckedInAt:
     """check_inした時刻（transcript行のtimestamp）をDBのCURRENT_TIMESTAMPと同じUTC書式で保存する。"""
 
@@ -448,20 +539,13 @@ class TestCheckedInAt:
         assert state_file.read_text().strip() == saved
 
 
-def _mark_delegate(env_setup, activity_id: int = 42) -> None:
-    """bg_dispatch.pyが立てる委譲先の目印を置く。"""
-    d = Path(env_setup["state_dir"]) / "delegate"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / str(activity_id)).write_text("1")
-
-
 class TestRecordingObligationBlock:
-    """完了の合図(update_goalのsatisfiedかSendMessage)があるのに、check_in以降に
-    add_logsが無いとき、1セッション1回だけblockする(記録義務block)。
+    """終わり際のチェックインの(b): 完了の合図(update_goalのsatisfiedかSendMessage)が
+    あるのに、check_in以降にadd_logsが無いとき、1セッション1回だけblockする。
+    委任先かどうか・記録役が付いているかどうかで分けない。
     """
 
     def test_send_message_without_logs_since_checkin_blocks(self, env_setup):
-        _mark_delegate(env_setup)
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -484,7 +568,6 @@ class TestRecordingObligationBlock:
         assert "add_logs" in result["reason"]
 
     def test_update_goal_satisfied_without_logs_since_checkin_blocks(self, env_setup):
-        _mark_delegate(env_setup)
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -505,9 +588,9 @@ class TestRecordingObligationBlock:
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
         assert result["decision"] == "block"
 
-    def test_non_delegate_session_gets_notice_not_block(self, env_setup):
-        """目印の無い窓口セッションは、同じ条件でもblockせず次のプロンプトで
-        注意表示(nudgeイベント)が出る"""
+    def test_dialog_session_is_blocked_like_any_other(self, env_setup):
+        """bgの依頼文で立てたセッションでなくても(人と話している窓口でも)、
+        同じ条件なら同じようにblockする。注意の注入には逃がさない。"""
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -523,13 +606,14 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-        nudges = [e for e in _read_events(env_setup["state_dir"], "test-session") if e["e"] == "nudge" and e["type"] == "record_before_finish"]
-        assert [e["turn"] for e in nudges] == [2]
+        assert result["decision"] == "block"
+        assert "add_logs" in result["reason"]
 
-    def test_marker_for_other_activity_does_not_block(self, env_setup):
-        """目印は別activityのものなら、check-in中のactivityには効かない"""
-        _mark_delegate(env_setup, activity_id=7)
+    def test_fires_even_after_checkin_block_was_used(self, env_setup):
+        """入口のcheck-in強制blockを一度使ったセッションでも、終わり際の記録の
+        抜けは別に1回止める(2つの理由はそれぞれ1回ずつ)。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "checkin_block_fired_test-session").write_text("1")
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
             [
@@ -545,7 +629,8 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
+        assert result["decision"] == "block"
+        assert "add_logs" in result["reason"]
 
     def test_completion_signal_with_logs_since_checkin_approves(self, env_setup):
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
@@ -591,7 +676,6 @@ class TestRecordingObligationBlock:
         """記録義務blockは1セッションにつき1回だけ。block_count(2回連続block
         しないための短期カウンタ)がリセットされた後の次のターンでも、既に
         発火済みなら再度blockしない(専用の永続フラグで担保している)。"""
-        _mark_delegate(env_setup)
         state_dir = Path(env_setup["state_dir"])
         transcript = env_setup["tmp_path"] / "transcript.jsonl"
         _write_transcript(
@@ -622,9 +706,8 @@ class TestRecordingObligationBlock:
         second = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
         assert second == {}
 
-    def test_recorder_attached_session_not_blocked(self, env_setup, monkeypatch):
-        """記録役の目印ファイルがあるセッションは、記録の責務が記録役に移っている
-        ため、完了の合図とadd_logs不在が揃っても記録義務blockの対象外になる"""
+    def test_recorder_attached_session_is_still_blocked(self, env_setup, monkeypatch):
+        """記録役が付いていても、記録は本人が書くのが本筋なので同じようにblockする"""
         state_dir = env_setup["state_dir"]
         monkeypatch.setattr(HookState, "BASE_DIR", Path(state_dir))
         write_marker("test-session", os.getpid())
@@ -644,7 +727,7 @@ class TestRecordingObligationBlock:
         )
 
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
+        assert result["decision"] == "block"
 
     def test_recheckin_after_add_logs_does_not_reset_window(self, env_setup):
         """add_logsの後にgoal.nextを読み直すため同じactivityへcheck_inし直しても、
@@ -850,13 +933,11 @@ class TestNudge:
         assert len(follow_up_nudges) == 0
 
 
-class TestRecorderMarkerSuppressesNudges:
-    """記録役の目印ファイルがあるセッションではrecord_missing nudgeを抑制する。
+class TestRecorderDoesNotSuppressNudges:
+    """記録役が付いていても、本人への記録の催促は止めない(実配線の確認)。
 
-    follow_up_after_decision/logs_sparseの抑制も同一ガード（hooks/stop_hook.py::
-    _handle_nudges冒頭のearly return）で行われるため、種類ごとの生成ロジックは
-    tests/unit/test_stop_hook_recorder_gate.pyで直接検証済み。ここではHOOK_STATE_DIR
-    経由の実配線（目印ファイルの実配置・実psコマンドでの生死判定）を確認する。
+    記録は話している本人がその場で書くのが本筋で、記録役は長い作業の
+    引き継ぎの補助に限るため。
     """
 
     def _write_marker(
@@ -891,8 +972,8 @@ class TestRecorderMarkerSuppressesNudges:
         )
         return transcript
 
-    def test_record_nudge_suppressed_when_recorder_pid_alive(self, env_setup, monkeypatch):
-        """目印ファイルのpidが生存(このテストプロセス自身)+起動時刻一致 → nudgeが出ない"""
+    def test_record_nudge_generated_while_recorder_is_alive(self, env_setup, monkeypatch):
+        """目印ファイルのpidが生存(このテストプロセス自身) → それでもnudgeが出る"""
         state_dir = env_setup["state_dir"]
         self._write_marker(state_dir, "test-session", pid=os.getpid(), monkeypatch=monkeypatch)
         transcript = self._seed_no_recording_for_4_turns(env_setup)
@@ -902,35 +983,7 @@ class TestRecorderMarkerSuppressesNudges:
 
         events = _read_events(state_dir, "test-session")
         record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert record_nudges == []
-
-    def test_record_nudge_generated_when_marker_pid_dead(self, env_setup, monkeypatch):
-        """目印ファイルはあるがpidが死んでいる → 通常どおりnudgeが出る(フェイルセーフ)"""
-        state_dir = env_setup["state_dir"]
-        self._write_marker(state_dir, "test-session", pid=999999999, monkeypatch=monkeypatch)
-        transcript = self._seed_no_recording_for_4_turns(env_setup)
-
-        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-
-        events = _read_events(state_dir, "test-session")
-        record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert len(record_nudges) >= 1
-
-    def test_record_nudge_generated_when_marker_json_is_broken(self, env_setup):
-        """目印ファイルが壊れたJSON → 通常どおりnudgeが出る(フェイルセーフ)"""
-        state_dir = env_setup["state_dir"]
-        marker_dir = Path(state_dir) / "recorder"
-        marker_dir.mkdir(parents=True, exist_ok=True)
-        (marker_dir / "test-session.json").write_text("{not valid json")
-        transcript = self._seed_no_recording_for_4_turns(env_setup)
-
-        result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
-        assert result == {}
-
-        events = _read_events(state_dir, "test-session")
-        record_nudges = [e for e in events if e.get("e") == "nudge" and e.get("type") == "record_missing"]
-        assert len(record_nudges) >= 1
+        assert [e["turn"] for e in record_nudges] == [4]
 
     def test_checkin_block_unaffected_by_recorder_marker(self, env_setup, monkeypatch):
         """記録役の目印ファイルがあってもcheck-in強制block(a)は普段どおり発火する"""
@@ -1062,6 +1115,27 @@ class TestAskRegistrationTracking:
         assert tracked_file.exists()
         assert tracked_file.read_text().strip() == "42"
 
+    def test_already_delivered_ask_is_not_tracked_again(self, env_setup):
+        """回答を知らせ終えたask（resume等でtranscriptを読み直したとき）は追跡に戻さない。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "delivered_ask_ids_test-session").write_text("42\n")
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__add_ask"],
+                    tool_inputs=[{"question": "q?", "blocks": [1], "tags": ["domain:test"]}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"id": 42, "deduped": False})),
+            ],
+            transcript,
+        )
+
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert not (state_dir / "tracked_ask_ids_test-session").exists()
+
     def test_unsubscribe_ask_removes_from_tracked_ask_ids(self, env_setup):
         state_dir = Path(env_setup["state_dir"])
         tracked_file = state_dir / "tracked_ask_ids_test-session"
@@ -1074,6 +1148,28 @@ class TestAskRegistrationTracking:
                 _make_assistant_entry(
                     tool_calls=["mcp__plugin_calm_calm__unsubscribe_ask"],
                     tool_inputs=[{"ask_id": 42}],
+                ),
+                _make_tool_result_entry("tu_0", json.dumps({"id": 42, "notify_wanted": False})),
+            ],
+            transcript,
+        )
+
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+
+        assert tracked_file.read_text().strip() == "7"
+
+    def test_resolve_ask_unsubscribe_removes_from_tracked_ask_ids(self, env_setup):
+        state_dir = Path(env_setup["state_dir"])
+        tracked_file = state_dir / "tracked_ask_ids_test-session"
+        tracked_file.write_text("42\n7\n")
+
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(
+                    tool_calls=["mcp__plugin_calm_calm__resolve_ask"],
+                    tool_inputs=[{"ask_id": 42, "action": "unsubscribe"}],
                 ),
                 _make_tool_result_entry("tu_0", json.dumps({"id": 42, "notify_wanted": False})),
             ],

@@ -1,12 +1,20 @@
 """決定事項管理サービス"""
+import logging
 import sqlite3
-from typing import cast
+from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import subject_service, wait_evidence_service
 from src.services.budget_service import count_entities_for_topics
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
+)
+from src.services.condition_resolution import (
+    notify_answered_asks,
+    parse_resolves,
+    resolve_conditions_with_conn,
 )
 from src.services.direction_service import (
     DIRECTION_NAME,
@@ -24,10 +32,15 @@ from src.services.precedent_pure import (
     summarize_precedent,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn
+from src.services.relation_service import (
+    _add_relation_with_conn,
+    supersede_decisions_with_conn,
+)
 from src.services.supersede_service import (
+    OPEN_QUESTION_PREFIX,
     compute_destabilization_info_batch,
     compute_supersede_info_batch,
+    is_open_question_decision,
 )
 from src.services.tag_service import (
     _append_tag_notes_with_conn,
@@ -52,6 +65,8 @@ _ADJACENT_CHECK_WARNING = (
     "(axes to consider: 実行時, 関連既決との整合)"
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _apply_adjacent_check_warning(item: dict, tags: list[str]) -> None:
     """tagsにintent:designが含まれ「隣接確認:」節が無ければ、item['precedent']['warnings']と
@@ -72,6 +87,17 @@ def _apply_adjacent_check_warning(item: dict, tags: list[str]) -> None:
     item.setdefault("precedent_warnings", []).append(_ADJACENT_CHECK_WARNING)
 
 
+def _parse_supersedes(value: object) -> list[int]:
+    """items[].supersedes を検証し、重複を除いた decision id の列を返す。不正なら ValueError。"""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in value
+    ):
+        raise ValueError("supersedes must be a list of decision ids (integers)")
+    return list(dict.fromkeys(value))
+
+
 def add_decisions(items: list[dict], caller_session_id: str | None = None) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -90,6 +116,29 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               人間の抽象方向性判断であることを明示するタグ（付けた場合はtitle必須）。intent:design を
               含む場合はreasonに「隣接確認:」節（実行時／関連既決との整合の2軸）の記入を推奨する
               （無くてもエラーにはならないsoft validation、warningがcreated要素に付く）
+            題か本文が「[議論中]」で始まるitemはエラー（未決はgoalの人の条件に置く）
+            - supersedes (list[int], optional): この決定が置き換える古いdecisionのid。同じitemの中で
+              置き換えの辺を張る（add_relation(relation_type="supersedes")と同じく pin も移る）。
+              無いidを含むとitemエラー（decisionも作られない）。created要素に supersedes と、
+              pinが移ったときは pins_transferred が付く
+            - resolves (list[int], optional): このdecisionが答えになるgoal条件のid。同じitemの中で
+              state='satisfied'・bound=(decision, 新id)・checked_at=now にする。束縛先がaskなら
+              そのaskを振り分け済み（promoted、promoted_decision_idにこのdecision）まで進める。条件が無い・openでない・activity/decision/log/materialに
+              束縛済みのときはitemエラー（decisionも作られない）
+            - ask (dict, optional): この決定で答えた判断。{decided_by (必須、"human"|"claude"),
+              question, context, choices, recommended, chosen}。choicesがあればrecommended・chosenは
+              そのどれか。resolvesがaskに結んだ条件を閉じるときは、そのaskにdecided_by・chosenを書き、
+              recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
+              無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
+              振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
+              created要素に judged_asks [{ask_id, created}] が付く
+            - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
+              結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
+              （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
+              人どうしの話し合いなどaskの外で決まったことを記録するとき、答えを待っていたaskを
+              開いたまま残さないため。askが無い・openでも振り分け待ちでもない・メタaskのときは
+              itemエラー。askを渡せばそのaskにdecided_by・chosenを書く（resolvesと同じ）。
+              created要素に answered_asks [ask_id] が付く
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -112,6 +161,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         propagation_failed（[{index, decision_id, type, tag?, message}, ...]）が付く
         （decision作成自体は成功として扱われる。各itemのcreated要素にも同じ内容が
         propagationキーで個別に付くが、失敗の見落としを防ぐため集約もトップレベルに出す）。
+        書いた決定が答えになっていそうな回答待ちのaskがあれば、応答トップレベルに
+        open_asks_this_may_answer（[{decision_id, asks: [{id_raw, question, matched}]}]）と
+        読み方の open_asks_this_may_answer_hint が付く（別のセッションで答えが出たaskを
+        開いたまま残さないため。閉じるかどうかは呼んだ側が問いを読んで決める）。
     """
     # バリデーション: 1 <= len(items) <= 10
     if not items:
@@ -129,8 +182,13 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
             }
         }
 
-    created = []
+    # ask_service は decision_service を import しているため遅延 import にする
+    from src.services import ask_service
+
+    created: list[dict[str, Any]] = []
     errors = []
+    notify_asks: list[int] = []
+    inline_ask_ids: list[int] = []
     habit_propagated = False
     propagation_failures = []
 
@@ -149,11 +207,24 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # 意味論が分かれるため、""をNULLに寄せて全箇所の挙動を一致させる。
                 title = (item.get("title") or "").strip() or None
                 tags = item.get("tags")
+                resolves = parse_resolves(item.get("resolves"))
+                supersedes = _parse_supersedes(item.get("supersedes"))
+                judgment = ask_service.parse_decision_judgment(item.get("ask"))
+                answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
                 if title_err:
                     raise ValueError(title_err["error"]["message"])
+
+                # 未決の論点を decision として残す旧運用は受け付けない（判例として配られてしまう）
+                if is_open_question_decision(title, decision):
+                    raise ValueError(
+                        f"decisions starting with '{OPEN_QUESTION_PREFIX}' are not accepted: "
+                        "an undecided point is not a decision. Put it on the activity's goal "
+                        "as a condition with actor='human' (set_goal / update_goal), and record "
+                        "the decision once it is agreed"
+                    )
 
                 # タグのバリデーション（tagsが指定された場合のみ）
                 parsed_tags: list[tuple[str, str]] | None = None
@@ -203,6 +274,12 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     tag_ids = ensure_tag_ids(conn, parsed_tags)
                     link_tags(conn, "decision_tags", "decision_id", decision_id, tag_ids)
 
+                # この決定が置き換える古い decision への辺を同じ SAVEPOINT の中で張る
+                # （無い id を指すと item ごと巻き戻る）
+                pins_transferred = 0
+                if supersedes:
+                    _, pins_transferred = supersede_decisions_with_conn(conn, decision_id, supersedes)
+
                 # 生 ID リテラルを {{cite:...}} に変換し、書き換わった本文を DB に書き戻す
                 converted = apply_and_writeback_conversions(
                     conn,
@@ -219,6 +296,44 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # 本文中の {{cite:X#NNN}} を citations テーブルに保存
                 upsert_citations_for_owner_with_conn(
                     conn, "decision", decision_id, decision=decision, reason=reason
+                )
+
+                # answers_asksで閉じるaskは、resolvesが条件を閉じて状態を進める前に確かめる
+                # （閉じられないaskを含むならitemごと巻き戻す。同じ呼び出しの先のitemで
+                # もう閉じたaskは二度閉じない）
+                answers_asks = [
+                    ask_id for ask_id in answers_asks
+                    if ask_service.check_settleable_by_decision_with_conn(
+                        conn, ask_id, frozenset(c["decision_id"] for c in created)
+                    )
+                ]
+
+                # resolvesが閉じる条件のうちaskに結ばれたもの。条件の束縛は次で記録へ張り替わるので先に読む
+                bound_ask_ids = (
+                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment else []
+                )
+
+                # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
+                item_notify: list[int] = []
+                resolved = resolve_conditions_with_conn(
+                    conn, resolves, "decision", decision_id, item_notify, session_id=caller_session_id
+                )
+
+                # この決定が答えになったaskを、条件に結ばれていなくてもこの決定に振り分けて閉じる
+                # （人どうしの話し合いなど、askの外で決まったことを記録するとき）
+                answered_asks = ask_service.settle_asks_by_decision_with_conn(
+                    conn, answers_asks, decision_id, item_notify, session_id=caller_session_id
+                )
+
+                # この決定で答えた判断（誰が選んだか・推奨・選ばれた答え）をaskの行に残す。
+                # 結んだaskが無ければ、その場で決めた判断としてaskを1件作る
+                judged_asks = (
+                    ask_service.record_decision_judgment_with_conn(
+                        conn, judgment, decision_id,
+                        list(dict.fromkeys(bound_ask_ids + answered_asks)),
+                        session_id=caller_session_id,
+                    )
+                    if judgment else []
                 )
 
                 # propagate_to 処理
@@ -257,6 +372,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                         propagation_failures.append(failure_entry)
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                notify_asks.extend(item_notify)
+                inline_ask_ids.extend(a["ask_id"] for a in judged_asks if a["created"])
                 created_item = {
                     "decision_id": decision_id,
                     "topic_id": topic_id,
@@ -277,8 +394,18 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if supersedes:
+                    created_item["supersedes"] = supersedes
+                    if pins_transferred:
+                        created_item["pins_transferred"] = pins_transferred
                 if propagation_result:
                     created_item["propagation"] = propagation_result
+                if resolved:
+                    created_item["resolved_conditions"] = resolved
+                if judged_asks:
+                    created_item["judged_asks"] = judged_asks
+                if answered_asks:
+                    created_item["answered_asks"] = answered_asks
                 created.append(created_item)
 
             except Exception as e:
@@ -290,7 +417,14 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     "error": {"code": error_code, "message": str(e)},
                 })
 
+        subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
+        notify_answered_asks(notify_asks)
+        # その場で決めた判断のaskに問いのembeddingを足す（失敗してもdecisionの記録は成功のまま）
+        try:
+            ask_service.add_judgment_embeddings(conn, inline_ask_ids)
+        except Exception:
+            conn.rollback()
 
         # created分の有効タグを一括取得
         if created:
@@ -350,8 +484,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     )
                     c["direction_note"] = (
                         f"{scope_label}有効な方向性decisionが{len(existing)}件あります。"
-                        "この決定が置き換えるものにはadd_relation(relation_type='supersedes')"
-                        "を張ってください。併存する場合は、併存理由をreasonに明記してください。"
+                        "この決定が置き換えるものは、add_decisionsのsupersedesに指定するか"
+                        "（作成済みならadd_relation(relation_type='supersedes')）で置き換えの印を"
+                        "張ってください。併存する場合は、併存理由をreasonに明記してください。"
                     )
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
@@ -376,7 +511,20 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         else:
             related_decisions = []
 
-        response = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+
+        # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
+        # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
+        if created:
+            try:
+                settles = _open_asks_this_may_answer(conn, [c["decision_id"] for c in created])
+            except Exception:  # noqa: BLE001 添え物。照合に失敗しても応答は返す
+                # 失敗が続いても気づけるよう、握りつぶさずに残す
+                logger.warning("open_asks_this_may_answer failed", exc_info=True)
+                settles = []
+            if settles:
+                response["open_asks_this_may_answer"] = settles
+                response["open_asks_this_may_answer_hint"] = wait_evidence_service.SETTLES_HINT
 
         if propagation_failures:
             response["propagation_failed"] = propagation_failures
@@ -420,7 +568,7 @@ def _build_decision_item(
     付与する（未resolveな destabilizes エッジが1本も無い decision にはキー自体を付けない）。
     省略時（precedent_cluster_service 等、destabilization 非対応の呼出元）は付与しない。
     """
-    display_title = dec.get("title") or (dec["decision"] or "")[:50]
+    display_title = dec.get("title") or truncate_keeping_cites(dec["decision"] or "", 50)
     supersede_info = supersede_map.get(
         dec["id"], {"is_superseded": False, "supersede_chain": [dec["id"]]}
     )
@@ -492,6 +640,10 @@ def get_decisions(
             start_id 指定時は start_id 以降にさらに残件があるかを表す
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
+
+    if limit < 1:
+        # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
+        return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
 
     conn = get_connection()
     try:
@@ -661,3 +813,13 @@ def get_decisions(
         }
     finally:
         conn.close()
+
+
+def _open_asks_this_may_answer(conn, decision_ids: list[int]) -> list[dict]:
+    """書いた決定ごとに、答えになっていそうな回答待ちのask。[{decision_id, asks}]。"""
+    found = wait_evidence_service.open_asks_answered_by(conn, [("decision", d) for d in decision_ids])
+    return [
+        {"decision_id": d, "asks": found[("decision", d)]}
+        for d in decision_ids
+        if ("decision", d) in found
+    ]

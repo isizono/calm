@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     upsert_citations_for_owner_with_conn,
@@ -14,7 +15,11 @@ from src.services.embedding_service import (
     insert_topic_embedding_with_conn,
 )
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.relation_service import _add_relation_with_conn, _validate_targets
+from src.services.relation_service import (
+    RelationEndpointNotFoundError,
+    _add_relation_with_conn,
+    _validate_targets,
+)
 from src.services.search_service import find_similar_topics
 from src.services.tag_service import (
     ensure_tag_ids,
@@ -98,7 +103,7 @@ def count_decisions_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) ->
 
 
 def count_materials_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) -> dict[int, int]:
-    """トピックごとに直接紐づくmaterials件数を取得する。
+    """トピックごとに直接紐づくmaterials件数を取得する（取り消し済みは数えない）。
 
     material→topic の親帰属は relations.relation_type='belongs_to' で表現される
     (正規化制約により source=material, target=topic で格納)。
@@ -114,13 +119,14 @@ def count_materials_per_topic(conn: sqlite3.Connection, topic_ids: list[int]) ->
     placeholders = ",".join("?" * len(topic_ids))
     rows = conn.execute(
         f"""
-        SELECT target_id AS topic_id, COUNT(*) AS cnt
-        FROM relations
-        WHERE source_type = 'material'
-          AND target_type = 'topic'
-          AND relation_type = 'belongs_to'
-          AND target_id IN ({placeholders})
-        GROUP BY target_id
+        SELECT r.target_id AS topic_id, COUNT(*) AS cnt
+        FROM relations r
+        JOIN materials m ON m.id = r.source_id AND m.retracted_at IS NULL
+        WHERE r.source_type = 'material'
+          AND r.target_type = 'topic'
+          AND r.relation_type = 'belongs_to'
+          AND r.target_id IN ({placeholders})
+        GROUP BY r.target_id
         """,
         tuple(topic_ids),
     ).fetchall()
@@ -234,6 +240,9 @@ def add_topic(
             result["similar_topics"] = similar
         return result
 
+    except RelationEndpointNotFoundError as e:
+        conn.rollback()
+        return {"error": {"code": "NOT_FOUND", "message": f"related target not found: {e}"}}
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {
@@ -322,6 +331,9 @@ def get_topics(
                 tag_ids = resolve_tag_ids(conn, parsed_tags)
                 if not tag_ids or len(tag_ids) < len(parsed_tags):
                     return {"topics": [], "total_count": 0}
+                # 別名と正規名を両方渡すと同じ正規IDが2回返る。重複を残すと
+                # HAVING COUNT(DISTINCT tag_id) が件数に届かず0件になる
+                tag_ids = list(dict.fromkeys(tag_ids))
                 placeholders = ",".join("?" * len(tag_ids))
 
                 topic_ids_rows = conn.execute(
@@ -390,7 +402,7 @@ def get_topics(
                 item = {
                     "id": topic["id"],
                     "title": topic["title"],
-                    "description": full_description[:TOPIC_DESC_MAX_LEN],
+                    "description": truncate_keeping_cites(full_description, TOPIC_DESC_MAX_LEN),
                     "tags": tags_map.get(topic["id"], []),
                     "created_at": topic["created_at"],
                 }

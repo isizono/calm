@@ -27,8 +27,7 @@ def bump_updated_at_with_conn(conn: sqlite3.Connection, entity_type: str, entity
     """relation/pinのadd/remove・activity添付pin処理でsource/targetのupdated_atを進める。
 
     updated_atカラムを持つのはactivities/materialsのみ。retract済みmaterialは
-    丸ごとno-opする(retract済み行へのUPDATEはsearch_index/search_index_fts
-    トリガーを発火させFTS5孤立行を生むため)。
+    丸ごとno-opする(取り下げた記録の更新時刻を関係やpinの出入りで動かさない)。
     """
     if entity_type in _HAS_RETRACTED_AT_COLUMN:
         table = ENTITY_TABLE_MAP[entity_type]

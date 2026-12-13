@@ -32,7 +32,7 @@ completedアクティビティの行動を時系列で振り返り、ユーザ�
 
 対象アクティビティに関連するデータを収集する:
 
-- check-in結果の `related_topics` から `topic_id` を取得する。`related_topics` が空の場合は、アクティビティのタグで `search` するか、ユーザーに関連トピックを確認する
+- check-in結果の `context.topics` の各要素の `id_raw` を `topic_id` として使う。`context.topics` が無い（空の項目は応答から省かれる）場合は、アクティビティのタグで `search` するか、ユーザーに関連トピックを確認する
 - `get_logs(entity_type="topic", entity_id=topic_id)` でログを取得
 - `get_decisions(entity_type="topic", entity_id=topic_id)` で決定事項を取得
 - `get_map(entity_type="activity", entity_id=...)` で関連エンティティを探索し、追加の情報源がないか確認する
@@ -107,16 +107,11 @@ completedアクティビティの行動を時系列で振り返り、ユーザ�
 
 ## 6. 教訓の永続化
 
-最後に、改善したいことの中から**次に活かせる教訓**をどう永続化するか議論する。
+最後に、改善したいことの中から**次に活かせる教訓**を選んで永続化する。
 
-永続化の手段はケースバイケース。以下は選択肢の例:
-- **tag notes**: 特定のintentやdomainに遭遇したときに自動注入されるルール
-- **decision**: トピックに紐づく合意事項
-- **auto memory (feedback)**: Claude Codeのセッション横断で適用される行動ルール
-- **CLAUDE.md**: プロジェクト全体に適用されるルール
-- **新しいintentタグ**: 行動パターンが根本的に異なる場合
+ユーザーと話すのは、どれが次に活かせる教訓で、その中身がどうか（言い回し・適用の範囲）である。置き場（tag notes・decision・フィードバックエントリ・auto memory・habits・rules・CLAUDE.md・新しいintentタグ など）はエージェントが [remember](../remember/SKILL.md) skillの判定フローで決めて書き、どこに何を書いたかを報告する。置き場をユーザーに選ばせない。
 
-エージェントは選択肢を提示するが、**何をどこに落とすかはユーザーが決める**。
+人に聞くのは、教訓が自分の歯止めを緩める変更（blockのエントリを消す・弱める、確認・停止の手順を減らす・外す）になるときだけで、線引きと聞き方はrememberの「確認の規定」に従う。
 
 永続化が完了したら、ポストモーテムアクティビティの description に結論を追記し、ステータスを completed にする。
 

@@ -11,10 +11,14 @@ from src.main import check_in as tool_check_in
 from src.main import get_material as tool_get_material
 from src.services.activity_service import add_activity
 from src.services.checkin_queries import checkin_scope
-from src.services.checkin_tier_service import CHECKIN_BUDGET_CHARS
+from src.services.checkin_tier_service import (
+    CHECKIN_BUDGET_CHARS,
+    TIER_FORM_BUDGET_POLICY,
+)
 from src.services.material_service import add_material
 from src.services.pin_service import add_pin
 from src.services.relation_service import add_relation
+from src.services.response_budget import measure_chars
 from src.services.topic_service import add_topic
 from tests.helpers import add_log
 
@@ -118,12 +122,35 @@ class TestContextFlavorApplied:
 
 
 class TestBudgetAppliedToRealCheckIn:
-    def test_large_pin_gets_truncated_small_pin_survives_whole(self, temp_db, activity_id):
-        """43,000字のpinを合成データで再現する（本番DBの複製の代わり）。
-        小さいpin（インデックス相当）は丸ごと残り、大きい方は先頭を残して
-        切られ、続きへのポインタで元の本文を取り直せることを確認する。
-        """
+    def test_pin_within_hard_max_is_delivered_whole_outside_budget(self, temp_db, activity_id):
+        """pinは全体予算（10,000字）に数えず、実用上限の内側なら全文で出す。"""
         index_content = "idx " * 100  # 400字、インデックス相当の小さいpin
+        mid_content = "m" * 15_000
+        index_mat = add_material(
+            title="index", content=index_content, tags=DEFAULT_TAGS, source="t",
+            related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        mid_mat = add_material(
+            title="mid", content=mid_content, tags=DEFAULT_TAGS, source="t",
+            related=[{"type": "activity", "ids": [activity_id]}],
+        )["material_id"]
+        add_pin("activity", activity_id, "material", index_mat)
+        add_pin("activity", activity_id, "material", mid_mat)
+
+        result = tool_check_in(activity_id)
+
+        pinned_materials = {m["id_raw"]: m for m in result["anchor"]["pinned"]["materials"]}
+        assert pinned_materials[index_mat]["content"] == index_content
+        assert pinned_materials[mid_mat]["content"] == mid_content
+        assert "content_truncated" not in pinned_materials[mid_mat]
+
+    def test_large_pin_is_cut_only_down_to_hard_max(self, temp_db, activity_id):
+        """43,000字のpinを合成データで再現する（本番DBの複製の代わり）。
+        応答全体が実用上限（32,000字）を超えるときだけ、大きいpinの先頭を残して
+        切る。小さいpin（インデックス相当）は丸ごと残り、続きへのポインタで元の
+        本文を取り直せる。
+        """
+        index_content = "idx " * 100
         big_content = "x" * 43_000
         index_mat = add_material(
             title="index", content=index_content, tags=DEFAULT_TAGS, source="t",
@@ -139,11 +166,8 @@ class TestBudgetAppliedToRealCheckIn:
         result = tool_check_in(activity_id)
 
         assert "truncated" in result
-        # pinnedを枠(3,000字)まで縮めるだけで全体は十分予算内に収まる
-        # （before=切り詰め前は予算超過、after=切り詰め後は予算内に収まる）
-        assert result["truncated"]["before"] > result["truncated"]["budget"]
-        assert result["truncated"]["after"] <= result["truncated"]["budget"]
-        assert result["truncated"]["over_budget"] is False
+        pinned_cut = [c for c in result["truncated"]["cuts"] if c["section"] == "anchor.pinned"]
+        assert pinned_cut and pinned_cut[0]["hard_max"] is True
 
         pinned_materials = {m["id_raw"]: m for m in result["anchor"]["pinned"]["materials"]}
         index_item = pinned_materials[index_mat]
@@ -153,10 +177,11 @@ class TestBudgetAppliedToRealCheckIn:
         assert index_item["content"] == index_content
         assert "content_truncated" not in index_item
 
-        # 大きい方は先頭を残して切られ、ポインタが付く
+        # 大きい方は先頭を残して切られ、ポインタが付く。旧来の3,000字枠より
+        # ずっと多く残る（実用上限に収まる分だけ切る）
         assert big_item.get("content_truncated") is True
         assert big_item["content"] == big_content[: len(big_item["content"])]
-        assert len(big_item["content"]) < len(big_content)
+        assert 20_000 < len(big_item["content"]) < len(big_content)
         assert big_item["next"] == [{"tool": "get_material", "args": {"material_id": big_mat}}]
 
         # ポインタを実際に辿ると元の本文（43,000字）が取れる
@@ -185,9 +210,10 @@ class TestBudgetAppliedToRealCheckIn:
 
 class TestFlavorAppliedBeforeBudget:
     def test_budget_is_measured_on_flavor_expanded_size(self, temp_db, activity_id):
-        """生のままなら予算内だが、citation展開後は予算を超えるpinを作る。
+        """生のままなら予算内だが、citation展開後は予算を超える最新ログを作る。
         flavorを先に当ててから予算を測る順序なら、internalではtruncatedが付き
         before/afterも展開後の字数で数えられる。rawでは付かない。
+        （pinは全体予算に数えないので、予算に数える枠のcontext.latest_logで見る）
         """
         title = "long-target-title-for-expansion-xxxxxx"
         target = add_material(
@@ -200,12 +226,9 @@ class TestFlavorAppliedBeforeBudget:
         count = CHECKIN_BUDGET_CHARS // 30
         raw_content_len = len(cite) * count
         assert raw_content_len < CHECKIN_BUDGET_CHARS * 0.5
-        owner = add_material(
-            title="owner", content=cite * count,
-            tags=DEFAULT_TAGS, source="t",
-            related=[{"type": "activity", "ids": [activity_id]}],
-        )["material_id"]
-        add_pin("activity", activity_id, "material", owner)
+        topic_id = add_topic(title="T", description="d", tags=DEFAULT_TAGS)["topic_id"]
+        add_relation("activity", activity_id, [{"type": "topic", "ids": [topic_id]}])
+        add_log(topic_id, content=cite * count)
 
         raw = tool_check_in(activity_id, flavor="raw")
         assert "truncated" not in raw  # 前提: 展開前は予算内
@@ -258,6 +281,21 @@ class TestAddActivityFinalization:
         item = check_in_result["anchor"]["pinned"]["materials"][0]
         assert len(item["content"]) < len(big_content)
 
+    def test_whole_add_activity_response_stays_within_hard_max(self, temp_db):
+        """外側のキー（activity_id等）を含めた応答全体が、宛先候補の分を空けた
+        ハード上限に収まる。"""
+        mats = [
+            add_material(title=f"big{i}", content="x" * 40_000, tags=DEFAULT_TAGS, source="t")["material_id"]
+            for i in range(3)
+        ]
+        result = tool_add_activity(
+            title="New Activity Big Pins", description="d", tags=DEFAULT_TAGS,
+            pins=[{"type": "material", "ref": m} for m in mats],
+        )
+        limit = TIER_FORM_BUDGET_POLICY.hard_max_chars - TIER_FORM_BUDGET_POLICY.reserve_chars
+        assert "truncated" in result["check_in_result"]
+        assert measure_chars(result) <= limit
+
     def test_falsification_check_in_false_skips_finalization(self, temp_db):
         """check_in=Falseの経路はcheck_in_result自体を持たない
         （finalizeが余計な副作用を持ち込んでいないことの確認）。"""
@@ -265,3 +303,48 @@ class TestAddActivityFinalization:
             title="No Checkin Activity", description="d", tags=DEFAULT_TAGS, check_in=False,
         )
         assert "check_in_result" not in result
+
+
+class TestFinalizeFailureIsRolledBack:
+    """check_inツール・add_activity(check_in=True)の最終化（flavor・全体予算）で例外が
+    出たら、statusの遷移を戻してエラーを返す。"""
+
+    def _status(self, activity_id: int) -> str:
+        from src.db import get_connection
+
+        conn = get_connection()
+        try:
+            return conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()["status"]
+        finally:
+            conn.close()
+
+    def _boom(self, monkeypatch):
+        import src.main as main_module
+
+        def boom(result, flavor):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(main_module, "_apply_flavor_to_check_in_result", boom)
+
+    def test_check_in_tool(self, temp_db, activity_id, monkeypatch):
+        before = self._status(activity_id)
+        assert before != "in_progress"
+        self._boom(monkeypatch)
+
+        result = tool_check_in(activity_id)
+
+        assert result["error"]["code"] == "DATABASE_ERROR"
+        assert self._status(activity_id) == before
+
+    def test_add_activity_tool(self, temp_db, monkeypatch):
+        self._boom(monkeypatch)
+
+        result = tool_add_activity(title="Finalize Fails", description="d", tags=DEFAULT_TAGS)
+
+        assert result["check_in_result"]["error"]["code"] == "DATABASE_ERROR"
+        assert self._status(result["activity_id"]) != "in_progress"
+
+    def test_falsification_check_in_tool_succeeds_without_failure(self, temp_db, activity_id):
+        result = tool_check_in(activity_id)
+        assert "error" not in result
+        assert self._status(activity_id) == "in_progress"

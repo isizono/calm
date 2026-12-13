@@ -17,6 +17,8 @@ user-invocable: false
 
 いずれの場合も、`add_ask`を呼ぶ前に必ず本スキルの手順（テンプレートに沿った構成）を通す。
 
+組み立てる前に、問いの文を`find_answers`に渡し、記録で答えが分からないか確かめる。答えが分かれば起票しない。応答の`past_judgments`には、同じ語の問いに過去に出た判断（選ばれた答え・誰が選んだか・勧めた答えが覆されたか）が付く。同じ問い（`same_question`）に人が選んだ答えがあり、問いの背景（いまの状況・選択肢）もその時と変わっていなければ起票しない。Claudeが選んだ・誰が選んだか分からない判断や、語が重なっただけの別の問いの判断は、答えとして流用しない。起票するなら、`recommended`は過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。`add_ask`の応答の`answer_candidates`にも同じ照合の結果が付くので、起票した後に答えが見つかったら、答えの記録に`resolves`で条件を閉じるか（後述）、`resolve_ask(action="withdraw")`で取り下げる。取り下げると、`add_ask`が足した人の条件も同じ書き込みで`waived`になる。
+
 ## 対象
 
 - `add_ask`のquestion/context欄の構成
@@ -70,6 +72,17 @@ question本文は概要・選択肢・おすすめの3節を合わせて500字�
 - **おすすめ**: 推奨ラベルと理由を1行（50字程度）にまとめる
 - 上記の目安どおりなら3択でも400字前後に収まる。それでも超える場合は、①選択肢を2件に絞る、②良い点・悪い点のうち判断に効く方だけ残す、③決めてほしいことの文言をさらに削る、の順で切り詰める。削った詳しい比較や経緯はcontextの背景に書けば情報は失われない
 
+## 読み手は作業の流れを知らない人
+
+askを読むのは、この作業に立ち会っていない人である。LLMは読んだ文脈をそのまま前提にして書きがちだが、人は会話の流れも、セッションの中で生まれた呼び名も知らない。一度に覚えておける用語の数も少ない。書き上げたら、次の点を一つずつ確かめてから`add_ask`を呼ぶ。
+
+- **内輪の呼び名を使わない**: 担い手・相談役・子・bg・orch・lab・窓口のような、CALMやセッションの中だけで通じる役の名前は書かない。「別の作業をしているClaude」「この作業」のように言い換える
+- **内部の仕組みの名前を説明なしに出さない**: hook・transcript・auto mode・classifier・fingerprintのような実装や道具の名前は、答えを決めるのに要らなければ書かない。要るなら、何のためのものかを同じ文で一言添える
+- **ファイルパス・コマンド・内部の番号はquestionに書かない**: 人に打ってもらうコマンドなど本当に要るものはcontextの背景に置く。CALMの記録の番号は書かず、タイトルで言う
+- **一つのaskで一つのことを聞く**: 聞きたいことが二つあるならaskを分ける。答えが一言で済む形にする
+- **「決めてほしいこと：」の行は必ず書く**: 受け箱の一覧はこの行を1行の見出しとして出す。この行だけで何を答えればよいか分かるように、主語と対象を入れて書く（「どうするか」ではなく「請求書を今月送るか来月に回すか」）
+- **用語を増やさない**: 一つのaskで初めて出てくる言葉は3つ程度までにする。それ以上要るなら、背景で順に説明する
+
 ## 各項目の記入ガイド
 
 ### 概要（questionに記入）
@@ -96,6 +109,7 @@ question本文は概要・選択肢・おすすめの3節を合わせて500字�
 ### おすすめ（questionに記入）
 - 必ず1案を推奨する。「どちらでもいい」は書かない（推奨が無いと判断委譲の意味が薄れる）
 - 理由は一言で、良い点・悪い点のどちらを重視したかが伝わる書き方にする。「Aがいいと思う」だけで終わらせない。詳しい論拠が要るならcontextの背景に書く
+- 推奨した案は`add_ask`の`recommended`引数にも渡す。`choices`を渡したならそのラベルと一字一句同じ文字列にする（回答と比べて、推奨が覆されたかを後から引くため。違う文字列はVALIDATION_ERRORになる）
 
 ## 記入例
 
@@ -129,12 +143,21 @@ context:
 - 放置するとどうなるか：判断を待たずに放置すると、バッチプロセスがタイムアウトするまで無応答のまま残り続ける。
 ```
 
-## goalの条件をこのaskに束縛する
+## askは必ずgoalの人の条件に結ぶ
 
-このaskが、goalの条件（担い手human）の待ちを形にするために起票するものなら、次も行う。
+人を待っている状態の正本はgoalの条件である。`kind="ask"` のaskは、起票したら必ずgoalの人の条件（`actor="human"`）に結ぶ。askにしか無い待ち、条件にしか無い待ちを作らない（`kind="meta"` のメタaskは作業を止めないので対象外）。
 
-- `blocks` には、その条件を持つactivityに加え、同じgoalに紐づく兄弟activityのうち、そのactivityへのcheck_inでも回答待ち・振り分け待ちを出したいものを含める
-- `add_ask` の呼び出し後、`update_goal` で対象の条件を `{"op": "edit", "id": <条件id>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}` に束縛する
+起票の前に:
+
+- `blocks` に渡すactivityを決める。その条件を持つactivityに加え、同じgoalに紐づく兄弟activityのうち、そのactivityへのcheck_inでも回答待ち・振り分け待ちを出したいものを含める
+- 止めたいactivityが不要印（`label` が `not_needed`。常駐の活動など、終わりを持たないもの）なら、そのactivityを直接止めない。このaskの答えを待つ作業を [activity-start](../activity-start/SKILL.md) skillで別のactivityとして起こし、そちらを `blocks` に渡す
+
+結び付けは `add_ask` が行う。`blocks` の作業が紐づく未判定のgoalごとに、問いを文にした人の条件（`actor="human"`、束縛先はこのask）を足して結ぶので、条件を手で足さない（足すと同じ待ちの条件が2本になる）。
+
+- 待ちに当たる人の条件がすでにgoalにあるなら、`add_ask` の引数 `condition_ids` にその条件のidを渡す。新しい条件は足されず、その条件がこのaskに結ばれる
+- askが閉じると結んだ条件も一緒に閉じる。triage（promote/dismiss）と`resolves`は `satisfied`、withdrawは `add_ask` が足した条件を `waived` にし、`condition_ids` で結んだ既存の条件は束縛だけを外してopenに残す。askが二つ以上のgoalの作業を止めていれば、どのgoalの条件も閉じる
+- 応答に `goal_conditions` が無い（空の配列でなく、キーそのものが無い）ときは、つないでいるサーバーが結び付けを持たない古い版で、待ちはどの条件にも結ばれていない。`condition_ids` も効いていない。ほかの手順へ進む前に、`blocks` の作業のgoalへ `update_goal(goal_id, changes=[{"op": "add", "statement": <問い>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}])` で手で結ぶ（goalが無ければ下の `set_goal`）。古いサーバーではaskを閉じても条件は閉じないので、askを閉じたら `update_goal` で条件も閉じる
+- 応答に `goal_unlinked`（goalの無い作業）が出たら、その作業にgoalが無いので結べていない。応答の `goal_hint` を見て、`set_goal(activity_id, goal={"new": {"handle": ..., "statement": ..., "conditions": [{"statement": <このaskで決まることを真偽の付く1文で>, "actor": "human", "bound": {"type": "ask", "id": <このaskのid>}}, ...]}})` でgoalを作る。Claudeが自力で到達できる条件も推せるなら一緒に書く
 
 ask を起票するのは、その場で聞けずユーザーが離席中・セッションをまたぐときに限る（発動契機のとおり）。その場で聞けるなら ask を起票せず、聞いて `decision-record` で決定として記録する。
 
@@ -146,13 +169,15 @@ Claude Codeでは、`add_ask`を呼んだ直後からCALMのhookが裏で回答�
 
 1. `get_asks(ids=[<番号>], status=null)`で回答を読む（statusを省略すると既定の"open"で絞り込まれ、回答済みのaskが返らない）
 2. 回答に沿って作業を続ける
-3. statusが`answered`なら、読んだら早めに`triage_ask`で処理済みにする（決定として残す内容なら`promote`、そうでなければ`dismiss`）。回答済み・未トリアージのまま残すと、check_inでの再配達や外部の作業再開の仕組みが同じaskで二重に動くことがある
+3. statusが`answered`なら、読んだら早めに処理済みにする。回答済み・未トリアージのまま残すと、check_inでの再配達や外部の作業再開の仕組みが同じaskで二重に動くことがある
+   - 答えを決定として残すなら、`add_decisions` で記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける。条件のidは、1.で読んだaskの `goal_conditions` のうちstateがopenのものを使う。この書き込みで条件が `satisfied` になり、束縛がその決定に向く。`resolves` で答えたaskは、同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。`verdict="promote"` にはしない（同じ内容の決定がもう1件できる）
+   - 決定として残さないなら、`resolve_ask(action="triage", verdict="dismiss", dismiss_reason=<答えの要約>)` にする。このaskに結んだ条件は同じ書き込みで `satisfied` になるので、`update_goal` で閉じ直さない
 
-その場で待つ必要が無いask（後で気づけば十分な優先度のもの）は`notify=False`で積む。hookは待たず、起こしもしない。積んだ後で待つのをやめたい場合は`unsubscribe_ask`を呼ぶ（待機中のhookも止まる。ただし複数セッションから積まれた同じ問いのaskには使えない）。
+その場で待つ必要が無いask（後で気づけば十分な優先度のもの）は`notify=False`で積む。hookは待たず、起こしもしない。積んだ後で待つのをやめたい場合は`resolve_ask(action="unsubscribe")`を呼ぶ（待機中のhookも止まる。ただし複数セッションから積まれた同じ問いのaskには使えない）。
 
-積んだaskが、その後の会話の途中で実質決着していると気づいたとき（ユーザーが別の場で同じ件に答えた、議論の中で結論が出た、など）は、その時点で答えを `add_decisions` で決定事項に記録してから取り下げる（未回答なら `withdraw_ask`、回答済み未triageなら `triage_ask`）。askを開いたまま残すと、完了したactivityにぶら下がって誰にも届かない待ちになる。
+積んだaskが、その後の会話の途中で実質決着していると気づいたとき（ユーザーが別の場で同じ件に答えた、議論の中で結論が出た、など）は、その時点で答えを `add_decisions` で決定事項に記録し、itemに `resolves: [<このaskに結んだ条件のid>]` を付ける。未回答のaskは同じ書き込みで回答済み・振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる。askを開いたまま残すと、完了したactivityにぶら下がって誰にも届かない待ちになる。
 
-hookが待つのは最長で約24時間。それを過ぎた場合や、hookの無いハーネス（Codex等）では、SessionStart/UserPromptSubmit hookがこのセッションの登録したaskの解決状況を毎ターン確認して知らせる。
+hookが待つのは最長で約24時間。それを過ぎた場合や、セッションを閉じて開き直した（resume）場合、hookの無いハーネス（Codex等）では、SessionStart/UserPromptSubmit hookがこのセッションの登録したaskの解決状況を毎ターン確認して知らせる。待っていたhookがすでに起こして知らせた回答は、こちらでは重ねて出さない。`notify=False`で積んだaskは知らせない（同じ問いをほかのセッションも積んでいれば知らせる）。
 
 ## ask-distillとの境界
 

@@ -18,14 +18,14 @@ def _make_activity(title: str = "a1", status: str | None = None) -> int:
     return activity_id
 
 
-def test_get_overview_returns_four_sections(temp_db):
+def test_get_overview_returns_five_sections(temp_db):
     _make_activity(status="in_progress")
 
     result = get_overview()
 
     assert "error" not in result
     assert set(result.keys()) == {
-        "generated_at", "params", "working", "recently_done", "awaiting_human", "backlog",
+        "generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog",
     }
 
 

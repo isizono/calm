@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0092）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0103）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -25,8 +25,13 @@
 | last_heartbeat_at | TEXT | YES | — | — |
 | last_heartbeat_session_id | TEXT | YES | — | — |
 | closed_at | TIMESTAMP | YES | `NULL` | — |
-| closed_by | TEXT | YES | `NULL` | — |
 | closed_reason | TEXT | YES | `NULL` | — |
+| closed_by | TEXT | YES | `NULL` | — |
+| stop_reason | TEXT | YES | `NULL` | — |
+| stop_holder | TEXT | YES | `NULL` | — |
+| stop_reason_source | TEXT | YES | `NULL` | — |
+| stop_reason_at | TEXT | YES | `NULL` | — |
+| last_read_log_id | INTEGER | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -42,9 +47,11 @@ CREATE TABLE "activities" (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_heartbeat_at TEXT
-, last_heartbeat_session_id TEXT, closed_at TIMESTAMP DEFAULT NULL, closed_by TEXT DEFAULT NULL
+, last_heartbeat_session_id TEXT, closed_at TIMESTAMP DEFAULT NULL, closed_reason TEXT DEFAULT NULL, closed_by TEXT DEFAULT NULL
     CHECK (closed_by IS NULL
-           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external') AND closed_at IS NOT NULL)), closed_reason TEXT DEFAULT NULL)
+           OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
+    CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL)
 ```
 
 </details>
@@ -289,6 +296,10 @@ CREATE TABLE "ask_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 | kind | TEXT | NO | `'ask'` | — |
 | choices | TEXT | YES | — | — |
 | notify_wanted | INTEGER | NO | `1` | — |
+| origin | TEXT | NO | `'inbox'` | — |
+| recommended | TEXT | YES | — | — |
+| chosen | TEXT | YES | — | — |
+| decided_by | TEXT | YES | — | — |
 
 インデックス:
 - `idx_asks_triage_pending` ON `asks`(last_seen_at)
@@ -327,7 +338,9 @@ CREATE TABLE asks (
     first_seen_session_id  TEXT,
     last_seen_session_id   TEXT, kind TEXT NOT NULL DEFAULT 'ask'
     CHECK (kind IN ('ask', 'meta')), choices TEXT, notify_wanted INTEGER NOT NULL DEFAULT 1
-  CHECK (notify_wanted IN (0, 1)),
+  CHECK (notify_wanted IN (0, 1)), origin TEXT NOT NULL DEFAULT 'inbox'
+  CHECK (origin IN ('inbox', 'inline')), recommended TEXT, chosen TEXT, decided_by TEXT
+  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')),
 
     CHECK (
         (status IN ('open','withdrawn'))
@@ -938,6 +951,8 @@ CREATE TABLE goal_activities (
 | bound_id | INTEGER | YES | — | — |
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| checked_at | TIMESTAMP | YES | — | — |
+| checked_by | TEXT | YES | — | — |
 
 インデックス:
 - `idx_goal_conditions_goal` ON `goal_conditions`(goal_id)
@@ -945,7 +960,7 @@ CREATE TABLE goal_activities (
 <details><summary>CREATE文（生成元migration）</summary>
 
 ```sql
-CREATE TABLE goal_conditions (
+CREATE TABLE "goal_conditions" (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     goal_id           INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
     statement         TEXT NOT NULL CHECK (LENGTH(TRIM(statement)) > 0),
@@ -953,10 +968,12 @@ CREATE TABLE goal_conditions (
     state             TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'satisfied', 'waived')),
     note              TEXT,
     last_satisfied_at TIMESTAMP,
-    bound_type        TEXT CHECK (bound_type IS NULL OR bound_type IN ('activity', 'decision', 'ask')),
+    bound_type        TEXT CHECK (bound_type IS NULL OR bound_type IN ('activity', 'decision', 'ask', 'log', 'material')),
     bound_id          INTEGER,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    checked_at        TIMESTAMP,
+    checked_by        TEXT CHECK (checked_by IS NULL OR checked_by IN ('claude', 'human')),
     CHECK (state <> 'satisfied' OR last_satisfied_at IS NOT NULL),
     CHECK (state <> 'waived' OR LENGTH(TRIM(COALESCE(note, ''))) > 0),
     CHECK ((bound_type IS NULL) = (bound_id IS NULL))
@@ -1332,15 +1349,21 @@ CREATE TABLE precedent_telemetry (
 
 ```sql
 CREATE TABLE relations (
-    source_type TEXT NOT NULL CHECK(source_type IN ('topic', 'activity', 'material', 'decision', 'log')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('topic', 'activity', 'material', 'decision', 'log', 'subject')),
     source_id INTEGER NOT NULL,
-    target_type TEXT NOT NULL CHECK(target_type IN ('topic', 'activity', 'material', 'decision', 'log')),
+    target_type TEXT NOT NULL CHECK(target_type IN ('topic', 'activity', 'material', 'decision', 'log', 'subject')),
     target_id INTEGER NOT NULL,
-    -- 'related' は対称関係、'belongs_to' は子→親 (decision/log/material/activity → topic) を表す
-    relation_type TEXT NOT NULL DEFAULT 'related' CHECK(relation_type IN ('related', 'belongs_to')),
+    -- 'related' は対称関係、'belongs_to' は子→親 (decision/log/material/activity → topic)、
+    -- 'about' は記録→対象（記録がその対象について書かれている）
+    relation_type TEXT NOT NULL DEFAULT 'related' CHECK(relation_type IN ('related', 'belongs_to', 'about')),
     created_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (source_type, source_id, target_type, target_id),
-    CHECK (source_type < target_type OR (source_type = target_type AND source_id < target_id))
+    CHECK (source_type < target_type OR (source_type = target_type AND source_id < target_id)),
+    -- 片側が subject なら必ず 'about'、'about' なら片側が subject（subject 同士は結ばない）
+    CHECK ((relation_type = 'about') = (source_type = 'subject' OR target_type = 'subject')),
+    CHECK (NOT (source_type = 'subject' AND target_type = 'subject')),
+    -- 'about' の相手は記録（activity/decision/log/material）に限る。型名の並びで subject は常に target になる
+    CHECK (relation_type <> 'about' OR (target_type = 'subject' AND source_type IN ('activity', 'decision', 'log', 'material')))
 )
 ```
 
@@ -1354,9 +1377,11 @@ VIEW。定義SQL:
 CREATE VIEW relations_view AS
   SELECT source_type, source_id, target_type, target_id, relation_type, created_at
   FROM relations
+  WHERE relation_type <> 'about'
   UNION ALL
   SELECT target_type, target_id, source_type, source_id, relation_type, created_at
   FROM relations
+  WHERE relation_type <> 'about'
   UNION ALL
   SELECT 'activity' AS source_type, dependent_id AS source_id,
          'activity' AS target_type, dependency_id AS target_id,
@@ -1629,6 +1654,249 @@ CREATE TABLE signal_events (
     promoted_type    TEXT,
     promoted_id      INTEGER,
     CHECK ((promoted_type IS NULL) = (promoted_id IS NULL))
+)
+```
+
+</details>
+
+### skill_card_deliveries
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| session_id | TEXT | NO | — | — |
+| card_id | INTEGER | NO | — | — |
+| prompt_seq | INTEGER | NO | — | — |
+| mode | TEXT | NO | — | — |
+| created_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_skill_card_deliveries_created` ON `skill_card_deliveries`(created_at)
+- `idx_skill_card_deliveries_session` ON `skill_card_deliveries`(session_id, card_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_card_deliveries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL,
+    card_id     INTEGER NOT NULL REFERENCES skill_cards(id) ON DELETE CASCADE,
+    prompt_seq  INTEGER NOT NULL,
+    mode        TEXT NOT NULL CHECK (mode IN ('pointer', 'inline')),
+    created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### skill_card_sessions
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| prompt_seq | INTEGER | NO | `0` | — |
+| updated_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_card_sessions (
+    session_id  TEXT PRIMARY KEY,
+    prompt_seq  INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### skill_cards
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| name | TEXT | NO | — | — |
+| material_id | INTEGER | NO | — | — |
+| summary | TEXT | NO | — | — |
+| kind | TEXT | NO | — | — |
+| triggers_json | TEXT | NO | — | — |
+| origin | TEXT | NO | — | — |
+| source_path | TEXT | YES | — | — |
+| archived_path | TEXT | YES | — | — |
+| status | TEXT | NO | `'active'` | — |
+| archived_at | TEXT | YES | — | — |
+| archived_reason | TEXT | YES | — | — |
+| delivered_count | INTEGER | NO | `0` | — |
+| inlined_count | INTEGER | NO | `0` | — |
+| opened_count | INTEGER | NO | `0` | — |
+| last_delivered_at | TEXT | YES | — | — |
+| last_opened_at | TEXT | YES | — | — |
+| created_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+| updated_at | TEXT | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_skill_cards_source_path` UNIQUE ON `skill_cards`(source_path)
+- `idx_skill_cards_status` ON `skill_cards`(status)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE skill_cards (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE
+                      CHECK (LENGTH(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9-]*'),
+    material_id       INTEGER NOT NULL REFERENCES materials(id),
+    summary           TEXT NOT NULL CHECK (LENGTH(TRIM(summary)) > 0 AND LENGTH(summary) <= 120),
+    kind              TEXT NOT NULL CHECK (kind IN ('skill', 'workflow', 'rule')),
+    -- {"keywords": [str, ...], "exclude": [str, ...], "repos": ["owner/name", ...], "paths": [str, ...]}
+    triggers_json     TEXT NOT NULL,
+    origin            TEXT NOT NULL CHECK (origin IN ('ai', 'human', 'file')),
+    source_path       TEXT,
+    archived_path     TEXT,
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    archived_at       TEXT,
+    archived_reason   TEXT CHECK (archived_reason IS NULL OR LENGTH(archived_reason) <= 200),
+    delivered_count   INTEGER NOT NULL DEFAULT 0,
+    inlined_count     INTEGER NOT NULL DEFAULT 0,
+    opened_count      INTEGER NOT NULL DEFAULT 0,
+    last_delivered_at TEXT,
+    last_opened_at    TEXT,
+    created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((status = 'archived') = (archived_at IS NOT NULL))
+)
+```
+
+</details>
+
+### subject_aliases
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| subject_id | INTEGER | NO | — | — |
+| alias | TEXT | NO | — | PK |
+| auto_link | INTEGER | NO | `1` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_subject_aliases_subject` ON `subject_aliases`(subject_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE subject_aliases (
+    subject_id  INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+    alias       TEXT NOT NULL COLLATE NOCASE CHECK (LENGTH(TRIM(alias)) >= 2),
+    -- 本文中の語との一致で記録を自動リンクするか。2文字の別名（例: 軽め）は一般語と
+    -- 衝突しやすいので、名前の解決には使うが自動リンクには使わない
+    auto_link   INTEGER NOT NULL DEFAULT 1 CHECK (auto_link IN (0, 1)),
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (alias),
+    CHECK (auto_link = 0 OR LENGTH(TRIM(alias)) >= 3)
+)
+```
+
+</details>
+
+### subject_facts
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| subject_id | INTEGER | NO | — | — |
+| key | TEXT | NO | — | — |
+| value | TEXT | NO | — | — |
+| observed_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| verified_at | TIMESTAMP | YES | — | — |
+| verified_by | TEXT | YES | — | — |
+| source_type | TEXT | YES | — | — |
+| source_id | INTEGER | YES | — | — |
+| superseded_by | INTEGER | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_subject_facts_current` UNIQUE ON `subject_facts`(subject_id, key)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE subject_facts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_id    INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+    key           TEXT NOT NULL CHECK (LENGTH(TRIM(key)) > 0),
+    value         TEXT NOT NULL,
+    observed_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- 実物で確かめた時刻。NULL は未確認（記録から拾っただけ）
+    verified_at   TIMESTAMP,
+    -- 誰が確かめたか（Claudeが実物を見た／人が言った）
+    verified_by   TEXT CHECK (verified_by IS NULL OR verified_by IN ('claude', 'human')),
+    source_type   TEXT CHECK (source_type IS NULL OR source_type IN ('decision', 'log', 'material', 'activity')),
+    source_id     INTEGER,
+    superseded_by INTEGER REFERENCES subject_facts(id),
+    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((source_type IS NULL) = (source_id IS NULL)),
+    CHECK ((verified_at IS NULL) = (verified_by IS NULL))
+)
+```
+
+</details>
+
+### subject_kinds
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| kind | TEXT | NO | — | PK |
+| description | TEXT | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE subject_kinds (
+    kind        TEXT PRIMARY KEY CHECK (LENGTH(kind) > 0 AND kind NOT GLOB '*[^a-z0-9-]*'),
+    description TEXT NOT NULL CHECK (LENGTH(TRIM(description)) > 0),
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### subjects
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| kind | TEXT | NO | — | — |
+| handle | TEXT | NO | — | — |
+| name | TEXT | NO | — | — |
+| description | TEXT | YES | — | — |
+| anchor | TEXT | YES | — | — |
+| tag_id | INTEGER | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE subjects (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL REFERENCES subject_kinds(kind),
+    handle      TEXT NOT NULL UNIQUE
+                CHECK (LENGTH(handle) > 0 AND handle NOT GLOB '*[^a-z0-9-]*'),
+    name        TEXT NOT NULL CHECK (LENGTH(TRIM(name)) > 0),
+    description TEXT,
+    -- 事実を確かめに行く先（ホスト名、リポジトリURLなど）。D#2195 の anchor
+    anchor      TEXT,
+    -- 対象に対応する domain タグ（例: repo calm ↔ domain:calm）。タグは「作業の領域」、
+    -- 対象は「確かめに行ける具体物」。名前の解決はそれぞれに残し、この列で行き来する
+    tag_id      INTEGER REFERENCES tags(id) ON DELETE SET NULL,
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 )
 ```
 

@@ -78,7 +78,15 @@ def _delete_search_index_entry(conn, source_type: str, source_id: int) -> None:
         return
 
     search_index_id = row["id"]
+
+    # search_index.title は表示用の値で、decision では COALESCE(title, decision) になり
+    # FTS に入れた値（decision 本文）と食い違う。削除には FTS に入れた値を渡す。
     title = row["title"] or ""
+    title_query = _FTS_TITLE_QUERY.get(source_type)
+    if title_query:
+        title_row = conn.execute(title_query, (source_id,)).fetchone()
+        if title_row is not None:
+            title = title_row[0] or ""
 
     body = ""
     body_query = _FTS_BODY_QUERY.get(source_type)
@@ -101,18 +109,11 @@ def _reregister_search_index_with_conn(conn: sqlite3.Connection, entity_type: st
     retractはsearch_index/search_index_ftsを物理削除するため（_delete_search_index_entry
     参照）、un-retractしたエンティティは対応するINSERTトリガー相当の登録をやり直す必要がある。
 
-    この関数を`UPDATE {table} SET retracted_at = NULL`より前に呼ぶこと。理由:
-    trg_search_*_updateトリガー（AFTER UPDATE、全カラム対象で無条件発火）は内部で
-    `(SELECT id FROM search_index WHERE source_type=? AND source_id=OLD.id)`により
-    search_index.idを引き当てる実装になっている。retract済み行（search_index側の
-    対応行が既に物理削除されている）に対してこのUPDATEを先に実行すると、サブクエリが
-    NULLを返し、`INSERT INTO search_index_fts (rowid, ...) VALUES (NULL, ...)`で
-    FTS5がrowidを自動採番してしまう。この自動採番idはsearch_index.idのAUTOINCREMENT
-    シーケンス（sqlite_sequence）とは独立に進むため、後から追加される別エンティティの
-    search_index.idと衝突しうる（衝突すると、取り消し済みエンティティの本文で検索した
-    はずが無関係な別エンティティがヒットする）。
-    本関数を先に呼びsearch_index行を正しいidで復元しておけば、直後のUPDATEトリガーは
-    そのidを正常に引き当てて自分自身を再同期するだけになり、上記の衝突が起きない。
+    この関数を`UPDATE {table} SET retracted_at = NULL`より前に呼ぶ。かつての
+    trg_search_*_updateトリガーは全カラムのUPDATEで無条件に発火し、search_index行が
+    無い状態でretracted_atだけを戻すとrowid=NULLでFTS5へ書き込み、後から作られる別の
+    記録とrowidが衝突する孤立行を作っていた。いまのトリガーは本文の列のUPDATEで、
+    search_index行があるときだけ発火するのでこの順序に依らないが、順序は保っておく。
 
     既にsearch_index行が存在する場合（retract_service導入前にretractされ、物理削除を
     経ていない古い状態等）は何もしない。
@@ -152,8 +153,9 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     """エンティティを取り消し（retract）またはun-retractする。
 
     SAVEPOINT方式で各IDを個別処理し、部分成功を許容する。
-    冪等: 既にretracted状態でretractしても成功扱い、
-    既に非retracted状態でun-retractしても成功扱い。
+    冪等: 既にretracted状態でretractしても成功扱い（retracted_atは変えない）、
+    既に非retracted状態でun-retractしても成功扱い。既にretracted状態でも
+    search_index系に行が残っていれば消す（物理削除を始める前に取り下げた記録の後始末）。
 
     retract時はretracted_atをUPDATEした直後に、search_index / search_index_fts /
     vec_index からも物理削除する（同じSAVEPOINT内）。これによりsearch経路の
@@ -227,16 +229,18 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                         if reregistered:
                             pending_embedding_regen.append((entity_type, entity_id))
                 else:
-                    # retract: retracted_at IS NULLの場合のみ更新 + search index物理削除
+                    # retract: retracted_at IS NULLの場合のみ更新。search index の物理削除は
+                    # 既に取り下げ済みでも行う（行が無ければ何もしない）。物理削除を始める前に
+                    # 取り下げた記録が索引に残っている場合、もう一度retractすれば消える。
                     if row["retracted_at"] is None:
                         now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
                         conn.execute(
                             f"UPDATE {table} SET retracted_at = ? WHERE id = ?",
                             (now, entity_id),
                         )
-                        _delete_search_index_entry(
-                            conn, _SEARCH_INDEX_SOURCE_TYPE[entity_type], entity_id
-                        )
+                    _delete_search_index_entry(
+                        conn, _SEARCH_INDEX_SOURCE_TYPE[entity_type], entity_id
+                    )
 
                 conn.execute(f"RELEASE SAVEPOINT retract_{i}")
                 success.append(entity_id)

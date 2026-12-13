@@ -2,12 +2,21 @@
 import inspect
 import json
 import os
+import socket
 import subprocess
+import sys
 import time
 
 import pytest
 
 from src.infra import lock_file
+
+
+def _unused_port() -> int:
+    """どのプロセスもlistenしていないポート番号を返す。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture(autouse=True)
@@ -144,6 +153,112 @@ class TestAcquirePortCheck:
         )
 
         assert lock_file.acquire(52837) is False
+
+
+    def test_acquire_does_not_steal_lock_of_starting_server(self):
+        """起動直後でまだlistenしていない生きたサーバーのロックは奪わない
+
+        サーバーはロックを取ってから初期化を済ませてlistenするまで間がある。
+        その間に起動した2つ目のサーバーが、ポートが閉じていることだけを見て
+        1つ目のロックを消して取り直すと、2つのサーバーがそれぞれ自分が
+        ロックを持っていると思い込んで動いてしまう。
+        """
+        from src.infra.process_signature import process_start_signature
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            lock_file.LOCK_FILE.write_text(
+                json.dumps({
+                    "pid": sleeper.pid,
+                    "port": _unused_port(),
+                    "start_time": process_start_signature(sleeper.pid),
+                }),
+                encoding="utf-8",
+            )
+            assert lock_file.acquire(_unused_port()) is False
+            assert lock_file.read()["pid"] == sleeper.pid
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_acquire_waits_for_exiting_holder_then_takes_lock(self):
+        """止めた直後に起動し直すと、終了処理中の旧サーバーが消えるのを待ってロックを取る
+
+        旧サーバーをkillした直後は、プロセスがまだ生きていてロックも残っている。
+        待たずに諦めると、止めてすぐ起動し直す手順で新サーバーが起動に失敗する。
+        """
+        from src.infra.process_signature import process_start_signature
+
+        exiting = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.0)"])
+        try:
+            lock_file.LOCK_FILE.write_text(
+                json.dumps({
+                    "pid": exiting.pid,
+                    "port": _unused_port(),
+                    "start_time": process_start_signature(exiting.pid),
+                }),
+                encoding="utf-8",
+            )
+            assert lock_file.acquire(_unused_port(), wait_sec=10.0) is True
+            assert lock_file.read()["pid"] == os.getpid()
+        finally:
+            exiting.kill()
+            exiting.wait()
+
+    def test_acquire_gives_up_when_holder_stays_alive(self):
+        """待つ秒数を過ぎても持ち主が生きていればロックを奪わない"""
+        from src.infra.process_signature import process_start_signature
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            lock_file.LOCK_FILE.write_text(
+                json.dumps({
+                    "pid": sleeper.pid,
+                    "port": _unused_port(),
+                    "start_time": process_start_signature(sleeper.pid),
+                }),
+                encoding="utf-8",
+            )
+            assert lock_file.acquire(_unused_port(), wait_sec=0.5) is False
+            assert lock_file.read()["pid"] == sleeper.pid
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_acquire_stops_waiting_when_holder_starts_listening(self, monkeypatch):
+        """待つ間に起動中だった持ち主がlistenし始めたら、期限を待たずに諦める"""
+        from src.infra.process_signature import process_start_signature
+
+        monkeypatch.setattr(lock_file, "is_port_listening", lambda port, **kw: True)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            lock_file.LOCK_FILE.write_text(
+                json.dumps({
+                    "pid": sleeper.pid,
+                    "port": 52837,
+                    "start_time": process_start_signature(sleeper.pid),
+                }),
+                encoding="utf-8",
+            )
+            started = time.monotonic()
+            assert lock_file.acquire(52837, wait_sec=10.0) is False
+            assert time.monotonic() - started < 3.0
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_acquire_reclaims_lock_when_pid_reused(self, monkeypatch):
+        """記録した起動時刻と食い違う（PIDが別プロセスに再利用された）ロックは取り直す"""
+        monkeypatch.setattr(lock_file, "is_process_alive", lambda pid: True)
+        monkeypatch.setattr(lock_file, "is_port_listening", lambda port, **kw: False)
+        monkeypatch.setattr(lock_file, "process_start_signature", lambda pid: "current-sig")
+        lock_file.LOCK_FILE.write_text(
+            json.dumps({"pid": 99999999, "port": 52837, "start_time": "recorded-sig"}),
+            encoding="utf-8",
+        )
+
+        assert lock_file.acquire(52837) is True
+        assert lock_file.read()["pid"] == os.getpid()
 
 
 class TestIsProcessAlive:

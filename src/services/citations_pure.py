@@ -36,12 +36,15 @@ __all__ = [
     "TYPE_NAME_TO_CODE",
     "TYPE_TO_TABLE",
     "TYPE_TO_TITLE_EXPR",
+    "TITLE_FALLBACK",
     "TYPES_WITH_RETRACT",
     "OWNER_TEXT_FIELDS",
     "_CITE_PATTERN",
     "_CITE_LIKE_PATTERN",
     "_RAW_CITE_PATTERN",
     "extract_citations",
+    "FenceTracker",
+    "truncate_keeping_cites",
     "convert_raw_to_cite",
     "check_target_exists",
     "_validate_owner_type",
@@ -68,8 +71,14 @@ TYPE_TO_TABLE: dict[str, str] = {
     "topic": "discussion_topics",
 }
 
+# 題が空のとき表示タイトルの代わりにする本文カラムと、その先頭から取る文字数。
+TITLE_FALLBACK: dict[str, tuple[str, int]] = {
+    "decision": ("decision", 80),
+    "log": ("content", 30),
+}
+
 # 各 entity 種別の表示タイトル取得式 (SELECT 内で使用)。
-# decision は title が NULL のとき decision 本文へ fall back する。
+# decision / log は title が空のとき本文の先頭 (TITLE_FALLBACK) へ fall back する。
 TYPE_TO_TITLE_EXPR: dict[str, str] = {
     "material": "title",
     "decision": "COALESCE(NULLIF(TRIM(title), ''), substr(decision, 1, 80))",
@@ -93,6 +102,54 @@ OWNER_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
 
 _CITE_PATTERN = re.compile(r"\{\{cite:([MDLAT])#(\d+)\}\}")
 _CITE_LIKE_PATTERN = re.compile(r"\{\{cite:[^}]*\}\}")
+_EXISTING_MARKER_PATTERN = re.compile(r"\[(?:deleted |retracted (?=[MDLAT]#\d+\]))")
+
+
+_FENCE_PATTERN = re.compile(r"(`{3,}|~{3,})")
+
+
+class FenceTracker:
+    """行を順に渡して、フェンスコードブロック (``` / ~~~) の柵の行か内側の行かを判定する。
+
+    CommonMark と同じく、閉じるのは開いた柵と同じ文字で同じ長さ以上の、柵だけの行に限る
+    （``` で開いたブロックの中の ~~~ 行では閉じない）。行頭の空白は無視する。
+    """
+
+    def __init__(self) -> None:
+        self._open: tuple[str, int] | None = None
+
+    def classify(self, line: str) -> str | None:
+        """"fence"（柵の行）/ "code"（ブロックの内側）/ None（ブロックの外）を返す。"""
+        stripped = line.lstrip()
+        m = _FENCE_PATTERN.match(stripped)
+        if self._open is None:
+            if m:
+                self._open = (m.group(1)[0], len(m.group(1)))
+                return "fence"
+            return None
+        char, length = self._open
+        if (
+            m
+            and m.group(1)[0] == char
+            and len(m.group(1)) >= length
+            and not stripped[m.end():].strip()
+        ):
+            self._open = None
+            return "fence"
+        return "code"
+
+
+def truncate_keeping_cites(text: str, max_len: int) -> str:
+    """text を先頭 max_len 字に切る。切り目が `{{cite:X#NNN}}` の途中に来るときは、
+    そのテンプレの手前で切る（半端なテンプレは展開できず、内部IDの断片が表示に残るため）。"""
+    if len(text) <= max_len:
+        return text
+    for m in _CITE_PATTERN.finditer(text):
+        if m.start() >= max_len:
+            break
+        if m.end() > max_len:
+            return text[: m.start()]
+    return text[:max_len]
 
 
 def extract_citations(content: str) -> list[tuple[str, int]]:
@@ -106,14 +163,9 @@ def extract_citations(content: str) -> list[tuple[str, int]]:
         [(target_type, target_id), ...] の出現順リスト。occurrence は 1 始まりで連番。
     """
     results: list[tuple[str, int]] = []
-    in_fence = False
+    fence = FenceTracker()
     for raw_line in content.split("\n"):
-        stripped = raw_line.lstrip()
-        # フェンス境界 (```/~~~ で始まる行) でトグル
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if fence.classify(raw_line) is not None:
             continue
         results.extend(_scan_line(raw_line))
     return results
@@ -233,6 +285,7 @@ def _convert_line_raw_to_cite(
     - エスケープ `\\X#NNN` (バッククスラッシュ直後の生リテラル)
     - 既に `{{cite:X#NNN}}` の中にあるもの (二重変換防止)
     - 既に `[deleted X#NNN]` の中にあるもの (二重変換防止、後述の dangling 書き換え結果)
+    - `[retracted X#NNN]` (internal flavor の出力を書き戻したもの)
     各スキップ区間に含まれる生リテラル数は counters の対応キーへ加算する。
 
     範囲表記 (`X#NNN-NNN`) は両端をそれぞれ独立に target_validator へかけ、
@@ -274,10 +327,12 @@ def _convert_line_raw_to_cite(
             out_parts.append(segment)
             i = end + 2
             continue
-        # 既存 `[deleted X#NNN]` マーカー (dangling 書き換え結果): 内部の
-        # `X#NNN` は再スキャン対象から外す (二重変換防止、冪等性の担保)
-        if line[i : i + 9] == "[deleted ":
-            end = line.find("]", i + 9)
+        # 既存 `[deleted X#NNN]` マーカー (dangling 書き換え結果) と、internal flavor の
+        # 出力 `[retracted X#NNN]` を書き戻したもの: 内部の `X#NNN` は再スキャン対象から
+        # 外す (二重変換防止、冪等性の担保)
+        marker = _EXISTING_MARKER_PATTERN.match(line, i)
+        if marker:
+            end = line.find("]", marker.end())
             if end == -1:
                 out_parts.append(ch)
                 i += 1
@@ -391,7 +446,8 @@ def convert_raw_to_cite(
             "sanitized_count": 変換した (cite 化した) target 数。範囲表記は両端を
                 個別に数える,
             "skipped_in_codeblock": フェンス + インラインバッククォート内に含まれた生リテラル数,
-            "skipped_in_existing_cite": 既存 `{{cite:...}}` / `[deleted X#NNN]` 内に
+            "skipped_in_existing_cite": 既存 `{{cite:...}}` / `[deleted X#NNN]` /
+                `[retracted X#NNN]` 内に
                 含まれた生リテラル数 (二重変換防止でスキップした分),
             "skipped_escape": `\\X#NNN` エスケープでスキップした生リテラル数,
             "skipped_dangling": target_validator が False を返し `[deleted X#NNN]` に
@@ -400,15 +456,14 @@ def convert_raw_to_cite(
     """
     counters = _new_convert_counters()
     out_lines: list[str] = []
-    in_fence = False
+    fence = FenceTracker()
     lines = text.split("\n")
     for raw_line in lines:
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
+        kind = fence.classify(raw_line)
+        if kind == "fence":
             out_lines.append(raw_line)
             continue
-        if in_fence:
+        if kind == "code":
             counters["skipped_in_codeblock"] += _count_raw_in_segment(raw_line)
             out_lines.append(raw_line)
             continue

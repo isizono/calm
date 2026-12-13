@@ -99,7 +99,8 @@ def extract_events(
     """transcriptエントリ群からイベントを抽出する。
 
     2型イベントを抽出:
-    - tool: calmツール呼び出し（assistantのtool_useブロック）
+    - tool: calmツール呼び出し（assistantのtool_useブロック）。check_in・
+      add_activityは、同じ範囲にある対応するtool_resultがエラーなら除く
     - skill: スキル開始検出（User Messageの<command-name>タグ）
 
     Args:
@@ -110,8 +111,13 @@ def extract_events(
         (抽出されたイベントのリスト, 更新後のturn番号)
     """
     events: list[dict] = []
+    # check-in系の呼び出しは、対応するtool_resultがエラーならイベントにしない
+    # （失敗したcheck_inをcheck-in済みと数えると、Stopが生存印を打ち直す）
+    checkin_events_by_use_id: dict[str, dict] = {}
 
     for entry in entries:
+        _drop_failed_checkin_events(entry, events, checkin_events_by_use_id)
+
         # Turn境界検出: User Message到着で新turnが始まる
         if is_user_message(entry):
             current_turn += 1
@@ -140,13 +146,19 @@ def extract_events(
                             "name": short_name,
                             "turn": current_turn,
                         }
-                        if short_name == "check_in":
-                            aid = block.get("input", {}).get("activity_id")
-                            if aid is not None:
-                                try:
-                                    event["activity_id"] = int(aid)
-                                except (ValueError, TypeError):
-                                    pass
+                        if short_name in _CHECKIN_TOOLS:
+                            # check_inは入力から、add_activityは対応するtool_resultから
+                            # （_drop_failed_checkin_eventsで）activity_idを載せる
+                            if short_name == "check_in":
+                                aid = block.get("input", {}).get("activity_id")
+                                if aid is not None:
+                                    try:
+                                        event["activity_id"] = int(aid)
+                                    except (ValueError, TypeError):
+                                        pass
+                            elif not _add_activity_checks_in(block):
+                                # check_in=Falseで作っただけ（子を積む等）。check-in先は変わらない
+                                event["no_check_in"] = True
                             ts = entry.raw.get("timestamp") if isinstance(entry.raw, dict) else None
                             if isinstance(ts, str) and ts:
                                 event["ts"] = ts
@@ -174,6 +186,9 @@ def extract_events(
                             ):
                                 event["satisfied"] = True
                         events.append(event)
+                        use_id = block.get("id")
+                        if short_name in _CHECKIN_TOOLS and use_id:
+                            checkin_events_by_use_id[use_id] = event
                     elif name in _COMPLETION_SIGNAL_TOOLS:
                         events.append({
                             "e": "tool",
@@ -182,6 +197,76 @@ def extract_events(
                         })
 
     return events, current_turn
+
+
+def _drop_failed_checkin_events(
+    entry: TranscriptEntry, events: list[dict], checkin_events_by_use_id: dict[str, dict]
+) -> None:
+    """entry内のtool_resultのうち、check-in系の呼び出しが失敗したものの
+    イベントをeventsから取り除く。成功したadd_activityのイベントには、
+    結果から読めたactivity_idを載せる。
+
+    tool_resultはClaude Codeではuserエントリ、Codexではtool_useと同じ
+    assistantエントリに載るため、エントリの種別を問わず見る。
+    """
+    for block in entry.content:
+        if block.get("type") != "tool_result":
+            continue
+        use_id = block.get("tool_use_id")
+        if not isinstance(use_id, str):
+            continue
+        event = checkin_events_by_use_id.pop(use_id, None)
+        if event is None:
+            continue
+        if _is_failed_checkin_result(block):
+            for idx, existing in enumerate(events):
+                if existing is event:
+                    del events[idx]
+                    break
+            continue
+        if event.get("name") == "add_activity" and not event.get("no_check_in"):
+            aid = _parse_activity_id_from_result(block.get("content", ""))
+            if aid is not None:
+                event["activity_id"] = aid
+
+
+def _add_activity_checks_in(block: dict) -> bool:
+    """add_activityのtool_useが作成と同時にcheck_inするか（check_inの既定はTrue）。"""
+    tool_input = block.get("input")
+    return not (isinstance(tool_input, dict) and tool_input.get("check_in") is False)
+
+
+def _is_failed_checkin_result(block: dict) -> bool:
+    """check_in/add_activityのtool_resultが失敗を表すかを判定する。
+
+    is_errorが立っているか、応答のJSONに"error"キーがあるか、
+    add_activityの中のcheck_in_resultに"error"キーがあれば失敗とみなす。
+    中身を読めない結果は失敗とみなさない（従来どおりcheck-in済みと数える）。
+    """
+    if block.get("is_error") is True:
+        return True
+    content = block.get("content", "")
+    texts: list[str] = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        texts.extend(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    for text in texts:
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if "error" in data:
+            return True
+        nested = data.get("check_in_result")
+        if isinstance(nested, dict) and "error" in nested:
+            return True
+    return False
 
 
 # ===================================================================
@@ -265,10 +350,13 @@ def extract_last_activity_id(entries: list[TranscriptEntry]) -> int | None:
 
     check_in: tool_useのinput.activity_idから取得
     add_activity: tool_use_idを記録し、対応するtool_resultのactivity_idから取得
-    順序通りに走査し、最後に見つかったactivity_idを返す。
+    順序通りに走査し、最後に見つかったactivity_idを返す。結果がエラーだった
+    check_in・add_activity（中のcheck_inの失敗を含む）は数えない。
     """
     last_activity_id = None
     add_activity_use_ids: set[str] = set()
+    # check_inのtool_use_id -> (そのactivity_id, 呼び出し前のlast_activity_id)
+    checkin_use_ids: dict[str, tuple[int, int | None]] = {}
 
     for entry in entries:
         for block in entry.content:
@@ -283,17 +371,29 @@ def extract_last_activity_id(entries: list[TranscriptEntry]) -> int | None:
                     aid = block.get("input", {}).get("activity_id")
                     if aid is not None:
                         try:
-                            last_activity_id = int(aid)
+                            aid_int = int(aid)
                         except (ValueError, TypeError):
-                            pass
-                elif short == "add_activity":
+                            continue
+                        use_id = block.get("id")
+                        if use_id:
+                            checkin_use_ids[use_id] = (aid_int, last_activity_id)
+                        last_activity_id = aid_int
+                elif short == "add_activity" and _add_activity_checks_in(block):
                     use_id = block.get("id")
                     if use_id:
                         add_activity_use_ids.add(use_id)
 
             elif block_type == "tool_result":
                 use_id = block.get("tool_use_id")
+                if use_id in checkin_use_ids:
+                    aid_int, previous = checkin_use_ids.pop(use_id)
+                    # 失敗したcheck_inは数えず、その前の値に戻す
+                    if _is_failed_checkin_result(block) and last_activity_id == aid_int:
+                        last_activity_id = previous
+                    continue
                 if use_id not in add_activity_use_ids:
+                    continue
+                if _is_failed_checkin_result(block):
                     continue
                 result_content = block.get("content", "")
                 aid = _parse_activity_id_from_result(result_content)
@@ -331,7 +431,8 @@ def _try_parse_activity_id(text: str) -> int | None:
 def extract_ask_registrations(
     entries: list[TranscriptEntry],
 ) -> tuple[list[int], list[int]]:
-    """add_ask/unsubscribe_askの呼び出しをtranscriptエントリ群から抽出する。
+    """add_askと通知解除（resolve_ask(action="unsubscribe")、旧unsubscribe_ask）の
+    呼び出しをtranscriptエントリ群から抽出する。
 
     add_askはtool_use入力にask_idを含まない（レスポンスの"id"が正）ため、
     add_activityと同じ二段パターン（tool_use_idでtool_use/tool_resultを
@@ -368,7 +469,7 @@ def extract_ask_registrations(
                     use_id = block.get("id")
                     if use_id:
                         add_ask_use_ids.add(use_id)
-                elif short == "unsubscribe_ask":
+                elif _is_unsubscribe_call(short, block.get("input", {})):
                     use_id = block.get("id")
                     aid = block.get("input", {}).get("ask_id")
                     if use_id and aid is not None:
@@ -388,6 +489,21 @@ def extract_ask_registrations(
                         unsubscribed.append(unsubscribe_pending[use_id])
 
     return registered, unsubscribed
+
+
+def _is_unsubscribe_call(short: str, tool_input: object) -> bool:
+    """通知解除の呼び出しかを判定する。
+
+    現行はresolve_ask(action="unsubscribe")。統合前の旧ツールunsubscribe_askも
+    過去のtranscriptに残るため引き続き認識する。
+    """
+    if short == "unsubscribe_ask":
+        return True
+    return (
+        short == "resolve_ask"
+        and isinstance(tool_input, dict)
+        and tool_input.get("action") == "unsubscribe"
+    )
 
 
 def _parse_ask_id_from_result(result_content) -> int | None:

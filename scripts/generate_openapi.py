@@ -42,6 +42,8 @@ TOOL_TAGS: dict[str, str] = {
     "get_activities": "activity",
     "update_activity": "activity",
     "get_overview": "activity",
+    "get_work_board": "activity",
+    "find_answers": "search",
     "add_material": "material",
     "get_material": "material",
     "update_material": "material",
@@ -58,6 +60,8 @@ TOOL_TAGS: dict[str, str] = {
     "suggest_destabilized_candidates": "relation",
     "add_pin": "pin",
     "remove_pin": "pin",
+    "set_subject": "subject",
+    "get_subject": "subject",
     "add_habit": "habit",
     "update_habit": "habit",
     "get_habits": "habit",
@@ -77,20 +81,20 @@ TOOL_TAGS: dict[str, str] = {
     "get_signals": "misc",
     "report_signal": "misc",
     "update_signal": "misc",
+    "audit_workflow": "misc",
     "roll_dice": "misc",
     "pull_precedents": "misc",
     "detect_reask_candidates": "misc",
     "add_ask": "ask",
     "get_asks": "ask",
-    "answer_ask": "ask",
-    "withdraw_ask": "ask",
-    "triage_ask": "ask",
-    "unsubscribe_ask": "ask",
+    "resolve_ask": "ask",
     "get_sessions": "session",
     "set_session_alias": "session",
     "get_feedback_entries": "feedback",
     "write_feedback_entry": "feedback",
     "add_feedback_note": "feedback",
+    "get_skill_cards": "skill_card",
+    "write_skill_card": "skill_card",
 }
 
 TAG_DESCRIPTIONS: dict[str, str] = {
@@ -103,6 +107,7 @@ TAG_DESCRIPTIONS: dict[str, str] = {
     "tag": "タグの更新・分析",
     "relation": "エンティティ間リレーション",
     "pin": "pin の追加・削除",
+    "subject": "機械・repoなど対象と、その事実の登録・参照",
     "habit": "振る舞いの登録・更新",
     "timeline": "時系列取得",
     "export": "他インスタンスへのexport候補洗い出し・実行",
@@ -112,6 +117,7 @@ TAG_DESCRIPTIONS: dict[str, str] = {
     "session": "並行セッションの別名管理",
     "goal": "activityの終了条件（goal）の作成・更新・判定・取得",
     "feedback": "フィードバックエントリの記録・取得・ノート追加",
+    "skill_card": "手順カードの記録・取得・アーカイブ",
     "misc": "設定取得・ユーティリティ",
 }
 
@@ -130,7 +136,7 @@ def _summary_from_description(description: str | None) -> str:
 async def _fetch_tools() -> list:
     from src.main import mcp
 
-    return await mcp.list_tools()
+    return list(await mcp.list_tools())
 
 
 def build_openapi_doc() -> dict:

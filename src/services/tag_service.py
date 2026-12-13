@@ -2,6 +2,7 @@
 import re
 import sqlite3
 import threading
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from src.config import TAG_NOTES_DECAY_DAYS
@@ -92,6 +93,71 @@ def validate_and_parse_tags(
         return {"error": {"code": "TAGS_REQUIRED", "message": "At least one tag is required"}}
 
     return parsed
+
+
+_DOMAIN_TAG_ENTITY_JUNCTIONS = {
+    "activity": ("activity_tags", "activity_id"),
+    "material": ("material_tags", "material_id"),
+}
+
+
+def require_domain_tag(
+    tags: list[str] | None,
+    *,
+    replacing: tuple[str, int] | None = None,
+) -> dict | None:
+    """記録を書くツールのタグに `domain:` が1つ以上あるかを確かめる。無ければエラーdictを返す。
+
+    ツールの入口（src.main）で呼ぶ。サーバーが自分で作る記録（点検の資材、tag notes の
+    退避など）はここを通らない。
+
+    判定は別名を解決した後で行う（domain タグの別名になっている素タグも domain と数える）。
+    replacing=(entity_type, id) はタグの全置換を表す。置換前の記録にも domain が無ければ、
+    domain の無い置換を通す（domain を持つ記録から domain を外す置換だけを拒否する）。
+    domain を持たない古い記録の、domain と関係の無いタグの付け替えを止めないため。
+    空の全置換（tags=[] など）はここでは止めず、各サービスのタグ検証（TAGS_REQUIRED）が拒否する。
+    """
+    for tag_str in tags or []:
+        namespace, name = parse_tag(tag_str.strip())
+        if namespace.strip().lower() == "domain" and name.strip():
+            return None
+
+    parsed = [parse_tag(t.strip()) for t in tags or [] if t.strip()]
+    if not parsed and replacing is None:
+        return _domain_tag_required_error()
+    conn = get_connection()
+    try:
+        tag_ids = resolve_tag_ids(conn, parsed)
+        if tag_ids:
+            placeholders = ",".join("?" * len(tag_ids))
+            if conn.execute(
+                f"SELECT 1 FROM tags WHERE id IN ({placeholders}) AND namespace = 'domain' LIMIT 1",
+                tag_ids,
+            ).fetchone():
+                return None
+        if replacing is not None:
+            entity_type, entity_id = replacing
+            table, column = _DOMAIN_TAG_ENTITY_JUNCTIONS[entity_type]
+            had_domain = conn.execute(
+                f"SELECT 1 FROM {table} x JOIN tags t ON t.id = x.tag_id "
+                "LEFT JOIN tags c ON c.id = t.canonical_id "
+                f"WHERE x.{column} = ? AND COALESCE(c.namespace, t.namespace) = 'domain' LIMIT 1",
+                (entity_id,),
+            ).fetchone()
+            if not had_domain:
+                return None
+    finally:
+        conn.close()
+    return _domain_tag_required_error()
+
+
+def _domain_tag_required_error() -> dict:
+    return {
+        "error": {
+            "code": "DOMAIN_TAG_REQUIRED",
+            "message": "tags must include at least one 'domain:' tag (e.g. 'domain:calm')",
+        }
+    }
 
 
 def resolve_tag_ids(conn: sqlite3.Connection, parsed_tags: list[tuple[str, str]]) -> list[int]:
@@ -584,7 +650,7 @@ def search_tags(
 ) -> dict:
     """タグをキーワード検索する（LIKE + ベクトル KNN のハイブリッド）。
 
-    チャネル1: タグ名LIKE部分一致（usage_count降順）
+    チャネル1: タグ名LIKE部分一致（name 単体と namespace:name の両方。usage_count降順）
     チャネル2: tag_vec KNN検索（embedding_service.search_similar_tags）
     統合: シンプルRRF（2チャネル）
 
@@ -610,7 +676,10 @@ def search_tags(
         conn = get_connection()
         try:
             # --- チャネル1: LIKE部分一致 ---
-            like_pattern = f"%{query}%"
+            # query の "%" "_" "\" は文字そのものとして一致させる。name 単体と
+            # namespace:name の両方に当てる（"domain:calm" のような指定でも引ける）。
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pattern = f"%{escaped}%"
             if namespace is not None:
                 like_rows = conn.execute(
                     """
@@ -624,11 +693,12 @@ def search_tags(
                       (SELECT COUNT(*) FROM material_tags WHERE tag_id = t.id) AS usage_count
                     FROM tags t
                     LEFT JOIN tags AS ct ON t.canonical_id = ct.id
-                    WHERE t.name LIKE ? AND t.namespace = ?
+                    WHERE (t.name LIKE ? ESCAPE '\\' OR (CASE WHEN t.namespace != '' THEN t.namespace || ':' || t.name ELSE t.name END) LIKE ? ESCAPE '\\')
+                      AND t.namespace = ?
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, namespace, limit * 5),
+                    (like_pattern, like_pattern, namespace, limit * 5),
                 ).fetchall()
             else:
                 like_rows = conn.execute(
@@ -643,11 +713,11 @@ def search_tags(
                       (SELECT COUNT(*) FROM material_tags WHERE tag_id = t.id) AS usage_count
                     FROM tags t
                     LEFT JOIN tags AS ct ON t.canonical_id = ct.id
-                    WHERE t.name LIKE ?
+                    WHERE (t.name LIKE ? ESCAPE '\\' OR (CASE WHEN t.namespace != '' THEN t.namespace || ':' || t.name ELSE t.name END) LIKE ? ESCAPE '\\')
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, limit * 5),
+                    (like_pattern, like_pattern, limit * 5),
                 ).fetchall()
 
             # LIKE結果をdict化（id -> row_dict + rank）
@@ -778,6 +848,42 @@ JUNCTION_TABLES = [
     ("material_tags", "material_id"),
 ]
 
+# タグを指す列の一覧。別名に統合するとき、ここに並ぶ列をすべて canonical 側へ付け替える。
+# (表, タグIDの列, 対象行を絞る条件, 同じ行とみなす列)。条件の {t} は表の別名に置き換える。
+# 同じ行とみなす列があれば、付け替えで主キーが重なる行（canonical 側に既にある行）を先に消す。
+# subjects.tag_id は一意でないので、付け替えるだけ。
+TAG_REFERENCES: list[tuple[str, str, str | None, tuple[str, ...]]] = [
+    *[(table, "tag_id", None, (entity_col,)) for table, entity_col in JUNCTION_TABLES],
+    ("ask_tags", "tag_id", None, ("ask_id",)),
+    ("pins", "source_id", "{t}.source_type = 'tag'", ("target_type", "target_id")),
+    ("pins", "target_id", "{t}.target_type = 'tag'", ("source_type", "source_id")),
+    ("subjects", "tag_id", None, ()),
+]
+
+
+def _repoint_tag_references_with_conn(conn: sqlite3.Connection, from_id: int, to_id: int) -> None:
+    """from_id のタグを指す行を、TAG_REFERENCES に並ぶ列すべてで to_id へ付け替える。"""
+    for table, tag_col, cond, key_cols in TAG_REFERENCES:
+        scope_a = f" AND {cond.format(t='a')}" if cond else ""
+        scope_b = f" AND {cond.format(t='b')}" if cond else ""
+        if key_cols:
+            same_row = " AND ".join(f"b.{c} = a.{c}" for c in key_cols)
+            conn.execute(
+                f"DELETE FROM {table} AS a WHERE a.{tag_col} = ?{scope_a} AND EXISTS ("
+                f"SELECT 1 FROM {table} AS b WHERE b.{tag_col} = ?{scope_b} AND {same_row})",
+                (from_id, to_id),
+            )
+        conn.execute(
+            f"UPDATE {table} AS a SET {tag_col} = ? WHERE a.{tag_col} = ?{scope_a}",
+            (to_id, from_id),
+        )
+    # 別名→canonical のタグ同士の pin は、付け替えると自分自身への pin になるので消す
+    conn.execute(
+        "DELETE FROM pins WHERE source_type = 'tag' AND target_type = 'tag' "
+        "AND source_id = ? AND target_id = ?",
+        (to_id, to_id),
+    )
+
 
 def update_tag(
     tag: str,
@@ -802,7 +908,7 @@ def update_tag(
         notes: 教訓・運用ルールのテキスト（全文置換）
         canonical: エイリアス先タグ文字列。設定するとtagがcanonicalのエイリアスになる。
                    ""（空文字、空白のみも同じ）でエイリアス解除。上書き可能だが、旧canonical先に
-                   付け替え済みの紐付けは戻らない。
+                   付け替え済みの紐付けは戻らない。付け替える列は TAG_REFERENCES の一覧。
         rename: 新しいタグ名。namespace変更も可能（例: "hooks" → "domain:hooks"）。
                 新名が既存タグと衝突する場合はエラー。
         description: タグの短い説明文（最大100文字）。空文字はNULLに正規化される。
@@ -917,7 +1023,14 @@ def update_tag(
                 "UPDATE tags SET namespace = ?, name = ? WHERE id = ?",
                 (new_namespace, new_name, tag_id),
             )
+            # tag_vec は旧名の埋め込みなので消す。下で新しい名前の埋め込みを入れ、サーバー停止中で
+            # 入れられなければ、埋め込みの無いタグとして次のバックフィルが作る
+            conn.execute("DELETE FROM tag_vec WHERE rowid = ?", (tag_id,))
             conn.commit()
+
+            from src.services.embedding_service import generate_and_store_tag_embedding
+            generate_and_store_tag_embedding(tag_id, new_name)
+
             new_tag_str = f"{new_namespace}:{new_name}" if new_namespace else new_name
             return {"tag": tag_str, "renamed_to": new_tag_str, "updated": True}
 
@@ -1132,24 +1245,9 @@ def update_tag(
                 for r in rows:
                     affected_entities.append((etype, r[entity_col]))
 
-        # 紐付け付け替え: 中間テーブル4つ
-        for table, entity_col in JUNCTION_TABLES:
-            # 1. 重複する行を削除（canonical側IDが既に存在する場合）
-            conn.execute(
-                f"""
-                DELETE FROM {table} WHERE {entity_col} IN (
-                    SELECT a.{entity_col} FROM {table} a
-                    INNER JOIN {table} b ON a.{entity_col} = b.{entity_col}
-                    WHERE a.tag_id = ? AND b.tag_id = ?
-                ) AND tag_id = ?
-                """,
-                (tag_id, canonical_id, tag_id),
-            )
-            # 2. 残りを付け替え
-            conn.execute(
-                f"UPDATE {table} SET tag_id = ? WHERE tag_id = ?",
-                (canonical_id, tag_id),
-            )
+        # 紐付け付け替え: 記録・ask のタグ、tag の pin、対象（subjects）の対応タグ。
+        # 残すと ask のタグ絞り込み・tag の pin・check_in の対象のタグ一致から外れる
+        _repoint_tag_references_with_conn(conn, tag_id, canonical_id)
 
         conn.commit()
 
@@ -1248,6 +1346,21 @@ def _max_timestamp(a: str | None, b: str | None) -> str | None:
     return max(a, b)
 
 
+@dataclass
+class TagNotesReservation:
+    """tag notesの収集結果と、配信済みにした記録の控え。
+
+    notes: 返すnotes（collect_tag_notes_for_injectionの戻り値と同じ形）
+    key: _injected_tagsのキー（配信済みを記録しない経路ではNone）
+    reserved: 今回_injected_tagsへ登録したタグ
+    fresh_ids: 全文を返したタグのid（last_injected_atを書く対象）
+    """
+    notes: list[dict] | None = None
+    key: str | None = None
+    reserved: list[str] = field(default_factory=list)
+    fresh_ids: list[int] = field(default_factory=list)
+
+
 def collect_tag_notes_for_injection(
     conn: sqlite3.Connection,
     tag_strings: list[str],
@@ -1283,6 +1396,65 @@ def collect_tag_notes_for_injection(
         always_inject_namespaces対象のタグは常時全文注入という既存契約が優先されるため、
         decay判定の対象から除外される（ポインタ文言に縮退しない）。
     """
+    reservation = _collect_tag_notes(conn, tag_strings, session_id, always_inject_namespaces, mark)
+    if reservation.fresh_ids:
+        # 中間commit: resolve_tags（同ファイル内、force_new_tags/新規作成分岐）と同じ理由
+        # （呼び出し元の共有connに対する後続処理への影響回避）で、ここで先にcommitする。
+        _touch_last_injected_at(conn, reservation.fresh_ids)
+        conn.commit()
+    return reservation.notes
+
+
+def reserve_tag_notes_for_injection(
+    conn: sqlite3.Connection,
+    tag_strings: list[str],
+    session_id: str | None,
+    always_inject_namespaces: list[str] | None = None,
+) -> TagNotesReservation:
+    """collect_tag_notes_for_injection(mark=True)と同じnotesを集めるが、配信済みの記録を
+    応答を届けられるまで確定しない版（check_in用）。
+
+    _injected_tagsへの登録は今行い（同時に走る呼び出しへ二重に出さないため）、
+    last_injected_atは書かない。応答を返せたらconfirm_tag_notes_reservationで
+    last_injected_atを書き、失敗したらcancel_tag_notes_reservationで登録を外す
+    （届かなかったnotesを次の呼び出しで改めて出すため）。
+    """
+    return _collect_tag_notes(conn, tag_strings, session_id, always_inject_namespaces, True)
+
+
+def confirm_tag_notes_reservation(conn: sqlite3.Connection, reservation: TagNotesReservation) -> None:
+    """全文を返したタグのlast_injected_atを今にする。commitは呼び出し元が行う。"""
+    if reservation.fresh_ids:
+        _touch_last_injected_at(conn, reservation.fresh_ids)
+
+
+def cancel_tag_notes_reservation(reservation: TagNotesReservation) -> None:
+    """今回_injected_tagsへ登録したタグを外す（応答が届かなかったとき用）。"""
+    if reservation.key is None or not reservation.reserved:
+        return
+    with _injected_tags_lock:
+        _injected_tags.get(reservation.key, set()).difference_update(reservation.reserved)
+
+
+def _touch_last_injected_at(conn: sqlite3.Connection, tag_ids: list[int]) -> None:
+    placeholders_ids = ",".join("?" * len(tag_ids))
+    conn.execute(
+        f"UPDATE tags SET last_injected_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders_ids})",
+        tag_ids,
+    )
+
+
+def _collect_tag_notes(
+    conn: sqlite3.Connection,
+    tag_strings: list[str],
+    session_id: str | None,
+    always_inject_namespaces: list[str] | None,
+    mark: bool,
+) -> TagNotesReservation:
+    """collect_tag_notes_for_injectionの本体。last_injected_atは書かず、書く対象を返す。
+
+    _injected_tagsへの登録（mark時）はここで行い、登録したタグをreservedに控える。
+    """
     # session_idが解決できない呼び出し（mainのMCPリクエストコンテキスト外）は
     # _injected_tagsを読み書きしない（mark=False相当）。共有キーへの相乗りはしない。
     # サブエージェントからの呼び出しは親と別キーで追跡する（delivery_key参照）。
@@ -1302,6 +1474,7 @@ def collect_tag_notes_for_injection(
             normal_tags.append(t)
             normal_parsed.append((ns, name))
 
+    reservation = TagNotesReservation(key=key if effective_mark else None)
     if effective_mark and key is not None:
         with _injected_tags_lock:
             if key not in _injected_tags:
@@ -1312,6 +1485,7 @@ def collect_tag_notes_for_injection(
                 if t not in session_set
             ]
             session_set.update(t for t, _ in new_normal)
+        reservation.reserved = [t for t, _ in new_normal]
     else:
         # mark=False（またはsession_id未解決）: 全タグをクエリ対象にし、
         # _injected_tags は更新しない
@@ -1320,7 +1494,7 @@ def collect_tag_notes_for_injection(
     # クエリ対象: new_normal + always（always_tagsは毎回クエリ）
     parsed = [p for _, p in new_normal] + always_parsed
     if not parsed:
-        return None
+        return reservation
     placeholders = " OR ".join(["(namespace = ? AND name = ?)"] * len(parsed))
     params = [v for pair in parsed for v in pair]
     rows = conn.execute(
@@ -1331,7 +1505,7 @@ def collect_tag_notes_for_injection(
     ).fetchall()
 
     if not rows:
-        return None
+        return reservation
 
     results = []
     fresh_ids = []
@@ -1352,19 +1526,12 @@ def collect_tag_notes_for_injection(
         results.append({"tag": tag_str, "notes": row["notes"]})
         fresh_ids.append(row["id"])
 
-    if effective_mark and fresh_ids:
-        # 中間commit: resolve_tags（同ファイル内、force_new_tags/新規作成分岐）と同じ理由
-        # （呼び出し元の共有connに対する後続処理への影響回避）で、ここで先にcommitする。
-        # mark=False（またはsession_id未解決）の読み取り専用経路ではlast_injected_atも
-        # 更新しない（mark引数が副作用全般を制御する既存契約に合わせる）。
-        placeholders_ids = ",".join("?" * len(fresh_ids))
-        conn.execute(
-            f"UPDATE tags SET last_injected_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders_ids})",
-            fresh_ids,
-        )
-        conn.commit()
-
-    return results if results else None
+    # mark=False（またはsession_id未解決）の読み取り専用経路ではlast_injected_atも
+    # 更新しない（mark引数が副作用全般を制御する既存契約に合わせる）。
+    if effective_mark:
+        reservation.fresh_ids = fresh_ids
+    reservation.notes = results if results else None
+    return reservation
 
 
 def _decay_pointer_text(tag_str: str) -> str:
@@ -1381,6 +1548,37 @@ def _fold_pointer_text(tag_str: str) -> str:
         f"{tag_str} のnotesはcheck_inの字数の天井を超えたため、今回は全文表示を省略した。"
         "内容が必要な場合は search_tags(include_notes=True) で確認する。"
     )
+
+
+def _read_fold_pointer_text(tag_str: str) -> str:
+    """読み取り系ツールの字数の天井で畳んだタグのnotesを全文の代わりに示す1行ポインタ文言を返す。"""
+    return (
+        f"{tag_str} のnotesは応答の字数の天井を超えたため、今回は全文表示を省略した。"
+        "内容が必要な場合は search_tags(include_notes=True) で確認する。"
+    )
+
+
+def fold_read_tag_notes(notes: list[dict], cap_chars: int) -> None:
+    """読み取り経路（mark=False）のtag_notesを天井に収める（in-place）。
+
+    合計がcap_chars字を超える間、大きいnotesから順に1行ポインタへ縮退させる。
+    読み取り経路は配信済みの印を読みも書きもしないため、check_inの畳み
+    （checkin_tier_service._fold_tag_notes）と違って印を外す処理もポインタを
+    1回に絞る処理も行わない。全部ポインタにしても天井を超えるときはそれ以上縮めない。
+    """
+    from src.services import response_budget
+
+    sized = sorted(
+        (item for item in notes if isinstance(item, dict) and isinstance(item.get("tag"), str)),
+        key=lambda item: response_budget.measure_chars(item.get("notes", "")),
+        reverse=True,
+    )
+    for item in sized:
+        if response_budget.measure_chars(notes) <= cap_chars:
+            break
+        pointer = _read_fold_pointer_text(item["tag"])
+        if len(item.get("notes") or "") > len(pointer):
+            item["notes"] = pointer
 
 
 def _set_tag_notes_by_id_with_conn(
@@ -1520,59 +1718,43 @@ def demote_tag_notes(
 ) -> dict:
     """tag notesの指定セクションを資材へ逐語退避し、notesを縮小する（demote/archive tag notes to a material）。
 
-    ## tag notes 記述規約(正典)
+    ## tag notes 記述規約(正典。update_tag等には要約と本docstringへの参照のみ置く)
 
-    tag notesに全文で置いてよいのは「そのタグに触れる者が最初に知るべき、行動を
-    変える取扱注意」だけである。種別ごとの扱いは以下の通り。
+    notesに全文で置いてよいのは「そのタグに触れる者が最初に知るべき、行動を変える取扱注意」だけである。
 
     | 種別 | notesに置く量 | 置き場所(正典) |
     |---|---|---|
-    | 教訓・落とし穴(そのタグ固有・現役) | 全文 | notes自身 |
+    | 教訓・落とし穴(タグ固有・現役) | 全文 | notes自身 |
     | 仕様スナップショット | 1行ポインタ | コード / docs / decision |
-    | 状態・進行ジャーナル(「YYYY-MM-DD時点で〜中」等) | 0行。書くこと自体を禁止 | activity / topic / log |
+    | 状態・進行ジャーナル(「〜時点で〜中」等) | 0行。書かない | activity / topic / log |
     | 運用手順 | 1行ポインタ | docs配下、または資材 |
     | 歴史記録 | 1行ポインタ、または0行 | 資材 |
-    | 環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
+    | 特定の機械・repoの事実(IP・入っている道具等) | 0行 | set_subjectのfacts(check_inに出る) |
+    | その他の環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
-    既に書かれてしまった分は本ツールで資材へ逐語退避してから縮める。縮小と退避は
-    必ず同時に行うこと(引き先が無い状態で縮めるとその場で情報が消える)。本ツールは
-    退避書き込みとnotes縮小を1トランザクションにまとめており、notesの書き込みが
-    文字数上限(4000字)で拒否された場合は退避書き込み側も含めて全体がロールバック
-    され、退避先資材は作られずに残る。
+    既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
+    1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。
 
-    この規約は tag notes に触れる全てのツール呼び出しへ配る正典であり、update_tag
-    等の他ツールのdocstringには要約と本docstringへの参照のみを置く。
-
-    ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節参照)
+    ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節)
 
     tag: 対象タグ。
-    sections: 退避する見出しテキストの配列("## "の有無は問わず正規化して照合)。
-        存在しない見出しはSECTION_NOT_FOUND、重複見出しはAMBIGUOUS_SECTIONで拒否。
-        前文(最初の"## "行より前)は退避対象にできない。
-    mode: "pointer"(既定)=退避後にnotes末尾へ1行ポインタを残す(索引は1セクションに
-        集約・重複排除)。"drop"=ポインタも残さない。
-    archive_material_id: 既存の退避先資材へ追記(省略時は新規作成)。retract済み・
-        存在しないIDはVALIDATION_ERROR。
+    sections: 退避する見出しの配列("## "の有無は不問)。無い見出しはSECTION_NOT_FOUND、重複見出しは
+        AMBIGUOUS_SECTION。最初の"## "行より前の前文は退避できない。
+    mode: "pointer"(既定)=notes末尾に1行ポインタを残す(索引は1セクションに集約)。"drop"=残さない。
+    archive_material_id: 既存の退避先資材へ追記(省略時は新規。retract済み・不在はVALIDATION_ERROR)。
     archive_tags: 退避先資材のタグ(省略時 [tag, "tag-notes-archive"])。
     reason: 退避理由の1行(退避先資材の冒頭に入る)。
 
     ## 返り値
 
-    成功時: {tag, material_id, material_title, material_created, demoted_sections,
-    pointers_added, notes_length: {before, after, ceiling, over_budget},
-    citations_converted}。
+    成功時: {tag, material_id, material_title, material_created, demoted_sections, pointers_added,
+    notes_length: {before, after, ceiling, over_budget}, citations_converted}。
+    over_budgetがTrueの間は縮む更新以外の追記が拒否され続ける(ラチェット則)。整理の終了はdemote回数でなく
+    over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
+    件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
 
-    notes_length.over_budget が True の間は、縮む更新以外のあらゆる追記が拒否され
-    続ける(ラチェット則)。整理の終了条件はdemote回数でなくover_budgetがFalseに
-    なったかで判定すること。
-
-    citations_converted は退避先資材の本文中で生ID参照が {{cite:...}} へ変換された
-    件数。notesに残した側はバイト同一を保証するが、退避先はこの変換分だけ表記が
-    変わりうる。
-
-    失敗時: {"error": {"code": str, "message": str}}
-    (NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION / VALIDATION_ERROR /
-     CONSTRAINT_VIOLATION / DATABASE_ERROR)
+    失敗時: {"error": {"code": str, "message": str}}(NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION /
+    VALIDATION_ERROR / CONSTRAINT_VIOLATION / DATABASE_ERROR)
     """
     # NOTE: 上記docstringは main.py の demote_tag_notes ツールdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。

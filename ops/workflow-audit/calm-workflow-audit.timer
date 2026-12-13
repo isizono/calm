@@ -1,0 +1,9 @@
+[Unit]
+Description=Run CALM workflow audit daily
+
+[Timer]
+OnCalendar=*-*-* 06:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

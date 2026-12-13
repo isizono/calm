@@ -4,8 +4,26 @@ hookが利用する状態ファイル（block_count, transcript_offset, current_
 checked_in_activity）とイベントファイル（events_{session_id}.jsonl）の
 読み書きを一元管理する。標準ライブラリのみに依存。
 """
+import contextlib
 import json
+import os
 from pathlib import Path
+
+
+def _pid_alive(pid: int) -> bool:
+    """pidのプロセスが生きているか。判定できなければ生きているとみなす（消さない側に倒す）。
+
+    Windowsのos.killはシグナル0でも相手を終了させるので使わず、常に生きているとみなす。
+    """
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 class HookState:
@@ -34,7 +52,22 @@ class HookState:
             return None
 
     def _write(self, path: Path, value: str) -> None:
-        path.write_text(value, encoding="utf-8")
+        # 裏で待つhook（ask_answer_rewake_hook）と表のhookが同じファイルを読み書きするので、
+        # 読む側が書きかけの空ファイルを見ないよう、一時ファイルに書いて置き換える。
+        # 置き換えに失敗したとき（Windowsで相手がファイルを開いている瞬間の共有違反。
+        # POSIXでは同じディレクトリ内のos.replaceは失敗しない）だけ直接書く。直接書くと
+        # 書きかけを読まれうるが、Windowsでの一瞬の競合に限られる。stderrには出さない
+        # （裏で待つhookはstderrを起床文としてClaudeに渡すので、混ざると読ませてしまう）。
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(value, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            path.write_text(value, encoding="utf-8")
 
     def _delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)
@@ -108,6 +141,21 @@ class HookState:
     def set_recording_obligation_fired(self) -> None:
         self._write(self._path("recording_obligation_fired"), "1")
 
+    # --- checkin_block_fired ---
+    #
+    # check-in強制block(猶予ターンを過ぎてもcheck_in/add_activityが無いときのblock)
+    # の発火済みフラグ。猶予ターン「ちょうど」で判定すると、1回のStopの間に
+    # 人の発話以外のuserエントリが入ってターン数が飛んだときや、resumeで
+    # transcriptを先頭から読み直したときに一度も発火しない。「猶予ターン以降で
+    # 未発火」で判定し、1セッション1回をこのフラグで保証する（compactをまたいで
+    # 残す。resume・clear・startupでは消える）。
+
+    def get_checkin_block_fired(self) -> bool:
+        return self._path("checkin_block_fired").exists()
+
+    def set_checkin_block_fired(self) -> None:
+        self._write(self._path("checkin_block_fired"), "1")
+
     # --- current_turn ---
 
     def get_current_turn(self) -> int:
@@ -144,6 +192,91 @@ class HookState:
     def set_checked_in_at(self, ts: str) -> None:
         self._write(self._path("checked_in_at"), ts)
 
+    # --- absent_ask（返事待ちのまま人が戻らない依頼をaskにする仕組み。hooks/absent_ask_hook.py） ---
+    #
+    # absent_ask_gen: 待っているhookの世代。Stop・人の発話・clearで変わり、変わったら
+    #   古い世代のhookは何もせず降りる
+    # absent_ask_pending: askにする前の依頼（JSON。gen・request・message・cwd・minutes・
+    #   since=待ち始めた時刻）。人以外のターンをはさんでも消さず、次のStopが引き継ぐ
+    # absent_ask_returned: 人が戻ってきたときに取り消した世代
+    # 作ったaskは状態に持たず、stop-escalationタグとfirst_seen_session_idでDBから引く
+
+    def get_absent_ask_gen(self) -> str | None:
+        return self._read_str(self._path("absent_ask_gen"))
+
+    def set_absent_ask_gen(self, gen: str) -> None:
+        self._write(self._path("absent_ask_gen"), gen)
+
+    def clear_absent_ask_gen(self) -> None:
+        self._delete(self._path("absent_ask_gen"))
+
+    def get_absent_ask_returned(self) -> str | None:
+        """人が戻ってきたときに取り消した世代（作成中のhookが作ったaskを取り下げる目印）。"""
+        return self._read_str(self._path("absent_ask_returned"))
+
+    def set_absent_ask_returned(self, gen: str) -> None:
+        self._write(self._path("absent_ask_returned"), gen)
+
+    def get_absent_ask_pending(self) -> dict | None:
+        raw = self._read_str(self._path("absent_ask_pending"))
+        if raw is None:
+            return None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def set_absent_ask_pending(self, pending: dict) -> None:
+        self._write(self._path("absent_ask_pending"), json.dumps(pending, ensure_ascii=False))
+
+    def clear_absent_ask_pending(self) -> None:
+        self._delete(self._path("absent_ask_pending"))
+
+    # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
+    #
+    # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、
+    #   変わったら古い世代のhookは何もせず降りる。/clearでsession_idが変わっても
+    #   古いhookを降ろせるよう、Claude Codeのプロセス（CLAUDE_PID）単位で持つ
+    #   （idle_sweep_ownerで得た持ち主のHookStateに書く）
+    # idle_sweep_fired: 最後に掃除を促した人の発話の識別子（session_id単位）。
+    #   同じ発話で二度起こさない
+
+    @staticmethod
+    def idle_sweep_owner(session_id: str) -> str:
+        pid = os.environ.get("CLAUDE_PID")
+        return f"pid{pid}" if pid else session_id
+
+    @classmethod
+    def cancel_idle_sweep(cls, session_id: str) -> None:
+        """放置時の掃除を待っているhookを降ろす（このプロセスとこのセッションの両方）。"""
+        for owner in {cls.idle_sweep_owner(session_id), session_id}:
+            if owner:
+                cls(owner).clear_idle_sweep_gen()
+
+    def get_idle_sweep_gen(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_gen"))
+
+    def set_idle_sweep_gen(self, gen: str) -> None:
+        self._write(self._path("idle_sweep_gen"), gen)
+
+    def clear_idle_sweep_gen(self) -> None:
+        self._delete(self._path("idle_sweep_gen"))
+
+    def get_idle_sweep_fired(self) -> str | None:
+        return self._read_str(self._path("idle_sweep_fired"))
+
+    def set_idle_sweep_fired(self, key: str) -> None:
+        self._write(self._path("idle_sweep_fired"), key)
+
+    # --- ask_waiter_gen（Stopで張る回答待ちの世代。hooks/ask_waiter_hook.py） ---
+
+    def get_ask_waiter_gen(self) -> str | None:
+        return self._read_str(self._path("ask_waiter_gen"))
+
+    def set_ask_waiter_gen(self, gen: str) -> None:
+        self._write(self._path("ask_waiter_gen"), gen)
+
     # --- notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧） ---
 
     def get_notified_ask_ids(self) -> set[int]:
@@ -162,12 +295,66 @@ class HookState:
     def add_notified_ask_ids(self, ask_ids: list[int]) -> None:
         if not ask_ids:
             return
-        merged = sorted(self.get_notified_ask_ids() | set(ask_ids))
-        self._write(self._path("notified_ask_ids"), "\n".join(str(a) for a in merged))
+        with self._ask_ids_lock():
+            merged = sorted(self.get_notified_ask_ids() | set(ask_ids))
+            self._write(self._path("notified_ask_ids"), "\n".join(str(a) for a in merged))
+
+    # --- reminded_open_ask_ids（人が戻ったときに「まだ開いている」と知らせたask_id一覧） ---
+    #
+    # このセッションが積んだaskがまだ開いたまま人がこのセッションに戻ってきたら、
+    # 会話の中で片付いた可能性があるので一度だけ知らせる（hooks/ask_notify_section.py
+    # build_open_ask_reminder_lines）。同じaskを発話のたびに出さないための印。compactでは残し、
+    # resume（開き直し）では消す。翌日開き直して会話で答えた人のために、もう一度知らせる。
+
+    def get_reminded_open_ask_ids(self) -> set[int]:
+        try:
+            content = self._path("reminded_open_ask_ids").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        ids: set[int] = set()
+        for line in content.splitlines():
+            try:
+                ids.add(int(line.strip()))
+            except ValueError:
+                continue
+        return ids
+
+    def add_reminded_open_ask_ids(self, ask_ids: list[int]) -> None:
+        if not ask_ids:
+            return
+        with self._ask_ids_lock():
+            merged = sorted(self.get_reminded_open_ask_ids() | set(ask_ids))
+            self._write(self._path("reminded_open_ask_ids"), "\n".join(str(a) for a in merged))
+
+    @contextlib.contextmanager
+    def _ask_ids_lock(self):
+        """askのid一覧（追跡・知らせ済み）の読み直し→書き込みを、同じセッションの
+        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。
+
+        取れなければ（10秒）ロック無しで進める（状態ファイルの更新を止めない）。
+        filelockが無い環境でもロック無しで動く（このモジュールは標準ライブラリだけで動く）。
+        """
+        try:
+            import filelock
+        except ImportError:
+            yield
+            return
+        lock_dir = self.BASE_DIR / "locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = filelock.FileLock(str(lock_dir / f"ask_ids_{self._session_id_safe}.lock"), timeout=10)
+        try:
+            lock.acquire()
+        except filelock.Timeout:
+            yield
+            return
+        try:
+            yield
+        finally:
+            lock.release()
 
     # --- tracked_ask_ids（このセッションがadd_askし通知待ちで追跡中のask_id一覧） ---
     #
-    # add_ask/unsubscribe_askの呼び出し検出（hooks/hook_transcript.py
+    # add_ask/resolve_ask(unsubscribe)の呼び出し検出（hooks/hook_transcript.py
     # extract_ask_registrations）はStop hookが行い、その結果をここに反映する。
     # SessionStart/UserPromptSubmit hookはここに記録されたask_id一覧を使って
     # get_asksへ直接問い合わせるだけで、identity解決（resolve_identity_by_
@@ -198,27 +385,63 @@ class HookState:
         """追跡対象にask_idを追記する（重複は無視、出現順を維持）。"""
         if not ask_ids:
             return
-        existing = self.get_tracked_ask_ids()
-        seen = set(existing)
-        merged = list(existing)
-        for aid in ask_ids:
-            if aid not in seen:
-                merged.append(aid)
-                seen.add(aid)
-        self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in merged))
+        with self._ask_ids_lock():
+            existing = self.get_tracked_ask_ids()
+            seen = set(existing)
+            merged = list(existing)
+            for aid in ask_ids:
+                if aid not in seen:
+                    merged.append(aid)
+                    seen.add(aid)
+            self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in merged))
 
     def remove_tracked_ask_ids(self, ask_ids: list[int]) -> None:
         """指定ask_idを追跡対象から外す（get_asksで消費済みになったもの、
-        またはunsubscribe_askされたもの）。空になったらファイルごと削除する。
+        またはresolve_ask(action="unsubscribe")されたもの）。空になったらファイルごと削除する。
         """
         if not ask_ids:
             return
+        with self._ask_ids_lock():
+            self._remove_tracked_unlocked(ask_ids)
+
+    def _remove_tracked_unlocked(self, ask_ids: list[int]) -> None:
         remove_set = set(ask_ids)
         remaining = [a for a in self.get_tracked_ask_ids() if a not in remove_set]
         if remaining:
             self._write(self._path("tracked_ask_ids"), "\n".join(str(a) for a in remaining))
         else:
             self._delete(self._path("tracked_ask_ids"))
+
+    # --- delivered_ask_ids（このセッションに回答を知らせ終えたask_id一覧） ---
+    #
+    # 回答の知らせ方は二通りある。add_ask直後から待つhook（ask_answer_rewake_hook）
+    # がセッションを起こす経路と、次の発話・SessionStartで一覧に出す経路
+    # （ask_notify_section）。どちらかで知らせたらここに入れ、もう一方では
+    # 出さない。Stopがtranscriptを読み直した（resume等）ときに、知らせ終えた
+    # askを追跡に戻さないためにも使う。
+
+    def get_delivered_ask_ids(self) -> set[int]:
+        path = self._path("delivered_ask_ids")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        ids: set[int] = set()
+        for line in content.splitlines():
+            try:
+                ids.add(int(line.strip()))
+            except ValueError:
+                continue
+        return ids
+
+    def mark_asks_delivered(self, ask_ids: list[int]) -> None:
+        """回答を知らせ終えたaskを記録し、追跡対象から外す。"""
+        if not ask_ids:
+            return
+        with self._ask_ids_lock():
+            merged = sorted(self.get_delivered_ask_ids() | set(ask_ids))
+            self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
+            self._remove_tracked_unlocked(ask_ids)
 
     # --- events.jsonl ---
 
@@ -258,16 +481,31 @@ class HookState:
 
     # compact時にクリア対象から除外するprefix。tracked_ask_ids（このセッションが
     # add_askし通知待ちで追跡中のask_id一覧）はcompactをまたいで生存すべき情報
-    # のため保持する（resume/clear/startupではクリアされる。質問者セッションが
-    # 実質終わった扱いとみなし、以降の回収はpull（check_in/get_asks）に委ねる
-    # 設計）。
+    # のため保持する（resumeでも保持する。下のRESUME_PRESERVE参照）。
     # notified_ask_ids（check_in先と隣の作業のaskとして既に知らせたask_id一覧）も
     # 保持する。compactで消すと、直後のStopがtranscriptを先頭から読み直して
     # check_in先とcheck_in時刻を元の値で復元し、知らせ済みのaskをもう一度知らせてしまう。
     # sanitize_offset / sanitize_failure_count も同様にセッション単位の進行状態
     # であり、compactで消すとsanitize_backfill_hookの冪等な再開とループ防止
     # ガードがcompactごとにリセットされてしまうため保持する。
-    COMPACT_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "sanitize_offset", "sanitize_failure_count"})
+    # checkin_block_fired（check-in強制blockの発火済み）も保持する。compactで消すと、
+    # 直後のStopがtranscriptを先頭から読み直してターン数がすぐ猶予を越え、
+    # check_inしないと決めたセッションをcompactのたびにもう一度blockしてしまう。
+    # idle_sweep_fired（放置時の掃除を促した人の発話）も保持する。消すとcompact後に
+    # 同じ発話でもう一度起こしてしまう。
+    # ask_waiter_gen（Stopで張ったaskの回答待ちの世代）も保持する。消すと、ターンの
+    # 途中で自動compactが起きたときに、そのターンの残りの間は待機が抜けてしまう。
+    COMPACT_PRESERVE = frozenset({
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
+        "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
+        "ask_waiter_gen", "reminded_open_ask_ids",
+    })
+
+    # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
+    # 知らせ済みの一覧は残す。消すと、開き直した後に届いた回答が知らされず
+    # （待っていたhookはセッション終了と一緒に止まっている）、逆にStopが
+    # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
+    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids"})
 
     @classmethod
     def clear_session(cls, session_id: str, *, preserve: set[str] | None = None) -> None:
@@ -292,6 +530,17 @@ class HookState:
                 f.unlink(missing_ok=True)
             except OSError:
                 pass
+        # _write の一時ファイル（.{name}.{pid}.tmp）は、置き換える前に書いたプロセスが
+        # 止められると残る。書いたプロセスがもう居ないものだけ消す（書いている最中の
+        # 相手の一時ファイルは消さない）。
+        for f in cls.BASE_DIR.glob(f".*{suffix}.*.tmp"):
+            pid_part = f.name[: -len(".tmp")].rsplit(".", 1)[-1]
+            if not pid_part.isdigit() or _pid_alive(int(pid_part)):
+                continue
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
         # events.jsonl は命名規則が異なるので個別削除
         if "events" not in preserve:
             events_file = cls.BASE_DIR / f"events_{session_id_safe}.jsonl"
@@ -305,17 +554,20 @@ class HookState:
         """SessionStartのsourceに応じてセッションの状態を消す（hook_state.py clear の本体）。
 
         - compact: COMPACT_PRESERVE のファイルを残して消す
-        - resume: 全部消したうえで、まだ配達していないnudgeイベントだけを書き戻す。
-          前のターンのStopが積んだnudgeは次のUserPromptSubmitで配達されるが、
-          codex exec resume はターンごとに起動し直して SessionStart(resume) が走るため、
-          ここで消すと配達前に失われる（#911）。tool等のほかのイベントは、
-          transcript_offset が消えるので次のStopがtranscriptの先頭から作り直す
-          （残すと二重になる）
+        - resume: RESUME_PRESERVE のファイルを残して消したうえで、まだ配達していない
+          nudgeイベントだけを書き戻す。前のターンのStopが積んだnudgeは次の
+          UserPromptSubmitで配達されるが、codex exec resume はターンごとに起動し直して
+          SessionStart(resume) が走るため、ここで消すと配達前に失われる。tool等の
+          ほかのイベントは、transcript_offset が消えるので次のStopがtranscriptの先頭から
+          作り直す（残すと二重になる）
         - それ以外（startup・clear等）: 全部消す
         """
-        preserve = set(cls.COMPACT_PRESERVE) if source == "compact" else None
+        preserve: set[str] | None = None
         pending: list[dict] = []
-        if source == "resume":
+        if source == "compact":
+            preserve = set(cls.COMPACT_PRESERVE)
+        elif source == "resume":
+            preserve = set(cls.RESUME_PRESERVE)
             pending = [
                 e for e in cls(session_id).read_events() if e.get("e") == "nudge" and not e.get("consumed")
             ]
@@ -341,8 +593,20 @@ if __name__ == "__main__":
         HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
 
     if len(sys.argv) >= 2 and sys.argv[1] == "clear":
-        data = json.loads(read_stdin_text())
+        # 他のhookと同じく、空・JSONでない入力では何もせず抜ける
+        raw = read_stdin_text()
+        if not raw.strip():
+            sys.exit(0)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            sys.exit(0)
+        if not isinstance(data, dict):
+            sys.exit(0)
         session_id = data.get("session_id", "")
         source = data.get("source")
         if session_id:
             HookState.clear_for_source(session_id, source)
+            # /clear・resumeでsession_idが変わっても、同じプロセスで待っている
+            # 放置時の掃除のhookを降ろす（hooks/idle_sweep_hook.py）
+            HookState.cancel_idle_sweep(session_id)

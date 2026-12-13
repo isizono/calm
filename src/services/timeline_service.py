@@ -4,7 +4,7 @@
 """
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 from src.db import get_connection
 from src.services.readable_id import strip_entity_id_inplace
@@ -33,7 +33,8 @@ def get_timeline(
         topic_id: トピックID（activity_idと排他）
         activity_id: アクティビティID（topic_idと排他）
         entity_types: 取得するエンティティ型のリスト（"decision","log","material"のサブセット、未指定で全型）
-        before: ページネーション用カーソル（ISO 8601形式のcreated_at、descでの前方ページネーション用）
+        before: ページネーション用カーソル（ISO 8601形式のcreated_at、descでの前方ページネーション用）。
+            区切りは空白でも'T'でもよく、タイムゾーン付きはUTCに直して比べる（無しはUTCとみなす）
         limit: 取得件数上限（デフォルト50、最大100）
         order: ソート方向（"desc"または"asc"、デフォルト"desc"）
 
@@ -84,7 +85,7 @@ def get_timeline(
     # before バリデーション
     if before is not None:
         try:
-            datetime.fromisoformat(before)
+            before_dt = datetime.fromisoformat(before)
         except (ValueError, TypeError):
             return {
                 "error": {
@@ -92,6 +93,13 @@ def get_timeline(
                     "message": f"Invalid before value: '{before}'. Must be ISO 8601 format (e.g. '2025-01-01 00:00:00')",
                 }
             }
+
+        # created_at は UTC の 'YYYY-MM-DD HH:MM:SS' で、比べるのは文字列。'T' 区切りや
+        # タイムゾーン付きのまま比べると時刻の順にならないので、同じ形に直しておく
+        # （秒未満があれば残す。'... HH:MM:SS' はそれより前として比べられる）
+        if before_dt.tzinfo is not None:
+            before_dt = before_dt.astimezone(UTC).replace(tzinfo=None)
+        before = before_dt.isoformat(sep=" ")
 
     # order バリデーション
     if order not in ("asc", "desc"):
@@ -158,11 +166,14 @@ def get_timeline(
             # decision_supersedesは多対多のスキーマだが、APIレスポンスのreplaces/replaced_byは
             # {type, id}のスカラーと定義されているため、最新の1件のみ返す。
             # created_atが同一秒で並んだ場合は選択列のid降順で決定的に1件へ絞る
-            # （最新superseder判定を supersede_service 側と一致させる）。
+            # （最新superseder判定を supersede_service 側と一致させる。replaced_byは
+            # get_superseded_by_batchと同じく、取り下げられた後継を数えない）。
             union_parts.append(
                 f"SELECT DISTINCT d.id, 'decision' AS type, COALESCE(d.title, d.decision) AS title, d.created_at,"
                 f" (SELECT target_id FROM decision_supersedes WHERE source_id = d.id AND kind = 'replaces' ORDER BY created_at DESC, target_id DESC LIMIT 1) AS replaces_id,"
-                f" (SELECT source_id FROM decision_supersedes WHERE target_id = d.id AND kind = 'replaces' ORDER BY created_at DESC, source_id DESC LIMIT 1) AS replaced_by_id"
+                f" (SELECT s.source_id FROM decision_supersedes s JOIN decisions n ON n.id = s.source_id"
+                f"  WHERE s.target_id = d.id AND s.kind = 'replaces' AND n.retracted_at IS NULL"
+                f"  ORDER BY s.created_at DESC, s.source_id DESC LIMIT 1) AS replaced_by_id"
                 f" FROM decisions d"
                 f" JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id"
                 f"                 AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'"

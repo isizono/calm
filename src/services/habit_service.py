@@ -15,6 +15,8 @@ _ALWAYS_PROMOTION_MAX_CONTENT_CHARS = 100
 def get_active_habit_contents_with_conn(conn) -> list[str]:
     """有効かつtrigger_mode='always'な振る舞いのcontent一覧を取得する（conn共有版）。
 
+    有効は active=1 かつ status='active'。archived にしただけの habit も配らない
+    （どちらの列を正にするかは未決のため、今は両方を見る）。
     id昇順で返す（habit_projectionのハッシュ比較が同一DB状態から決定論的な出力を
     要求するため）。
 
@@ -22,7 +24,8 @@ def get_active_habit_contents_with_conn(conn) -> list[str]:
         [content, ...]
     """
     rows = conn.execute(
-        "SELECT content FROM habits WHERE active = 1 AND trigger_mode = 'always' ORDER BY id"
+        "SELECT content FROM habits WHERE active = 1 AND status = 'active' "
+        "AND trigger_mode = 'always' ORDER BY id"
     ).fetchall()
     return [r["content"] for r in rows]
 
@@ -225,10 +228,16 @@ def get_habits(active: bool = True, habit_id: int | None = None) -> dict:
                 "status": habit["status"],
             })
 
-        return {
+        result = {
             "habits": habits,
             "total_count": len(habits),
         }
+        if habit_id is not None:
+            # last_recalled_atの更新で、減衰してマニフェストから外れていたhabitが
+            # 戻りうる。投影ファイルにも反映する（本文が変わらなければハッシュ一致で書かない）
+            from src.services import habit_projection
+            habit_projection.export_and_annotate(result)
+        return result
 
     except Exception as e:
         return {
@@ -245,10 +254,13 @@ _VALID_TRIGGER_MODES = ("always", "intelligently")
 
 
 def _always_pool_total_with_conn(conn) -> int:
-    """有効かつtrigger_mode='always'なhabitのcontent合計文字数を返す。"""
+    """有効（active=1 かつ status='active'）でtrigger_mode='always'なhabitのcontent合計文字数を返す。
+
+    配信する集合（get_active_habit_contents_with_conn）と同じ条件で数える。
+    """
     row = conn.execute(
         "SELECT COALESCE(SUM(LENGTH(content)), 0) AS total FROM habits "
-        "WHERE active = 1 AND trigger_mode = 'always'"
+        "WHERE active = 1 AND status = 'active' AND trigger_mode = 'always'"
     ).fetchone()
     return row["total"]
 
@@ -262,6 +274,8 @@ def _check_always_promotion_gate_with_conn(
     content: str | None,
     trigger_mode: str | None,
     active: bool | None,
+    pre_status: str = "active",
+    status: str | None = None,
 ) -> dict | None:
     """always昇格ゲートを検査する。違反時はエラー辞書、問題なければNoneを返す。
 
@@ -275,12 +289,14 @@ def _check_always_promotion_gate_with_conn(
     「trigger_mode='always'とactive=Falseを同時指定してゲートをすり抜けてから
     再有効化する」経路、および「昇格後にtrigger_modeを指定せずcontentだけを
     100字以上へ伸長する」経路の両方を塞ぐ。
-    プール合計の増分についてのラチェット検査は、post_active=Trueの場合のみ課す
-    （無効化される/されたままのentryは実際のプール集計に含まれないため）。
+    プール合計の増分についてのラチェット検査は、更新後に active=True かつ
+    status='active' の場合のみ課す（無効化・archived のentryは実際のプール集計に
+    含まれないため）。
     """
     post_content = content if content is not None else pre_content
     post_trigger_mode = trigger_mode if trigger_mode is not None else pre_trigger_mode
     post_active = active if active is not None else bool(pre_active)
+    post_status = status if status is not None else pre_status
 
     if post_trigger_mode != "always":
         return None
@@ -300,11 +316,11 @@ def _check_always_promotion_gate_with_conn(
             }
         }
 
-    if not post_active:
+    if not post_active or post_status != "active":
         return None
 
     old_total = _always_pool_total_with_conn(conn)
-    pre_in_pool = bool(pre_active) and pre_trigger_mode == "always"
+    pre_in_pool = bool(pre_active) and pre_status == "active" and pre_trigger_mode == "always"
     new_total = old_total - (len(pre_content) if pre_in_pool else 0) + len(post_content)
     capacity = ALWAYS_POOL_CAPACITY
 
@@ -423,12 +439,17 @@ def update_habit(
 
     conn = get_connection()
     try:
+        # 存在チェックとalwaysプールのラチェット検査を書き込みと同じトランザクションで
+        # 行う。DEFERREDのままだと並行する2つの昇格が同じ変更前合計を読んで両方通り、
+        # プールがmax(変更前合計, 定員)を超えうる
+        conn.execute("BEGIN IMMEDIATE")
         # 存在チェック
         row = conn.execute(
             "SELECT * FROM habits WHERE id = ?",
             (habit_id,),
         ).fetchone()
         if not row:
+            conn.rollback()
             return {
                 "error": {
                     "code": "NOT_FOUND",
@@ -444,8 +465,11 @@ def update_habit(
             content=content,
             trigger_mode=trigger_mode,
             active=active,
+            pre_status=row["status"],
+            status=status,
         )
         if gate_error is not None:
+            conn.rollback()
             return gate_error
 
         # 動的SQL構築

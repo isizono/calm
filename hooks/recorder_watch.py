@@ -19,10 +19,9 @@ run_dirはコマンドライン引数で受け取る（記録役のcwdは全セ�
 
 メインのtranscriptはClaudeCodeHarnessの差分読み（`read_transcript_entries_
 from_offset`）を使わず、本モジュール内で改めてバイト単位に読み直す。
-harness側は読みかけの末尾行（改行未到達）の分もオフセットへ含めてしまう
-契約のため、そのまま使うと書きかけの行を「読了済み」として飲み込み、
-完成を待たずに消えてしまう。1エントリの正規化（`to_entry`）だけは
-ClaudeCodeHarnessを再利用する。
+片の区切りに1行ごとの終端オフセットが要るのに対し、harness側は読んだ
+範囲全体の終端オフセットしか返さないため。1エントリの正規化（`to_entry`）
+だけはClaudeCodeHarnessを再利用する。
 
 tmux・flockに依存するためWindowsには移植しない。`main()`はWindowsでは
 何もせず即座に戻る。`import fcntl`はその手前に到達しないコード
@@ -46,6 +45,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.hook_db_path import resolve_db_path
 from hooks.hook_state import HookState
 from hooks.hook_transcript import (
     _extract_short_name,
@@ -53,14 +53,12 @@ from hooks.hook_transcript import (
     extract_last_activity_id,
 )
 from hooks.recorder_marker import remove_marker, touch_marker
-from src.env_compat import env_get
+from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
 from src.harness.claude_code import ClaudeCodeHarness
 from src.harness.interface import TranscriptEntry
 from src.infra.lock_file import is_process_alive
 from src.infra.process_signature import process_start_signature
-
-DEFAULT_DB_PATH = Path.home() / ".claude" / ".claude-code-memory" / "discussion.db"
 
 POLL_INTERVAL_SECONDS = 10
 
@@ -331,7 +329,7 @@ def _total_chars(chunkable: list[_Line]) -> int:
 
 
 def _resolve_db_path() -> str:
-    return env_get("CALM_DB_PATH", str(DEFAULT_DB_PATH))
+    return resolve_db_path()
 
 
 def _topic_candidates(db_path: str, activity_id: int | None) -> list[dict] | None:
@@ -341,6 +339,9 @@ def _topic_candidates(db_path: str, activity_id: int | None) -> list[dict] | Non
     """
     if activity_id is None:
         return []
+    if is_remote_connection():
+        # activity_idはリモートのDBの番号。ローカルDBでは引けない（不明として扱う）
+        return None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     except sqlite3.Error:
@@ -618,7 +619,7 @@ def _spawn_detached_restart(
 def _spawn_detached_stop(calm_root: Path, run_dir: Path, main_sid: str) -> None:
     """古い記録役の停止を、切り離したプロセスとして起動する。
 
-    `hooks.recorder_autostart_hook`のSessionStart hookから、/clear・resumeで
+    `hooks.recorder_session_hook`のSessionStart hookから、/clear・resumeで
     不要になった古い記録役を止めるために呼ばれる。tmux kill-sessionの
     タイムアウトでSessionStart自体をブロックしないよう、`_spawn_detached_
     restart`と同じく切り離したプロセス（`scripts/recorder.py stop`）に行わ

@@ -1386,3 +1386,33 @@ class TestSessionStartHookNoGoalInjection:
         assert "この一文はSessionStartには出てはならない" not in context
         assert "Claudeが自力で進められる条件" not in context
         assert "goal_id_raw" not in context
+
+
+@pytest.mark.parametrize(("days", "status"), [(None, "shelved"), ("0", "in_progress"), ("30", "in_progress")])
+def test_oneoff_autoclose_follows_env_var(temp_db, days, status):
+    """CALM_ONEOFF_AUTOCLOSE_DAYSが未設定なら20日止まった一回きりの相談を閉じ、0と30なら閉じない。"""
+    from src.services.activity_service import add_activity, update_activity
+
+    activity_id = add_activity(
+        "観葉植物の相談", "d", ["domain:chat", "intent:discuss"], check_in=False
+    )["activity_id"]
+    update_activity(activity_id, status="in_progress")
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE activities SET updated_at = datetime('now', '-20 days') WHERE id = ?",
+            (activity_id,),
+        )
+        conn.commit()
+        output = _run_session_start_hook(
+            temp_db,
+            extra_env={"CALM_ONEOFF_AUTOCLOSE_DAYS": days} if days is not None else None,
+            env_remove=None if days is not None else ["CALM_ONEOFF_AUTOCLOSE_DAYS"],
+        )
+        row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
+    finally:
+        conn.close()
+
+    assert row["status"] == status
+    context = output["hookSpecificOutput"]["additionalContext"]
+    assert ("観葉植物の相談（shelved）" in context) == (status == "shelved")

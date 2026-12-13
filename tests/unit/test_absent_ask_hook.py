@@ -1,0 +1,765 @@
+"""hooks/absent_ask_hook.py / absent_ask_session_end_hook.py の単体テスト。
+
+DBは実SQLite（temp_db）。main()のsleep/now引数を差し替えて時間経過を再現する。
+"""
+import io
+import json
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+
+from hooks import absent_ask_hook as hook
+from hooks import absent_ask_session_end_hook as end_hook
+from hooks.hook_state import HookState
+from src.services import ask_service
+from src.services.activity_service import add_activity, update_activity
+
+SESSION = "sess-absent"
+
+REQUEST_MESSAGE = "テストを直しました。\n\n## 依頼\n- 本番の設定を変えてよいか教えてください"
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
+    monkeypatch.setenv("HOOK_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CALM_DB_PATH", temp_db)
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
+    # 時計を60秒刻みで進めるテストは15分を前提に組んであるので、待ち時間は15分に固定する
+    # （既定値は台帳との一致をTestDefaultMinutesで確かめる）
+    monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "15")
+    # 依頼欄の自動askはベータ機能。このファイルは機能を有効にした前提で確かめる
+    monkeypatch.setenv("CALM_BETA", "absent-ask")
+    original = HookState.BASE_DIR
+    HookState.BASE_DIR = tmp_path / "state"
+    HookState.BASE_DIR.mkdir(parents=True, exist_ok=True)
+    yield
+    HookState.BASE_DIR = original
+
+
+def _checked_in_activity() -> int:
+    act = add_activity(
+        title="設定を直す", description="d", tags=["domain:test"], check_in=False
+    )["activity_id"]
+    HookState(SESSION).set_checked_in_activity(act)
+    return act
+
+
+def _clock(*side_effects, start=1000.0, step=60.0):
+    """sleepのたびに時計をstep秒進め、side_effectsを順に1つずつ実行する。"""
+    clock = [start]
+    calls = []
+
+    def _sleep(_seconds):
+        calls.append(_seconds)
+        idx = len(calls) - 1
+        if idx < len(side_effects) and side_effects[idx] is not None:
+            side_effects[idx]()
+        clock[0] += step
+        if len(calls) > 10000:
+            raise RuntimeError("runaway wait")
+
+    _sleep.calls = calls
+    return _sleep, (lambda: clock[0])
+
+
+def _run_stop(payload: dict, *, sleep, now) -> tuple[int, str]:
+    stderr = io.StringIO()
+    with patch.object(hook.sys, "stdin", io.StringIO(json.dumps(payload))), \
+         patch.object(hook.sys, "stderr", stderr):
+        code = hook.main(sleep=sleep, now=now)
+    return code, stderr.getvalue()
+
+
+def _stop_payload(message: str | None = REQUEST_MESSAGE, **extra) -> dict:
+    payload = {"session_id": SESSION, "hook_event_name": "Stop", "cwd": "/work"}
+    if message is not None:
+        payload["last_assistant_message"] = message
+    payload.update(extra)
+    return payload
+
+
+def _leave_pending(request: str = "Aを決めて", gen: str = "g1") -> None:
+    """Stop hookが依頼を見つけて待ち始めた状態を作る。"""
+    state = HookState(SESSION)
+    state.set_absent_ask_gen(gen)
+    state.set_absent_ask_pending(
+        {"gen": gen, "request": request, "message": f"m\n## 依頼\n{request}", "cwd": "/w", "minutes": 15}
+    )
+
+
+def _asks(db_path: str) -> list[tuple]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT id, question, status, notify_wanted FROM asks ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+class TestExtractRequest:
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "本文\n\n## 依頼\n- Aを決めてください",
+            "本文\n\n**依頼**\n- Aを決めてください",
+            "本文\n\n【依頼】\n- Aを決めてください",
+            "本文\n\n依頼:\n- Aを決めてください",
+        ],
+    )
+    def test_heading_forms(self, message):
+        assert hook.extract_request(message) == "- Aを決めてください"
+
+    def test_decision_line_inside_a_request_section_keeps_the_whole_section(self):
+        message = (
+            "直しました。\n\n## 依頼\n"
+            "calmのfix/xブランチで請求書の送付を止めています。\n"
+            "決めてほしいこと: 今月分を送るか来月に回すか\n"
+            "A: 送る\nB: 待つ\nおすすめ: A"
+        )
+        request = hook.extract_request(message)
+        assert request.startswith("calmのfix/xブランチで請求書の送付を止めています。")
+        assert "決めてほしいこと: 今月分を送るか来月に回すか" in request
+        assert hook.extract_choices(request) == ["A: 送る", "B: 待つ"]
+
+    def test_decision_line_does_not_reach_back_past_the_nearest_heading(self):
+        message = (
+            "確認事項:\n- 前提をそろえた\n\n"
+            "**報告**\n長い報告の本文。\nここも報告。\n\n"
+            "判断待ち: Aでよいか"
+        )
+        assert hook.extract_request(message) == "Aでよいか"
+
+    def test_decision_line_under_another_heading_stays_inline(self):
+        message = "## 依頼\n- 別件\n\n## 結果\n報告の本文。\n判断待ち: Aでよいか"
+        assert hook.extract_request(message) == "Aでよいか"
+
+    def test_inline_form(self):
+        assert hook.extract_request("本文\n依頼: Aを決めてください") == "Aを決めてください"
+
+    def test_question_in_body_is_not_a_request(self):
+        msg = "Aにしますか？Bにしますか？\n\nAで進めておきます。"
+        assert hook.extract_request(msg) is None
+
+    def test_last_paragraph_question_is_a_request(self):
+        msg = "テストを直しました。\n\n本番の設定も変えてよい？"
+        assert hook.extract_request(msg) == "本番の設定も変えてよい？"
+
+    def test_quoted_question_mark_is_not_a_request(self):
+        assert hook.extract_request("直しました。\n\n画面の文言を「保存する？」にしました。") is None
+
+    def test_report_heading_blocks_paragraph_fallback(self):
+        assert hook.extract_request("## まとめ\n\nどれも直りました。次はどうする？") is None
+
+    @pytest.mark.parametrize(
+        "body",
+        ["なし", "- なし", "特になし", "ありません。", "特にありません", "ないです",
+         "今のところなし", "なし（このまま進めます）"],
+    )
+    def test_none_section_is_none(self, body):
+        assert hook.extract_request(f"本文\n\n## 依頼\n{body}") is None
+
+    def test_section_stops_at_next_heading(self):
+        msg = "本文\n## 依頼\nAを決めて\n\n## 補足\n長い補足"
+        assert hook.extract_request(msg) == "Aを決めて"
+
+    def test_inline_none_followed_by_paragraph(self):
+        assert hook.extract_request("本文\n依頼: なし\n\n以上で完了です。") is None
+
+    def test_inline_body_stops_at_blank_line_and_next_label(self):
+        assert hook.extract_request("質問: Aでいい？\n回答: Aにした") == "Aでいい？"
+        assert hook.extract_request("依頼: Aを決めて\n\n以上です。") == "Aを決めて"
+
+    def test_bare_keyword_line_is_not_a_heading(self):
+        assert hook.extract_request("質問\nこの件は片付いた。") is None
+
+    @pytest.mark.parametrize(
+        "last",
+        ["方針はもう決めてある。", "これでいいはず。", "詳細は https://example.com/?x=1 にある。",
+         "なぜ落ちたのか？ 原因は設定の抜けだった。", "してほしいと言っていた整理を終えた。"],
+    )
+    def test_paragraph_fallback_ignores_non_requests(self, last):
+        assert hook.extract_request(f"作業しました。\n\n{last}") is None
+
+    @pytest.mark.parametrize(
+        "last", ["どっちにする？", "Aで進めていいか教えてください。", "どれにするか決めてほしいな"]
+    )
+    def test_paragraph_fallback_picks_requests(self, last):
+        assert hook.extract_request(f"作業しました。\n\n{last}") == last
+
+    @pytest.mark.parametrize("heading", ["## 確認のお願い", "## 判断してほしいこと", "**質問**"])
+    def test_keyword_variants(self, heading):
+        assert hook.extract_request(f"本文\n\n{heading}\nAかBか") == "AかBか"
+
+    def test_sentence_starting_with_keyword_is_not_a_request(self):
+        assert hook.extract_request("依頼された件は終わりました。") is None
+
+    def test_empty_section_is_none(self):
+        assert hook.extract_request("本文\n## 依頼\n") is None
+
+    def test_last_section_wins(self):
+        msg = "## 依頼\n古い\n\n本文\n## 依頼\n新しい"
+        assert hook.extract_request(msg) == "新しい"
+
+
+class TestLastAssistantText:
+    def test_reads_last_assistant_text_after_last_prompt(self, tmp_path):
+        path = tmp_path / "t.jsonl"
+        entries = [
+            {"type": "user", "message": {"content": "やって"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "途中"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "最後\n## 依頼\nX"}]}},
+        ]
+        path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries))
+        assert hook.last_assistant_text(str(path)) == "最後\n## 依頼\nX"
+
+    def test_none_when_prompt_is_last(self, tmp_path):
+        path = tmp_path / "t.jsonl"
+        path.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}))
+        assert hook.last_assistant_text(str(path)) is None
+
+
+def _auto_ids() -> list[int]:
+    return hook.open_auto_ask_ids(SESSION)
+
+
+QUESTION = "（設定を直す）- 本番の設定を変えてよいか教えてください"
+
+
+class TestCreatesAskWhenUserStaysAway:
+    def test_creates_ask_after_threshold_and_wakes_on_answer(self, temp_db):
+        act = _checked_in_activity()
+        created = {}
+
+        def _answer():
+            ask_id = _auto_ids()[0]
+            created["id"] = ask_id
+            ask_service.answer_ask(ask_id, "変えてよい")
+
+        # 15分=15回のsleep(60秒刻み)で閾値。16回目のsleepの中で回答する
+        sleep, now = _clock(*([None] * 15), _answer)
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+
+        assert code == 2
+        assert f"#{created['id']}" in stderr
+        ask = ask_service.get_asks(ids=[created["id"]], status=None)["asks"][0]
+        assert ask["question"] == QUESTION
+        assert "stop-escalation" in ask["tags"]
+        assert "domain:test" in ask["tags"]
+        assert [b["title"] for b in ask["blocks"]] == ["設定を直す"]
+        assert "15分返事が無かった" in ask["context"]
+        assert ask["requesters"] == [SESSION]
+        state = HookState(SESSION)
+        assert state.get_tracked_ask_ids() == []
+        assert act
+
+    def test_no_wake_when_already_reported_on_next_prompt(self, temp_db):
+        _checked_in_activity()
+
+        def _answer_and_report():
+            ask_id = _auto_ids()[0]
+            ask_service.answer_ask(ask_id, "変えてよい")
+            HookState(SESSION).mark_asks_delivered([ask_id])  # 一覧で先に知らせた
+
+        sleep, now = _clock(*([None] * 15), _answer_and_report)
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert stderr == ""
+
+    def test_no_request_section_does_nothing(self, temp_db):
+        _checked_in_activity()
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload("終わりました。"), sleep=sleep, now=now)
+        assert code == 0
+        assert sleep.calls == []
+        assert _asks(temp_db) == []
+
+    def test_without_checked_in_activity_does_nothing(self, temp_db):
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert _asks(temp_db) == []
+
+    def test_completed_activity_does_nothing(self, temp_db):
+        act = _checked_in_activity()
+        update_activity(act, status="completed")
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert _asks(temp_db) == []
+
+    def test_threshold_zero_disables(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "0")
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert sleep.calls == []
+        assert HookState(SESSION).get_absent_ask_pending() is None
+
+    def test_subagent_and_unattended_do_nothing(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        sleep, now = _clock()
+        assert _run_stop(_stop_payload(agent_type="x"), sleep=sleep, now=now)[0] == 0
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ATTENDED", "0")
+        assert _run_stop(_stop_payload(), sleep=sleep, now=now)[0] == 0
+        assert sleep.calls == []
+
+    def test_replaces_previous_auto_ask(self, temp_db):
+        _checked_in_activity()
+        first = {}
+
+        def _stop_after_creation():
+            first["id"] = _auto_ids()[0]
+            HookState(SESSION).set_absent_ask_gen("next")  # 次のStopが来た
+
+        # 1回目: 閾値で作って、回答待ちの間に世代が変わっても待ち続ける。claude終了で抜ける
+        sleep, now = _clock(*([None] * 15), _stop_after_creation, None)
+        with patch.object(hook, "_ask_status", side_effect=["open", "open", "withdrawn"]):
+            _run_stop(_stop_payload(), sleep=sleep, now=now)
+        # 2回目: 新しい依頼で作り直すと、前の自動askは取り下げられる
+        sleep, now = _clock(*([None] * 15), None)
+        with patch.object(hook, "_ask_status", return_value="withdrawn"):
+            _run_stop(
+                _stop_payload("続き\n## 依頼\n別のこと"), sleep=sleep, now=now
+            )
+        rows = _asks(temp_db)
+        assert [(r[1], r[2]) for r in rows] == [
+            (QUESTION, "withdrawn"),
+            ("（設定を直す）別のこと", "open"),
+        ]
+
+    def test_same_request_again_keeps_one_open_ask(self, temp_db):
+        _checked_in_activity()
+        for _ in range(2):
+            sleep, now = _clock(*([None] * 15), None)
+            with patch.object(hook, "_ask_status", return_value="withdrawn"):
+                _run_stop(_stop_payload(), sleep=sleep, now=now)
+        rows = _asks(temp_db)
+        assert [(r[1], r[2]) for r in rows] == [(QUESTION, "open")]
+
+    def test_does_not_take_over_another_sessions_ask(self, temp_db):
+        act = _checked_in_activity()
+        other = ask_service.add_ask(
+            QUESTION, blocks=[act], tags=["domain:test"], session_id="other-session"
+        )["id"]
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        rows = {r[0]: r[2] for r in _asks(temp_db)}
+        assert rows == {other: "open"}
+        assert _auto_ids() == []
+
+    def test_failed_creation_keeps_pending(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g1")
+        pending = {"gen": "g1", "request": "Aを決めて", "message": "m", "cwd": "/w", "minutes": 15}
+        state.set_absent_ask_pending(pending)
+        monkeypatch.setattr(
+            ask_service, "add_ask", lambda *a, **k: {"error": {"code": "DATABASE_ERROR", "message": "x"}}
+        )
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is None
+        assert state.get_absent_ask_pending() == pending
+
+    def test_user_returning_during_creation_withdraws(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending(
+            {"gen": "g1", "request": "Aを決めて", "message": "m", "cwd": "/w", "minutes": 15}
+        )
+        real_add = ask_service.add_ask
+
+        def _add_then_user_returns(*a, **k):
+            result = real_add(*a, **k)
+            hook.on_user_returned(SESSION)
+            return result
+
+        monkeypatch.setattr(ask_service, "add_ask", _add_then_user_returns)
+        assert hook.create_auto_ask(SESSION, "g1") is None
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+
+class TestNonHumanTurn:
+    def test_request_survives_a_background_report_turn(self, temp_db):
+        """裏の作業の報告ターンをはさんでも、前の依頼を待ち始めた時刻ごと引き継ぐ。"""
+        _checked_in_activity()
+        # 1回目のStop: 依頼を置いて5分待ったところで次のStop（報告への応答）が来る
+        holder = {}
+
+        def _next_stop():
+            sleep2, now2 = _clock(*([None] * 9), None, start=1000.0 + 5 * 60)
+            with patch.object(hook, "_ask_status", return_value="withdrawn"):
+                holder["code"] = _run_stop(_stop_payload("報告を読みました。"), sleep=sleep2, now=now2)[0]
+            holder["sleeps"] = len(sleep2.calls)
+
+        sleep, now = _clock(*([None] * 4), _next_stop, start=1000.0)
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0  # 世代が変わったので1回目は降りる
+        rows = _asks(temp_db)
+        assert [(r[1], r[2]) for r in rows] == [(QUESTION, "open")]
+        # 2回目は残り10分（60秒×10回）だけ待って作る
+        assert holder["sleeps"] == 10
+
+
+class TestUserComesBack:
+    def test_new_generation_stops_waiting_before_creation(self, temp_db):
+        _checked_in_activity()
+        sleep, now = _clock(lambda: hook.on_user_returned(SESSION))
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert _asks(temp_db) == []
+        assert len(sleep.calls) == 1
+
+    def test_user_return_withdraws_open_auto_ask(self, temp_db):
+        _checked_in_activity()
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert stderr == ""
+        rows = _asks(temp_db)
+        assert len(rows) == 1 and rows[0][2] == "withdrawn"
+        assert HookState(SESSION).get_tracked_ask_ids() == []
+
+
+class TestSessionEnds:
+    def test_claude_exit_while_waiting_creates_notifying_ask(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        monkeypatch.setenv("CLAUDE_PID", "999999")
+        alive = iter([True, True, False])
+        monkeypatch.setattr(hook, "is_process_alive", lambda _pid: next(alive))
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        rows = _asks(temp_db)
+        assert len(rows) == 1
+        # 回答はこの作業で最後に動いた窓が拾う（終わった窓は起こせない）ので通知を望む
+        assert rows[0][2] == "open" and rows[0][3] == 1
+        assert HookState(SESSION).get_tracked_ask_ids() == []
+
+    def _run_end(self, reason: str) -> int:
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": reason}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            return end_hook.main()
+
+    def _leave_pending(self):
+        _leave_pending()
+
+    def test_session_end_turns_pending_request_into_notifying_ask(self, temp_db):
+        _checked_in_activity()
+        self._leave_pending()
+        assert self._run_end("prompt_input_exit") == 0
+        rows = _asks(temp_db)
+        assert [(r[1], r[2], r[3]) for r in rows] == [("（設定を直す）Aを決めて", "open", 1)]
+        ask = ask_service.get_asks(ids=[rows[0][0]], status=None)["asks"][0]
+        assert "セッションが終わった" in ask["context"]
+        assert HookState(SESSION).get_absent_ask_pending() is None
+
+    def test_clear_does_not_create(self, temp_db):
+        _checked_in_activity()
+        self._leave_pending()
+        assert self._run_end("clear") == 0
+        assert _asks(temp_db) == []
+        assert HookState(SESSION).get_absent_ask_pending() is None
+
+    def test_clear_withdraws_open_auto_ask(self, temp_db):
+        _checked_in_activity()
+        self._leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        assert self._run_end("clear") == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_pending_is_claimed_once(self, temp_db):
+        _checked_in_activity()
+        self._leave_pending()
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is not None
+        assert hook.create_auto_ask(SESSION, "g1", session_ended=True) is None
+        assert len(_asks(temp_db)) == 1
+
+
+class TestYieldsToLastWindow:
+    def test_auto_ask_answer_goes_to_newer_window_then_stops(self, temp_db):
+        from hooks import ask_wake
+
+        act = _checked_in_activity()
+        other = {}
+        clock = {}
+
+        def _answer():
+            ask_id = _auto_ids()[0]
+            other["id"] = ask_id
+            ask_wake.register_waiter(act, "sess-other", "go", clock["now"]())
+            ask_service.answer_ask(ask_id, "変えてよい")
+
+        def _other_wakes():
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+            assert ask_wake.decide_for_waiter(other["id"], [act], "sess-other", "go", t) == "wake"
+
+        def _beat():
+            # 時計はこの直後に1周ぶん進むので、その先の時刻で生存の印を付ける
+            t = clock["now"]() + 30
+            ask_wake.beat(act, "sess-other", "go", t, t)
+
+        effects = [None] * 15 + [_answer, _beat, _other_wakes]
+        sleep, now = _clock(*effects)
+        clock["now"] = now
+        code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert (code, stderr) == (0, "")
+        assert other["id"] not in HookState(SESSION).get_delivered_ask_ids()
+
+
+class TestDefaultMinutes:
+    def test_default_matches_the_registry(self, monkeypatch):
+        # 台帳（設定一覧・docsの表の元）とフックの既定値がずれていないこと
+        from src.config_registry import ENV_VARS
+
+        registered = next(v.default for v in ENV_VARS if v.name == "CALM_ABSENT_ASK_MINUTES")
+        monkeypatch.delenv("CALM_ABSENT_ASK_MINUTES", raising=False)
+        assert hook.threshold_minutes() == int(registered)
+
+
+class TestExtractChoices:
+    def test_choice_lines_become_labels(self):
+        request = (
+            "PRを作ってよいか決めてください。\n"
+            "- A: このままpushしてPRを作る — 良い点：今日レビューに出せる / 悪い点：diff未確認\n"
+            "- B: diffを見てから作る — 良い点：安全 / 悪い点：半日遅れる\n"
+            "おすすめ: B"
+        )
+        assert hook.extract_choices(request) == [
+            "A: このままpushしてPRを作る",
+            "B: diffを見てから作る",
+        ]
+
+    def test_bold_and_fullwidth_colon(self):
+        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留"
+        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す"]
+
+    def test_single_choice_is_not_choices(self):
+        assert hook.extract_choices("- A: 残す\nどうしますか？") is None
+
+    def test_plain_request_has_no_choices(self):
+        assert hook.extract_choices("- 本番の設定を変えてよいか教えてください") is None
+
+    def test_long_label_is_cut_to_100(self):
+        request = "- A: " + "あ" * 200 + "\n- B: 短い"
+        labels = hook.extract_choices(request)
+        assert labels is not None and len(labels[0]) == 100 and labels[0].endswith("…")
+
+
+class TestRepoNameFromRemote:
+    """実際のgitで場所を取る経路は tests/e2e/test_absent_ask_git_location.py で確かめる。"""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "git@github.com:acme/infra.git",
+            "https://github.com/acme/infra",
+            "https://github.com/acme/infra.git/",
+            "ssh://git@github.com/acme/infra.git",
+        ],
+    )
+    def test_owner_and_name(self, url):
+        assert hook.repo_name_from_remote(url) == "acme/infra"
+
+    def test_credentials_in_url_are_dropped(self):
+        assert hook.repo_name_from_remote("https://user:ghp_SECRET@github.com/acme/infra.git") == "acme/infra"
+
+    def test_unrecognised_url(self):
+        assert hook.repo_name_from_remote("not a url") is None
+
+
+class TestAskBody:
+    """自動askを、その問いだけ読んで判断できる形で組む。"""
+
+    def _create(self, pending_extra: dict, *, description: str = "d") -> dict:
+        act = add_activity(
+            title="設定を直す", description=description, tags=["domain:test"], check_in=False
+        )["activity_id"]
+        state = HookState(SESSION)
+        state.set_checked_in_activity(act)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending(
+            {"gen": "g1", "message": "本文\n## 依頼\n…", "cwd": "/w", "minutes": 10, **pending_extra}
+        )
+        ask_id = hook.create_auto_ask(SESSION, "g1")
+        assert ask_id is not None
+        return ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
+
+    def test_question_head_has_activity_repo_and_branch(self, temp_db):
+        ask = self._create({"request": "PRを作ってよいか", "repo": "acme/infra", "branch": "feat/x"})
+        assert ask["question"] == "（設定を直す｜acme/infra・feat/x）PRを作ってよいか"
+
+    def test_question_head_without_repo(self, temp_db):
+        ask = self._create({"request": "PRを作ってよいか"})
+        assert ask["question"] == "（設定を直す）PRを作ってよいか"
+
+    def test_context_follows_ask_compose_layout(self, temp_db):
+        ask = self._create(
+            {"request": "PRを作ってよいか", "repo": "acme/infra", "branch": "feat/x"},
+            description="## 背景\nstgとprdのロググループを整理する",
+        )
+        context = ask["context"]
+        assert context.startswith("対象activity: 「設定を直す」\n\n## 背景\n")
+        assert "10分返事が無かった" in context
+        assert "- 作業場所：acme/infra・feat/x（/w）" in context
+        assert "「設定を直す」が止まったまま" in context
+        assert "## 作業の説明\n## 背景\nstgとprdのロググループを整理する" in context
+        assert context.endswith("## 最後の応答\n本文\n## 依頼\n…")
+
+    def test_choices_are_passed(self, temp_db):
+        ask = self._create({"request": "どちらにしますか\n- A: 残す\n- B: 消す"})
+        assert ask["choices"] == ["A: 残す", "B: 消す"]
+
+    def test_long_parts_fit_the_limits(self, temp_db):
+        ask = self._create(
+            {"request": "x" * 600, "message": "m" * 9000, "repo": "acme/infra", "branch": "feat/x"},
+            description="y" * 5000,
+        )
+        assert len(ask["question"]) <= hook.QUESTION_MAX_LEN
+        assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
+        assert "y" * 1000 in ask["context"] and "y" * 1300 not in ask["context"]
+
+    def test_stop_records_repo_and_branch(self, temp_db, monkeypatch):
+        monkeypatch.setattr(hook, "git_location", lambda cwd: ("acme/infra", "fix/y"))
+        _checked_in_activity()
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        rows = _asks(temp_db)
+        assert rows and rows[0][1].startswith("（設定を直す｜acme/infra・fix/y）")
+
+
+class TestRequestSectionWithOptions:
+    def test_subheadings_stay_in_the_section(self):
+        message = "本文\n\n## 依頼\nどっちにする？\n### 選択肢\n- A: 残す\n- B: 消す\n### おすすめ\nA\n## まとめ\n済み"
+        assert hook.extract_request(message) == "どっちにする？\n### 選択肢\n- A: 残す\n- B: 消す\n### おすすめ\nA"
+
+    def test_same_level_heading_ends_the_section(self):
+        assert hook.extract_request("本文\n\n## 依頼\n- 決めて\n# 次\nx") == "- 決めて"
+
+    def test_inline_form_keeps_option_and_recommendation_lines(self):
+        message = "本文\n\n依頼: ロググループを残すか決めてください\n- A: 残す\n- B: 消す\nおすすめ: A\n回答: なし"
+        assert hook.extract_request(message) == (
+            "ロググループを残すか決めてください\n- A: 残す\n- B: 消す\nおすすめ: A"
+        )
+
+
+class TestChoicesFalsePositives:
+    def test_question_answer_lines_are_not_choices(self):
+        assert hook.extract_choices("Q: 何を消す？\nA: ロググループ\nB案は無し") is None
+
+    def test_eg_is_not_a_choice(self):
+        assert hook.extract_choices("E.g. 例えば\nF.g. もう一つ") is None
+
+    def test_hyphen_inside_label_is_kept(self):
+        assert hook.extract_choices("- A: stg - prd を揃える\n- B: 揃えない") == [
+            "A: stg - prd を揃える",
+            "B: 揃えない",
+        ]
+
+    def test_command_option_inside_label_is_kept(self):
+        assert hook.extract_choices("A: git push --force-with-lease する\nB: 新しいブランチで出し直す") == [
+            "A: git push --force-with-lease する",
+            "B: 新しいブランチで出し直す",
+        ]
+
+    def test_spaced_double_hyphen_still_separates_the_detail(self):
+        assert hook.extract_choices("A: 残す -- 良い点: 戻せる\nB: 消す") == ["A: 残す", "B: 消す"]
+
+
+class TestCarryOverAndRace:
+    def test_textless_non_human_turn_carries_the_request(self, temp_db):
+        # 文章を出さない放置時の掃除のターン: last_assistant_messageもtranscriptの文も無い
+        _checked_in_activity()
+        state = HookState(SESSION)
+        state.set_absent_ask_gen("g0")
+        state.set_absent_ask_pending({"gen": "g0", "request": "Aを決めて", "message": "m", "cwd": "/w",
+                                      "minutes": 15, "since": 1000.0, "repo": "acme/infra", "branch": "feat/x"})
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION), start=1000.0)
+        _run_stop(_stop_payload(message=None), sleep=sleep, now=now)
+        rows = _asks(temp_db)
+        assert rows and rows[0][1] == "（設定を直す｜acme/infra・feat/x）Aを決めて"
+
+    def test_git_result_is_not_written_after_the_user_returned(self, temp_db, monkeypatch):
+        _checked_in_activity()
+
+        def _slow_git(_cwd):
+            hook.on_user_returned(SESSION)  # gitを待っている間に人が戻った
+            return "acme/infra", "feat/x"
+
+        monkeypatch.setattr(hook, "git_location", _slow_git)
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert code == 0
+        assert HookState(SESSION).get_absent_ask_pending() is None
+        assert _asks(temp_db) == []
+
+
+class TestLongTitle:
+    def test_long_title_does_not_push_out_the_request(self, temp_db):
+        act = add_activity(title="t" * 40, description="d", tags=["domain:test"], check_in=False)["activity_id"]
+        state = HookState(SESSION)
+        state.set_checked_in_activity(act)
+        state.set_absent_ask_gen("g1")
+        state.set_absent_ask_pending({"gen": "g1", "request": "PRを作ってよいか", "message": "m",
+                                      "cwd": "/" + "c" * 9000, "minutes": 10, "repo": "r" * 300, "branch": "b"})
+        ask_id = hook.create_auto_ask(SESSION, "g1")
+        ask = ask_service.get_asks(ids=[ask_id], status=None)["asks"][0]
+        assert ask["question"].endswith("PRを作ってよいか")
+        assert len(ask["context"]) <= hook.CONTEXT_MAX_LEN
+
+
+class TestBetaSwitch:
+    def test_disabled_unless_listed_in_calm_beta(self, monkeypatch):
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes")
+        assert hook.threshold_minutes() == 0
+        monkeypatch.setenv("CALM_BETA", "panes, absent-ask")
+        assert hook.threshold_minutes() == 15
+
+    def _run_clear(self) -> int:
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "clear"}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            return end_hook.main()
+
+    def test_leftover_auto_ask_is_withdrawn_after_turning_it_off(self, temp_db, monkeypatch):
+        """ベータ機能を切った後でも、作り済みの自動askは人が戻れば（発話でも/clearでも）取り下げる。"""
+        _checked_in_activity()
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        assert self._run_clear() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_clear_withdraws_leftover_auto_ask_over_a_remote_connection(self, temp_db):
+        _checked_in_activity()
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        with patch.object(end_hook, "is_remote_connection", return_value=True):
+            assert self._run_clear() == 0
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_user_return_withdraws_leftover_auto_ask_when_off(self, temp_db, monkeypatch):
+        _checked_in_activity()
+        _leave_pending("Bを決めて")
+        hook.create_auto_ask(SESSION, "g1")
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        hook.on_user_returned(SESSION)
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+
+    def test_turning_it_off_stops_a_request_already_waiting(self, temp_db, monkeypatch):
+        """機能を切った後の最初の応答で、切る前から待っていた依頼は消え、askにならない。"""
+        _checked_in_activity()
+        _leave_pending()
+        monkeypatch.delenv("CALM_BETA", raising=False)
+        sleep, now = _clock()
+        assert _run_stop(_stop_payload(), sleep=sleep, now=now)[0] == 0
+        assert HookState(SESSION).get_absent_ask_pending() is None
+        assert HookState(SESSION).get_absent_ask_gen() != "g1"
+        assert hook.create_auto_ask(SESSION, "g1") is None
+        assert _asks(temp_db) == []

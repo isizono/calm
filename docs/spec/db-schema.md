@@ -2,8 +2,8 @@
 watch-tags: domain:calm, domain:cc-memory
 watch-direction: true
 watch-migrations: true
-last-synced: 2026-10-07
-last-synced-migration: 0092
+last-synced: 2026-12-03
+last-synced-migration: 0098
 -->
 
 # CALM DBスキーマ v0
@@ -16,6 +16,7 @@ last-synced-migration: 0092
 
 - 一次情報は `migrations/` 配下の yoyo マイグレーションファイル全体である
 - 表面化していない（コード読み込みでも確認できない）事項は「未確認」と明記する
+- 呼び出した本人の指定なしにサーバー・hook・保守スクリプトが行を書き換える箇所（自動の状態変更）は、`docs/architecture/invariants.md` の「自動で状態が変わるもの」に一覧がある。そうした書き込みを足す・変えるときは、そちらの表も直す
 - 既知の課題は5次元統合レポートの T1（エンティティモデル & データアーキ）の指摘事実を §8 にまとめる。解消済みの項目は削除せず、取り消し線 + 解消日で残す（詳細は `docs/spec/doc-sync-convention.md` §6）
 
 凡例:
@@ -106,7 +107,7 @@ erDiagram
 | `decision_tags` | — | decision ↔ tag junction |
 | `log_tags` | — | log ↔ tag junction |
 | `material_tags` | — | material ↔ tag junction |
-| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属（ポリモーフィック） |
+| `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属 + 記録と subject をつなぐ about（ポリモーフィック、about は relations_view に出さない） |
 | `activity_dependencies` | — | activity 間の有向 depends_on |
 | `decision_supersedes` | — | decision 間の有向 supersedes/destabilizes（kind列で区別） |
 | `decision_destabilization_resolutions` | — | destabilizesエッジ単位の解消記録（reaffirmed/revised/retracted） |
@@ -129,6 +130,10 @@ erDiagram
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
+| `subject_kinds` | — | subject の種別（machine / repo）。種別を足すときは行を足す |
+| `subjects` | subject | 機械・repoなど記録の外にある対象（handle で一意） |
+| `subject_aliases` | — | subject の別名（大文字小文字無視で一意、3文字以上は既定で自動リンク対象） |
+| `subject_facts` | — | subject についての事実。key ごとに現行1件（superseded_by IS NULL）、置き換え履歴と確認日時を持つ |
 
 行数感（規模）はランタイム情報のため本ドキュメントでは未記載とする。
 
@@ -163,8 +168,11 @@ erDiagram
 - orch_managed カラムは 0045 で追加されたが、0080 で削除された。従来の素タグ `orch-managed` の存在/不在で表現していた属性を構造的カラムへ昇格したものだった（同migrationで既存タグ付きactivityへの一括反映も実施）。カラム化のもとになった複数 Claude Code セッション運用体系自体が解体され、新規に orch_managed=1 で作成される activity が出なくなった一方、hint抑制等の判定箇所には参照が残り続け「死んだカラム」と誤読されていたため撤去した
 - caller_session_id カラムは 0048 で追加されたが、0057 で削除された（§6）
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
+- closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査を SessionStart hook が自動で閉じたときに書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
+- stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
+- last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -223,6 +231,8 @@ erDiagram
 - タグ・リレーション・検索インデックス・embedding のいずれにも接続しない。事実上「設定/ポリシー」として独立
 - 0058 で description / trigger_mode / importance_score / last_recalled_at を追加し、SessionStart全件全文注入からalways/intelligently分割注入に変更
 - 0059 で status を追加し、intelligently層マニフェストのソートに importance_score（昇順、1が最優先）を使うよう変更
+- 無効の印は `active` と `status` の2列ある。どちらを正にするかは未決のため、配信（always全文・
+  intelligentlyマニフェスト）とアプリ層のalwaysプール合計は、`active=1` かつ `status='active'` だけを数える
 - 0060 で、0058時点の既定値1.0が新しい意味づけ（1=critical）と衝突しないよう
   trigger_mode='intelligently'かつimportance_score=1.0（未設定）のhabitを3（default）に
   補正したうえで、importance_scoreにCHECK(IN (1, 2, 3))を追加（テーブル再構築）
@@ -232,9 +242,12 @@ erDiagram
 - 0065 で、`trigger_mode='always'` かつ `active=1` な habit の content 合計文字数が
   2000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否するDBトリガー
   （ラチェット型天井、縮む変更は天井超過中でも常に許可）を追加。アプリ層
-  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険
+  （habit_service）が持つ1500字ゲートとは独立した、直接書き込み経路向けの保険。
+- 0098 で、この2トリガーを `status='active'` のものだけで数えるよう差し替えた（アプリ層のゲート・配信と
+  同じ集合。UPDATE トリガーの対象列に `status` を加え、archived→active の復帰も見張る）。
+  archived の always habit は天井の合計に入らない
 
-関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）
+関連 migration: 0019 / 0022（初期データ追加）/ 0025 / 0058（description / trigger_mode / importance_score / last_recalled_at 追加）/ 0059（status 追加）/ 0060（importance_score データ補正 + CHECK制約追加）/ 0065（always プール合計ラチェット天井トリガー追加）/ 0098（天井トリガーを status='active' だけで数える）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `habits` 節参照。
 
@@ -246,11 +259,16 @@ namespace + name による分類タグ。
 - 0009 で新設。当初 namespace CHECK は `('', 'domain', 'scope', 'mode')`
 - 0014 で `scope` を素タグに降格、`mode` → `intent` リネーム、CHECK = `('', 'domain', 'intent')`
 - 0012 で notes、0015（重複番号片方）で canonical_id、0024 で description 追加
+- canonical_id を設定する（別名に統合する）と、`tag_service.TAG_REFERENCES` に並ぶ列をすべて
+  canonical 側へ付け替える。記録の5つの中間表・`ask_tags`・tag が起点か終点の `pins`・`subjects.tag_id`。
+  主キーが重なる行は先に消し、tag 同士の pin が自分自身を指すようになったものも消す。
+  `hint_cooldowns` は一時的な抑止の状態なので付け替えない
 - 0039（重複番号片方 `extend_tag_namespace`）で namespace CHECK 制約自体を撤廃し、任意 TEXT を受け付ける形に再構築（妥当性は Python 層で検証）
 - 0061 で archived_at / archived_reason 追加。tag notes の自動注入からは除外しつつ、
   search 等の取得系では削除せずラベル付きで下位表示するための退役フラグ
 - 0064 で last_injected_at 追加。tag notes の遭遇時注入（`collect_tag_notes_for_injection`）が
   実際に notes を全文配信した実績を記録し、レンダー時decay述語（`is_decay_eligible`）の入力に使う。
+  check_in では応答を返せたときだけ書く（失敗した check_in では書かない）。
   作成から `TAG_NOTES_DECAY_DAYS`（既定180日）を超え、かつこの値も同日数を超えて更新されていない
   タグは自動注入時に notes 全文の代わりに1行ポインタ文言へ縮退する
 - 0066 で、notes が4000字を超えて増加する INSERT/UPDATE を `RAISE(ABORT)` で拒否する
@@ -323,6 +341,8 @@ decision 間の有向関係。`kind`列で意味論を2つに分ける。`replac
 
 `decision_supersedes`の`kind='destabilizes'`エッジ1本ごとの解消記録。エッジ自体は解消後も`decision_supersedes`から削除しない（履歴保存）。
 
+`resolution='revised'`で解消すると、同じトランザクションで`revised_to_decision_id`が`target_id`を置き換える`decision_supersedes`の`kind='replaces'`の行を張る（既にあれば何もしない）。この行が「改訂の解消でサーバーが張った置き換え」であることは、`decision_supersedes`側には残らず、この解消記録（`target_id`・`revised_to_decision_id`の組）が主体の記録になる。`remove_relation(relation_type="supersedes")`で辺を外しても解消記録は残る。
+
 関連 migration: 0063
 
 カラム一覧・インデックス: `db-schema-tables.md` の `decision_destabilization_resolutions` 節参照。
@@ -372,8 +392,9 @@ contentless FTS5 仮想テーブル。`search_index.id` を rowid に持ち、`t
 補足:
 - contentless のため `snippet()` は本文を保持しない（先頭 N 字を返すのみ、FTS マッチ位置から抽出されない）
 - 全エンティティのトリガー（`trg_search_*_insert/update/delete`）が search_index と並行に FTS5 を更新する
+- 0072 / 0097 で全量を作り直した（孤立行・rowid の衝突・削除値の食い違いの後始末。contentless のため `rebuild` が使えず、`delete-all` のあと search_index から入れ直す。0097 と保守スクリプトの作り直しは、元の行が無い search_index の行を入れない）
 
-関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）
+関連 migration: 0002（新設）/ 0003 / 0004 / 0005 / 0006 / 0007 / 0008 / 0010 / 0011 / 0018 / 0026 / 0027 / 0030 / 0037（全エンティティのトリガー再生成回）/ 0072 / 0096（UPDATE トリガーを本文の列に絞る）/ 0097
 
 カラム一覧・インデックス: `db-schema-tables.md` の `search_index_fts` 節参照。
 
@@ -405,6 +426,7 @@ tags テーブル用の sqlite-vec 仮想テーブル（384次元、`distance_me
 補足:
 - 仮想テーブルのため FK 制約不可。`tags.id` を rowid として運用するが整合性はアプリ層任せ
 - 0081でL2からcosineへ再構築した（vec_indexと同じ理由）。同migrationで`backfill_tag_embeddings`を起動時バックフィル経路に接続し、実DBで長らく空だったこのテーブルへの埋め直しが初めて配線された
+- 記録の書き込み（topic / decision / log / activity / material）で新しく作られたタグは、記録本文の埋め込みを保存した直後に名前の埋め込みを入れる（`embedding_service._embed_missing_entity_tags`）。`update_tag` の rename は旧名の行を消し、新しい名前で入れ直す。embeddingサーバー停止中に入れられなかった行は、サーバーへ再び繋がったときに走るバックフィルが埋める（バックフィルはプロセス起動後の初回接続に加え、接続できなかったことがあった後の再接続でも走る）
 
 関連 migration: 0009, 0081_vec_cosine_rebuild
 
@@ -489,12 +511,13 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - `status='open'` の行に限り `fingerprint` を UNIQUE とする部分インデックスを張る。同一 fingerprint の open 行が既存なら INSERT は競合し、アプリ層は occurrence_count を加算する（signal_events と同じ dedup パターン、helperは `dedup_helpers` として共有）。トリアージ済み（answered/promoted/dismissed）・取り下げ済み（withdrawn）の同型問い再発は新規行になる
 - CHECK制約で「open/withdrawn 以外は answer_body/answered_at 必須」「triage 設定は answered_at 必須」「promoted は promoted_decision_id 必須・それ以外は NULL 必須」「withdrawn は withdrawn_at 必須・それ以外は NULL 必須」を強制する
 - `kind`（0068 追加）は `'ask'`（通常ask、既定）/`'meta'`（メタask）の2値のみ CHECK制約で固定する。メタaskは、同型の問いが繰り返され裁定が一貫していると判断されたときに `ask-distill` skill 経由で起票される「この型の問いを今後判例に従って自己裁定してよいか」を問う一段上のask。一般化ルールの発効は人間のメタask裁定でのみ行われる
-- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`answer_ask`/`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
+- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
-- `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`answer_ask`/`triage_ask`（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`unsubscribe_ask` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
+- `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
+- 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
@@ -572,15 +595,17 @@ goal機構（activityが目指す終わりを、真偽の付く条件の集合�
 
 ### 3.29 goal_conditions
 
-goalの終わりを判定する材料の1行。真偽が付く文、担い手（claude/human/external）、状態（open/satisfied/waived）、束縛（activity/decision/askのいずれか1件への多相参照）を持つ。
+goalの終わりを判定する材料の1行。真偽が付く文、担い手（claude/human/external）、状態（open/satisfied/waived）、束縛（activity/decision/ask/log/materialのいずれか1件への多相参照）、待ちの最終確認（checked_at/checked_by）を持つ。
 
 補足:
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
-- `bound_type`/`bound_id`はactivity/decision/askへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
+- `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
+- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）
+- `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。judge_goalが判定時に残りのopenの条件をwaivedにするときも、状態を変えた確認として判定の時刻と判定者（session→claude、human→human）を書く。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
 
-関連 migration: 0077_add_goals
+関連 migration: 0077_add_goals / 0095_goal_conditions_bound_records_checked（bound_typeにlog/materialを追加、checked_at/checked_byを追加。CHECK変更のためテーブル再作成）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions` 節参照。
 
@@ -606,7 +631,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `(harness, cli_session_id)`の一意性は「`cli_session_id`がNULLでなく、かつ終了していない」行に限定した部分一意索引(`idx_sessions_cli_live`)で担保する。会話識別子が解決できない行、およびharnessが異なる行同士は複数存在してよい。一意性をharnessでも区切るのは、会話識別子の番号体系がharnessごとに異なり、異なるharness間で同じ`cli_session_id`値が偶然一致しても別の会話として扱う必要があるため
 - 世代交代(同じharness・同じ`cli_session_id`を持つ新しい`session_id`の登録)は、新しい行を立てる前に旧行を`ended_reason='superseded'`で閉じ、閉じる処理と新行の挿入を同一トランザクションで行うことで部分一意索引違反を避ける。この順序はDB制約ではなくサービス層(`session_ledger_service.register`)が保証する
 - 既にended済みの行はheartbeat再送等で復活させない(`ON CONFLICT DO UPDATE ... WHERE ended_at IS NULL`によりno-opにする)。復活を許すと、supersededで閉じた旧世代の行に遅延したheartbeatが届いた際、新世代の生存行と`cli_session_id`が重複して部分一意索引違反になるため
-- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる
+- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(60秒スロットル)をそれぞれ別経路で更新する
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
@@ -694,6 +719,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 補足:
 - 対象は`recompose_bootstrap` / `recompose_delta` / `activity_cleanup`の3種のみ（他のhint種別は自動クールダウンの対象外）
+- check_inでは、応答の`env.hints`に実際に載せたhintの分だけ、応答を返せたときに書く（件数の上限で落としたhint・失敗したcheck_inでは書かない）
 - 導入前は同じ役割をtags.notes本文への追記で担っていたが、notesはmigration 0066のラチェット天井(4000字)を持つため、既に天井を超えているタグでは追記がIntegrityErrorで拒否され、hintが判定のたびに再発火し続ける不具合があった。本テーブルはnotesとは別の保存先に持つことでこの天井の影響を受けない
 - 人間やAIがtags.notesへ手で書く抑制マーカー（`<marker>` / `<marker>-until:YYYY-MM-DD`）は従来どおりnotes本文で読む。本テーブルは自動クールダウン専用で、手書きマーカーとは独立に判定しOR条件で合算する
 - 導入前からnotes本文に残っている自動マーカーは本テーブルへ移行しない（読み取りは従来のnotes経路のまま機能するため）
@@ -716,6 +742,21 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 カラム一覧・インデックス: `db-schema-tables.md` の `destination_telemetry` 節参照。
 
 ---
+
+### 3.40 skill_cards
+
+手順カード（手順・ワークフロー・長めのルール）の配達条件・状態・使われ方の数。本文とタイトルは`material_id`の資材に置き、検索・埋め込み・取り消しは資材の仕組みに任せる。名前（`name`）で引く。発話への配達は`hooks/skill_card_hook.py`（ベータ機能`skill-cards`）。
+
+補足:
+- `triggers_json`は`{"keywords": [...], "exclude": [...], "repos": [...], "paths": [...]}`。`keywords`は1つ以上必須（常時配達のカードを作らせない）。検証と照合スコアは`src/services/skill_card_rules.py`
+- `status='archived'`は配達しない（`archived_at`の有無とCHECKで対応させる）。`restore`で戻る
+- ファイル由来（`origin='file'`）のカードは`source_path`に元の場所を持つ。アーカイブ（または取り込み時の`retire_file`）で元のファイルをDBのあるディレクトリの下の`archived-files/<name>/`へ移し、`archived_path`に移した先を持つ。gitの作業ツリーの中などで移せないときは、ファイルを元の場所に残したままカードだけアーカイブする。`source_path`はNULLでない行どうしで一意（同じファイルから2枚のカードを作らない）
+- `delivered_count`は見出しだけ届けた回数、`inlined_count`は本文ごと届けた回数、`opened_count`は`get_skill_cards(name=...)`で開いた回数。照合スコアの「使われ方の重み」は`delivered_count`と`opened_count`だけで決める
+- `skill_card_deliveries`（配達の記録）と`skill_card_sessions`（セッションごとの発話の通し番号）が、同じセッションでの再配達間隔の判定に使われる。30日より古い行はhookが消す
+
+関連 migration: 0099_add_skill_cards, 0100_skill_cards_unique_source_path
+
+カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
 
 ## 4. 関係メカニズム
 
@@ -755,6 +796,12 @@ sqlite-vec の vec0 仮想テーブル、384次元の埋め込みを保持する
 
 各エンティティテーブルに INSERT / UPDATE / DELETE トリガーが定義され、search_index と search_index_fts へ同時書き込みする。テーブル定義変更（カラム追加・CHECK 制約変更）のたびにトリガーは DROP → 再 CREATE される（migration を遡ると 0002 / 0003 / 0005 / 0006 / 0007 / 0010 / 0011 / 0026 / 0027 / 0030 / 0037 / 0046（decisions/discussion_logs のtopic_id NULLABLE化に伴う再作成）と多数回再出現）。
 
+UPDATE トリガーは 0096 から、FTS に入れる列と search_index.title を作る列（topic・activity は title / description、decision は title / decision / reason、log・material は title / content）の UPDATE でだけ、しかも search_index に行があるときだけ発火する（`AFTER UPDATE OF ... WHEN EXISTS (...)`）。それまでは列を問わず発火し、取り下げで search_index の行が消えた記録に UPDATE が走ると rowid=NULL で FTS5 に書き込み、後から作られる別の記録と rowid が衝突する孤立行を作っていた。
+
+FTS5 の行は contentless なので、消すときは挿入時と同じ値を渡す。decision は FTS の title に本文（`decision`）を入れ、search_index.title には表示用の `COALESCE(title, decision)` を入れるので、削除では search_index.title でなく本文を渡す（`retract_service._FTS_TITLE_QUERY`）。
+
+索引の不整合のうち安く数えられる2種を、起動時の検索の健全性チェック（`search_health_service.count_search_index_inconsistencies`）が数える。search_index に対応行の無い FTS5 の行と、取り下げ済みなのに search_index に残る行が1件でもあれば注意を出す。照合は FTS5 の全件走査なので起動ごとには行わず、スナップショットと同じ間隔（`CALM_SNAPSHOT_INTERVAL`）で1回にする。前回の結果は DB と同じ階層の `search_index_check.json` に残し、前回不整合があった間は直ったかを見るため毎回照合する。数えられない壊れ方もある。contentless FTS5 の全件走査は行の長さ表（docsize）にある rowid しか返さないので、孤立行の rowid を後から別の記録が使った行（2つの記録の語が混ざる）は対応行ありに見え、挿入時と違う値で消された行の残り（語だけが残る）は走査に現れない。0件は整合の保証ではなく、0097 以前に壊れた分は 0097 の全量作り直しで一度消えている。注意はどちらの種類も保守スクリプト `scripts/rebuild_search_index_fts.py` に案内する（取り下げ済みで残る行は、対象の記録を最大3件添える）。スクリプトは、取り下げ済みで残る search_index の行を vec_index の行ごと消し（`search_health_service.purge_retracted_from_search_index_with_conn`）、続けて 0097 と同じ全量の作り直しをする（`rebuild_search_index_fts_with_conn`）。どちらも1つのトランザクションで行い、その前に manual のスナップショットを取る。取り下げ済みで残る行は、その記録をもう一度 retract しても消える（retract は取り下げ済みの記録でも索引に残った行を消す）。検索は取り下げを索引から消えていることで除くので、残った行の記録は取り下げ済みのまま検索結果に出る。
+
 retract 時は search_index / search_index_fts / vec_index（embedding_service経由）から該当エントリを同一SAVEPOINT内で物理削除する（`retract_service._delete_search_index_entry` + `embedding_service.delete_embedding_with_conn`）。§8 課題6(b) の「retractしてもsearch_indexの物理削除がない」という記述は古く、現在は物理削除される。
 
 ### 5.5 vec_index の整合性
@@ -776,7 +823,7 @@ tags テーブル用の独立 vec0 仮想テーブル。新規タグ作成時の
 | `retracted_at` | decisions / discussion_logs / materials | activities / discussion_topics / habits | 論理削除（取消し）時刻、NULL=有効 |
 | `last_heartbeat_at` | activities | 他全テーブル | 最終ハートビート時刻 |
 | `status` | activities | 他全テーブル | pending / in_progress / completed / snoozed / shelved |
-| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external、不明ならNULL。completedでないactivityをcompletedにする書き込みでだけ更新し、既にcompletedのactivityでは書き換えない（0077、goal機構§3.28-3.30） |
+| `closed_at`/`closed_by`/`closed_reason` | activities | 他全テーブル | activityが最後にどう閉じたか（誰の意思で・なぜ）。closed_byはgoal_judge/user/claude/external/auto、不明ならNULL。completedでないactivityをcompletedにする書き込みと、自動クローズ（auto。completedまたはshelvedにする）でだけ更新し、既にcompletedのactivityでは書き換えない（0077・0093、goal機構§3.28-3.30） |
 | `active` | habits | 他全テーブル | 有効/無効フラグ（数値） |
 | `caller_session_id`（廃止） | — | 全テーブル | 0048 で decisions/discussion_logs/discussion_topics/activities/materials に追加 → 0057 でcapability gating機構撤去に伴い削除済み |
 | `pinned`（廃止） | — | 全テーブル | 0029 で decisions/logs/materials に追加 → 0035 で pins テーブル化により撤去済み |

@@ -7,10 +7,11 @@ subprocess呼び出し（tests/e2e/test_session_start_hook.py）ではなく、�
 直接importしテスト用DBのconnをそのまま渡す（他の_build_*_sectionユニット
 テストと同じ方式）。
 """
+import pytest
+
 from hooks.session_start_hook import (
     _ASK_SERVICE_MAX_LIMIT,
     _OPEN_ASKS_GLOBAL_CTA,
-    _OPEN_ASKS_NON_META_DISPLAY_LIMIT,
     _build_open_asks_section,
     _section_text_len,
 )
@@ -19,6 +20,12 @@ from src.db import get_connection
 from src.services import ask_service
 from src.services.topic_service import add_topic
 
+
+@pytest.fixture(autouse=True)
+def _default_ask_presentation(monkeypatch):
+    # 手元の環境変数に左右されないよう、受け手と件数を既定値に固定する
+    monkeypatch.setattr(config, "ASK_RECEIVER", "auto")
+    monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 3)
 
 def _seed_activity(conn, title: str, status: str = "pending") -> int:
     cursor = conn.execute(
@@ -204,13 +211,13 @@ class TestMetaAlwaysVisible:
         conn = get_connection()
         try:
             _seed_ask(conn, "meta: 同型判断が繰り返されている", kind="meta")
-            for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT):
+            for i in range(config.ASK_SHOW_LIMIT):
                 _seed_ask(conn, f"非メタ質問{i}")
             result = _build_open_asks_section(conn)
         finally:
             conn.close()
         assert "meta: 同型判断が繰り返されている" in result
-        for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT):
+        for i in range(config.ASK_SHOW_LIMIT):
             assert f"非メタ質問{i}" in result
 
     def test_meta_ask_shown_even_when_blocking_activity_completed(self, temp_db):
@@ -263,7 +270,7 @@ class TestNonMetaOverflow:
         「他M件」で残りを省略する"""
         conn = get_connection()
         try:
-            for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT + 2):
+            for i in range(config.ASK_SHOW_LIMIT + 2):
                 _seed_ask(conn, f"open質問{i}")
             result = _build_open_asks_section(conn)
         finally:
@@ -274,7 +281,7 @@ class TestNonMetaOverflow:
         """非メタのaskが表示上限件数以内のときは「他N件」を出さない"""
         conn = get_connection()
         try:
-            for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT):
+            for i in range(config.ASK_SHOW_LIMIT):
                 _seed_ask(conn, f"open質問{i}")
             result = _build_open_asks_section(conn)
         finally:
@@ -285,24 +292,24 @@ class TestNonMetaOverflow:
 class TestMetaDoesNotStealNonMetaSlots:
     def test_meta_asks_do_not_reduce_non_meta_display_count(self, temp_db):
         """kind='meta'のaskが複数あっても、非メタの表示件数は
-        _OPEN_ASKS_NON_META_DISPLAY_LIMIT分そのまま表示される
+        config.ASK_SHOW_LIMIT分そのまま表示される
         （非メタ側の取得がkind="ask"で絞られており、上位N件取得にmetaが
-        混在しないため）。meta3件+非メタ6件（表示上限5件）で、表示上限を
+        混在しないため）。meta3件+非メタ4件（表示上限3件）で、表示上限を
         超えた分の残り件数が「他1件」になることを確認する
-        （kindで絞らない場合は非メタ2件のみ表示・「他4件」になってしまう）"""
+        （kindで絞らない場合は非メタが表示されず「他4件」になってしまう）"""
         conn = get_connection()
         try:
             for i in range(3):
                 _seed_ask(conn, f"meta質問{i}", kind="meta")
-            for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT + 1):
+            for i in range(config.ASK_SHOW_LIMIT + 1):
                 _seed_ask(conn, f"非メタ質問{i}")
             result = _build_open_asks_section(conn)
         finally:
             conn.close()
         shown_count = sum(
-            1 for i in range(_OPEN_ASKS_NON_META_DISPLAY_LIMIT + 1) if f"非メタ質問{i}" in result
+            1 for i in range(config.ASK_SHOW_LIMIT + 1) if f"非メタ質問{i}" in result
         )
-        assert shown_count == _OPEN_ASKS_NON_META_DISPLAY_LIMIT
+        assert shown_count == config.ASK_SHOW_LIMIT
         assert "他1件" in result
         assert "他4件" not in result
 
@@ -374,13 +381,18 @@ class TestRenderedFormat:
 
 
 class TestBudgetTruncation:
+    @pytest.fixture(autouse=True)
+    def _show_five(self, monkeypatch):
+        # 予算の境界を確かめる構成は、非メタを5件まで出す前提で組んである
+        monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 5)
+
     def test_open_asks_section_fits_budget_and_preserves_meta_and_cta(self, temp_db):
         """openの非メタask5件（各約400字、ask_service.QUESTION_MAX_LEN=500の
         範囲内）+ 回答済み未捌きのmeta ask1件、という構成でセクション全体が
         config.INJECTION_BUDGET_OPEN_ASKS_CHARS以内に収まり、かつ回答済み
         未捌きバケットのmeta ask・見出し・CTAが失われないことを確認する。
 
-        件数のみの上限（_OPEN_ASKS_NON_META_DISPLAY_LIMIT）では質問文の
+        件数のみの上限（config.ASK_SHOW_LIMIT）では質問文の
         可変長（最大500字）に対して文字数予算を守れず、
         injection_compositor._hard_truncateが末尾（2つ目のバケットの
         meta ask・見出し・CTA）を無言で切り詰めてしまう回帰を検証する。
@@ -417,6 +429,11 @@ class TestBudgetPreservesRequiredElements:
     「必須要素」として先に確定し、非メタ・残り件数行だけをその残り予算に
     収める設計に変えている。
     """
+
+    @pytest.fixture(autouse=True)
+    def _show_five(self, monkeypatch):
+        # 予算の境界を確かめる構成は、非メタを5件まで出す前提で組んである
+        monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 5)
 
     def test_meta_survives_when_combined_with_non_meta_pushes_past_naive_budget(self, temp_db):
         """openの非メタ3件（各約350字）＋回答済み未捌きのmeta2件（各約110字）
@@ -525,7 +542,7 @@ class TestBudgetPreservesRequiredElements:
 
         修正後は全バケット分の残り件数行の最悪コストを非メタ走査の前に
         まとめて予約するため、openバケットの走査が回答済み未捌きバケット
-        自身の予約コストまで侵食できず、残り件数行（「他1件」）が表示される。"""
+        自身の予約コストまで侵食できず、残り件数行（非メタを1件も出せないので「1件（中身は出さない）」）が表示される。"""
         conn = get_connection()
         try:
             for i in range(5):
@@ -544,11 +561,11 @@ class TestBudgetPreservesRequiredElements:
             if ln and ln != _OPEN_ASKS_GLOBAL_CTA
         ]
         assert body_lines, "見出しだけで中身が0行のバケットになっている（残り件数行も出ていない）"
-        assert "他1件" in result
+        assert "\n1件（中身は出さない）\n" in tail
 
     def test_reservation_keeps_remainder_line_from_being_silently_dropped(self, temp_db):
         """openの非メタ6件（各219字）のみ（回答済み未捌きは0件）という構成。
-        非メタの表示上限（_OPEN_ASKS_NON_META_DISPLAY_LIMIT=5）により候補は
+        非メタの表示上限（config.ASK_SHOW_LIMIT=5）により候補は
         常に上位5件までしかDBから取得されないが、この5件だけで残り予算を
         使い切れる長さを選んでいる。
 
@@ -652,3 +669,98 @@ class TestErrorFallback:
         finally:
             conn.close()
         assert result == ""
+
+
+class TestShowLimitAndReceiverSettings:
+    def test_blocking_ask_listed_before_newer_non_blocking_ask(self, temp_db, monkeypatch):
+        """表示件数を1件に絞ると、動いている作業を止めているaskが、後から積まれた
+        完了済みの作業だけを止めるaskより先に出る（重要な順）。"""
+        monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 1)
+        conn = get_connection()
+        try:
+            _seed_ask(conn, "動いている作業を止めている問い")
+            done_id = _seed_activity(conn, "[作業] 終わった作業")
+            conn.commit()
+            result = ask_service.add_ask_with_conn(
+                conn, "終わった作業だけを止める問い", [done_id], ["domain:open-asks-test"]
+            )
+            assert "error" not in result, result
+            conn.execute("UPDATE activities SET status = 'completed' WHERE id = ?", (done_id,))
+            conn.commit()
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "動いている作業を止めている問い" in out
+        assert "終わった作業だけを止める問い" not in out
+        assert "他1件" in out
+
+    def test_show_limit_zero_shows_count_only(self, temp_db, monkeypatch):
+        """表示件数0では、非メタの問いは出さずに件数だけを出す。"""
+        monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 0)
+        conn = get_connection()
+        try:
+            _seed_ask(conn, "件数だけの問いA")
+            _seed_ask(conn, "件数だけの問いB")
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "## open ask" in out
+        assert "件数だけの問い" not in out
+        assert "\n2件（中身は出さない）\n" in out
+        assert "他2件" not in out
+
+    def test_orchestrator_receiver_collapses_list_to_count(self, temp_db, monkeypatch):
+        """受け手をオーケストレーターに固定すると、セッション開始時の一覧は件数と
+        その旨の一行だけになり、メタaskは従来どおり全件出る。"""
+        monkeypatch.setattr(config, "ASK_RECEIVER", "orchestrator")
+        conn = get_connection()
+        try:
+            _seed_ask(conn, "オーケストレーターが出す問い")
+            _seed_ask(conn, "meta: 配置を決める", kind="meta")
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "オーケストレーターが出す問い" not in out
+        assert "\n1件（中身は出さない）\n" in out
+        assert "CALM_ASK_RECEIVER=orchestrator" in out
+        assert "meta: 配置を決める" in out
+
+    def test_inbox_receiver_keeps_list(self, temp_db, monkeypatch):
+        """受け手を受け箱に固定しても、セッション開始時の一覧はそのまま出る。"""
+        monkeypatch.setattr(config, "ASK_RECEIVER", "inbox")
+        conn = get_connection()
+        try:
+            _seed_ask(conn, "受け箱の問い")
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "受け箱の問い" in out
+        assert "CALM_ASK_RECEIVER" not in out
+
+    def test_settings_do_not_apply_to_pending_triage_bucket(self, temp_db, monkeypatch):
+        """回答済み未捌き（トリアージ待ち）は人に見せるものではないので、受け手を
+        オーケストレーターに固定しても、件数を0にしても中身が出る。"""
+        monkeypatch.setattr(config, "ASK_RECEIVER", "orchestrator")
+        monkeypatch.setattr(config, "ASK_SHOW_LIMIT", 0)
+        conn = get_connection()
+        try:
+            pending_id = _seed_ask(conn, "トリアージ待ちの問い")
+            _answer_ask(conn, pending_id)
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "## 回答済み未捌き" in out
+        assert "トリアージ待ちの問い" in out
+        assert "CALM_ASK_RECEIVER" not in out
+
+    def test_orchestrator_note_absent_when_only_meta_asks(self, temp_db, monkeypatch):
+        """受け手がオーケストレーターでも、畳んだ非メタが無ければその旨の行は出さない。"""
+        monkeypatch.setattr(config, "ASK_RECEIVER", "orchestrator")
+        conn = get_connection()
+        try:
+            _seed_ask(conn, "meta: だけがある", kind="meta")
+            out = _build_open_asks_section(conn)
+        finally:
+            conn.close()
+        assert "meta: だけがある" in out
+        assert "CALM_ASK_RECEIVER" not in out

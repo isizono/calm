@@ -103,19 +103,19 @@ sequenceDiagram
 
 1-2. ユーザー（エージェント）が `search` ツールを呼び、サービス層に委譲する。
 3. バリデーション: `keyword_mode` は `and|or`、各キーワードは2文字以上、`entity_type` は5種のいずれか、`date_after/date_before` はISO形式。日付のみ指定時は `date_before` に `23:59:59` を付加し当日を含める。`domain` 指定時は内部で `tags=["domain:{domain}"]` にマージする（重複除去）。
-4-7. tags指定時、`_resolve_tag_ids_readonly` で `(namespace, name)` から `canonical_id` を引いてtag_idリストにする（aliasはcanonical側に解決）。全タグが存在しなければ即 `{"results": [], "total_count": 0, "search_methods_used": []}` を返す。
+4-7. tags指定時、`_resolve_tag_ids_readonly` で `(namespace, name)` から `canonical_id` を引いてtag_idリストにする（aliasはcanonical側に解決し、同じtag_idの重複は1つにまとめる）。一部でもタグが存在しなければ即 `{"results": [], "total_count": 0, "search_methods_used": []}` を返す。
 8-11. **Query Expansion**: 各キーワードで `tag_vec` をKNN（k=10）し、距離<0.3 かつ namespace無し（素タグ）の上位最大5件をFTSキーワード末尾に追加する。元キーワードとは重複除去する。ベクトル検索には元キーワードのみを渡す（拡張しない）。
 12-14. **FTS5検索**: AND時は `(元kw1 AND 元kw2) OR 拡張1 OR 拡張2` 形式、OR時は3文字以上のキーワードのみで全OR。tag_ids指定時は `_build_tag_filter_cte` がCTEを組む（decision/logは `topic_tags` ∪ `entity_tags` のUNION + `HAVING COUNT(DISTINCT)` でAND継承）。`RETRACT_FILTER_SQL` で decision/log の `retracted_at IS NULL` を NOT EXISTS する。並びは `bm25(fts, 5.0, 1.0)`。
-15-19. **ベクトル検索**: `encode_query(keyword)` で埋め込みを取り、`vec_index MATCH ? AND k=fetch_limit` でKNN。`search_index` にJOINしてtag_ids / entity_type / date / retract を後段フィルタする。OR時は各キーワードで個別検索してマージ（同keyは最小distance採用）。embedding未起動時はNoneを返し、呼出側でFTSのみ進行する。
-20-22. **タグLIKE検索**: 全キーワードを `%kw%` パターンにエスケープし、`name LIKE ? OR namespace:name LIKE ?` で `tags` を引いて `matched_tag_ids` を作る（上限100）。`search_index` の各 `*_tags` テーブルに対するEXISTS + topic_tags継承（decision/log）でエンティティを集めて返す。
+15-19. **ベクトル検索**: `encode_query(keyword)` で埋め込みを取り、`vec_index MATCH ? AND k=fetch_limit` でKNN。`search_index` にJOINしてtag_ids / entity_type / date / retract を後段フィルタする。OR時は各キーワードで個別検索してマージ（同keyは最小distance採用）。`k` は sqlite-vec の上限（4096）で頭打ちにする。embedding未起動時や KNN の SQL が失敗したとき（次元の食い違い等）はNoneを返し、呼出側でFTSのみ進行する。
+20-22. **タグLIKE検索**: 全キーワードを `%kw%` パターンにエスケープし、`name LIKE ? OR namespace:name LIKE ?` で `tags` を引いて一致タグの集合を作る（aliasはcanonical側に読み替え、件数の上限なし）。各 `*_tags` テーブル（tag_idインデックス）+ topic_tags継承（decision/log）から候補エンティティを集めてから `search_index` に結合する。tag_ids指定時はFTS/ベクトルと同じ `tag_filtered`（全指定タグを持つ記録）で候補を絞る。
 23. FTS5不可（全キーワード3文字未満）+ ベクトル不可 + tag_like 0件のとき、`KEYWORD_TOO_SHORT` エラーで終了する。
 24-26. **RRF統合**: `_compute_adaptive_weights` がFTSヒット数/ベクトルヒット数の比率（0.2 / 0.5 を境界）で `(w_fts, w_vec)` を `(0.5,1.5) / (0.8,1.2) / (1.0,1.0)` に切り替える。各ソースは1始まりランクで `w / (RRF_K + rank)` を加算（RRF_K=60、W_TAG=0.5）。最大スコア `Σ w_i / (RRF_K + 1)` で割って0〜1に正規化する。
 27-29. **recency boost**: 各itemの type に応じて `TYPE_TO_TABLE` で正本テーブルから `created_at` をバッチ取得し、`recency_factor = max(exp(-age_days * RATE), FLOOR)` を乗算する。乗算後にスコア降順で再ソートする（注: 正規化済みスコアの解釈は崩れる）。
 30. `total_count` を確定後、 `results[offset:offset+limit]` で切り詰める。
-31-35. **snippet付与**: typeごとに `SNIPPET_SOURCE` で本文カラムを引き先頭200文字を付ける。material は `"title: content"` 形式。**tags付与**: topic/activity/material は `get_entity_tags_batch`、decision/log は `get_effective_tags_batch_by_ids`（topic_tagsからのUNION継承）。
-36-37. `include_details=True` のとき、上位10件にtype別詳細（topic: description+recent_decisions最大3件 / activity: description+status / decision: decision+reason / log: content先頭500字 / material: なし）を付ける。
+31-35. **snippet付与**: typeごとに `SNIPPET_SOURCE` で本文カラムを引き先頭200文字を付ける。titleは結果に別に付くので繰り返さない（decisionは本文の頭がtitleと同じならその分を除き、titleの無いdecisionはsnippetが空になる。materialはcontentだけ）。**tags付与**: topic/activity/material は `get_entity_tags_batch`、decision/log は `get_effective_tags_batch_by_ids`（topic_tagsからのUNION継承）。
+36-37. `include_details=True` のとき、上位10件にtype別詳細（topic: description+recent_decisions最大3件（取り下げ済みを除く） / activity: description+status / decision: decision+reason / log: content先頭500字 / material: なし）を付ける。
 38-40. **nearby_tags計算**: `offset=0` のときのみ、結果のタグから5タグテーブルでself-joinし、結果に含まれない素タグの共起件数上位5件（namespace付き除外）を返す。
-41. ツール層は `tags` 指定があったとき `_maybe_inject_tag_notes` で結果に `tag_notes` を注入する（セッション内初回タグのみ）。
+41. ツール層は各結果から `score` と同値の `final_score` を落とし、`score` を小数3桁に丸める（`final_score` はサービスの結果に残り、telemetryと聞き返し検出が読む）。`tags` 指定があったとき `_maybe_inject_tag_notes` で結果に `tag_notes` を注入する（セッション内初回タグのみ）。
 
 ## 4. 入力・出力
 
@@ -159,7 +159,7 @@ sequenceDiagram
 - material/topic/activityには `retracted_at` カラムが無いため、retract透過対称化はP12の課題。
 - AND時のtag_like意味論: 「**1つのタグ名**に全キーワードが含まれる」という独自セマンティクス（FTS/ベクトルとずれる）。
 - OR時のFTS: 3文字未満のキーワードはFTS5クエリから落とす。
-- tag_like 100件上限: SQLiteパラメータ上限（999）回避のため `matched_tag_ids` を100件で切る。
+- tagsに同じタグ（aliasとcanonicalの併記を含む）を重ねて指定しても、1回の指定と同じ結果になる。
 - nearby_tags: offset>0 のページでは返さない（先頭ページのみの探索アシスト）。
 - vec KNNがk件しか取らない: retract済みエントリがスロットを食うため実効recall劣化が起きる（P3）。
 

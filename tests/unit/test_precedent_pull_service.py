@@ -20,7 +20,7 @@ from src.services.relation_service import add_relation
 from src.services.retract_service import retract
 from src.services.tag_service import _injected_tags
 from src.services.topic_service import add_topic
-from tests.helpers import add_decision
+from tests.helpers import add_decision, insert_legacy_open_question_decision
 
 DEFAULT_TAGS = ["domain:test"]
 EMBEDDING_DIM = 384
@@ -321,6 +321,19 @@ class TestBrowseGuarantee:
         live_id = _decision(topic_id, "live", "r")
         dead_id = _decision(topic_id, "dead", "r")
         retract("decision", [dead_id])
+
+        result = pps.pull_precedents("文脈", topic_ids=[topic_id])
+        topic_entry = _topic_by_id(result, topic_id)
+        ids = {d["id_raw"] for d in topic_entry["decisions"]}
+        assert ids == {live_id}
+        assert topic_entry["decisions_total"] == 1
+
+    def test_legacy_open_question_decision_excluded(self, temp_db, mock_embedding_server):
+        """旧運用の「[議論中]」decisionは判例ではないので列挙も件数もされない"""
+        topic_id = _make_topic("t", 0)
+        live_id = _decision(topic_id, "live", "r")
+        insert_legacy_open_question_decision("[議論中] まだ決めていない論点", topic_id)
+        insert_legacy_open_question_decision(" \u3000[議論中] 頭に空白のある論点", topic_id)
 
         result = pps.pull_precedents("文脈", topic_ids=[topic_id])
         topic_entry = _topic_by_id(result, topic_id)

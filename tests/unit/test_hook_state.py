@@ -216,6 +216,24 @@ class TestClearSession:
         assert state.get_checked_in_activity() is None
         assert state.read_events() == []
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windowsでは一時ファイルの持ち主の生死を判定しない")
+    def test_removes_temp_files_left_by_dead_writers_only(self, tmp_path, monkeypatch):
+        """置き換える前に止められたプロセスの一時ファイルは消し、生きているプロセスが
+        書いている最中の一時ファイルは残す。"""
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        HookState("sess-tmp")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        dead = tmp_path / f".block_count_sess-tmp.{proc.pid}.tmp"
+        live = tmp_path / f".transcript_offset_sess-tmp.{os.getpid()}.tmp"
+        dead.write_text("1")
+        live.write_text("2")
+
+        HookState.clear_session("sess-tmp")
+
+        assert not dead.exists()
+        assert live.exists()
+
     def test_clears_events_file(self, tmp_path, monkeypatch):
         monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
         state = HookState("sess-events")
@@ -354,6 +372,25 @@ class TestMainCli:
         assert state.get_current_turn() == 0
         assert state.get_block_count() == 0
 
+    @pytest.mark.parametrize("stdin_text", ["", "  \n", "not json"])
+    def test_clear_with_empty_or_invalid_stdin_exits_quietly(self, tmp_path, monkeypatch, stdin_text):
+        """stdinが空・JSONでないときは、トレースバックを出さず何も消さずに終了0で抜ける。"""
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-keep")
+        state.set_current_turn(2)
+        project_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert state.get_current_turn() == 2
+
     def test_compact_source_preserves_tracked_ask_ids(self, tmp_path, monkeypatch):
         """source=compactのclear呼び出しでは、追跡中ask_id一覧（tracked_ask_ids）
         がクリアされない（compactはセッションを継続したまま発火するイベントで
@@ -406,6 +443,33 @@ class TestMainCli:
         startup.add_notified_ask_ids([5])
         clear("cli-startup-notified", "startup")
         assert startup.get_notified_ask_ids() == set()
+
+    def test_compact_source_preserves_checkin_block_fired(self, tmp_path, monkeypatch):
+        """check-in強制blockの発火済みはcompactをまたいで残る（compactのたびに
+        もう一度blockしないため）。startup等では消える"""
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        project_root = Path(__file__).resolve().parents[2]
+
+        def clear(session: str, source: str) -> None:
+            result = subprocess.run(
+                [sys.executable, "hooks/hook_state.py", "clear"],
+                input=json.dumps({"session_id": session, "source": source}),
+                capture_output=True,
+                text=True,
+                cwd=str(project_root),
+                env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+            )
+            assert result.returncode == 0
+
+        compact = HookState("cli-compact-block")
+        compact.set_checkin_block_fired()
+        clear("cli-compact-block", "compact")
+        assert compact.get_checkin_block_fired() is True
+
+        resume = HookState("cli-resume-block")
+        resume.set_checkin_block_fired()
+        clear("cli-resume-block", "resume")
+        assert resume.get_checkin_block_fired() is False
 
     def test_compact_source_preserves_sanitize_state(self, tmp_path, monkeypatch):
         """source=compactのclear呼び出しでは、sanitize_backfill_hookの再開位置
@@ -511,3 +575,97 @@ class TestClearForSource:
         assert preserved.read_text(encoding="utf-8") == "[7]"
         assert state.get_current_turn() == 0
         assert state.read_events() == []
+
+
+class TestDeliveredAskIds:
+    def test_mark_delivered_records_and_untracks(self, hook_state):
+        hook_state.add_tracked_ask_ids([1, 2, 3])
+        hook_state.mark_asks_delivered([2])
+        assert hook_state.get_delivered_ask_ids() == {2}
+        assert hook_state.get_tracked_ask_ids() == [1, 3]
+
+    def test_empty_is_noop(self, hook_state):
+        hook_state.mark_asks_delivered([])
+        assert hook_state.get_delivered_ask_ids() == set()
+
+
+class TestClearCliResumeKeepsAskTracking:
+    def _run_clear(self, tmp_path, session_id, source):
+        project_root = Path(__file__).resolve().parents[2]
+        return subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": session_id, "source": source}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+
+    def test_resume_keeps_tracked_notified_delivered_and_clears_the_rest(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-resume-sess")
+        state.set_current_turn(4)
+        state.add_tracked_ask_ids([1, 2])
+        state.add_notified_ask_ids([5])
+        state.mark_asks_delivered([2])
+
+        assert self._run_clear(tmp_path, "cli-resume-sess", "resume").returncode == 0
+
+        assert state.get_tracked_ask_ids() == [1]
+        assert state.get_notified_ask_ids() == {5}
+        assert state.get_delivered_ask_ids() == {2}
+        assert state.get_current_turn() == 0
+
+    def test_startup_clears_ask_tracking(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        state = HookState("cli-startup-sess")
+        state.add_tracked_ask_ids([1])
+        state.mark_asks_delivered([3])
+
+        assert self._run_clear(tmp_path, "cli-startup-sess", "startup").returncode == 0
+
+        assert state.get_tracked_ask_ids() == []
+        assert state.get_delivered_ask_ids() == set()
+
+
+class TestIdleSweepCancel:
+    """放置時の掃除の待ちは、/clearでsession_idが変わっても同じプロセスなら降ろせる。"""
+
+    def test_cli_clear_cancels_waiter_of_previous_session_in_same_process(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        monkeypatch.setenv("CLAUDE_PID", "777")
+        HookState(HookState.idle_sweep_owner("old-sess")).set_idle_sweep_gen("g1")
+        HookState("old-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "new-sess", "source": "clear"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**os.environ, "HOOK_STATE_DIR": str(tmp_path), "CLAUDE_PID": "777"},
+        )
+        assert result.returncode == 0
+        assert HookState("pid777").get_idle_sweep_gen() is None
+        # 発話の識別子は古いセッションのもので、消さない
+        assert HookState("old-sess").get_idle_sweep_fired() == "u1"
+
+    def test_compact_preserves_idle_sweep_fired(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+        HookState("cmp-sess").set_idle_sweep_fired("u1")
+        project_root = Path(__file__).resolve().parents[2]
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
+        result = subprocess.run(
+            [sys.executable, "hooks/hook_state.py", "clear"],
+            input=json.dumps({"session_id": "cmp-sess", "source": "compact"}),
+            capture_output=True,
+            text=True,
+            cwd=str(project_root),
+            env={**env, "HOOK_STATE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0
+        assert HookState("cmp-sess").get_idle_sweep_fired() == "u1"
+
+    def test_owner_falls_back_to_session_without_pid(self, monkeypatch):
+        monkeypatch.delenv("CLAUDE_PID", raising=False)
+        assert HookState.idle_sweep_owner("s1") == "s1"

@@ -42,6 +42,19 @@ def read_stdin_text(stream: TextIO | None = None) -> str:
     return buffer.read().decode("utf-8")
 
 
+def _is_complete_json_line(data: bytes) -> bool:
+    """改行の無い末尾断片が、それだけで完結したJSON行かを返す。
+
+    書きかけの行は途中で切れたJSON（閉じ括弧が無い・多バイト文字が割れている）
+    になるため、デコードかパースのどちらかで失敗する。
+    """
+    try:
+        json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return True
+
+
 class ClaudeCodeHarness(Harness):
     """Claude Code用のHarness実装。
 
@@ -188,7 +201,15 @@ class ClaudeCodeHarness(Harness):
         with open(p, "rb") as f:
             f.seek(offset)
             data = f.read()
-            new_offset = offset + len(data)
+
+        # 最後の改行より後ろはappend途中の書きかけ行かもしれない。オフセットに
+        # 含めると行が完成した後も二度と読まれないため、JSONとして完結している
+        # （改行だけ未着の）場合を除き、次回の差分読みに残す。
+        last_nl = data.rfind(b"\n")
+        tail = data[last_nl + 1 :]
+        if tail.strip() and not _is_complete_json_line(tail):
+            data = data[: last_nl + 1]
+        new_offset = offset + len(data)
 
         entries: list[TranscriptEntry] = []
         for line in data.decode("utf-8", errors="replace").splitlines():
