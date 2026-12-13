@@ -5,8 +5,11 @@ check_in応答に足す経路（attach_checkin_extras）をそのまま通し、
 """
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -911,15 +914,28 @@ def test_oneoff_autoclose_follows_env_var(temp_db, days, status):
             (activity_id,),
         )
         conn.commit()
-        output = _run_session_start_hook(
-            temp_db,
-            extra_env={"CALM_ONEOFF_AUTOCLOSE_DAYS": days} if days is not None else None,
-            env_remove=None if days is not None else ["CALM_ONEOFF_AUTOCLOSE_DAYS"],
+        env = dict(os.environ, DISCUSSION_DB_PATH=temp_db)
+        env.pop("CALM_ONEOFF_AUTOCLOSE_DAYS", None)
+        if days is not None:
+            env["CALM_ONEOFF_AUTOCLOSE_DAYS"] = days
+        script = (
+            "from src.services import checkin_notices_service as s\n"
+            "r = {}\n"
+            "s.attach_checkin_extras(r)\n"
+            "print(r['env'].get('notices', ''))"
         )
+        context = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", script],
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
         row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
     finally:
         conn.close()
 
     assert row["status"] == status
-    context = output["hookSpecificOutput"]["additionalContext"]
     assert ("観葉植物の相談（shelved）" in context) == (status == "shelved")

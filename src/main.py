@@ -154,24 +154,27 @@ def build_instructions(remote: bool = False) -> str:
 INSTRUCTIONS_MAX_CHARS = 4000
 
 
-def build_instructions_with_habits(always_contents: list[str]) -> str:
-    """RULES全文の後ろに、always層のhabitを1件1行でINSTRUCTIONS_MAX_CHARS以内に足す。
+def build_instructions_with_habits(always_contents: list[str], remote: bool = False) -> str:
+    """利用ガイドの後ろに、always層のhabitを1件1行で足す。全体はINSTRUCTIONS_MAX_CHARS以内。
 
-    RULESは常に全文を返す（RULESだけで上限に近い・超えるときは、habitも
-    「他N件」の行も足さずRULESだけを返す）。入り切らない分は行の途中で切らず、
-    残り件数の1行に置き換える。
+    利用ガイドを先に置く（クライアントが途中で切っても利用ガイドが残るように）。
+    利用ガイドだけで上限を超えるときは、上限で切ってhabitは足さない。habitが
+    入り切らない分は行の途中で切らず、残り件数の1行に置き換える。
     """
+    rules = build_instructions(remote)
+    if len(rules) >= INSTRUCTIONS_MAX_CHARS:
+        return rules[:INSTRUCTIONS_MAX_CHARS]
     if not always_contents:
-        return RULES
+        return rules
     lines = [f"- {' '.join(content.split())}" for content in always_contents]
-    head = f"{RULES}\n## 振る舞い\n\n"
+    head = f"{rules}\n## 振る舞い\n\n"
     text = head + "\n".join(lines) + "\n"
     if len(text) <= INSTRUCTIONS_MAX_CHARS:
         return text
 
     room = INSTRUCTIONS_MAX_CHARS - len(head) - len(f"- 他{len(lines)}件 → get_habits\n")
     if room < 0:
-        return RULES
+        return rules
     kept: list[str] = []
     for line in lines:
         room -= len(line) + 1
@@ -350,25 +353,25 @@ fastmcp.settings.enable_subscriptions_listen = False
 # MCPサーバーを作成（import時点ではDBを開かないため、habitは起動時に足す）
 mcp = _FullDocstringMCP("calm", instructions=build_instructions())
 
-# instructionsを配るサーバー。リモートサーバーはmountでは内側のinstructionsが
-# 渡らないため、serve_instructions_toで外側を登録する
-_instruction_servers: list[FastMCP] = [mcp]
+# instructionsを配るリモートサーバー。mountでは内側のinstructionsが渡らないため、
+# serve_instructions_toで外側を登録する
+_remote_servers: list[FastMCP] = []
+_always_habits: list[str] = []
 
 
 def serve_instructions_to(server: FastMCP) -> None:
-    """serverにも同じinstructionsを持たせ、以後の入れ直しの対象にする。"""
-    server.instructions = mcp.instructions
-    _instruction_servers.append(server)
+    """serverにもリモート向けの利用ガイドとhabitを持たせ、以後の入れ直しの対象にする。"""
+    server.instructions = build_instructions_with_habits(_always_habits, remote=True)
+    _remote_servers.append(server)
 
 
 def refresh_instructions() -> None:
     """always層のhabitをDBから読み直してinstructionsに入れる。"""
     with contextlib.closing(get_connection()) as conn:
-        text = build_instructions_with_habits(
-            habit_service.get_active_habit_contents_with_conn(conn)
-        )
-    for server in _instruction_servers:
-        server.instructions = text
+        _always_habits[:] = habit_service.get_active_habit_contents_with_conn(conn)
+    mcp.instructions = build_instructions_with_habits(_always_habits)
+    for server in _remote_servers:
+        server.instructions = build_instructions_with_habits(_always_habits, remote=True)
 
 
 def run_startup_tasks(*, heal_habit_projection: bool) -> None:
@@ -1639,8 +1642,6 @@ def check_in(
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
         env.session.alias_collisionがtrueならユーザーに伝える。
-        env.alertsはDB異常の緊急警告。env.dashboard（アクティビティ一覧）とenv.notices
-        （ask・シグナル・自動で閉じたもの等）は最初のcheck_inにだけ付く。
     """
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()

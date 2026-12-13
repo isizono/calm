@@ -105,6 +105,7 @@ def test_deterministic_render_notice_constant():
     """末尾固定文の文言が仕様通りである"""
     assert "決定論的に組み立てた表示用 markdown" in _DETERMINISTIC_RENDER_NOTICE
     assert "再フォーマットや優先順の再評価をせず" in _DETERMINISTIC_RENDER_NOTICE
+    assert "行頭の#NNNを外し、タイトルだけを示して" in _DETERMINISTIC_RENDER_NOTICE
 
 
 def test_tier2_max_items_constant(monkeypatch):

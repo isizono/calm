@@ -15,12 +15,16 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from hooks.hook_state import HookState
+from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src.harness import select_harness
 
 
 def _activity_lines(activity_id: int) -> list[str]:
     """check_in中のアクティビティの立ち位置。読めなければ空リスト。"""
+    if is_remote_connection():
+        # activity_idはリモートのDBの番号なので、ローカルDBを引かない
+        return []
     try:
         from src.db import get_connection, get_db_path
         from src.services.goal_service import build_goal_block_for_activity

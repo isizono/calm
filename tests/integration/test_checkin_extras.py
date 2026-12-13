@@ -21,6 +21,7 @@ def temp_db(tmp_path, monkeypatch):
     monkeypatch.delenv("CALM_DB_PATH", raising=False)
     init_database()
     checkin_notices_service._shown_callers.clear()
+    monkeypatch.setattr(backup_service, "_last_check_abnormal", False)
     return db_path
 
 
@@ -95,12 +96,15 @@ def _seed_decision() -> int:
 
 
 def test_self_session_heartbeat_is_not_listed_as_other_session(activity_id, monkeypatch):
+    mine = add_activity(title="[作業] 自分が先に進めていた", description="d", tags=["domain:test"], check_in=False)[
+        "activity_id"
+    ]
     conn = get_connection()
     try:
         conn.execute(
             "UPDATE activities SET status='in_progress', last_heartbeat_at=datetime('now'), "
             "last_heartbeat_session_id='cli-me' WHERE id = ?",
-            (activity_id,),
+            (mine,),
         )
         conn.commit()
     finally:
@@ -110,13 +114,40 @@ def test_self_session_heartbeat_is_not_listed_as_other_session(activity_id, monk
         checkin_notices_service.session_identity, "resolve_cli_session", lambda b: {"cli_session_id": "cli-me"}
     )
     monkeypatch.setattr(
-        checkin_notices_service.dashboard_service.session_registry_service, "is_session_alive", lambda s: True
+        checkin_notices_service.dashboard_service.session_registry_service,
+        "is_session_alive",
+        lambda s: s == "cli-me",
     )
 
     dashboard = _call("check_in", {"activity_id": activity_id})["env"]["dashboard"]
 
     assert "## 作業中（別セッション）" not in dashboard
-    assert "[作業] 付け方の確認" in dashboard
+    assert "[作業] 自分が先に進めていた" in dashboard
+
+
+def test_check_in_on_a_long_idle_activity_does_not_close_it(temp_db, monkeypatch):
+    idle = add_activity(
+        title="止まっていた相談", description="d", tags=["domain:chat", "intent:discuss"], check_in=False
+    )["activity_id"]
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days') WHERE id = ?",
+            (idle,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _as_caller(monkeypatch, None)
+
+    env = _call("check_in", {"activity_id": idle})["env"]
+
+    assert "自動で閉じた" not in env.get("notices", "")
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT status FROM activities WHERE id = ?", (idle,)).fetchone()["status"] == "in_progress"
+    finally:
+        conn.close()
 
 
 def test_extras_are_added_outside_the_response_budget(activity_id, monkeypatch):
@@ -158,6 +189,46 @@ def test_anomaly_alert_is_attached_on_every_check_in(activity_id, temp_db, monke
 
     for _ in range(2):
         assert "DBデータ異常減少" in _call("check_in", {"activity_id": activity_id})["env"]["alerts"]
+
+
+def _count_health_checks(monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real = backup_service.health_check
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backup_service, "health_check", counting)
+    return calls
+
+
+def test_health_check_runs_on_first_check_in_and_when_a_snapshot_is_due(activity_id, monkeypatch):
+    _as_caller(monkeypatch, "bridge-a")
+    monkeypatch.setattr(backup_service, "should_take_snapshot", lambda *a, **k: False)
+    calls = _count_health_checks(monkeypatch)
+
+    _call("check_in", {"activity_id": activity_id})
+    _call("check_in", {"activity_id": activity_id})
+    assert len(calls) == 1
+
+    monkeypatch.setattr(backup_service, "should_take_snapshot", lambda *a, **k: True)
+    _call("check_in", {"activity_id": activity_id})
+    assert len(calls) == 2
+
+
+def test_health_check_keeps_running_while_the_last_result_was_abnormal(activity_id, monkeypatch):
+    _as_caller(monkeypatch, "bridge-a")
+    monkeypatch.setattr(backup_service, "should_take_snapshot", lambda *a, **k: False)
+    _call("check_in", {"activity_id": activity_id})
+    monkeypatch.setattr(backup_service, "_last_check_abnormal", True)
+    calls = _count_health_checks(monkeypatch)
+
+    _call("check_in", {"activity_id": activity_id})
+    _call("check_in", {"activity_id": activity_id})
+
+    # 1回目で正常と分かるので、2回目は調べない
+    assert len(calls) == 1
 
 
 def test_check_in_takes_snapshot(activity_id, temp_db, monkeypatch):

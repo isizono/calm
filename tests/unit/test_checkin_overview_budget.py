@@ -19,7 +19,7 @@ def test_declared_budgets_do_not_exceed_total():
     節を追加・予算調整する際は必ずこのテストと整合させること
     （超えるとcompose()がValueErrorを出し、その枠が丸ごと出なくなる）。
     """
-    for sections in (checkin_notices_service._NOTICE_SECTIONS, checkin_notices_service._DASHBOARD_SECTIONS):
+    for sections in (checkin_notices_service._notice_sections(None), checkin_notices_service._DASHBOARD_SECTIONS):
         assert total_declared_budget(sections) <= config.TOTAL_INJECTION_BUDGET_CHARS
 
 
@@ -42,7 +42,7 @@ def test_all_sections_are_actually_processed_by_compose(temp_db, monkeypatch):
     finally:
         conn.close()
 
-    result = checkin_notices_service._build_overview()
+    result = checkin_notices_service._build_overview(None)
 
     assert "heartbeat膨張タスク0" in result["dashboard"]
     assert "未トリアージのシグナル" in result["notices"]
@@ -120,13 +120,14 @@ class TestInflationFixturesStayWithinBudget:
         finally:
             conn.close()
 
-        result = checkin_notices_service._build_overview()["dashboard"]
+        result = checkin_notices_service._build_overview(None)["dashboard"]
 
         assert len(result) <= config.INJECTION_BUDGET_ACTIVITIES_CHARS, (
             f"1000件のheartbeat activityでdashboardが予算超過（実測{len(result)}字）"
         )
 
-    def test_many_signal_kinds_stays_within_budget(self, temp_db):
+    def test_many_signal_kinds_stays_within_budget(self, temp_db, monkeypatch):
+        monkeypatch.delenv("CALM_BETA", raising=False)  # noticesをシグナル節だけにする
         conn = get_connection()
         try:
             _seed_many_signal_kinds(conn, 1000)
@@ -134,7 +135,7 @@ class TestInflationFixturesStayWithinBudget:
         finally:
             conn.close()
 
-        result = checkin_notices_service._build_overview()["notices"]
+        result = checkin_notices_service._build_overview(None)["notices"]
 
         assert len(result) <= config.INJECTION_BUDGET_SIGNALS_CHARS, (
             f"1000種のsignal kindでnoticesが予算超過（実測{len(result)}字）"

@@ -24,9 +24,8 @@ from fastmcp.server.auth.providers.github import GitHubProvider
 
 from src.db import init_database, refresh_planner_stats, verify_sqlite_vec
 from src.env_compat import env_get, env_names
-from src.main import build_instructions
+from src.main import build_instructions, run_startup_tasks, serve_instructions_to
 from src.main import mcp as internal_mcp
-from src.main import run_startup_tasks, serve_instructions_to
 
 logger = logging.getLogger(__name__)
 

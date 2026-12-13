@@ -288,6 +288,13 @@ _ANOMALY_FOOTER = (
 
 _snapshot_lock = threading.Lock()
 
+# このプロセスで直近に行ったヘルスチェックが異常だったか
+_last_check_abnormal = False
+
+
+def last_check_was_abnormal() -> bool:
+    return _last_check_abnormal
+
 
 def check_health_and_snapshot(db_path: str) -> str | None:
     """ヘルスチェックし、異常があれば警告文を返す。正常なら定期スナップショットを裏で取る。
@@ -295,10 +302,12 @@ def check_health_and_snapshot(db_path: str) -> str | None:
     異常時はスナップショットを取らない（減った状態で正常な世代を押し出さないため）。
     DBファイルが無ければ何もしない。
     """
+    global _last_check_abnormal
     if not Path(db_path).exists():
         return None
     snapshot_dir = snapshot_dir_for(db_path, "periodic")
     result = health_check(db_path, snapshot_dir)
+    _last_check_abnormal = not result.is_healthy
     if not result.is_healthy:
         return _ANOMALY_HEADER + "\n".join(result.warnings) + "\n" + _ANOMALY_FOOTER
     start_snapshot_if_due(db_path, snapshot_dir)

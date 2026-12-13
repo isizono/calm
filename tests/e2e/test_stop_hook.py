@@ -567,6 +567,7 @@ class TestRecordingObligationBlock:
         result = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
         assert result["decision"] == "block"
         assert "add_logs" in result["reason"]
+        assert f"\nこのセッションのtranscript path: {transcript}" in result["reason"]
 
     def test_update_goal_satisfied_without_logs_since_checkin_blocks(self, env_setup):
         transcript = env_setup["tmp_path"] / "transcript.jsonl"

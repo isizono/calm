@@ -4,7 +4,7 @@
   CALM_ONEOFF_AUTOCLOSE_DAYS日（既定14日）で閉じる
 - 止まった作業（stale）: 続いているプロジェクトでないdomainのin_progress・pendingを、
   intentを問わずCALM_STALE_AUTOCLOSE_DAYS日（既定30日）で閉じる。ベータ機能
-  stale-autoclose を有効にしたときだけhookが呼ぶ
+  stale-autoclose を有効にしたときだけ呼ばれる
 
 どちらも判定（find_*、読み取りのみ）と、閉じる処理（close_*）を分ける。判定は保守的で、
 閉じてよいと言い切れないものは閉じない。未判定のgoalには触れない（goalの判定は
@@ -363,17 +363,27 @@ def close_candidates_with_conn(
     return closed
 
 
-def close_stale_oneoffs_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
-    """一回きりの相談・調査を判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
+def close_stale_oneoffs_with_conn(
+    conn: sqlite3.Connection, now: datetime, days: int, *, exclude_id: int | None = None
+) -> list[dict]:
+    """一回きりの相談・調査を判定して閉じる。閉じたものを返す。days<=0なら何もしない。
+
+    exclude_idのactivityは、条件を満たしても閉じない。
+    """
     if days <= 0:
         return []
-    return close_candidates_with_conn(
-        conn, find_stale_oneoffs_with_conn(conn, now, days), now, days
-    )
+    found = [c for c in find_stale_oneoffs_with_conn(conn, now, days) if c["id"] != exclude_id]
+    return close_candidates_with_conn(conn, found, now, days)
 
 
-def close_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int) -> list[dict]:
-    """止まった作業を判定して閉じる。閉じたものを返す。days<=0なら何もしない。"""
+def close_stale_work_with_conn(
+    conn: sqlite3.Connection, now: datetime, days: int, *, exclude_id: int | None = None
+) -> list[dict]:
+    """止まった作業を判定して閉じる。閉じたものを返す。days<=0なら何もしない。
+
+    exclude_idのactivityは、条件を満たしても閉じない。
+    """
     if days <= 0:
         return []
-    return close_candidates_with_conn(conn, find_stale_work_with_conn(conn, now, days), now, days)
+    found = [c for c in find_stale_work_with_conn(conn, now, days) if c["id"] != exclude_id]
+    return close_candidates_with_conn(conn, found, now, days)

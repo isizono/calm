@@ -3,19 +3,31 @@
 check_inの全体予算の計算とは別枠で、応答の組み立てと切り詰めが済んだ後に足す。
 dashboard・noticesは同じ呼び出し元セッションの最初のcheck_inにだけ付け、
 サブエージェントには付けない。呼び出し元を特定できないときは毎回付ける。
-alertsは毎回付ける。どの節の失敗もcheck_inを失敗させない。
+alertsはDB異常が続く間は毎回付ける。どの節の失敗もcheck_inを失敗させない。
 """
+import functools
 import logging
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
-from src import config
+from src import beta, config
 from src.db import get_connection, get_db_path
 from src.infra import session_identity
 from src.infra.plugin_install import resolve_installed_plugin_root
-from src.services import ask_service, backup_service, dashboard_service
+from src.services import (
+    ask_service,
+    backup_service,
+    dashboard_service,
+    oneoff_autoclose_service,
+)
 from src.services.injection_compositor import Section, compose
-from src.services.search_health_service import check_search_health
+from src.services.search_health_service import (
+    check_search_health,
+    record_search_index_check,
+    search_index_check_due,
+    search_index_check_state_path,
+)
 from src.services.signal_service import capture_signal_safe
 
 logger = logging.getLogger(__name__)
@@ -53,9 +65,20 @@ def _build_signals_section(conn, session_id: str | None = None) -> str:
     return f"未トリアージのシグナル: {total}件 ({breakdown}) → get_signals で確認\n"
 
 
-# 非メタaskの表示上限（件数）。budget_chars（config.INJECTION_BUDGET_OPEN_ASKS_CHARS）内に
-# 収める必要から実装時に決めた固定値で、decisionでは具体的な件数は定められていない。
-_OPEN_ASKS_NON_META_DISPLAY_LIMIT = 5
+# open askの非メタの表示上限（件数）は、人に一度に見せる件数の設定（config.ASK_SHOW_LIMIT、
+# CALM_ASK_SHOW_LIMIT、既定3）に揃える。並びは重要な順（ask_serviceのorder="importance"）。
+# 受け手をオーケストレーターに固定した設定（CALM_ASK_RECEIVER=orchestrator）では、
+# ここでは件数だけ出し、中身はオーケストレーターが人に出す。
+_ORCHESTRATOR_RECEIVER_NOTE = "→ askはオーケストレーターが人に出す設定（CALM_ASK_RECEIVER=orchestrator）"
+
+
+# 回答済み未捌き（トリアージ待ち）はClaude自身の仕事で人に見せるものではないので、
+# 件数・受け手の設定は当てず、従来どおり最後に積まれた順で5件まで出す。
+_PENDING_NON_META_DISPLAY_LIMIT = 5
+
+
+def _open_non_meta_display_limit() -> int:
+    return 0 if config.ASK_RECEIVER == "orchestrator" else config.ASK_SHOW_LIMIT
 
 # ask_service.get_asks_with_connのlimit上限(_MAX_LIMIT)と揃えたページサイズ。
 # metaaskは表示上限を持たず常時全件表示するため、_fetch_asks_with_guaranteed_meta
@@ -65,7 +88,9 @@ _OPEN_ASKS_NON_META_DISPLAY_LIMIT = 5
 _ASK_SERVICE_MAX_LIMIT = 100
 
 
-def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit: int) -> dict:
+def _fetch_asks_with_guaranteed_meta(
+    conn, *, base_kwargs: dict, non_meta_limit: int, order: str = "recent"
+) -> dict:
     """base_kwargs（statusまたはtriage_pending_only等）に合致するaskを取得し、
     kind="meta"のものは非メタの表示上限に関わらず必ず含める。
 
@@ -85,8 +110,9 @@ def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit:
         {"meta": [...], "non_meta": [...], "non_meta_total_count": int}
         取得失敗時: ask_service.get_asks_with_connの{"error": {...}}をそのまま返す
     """
+    # limit=0はget_asks_with_connで1に丸められるので、件数だけ欲しいときも1件取って捨てる
     non_meta_result = ask_service.get_asks_with_conn(
-        conn, kind="ask", limit=non_meta_limit, **base_kwargs
+        conn, kind="ask", limit=max(non_meta_limit, 1), order=order, **base_kwargs
     )
     if "error" in non_meta_result:
         return non_meta_result
@@ -106,7 +132,7 @@ def _fetch_asks_with_guaranteed_meta(conn, *, base_kwargs: dict, non_meta_limit:
 
     return {
         "meta": meta_asks,
-        "non_meta": non_meta_result["asks"],
+        "non_meta": non_meta_result["asks"][:non_meta_limit],
         "non_meta_total_count": non_meta_result["total_count"],
     }
 
@@ -141,7 +167,9 @@ def _ask_blocks_suffix(ask: dict) -> str:
     return f" ［止めている作業: {shown}］"
 
 
-def _render_open_asks_section(open_result: dict, pending_result: dict, budget_chars: int) -> str:
+def _render_open_asks_section(
+    open_result: dict, pending_result: dict, budget_chars: int, receiver_note: str | None = None
+) -> str:
     """open_result/pending_resultから、セクション全体のテキストを組み立てる。
 
     見出し（内容が1件以上あるバケットのみ）・meta行（バケットごとに全件、
@@ -185,7 +213,7 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
     buckets = [
         (label, bucket)
         for label, bucket in (("open ask", open_result), ("回答済み未捌き", pending_result))
-        if bucket["meta"] or bucket["non_meta"]
+        if bucket["meta"] or bucket["non_meta"] or bucket["non_meta_total_count"]
     ]
     if not buckets:
         return ""
@@ -201,6 +229,8 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
         required_by_bucket.append(bucket_lines)
 
     all_required_lines = [line for bucket_lines in required_by_bucket for line in bucket_lines]
+    if receiver_note:
+        all_required_lines.append(receiver_note)
     all_required_lines.append(_OPEN_ASKS_GLOBAL_CTA)
     available = budget_chars - _section_text_len(all_required_lines)
 
@@ -238,7 +268,7 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
         available += reserved  # このバケット自身の予約だけを解放し、実際の残り件数行で判定し直す
         remainder = total_count - shown
         if remainder > 0:
-            candidate = f"他{remainder}件"
+            candidate = f"他{remainder}件" if shown else f"{remainder}件（中身は出さない）"
             cost = len(candidate) + 1
             if cost <= available:
                 bucket_optional.append(candidate)
@@ -250,6 +280,8 @@ def _render_open_asks_section(open_result: dict, pending_result: dict, budget_ch
     for bucket_required, bucket_optional in zip(required_by_bucket, optional_by_bucket, strict=False):
         lines.extend(bucket_required)
         lines.extend(bucket_optional)
+    if receiver_note:
+        lines.append(receiver_note)
     lines.append(_OPEN_ASKS_GLOBAL_CTA)
 
     return "\n".join(lines) + "\n"
@@ -262,7 +294,9 @@ def _build_open_asks_section(conn, session_id: str | None = None) -> str:
     メタaskはblocks先activityの状態や非メタの表示上限に関わらず常時全件表示する
     （ask_service.get_asks_with_connがblocksでフィルタしないため、blocks状態
     独立性は追加実装なしで自動的に満たされる）。非メタは
-    _OPEN_ASKS_NON_META_DISPLAY_LIMIT件を上限としつつ、実際の表示件数は
+    open askは人に一度に見せる件数（config.ASK_SHOW_LIMIT、重要な順の先頭から。受け手が
+    orchestratorなら0件で件数だけ）、回答済み未捌きは_PENDING_NON_META_DISPLAY_LIMIT件
+    （最後に積まれた順）を上限としつつ、実際の表示件数は
     config.INJECTION_BUDGET_OPEN_ASKS_CHARSの範囲内に収まる件数まで縮退する
     （_render_open_asks_section参照。meta・見出し・CTAはこの予算検査より
     優先して確保される）。open・回答済み未捌きの両バケットとも0件時は
@@ -270,39 +304,65 @@ def _build_open_asks_section(conn, session_id: str | None = None) -> str:
     {"error": ...}を返す場合）も非表示にフォールバックする。
     """
     open_result = _fetch_asks_with_guaranteed_meta(
-        conn, base_kwargs={"status": "open"}, non_meta_limit=_OPEN_ASKS_NON_META_DISPLAY_LIMIT
+        conn,
+        base_kwargs={"status": "open"},
+        non_meta_limit=_open_non_meta_display_limit(),
+        order="importance",
     )
     if "error" in open_result:
         return ""
 
     pending_result = _fetch_asks_with_guaranteed_meta(
-        conn, base_kwargs={"triage_pending_only": True}, non_meta_limit=_OPEN_ASKS_NON_META_DISPLAY_LIMIT
+        conn, base_kwargs={"triage_pending_only": True}, non_meta_limit=_PENDING_NON_META_DISPLAY_LIMIT
     )
     if "error" in pending_result:
         return ""
 
-    if not (open_result["meta"] or open_result["non_meta"] or pending_result["meta"] or pending_result["non_meta"]):
+    if not any(
+        bucket["meta"] or bucket["non_meta_total_count"] for bucket in (open_result, pending_result)
+    ):
         return ""
 
-    return _render_open_asks_section(open_result, pending_result, config.INJECTION_BUDGET_OPEN_ASKS_CHARS)
+    receiver_note = (
+        _ORCHESTRATOR_RECEIVER_NOTE
+        if config.ASK_RECEIVER == "orchestrator" and open_result["non_meta_total_count"]
+        else None
+    )
+    return _render_open_asks_section(
+        open_result, pending_result, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, receiver_note
+    )
 
 
 def _build_search_health_section(conn, session_id: str | None = None) -> str:
-    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を検知する。
+    """search_telemetryの直近記録から検索の縮退・クエリ拡張停止を、全文索引から不整合を検知する。
 
     閾値超過時のみ1行の注意を返し、signal_eventsにmachine_errorとして記録する
     （summaryは数値を含まない固定文のため、同じ異常が続く間はfingerprint dedupで
     1行に集約される。閾値を下回った後に再発したときは新規行になる）。
+
+    全文索引の照合は全件走査なので、search_index_check_due が真の回だけ行い、結果を状態
+    ファイルに残す（スナップショットと同じ間隔。前回不整合があった間は毎回）。
     """
-    result = check_search_health(conn)
+    state_path = search_index_check_state_path(get_db_path())
+    check_index = search_index_check_due(state_path)
+    result = check_search_health(conn, check_index=check_index)
+    if result.index_checked:
+        record_search_index_check(state_path, result.fts_orphan_count, result.retracted_indexed_count)
     if result.is_healthy:
         return ""
 
     parts = [w.lstrip("- ") for w in result.warnings]
-    line = (
-        "⚠️ 検索品質の劣化を検知: " + "、".join(parts)
-        + "。search_telemetryのdiagnostics_jsonを集計して確認してください。"
-    )
+    hints = []
+    if result.degraded_unhealthy or result.qe_unhealthy:
+        hints.append("search_telemetryのdiagnostics_jsonを集計して確認してください。")
+    if result.fts_orphan_count or result.retracted_indexed_count:
+        refs = ""
+        if result.retracted_indexed_count:
+            more = "ほか" if result.retracted_indexed_count > len(result.retracted_indexed_refs) else ""
+            refs = f"（取り下げ済み: {'、'.join(result.retracted_indexed_refs)}{more}）"
+        hints.append(f"scripts/rebuild_search_index_fts.pyで作り直すと消えます{refs}。")
+    # 3種が同時に出ても予算（INJECTION_BUDGET_SEARCH_HEALTH_CHARS）に収まる長さに保つ
+    line = "⚠️ 検索品質の劣化を検知: " + "、".join(parts) + "。" + "".join(hints)
 
     if result.degraded_unhealthy:
         capture_signal_safe(
@@ -324,6 +384,16 @@ def _build_search_health_section(conn, session_id: str | None = None) -> str:
                 f"({result.qe_fired_count}/{result.qe_sample_count})"
             ),
         )
+    if result.index_unhealthy:
+        capture_signal_safe(
+            kind="machine_error",
+            summary="全文索引にsearch_indexと合わない行がある",
+            source="hook:search_health",
+            detail=(
+                f"fts_orphan={result.fts_orphan_count} "
+                f"retracted_indexed={result.retracted_indexed_count}"
+            ),
+        )
 
     return line + "\n"
 
@@ -340,12 +410,90 @@ def _build_version_check_section(conn, session_id: str | None = None) -> str:
     return "⚠ CALMサーバーが古い版で動いている。/restart で最新版に切り替えられる\n"
 
 
+_AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じた。check_inで再開できる"
+_AUTOCLOSE_NOTE_WITH_STALE = "動きが無かったアクティビティを閉じた。check_inで再開できる"
+
+
+def _build_oneoff_autoclose_section(
+    conn, session_id: str | None = None, *, exclude_id: int | None = None
+) -> str:
+    """動きの無いアクティビティを閉じ、閉じたものの題名と閉じ方を返す。
+
+    一回きりの相談・調査を先に閉じ、ベータ機能 stale-autoclose が有効なら続けて
+    止まった作業を閉じる。アクティビティ一覧より前に動かす（閉じたものを一覧に
+    出さないため）。exclude_id（いまcheck_inしているアクティビティ）は閉じない。
+    閉じたものは次回以降の判定に掛からないので、表示は閉じた回の1回だけになる。
+    宣言予算に収まらない分は件数だけを出す。
+    """
+    now = datetime.now(UTC)
+    closed = oneoff_autoclose_service.close_stale_oneoffs_with_conn(
+        conn, now, config.ONEOFF_AUTOCLOSE_DAYS, exclude_id=exclude_id
+    )
+    if beta.is_enabled("stale-autoclose"):
+        # 止まった作業の判定が落ちても、閉じ終えた一回きりの分は出す
+        try:
+            closed += oneoff_autoclose_service.close_stale_work_with_conn(
+                conn, now, config.STALE_AUTOCLOSE_DAYS, exclude_id=exclude_id
+            )
+        except Exception as e:
+            conn.rollback()
+            capture_signal_safe(
+                "machine_error",
+                "止まった作業の自動クローズの判定に失敗",
+                source="hook:stale_autoclose",
+                detail=f"{type(e).__name__}: {e}",
+            )
+    if not closed:
+        return ""
+
+    only_oneoffs = all(c.get("kind", "oneoff") == "oneoff" for c in closed)
+    lines = [
+        "# 自動で閉じたアクティビティ",
+        _AUTOCLOSE_NOTE if only_oneoffs else _AUTOCLOSE_NOTE_WITH_STALE,
+    ]
+    budget = config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS - len(f"他{len(closed)}件") - 1
+    for i, c in enumerate(closed):
+        line = f"- {dashboard_service.format_readable_id(c['id'], c['title'])}（{c['status']}）"
+        if _section_text_len([*lines, line]) > budget:
+            lines.append(f"他{len(closed) - i}件")
+            break
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+IMPROVEMENT_NOTES_BETA_FEATURE = "improvement-notes"
+
+_IMPROVEMENT_NOTES_TEXT = (
+    "CALMを使っていて「ここはこう動いてほしい」「この道具は使いにくい」と感じたら、"
+    "作業を止めずにその場で report_signal(kind=\"friction\") に残す。"
+    "summaryに気づいたこと、detailに起きたこと、context.suggestion にどう変えるとよいかを書く。"
+    "残した案は定期の改善スキャンが拾って直す。\n"
+)
+
+
+def _build_improvement_notes_section(conn, session_id: str | None = None) -> str:
+    """ベータ improvement-notes が有効なときだけ、改善案をfrictionに残す案内を返す。DBは読まない。"""
+    return _IMPROVEMENT_NOTES_TEXT if beta.is_enabled(IMPROVEMENT_NOTES_BETA_FEATURE) else ""
+
+
 _NOTICE_SECTIONS: list[Section] = [
     Section("version_check", _build_version_check_section, config.INJECTION_BUDGET_VERSION_CHECK_CHARS, priority=5),
     Section("search_health", _build_search_health_section, config.INJECTION_BUDGET_SEARCH_HEALTH_CHARS, priority=5),
     Section("signals", _build_signals_section, config.INJECTION_BUDGET_SIGNALS_CHARS, priority=40),
     Section("open_asks", _build_open_asks_section, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, priority=41),
+    Section("improvement_notes", _build_improvement_notes_section, config.INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS, priority=50),
 ]
+
+
+def _notice_sections(activity_id: int | None) -> list[Section]:
+    """noticesの節。自動クローズは、check_in中のアクティビティを外すためにここで足す。"""
+    autoclose = Section(
+        "oneoff_autoclose",
+        functools.partial(_build_oneoff_autoclose_section, exclude_id=activity_id),
+        config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS,
+        priority=7,
+    )
+    return [autoclose, *_NOTICE_SECTIONS]
 
 _DASHBOARD_SECTIONS: list[Section] = [
     Section("activities", dashboard_service._build_activities_section, config.INJECTION_BUDGET_ACTIVITIES_CHARS, priority=10),
@@ -390,7 +538,7 @@ def _mark_shown(key: str | None) -> None:
         _shown_callers[key] = True
 
 
-def _build_overview() -> dict[str, str]:
+def _build_overview(activity_id: int | None) -> dict[str, str]:
     """このセッションで最初のcheck_inなら一覧と通知を組んで返す。
 
     出し済みの登録は組み立てが済んでからにする。組み立てが例外になる、または
@@ -405,9 +553,9 @@ def _build_overview() -> dict[str, str]:
     failures: list[str] = []
     conn = get_connection()
     try:
-        # noticesを先に組む（節がDBを書き換えても一覧に反映される順にする）
+        # noticesを先に組む（自動で閉じたものを一覧に出さない）
         built = {
-            "notices": compose(conn, session_id, _NOTICE_SECTIONS, failures),
+            "notices": compose(conn, session_id, _notice_sections(activity_id), failures),
             "dashboard": compose(conn, session_id, _DASHBOARD_SECTIONS, failures),
         }
     finally:
@@ -418,11 +566,31 @@ def _build_overview() -> dict[str, str]:
     return shown
 
 
+def _health_warning() -> str | None:
+    """DBの異常減少の警告文を返す。調べる必要が無いcheck_inではNone。
+
+    ヘルスチェックはDBが大きいほど遅いため、次のどれかのときだけ走らせる:
+    このセッションの最初のcheck_in（呼び出し元を特定できなければ毎回）、前回の結果が
+    異常（直るまで警告を出し続ける）、定期スナップショットの取得間隔を過ぎた
+    （取得の前には必ず調べる）。
+    """
+    db_path = get_db_path()
+    caller_id = session_identity.get_bridge_session_id()
+    key = _shown_key(caller_id, _cli_session_id(caller_id))
+    if not (
+        not _already_shown(key)
+        or backup_service.last_check_was_abnormal()
+        or backup_service.should_take_snapshot(db_path=db_path)
+    ):
+        return None
+    return backup_service.check_health_and_snapshot(db_path)
+
+
 def attach_checkin_extras(result: dict) -> None:
     """check_inの成功応答のenvに alerts・dashboard・notices を足す（in-place）。"""
     env = result.setdefault("env", {})
     try:
-        warning = backup_service.check_health_and_snapshot(get_db_path())
+        warning = _health_warning()
         if warning:
             env["alerts"] = warning
     except Exception as e:
@@ -432,7 +600,7 @@ def attach_checkin_extras(result: dict) -> None:
     if session_identity.current_agent_id() is not None:
         return
     try:
-        env.update(_build_overview())
+        env.update(_build_overview(result.get("anchor", {}).get("activity", {}).get("id_raw")))
     except Exception as e:
         logger.warning("check_in overview failed", exc_info=True)
         capture_signal_safe(kind="machine_error", summary=f"overview failed: {e}"[:200], source="checkin:overview")

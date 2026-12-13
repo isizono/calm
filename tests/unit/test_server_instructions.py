@@ -21,7 +21,8 @@ def temp_db(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _restore_instruction_state(monkeypatch):
     """起動処理が書き換えるモジュール状態をテストごとに戻す。"""
-    monkeypatch.setattr(main, "_instruction_servers", [main.mcp])
+    monkeypatch.setattr(main, "_remote_servers", [])
+    monkeypatch.setattr(main, "_always_habits", [])
     monkeypatch.setattr(habit_projection, "_commit_listeners", [])
     original = main.mcp.instructions
     yield
@@ -34,10 +35,10 @@ def _add_always_habit(content: str) -> int:
     return habit_id
 
 
-def _initialize_instructions(server) -> str:
+def _initialize_instructions(server, mode: str = "auto") -> str:
     async def _run():
-        async with Client(server) as client:
-            return client.initialize_result.instructions
+        async with Client(server, mode=mode) as client:
+            return client.instructions
 
     return asyncio.run(_run())
 
@@ -70,7 +71,9 @@ def test_startup_puts_habits_into_initialize_response(temp_db):
 
     main.run_startup_tasks(heal_habit_projection=False)
 
-    assert "起動前に登録した振る舞い" in _initialize_instructions(main.mcp)
+    # 従来の初期化と、初期化を持たないプロトコルの両方の接続に届く
+    for mode in ("legacy", "auto"):
+        assert "起動前に登録した振る舞い" in _initialize_instructions(main.mcp, mode)
 
 
 def test_habit_write_after_startup_refreshes_instructions(temp_db):
@@ -102,8 +105,9 @@ def test_remote_server_serves_same_instructions_and_follows_updates(temp_db, mon
     remote = create_remote_server()
     _add_always_habit("リモートにも届く振る舞い")
 
-    assert remote.instructions == main.mcp.instructions
+    assert remote.instructions.startswith(main.build_instructions(remote=True))
     assert "リモートにも届く振る舞い" in remote.instructions
+    assert "リモートにも届く振る舞い" in main.mcp.instructions
 
 
 def test_startup_survives_broken_db(tmp_path, monkeypatch):
@@ -130,11 +134,12 @@ def test_startup_heals_habits_projection_only_when_asked(temp_db, monkeypatch, t
     assert path.exists()
 
 
-def test_rules_are_never_cut_and_nothing_is_added_when_no_room_is_left(monkeypatch):
+@pytest.mark.parametrize("habits", [[], ["habit"]])
+def test_rules_over_the_limit_are_cut_and_nothing_is_added(monkeypatch, habits):
     long_rules = "# 長いRULES\n" + "あ" * (main.INSTRUCTIONS_MAX_CHARS + 100)
     monkeypatch.setattr(main, "RULES", long_rules)
 
-    assert main.build_instructions_with_habits(["habit"]) == long_rules
+    assert main.build_instructions_with_habits(habits) == long_rules[: main.INSTRUCTIONS_MAX_CHARS]
 
 
 def test_rules_near_limit_get_no_habit_lines_and_no_remainder_line_that_would_overflow(monkeypatch):

@@ -9,9 +9,10 @@ import pytest
 import src.services.embedding_service as emb
 from hooks import feedback_hook, heartbeat, session_start_hook, signal_capture
 from hooks.ask_notify_section import build_ask_notify_lines, build_neighbor_ask_lines
+from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.db import get_connection
-from src.services.activity_service import add_activity, update_activity
+from src.services.activity_service import add_activity
 
 _REMOTE = "https://calm.example.invalid/mcp"
 
@@ -62,32 +63,19 @@ def test_heartbeat_does_not_touch_local_row(temp_db, remote):
     assert _row(activity_id)["last_heartbeat_at"] is None
 
 
-def test_session_start_does_not_open_local_db(temp_db, remote, monkeypatch):
-    activity_id = add_activity("ローカルの相談", "d", ["domain:chat", "intent:discuss"], check_in=False)[
-        "activity_id"
-    ]
-    assert "error" not in update_activity(activity_id, status="in_progress")
-    conn = get_connection()
-    try:
-        conn.execute(
-            "UPDATE activities SET updated_at = datetime('now', '-30 days') WHERE id = ?", (activity_id,)
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def test_compact_context_does_not_read_local_db(remote, monkeypatch, tmp_path):
+    import src.db
 
     def _no_db():
         raise AssertionError("リモート接続でローカルDBを開いた")
 
-    monkeypatch.setattr(session_start_hook, "get_connection", _no_db)
+    monkeypatch.setattr(src.db, "get_connection", _no_db)
+    monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+    HookState("sess-1").set_checked_in_activity(1)
 
-    context = session_start_hook._build_session_context(transcript_path="/tmp/t.jsonl")
+    context = session_start_hook.build_context("sess-1", "compact", "/tmp/t.jsonl")
 
-    assert "リモート接続" in context
-    assert "/tmp/t.jsonl" in context
-    assert "ローカルの相談" not in context
-    # 一回きりの作業の自動クローズもローカルDBに対して動かない
-    assert _row(activity_id)["status"] == "in_progress"
+    assert context == "このセッションのtranscript path: /tmp/t.jsonl"
 
 
 def test_feedback_hook_does_not_connect(remote):

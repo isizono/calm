@@ -16,7 +16,8 @@ def temp_db(tmp_path, monkeypatch):
     db_path = str(tmp_path / "t.db")
     monkeypatch.setenv("DISCUSSION_DB_PATH", db_path)
     monkeypatch.delenv("CALM_DB_PATH", raising=False)
-    monkeypatch.setattr(main, "_instruction_servers", [main.mcp])
+    monkeypatch.setattr(main, "_remote_servers", [])
+    monkeypatch.setattr(main, "_always_habits", [])
     monkeypatch.setattr(habit_projection, "_commit_listeners", [])
     init_database()
     original = main.mcp.instructions
