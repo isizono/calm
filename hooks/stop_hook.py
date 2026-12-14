@@ -32,6 +32,7 @@ from hooks.hook_transcript import (
     extract_events,
     extract_last_activity_id,
 )
+from hooks.recorder_marker import is_recorder_cwd
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from src.harness import Harness, select_harness
@@ -138,7 +139,11 @@ def main() -> None:
             # activity_idを抽出して保存
             _update_checked_in_activity(state, all_events, transcript_path, harness)
 
-        reason = _closing_checkin_reason(state, all_events, current_turn, has_checkin=has_checkin)
+        reason = _closing_checkin_reason(
+            state, all_events, current_turn,
+            has_checkin=has_checkin,
+            early_on_write=not is_recorder_cwd(data.get("cwd")),
+        )
         if reason is not None:
             state.increment_block_count()
             if transcript_path:
@@ -203,13 +208,15 @@ _RECORD_MISSING_MESSAGE = (
 
 
 def _closing_checkin_reason(
-    state: HookState, events: list[dict], current_turn: int, *, has_checkin: bool
+    state: HookState, events: list[dict], current_turn: int, *,
+    has_checkin: bool, early_on_write: bool = True,
 ) -> str | None:
     """終わり際のチェックインでblockする理由を返す。blockしないならNone。
 
     hookで止めるのはこの判定だけで、次のどちらかに当たるときに止める。
     (a) 猶予ターン（_CHECKIN_DEFER_TURNS）以降で、check_in/add_activityが無い。
-        猶予の途中でも、ファイルを書き換えていれば（file_writeイベント）止める
+        猶予の途中でも、ファイルを書き換えていれば（file_writeイベント）止める。
+        early_on_writeがFalse（記録役のセッション）のときは書き換えを見ない
     (b) 完了の合図(update_goalのsatisfiedかSendMessage)があるのに、最初の
         check_in以降にadd_logsが無い
     記録は話している本人がその場で書くのが本筋なので、(b)は委任先かどうか・
@@ -225,7 +232,7 @@ def _closing_checkin_reason(
         if state.get_checkin_block_fired():
             return None
         # ファイルを書き換えたのにcheck-inが無いなら、猶予を待たず止める（前の発言での書き換えも数える）
-        wrote = any(e["e"] == "file_write" for e in events)
+        wrote = early_on_write and any(e["e"] == "file_write" for e in events)
         if wrote or current_turn >= _CHECKIN_DEFER_TURNS:
             state.set_checkin_block_fired()
             return _CHECKIN_MISSING_AFTER_WRITE_MESSAGE if wrote else _CHECKIN_MISSING_MESSAGE

@@ -25,6 +25,16 @@ def marker_dir() -> Path:
     return HookState.BASE_DIR / "recorder"
 
 
+def is_recorder_cwd(cwd: object) -> bool:
+    """cwdが記録役自身の作業ディレクトリ（recorder_runs配下）か。
+
+    記録役はrecorder_runs配下をcwdにして起動されるので、hook入力のcwdで記録役のセッションを見分けられる。
+    """
+    if not isinstance(cwd, str) or not cwd:
+        return False
+    return Path(cwd).resolve().is_relative_to((HookState.BASE_DIR / "recorder_runs").resolve())
+
+
 def marker_path(session_id: str) -> Path:
     """セッションIDに対応する目印ファイルのパスを返す。"""
     safe = session_id.replace("/", "_")

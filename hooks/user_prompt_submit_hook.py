@@ -30,6 +30,8 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from hooks.hook_state import HookState
+from hooks.hook_transcript import _CHECKIN_TOOLS, extract_events
+from hooks.recorder_marker import is_recorder_cwd
 from hooks.signal_capture import try_capture_signal
 from hooks.turn_origin import is_nonhuman_turn
 from src.harness import CodexHarness, select_harness
@@ -76,7 +78,7 @@ _FIRST_USE_REMINDER_BODY = (
     "方針が決まったら、返事の前にadd_decisionsで決めたことと理由を残します。"
     "一言で答えて終わる質問なら、何も作らなくてかまいません。"
 )
-# stop_hookの_CHECKIN_DEFER_TURNSと同じ。ここまでにStopが済んだ回数（=current_turn）がこれ未満の間だけ出す
+# stop_hookの_CHECKIN_DEFER_TURNSと同じ値（テストで揃いを守る）。current_turnがこれ未満の間だけ出す
 _FIRST_USE_REMINDER_TURNS = 3
 
 
@@ -84,17 +86,38 @@ def _wrap_system_reminder(body: str) -> str:
     return f"<system-reminder>{body}</system-reminder>"
 
 
+def _transcript_has_checkin(harness, transcript_path: str | None) -> bool:
+    """transcriptに、失敗していないcheck_in/add_activity（check_in=Falseを除く）があるか。読めなければFalse。"""
+    if not transcript_path:
+        return False
+    try:
+        events, _ = extract_events(harness.read_transcript_entries(transcript_path), 0)
+    except Exception:
+        return False
+    return any(
+        e["e"] == "tool" and e.get("name") in _CHECKIN_TOOLS and not e.get("no_check_in")
+        for e in events
+    )
+
+
 def _first_use_reminder(state: HookState, data: dict, harness) -> str | None:
     """まだcheck-inしていないセッションの、人の発言の1〜3回目に出す一言。
 
-    UserPromptSubmitはStopより先に発火するので、K回目の発言の時点でStopはK-1回済んでおり、
-    current_turnは0始まりで数える（1回目はstateが空）。
+    current_turnはStopが最後に数えた人の発言の数で、UserPromptSubmitはStopより先に
+    発火するので、K回目の発言の時点ではK-1になる（1回目はstateが空）。
+
+    stateのchecked_in_activityはStopの途中でしか書かれず、skillの途中・blockの上限・
+    resumeでは書かれないので、transcriptに成功したcheck_in/add_activityがあるかも見る。
     """
     if data.get("agent_type") or is_nonhuman_turn(data.get("prompt")):
+        return None
+    if is_recorder_cwd(data.get("cwd")):
         return None
     if state.get_checked_in_activity() is not None:
         return None
     if state.get_current_turn() >= _FIRST_USE_REMINDER_TURNS:
+        return None
+    if _transcript_has_checkin(harness, data.get("transcript_path")):
         return None
     # ToolSearchでの読み込みはClaude Codeの道具の名前と読み込み方。Codexには当てはまらない
     load = "" if isinstance(harness, CodexHarness) else _FIRST_USE_REMINDER_LOAD

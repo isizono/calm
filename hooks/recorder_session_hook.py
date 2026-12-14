@@ -43,6 +43,7 @@ if str(_project_root) not in sys.path:
 
 try:
     from hooks.hook_state import HookState
+    from hooks.recorder_marker import is_recorder_cwd
     from hooks.recorder_watch import _read_int_env, _spawn_detached_stop, run_dir_for
     from src.harness import select_harness
     from src.infra.process_signature import process_start_signature
@@ -118,8 +119,7 @@ def _stop_stale_for(payload: dict) -> None:
     if not isinstance(session_id, str) or not session_id:
         return
 
-    recorder_runs_dir = (HookState.BASE_DIR / "recorder_runs").resolve()
-    if isinstance(cwd, str) and Path(cwd).resolve().is_relative_to(recorder_runs_dir):
+    if is_recorder_cwd(cwd):
         return
 
     main_pid = _read_int_env("CLAUDE_PID")
