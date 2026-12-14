@@ -93,14 +93,51 @@ def is_user_message(entry: TranscriptEntry) -> bool:
     return not any(block.get("type") == "tool_result" for block in entry.content)
 
 
+# ファイルを書き換えるツール。結果がエラー（拒否を含む）のものはイベントにしない
+_FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+# Bashのうち、既にあるファイルをその場で書き換える書き方。リダイレクトとteeは、
+# 一時ファイルやログへの出力と見分けられないので含めない
+_BASH_WRITE_RE = re.compile(
+    r"""\bsed\s+(?:-\w+\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\.write_text\(|\bopen\([^)\n]*,\s*(?:mode=)?['"][wa]"""
+)
+
+
+def _is_file_write(block: dict) -> bool:
+    """作業の成果物になるファイルを書き換える呼び出しか。"""
+    if block.get("name") == "Bash":
+        tool_input = block.get("input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        return isinstance(command, str) and _BASH_WRITE_RE.search(command) is not None
+    return block.get("name") in _FILE_WRITE_TOOLS and not _is_claude_dir_write(block)
+
+
+def _is_claude_dir_write(block: dict) -> bool:
+    """書き込み先が`.claude`ディレクトリの下（auto-memory・計画・設定）か。
+
+    これらは作業の成果物ではないので、file_writeに数えない。`.claude/worktrees`の下は
+    リポジトリの作業ツリーなので、作業の成果物として数える。
+    """
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return False
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not isinstance(path, str):
+        return False
+    parts = re.split(r"[/\\]", path)
+    return any(p == ".claude" and parts[i + 1:i + 2] != ["worktrees"] for i, p in enumerate(parts))
+
+
 def extract_events(
     entries: list[TranscriptEntry], current_turn: int
 ) -> tuple[list[dict], int]:
     """transcriptエントリ群からイベントを抽出する。
 
-    2型イベントを抽出:
+    次の型のイベントを抽出:
     - tool: calmツール呼び出し（assistantのtool_useブロック）。check_in・
       add_activityは、同じ範囲にある対応するtool_resultがエラーなら除く
+    - file_write: Edit/Write/MultiEdit/NotebookEditと、Bashでのその場の書き換え。
+      対応するtool_resultがエラーなら除く
     - skill: スキル開始検出（User Messageの<command-name>タグ）
 
     Args:
@@ -111,12 +148,12 @@ def extract_events(
         (抽出されたイベントのリスト, 更新後のturn番号)
     """
     events: list[dict] = []
-    # check-in系の呼び出しは、対応するtool_resultがエラーならイベントにしない
+    # check-in系とファイル書き換えの呼び出しは、対応するtool_resultがエラーならイベントにしない
     # （失敗したcheck_inをcheck-in済みと数えると、Stopが生存印を打ち直す）
-    checkin_events_by_use_id: dict[str, dict] = {}
+    events_by_use_id: dict[str, dict] = {}
 
     for entry in entries:
-        _drop_failed_checkin_events(entry, events, checkin_events_by_use_id)
+        _drop_failed_events(entry, events, events_by_use_id)
 
         # Turn境界検出: User Message到着で新turnが始まる
         if is_user_message(entry):
@@ -148,7 +185,7 @@ def extract_events(
                         }
                         if short_name in _CHECKIN_TOOLS:
                             # check_inは入力から、add_activityは対応するtool_resultから
-                            # （_drop_failed_checkin_eventsで）activity_idを載せる
+                            # （_drop_failed_eventsで）activity_idを載せる
                             if short_name == "check_in":
                                 aid = block.get("input", {}).get("activity_id")
                                 if aid is not None:
@@ -188,7 +225,12 @@ def extract_events(
                         events.append(event)
                         use_id = block.get("id")
                         if short_name in _CHECKIN_TOOLS and use_id:
-                            checkin_events_by_use_id[use_id] = event
+                            events_by_use_id[use_id] = event
+                    elif _is_file_write(block):
+                        write_event = {"e": "file_write", "turn": current_turn}
+                        events.append(write_event)
+                        if block.get("id"):
+                            events_by_use_id[block["id"]] = write_event
                     elif name in _COMPLETION_SIGNAL_TOOLS:
                         events.append({
                             "e": "tool",
@@ -199,11 +241,11 @@ def extract_events(
     return events, current_turn
 
 
-def _drop_failed_checkin_events(
-    entry: TranscriptEntry, events: list[dict], checkin_events_by_use_id: dict[str, dict]
+def _drop_failed_events(
+    entry: TranscriptEntry, events: list[dict], events_by_use_id: dict[str, dict]
 ) -> None:
-    """entry内のtool_resultのうち、check-in系の呼び出しが失敗したものの
-    イベントをeventsから取り除く。成功したadd_activityのイベントには、
+    """entry内のtool_resultのうち、check-in系・ファイル書き換えの呼び出しが
+    失敗したもののイベントをeventsから取り除く。成功したadd_activityのイベントには、
     結果から読めたactivity_idを載せる。
 
     tool_resultはClaude Codeではuserエントリ、Codexではtool_useと同じ
@@ -215,7 +257,7 @@ def _drop_failed_checkin_events(
         use_id = block.get("tool_use_id")
         if not isinstance(use_id, str):
             continue
-        event = checkin_events_by_use_id.pop(use_id, None)
+        event = events_by_use_id.pop(use_id, None)
         if event is None:
             continue
         if _is_failed_checkin_result(block):
