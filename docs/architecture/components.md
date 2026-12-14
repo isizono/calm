@@ -257,7 +257,7 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
-Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditでファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
+Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
                        → idle_sweep_hook（asyncRewake、ベータ idle-sweep）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換

@@ -185,5 +185,28 @@ class TestClaudeDirWritesNotCounted:
         assert session.stop()["decision"] == "block"
 
 
+class TestBashWrites:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "sed -i 's/a/b/' report.py",
+            "sed -i '' -e 's/a/b/' report.py",
+            "python3 - <<'E'\np='report.py'\ns=open(p).read()\nopen(p,'w',encoding='utf-8').write(s)\nE",
+            "python3 -c \"from pathlib import Path; Path('a.py').write_text('x')\"",
+        ],
+    )
+    def test_in_place_edit_blocks(self, session, command):
+        session.add(_user(), _assistant(tool="Bash", tool_input={"command": command}), _result(), _assistant("x"))
+        assert session.stop()["decision"] == "block"
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git status", "sed -n 1,5p a.py", "python3 -c \"print(open('a.csv', 'r').read())\"", "pytest > /tmp/log.txt"],
+    )
+    def test_reading_or_logging_does_not_block(self, session, command):
+        session.add(_user(), _assistant(tool="Bash", tool_input={"command": command}), _result(), _assistant("x"))
+        assert session.stop() == {}
+
+
 def test_reminder_count_equals_stop_grace():
     assert user_prompt_submit_hook._FIRST_USE_REMINDER_TURNS == stop_hook._CHECKIN_DEFER_TURNS

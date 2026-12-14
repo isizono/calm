@@ -93,9 +93,23 @@ def is_user_message(entry: TranscriptEntry) -> bool:
     return not any(block.get("type") == "tool_result" for block in entry.content)
 
 
-# ファイルを書き換えるツール。結果がエラー（拒否を含む）のものはイベントにしない。
-# Bashでの書き換えは見ない
+# ファイルを書き換えるツール。結果がエラー（拒否を含む）のものはイベントにしない
 _FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+# Bashのうち、既にあるファイルをその場で書き換える書き方。リダイレクトとteeは、
+# 一時ファイルやログへの出力と見分けられないので含めない
+_BASH_WRITE_RE = re.compile(
+    r"""\bsed\s+(?:-\w+\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\.write_text\(|\bopen\([^)\n]*,\s*(?:mode=)?['"][wa]"""
+)
+
+
+def _is_file_write(block: dict) -> bool:
+    """作業の成果物になるファイルを書き換える呼び出しか。"""
+    if block.get("name") == "Bash":
+        tool_input = block.get("input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        return isinstance(command, str) and _BASH_WRITE_RE.search(command) is not None
+    return block.get("name") in _FILE_WRITE_TOOLS and not _is_claude_dir_write(block)
 
 
 def _is_claude_dir_write(block: dict) -> bool:
@@ -122,7 +136,8 @@ def extract_events(
     次の型のイベントを抽出:
     - tool: calmツール呼び出し（assistantのtool_useブロック）。check_in・
       add_activityは、同じ範囲にある対応するtool_resultがエラーなら除く
-    - file_write: Edit/Write/MultiEdit/NotebookEditの呼び出し。対応するtool_resultがエラーなら除く
+    - file_write: Edit/Write/MultiEdit/NotebookEditと、Bashでのその場の書き換え。
+      対応するtool_resultがエラーなら除く
     - skill: スキル開始検出（User Messageの<command-name>タグ）
 
     Args:
@@ -211,7 +226,7 @@ def extract_events(
                         use_id = block.get("id")
                         if short_name in _CHECKIN_TOOLS and use_id:
                             events_by_use_id[use_id] = event
-                    elif name in _FILE_WRITE_TOOLS and not _is_claude_dir_write(block):
+                    elif _is_file_write(block):
                         write_event = {"e": "file_write", "turn": current_turn}
                         events.append(write_event)
                         if block.get("id"):
