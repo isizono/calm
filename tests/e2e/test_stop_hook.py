@@ -1763,3 +1763,82 @@ class TestCodexHarness:
 
         # 実発話2ターンのみ → defer turn(3)未到達でapprove（空応答）
         assert result == {}
+
+
+class TestCheckinBlockAfterFileWrite:
+    """check-inしないままファイルを書き換えたら、猶予を待たずその発言の終わりでblockする"""
+
+    @staticmethod
+    def _write_entries(tool: str = "Edit", result_error: bool | None = False) -> list[dict]:
+        entries = [
+            _make_user_entry("直して"),
+            _make_assistant_entry(tool_calls=[tool], tool_inputs=[{"file_path": "a.py"}]),
+        ]
+        if result_error is not None:
+            result = _make_tool_result_entry("tu_0", "ok")
+            if result_error:
+                result["message"]["content"][0]["is_error"] = True
+            entries.append(result)
+        entries.append(_make_assistant_entry(text="直しました"))
+        return entries
+
+    def _run(self, env_setup, entries, **kw):
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(entries, transcript)
+        return _run_stop_hook(str(transcript), "test-session", env_setup["env_override"], **kw), transcript
+
+    def test_write_without_checkin_blocks_on_first_prompt(self, env_setup):
+        result, transcript = self._run(env_setup, self._write_entries())
+        assert result["decision"] == "block"
+        assert "ファイルを書き換えましたが" in result["reason"]
+        assert f"\nこのセッションのtranscript path: {transcript}" in result["reason"]
+
+    @pytest.mark.parametrize("tool", ["Write", "MultiEdit", "NotebookEdit"])
+    def test_other_write_tools_block(self, env_setup, tool):
+        result, _ = self._run(env_setup, self._write_entries(tool))
+        assert result["decision"] == "block"
+
+    def test_no_write_does_not_block(self, env_setup):
+        result, _ = self._run(
+            env_setup, [_make_user_entry("hi"), _make_assistant_entry(tool_calls=["Read"]), _make_assistant_entry(text="x")]
+        )
+        assert result == {}
+
+    def test_bash_is_not_counted(self, env_setup):
+        result, _ = self._run(env_setup, self._write_entries("Bash"))
+        assert result == {}
+
+    def test_write_with_checkin_does_not_block(self, env_setup):
+        entries = self._write_entries()
+        entries.insert(
+            1,
+            _make_assistant_entry(
+                tool_calls=["mcp__plugin_calm_calm__check_in"], tool_inputs=[{"activity_id": 42}]
+            ),
+        )
+        result, _ = self._run(env_setup, entries)
+        assert result == {}
+
+    def test_failed_write_does_not_block(self, env_setup):
+        result, _ = self._run(env_setup, self._write_entries(result_error=True))
+        assert result == {}
+
+    def test_fires_only_once(self, env_setup):
+        entries = self._write_entries()
+        first, transcript = self._run(env_setup, entries)
+        assert first["decision"] == "block"
+        _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])  # 強制approveでblock_countを戻す
+        entries += [_make_user_entry("もう一つ"), *self._write_entries()[1:]]
+        _write_transcript(entries, transcript)
+        second = _run_stop_hook(str(transcript), "test-session", env_setup["env_override"])
+        assert second == {}
+
+    def test_earlier_prompt_write_counts_at_later_stop(self, env_setup):
+        """書き換えが前の発言にあり、その発言のStopで見逃されても、後のStopで拾う"""
+        entries = self._write_entries() + [_make_user_entry("で？"), _make_assistant_entry(text="はい")]
+        result, _ = self._run(env_setup, entries)
+        assert result["decision"] == "block"
+
+    def test_agent_type_does_not_block(self, env_setup):
+        result, _ = self._run(env_setup, self._write_entries(), agent_type="builder")
+        assert result == {}

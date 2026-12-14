@@ -93,14 +93,20 @@ def is_user_message(entry: TranscriptEntry) -> bool:
     return not any(block.get("type") == "tool_result" for block in entry.content)
 
 
+# ファイルを書き換えるツール。結果がエラー（拒否を含む）のものはイベントにしない。
+# Bashでの書き換えは見ない
+_FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
 def extract_events(
     entries: list[TranscriptEntry], current_turn: int
 ) -> tuple[list[dict], int]:
     """transcriptエントリ群からイベントを抽出する。
 
-    2型イベントを抽出:
+    3型イベントを抽出:
     - tool: calmツール呼び出し（assistantのtool_useブロック）。check_in・
       add_activityは、同じ範囲にある対応するtool_resultがエラーなら除く
+    - file_write: Edit/Write/MultiEdit/NotebookEditの呼び出し。対応するtool_resultがエラーなら除く
     - skill: スキル開始検出（User Messageの<command-name>タグ）
 
     Args:
@@ -189,6 +195,11 @@ def extract_events(
                         use_id = block.get("id")
                         if short_name in _CHECKIN_TOOLS and use_id:
                             checkin_events_by_use_id[use_id] = event
+                    elif name in _FILE_WRITE_TOOLS:
+                        write_event = {"e": "file_write", "turn": current_turn}
+                        events.append(write_event)
+                        if block.get("id"):
+                            checkin_events_by_use_id[block["id"]] = write_event
                     elif name in _COMPLETION_SIGNAL_TOOLS:
                         events.append({
                             "e": "tool",

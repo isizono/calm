@@ -7,6 +7,7 @@
 3.5. add_ask通知の二重網（追跡中askがopen以外になっていれば表示・消費、
      他のnudgeより優先） → system-reminder注入
 4. 未消費のnudgeイベント判定 → system-reminder注入
+4.5 まだcheck-inしていないセッションの人の発言1〜3回目には、手を付ける前の一言を添える
 5. 何もなし → 空JSON出力
 
 Stop hookでnudge判定とevents.jsonl追記を行い、本hookで消費して注入する。
@@ -31,7 +32,7 @@ if str(_project_root) not in sys.path:
 from hooks.hook_state import HookState
 from hooks.signal_capture import try_capture_signal
 from hooks.turn_origin import is_nonhuman_turn
-from src.harness import select_harness
+from src.harness import CodexHarness, select_harness
 from src.infra.file_ops import replace_retrying
 
 _FOLLOW_UP_NUDGE_MESSAGE = (
@@ -59,9 +60,45 @@ _RECORD_NUDGE_TIER_HIGH = (
     "記録すべき内容が本当にないかを明示的に判断してください。"
 )
 
+# ローカルプラグイン経由のCALMのツール名の接頭辞（Claude Code）
+_PLUGIN_TOOL_PREFIX = "mcp__plugin_calm_calm__"
+_FIRST_USE_REMINDER_LEAD = (
+    "このセッションでは、まだCALMのアクティビティにcheck-inしていません。"
+    "コードや文書の変更・調査・方針決めの頼みなら、"
+)
+_FIRST_USE_REMINDER_LOAD = (
+    f"最初の一手はToolSearchで select:{_PLUGIN_TOOL_PREFIX}search,{_PLUGIN_TOOL_PREFIX}add_activity "
+    "を読み込むことです。"
+)
+_FIRST_USE_REMINDER_BODY = (
+    "searchで関連する記録を引き、add_activityで作業を残してから、ファイルに手を付けます。"
+    "変更が小さくても省きません。次のセッションは、ここに残った記録でしか経緯を知れないからです。"
+    "方針が決まったら、返事の前にadd_decisionsで決めたことと理由を残します。"
+    "一言で答えて終わる質問なら、何も作らなくてかまいません。"
+)
+# stop_hookの_CHECKIN_DEFER_TURNSと同じ。ここまでにStopが済んだ回数（=current_turn）がこれ未満の間だけ出す
+_FIRST_USE_REMINDER_TURNS = 3
+
 
 def _wrap_system_reminder(body: str) -> str:
     return f"<system-reminder>{body}</system-reminder>"
+
+
+def _first_use_reminder(state: HookState, data: dict, harness) -> str | None:
+    """まだcheck-inしていないセッションの、人の発言の1〜3回目に出す一言。
+
+    UserPromptSubmitはStopより先に発火するので、K回目の発言の時点でStopはK-1回済んでおり、
+    current_turnは0始まりで数える（1回目はstateが空）。
+    """
+    if data.get("agent_type") or is_nonhuman_turn(data.get("prompt")):
+        return None
+    if state.get_checked_in_activity() is not None:
+        return None
+    if state.get_current_turn() >= _FIRST_USE_REMINDER_TURNS:
+        return None
+    # ToolSearchでの読み込みはClaude Codeの道具の名前と読み込み方。Codexには当てはまらない
+    load = "" if isinstance(harness, CodexHarness) else _FIRST_USE_REMINDER_LOAD
+    return _wrap_system_reminder(_FIRST_USE_REMINDER_LEAD + load + _FIRST_USE_REMINDER_BODY)
 
 
 def _record_nudge_body(repeat: int, turns_since: int) -> str:
@@ -162,6 +199,12 @@ def main() -> None:
             except Exception as e:
                 print(f"user_prompt_submit_hook.py open ask reminder error: {e!r}", file=sys.stderr)
 
+        try:
+            first_use = _first_use_reminder(state, data, harness)
+        except Exception as e:
+            first_use = None
+            print(f"user_prompt_submit_hook.py first use reminder error: {e!r}", file=sys.stderr)
+
         ask_notify_lines = build_ask_notify_lines(session_id)
         # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の
         # 出力にまとめる。早期returnは自分のaskの行を出したときだけで、隣の作業の
@@ -179,7 +222,10 @@ def main() -> None:
 
         if ask_notify_lines:
             body = "\n".join([*ask_notify_lines, *side_lines])
-            harness.emit_additional_context(_wrap_system_reminder(body))
+            out = _wrap_system_reminder(body)
+            if first_use:
+                out += "\n" + first_use
+            harness.emit_additional_context(out)
             _mark_side_lines()
             return
 
@@ -190,6 +236,8 @@ def main() -> None:
                 parts.append(_wrap_system_reminder("\n".join(side_lines)))
             if message:
                 parts.append(message)
+            if first_use:
+                parts.append(first_use)
             if parts:
                 harness.emit_additional_context("\n".join(parts))
                 if side_lines:

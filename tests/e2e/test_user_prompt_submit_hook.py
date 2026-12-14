@@ -22,6 +22,8 @@ _SESSION_ID = "e2e-test-session-001"
 def state_dir(tmp_path, monkeypatch):
     """テスト用のstateディレクトリを返し、HookStateのBASE_DIRもオーバーライド"""
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+    # 既定ではcheck-in済みのセッションとして扱う（未check-inの一言は専用のクラスで測る）
+    HookState(_SESSION_ID).set_checked_in_activity(1)
     return tmp_path
 
 
@@ -675,3 +677,84 @@ class TestIdleSweepAndAbsentAskTogether:
         assert state.get_idle_sweep_gen() is None
         assert state.get_absent_ask_gen() == "absent"
         assert state.get_absent_ask_pending() == {"gen": "absent", "request": "Aを決めて"}
+
+
+class TestFirstUseReminder:
+    """まだcheck-inしていないセッションの人の発言1〜3回目に、手を付ける前の一言を出す"""
+
+    @staticmethod
+    def _unchecked(state_dir: Path, turn: int = 0) -> HookState:
+        state = HookState(_SESSION_ID)
+        state._path("checked_in_activity").unlink()
+        state.set_current_turn(turn)
+        return state
+
+    @staticmethod
+    def _ctx(result) -> str:
+        out = json.loads(result.stdout)
+        return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def test_emitted_on_first_prompt_with_empty_state(self, state_dir):
+        self._unchecked(state_dir)
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "バグを直して"}, state_dir))
+        assert ctx.startswith("<system-reminder>")
+        assert "まだCALMのアクティビティにcheck-inしていません" in ctx
+
+    def test_emitted_up_to_third_prompt(self, state_dir):
+        self._unchecked(state_dir, turn=2)
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "続きを"}, state_dir))
+        assert "check-inしていません" in ctx
+
+    def test_not_emitted_after_check_in(self, state_dir):
+        # state_dirの既定がcheck-in済み
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "バグを直して"}, state_dir))
+        assert ctx == ""
+
+    def test_not_emitted_from_fourth_prompt(self, state_dir):
+        self._unchecked(state_dir, turn=3)
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "続きを"}, state_dir))
+        assert ctx == ""
+
+    def test_not_emitted_on_nonhuman_turn(self, state_dir):
+        self._unchecked(state_dir)
+        prompt = "<task-notification><task-id>x</task-id><status>completed</status></task-notification>"
+        result = _run_hook({"session_id": _SESSION_ID, "prompt": prompt}, state_dir)
+        assert json.loads(result.stdout) == {}
+
+    def test_not_emitted_for_agent_input(self, state_dir):
+        self._unchecked(state_dir)
+        result = _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "調べて", "agent_type": "general-purpose"}, state_dir
+        )
+        assert json.loads(result.stdout) == {}
+
+    def test_combined_with_record_nudge_in_one_output(self, state_dir):
+        self._unchecked(state_dir)
+        _write_events([{"e": "nudge", "type": "record", "turn": 1}], state_dir)
+        result = _run_hook({"session_id": _SESSION_ID, "prompt": "進めて"}, state_dir)
+        assert result.stdout.count("hookSpecificOutput") == 1
+        ctx = self._ctx(result)
+        assert "check-inしていません" in ctx
+        assert "記録ツール" in ctx
+
+    def test_names_toolsearch_first_step_on_claude_code(self, state_dir):
+        self._unchecked(state_dir)
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "直して"}, state_dir))
+        assert (
+            "ToolSearchで select:mcp__plugin_calm_calm__search,mcp__plugin_calm_calm__add_activity"
+            in ctx
+        )
+        assert "変更が小さくても省きません" in ctx
+
+    def test_codex_omits_toolsearch_sentence(self, state_dir):
+        self._unchecked(state_dir)
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": "直して"},
+                state_dir,
+                extra_env={"CALM_HARNESS": "codex"},
+            )
+        )
+        assert "check-inしていません" in ctx
+        assert "ToolSearch" not in ctx
+        assert "変更が小さくても省きません" in ctx
