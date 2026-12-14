@@ -101,13 +101,17 @@ _FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 def _is_claude_dir_write(block: dict) -> bool:
     """書き込み先が`.claude`ディレクトリの下（auto-memory・計画・設定）か。
 
-    これらは作業の成果物ではないので、file_writeに数えない。
+    これらは作業の成果物ではないので、file_writeに数えない。`.claude/worktrees`の下は
+    リポジトリの作業ツリーなので、作業の成果物として数える。
     """
     tool_input = block.get("input")
     if not isinstance(tool_input, dict):
         return False
     path = tool_input.get("file_path") or tool_input.get("notebook_path")
-    return isinstance(path, str) and ".claude" in re.split(r"[/\\]", path)
+    if not isinstance(path, str):
+        return False
+    parts = re.split(r"[/\\]", path)
+    return any(p == ".claude" and parts[i + 1:i + 2] != ["worktrees"] for i, p in enumerate(parts))
 
 
 def extract_events(

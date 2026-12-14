@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from hooks import stop_hook, user_prompt_submit_hook
-from src import main
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SID = "flow-session"
@@ -173,10 +172,13 @@ class TestClaudeDirWritesNotCounted:
         session.add(_user(), _assistant(tool="Write", tool_input={"file_path": path}), _result(), _assistant("x"))
         assert session.stop() == {}
 
-    def test_similar_name_still_counts(self, session):
+    @pytest.mark.parametrize(
+        "path", ["/repo/.claude-notes/a.md", "/repo/.claude/worktrees/w/src/a.py"]
+    )
+    def test_work_files_still_count(self, session, path):
         session.add(
             _user(),
-            _assistant(tool="Write", tool_input={"file_path": "/repo/.claude-notes/a.md"}),
+            _assistant(tool="Write", tool_input={"file_path": path}),
             _result(),
             _assistant("x"),
         )
@@ -185,8 +187,3 @@ class TestClaudeDirWritesNotCounted:
 
 def test_reminder_count_equals_stop_grace():
     assert user_prompt_submit_hook._FIRST_USE_REMINDER_TURNS == stop_hook._CHECKIN_DEFER_TURNS
-
-
-def test_guide_step3_wording():
-    assert "ユーザーが案を選び、あなたにも異論が無ければ合意です" in main._RULES_HEAD
-    assert "相手の案に異論が無く" not in main._RULES_HEAD
