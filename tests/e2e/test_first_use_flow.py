@@ -16,7 +16,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SID = "flow-session"
 _CHECK_IN = "mcp__plugin_calm_calm__check_in"
 _ADD_ACTIVITY = "mcp__plugin_calm_calm__add_activity"
-_REMINDER = "まだCALMのアクティビティにcheck-inしていません"
+_REMINDER = user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD
 
 
 def _user(text="直して"):

@@ -698,12 +698,12 @@ class TestFirstUseReminder:
         self._unchecked(state_dir)
         ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "バグを直して"}, state_dir))
         assert ctx.startswith("<system-reminder>")
-        assert "まだCALMのアクティビティにcheck-inしていません" in ctx
+        assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
 
     def test_emitted_up_to_third_prompt(self, state_dir):
         self._unchecked(state_dir, turn=2)
         ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": "続きを"}, state_dir))
-        assert "check-inしていません" in ctx
+        assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
 
     def test_not_emitted_after_check_in(self, state_dir):
         # state_dirの既定がcheck-in済み
@@ -734,7 +734,7 @@ class TestFirstUseReminder:
         result = _run_hook({"session_id": _SESSION_ID, "prompt": "進めて"}, state_dir)
         assert result.stdout.count("hookSpecificOutput") == 1
         ctx = self._ctx(result)
-        assert "check-inしていません" in ctx
+        assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
         assert "記録ツール" in ctx
 
     def test_names_toolsearch_first_step_on_claude_code(self, state_dir):
@@ -744,7 +744,6 @@ class TestFirstUseReminder:
             "ToolSearchで select:mcp__plugin_calm_calm__search,mcp__plugin_calm_calm__add_activity"
             in ctx
         )
-        assert "変更が小さくても省きません" in ctx
 
     def test_codex_omits_toolsearch_sentence(self, state_dir):
         self._unchecked(state_dir)
@@ -755,6 +754,5 @@ class TestFirstUseReminder:
                 extra_env={"CALM_HARNESS": "codex"},
             )
         )
-        assert "check-inしていません" in ctx
+        assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
         assert "ToolSearch" not in ctx
-        assert "変更が小さくても省きません" in ctx

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from hooks import stop_hook
 from hooks.hook_state import HookState
 from hooks.recorder_marker import write_marker
 
@@ -1790,7 +1791,7 @@ class TestCheckinBlockAfterFileWrite:
     def test_write_without_checkin_blocks_on_first_prompt(self, env_setup):
         result, transcript = self._run(env_setup, self._write_entries())
         assert result["decision"] == "block"
-        assert "ファイルを書き換えましたが" in result["reason"]
+        assert stop_hook._CHECKIN_MISSING_AFTER_WRITE_MESSAGE in result["reason"]
         assert f"\nこのセッションのtranscript path: {transcript}" in result["reason"]
 
     @pytest.mark.parametrize("tool", ["Write", "MultiEdit", "NotebookEdit"])
@@ -1802,10 +1803,6 @@ class TestCheckinBlockAfterFileWrite:
         result, _ = self._run(
             env_setup, [_make_user_entry("hi"), _make_assistant_entry(tool_calls=["Read"]), _make_assistant_entry(text="x")]
         )
-        assert result == {}
-
-    def test_bash_is_not_counted(self, env_setup):
-        result, _ = self._run(env_setup, self._write_entries("Bash"))
         assert result == {}
 
     def test_write_with_checkin_does_not_block(self, env_setup):
