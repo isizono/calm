@@ -3634,13 +3634,21 @@ _PREVIOUS_SERVER_EXIT_WAIT_SEC = 10.0
 
 
 def _wait_for_port_free(host: str, port: int, wait_sec: float) -> bool:
-    """ポートにbindできるまで最大wait_sec秒待つ。bindできたらTrue。"""
+    """ポートにbindできるまで最大wait_sec秒待つ。bindできたらTrue。
+
+    サーバー本体と同じくSO_REUSEADDRを付けて確かめる。付けないと、サーバー側から
+    接続を閉じて止まった旧サーバーのTIME_WAIT（macOSで約30秒残る）を「使用中」と
+    見てしまい、待ち受けられるのに起動を諦める。Windowsではこのオプションが
+    待ち受け中のポートにも通ってしまうので付けない（TIME_WAITは元々bindを妨げない）。
+    """
     import time
 
     deadline = time.monotonic() + wait_sec
     while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                if os.name != "nt":
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind((host, port))
             return True
         except OSError:
