@@ -51,24 +51,24 @@ def get_neighbor_activity_ids(conn: sqlite3.Connection, activity_id: int) -> lis
 LINE_MAX_DEPTH = 6
 
 
-def get_ancestor_levels(
-    conn: sqlite3.Connection, activity_ids: list[int], max_depth: int = LINE_MAX_DEPTH
-) -> list[list[int]]:
-    """activity_idsの上にある統合の作業を、近い段から順に段ごとのid一覧で返す。
+def _walk_up(
+    conn: sqlite3.Connection, seeds: list[int], max_depth: int = LINE_MAX_DEPTH
+) -> list[tuple[int, int, int]]:
+    """seedsそれぞれから上の統合の作業をたどった (seed, 統合の作業のid, 最も近い段) の一覧。
 
     親は「goalの条件でその作業を子に結んでいる作業」（同じgoalを共有する作業同士は親子に
-    数えない）。複数の段に現れる作業は近い段にだけ入れる。activity_ids自身は含まない。
+    数えない）。seed自身は含めない。段数はmax_depthで打ち切る（循環への歯止め）。
     hookの読み取り専用接続（row_factory無し）からも呼ぶので、列は位置で読む。
     """
-    seeds = sorted({int(a) for a in activity_ids})
+    seeds = sorted({int(a) for a in seeds})
     if not seeds:
         return []
     rows = conn.execute(
         f"""
-        WITH RECURSIVE up(id, depth) AS (
-            SELECT id, 0 FROM activities WHERE id IN ({_in_clause(seeds)})
+        WITH RECURSIVE up(seed, id, depth) AS (
+            SELECT id, id, 0 FROM activities WHERE id IN ({_in_clause(seeds)})
             UNION
-            SELECT ga.activity_id, up.depth + 1
+            SELECT up.seed, ga.activity_id, up.depth + 1
               FROM up
               JOIN goal_conditions gc ON gc.bound_type = 'activity' AND gc.bound_id = up.id
               JOIN goal_activities ga ON ga.goal_id = gc.goal_id
@@ -76,16 +76,42 @@ def get_ancestor_levels(
                AND ga.activity_id != up.id
                AND up.id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = gc.goal_id)
         )
-        SELECT id, MIN(depth) FROM up GROUP BY id
+        SELECT seed, id, MIN(depth) FROM up WHERE id != seed GROUP BY seed, id
         """,
         (*seeds, int(max_depth)),
     ).fetchall()
+    return [(int(r[0]), int(r[1]), int(r[2])) for r in rows]
+
+
+def _levels_of(walk: list[tuple[int, int, int]], seeds: set[int]) -> list[list[int]]:
+    """_walk_upの結果から、seedsの上の統合の作業を近い段から段ごとに並べる。"""
+    depth: dict[int, int] = {}
+    for seed, aid, d in walk:
+        if seed in seeds and aid not in seeds:
+            depth[aid] = min(d, depth.get(aid, d))
     levels: dict[int, list[int]] = {}
-    for r in rows:
-        if r[0] in seeds:
-            continue
-        levels.setdefault(int(r[1]), []).append(int(r[0]))
+    for aid, d in depth.items():
+        levels.setdefault(d, []).append(aid)
     return [sorted(levels[d]) for d in sorted(levels)]
+
+
+def get_ancestor_levels(
+    conn: sqlite3.Connection, activity_ids: list[int], max_depth: int = LINE_MAX_DEPTH
+) -> list[list[int]]:
+    """activity_idsの上にある統合の作業を、近い段から順に段ごとのid一覧で返す。
+
+    複数の段に現れる作業は近い段にだけ入れる。activity_ids自身は含まない。
+    """
+    seeds = {int(a) for a in activity_ids}
+    return _levels_of(_walk_up(conn, list(seeds), max_depth), seeds)
+
+
+def get_ancestor_levels_by_ask(
+    conn: sqlite3.Connection, blocks_by_ask: dict[int, list[int]], max_depth: int = LINE_MAX_DEPTH
+) -> dict[int, list[list[int]]]:
+    """askごとの止めている作業から、get_ancestor_levelsと同じ段の一覧をまとめて引く（たどりは1回）。"""
+    walk = _walk_up(conn, [b for bs in blocks_by_ask.values() for b in bs], max_depth)
+    return {ask_id: _levels_of(walk, {int(b) for b in bs}) for ask_id, bs in blocks_by_ask.items()}
 
 
 def get_descendant_activity_ids(
@@ -116,34 +142,40 @@ def get_descendant_activity_ids(
     return sorted({int(r[0]) for r in rows if int(r[0]) != int(activity_id)})
 
 
-def _ancestors_by_seed(
-    conn: sqlite3.Connection, seeds: list[int], max_depth: int = LINE_MAX_DEPTH
-) -> dict[int, set[int]]:
-    """seedsそれぞれについて、その上にある統合の作業のid集合（get_ancestor_levelsと同じたどり方）。"""
-    seeds = sorted({int(a) for a in seeds})
-    if not seeds:
-        return {}
-    rows = conn.execute(
-        f"""
-        WITH RECURSIVE up(seed, id, depth) AS (
-            SELECT id, id, 0 FROM activities WHERE id IN ({_in_clause(seeds)})
-            UNION
-            SELECT up.seed, ga.activity_id, up.depth + 1
-              FROM up
-              JOIN goal_conditions gc ON gc.bound_type = 'activity' AND gc.bound_id = up.id
-              JOIN goal_activities ga ON ga.goal_id = gc.goal_id
-             WHERE up.depth < ?
-               AND ga.activity_id != up.id
-               AND up.id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = gc.goal_id)
-        )
-        SELECT DISTINCT seed, id FROM up WHERE id != seed
+def _live_session_rows(conn: sqlite3.Connection) -> list:
+    """生きているセッションの (session_id, last_checkin_activity_id, mode)。
+
+    閉じていないセッションのうち、起動器の心拍が途絶えたまま台帳の失効が追いついて
+    いないものは除く。心拍の無いつなぎ方（リモート接続）は台帳が閉じるまで生きているとみなす。
+    """
+    timeout = read_liveness_timeout_sec()
+    beat_cutoff = f"-{int(timeout)} seconds" if timeout > 0 else None
+    return conn.execute(
+        """
+        SELECT session_id, last_checkin_activity_id, mode FROM sessions
+         WHERE ended_at IS NULL
+           AND (? IS NULL OR last_heartbeat_at IS NULL OR last_heartbeat_at > datetime('now', ?))
         """,
-        (*seeds, int(max_depth)),
+        (beat_cutoff, beat_cutoff),
     ).fetchall()
-    out: dict[int, set[int]] = {s: set() for s in seeds}
-    for r in rows:
-        out[int(r[0])].add(int(r[1]))
-    return out
+
+
+def _asked_by(conn: sqlite3.Connection, ask_ids: list[int], sessions: set) -> set[int]:
+    if not ask_ids or not sessions:
+        return set()
+    return {
+        int(r[0])
+        for r in conn.execute(
+            f"SELECT ask_id, requester_session_id FROM ask_requesters WHERE ask_id IN ({_in_clause(ask_ids)})",
+            [int(i) for i in ask_ids],
+        ).fetchall()
+        if r[1] in sessions
+    }
+
+
+def get_asks_with_live_requester(conn: sqlite3.Connection, ask_ids: list[int]) -> set[int]:
+    """ask_idsのうち、質問したセッションが生きているもののid。列は位置で読む。"""
+    return _asked_by(conn, ask_ids, {r[0] for r in _live_session_rows(conn)})
 
 
 def get_orphaned_ask_ids(
@@ -185,18 +217,7 @@ def get_orphaned_ask_ids(
     if not candidates:
         return set()
     excluded = {s for s in (exclude_session_ids or []) if s}
-    # 心拍が途絶えたまま台帳の失効が追いついていないセッションも生きていないと見る。
-    # 心拍の無いつなぎ方（リモート接続）は台帳が閉じるまで生きているとみなす
-    timeout = read_liveness_timeout_sec()
-    beat_cutoff = f"-{int(timeout)} seconds" if timeout > 0 else None
-    live_rows = conn.execute(
-        """
-        SELECT session_id, last_checkin_activity_id, mode FROM sessions
-         WHERE ended_at IS NULL
-           AND (? IS NULL OR last_heartbeat_at IS NULL OR last_heartbeat_at > datetime('now', ?))
-        """,
-        (beat_cutoff, beat_cutoff),
-    ).fetchall()
+    live_rows = _live_session_rows(conn)
     live_sessions = {r[0] for r in live_rows}
     live_on: set[int] = {
         int(r[1])
@@ -204,21 +225,16 @@ def get_orphaned_ask_ids(
         if r[1] is not None and r[0] not in excluded and r[2] != "headless"
     }
     marks = _in_clause(candidates)
-    asked_by_live = {
-        int(r[0])
-        for r in conn.execute(
-            f"SELECT ask_id, requester_session_id FROM ask_requesters WHERE ask_id IN ({marks})",
-            candidates,
-        ).fetchall()
-        if r[1] in live_sessions
-    }
+    asked_by_live = _asked_by(conn, candidates, live_sessions)
     blocks_by_ask: dict[int, set[int]] = {}
     for r in conn.execute(
         f"SELECT ask_id, activity_id FROM ask_blocks WHERE ask_id IN ({marks})", candidates
     ).fetchall():
         blocks_by_ask.setdefault(int(r[0]), set()).add(int(r[1]))
-    all_blocks = sorted({b for bs in blocks_by_ask.values() for b in bs})
-    ancestors = _ancestors_by_seed(conn, all_blocks) if live_on else {}
+    ancestors: dict[int, set[int]] = {}
+    if live_on:
+        for seed, aid, _ in _walk_up(conn, [b for bs in blocks_by_ask.values() for b in bs]):
+            ancestors.setdefault(seed, set()).add(aid)
     orphaned: set[int] = set()
     for ask_id in candidates:
         if ask_id in asked_by_live:

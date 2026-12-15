@@ -242,20 +242,24 @@ def decide_for_line_waiter(
     gen: str,
     now: float,
     answered_age: float,
+    *,
+    asker_alive: bool = False,
 ) -> str:
     """統合の作業（止めている作業の上の作業）の待機から見た判定。
 
     止めている作業の待機と質問したセッションに先を譲り、回答からLINE_GRACE_SECONDS
     たっても誰も引き取らなければ、止めている作業に近い段から順に生きた待機を探し、
-    最初に見つかった段で最後にターンを終えた待機1つが引き取る。止めている作業の待機が
-    生きている間は譲るが、LINE_STUCK_SECONDSたっても引き取られなければ引き取る。
+    最初に見つかった段で最後にターンを終えた待機1つが引き取る。止めている作業の待機か
+    質問したセッション（asker_alive: セッション台帳で生きている）がいる間は譲るが、
+    LINE_STUCK_SECONDSたっても引き取られなければ引き取る。
     levelsは止めている作業から近い段順の、統合の作業のid一覧。
     """
     if is_claimed(ask_id):
         return "skip"
     if answered_age < LINE_GRACE_SECONDS:
         return "wait"
-    if blocks and live_waiters(blocks, now) and answered_age < LINE_STUCK_SECONDS:
+    someone_closer = asker_alive or bool(blocks and live_waiters(blocks, now))
+    if someone_closer and answered_age < LINE_STUCK_SECONDS:
         return "wait"
     for level in levels:
         live = live_waiters(level, now)
@@ -266,10 +270,12 @@ def decide_for_line_waiter(
     return "wait"
 
 
-def pickup_since(now: float) -> float:
+def pickup_since(now: float, kind: str = "") -> float:
     """回答済みのまま誰も拾っていないaskを拾い上げる起点。この仕組みを入れる前の回答で
-    窓を起こさないよう、名簿を初めて使った時刻より前には遡らない。"""
-    marker = _dir("ask_claims").parent / f"since_{_db_key()}"
+    窓を起こさないよう、名簿を初めて使った時刻より前には遡らない。kindごとに別の起点を持つ
+    （後から足した拾い方が、足す前の回答でまとめて窓を起こさないため）。"""
+    name = f"since_{kind}_{_db_key()}" if kind else f"since_{_db_key()}"
+    marker = _dir("ask_claims").parent / name
     try:
         return marker.stat().st_mtime
     except FileNotFoundError:

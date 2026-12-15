@@ -123,7 +123,7 @@ def _blocking_asks(
 
 def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple] | None:
     """check_in中の作業の下の作業（子・孫…）を止めている、回答済みのまま振り分けられて
-    いないaskの (id, 回答からの秒数, 止めている作業のid一覧, 統合の作業の段)。
+    いないaskの (id, 回答からの秒数, 止めている作業のid一覧, 統合の作業の段, 質問した窓が生きているか)。
     check_in中の作業自身を止めているものは含めない（_blocking_asksが拾う）。
     通知希望のもので、直近PICKUP_DAYS日・仕組みを入れた後に回答されたものだけ。"""
     conn = _connect(db_path)
@@ -151,11 +151,22 @@ def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple
             """,
             (*below, int(pickup_from), activity_id),
         ).fetchall()
-        out = []
-        for ask_id, age in rows:
-            blocks = ask_wake.ask_blocks(conn, ask_id)
-            levels = ask_handover_service.get_ancestor_levels(conn, blocks)
-            out.append((ask_id, float(age or 0), blocks, levels))
+        ids = [int(r[0]) for r in rows]
+        if not ids:
+            return []
+        blocks_by_ask: dict[int, list[int]] = {i: [] for i in ids}
+        for ask_id, act in conn.execute(
+            f"SELECT ask_id, activity_id FROM ask_blocks WHERE ask_id IN ({','.join('?' * len(ids))})"
+            " ORDER BY activity_id",
+            ids,
+        ).fetchall():
+            blocks_by_ask[int(ask_id)].append(int(act))
+        levels = ask_handover_service.get_ancestor_levels_by_ask(conn, blocks_by_ask)
+        asked_alive = ask_handover_service.get_asks_with_live_requester(conn, ids)
+        out = [
+            (ask_id, float(age or 0), blocks_by_ask[int(ask_id)], levels[int(ask_id)], int(ask_id) in asked_alive)
+            for ask_id, age in rows
+        ]
         return out
     except sqlite3.Error:
         return None
@@ -212,12 +223,12 @@ def _decide_line(
         return []
     skipped = state.get_delivered_ask_ids()
     woke = []
-    for ask_id, age, blocks, levels in rows:
+    for ask_id, age, blocks, levels, asker_alive in rows:
         if ask_id in exclude or ask_id in skipped or ask_wake.is_claimed(ask_id):
             continue
         try:
             verdict = ask_wake.decide_for_line_waiter(
-                ask_id, blocks, levels, session_id, gen, now, age
+                ask_id, blocks, levels, session_id, gen, now, age, asker_alive=asker_alive
             )
         except Exception:  # noqa: BLE001
             continue
@@ -245,6 +256,9 @@ def wait_for_answers(
     # 回答・振り分けを見た周。1周おいてから判定する
     resolved_seen: set[int] = set()
     pickup_from = ask_wake.pickup_since(start)
+    # 下の作業のaskを拾うのは、それを始めてから回答されたものだけ（入れた直後に過去の
+    # 回答でまとめて起きないため）
+    line_pickup_from = ask_wake.pickup_since(start, kind="line")
     _register(activity_id, session_id, gen, start)
     try:
         while True:
@@ -292,7 +306,7 @@ def wait_for_answers(
                         woke.append(ask_id)
                 try:
                     line_woke = _decide_line(
-                        db_path, activity_id, pickup_from, session_id, gen, t, state, exclude=set(woke)
+                        db_path, activity_id, line_pickup_from, session_id, gen, t, state, exclude=set(woke)
                     )
                 except Exception:
                     # 下の作業の拾い上げで失敗しても、この作業自身のaskの待ち受けは続ける

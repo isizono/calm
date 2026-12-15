@@ -199,6 +199,18 @@ class TestOrphaned:
         assert _orphaned() == set()
 
 
+    def test_levels_by_ask_match_single_walk(self):
+        top, mid, leaf = _tree()
+        other = _act("別")
+        conn = get_connection()
+        try:
+            by_ask = ah.get_ancestor_levels_by_ask(conn, {1: [leaf], 2: [mid, leaf], 3: [other]})
+            for ask_id, blocks in ((1, [leaf]), (2, [mid, leaf]), (3, [other])):
+                assert by_ask[ask_id] == ah.get_ancestor_levels(conn, blocks)
+        finally:
+            conn.close()
+
+
 class TestCheckIn:
     def test_parent_check_in_shows_orphaned_answer_below_with_guide(self):
         top, mid, leaf = _tree()
@@ -208,7 +220,9 @@ class TestCheckIn:
         assert [i["id_raw"] for i in frame["items"]] == [ask_id]
         item = frame["items"][0]
         assert item["answer_body"] == "それで" and item["activity"] == "孫"
-        assert "check_in" in frame["guide"]
+        from src.services.checkin_tier_service import _ORPHAN_ASKS_GUIDE
+
+        assert frame["guide"] == _ORPHAN_ASKS_GUIDE
 
     def test_not_shown_while_someone_is_on_the_work(self):
         top, mid, leaf = _tree()
@@ -270,9 +284,9 @@ class TestNoticesMark:
         finally:
             conn.close()
         lines = text.splitlines()
-        assert any(f"#{orphan}" in line and "拾い手なし" in line for line in lines)
-        assert not any(f"#{fresh}" in line and "拾い手なし" in line for line in lines)
-        cta = next(i for i, line in enumerate(lines) if line.startswith("→ ［拾い手なし］"))
+        assert any(f"#{orphan}" in line and notices._ORPHAN_MARK in line for line in lines)
+        assert not any(f"#{fresh}" in line and notices._ORPHAN_MARK in line for line in lines)
+        cta = lines.index(notices._ORPHAN_CTA)
         marked = next(i for i, line in enumerate(lines) if f"#{orphan}" in line)
         assert cta > marked
 
@@ -286,7 +300,8 @@ class TestNoticesMark:
             text = notices._build_open_asks_section(conn)
         finally:
             conn.close()
-        assert f"#{fresh}" in text and "拾い手なし" not in text
+        assert f"#{fresh}" in text
+        assert notices._ORPHAN_MARK not in text and notices._ORPHAN_CTA not in text
 
     def test_headless_caller_gets_mark_but_no_steps(self, monkeypatch):
         _, _, leaf = _tree()
@@ -299,8 +314,8 @@ class TestNoticesMark:
             text = notices._build_open_asks_section(conn)
         finally:
             conn.close()
-        assert "拾い手なし" in text
-        assert "→ ［拾い手なし］" not in text
+        assert notices._ORPHAN_MARK in text
+        assert notices._ORPHAN_CTA not in text
 
 
 class TestDecideForLineWaiter:
@@ -313,6 +328,12 @@ class TestDecideForLineWaiter:
         assert ask_wake.decide_for_line_waiter(9, [30], levels, A, "ga", 100.0, grace) == "wait"
         assert ask_wake.decide_for_line_waiter(9, [30], levels, B, "gb", 100.0, grace) == "wake"
         assert ask_wake.decide_for_line_waiter(9, [30], levels, B, "gb", 100.0, grace) == "skip"
+
+    def test_yields_to_live_asker_until_stuck(self):
+        ask_wake.register_waiter(20, B, "gb", 100.0)
+        grace, stuck = ask_wake.LINE_GRACE_SECONDS, ask_wake.LINE_STUCK_SECONDS
+        assert ask_wake.decide_for_line_waiter(9, [30], [[20]], B, "gb", 100.0, grace, asker_alive=True) == "wait"
+        assert ask_wake.decide_for_line_waiter(9, [30], [[20]], B, "gb", 100.0, stuck, asker_alive=True) == "wake"
 
     def test_yields_to_live_blocks_waiter_until_stuck(self):
         ask_wake.register_waiter(30, A, "ga", 100.0)  # 止めている作業の窓
@@ -328,10 +349,10 @@ def _mechanism_since_long_ago() -> None:
     import os
     import time
 
-    ask_wake.pickup_since(0.0)
-    marker = ask_wake._dir("ask_claims").parent / f"since_{ask_wake._db_key()}"
     old = time.time() - 86400
-    os.utime(marker, (old, old))
+    for kind, name in (("", f"since_{ask_wake._db_key()}"), ("line", f"since_line_{ask_wake._db_key()}")):
+        ask_wake.pickup_since(0.0, kind=kind)
+        os.utime(ask_wake._dir("ask_claims").parent / name, (old, old))
 
 
 def _run_waiter(session: str, *, sleep, now) -> tuple[int, str]:
@@ -368,7 +389,8 @@ class TestWaiterOnParent:
         HookState(B).set_checked_in_activity(top)
         sleep, now = _clock()
         code, stderr = _run_waiter(B, sleep=sleep, now=now)
-        assert code == 2 and f"#{ask_id}" in stderr and "下の作業" in stderr
+        expected = waiter._LINE_TEMPLATE.format(ids=f"#{ask_id}", id_list=str(ask_id))
+        assert code == 2 and expected in stderr
         assert ask_wake.is_claimed(ask_id)
         assert ask_id in HookState(B).get_delivered_ask_ids()
 
@@ -391,6 +413,23 @@ class TestWaiterOnParent:
         HookState(B).set_checked_in_activity(top)
         sleep, now = _clock(None, None, lambda: HookState(B).set_ask_waiter_gen("newer"))
         assert _run_waiter(B, sleep=sleep, now=now) == (0, "")
+
+    def test_answers_from_before_line_pickup_started_do_not_wake(self):
+        top, _, leaf = _tree()
+        ask_id = _ask(leaf)
+        _answer(ask_id, minutes_ago=10)  # 下の作業の拾い上げを始める前の回答
+        import os
+        import time
+
+        # 自分の作業のaskを拾う仕組みはずっと前からある
+        ask_wake.pickup_since(0.0)
+        old = time.time() - 86400
+        os.utime(ask_wake._dir("ask_claims").parent / f"since_{ask_wake._db_key()}", (old, old))
+        HookState(B).set_checked_in_activity(top)
+
+        sleep, now = _clock(None, None, lambda: HookState(B).set_ask_waiter_gen("newer"), start=time.time())
+        assert _run_waiter(B, sleep=sleep, now=now) == (0, "")
+        assert not ask_wake.is_claimed(ask_id)
 
 
 class TestNextPromptNotice:
