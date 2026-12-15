@@ -14,6 +14,8 @@ from yoyo.migrations import MigrationList
 from src.db import MIGRATIONS_DIR, _VecSQLiteBackend
 from test_migrations.conftest import db_before_migration
 
+_MIGRATION_SQL = next(MIGRATIONS_DIR.glob("0104_*.sql")).read_text(encoding="utf-8")
+
 _HABIT = "SELECT id, content FROM habits WHERE content LIKE 'フェーズを混ぜ%'"
 _NOTES = "SELECT notes FROM tags WHERE namespace = 'intent' AND name = 'implement'"
 _POOL = (
@@ -49,10 +51,12 @@ def test_rewrites_the_distributed_texts():
         habit_after, notes_after = _one(db_path, _HABIT), _one(db_path, _NOTES)
         assert habit_after[0] == habit_before[0]
         assert habit_after[1] != habit_before[1]
+        assert f"SET content = '{habit_after[1]}'" in _MIGRATION_SQL
         # update_habitがalwaysのcontentに課す上限（100字未満）に収まり、あとから編集できる
         assert len(habit_after[1]) < 100
         assert notes_after[0].startswith(notes_before[0])
         assert len(notes_after[0]) > len(notes_before[0])
+        assert f"SET notes = '{notes_after[0]}'" in _MIGRATION_SQL
 
 
 def test_leaves_texts_edited_by_the_user():
@@ -73,11 +77,14 @@ def test_leaves_texts_edited_by_the_user():
 
 def test_full_habit_pool_does_not_break_the_migration():
     with db_before_migration("0104") as db_path:
-        room = 2000 - _one(db_path, _POOL)[0]
+        # 増える字数より1字だけ空きが足りない状態にする
+        room = 2000 - _one(db_path, _POOL)[0] - 35
         _write(db_path, "INSERT INTO habits (content) VALUES (?)", ("あ" * room,))
         habit_before, notes_before = _one(db_path, _HABIT), _one(db_path, _NOTES)
 
         _apply_migration_0104(db_path)
 
         assert _one(db_path, _HABIT) == habit_before
-        assert _one(db_path, _NOTES) != notes_before
+        notes_after = _one(db_path, _NOTES)
+        assert notes_after != notes_before
+        assert f"SET notes = '{notes_after[0]}'" in _MIGRATION_SQL
