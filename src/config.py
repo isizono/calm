@@ -156,6 +156,9 @@ def _parse_ask_show_limit(raw: str) -> int:
 ASK_RECEIVER: str = _parse_ask_receiver(env_get("CALM_ASK_RECEIVER", "auto"))
 # 一度に人に見せるaskの件数（重要な順の先頭から。残りは件数だけ）。0〜10、不正な値は3
 ASK_SHOW_LIMIT: int = _parse_ask_show_limit(env_get("CALM_ASK_SHOW_LIMIT", "3"))
+# 回答済み未triageのaskを、回答からこの秒数たっても拾い手（質問したセッション・止めている
+# 作業とその上の統合の作業にcheck_in中のセッション）が生きていなければ「拾い手なし」とみなす
+ASK_ORPHAN_GRACE_SEC: int = int(env_get("CALM_ASK_ORPHAN_GRACE_SEC", "300"))
 
 # --- check_inのenv.dashboard / env.notices（各節の宣言予算） ---
 INJECTION_BUDGET_ACTIVITIES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ACTIVITIES", "4000"))

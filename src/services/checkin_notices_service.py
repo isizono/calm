@@ -16,6 +16,7 @@ from src.db import get_connection, get_db_path
 from src.infra import session_identity
 from src.infra.plugin_install import resolve_installed_plugin_root
 from src.services import (
+    ask_handover_service,
     ask_service,
     backup_service,
     dashboard_service,
@@ -154,22 +155,37 @@ def _section_text_len(lines: list[str]) -> int:
     return sum(len(line) for line in lines) + len(lines)
 
 
+_ORPHAN_MARK = " ［拾い手なし］"
+_ORPHAN_CTA = (
+    "→ ［拾い手なし］は質問した窓も、止めている作業とその上の統合の作業の窓も残っていない。"
+    "人とやり取りしている窓ならこの窓で引き取る: get_asks(ids=[...], status=null)で回答を読み、"
+    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
+    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）。"
+    "範囲の決まった仕事を任された窓は手を出さない"
+)
+
+
 def _ask_blocks_suffix(ask: dict) -> str:
     """askが止めている作業の題を行末に添える文字列（blocksが無ければ空）。
 
-    題は最大2件まで並べ、超過分は件数で示す。
+    題は最大2件まで並べ、超過分は件数で示す。拾い手のいないaskには目印を足す。
     """
+    mark = _ORPHAN_MARK if ask.get("orphaned") else ""
     titles = [b["title"] for b in ask.get("blocks") or [] if b.get("title")]
     if not titles:
-        return ""
+        return mark
     shown = "／".join(titles[:2])
     if len(titles) > 2:
         shown += f" 他{len(titles) - 2}件"
-    return f" ［止めている作業: {shown}］"
+    return f" ［止めている作業: {shown}］{mark}"
 
 
 def _render_open_asks_section(
-    open_result: dict, pending_result: dict, budget_chars: int, receiver_note: str | None = None
+    open_result: dict,
+    pending_result: dict,
+    budget_chars: int,
+    receiver_note: str | None = None,
+    pending_cta: str | None = None,
 ) -> str:
     """open_result/pending_resultから、セクション全体のテキストを組み立てる。
 
@@ -247,6 +263,10 @@ def _render_open_asks_section(
         for _, bucket in buckets
     ]
     available -= sum(reserved_by_bucket)
+    # 拾い手なしの手順の行は、目印の付いた行を1件でも出すときだけ回答済み未捌きの末尾に置く。
+    # 非メタの走査前に予約し、出さないと決まったら解放する
+    cta_cost = len(pending_cta) + 1 if pending_cta else 0
+    available -= cta_cost
 
     # 非メタ行・残り件数行（調整可能要素）を、残り予算(available)の範囲内で
     # バケット順に1行ずつ追加する。
@@ -267,6 +287,13 @@ def _render_open_asks_section(
             # 収まらなくても走査は継続する（後続の非メタ行が短ければ収まりうる）
 
         available += reserved  # このバケット自身の予約だけを解放し、実際の残り件数行で判定し直す
+        show_cta = False
+        if cta_cost and bucket is pending_result:
+            show_cta = any(a.get("orphaned") for a in bucket["meta"]) or any(
+                _ORPHAN_MARK in line for line in bucket_optional
+            )
+            if not show_cta:
+                available += cta_cost
         remainder = total_count - shown
         if remainder > 0:
             candidate = f"他{remainder}件" if shown else f"{remainder}件（中身は出さない）"
@@ -274,6 +301,8 @@ def _render_open_asks_section(
             if cost <= available:
                 bucket_optional.append(candidate)
                 available -= cost
+        if show_cta:
+            bucket_optional.append(pending_cta)
 
         optional_by_bucket.append(bucket_optional)
 
@@ -329,9 +358,41 @@ def _build_open_asks_section(conn, session_id: str | None = None) -> str:
         if config.ASK_RECEIVER == "orchestrator" and open_result["non_meta_total_count"]
         else None
     )
+    pending_cta = _mark_orphaned(conn, pending_result)
     return _render_open_asks_section(
-        open_result, pending_result, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, receiver_note
+        open_result,
+        pending_result,
+        config.INJECTION_BUDGET_OPEN_ASKS_CHARS,
+        receiver_note,
+        pending_cta,
     )
+
+
+def _mark_orphaned(conn, pending_result: dict) -> str | None:
+    """回答済み未捌きのうち拾い手のいないaskに目印（orphaned）を付け、引き取る手順の1行を返す。
+
+    手順は人とやり取りしている窓にだけ出す（サブエージェントや無人実行のheadlessには出さない。
+    範囲の決まった仕事を持つ窓に別のaskを拾わせないため）。判定に失敗しても一覧そのものは出す。
+    """
+    asks = pending_result["meta"] + pending_result["non_meta"]
+    if not asks:
+        return None
+    caller = session_identity.get_bridge_session_id()
+    try:
+        orphaned = ask_handover_service.get_orphaned_ask_ids(
+            conn,
+            config.ASK_ORPHAN_GRACE_SEC,
+            ask_ids=[a["id_raw"] for a in asks],
+            exclude_session_ids=[caller] if caller else None,
+        )
+    except Exception:
+        logger.debug("orphaned ask check failed", exc_info=True)
+        return None
+    for a in asks:
+        a["orphaned"] = a["id_raw"] in orphaned
+    if not orphaned or not ask_handover_service.caller_takes_orphans(conn, caller):
+        return None
+    return _ORPHAN_CTA
 
 
 def _build_search_health_section(conn, session_id: str | None = None) -> str:

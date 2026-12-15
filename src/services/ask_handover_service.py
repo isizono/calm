@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from src.infra.session_manager import read_liveness_timeout_sec
 from src.services.readable_id import strip_entity_id_inplace
 
 RECENT_SETTLED_DAYS = 7
@@ -46,6 +47,283 @@ def get_neighbor_activity_ids(conn: sqlite3.Connection, activity_id: int) -> lis
     return sorted({r["id"] for r in rows if r["id"] != activity_id})
 
 
+# 統合の作業（goalの条件でこの作業を子に持つ作業）をたどる段数の上限。循環に備えた歯止め
+LINE_MAX_DEPTH = 6
+
+
+def get_ancestor_levels(
+    conn: sqlite3.Connection, activity_ids: list[int], max_depth: int = LINE_MAX_DEPTH
+) -> list[list[int]]:
+    """activity_idsの上にある統合の作業を、近い段から順に段ごとのid一覧で返す。
+
+    親は「goalの条件でその作業を子に結んでいる作業」（同じgoalを共有する作業同士は親子に
+    数えない）。複数の段に現れる作業は近い段にだけ入れる。activity_ids自身は含まない。
+    hookの読み取り専用接続（row_factory無し）からも呼ぶので、列は位置で読む。
+    """
+    seeds = sorted({int(a) for a in activity_ids})
+    if not seeds:
+        return []
+    rows = conn.execute(
+        f"""
+        WITH RECURSIVE up(id, depth) AS (
+            SELECT id, 0 FROM activities WHERE id IN ({_in_clause(seeds)})
+            UNION
+            SELECT ga.activity_id, up.depth + 1
+              FROM up
+              JOIN goal_conditions gc ON gc.bound_type = 'activity' AND gc.bound_id = up.id
+              JOIN goal_activities ga ON ga.goal_id = gc.goal_id
+             WHERE up.depth < ?
+               AND ga.activity_id != up.id
+               AND up.id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = gc.goal_id)
+        )
+        SELECT id, MIN(depth) FROM up GROUP BY id
+        """,
+        (*seeds, int(max_depth)),
+    ).fetchall()
+    levels: dict[int, list[int]] = {}
+    for r in rows:
+        if r[0] in seeds:
+            continue
+        levels.setdefault(int(r[1]), []).append(int(r[0]))
+    return [sorted(levels[d]) for d in sorted(levels)]
+
+
+def get_descendant_activity_ids(
+    conn: sqlite3.Connection, activity_id: int, max_depth: int = LINE_MAX_DEPTH
+) -> list[int]:
+    """activityの下にある作業（goalの条件で結んだ子・孫…）のid一覧（自身は含まない、id昇順）。
+
+    列は位置で読む（get_ancestor_levelsと同じ）。
+    """
+    rows = conn.execute(
+        """
+        WITH RECURSIVE down(id, depth) AS (
+            SELECT ?, 0
+            UNION
+            SELECT gc.bound_id, down.depth + 1
+              FROM down
+              JOIN goal_activities ga ON ga.activity_id = down.id
+              JOIN goal_conditions gc ON gc.goal_id = ga.goal_id AND gc.bound_type = 'activity'
+             WHERE down.depth < ?
+               AND gc.bound_id IS NOT NULL
+               AND gc.bound_id != down.id
+               AND gc.bound_id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = ga.goal_id)
+        )
+        SELECT DISTINCT id FROM down
+        """,
+        (int(activity_id), int(max_depth)),
+    ).fetchall()
+    return sorted({int(r[0]) for r in rows if int(r[0]) != int(activity_id)})
+
+
+def _ancestors_by_seed(
+    conn: sqlite3.Connection, seeds: list[int], max_depth: int = LINE_MAX_DEPTH
+) -> dict[int, set[int]]:
+    """seedsそれぞれについて、その上にある統合の作業のid集合（get_ancestor_levelsと同じたどり方）。"""
+    seeds = sorted({int(a) for a in seeds})
+    if not seeds:
+        return {}
+    rows = conn.execute(
+        f"""
+        WITH RECURSIVE up(seed, id, depth) AS (
+            SELECT id, id, 0 FROM activities WHERE id IN ({_in_clause(seeds)})
+            UNION
+            SELECT up.seed, ga.activity_id, up.depth + 1
+              FROM up
+              JOIN goal_conditions gc ON gc.bound_type = 'activity' AND gc.bound_id = up.id
+              JOIN goal_activities ga ON ga.goal_id = gc.goal_id
+             WHERE up.depth < ?
+               AND ga.activity_id != up.id
+               AND up.id NOT IN (SELECT activity_id FROM goal_activities WHERE goal_id = gc.goal_id)
+        )
+        SELECT DISTINCT seed, id FROM up WHERE id != seed
+        """,
+        (*seeds, int(max_depth)),
+    ).fetchall()
+    out: dict[int, set[int]] = {s: set() for s in seeds}
+    for r in rows:
+        out[int(r[0])].add(int(r[1]))
+    return out
+
+
+def get_orphaned_ask_ids(
+    conn: sqlite3.Connection,
+    grace_sec: int,
+    *,
+    ask_ids: list[int] | None = None,
+    exclude_session_ids: list[str] | None = None,
+) -> set[int]:
+    """回答済み未triageのaskのうち、回答から`grace_sec`秒以上たち、拾い手が誰も生きていないもののid。
+
+    拾い手は、質問したセッションと、askが止めている作業かその上の統合の作業に最後に
+    check_inした対話のセッション（無人実行のheadlessは起こされないので数えない）。生死は
+    セッション台帳で見る（閉じておらず、起動器の心拍があるなら途絶えていない）。blocksの無い
+    メタaskや、止めている作業の線に誰もいないaskは、質問したセッションが閉じればここに入る。
+    ask_idsを渡すとその中だけを見る。exclude_session_idsのセッション（今check_inしている
+    呼び出し元など）は作業の線にいる拾い手に数えない。質問したセッションとしては数える
+    （自分の出したaskを「拾い手なし」と見せないため）。
+    列は位置で読む（hookの読み取り専用接続からも呼べるように）。
+    """
+    params: list = [f"-{int(grace_sec)} seconds"]
+    where_ids = ""
+    if ask_ids is not None:
+        if not ask_ids:
+            return set()
+        where_ids = f" AND a.id IN ({_in_clause(list(ask_ids))})"
+        params.extend(int(i) for i in ask_ids)
+    candidates = [
+        int(r[0])
+        for r in conn.execute(
+            f"""
+            SELECT a.id FROM asks a
+             WHERE a.status = 'answered' AND a.triage IS NULL
+               AND a.answered_at <= datetime('now', ?){where_ids}
+            """,
+            params,
+        ).fetchall()
+    ]
+    if not candidates:
+        return set()
+    excluded = {s for s in (exclude_session_ids or []) if s}
+    # 心拍が途絶えたまま台帳の失効が追いついていないセッションも生きていないと見る。
+    # 心拍の無いつなぎ方（リモート接続）は台帳が閉じるまで生きているとみなす
+    timeout = read_liveness_timeout_sec()
+    beat_cutoff = f"-{int(timeout)} seconds" if timeout > 0 else None
+    live_rows = conn.execute(
+        """
+        SELECT session_id, last_checkin_activity_id, mode FROM sessions
+         WHERE ended_at IS NULL
+           AND (? IS NULL OR last_heartbeat_at IS NULL OR last_heartbeat_at > datetime('now', ?))
+        """,
+        (beat_cutoff, beat_cutoff),
+    ).fetchall()
+    live_sessions = {r[0] for r in live_rows}
+    live_on: set[int] = {
+        int(r[1])
+        for r in live_rows
+        if r[1] is not None and r[0] not in excluded and r[2] != "headless"
+    }
+    marks = _in_clause(candidates)
+    asked_by_live = {
+        int(r[0])
+        for r in conn.execute(
+            f"SELECT ask_id, requester_session_id FROM ask_requesters WHERE ask_id IN ({marks})",
+            candidates,
+        ).fetchall()
+        if r[1] in live_sessions
+    }
+    blocks_by_ask: dict[int, set[int]] = {}
+    for r in conn.execute(
+        f"SELECT ask_id, activity_id FROM ask_blocks WHERE ask_id IN ({marks})", candidates
+    ).fetchall():
+        blocks_by_ask.setdefault(int(r[0]), set()).add(int(r[1]))
+    all_blocks = sorted({b for bs in blocks_by_ask.values() for b in bs})
+    ancestors = _ancestors_by_seed(conn, all_blocks) if live_on else {}
+    orphaned: set[int] = set()
+    for ask_id in candidates:
+        if ask_id in asked_by_live:
+            continue
+        line = set(blocks_by_ask.get(ask_id, ()))
+        for b in list(line):
+            line |= ancestors.get(b, set())
+        if line & live_on:
+            continue
+        orphaned.add(ask_id)
+    return orphaned
+
+
+def caller_takes_orphans(conn: sqlite3.Connection, session_id: str | None) -> bool:
+    """呼び出し元に拾い手のいないaskを引き取らせてよいか。
+
+    範囲の決まった仕事を任された呼び出し元（サブエージェント・無人実行のheadless）には
+    別のaskを拾わせない。
+    """
+    from src.infra import session_identity
+
+    if session_identity.current_agent_id() is not None:
+        return False
+    if session_id:
+        row = conn.execute("SELECT mode FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if row is not None and row[0] == "headless":
+            return False
+    return True
+
+
+def get_subtree_orphaned_rows(
+    conn: sqlite3.Connection,
+    activity_id: int,
+    grace_sec: int,
+    *,
+    exclude_session_ids: list[str] | None = None,
+) -> list:
+    """activityの下の作業を止めていたaskのうち、回答済みのまま拾い手のいないものの行（新しい回答順）。
+
+    activity自身を止めているaskは含めない（自分の枠に出るため）。
+    行の列: id, question, answer_body, activity_id（止めている作業のうち最小のid）, title。
+    """
+    below = get_descendant_activity_ids(conn, activity_id)
+    if not below:
+        return []
+    rows = conn.execute(
+        f"""
+        SELECT a.id, a.question, a.answer_body, MIN(act.id) AS activity_id, -- 単一のMINと並べた裸のカラムは最小行の値になる（SQLite）
+               act.title AS title
+          FROM asks a
+          JOIN ask_blocks ab ON ab.ask_id = a.id
+          JOIN activities act ON act.id = ab.activity_id
+         WHERE ab.activity_id IN ({_in_clause(below)})
+           AND a.status = 'answered' AND a.triage IS NULL
+           AND a.answered_at <= datetime('now', ?)
+           AND a.id NOT IN (SELECT ask_id FROM ask_blocks WHERE activity_id = ?)
+         GROUP BY a.id
+         ORDER BY a.answered_at DESC, a.id DESC
+        """,
+        (*below, f"-{int(grace_sec)} seconds", activity_id),
+    ).fetchall()
+    if not rows:
+        return []
+    orphaned = get_orphaned_ask_ids(
+        conn, grace_sec, ask_ids=[r["id"] for r in rows], exclude_session_ids=exclude_session_ids
+    )
+    return [r for r in rows if r["id"] in orphaned]
+
+
+def format_orphaned_rows(rows: list, limit: int, *, answer_chars: int) -> tuple[list[dict], int, list[int]]:
+    """get_subtree_orphaned_rowsの行をcheck_inの枠の形にする。
+
+    要素: {"id_raw", "question", "answer_body"(answer_chars字まで), "activity": 作業の題}。
+    Returns: (limit件までの要素, 超過件数, 超過したaskが止めている作業のid一覧)
+    """
+    items = []
+    for r in rows[:limit]:
+        body = r["answer_body"] or ""
+        item = {
+            "id": r["id"],
+            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "answer_body": body[:answer_chars],
+            "activity": r["title"],
+        }
+        if len(body) > answer_chars:
+            item["answer_truncated"] = True
+        strip_entity_id_inplace(item)
+        items.append(item)
+    return items, max(len(rows) - limit, 0), list(dict.fromkeys(r["activity_id"] for r in rows[limit:]))
+
+
+def get_subtree_orphaned_asks(
+    conn: sqlite3.Connection,
+    activity_id: int,
+    grace_sec: int,
+    limit: int,
+    *,
+    answer_chars: int,
+    exclude_session_ids: list[str] | None = None,
+) -> tuple[list[dict], int, list[int]]:
+    """get_subtree_orphaned_rowsとformat_orphaned_rowsを続けて呼ぶ。"""
+    rows = get_subtree_orphaned_rows(conn, activity_id, grace_sec, exclude_session_ids=exclude_session_ids)
+    return format_orphaned_rows(rows, limit, answer_chars=answer_chars)
+
+
 def _in_clause(ids: list[int]) -> str:
     return ",".join("?" * len(ids))
 
@@ -74,11 +352,12 @@ def get_pending_asks_blocking(conn: sqlite3.Connection, activity_id: int) -> lis
 
 
 def get_neighbor_pending_asks(
-    conn: sqlite3.Connection, activity_id: int, limit: int
+    conn: sqlite3.Connection, activity_id: int, limit: int, *, exclude_ask_ids: list[int] | None = None
 ) -> tuple[list[dict], int, list[int]]:
     """隣の作業を止めている未決・回答済み（未triage）のask。
 
-    activity自身も止めているaskは含めない（自分の枠に出るため）。
+    activity自身も止めているaskは含めない（自分の枠に出るため）。exclude_ask_idsのask
+    （拾い手なしとして別の枠に出すものなど）も含めない。
     要素: {"id_raw", "question", "status", "activity": 作業の題}。
     Returns: (limit件までの要素, 超過件数, 超過したaskが止めている作業のid一覧)
     """
@@ -101,6 +380,9 @@ def get_neighbor_pending_asks(
         """,
         (*neighbors, activity_id),
     ).fetchall()
+    if exclude_ask_ids:
+        skip = {int(i) for i in exclude_ask_ids}
+        rows = [r for r in rows if r["id"] not in skip]
     items = []
     for r in rows[:limit]:
         item = {
@@ -164,12 +446,18 @@ def get_recent_settled_asks(
 def get_asks_answered_since(
     conn: sqlite3.Connection, activity_id: int, since: str
 ) -> list[dict]:
-    """activityと隣の作業を止めていたaskのうち、`since`（UTCの`YYYY-MM-DD HH:MM:SS`）以降に
+    """activityと隣の作業・下の作業（子・孫…）を止めていたaskのうち、`since`（UTCの`YYYY-MM-DD HH:MM:SS`）以降に
     回答されたもの（秒精度のため、同一秒の回答を取りこぼさないよう境界を含める）（回答後にtriage済みのものも含む）。回答本文は含まない。
 
     要素: {"id_raw", "question", "status", "activity": 作業の題}。回答の新しい順。
     """
-    scope = [activity_id, *get_neighbor_activity_ids(conn, activity_id)]
+    scope = sorted(
+        {
+            activity_id,
+            *get_neighbor_activity_ids(conn, activity_id),
+            *get_descendant_activity_ids(conn, activity_id),
+        }
+    )
     rows = conn.execute(
         f"""
         SELECT a.id, a.question, a.status, MIN(act.title) AS title
