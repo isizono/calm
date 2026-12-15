@@ -10,6 +10,9 @@ askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、
 - 待ち始めた後に回答・振り分けされたask（待ち始めた後に積まれたものも含む）
 - 回答済みのまま振り分けされていないask（直近7日に回答されたもの）。質問した
   セッションが閉じていて誰も拾っていないものを、この窓が引き取る
+check_in中の作業の下の作業（goalの条件で結んだ子・孫…）を止めているaskも、回答済みの
+まま振り分けられていなければ待つ。こちらは止めている作業の窓と質問した窓に先を譲り、
+どちらも引き取らなければ、近い段の統合の作業の窓から引き取る（ask_wake.decide_for_line_waiter）。
 どの窓かが既に知らせた（引き取りの印がある）ものは待たない。回答・振り分けを
 見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
 印が付く。hooks/ask_self_action_hook.py）。
@@ -54,6 +57,16 @@ _TEMPLATE = (
     "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
     "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"
     "（振り分け済みのものは読むだけでよい）。"
+)
+
+
+_LINE_TEMPLATE = (
+    "CALM: この作業の下の作業を止めていたask {ids} に回答があってからしばらくたつが、質問した窓も"
+    "その作業の窓も引き取っていないので、この窓で引き取ってください。get_asks(ids=[{id_list}], status=null) で回答を読み、"
+    "続きをやるなら止めていた作業にcheck_inして回答に沿って進め、"
+    "答えを決定に残すなら add_decisions の answers_asks で、残さないなら "
+    "resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"
+    "（止めていた作業が閉じていれば、続ける作業へ update_activity(move_asks_to) で付け替えてから）。"
 )
 
 
@@ -108,6 +121,59 @@ def _blocking_asks(
         conn.close()
 
 
+def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple] | None:
+    """check_in中の作業の下の作業（子・孫…）を止めている、回答済みのまま振り分けられて
+    いないaskの (id, 回答からの秒数, 止めている作業のid一覧, 統合の作業の段, 質問した窓が生きているか)。
+    check_in中の作業自身を止めているものは含めない（_blocking_asksが拾う）。
+    通知希望のもので、直近PICKUP_DAYS日・仕組みを入れた後に回答されたものだけ。"""
+    conn = _connect(db_path)
+    if conn is None:
+        return None
+    try:
+        from src.services import ask_handover_service
+
+        below = ask_handover_service.get_descendant_activity_ids(conn, activity_id)
+        if not below:
+            return []
+        marks = ",".join("?" * len(below))
+        rows = conn.execute(
+            f"""
+            SELECT DISTINCT a.id,
+                   CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', a.answered_at) AS INTEGER)
+            FROM asks a
+            JOIN ask_blocks b ON b.ask_id = a.id
+            WHERE b.activity_id IN ({marks}) AND a.notify_wanted = 1
+              AND a.status = 'answered' AND a.triage IS NULL
+              AND a.answered_at >= datetime('now', '-{PICKUP_DAYS} days')
+              AND a.answered_at >= datetime(?, 'unixepoch')
+              AND a.id NOT IN (SELECT ask_id FROM ask_blocks WHERE activity_id = ?)
+            ORDER BY a.id
+            """,
+            (*below, int(pickup_from), activity_id),
+        ).fetchall()
+        ids = [int(r[0]) for r in rows]
+        if not ids:
+            return []
+        blocks_by_ask: dict[int, list[int]] = {i: [] for i in ids}
+        for ask_id, act in conn.execute(
+            f"SELECT ask_id, activity_id FROM ask_blocks WHERE ask_id IN ({','.join('?' * len(ids))})"
+            " ORDER BY activity_id",
+            ids,
+        ).fetchall():
+            blocks_by_ask[int(ask_id)].append(int(act))
+        levels = ask_handover_service.get_ancestor_levels_by_ask(conn, blocks_by_ask)
+        asked_alive = ask_handover_service.get_asks_with_live_requester(conn, ids)
+        out = [
+            (ask_id, float(age or 0), blocks_by_ask[int(ask_id)], levels[int(ask_id)], int(ask_id) in asked_alive)
+            for ask_id, age in rows
+        ]
+        return out
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 def _blocks_of(db_path: str, ask_id: int) -> list[int]:
     conn = _connect(db_path)
     if conn is None:
@@ -140,6 +206,37 @@ def _candidates(rows: list[tuple], seen_open: set[int], done: set[int]) -> list[
     return out
 
 
+def _decide_line(
+    db_path: str,
+    activity_id: int,
+    pickup_from: float,
+    session_id: str,
+    gen: str,
+    now: float,
+    state: HookState,
+    *,
+    exclude: set[int],
+) -> list[int]:
+    """下の作業のaskのうち、この窓が引き取ると決まったもの（引き取りの印は取り済み）。"""
+    rows = _line_asks(db_path, activity_id, pickup_from)
+    if not rows:
+        return []
+    skipped = state.get_delivered_ask_ids()
+    woke = []
+    for ask_id, age, blocks, levels, asker_alive in rows:
+        if ask_id in exclude or ask_id in skipped or ask_wake.is_claimed(ask_id):
+            continue
+        try:
+            verdict = ask_wake.decide_for_line_waiter(
+                ask_id, blocks, levels, session_id, gen, now, age, asker_alive=asker_alive
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if verdict == "wake":
+            woke.append(ask_id)
+    return woke
+
+
 def _register(activity_id: int, session_id: str, gen: str, stopped_at: float) -> None:
     """名簿に載る。ロックが取れなくても待機は続ける（次の周の生存の印で載り直す）。"""
     try:
@@ -159,6 +256,9 @@ def wait_for_answers(
     # 回答・振り分けを見た周。1周おいてから判定する
     resolved_seen: set[int] = set()
     pickup_from = ask_wake.pickup_since(start)
+    # 下の作業のaskを拾うのは、それを始めてから回答されたものだけ（入れた直後に過去の
+    # 回答でまとめて起きないため）
+    line_pickup_from = ask_wake.pickup_since(start, kind="line")
     _register(activity_id, session_id, gen, start)
     try:
         while True:
@@ -204,14 +304,27 @@ def wait_for_answers(
                         continue
                     if verdict == "wake":
                         woke.append(ask_id)
-                if woke:
+                try:
+                    line_woke = _decide_line(
+                        db_path, activity_id, line_pickup_from, session_id, gen, t, state, exclude=set(woke)
+                    )
+                except Exception:
+                    # 下の作業の拾い上げで失敗しても、この作業自身のaskの待ち受けは続ける
+                    line_woke = []
+                if woke or line_woke:
                     # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
                     # （起きないと、印だけ残って誰もこの回答で起きなくなる）
-                    ask_wake.mark_delivered_best_effort(state, woke)
-                    ids = "、".join(f"#{a}" for a in woke)
-                    sys.stderr.write(
-                        _TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)) + "\n"
-                    )
+                    ask_wake.mark_delivered_best_effort(state, woke + line_woke)
+                    parts = []
+                    if woke:
+                        ids = "、".join(f"#{a}" for a in woke)
+                        parts.append(_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)))
+                    if line_woke:
+                        ids = "、".join(f"#{a}" for a in line_woke)
+                        parts.append(
+                            _LINE_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in line_woke))
+                        )
+                    sys.stderr.write("\n".join(parts) + "\n")
                     return 2
             if t - start > WAIT_LIMIT_SECONDS:
                 return 0

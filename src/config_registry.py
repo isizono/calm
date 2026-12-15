@@ -114,6 +114,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_SESSION_LIVENESS_TIMEOUT_SEC", "300", "heartbeatが途絶したセッションを失効させるまでの時間（秒）", "internal"),
     EnvVar("CALM_SESSION_REGISTRY_PATH", None, "セッション別名対応表のパス", "internal"),
     EnvVar("CALM_CLAUDE_SESSIONS_DIR", None, "Claude Codeのセッションディレクトリの場所", "internal"),
+    EnvVar("CALM_ASK_ORPHAN_GRACE_SEC", "300", "回答済みのaskを、回答後この秒数たっても質問したセッションも止めている作業（とその上の統合の作業）のセッションも残っていなければ「拾い手なし」として、check_inの一覧と統合の作業のcheck_inに出す", "internal"),
     EnvVar("CALM_ASK_NOTIFY_DIR", None, "ask通知ファイルの置き場", "internal"),
     EnvVar("CALM_ASK_BOARD_URL", None, "askボード（python -m src.ask_board）がつなぐサーバーのURL。未設定なら手元の既定ポート。手元以外を指すとサーバーを起こさない", "internal"),
     EnvVar("CALM_WORK_BOARD_URL", None, "作業ボード（python -m src.work_board）がつなぐサーバーのURL。未設定なら手元の既定ポート。手元以外を指すとサーバーを起こさない", "internal"),

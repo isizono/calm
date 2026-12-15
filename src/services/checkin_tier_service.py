@@ -7,7 +7,7 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, new_logs, asks, neighbor_asks, recent_settled_asks, decision_candidates, dependencies
+    control: goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
     env:     tag_notes, subjects, hints, coverage, session, flow_guide
@@ -20,6 +20,7 @@ import threading
 from collections.abc import Callable
 
 from src.config import (
+    ASK_ORPHAN_GRACE_SEC,
     CHECKIN_BUDGET_CHARS,
     CHECKIN_CONTROL_CAP_CHARS,
     CHECKIN_HARD_MAX_CHARS,
@@ -84,6 +85,22 @@ ASK_ANSWER_BODY_MAX_CHARS = 300
 # control.neighbor_asks / control.recent_settled_asksそれぞれの上限件数。
 # 超えた分は件数（more）とget_asksへのポインタにする。
 HANDOVER_ASKS_MAX = 3
+
+# control.orphan_asksの案内。下の作業を止めていたaskが回答済みのまま、質問した窓も
+# その作業の窓も残っていないとき、この作業を担う窓に引き取らせる。
+_ORPHAN_ASKS_GUIDE = (
+    "下の作業を止めていたaskに回答があり、質問した窓もその作業の窓も残っていない。"
+    "人とやり取りしている窓ならこの窓で引き取る: 続きをやるなら止めていた作業にcheck_inして回答に沿って進め、"
+    "答えを決定に残すならadd_decisions（answers_asks）、残さないならresolve_ask(action='triage')で閉じる。"
+    "止めていた作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから捌く"
+)
+
+
+def _with_guide(frame: dict | None, guide: str) -> dict | None:
+    if frame is None:
+        return None
+    return {**frame, "guide": guide}
+
 
 # control.decision_candidatesの上限件数と、1件あたりのtitleの上限文字数。
 # 超えた分は件数（more）に畳む。
@@ -651,11 +668,31 @@ def collect_and_assemble(
 
         immediate_hints = _get_immediate_hints(conn, activity_id)
         pending_asks = get_pending_asks_with_conn(conn, activity_id)
+        orphan_rows = (
+            ask_handover_service.get_subtree_orphaned_rows(
+                conn,
+                activity_id,
+                ASK_ORPHAN_GRACE_SEC,
+                exclude_session_ids=[session_id] if session_id else None,
+            )
+            if ask_handover_service.caller_takes_orphans(conn, session_id)
+            else []
+        )
         neighbor_asks = _cap_handover(
-            *ask_handover_service.get_neighbor_pending_asks(conn, activity_id, HANDOVER_ASKS_MAX)
+            *ask_handover_service.get_neighbor_pending_asks(
+                conn, activity_id, HANDOVER_ASKS_MAX, exclude_ask_ids=[r["id"] for r in orphan_rows]
+            )
         )
         recent_settled_asks = _cap_handover(
             *ask_handover_service.get_recent_settled_asks(conn, activity_id, HANDOVER_ASKS_MAX)
+        )
+        orphan_asks = _with_guide(
+            _cap_handover(
+                *ask_handover_service.format_orphaned_rows(
+                    orphan_rows, HANDOVER_ASKS_MAX, answer_chars=ASK_ANSWER_BODY_MAX_CHARS
+                )
+            ),
+            _ORPHAN_ASKS_GUIDE,
         )
         goal_block = _build_goal_block(conn, activity_id, session_id)
         session_block, bridge_id, registry_before = _register_session(activity_id, activity)
@@ -690,6 +727,7 @@ def collect_and_assemble(
                 "asks": _cap_asks(pending_asks, activity_id),
                 "neighbor_asks": neighbor_asks,
                 "recent_settled_asks": recent_settled_asks,
+                "orphan_asks": orphan_asks,
                 "decision_candidates": static["decision_candidates"],
                 "dependencies": _cap_dependencies(static["dependencies"], activity_id),
             }

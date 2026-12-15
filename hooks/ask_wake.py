@@ -3,6 +3,9 @@
 回答が来たaskで起こすのは、そのaskが止めている作業で最後にターンを終えた
 セッションのうち、待機がまだ生きているもの1つ。そういうセッションが無ければ
 質問したセッション（add_ask後の回答待ちhook・自動askのhook）が起きる。
+それも居なければ、止めている作業の上の統合の作業（goalの条件で子・孫に結んだ作業）の
+待機が、近い段から順に引き取る（同じセッションを使い回さないので、後続のセッションが
+統合の作業から回答を拾えるように）。
 起こさなかったセッションには、次の発話の一覧（ask_notify_section）で知らせる。
 
 - 作業ごとの待機の名簿（ask_waiters/<作業id>.json）: Stopで張る待機
@@ -33,6 +36,11 @@ SELF_ACTION_GRACE_SECONDS = 5
 BEAT_STALE_SECONDS = POLL_INTERVAL_SECONDS * 4
 # 質問したセッションが作業の待機に譲る上限。過ぎても誰も引き取らなければ自分が起きる
 YIELD_LIMIT_SECONDS = POLL_INTERVAL_SECONDS * 4
+# 統合の作業（止めている作業を子・孫に持つ作業）の待機が、止めている作業の待機と
+# 質問したセッションに先を譲る時間（回答からの経過）。どちらも居なければその後に引き取る
+LINE_GRACE_SECONDS = YIELD_LIMIT_SECONDS * 2 + POLL_INTERVAL_SECONDS
+# 止めている作業の待機が生きていても、回答からこの間誰も引き取らなければ統合の作業の待機が引き取る
+LINE_STUCK_SECONDS = LINE_GRACE_SECONDS * 4
 # 引き取りの印を残す期間（これより古い印は掃除する）
 CLAIM_KEEP_SECONDS = 14 * 86400
 
@@ -226,10 +234,48 @@ def decide_for_asker(
     return "wake" if claim(ask_id, session_id) else "skip"
 
 
-def pickup_since(now: float) -> float:
+def decide_for_line_waiter(
+    ask_id: int,
+    blocks: list[int],
+    levels: list[list[int]],
+    session_id: str,
+    gen: str,
+    now: float,
+    answered_age: float,
+    *,
+    asker_alive: bool = False,
+) -> str:
+    """統合の作業（止めている作業の上の作業）の待機から見た判定。
+
+    止めている作業の待機と質問したセッションに先を譲り、回答からLINE_GRACE_SECONDS
+    たっても誰も引き取らなければ、止めている作業に近い段から順に生きた待機を探し、
+    最初に見つかった段で最後にターンを終えた待機1つが引き取る。止めている作業の待機か
+    質問したセッション（asker_alive: セッション台帳で生きている）がいる間は譲るが、
+    LINE_STUCK_SECONDSたっても引き取られなければ引き取る。
+    levelsは止めている作業から近い段順の、統合の作業のid一覧。
+    """
+    if is_claimed(ask_id):
+        return "skip"
+    if answered_age < LINE_GRACE_SECONDS:
+        return "wait"
+    someone_closer = asker_alive or bool(blocks and live_waiters(blocks, now))
+    if someone_closer and answered_age < LINE_STUCK_SECONDS:
+        return "wait"
+    for level in levels:
+        live = live_waiters(level, now)
+        if live:
+            if _is_me(live[0], session_id, gen):
+                return "wake" if claim(ask_id, session_id) else "skip"
+            return "wait"
+    return "wait"
+
+
+def pickup_since(now: float, kind: str = "") -> float:
     """回答済みのまま誰も拾っていないaskを拾い上げる起点。この仕組みを入れる前の回答で
-    窓を起こさないよう、名簿を初めて使った時刻より前には遡らない。"""
-    marker = _dir("ask_claims").parent / f"since_{_db_key()}"
+    窓を起こさないよう、名簿を初めて使った時刻より前には遡らない。kindごとに別の起点を持つ
+    （後から足した拾い方が、足す前の回答でまとめて窓を起こさないため）。"""
+    name = f"since_{kind}_{_db_key()}" if kind else f"since_{_db_key()}"
+    marker = _dir("ask_claims").parent / name
     try:
         return marker.stat().st_mtime
     except FileNotFoundError:
