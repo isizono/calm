@@ -301,7 +301,7 @@ def _render_open_asks_section(
             if cost <= available:
                 bucket_optional.append(candidate)
                 available -= cost
-        if show_cta:
+        if show_cta and pending_cta:
             bucket_optional.append(pending_cta)
 
         optional_by_bucket.append(bucket_optional)
