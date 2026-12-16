@@ -132,12 +132,15 @@ class TestLauncherMarks:
         assert stale == 0
 
     def test_counts_marks_and_cwd_misses_per_runtime(self, touched_session):
+        """読めなかった回は cwd_unavailable に、読めたと報告したヘッダーは cwd_read に数える
+        （見回りが読めない回の割合を見る分母）。"""
         session_marks_service.apply_launcher_marks("s1", _payload(cwd_miss=3))
         session_marks_service.apply_launcher_marks("s1", _payload(harness="claude_code", files=[]))
         assert _counters() == {
             ("codex", "marks_written"): 4,
             ("codex", "cwd_unavailable"): 3,
             ("claude_code", "marks_written"): 2,
+            ("claude_code", "cwd_read"): 1,
         }
 
     def test_malformed_payload_is_counted_as_rejected(self, touched_session):

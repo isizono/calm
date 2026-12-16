@@ -36,6 +36,8 @@ UNKNOWN_HARNESS = "unknown"
 
 COUNTER_MARKS_WRITTEN = "marks_written"
 COUNTER_CWD_UNAVAILABLE = "cwd_unavailable"
+# 作業フォルダを読めたと報告したヘッダー（cwd_miss が0）の数。cwd_unavailable の割合を見る分母
+COUNTER_CWD_READ = "cwd_read"
 COUNTER_HEADER_REJECTED = "header_rejected"
 COUNTER_WRITE_FAILED = "write_failed"
 # 書き手の別スレッドの待ちがあふれて捨てた仕事（session_touch_middleware）
@@ -217,6 +219,7 @@ def replace_launcher_marks(session_id: str, payload: object) -> tuple[int, bool]
         _upsert(conn, session_id, activity_id, [m for m in desired if existing.get((m[0], m[1])) != m[2]])
         _bump(conn, harness, COUNTER_MARKS_WRITTEN, len(desired))
         _bump(conn, harness, COUNTER_CWD_UNAVAILABLE, clean["cwd_miss"])
+        _bump(conn, harness, COUNTER_CWD_READ, 0 if clean["cwd_miss"] else 1)
         conn.commit()
     except Exception:
         conn.rollback()
