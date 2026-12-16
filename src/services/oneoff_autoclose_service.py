@@ -3,8 +3,11 @@
 - 一回きりの相談・調査（oneoff）: intentが相談・調査だけのin_progressを、
   CALM_ONEOFF_AUTOCLOSE_DAYS日（既定14日）で閉じる
 - 止まった作業（stale）: 続いているプロジェクトでないdomainのin_progress・pendingを、
-  intentを問わずCALM_STALE_AUTOCLOSE_DAYS日（既定30日）で閉じる。ベータ機能
-  stale-autoclose を有効にしたときだけ呼ばれる
+  intentを問わずCALM_STALE_AUTOCLOSE_DAYS日（既定30日）で閉じる
+- 止まった開発の作業（project）: 続いているプロジェクトのdomainも含めて、
+  CALM_PROJECT_STALE_DAYS日（既定60日）で閉じる。残す条件はstaleと同じ
+
+staleとprojectは、CALM_AUTOCLOSE_KEEP_DOMAINSに挙げたdomainの作業を閉じない。
 
 どちらも判定（find_*、読み取りのみ）と、閉じる処理（close_*）を分ける。判定は保守的で、
 閉じてよいと言い切れないものは閉じない。未判定のgoalには触れない（goalの判定は
@@ -27,6 +30,10 @@ PROJECT_DOMAIN_SHARE = 0.25
 # 過ぎたものだけを見る（期限切れのsnoozedは他の箇所でもpending相当に扱う）
 STALE_STATUSES = ("in_progress", "pending", "snoozed")
 _ONEOFF_STATUSES = ("in_progress",)
+
+# サーバーが自動で束ねた[統合]のgoalのhandleの頭（auto_bundle_serviceが付ける）。
+# この束に結ばれていることは、子を閉じない理由にしない（束が子の間引きを止めないように）
+AUTO_BUNDLE_HANDLE_PREFIX = "auto-bundle-"
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
@@ -115,8 +122,24 @@ def stale_blockers_with_conn(
     return _blockers(conn, activity_id, non_project_domains, oneoff=False)
 
 
+def project_stale_blockers_with_conn(
+    conn: sqlite3.Connection, activity_id: int, non_project_domains: set[str]
+) -> list[str]:
+    """止まった開発の作業として閉じてはいけない理由を返す。空なら閉じてよい。
+
+    止まった作業の判定から、続いているプロジェクトのdomainを残す条件だけを外したもの。
+    domainが無い作業と、CALM_AUTOCLOSE_KEEP_DOMAINSのdomainの作業は残す。
+    """
+    return _blockers(conn, activity_id, non_project_domains, oneoff=False, project=True)
+
+
 def _blockers(
-    conn: sqlite3.Connection, activity_id: int, non_project_domains: set[str], *, oneoff: bool
+    conn: sqlite3.Connection,
+    activity_id: int,
+    non_project_domains: set[str],
+    *,
+    oneoff: bool,
+    project: bool = False,
 ) -> list[str]:
     activity = conn.execute(
         "SELECT title, created_at FROM activities WHERE id = ?", (activity_id,)
@@ -129,7 +152,17 @@ def _blockers(
     blockers = []
     if oneoff and (not intents or not intents <= ONEOFF_INTENTS):
         blockers.append("intent")
-    if not domains or not domains <= non_project_domains:
+    if oneoff:
+        domain_blocked = not domains or not domains <= non_project_domains
+    elif project:
+        domain_blocked = not domains or bool(domains & config.AUTOCLOSE_KEEP_DOMAINS)
+    else:
+        domain_blocked = (
+            not domains
+            or not domains <= non_project_domains
+            or bool(domains & config.AUTOCLOSE_KEEP_DOMAINS)
+        )
+    if domain_blocked:
         blockers.append("domain")
         if not oneoff:
             # 続いているプロジェクトの作業は他を見るまでもなく残す（毎回の判定を軽くする）
@@ -155,8 +188,9 @@ def _blockers(
         """
         SELECT 1 FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
         WHERE gc.bound_type = 'activity' AND gc.bound_id = :id AND g.closed = 0
+          AND substr(g.handle, 1, length(:auto_bundle)) <> :auto_bundle
         """,
-        params,
+        {**params, "auto_bundle": AUTO_BUNDLE_HANDLE_PREFIX},
     ):
         blockers.append("bound")
     if _exists(
@@ -257,9 +291,26 @@ def find_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int
     return _find(conn, now, days, kind="stale")
 
 
+def find_project_stale_work_with_conn(
+    conn: sqlite3.Connection, now: datetime, days: int
+) -> list[dict]:
+    """days日以上動きの無い、止まった開発の作業も含めた作業を返す（読み取りのみ）。
+
+    返す形はfind_stale_oneoffs_with_connと同じ（kindは"project"）。
+    """
+    return _find(conn, now, days, kind="project")
+
+
+_BLOCKERS = {
+    "oneoff": oneoff_blockers_with_conn,
+    "stale": stale_blockers_with_conn,
+    "project": project_stale_blockers_with_conn,
+}
+
+
 def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> list[dict]:
     status_clause, status_params = _status_clause(kind, now)
-    blockers = oneoff_blockers_with_conn if kind == "oneoff" else stale_blockers_with_conn
+    blockers = _BLOCKERS[kind]
     stale = conn.execute(
         f"""
         SELECT id, title, {_LAST_TOUCH} AS last_touch FROM activities
@@ -306,7 +357,7 @@ def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
 def _statuses(kind: str) -> tuple[str, ...]:
     if kind == "oneoff":
         return _ONEOFF_STATUSES
-    if kind == "stale":
+    if kind in ("stale", "project"):
         return STALE_STATUSES
     raise ValueError(f"unknown autoclose kind: {kind}")
 
@@ -386,4 +437,19 @@ def close_stale_work_with_conn(
     if days <= 0:
         return []
     found = [c for c in find_stale_work_with_conn(conn, now, days) if c["id"] != exclude_id]
+    return close_candidates_with_conn(conn, found, now, days)
+
+
+def close_project_stale_work_with_conn(
+    conn: sqlite3.Connection, now: datetime, days: int, *, exclude_id: int | None = None
+) -> list[dict]:
+    """止まった開発の作業も含めて判定して閉じる。閉じたものを返す。days<=0なら何もしない。
+
+    exclude_idのactivityは、条件を満たしても閉じない。
+    """
+    if days <= 0:
+        return []
+    found = [
+        c for c in find_project_stale_work_with_conn(conn, now, days) if c["id"] != exclude_id
+    ]
     return close_candidates_with_conn(conn, found, now, days)

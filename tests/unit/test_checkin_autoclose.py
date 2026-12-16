@@ -133,7 +133,7 @@ def test_check_in_continues_when_selection_itself_fails(temp_db):
     assert _status(stale) == "in_progress"
 
 
-# --- 止まった作業（ベータ機能 stale-autoclose） ---------------------------------
+# --- 止まった作業・開発の作業 ---------------------------------------------------
 
 
 def _stale_work(title: str, days: int = 40, status: str = "pending") -> int:
@@ -151,16 +151,30 @@ def _stale_work(title: str, days: int = 40, status: str = "pending") -> int:
     return activity_id
 
 
-def test_stale_work_is_left_alone_unless_the_beta_is_on(temp_db, monkeypatch):
-    monkeypatch.delenv("CALM_BETA", raising=False)
-    target = _stale_work("棚を組み立てる")
-
-    assert _HEADING not in _build()
-    assert _status(target) == "pending"
+@pytest.fixture
+def stale_on(monkeypatch):
+    """conftestが止めている止まった作業の自動クローズを、既定の日数で戻す。"""
+    monkeypatch.setattr(config, "STALE_AUTOCLOSE_DAYS", 30)
 
 
-def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+@pytest.fixture
+def project_on(monkeypatch):
+    """conftestが止めている開発の作業の自動クローズを、既定の日数で戻す。"""
+    monkeypatch.setattr(config, "PROJECT_STALE_DAYS", 60)
+
+
+def _project_work(title: str, days: int, domain: str = "shop") -> int:
+    activity_id = add_activity(
+        title, "d", [f"domain:{domain}", "intent:implement"], check_in=False
+    )["activity_id"]
+    _execute(
+        "UPDATE activities SET updated_at = datetime('now', ?) WHERE id = ?",
+        (f"-{days} days", activity_id),
+    )
+    return activity_id
+
+
+def test_stale_work_is_closed_and_shown(temp_db, stale_on):
     oneoff = _stale_oneoff("観葉植物の相談")
     work = _stale_work("棚を組み立てる")
     fresh = _stale_work("まだ動いている作業", days=5)
@@ -175,7 +189,6 @@ def test_stale_work_is_closed_and_shown_with_the_beta_on(temp_db, monkeypatch):
 
 
 def test_stale_work_zero_days_disables(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
     monkeypatch.setattr(config, "STALE_AUTOCLOSE_DAYS", 0)
     target = _stale_work("棚を組み立てる")
 
@@ -184,8 +197,7 @@ def test_stale_work_zero_days_disables(temp_db, monkeypatch):
     assert _status(target) == "pending"
 
 
-def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch, stale_on):
     oneoff = _stale_oneoff("観葉植物の相談")
 
     def boom(*_args, **_kwargs):
@@ -200,8 +212,7 @@ def test_stale_work_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch)
     assert f"- #{oneoff} 観葉植物の相談（shelved）" in text[text.index(_HEADING) :]
 
 
-def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, stale_on):
     _stale_oneoff("観葉植物の相談")
 
     text = _build()
@@ -209,8 +220,7 @@ def test_note_says_one_offs_only_when_only_one_offs_were_closed(temp_db, monkeyp
     assert "一回きりの相談・調査を閉じた" in text[text.index(_HEADING) :]
 
 
-def test_note_does_not_say_one_offs_only_when_stale_work_was_closed(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+def test_note_does_not_say_one_offs_only_when_stale_work_was_closed(temp_db, monkeypatch, stale_on):
     _stale_oneoff("観葉植物の相談")
     _stale_work("棚を組み立てる")
 
@@ -231,11 +241,66 @@ def test_the_activity_being_checked_in_is_never_closed(temp_db):
     assert "再開する相談（shelved）" not in text
 
 
-def test_the_work_being_checked_in_is_never_closed_as_stale(temp_db, monkeypatch):
-    monkeypatch.setenv("CALM_BETA", "stale-autoclose")
+def test_the_work_being_checked_in_is_never_closed_as_stale(temp_db, monkeypatch, stale_on):
     current = _stale_work("再開する作業", status="in_progress")
 
     text = _build(current)
 
     assert _status(current) == "in_progress"
     assert _HEADING not in text
+
+
+def test_stale_work_closes_without_any_beta(temp_db, monkeypatch, stale_on):
+    monkeypatch.delenv("CALM_BETA", raising=False)
+    target = _stale_work("棚を組み立てる")
+
+    _build()
+
+    assert _status(target) == "shelved"
+
+
+def test_project_work_is_closed_after_the_project_days(temp_db, project_on):
+    for i in range(3):  # domain:shop を作る仕事が続くdomainにする
+        _project_work(f"動いている実装{i}", days=1)
+    old = _project_work("止まった実装", days=70)
+    mid = _project_work("少し止まった実装", days=40)
+
+    text = _build()
+
+    assert f"- #{old} 止まった実装（shelved）" in text[text.index(_HEADING) :]
+    assert (_status(old), _status(mid)) == ("shelved", "pending")
+
+
+def test_project_work_zero_days_disables(temp_db, monkeypatch):
+    monkeypatch.setattr(config, "PROJECT_STALE_DAYS", 0)
+    old = _project_work("止まった実装", days=70)
+
+    _build()
+
+    assert _status(old) == "pending"
+
+
+def test_keep_domains_are_never_closed_as_stale(temp_db, monkeypatch, stale_on, project_on):
+    monkeypatch.setattr(config, "AUTOCLOSE_KEEP_DOMAINS", frozenset({"shop"}))
+    old = _project_work("止まった実装", days=70)
+
+    _build()
+
+    assert _status(old) == "pending"
+
+
+def test_project_failure_still_shows_the_closed_oneoffs(temp_db, monkeypatch, project_on):
+    oneoff = _stale_oneoff("観葉植物の相談")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(
+        checkin_notices_service.oneoff_autoclose_service,
+        "close_project_stale_work_with_conn",
+        boom,
+    )
+
+    text = _build()
+
+    assert f"- #{oneoff} 観葉植物の相談（shelved）" in text[text.index(_HEADING) :]

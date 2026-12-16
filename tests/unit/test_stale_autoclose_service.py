@@ -304,3 +304,90 @@ def test_unexpected_error_still_returns_what_was_closed(conn, monkeypatch):
     monkeypatch.setattr(svc, "_cutoff", flaky_cutoff)
 
     assert [c["id"] for c in svc.close_candidates_with_conn(conn, candidates, NOW, DAYS)] == [first]
+
+
+# --- 開発の作業（続いているプロジェクトのdomain）と、閉じないdomain -----------------
+
+BUILD = ["domain:shop", "intent:implement"]
+
+
+def _project_ids(conn, days=60) -> list[int]:
+    return [c["id"] for c in svc.find_project_stale_work_with_conn(conn, NOW, days)]
+
+
+def test_project_work_is_left_to_the_project_pass(conn):
+    target = _activity(title="決済を直す", tags=BUILD)
+    _age(target, days=70)
+
+    assert target not in _ids(conn)
+    assert _project_ids(conn) == [target]
+
+
+def test_project_pass_leaves_non_project_domains_alone(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target, days=70)
+
+    assert _project_ids(conn) == []
+
+
+def test_project_pass_waits_for_its_own_days(conn):
+    target = _activity(title="決済を直す", tags=BUILD)
+    _age(target, days=40)
+
+    assert _project_ids(conn) == []
+
+
+def test_project_pass_marks_its_kind(conn):
+    target = _activity(title="決済を直す", tags=BUILD)
+    _age(target, days=70)
+
+    [found] = svc.find_project_stale_work_with_conn(conn, NOW, 60)
+
+    assert found["kind"] == "project"
+
+
+def test_keep_domains_are_left_by_both_passes(conn, monkeypatch):
+    monkeypatch.setattr(config, "AUTOCLOSE_KEEP_DOMAINS", frozenset({"shop", "chat"}))
+    _talkers()
+    work = _activity(title="棚を組み立てる", tags=WORK)
+    build = _activity(title="決済を直す", tags=BUILD)
+    _age(work, days=70)
+    _age(build, days=70)
+
+    assert _ids(conn) == []
+    assert _project_ids(conn) == []
+
+
+def _bind(handle: str, activity_id: int) -> None:
+    c = get_connection()
+    try:
+        goal_id = c.execute(
+            "INSERT INTO goals (handle, statement) VALUES (?, '束')", (handle,)
+        ).lastrowid
+        c.execute(
+            "INSERT INTO goal_conditions (goal_id, statement, actor, bound_type, bound_id) "
+            "VALUES (?, '閉じている', 'claude', 'activity', ?)",
+            (goal_id, activity_id),
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+def test_work_bound_by_an_automatic_bundle_can_still_close(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target)
+    _bind(f"{svc.AUTO_BUNDLE_HANDLE_PREFIX}1", target)
+
+    assert _ids(conn) == [target]
+
+
+def test_work_bound_by_another_goal_is_kept(conn):
+    _talkers()
+    target = _activity(title="棚を組み立てる", tags=WORK)
+    _age(target)
+    _bind("shelf-goal", target)
+
+    assert _ids(conn) == []

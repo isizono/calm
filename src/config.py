@@ -18,6 +18,20 @@ SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
 # 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
 ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
 STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
+# 続いているプロジェクトのdomain（作る仕事が多いdomain）の止まった作業を閉じる日数。0で無効
+PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", "60"))
+# 止まった作業の自動クローズで閉じないdomain（カンマ区切り、"domain:"は付けない）。一回きりの相談には効かない
+AUTOCLOSE_KEEP_DOMAINS: frozenset[str] = frozenset(
+    name.strip().removeprefix("domain:")
+    for name in env_get("CALM_AUTOCLOSE_KEEP_DOMAINS", "").split(",")
+    if name.strip()
+)
+# 同じ素タグを持つ作業を、check_inのたびに[統合]の作業へ自動で束ねる。0で無効
+AUTO_BUNDLE: bool = env_get("CALM_AUTO_BUNDLE", "1").strip().lower() not in ("0", "false", "no", "off", "")
+# 束ねるのに要る作業の数（同じdomain・同じ素タグ）。2未満は2として扱う
+AUTO_BUNDLE_MIN: int = max(int(env_get("CALM_AUTO_BUNDLE_MIN", "3")), 2)
+# この日数以内に動いた作業だけを束ねる
+AUTO_BUNDLE_RECENT_DAYS: int = int(env_get("CALM_AUTO_BUNDLE_RECENT_DAYS", "14"))
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
@@ -167,6 +181,7 @@ INJECTION_BUDGET_OPEN_ASKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_OPEN_
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
 INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))
+INJECTION_BUDGET_AUTO_BUNDLE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_AUTO_BUNDLE", "400"))
 INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が
 # セクションを追加・調整する際は必ずこの上限も合わせて見直すこと。
