@@ -149,13 +149,13 @@ def _bound_ids(bundle_id: int) -> list[int]:
 def _shop_background(n: int = 6) -> list[int]:
     """shopを作る仕事が続くdomainにし、束ねるタグが未完了の3分の1を超えないようにする。"""
     return [
-        _make(f"ほかの作業{i}", ["domain:shop", "intent:implement", f"other{i}"])
+        _make(f"ほかの作業{i}", ["domain:shop", "intent:fix", f"other{i}"])
         for i in range(n)
     ]
 
 
 def test_check_in_with_almost_no_records_changes_nothing(temp_db, tmp_path):
-    target = _make("最初の作業", ["domain:shop", "intent:implement"])
+    target = _make("最初の作業", ["domain:shop", "intent:fix"])
 
     [first, second] = _run(
         _server_env(temp_db, tmp_path), _check_in(target), _check_in(target)
@@ -181,7 +181,7 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
         for i in range(8)
     ]
     old_builds = [
-        _make(f"止まった開発{i}", ["domain:shop", "intent:implement"], status="pending", days_ago=70)
+        _make(f"止まった開発{i}", ["domain:shop", "intent:fix"], status="pending", days_ago=70)
         for i in range(30)
     ]
     # 残すもの
@@ -190,17 +190,17 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
         for i in range(5)
     ]
     resting_builds = [
-        _make(f"寝ている開発{i}", ["domain:shop", "intent:implement"], status="pending", days_ago=40)
+        _make(f"寝ている開発{i}", ["domain:shop", "intent:fix"], status="pending", days_ago=40)
         for i in range(10)
     ]
     kept_domain = [
-        _make(f"CALMの開発{i}", ["domain:calm", "intent:implement"], status="pending", days_ago=70)
+        _make(f"CALMの開発{i}", ["domain:calm", "intent:fix"], status="pending", days_ago=70)
         for i in range(5)
     ]
     background = _shop_background()
     # 束ねるもの
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:implement", "auth"]) for i in range(3)]
-    target = _make("今の作業", ["domain:shop", "intent:implement"])
+    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path, CALM_AUTOCLOSE_KEEP_DOMAINS="calm")
 
     [first, second] = _run(env, _check_in(target), _check_in(target))
@@ -232,8 +232,8 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
 
 def test_bundle_is_completed_once_all_its_children_are_completed(temp_db, tmp_path):
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:implement", "auth"]) for i in range(3)]
-    target = _make("今の作業", ["domain:shop", "intent:implement"])
+    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path)
 
     results = _run(
@@ -259,8 +259,8 @@ def test_bundle_is_completed_once_all_its_children_are_completed(temp_db, tmp_pa
 
 def test_bundle_shelved_by_hand_lets_its_children_go_for_good(temp_db, tmp_path):
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:implement", "auth"]) for i in range(3)]
-    target = _make("今の作業", ["domain:shop", "intent:implement"])
+    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path)
 
     [first] = _run(env, _check_in(target))
@@ -284,10 +284,10 @@ def test_switches_leave_stale_work_and_themes_alone(temp_db, tmp_path):
     for i in range(4):
         _make(f"雑談{i}", ["domain:chat", "intent:discuss"])
     old_chore = _make("止まった直し", ["domain:chat", "intent:fix"], status="pending", days_ago=40)
-    old_build = _make("止まった開発", ["domain:shop", "intent:implement"], status="pending", days_ago=70)
+    old_build = _make("止まった開発", ["domain:shop", "intent:fix"], status="pending", days_ago=70)
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:implement", "auth"]) for i in range(3)]
-    target = _make("今の作業", ["domain:shop", "intent:implement"])
+    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(
         temp_db,
         tmp_path,
