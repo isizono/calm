@@ -27,6 +27,7 @@ from src.env_compat import env_get, env_names, env_set
 from src.infra.detached_process import popen_detached
 from src.infra.git_repo import resolve_main_repo_root
 from src.infra.loopback_http import NO_PROXY_OPENER
+from src.infra.marks_protocol import MARKS_HEADER
 from src.infra.plugin_install import resolve_installed_plugin_root
 from src.infra.session_identity import (
     HARNESS_CLAUDE_CODE,
@@ -37,6 +38,7 @@ from src.infra.session_identity import (
     register_launcher_session,
     unregister_launcher_session,
 )
+from src.infra.workspace_marks import WorkspaceMarks
 
 logger = logging.getLogger(__name__)
 
@@ -495,6 +497,27 @@ def _current_harness_name() -> str:
     return name
 
 
+# 起動元のエージェントCLIの作業フォルダから集める目印（src/infra/workspace_marks.py）。
+# ツール呼び出しに X-Calm-Marks ヘッダーで添える。
+_workspace_marks: WorkspaceMarks | None = None
+
+
+def _get_workspace_marks() -> WorkspaceMarks:
+    global _workspace_marks
+    if _workspace_marks is None:
+        _workspace_marks = WorkspaceMarks(harness=_current_harness_name)
+    return _workspace_marks
+
+
+def _marks_header_for_tool_call() -> str | None:
+    """このツール呼び出しに添える目印ヘッダーの値。添えないとき・失敗したときは None。"""
+    try:
+        return _get_workspace_marks().header_for_tool_call()
+    except Exception:
+        logger.debug("workspace marks header skipped", exc_info=True)
+        return None
+
+
 def _register_session() -> bool:
     """セッション登録（POST /session/register）
 
@@ -869,6 +892,9 @@ async def _bridge(state: "_StdinBridgeState") -> None:
         timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
         trust_env=not _IS_LOCAL,
     )
+    # 接続し直したら、次のツール呼び出しで目印を送り直す（サーバーが再起動していれば
+    # 覚えていた値は失われている）
+    _get_workspace_marks().reset_connection()
     async with http_client:
         # terminate_on_close=True: 切断時に DELETE でMCPセッションを終了させる。
         # ブリッジは再接続時にセッションを再利用せず毎回新規に張るため、DELETE を
@@ -903,6 +929,7 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             break
                         message = session_msg.message
                         is_initialize = False
+                        extra_headers: dict[str, str] = {}
                         if isinstance(message, types.JSONRPCRequest):
                             state.pending_ids.add(message.id)
                             if message.method == "initialize":
@@ -910,10 +937,15 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                                 state.initialize_id = message.id
                                 # 版の合意前に送るメッセージにはヘッダを付けない。
                                 state.protocol_version = None
+                            elif message.method == "tools/call":
+                                # 目印は変わったとき等だけ添える（サーバーはツール呼び出しで読む）
+                                marks_value = _marks_header_for_tool_call()
+                                if marks_value:
+                                    extra_headers[MARKS_HEADER] = marks_value
                         if state.protocol_version and not is_initialize:
-                            session_msg.metadata = ClientMessageMetadata(
-                                headers={MCP_PROTOCOL_VERSION_HEADER: state.protocol_version}
-                            )
+                            extra_headers[MCP_PROTOCOL_VERSION_HEADER] = state.protocol_version
+                        if extra_headers:
+                            session_msg.metadata = ClientMessageMetadata(headers=extra_headers)
                         await write_stream.send(session_msg)
                 finally:
                     await write_stream.aclose()
@@ -1268,6 +1300,8 @@ def main() -> None:
     # HTTPサーバー起動待機（最大30秒）より前に登録ファイルを書く。
     # 書込失敗は非致命（ベストエフォート）。
     register_launcher_session(_session_id, harness=_current_harness_name())
+    # 最初のツール呼び出しに間に合うよう、目印を集め始める（別スレッド）
+    _get_workspace_marks().start()
 
     if not _IS_LOCAL:
         logger.info("Remote mode: connecting to %s", MCP_ENDPOINT)

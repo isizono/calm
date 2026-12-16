@@ -140,6 +140,7 @@ graph TB
 - `src/services/budget_service.py`: `pull_precedents`の予算配分ロジックと、decision/logページネーション用件数カウントの共通プリミティブ
 - `src/services/signal_service.py`: signal_events（CALM自身の故障・使用感不満等の生観測データ）のCRUD
 - `src/services/session_registry_service.py`: セッション別名（CLI表示名↔人間可読別名）対応表の読み書き
+- `src/services/session_marks_service.py`（+ `mark_extraction.py`）: セッションが今触っているものの目印（`session_marks`）と、その数え上げ（`session_mark_counters`）の読み書き。launcherが送るrepo・branch・変更中のファイルはセッションの今の集合で置き換え、`add_logs`の本文とタグから抜いたエラーの指紋・外部リソースは足す。元の文字列は保存しない。拾うのは`src/middleware/session_marks_middleware.py`で、書き込みは応答の外（セッション台帳の別スレッド）
 - `src/services/delta_service.py`: check_in時にスナップショットしたtopicスコープ以降に追加されたdecision/log/materialを取得する純粋クエリ関数群。watermark（既読位置）自体はin-memoryで`src/middleware/delta_middleware.py`が管理する（サーバー再起動でwipeされ次のcheck_inで再ベースライン）
 - `src/services/staleness_service.py`: supersede chainの推移的なhead算出と鮮度メタデータ付与。`direction_service`から呼ばれ方向性decisionの陳腐化把握に使われる
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開
@@ -284,7 +285,7 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 
 - `src/ask_board/`: askを人が裁く端末のボード（curses）。`/api/asks`系のHTTP APIだけを使い、DBは開かない。既定の手元URLにつなぐときはlauncherと同じ手順でサーバーを起こし、開いている間は`/session/register`（`ledger: false`）を再送してサーバーを止めない。使い方は`docs/ask-board.md`
 - `src/work_board/`: 作業（activity）がどこで止まっているか・誰の番か・どこまで進んだかを見て、状態変更や人が判定する条件の解決をする端末のボード（curses）。`/api/activities/board`・`/api/activities/{id}/progress` などのHTTP APIだけを使い、DBは開かない。止まり方の分類は`src/services/work_board_service.py`。サーバーの起こし方と登録はask_boardの`ServerKeeper`を共有する。使い方は`docs/work-board.md`
-- `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）
+- `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）。ツール呼び出しには、起動元のエージェントCLIの作業フォルダから集めた目印（`src/infra/workspace_marks.py`、ヘッダーの形は`src/infra/marks_protocol.py`）を、変わったとき・接続し直したとき・10分ごとに`X-Calm-Marks`ヘッダーで添える
 - `src/main.py`: FastMCPサーバーエントリ（HTTPモード起動の本体）
 - `src/http_config.py`: HTTPサーバー設定
 - `src/infra/session_manager.py`: HTTPセッションカウントと自動停止ウォッチドッグ。セッション数0で猶予期間後にshutdown。heartbeat途絶からliveness TTL失効までの猶予は`CALM_SESSION_LIVENESS_TIMEOUT_SEC`（既定300秒、0で無効化）
