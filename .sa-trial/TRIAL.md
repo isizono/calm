@@ -36,6 +36,7 @@ HOME=$SA/home \
 CALM_DB_PATH=$SA/trial.db \
 CALM_HABITS_RULES_PATH=$SA/home/cc-memory-habits.md \
 CALM_CLAUDE_SESSIONS_DIR=$HOME/.claude/sessions \
+CALM_AUTO_SHUTDOWN_SEC=0 \
 nohup .venv/bin/python -c 'import sys, runpy, src.http_config as h; h.HTTP_PORT = 52937; sys.argv = ["src.main", "--transport", "http"]; runpy.run_module("src.main", run_name="__main__")' \
   > $SA/server.log 2>&1 &
 lsof -i tcp:52937 -sTCP:LISTEN     # LISTENを確かめる。本番の :52837 のPIDが変わっていないことも見る
@@ -82,7 +83,7 @@ cd $SA/wt-b && CODEX_HOME=$SA/codex-home codex
 1. A（Claude Code）で試し用のトピックとアクティビティを作って `check_in`。B（Codex）も同じトピックの別のアクティビティを作って `check_in`
 2. **check_in の `env.nearby_sessions`**: Bのcheck_inに、Aが `harness: claude_code`・host・作業の題・`idle_min`・`relation: near_topic` で出る
 3. **get_sessions**: どちらから呼んでも2行（`harness` が `claude_code` と `codex`、`id_kind: bridge`、hostがMac miniの名前）
-4. Aで `wt-a` の同じ2ファイル（例: `README.md` と `docs/spec/db-schema.md`）を少し書き換える（コミットしない）。15秒以上待って、AでCALMのツールを1回呼ぶ（目印のヘッダーが乗る）
+4. Aで `wt-a` の同じ2ファイル（例: `README.md` と `docs/spec/db-schema.md`）を少し書き換える（コミットしない）。15秒以上待って、AでCALMのツールを2回呼ぶ（1回目は作業フォルダの読み直しを始めるだけで、変更は2回目に乗る）（目印のヘッダーが乗る）
 5. Bで `wt-b` の同じ2ファイルを書き換え、15秒以上待ってBでCALMのツールを1回（目印が届き、応答の外で突き合わせる）、もう1回呼ぶ。**2回目の応答の末尾**に「共有意識: Claude Codeのセッション（…）が「…」で同じファイル2件（… ほか）を変更中。…」が1回だけ出る。`structured_content.shared_awareness` にも同じもの。3回目以降は同じ組では出ない
 6. Bでもう一度 `check_in` すると、名簿のAの行に `reasons`（同じファイルの重なり）が付く
 7. 数え上げ・目印・知らせを直接見る:
