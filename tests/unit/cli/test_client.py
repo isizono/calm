@@ -88,14 +88,14 @@ def test_unreachable_server_is_recovered_once_and_the_request_retried():
 
 def test_unreachable_server_without_recovery_raises_a_readable_error():
     url = f"http://127.0.0.1:{_free_port()}"
-    with pytest.raises(CalmError, match="届かない"):
+    with pytest.raises(CalmError, match="Cannot reach"):
         CalmClient(url, recover=lambda: False).list_asks("open")
 
 
 def test_old_server_without_the_route_is_reported_as_needing_an_update():
     s = _Stub(routes={("POST", "/api/asks/1/withdraw"): (404, {"detail": "Not Found"})})
     try:
-        with pytest.raises(CalmError, match="プラグインを更新"):
+        with pytest.raises(CalmError, match="update the plugin"):
             CalmClient(s.url).withdraw(1, "x")
     finally:
         s.close()
@@ -104,7 +104,7 @@ def test_old_server_without_the_route_is_reported_as_needing_an_update():
 def test_old_server_ignoring_the_triage_filter_is_detected():
     s = _Stub(routes={("GET", "/api/asks"): (200, {"asks": [{"status": "open", "triage": None}], "total_count": 1})})
     try:
-        with pytest.raises(CalmError, match="振り分け待ち"):
+        with pytest.raises(CalmError, match="triage filter"):
             CalmClient(s.url).list_asks(VIEW_TRIAGE)
     finally:
         s.close()
@@ -127,7 +127,7 @@ def test_a_post_that_gets_no_reply_is_not_sent_again():
         threading.Thread(target=accept_and_hang, daemon=True).start()
         recover_calls: list[int] = []
         client = CalmClient(f"http://127.0.0.1:{port}", timeout=0.5, recover=lambda: recover_calls.append(1) or True)
-        with pytest.raises(CalmError, match="送れたかは分からない"):
+        with pytest.raises(CalmError, match="may or may not have been sent"):
             client.answer(5, "はい")
     assert len(received) == 1
     assert received[0].startswith(b"POST /api/asks/5/answer")
@@ -139,7 +139,7 @@ def test_a_recover_that_raises_is_reported_as_unreachable():
         raise RuntimeError("launcher import failed")
 
     url = f"http://127.0.0.1:{_free_port()}"
-    with pytest.raises(CalmError, match="届かない"):
+    with pytest.raises(CalmError, match="Cannot reach"):
         CalmClient(url, recover=broken_recover).list_asks("open")
 
 
@@ -166,7 +166,7 @@ _CUT_SHORT = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Leng
 _NOT_UTF8 = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n\xff\xfe"
 
 
-@pytest.mark.parametrize("payload, message", [(_CUT_SHORT, "途中で切れた"), (_NOT_UTF8, "JSONでない")], ids=["cut_short", "not_utf8"])
+@pytest.mark.parametrize("payload, message", [(_CUT_SHORT, "cut off"), (_NOT_UTF8, "not JSON")], ids=["cut_short", "not_utf8"])
 def test_a_broken_reply_to_a_read_is_a_board_error(payload, message):
     """本文が途中で切れた（サーバーの再起動等）・UTF-8でない応答は、画面を落とさずエラーとして出す。"""
     url, thread, _ = _serve_raw_once(payload)
@@ -181,7 +181,7 @@ def test_a_broken_reply_to_a_read_is_a_board_error(payload, message):
 def test_a_broken_reply_to_a_write_says_it_may_have_gone_through(payload):
     url, thread, received = _serve_raw_once(payload)
     try:
-        with pytest.raises(CalmError, match="送れたかは分からない"):
+        with pytest.raises(CalmError, match="may or may not have been sent"):
             CalmClient(url, timeout=5).answer(5, "はい")
     finally:
         thread.join(5)

@@ -1,7 +1,7 @@
-"""答える欄。いま・グラフ・askのどのタブでも同じものを使う。
+"""答える欄。Asks・Graphのどちらのタブでも同じものを使う。
 
-上から: 統合からの道 → 統合の子の鎖（◀ここ）→ 問い → 選択肢（★はおすすめ）→ 背景の頭2行
-（+ で全部）→ 答えると動く作業 → 下書き → 送るボタンと状態。
+上から: 統合からの道 → 統合の子の鎖（◀ here）→ 問い（Markdown）→ 選択肢（★はおすすめ）→
+背景（Markdown）→ 下書き → 送るボタンと状態。
 
 送る相手は開いた時点のaskにidで留める。送り方の決まりは src.cli.core.answer にある。
 """
@@ -14,7 +14,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Static, TextArea
+from textual.widgets import Button, Markdown, Static, TextArea
 
 from src.cli.core import answer as flow_mod
 from src.cli.core.answer import (
@@ -34,11 +34,10 @@ from src.cli.core.answer import (
     can_start,
     condition_target,
 )
-from src.cli.core.glyphs import STAR, UNBLOCKS
-from src.cli.core.model import YOU, Snapshot
+from src.cli.core.glyphs import STAR
+from src.cli.core.model import Snapshot
 from src.cli.core.text import (
     ask_body_lines,
-    render_markdown,
     status_text,
     text_width,
     truncate,
@@ -48,9 +47,6 @@ from src.cli.tui.widgets.rows import Row, RowList
 
 if TYPE_CHECKING:
     from src.cli.tui.app import CalmApp
-
-CONTEXT_HEAD_LINES = 2
-
 
 class AnswerBox(TextArea):
     """下書きの欄。Enterは2回続けたときだけ送信に進む（1回目のEnterでは改行しない）。
@@ -131,6 +127,26 @@ class AnswerPane(Vertical):
     }
     AnswerPane #chain {
         height: 1;
+        margin: 0 0 1 0;
+    }
+    AnswerPane .label {
+        height: 1;
+        color: $text-muted;
+        text-style: bold;
+    }
+    AnswerPane Markdown {
+        margin: 0;
+        padding: 0 1 0 0;
+        background: transparent;
+    }
+    AnswerPane Markdown MarkdownBlock {
+        margin: 0 0 1 0;
+    }
+    AnswerPane #context-label {
+        margin: 1 0 0 0;
+    }
+    AnswerPane #context {
+        color: $text-muted;
     }
     AnswerPane #choices {
         height: auto;
@@ -141,6 +157,10 @@ class AnswerPane(Vertical):
     }
     AnswerPane #box {
         height: 6;
+        border: round $border;
+    }
+    AnswerPane #box:focus {
+        border: round $warning;
     }
     AnswerPane #actions {
         height: 1;
@@ -162,8 +182,7 @@ class AnswerPane(Vertical):
         self.ask: dict | None = None
         self.activity: dict | None = None
         self.condition: dict | None = None
-        self.expanded = False
-        self.empty = empty or "左で選ぶと、ここで答えられる"
+        self.empty = empty or "Select on the left to answer here"
         self.snapshot: Snapshot | None = None
         self._choice_buttons: list[tuple[str, str, str]] = []
 
@@ -175,13 +194,15 @@ class AnswerPane(Vertical):
         with VerticalScroll(id="body"):
             yield Static(id="crumb")
             yield RowList(id="chain")
-            yield Static(id="question")
+            yield Static(id="question-label", classes="label")
+            yield Markdown(id="question")
             yield Horizontal(id="choices")
-            yield Static(id="context")
-            yield Static(id="moves")
-        yield AnswerBox(self, id="box", placeholder="ここに書く（Enter 2回で送る・2秒以内なら Esc で取り消し）", compact=True)
+            yield Static("Context", id="context-label", classes="label")
+            yield Markdown(id="context")
+            yield Static(id="read")
+        yield AnswerBox(self, id="box", placeholder="Write here (Enter twice to send · Esc within 2s cancels)", compact=True)
         with Horizontal(id="actions"):
-            yield Button("送る", id="send", compact=True, variant="primary")
+            yield Button("Send", id="send", compact=True, variant="primary")
             yield Static(id="status")
 
     def on_mount(self) -> None:
@@ -236,8 +257,6 @@ class AnswerPane(Vertical):
         self._redraw()
 
     def _open(self, target: Target) -> None:
-        if self.flow.target is None or self.flow.target.ref != target.ref or self.flow.target.kind != target.kind:
-            self.expanded = False
         self.flow.open(target)
         self._load_draft()
         self._redraw()
@@ -263,7 +282,7 @@ class AnswerPane(Vertical):
     def start_kind(self, kind: str) -> None:
         """同じaskで、取り下げ・見送りの理由を書く入力に替える。"""
         if self.ask is None:
-            self.flow.set_message("askが開かれていない", flow_mod.WARN)
+            self.flow.set_message("No ask is open", flow_mod.WARN)
             self.update_status()
             return
         if self.show_ask(self.ask, kind):
@@ -274,7 +293,7 @@ class AnswerPane(Vertical):
             self.box.focus()
 
     def leave_box(self) -> None:
-        self.calm.focus_list()
+        self.calm.focus_list(force=True)
 
     # ---- 読み直し ----
 
@@ -310,11 +329,11 @@ class AnswerPane(Vertical):
                         found = (act, c)
             if found is None or found[1].get("state") != "open":
                 if self.flow.closed is None:
-                    self.flow.closed = "この作業は他で済んだか、要らないになった"
+                    self.flow.closed = "This task was done or dropped elsewhere"
                     if self.flow.mode == COUNTDOWN:
                         self.flow.mode = flow_mod.EDIT
                         self.flow.deadline = None
-                    self.flow.set_message(f"{self.flow.closed}。送れないので、下書きは残してある", flow_mod.WARN)
+                    self.flow.set_message(f"{self.flow.closed}. Cannot send; the draft is kept", flow_mod.WARN)
             else:
                 self.activity, self.condition = found
         self._redraw()
@@ -372,7 +391,7 @@ class AnswerPane(Vertical):
                 # 選択肢は下書きに入れるだけ。送るのはEnter 2回か送るボタン
                 self.box.load_text(str(choices[n]))
                 self.box.move_cursor(self.box.document.end)
-                self.flow.set_message("選択肢を下書きに入れた。足すことがあれば続けて書いて、Enter 2回で送る")
+                self.flow.set_message("Choice put in the draft. Add more if you like, then Enter twice to send")
                 self.focus_box()
                 self.update_status()
             return
@@ -384,15 +403,6 @@ class AnswerPane(Vertical):
                 self.box.load_text(text)
             self.focus_box()
 
-    def on_click(self, event: events.Click) -> None:
-        widget = event.widget
-        if widget is not None and widget.id == "context":
-            self.toggle_context()
-
-    def toggle_context(self) -> None:
-        self.expanded = not self.expanded
-        self._redraw()
-
     def on_row_list_cell_clicked(self, event: RowList.CellClicked) -> None:
         event.stop()
         if isinstance(event.target, int):
@@ -400,14 +410,21 @@ class AnswerPane(Vertical):
 
     # ---- 描画 ----
 
+    def _markdown(self, widget_id: str, text: str) -> None:
+        md = self.query_one(f"#{widget_id}", Markdown)
+        md.display = bool(text.strip())
+        if getattr(md, "_calm_source", None) != text:
+            md._calm_source = text  # type: ignore[attr-defined]
+            md.update(text).call_next(md)
+
     def _redraw(self) -> None:
         if not self.is_mounted:
             return
         crumb = self.query_one("#crumb", Static)
         chain = self.query_one("#chain", RowList)
-        question = self.query_one("#question", Static)
-        context = self.query_one("#context", Static)
-        moves = self.query_one("#moves", Static)
+        label = self.query_one("#question-label", Static)
+        context_label = self.query_one("#context-label", Static)
+        read = self.query_one("#read", Static)
         choices = self.query_one("#choices", Horizontal)
         width = max(self.size.width - 4, 30)
         target = self.flow.target
@@ -417,28 +434,33 @@ class AnswerPane(Vertical):
                 star = f" {STAR}" if self.ask.get("recommended") == choice else ""
                 wanted.append((f"choice-{n}", palette.glyph(f"{choice}{star}"), "default"))
         elif target is not None and self.ask is None:
-            wanted.append(("cond-satisfied", "済んだ", "primary" if target.kind == SATISFY else "default"))
-            wanted.append(("cond-waived", "要らない", "primary" if target.kind == WAIVE else "default"))
+            wanted.append(("cond-satisfied", "Done", "primary" if target.kind == SATISFY else "default"))
+            wanted.append(("cond-waived", "Not needed", "primary" if target.kind == WAIVE else "default"))
         if wanted != self._choice_buttons:
             # 選択肢が変わったときだけ並べ直す（名前で見分けるのでidは付けない）
             self._choice_buttons = wanted
             choices.remove_children()
-            for name, label, variant in wanted:
-                choices.mount(Button(label, name=name, compact=True, variant=variant))  # type: ignore[arg-type]
+            for name, text, variant in wanted:
+                choices.mount(Button(text, name=name, compact=True, variant=variant))  # type: ignore[arg-type]
+        choices.display = bool(wanted)
         if target is None and self.ask is not None:
             self._render_read(self.ask, width)
             return
         if target is None:
             crumb.update(palette.text([(self.empty, "dim")]))
             chain.set_rows([])
-            question.update("")
-            context.update("")
-            moves.update("")
+            chain.display = False
+            label.update("")
+            context_label.display = False
+            read.update("")
+            self._markdown("question", "")
+            self._markdown("context", "")
             self.box.disabled = True
             self.query_one("#send", Button).disabled = True
             self.update_status()
             return
         self.box.disabled = False
+        read.update("")
         snapshot = self.snapshot or self.calm.snapshot
         activity_id = target.activity_id
         path = snapshot.ask_path(self.ask) if self.ask is not None else (snapshot.path_of(activity_id) if activity_id else [])
@@ -446,41 +468,48 @@ class AnswerPane(Vertical):
         chain.set_rows(self._chain_rows(snapshot, path, activity_id))
         chain.display = bool(chain.rows)
         if self.ask is not None:
-            head = KIND_LABELS[target.kind] if target.kind != ANSWER else ""
-            lines = render_markdown(str(self.ask.get("question") or ""), width)
-            if head:
-                lines.insert(0, [(f"{head}を書く", "you")])
-            question.update(palette.lines(lines))
-            context.update(self._context_text(str(self.ask.get("context") or ""), width))
-            moves.update(self._moves(snapshot, self.ask, width))
+            head = KIND_LABELS[target.kind] if target.kind != ANSWER else "Question"
+            pill = "pill_you" if target.kind == ANSWER else "pill_bad"
+            label.update(palette.text([(f" {head} ", pill), (f"  #{self.ask.get('id_raw')}", "faint")]))
+            self._markdown("question", str(self.ask.get("question") or ""))
+            context = str(self.ask.get("context") or "")
+            context_label.display = bool(context.strip())
+            self._markdown("context", context)
         else:
-            question.update(palette.lines([[("あなたの作業: ", "dim"), (str(target.question), "you")]]))
             act = self.activity or {}
-            context.update(self._context_text(f"{act.get('title') or ''}\n{act.get('description') or ''}", width))
-            unblocks = int(act.get("unblocks") or 0)
-            moves.update(palette.text([(f"{UNBLOCKS} 済ませると動く: {unblocks}件", "you")]) if unblocks else "")
+            label.update(palette.text([(" Your task ", "pill_you"), (f"  for {truncate(str(act.get('title') or ''), 40)}", "faint")]))
+            self._markdown("question", f"**{target.question}**")
+            description = str(act.get("description") or "")
+            context_label.display = bool(description.strip())
+            self._markdown("context", description)
         self.query_one("#send", Button).disabled = False
         self.update_status()
 
     def _render_read(self, ask: dict, width: int) -> None:
         self.query_one("#crumb", Static).update(palette.text([(f"#{ask.get('id_raw')}  {status_text(ask)}", "dim")]))
-        self.query_one("#chain", RowList).set_rows([])
+        chain = self.query_one("#chain", RowList)
+        chain.set_rows([])
+        chain.display = False
+        self.query_one("#question-label", Static).update("")
+        self.query_one("#context-label", Static).display = False
+        self._markdown("question", "")
+        self._markdown("context", "")
         lines = ask_body_lines(ask, width)
-        self.query_one("#question", Static).update(palette.lines(lines))
-        self.query_one("#context", Static).update("")
-        hint = "d で見送る（理由が要る）" if can_start(DISMISS, ask) is None else ""
-        self.query_one("#moves", Static).update(palette.text([(hint, "dim")]))
+        hint = "d to dismiss (needs a reason)" if can_start(DISMISS, ask) is None else ""
+        if hint:
+            lines.extend([[("", "")], [(hint, "dim")]])
+        self.query_one("#read", Static).update(palette.lines(lines))
         self.box.disabled = True
         self.query_one("#send", Button).disabled = True
         self.update_status()
 
     def _crumb(self, path: list[dict], width: int) -> Text:
         if not path:
-            return palette.text([("どの統合にも入っていない", "dim")])
+            return palette.text([("Not in any orchestration", "dim")])
         parts: list[tuple[str, str]] = []
         for n, node in enumerate(path):
             if n:
-                parts.append((" › ", "dim"))
+                parts.append((" › ", "faint"))
             last = n == len(path) - 1
             title = truncate(str(node.get("title") or ""), 28)
             parts.append((title, "bold" if last else ("orch" if node.get("is_orch") else "dim")))
@@ -506,28 +535,6 @@ class AnswerPane(Vertical):
             x += width
         return [Row(segments, key=None, hits=hits)]
 
-    def _context_text(self, context: str, width: int) -> Text:
-        lines = render_markdown(context, width) if context.strip() else []
-        lines = [line for line in lines if any(chunk.strip() for chunk, _ in line)]
-        if not lines:
-            return Text("")
-        if self.expanded or len(lines) <= CONTEXT_HEAD_LINES:
-            shown = lines
-            tail = [[("− 背景をたたむ", "dim")]] if len(lines) > CONTEXT_HEAD_LINES else []
-        else:
-            shown = lines[:CONTEXT_HEAD_LINES]
-            tail = [[(f"+ 背景をすべて見る（あと{len(lines) - CONTEXT_HEAD_LINES}行）", "accent")]]
-        dimmed = [[(chunk, "dim" if st == "normal" else st) for chunk, st in line] for line in shown]
-        return palette.lines([[("", "")], *dimmed, *tail])
-
-    def _moves(self, snapshot: Snapshot, ask: dict, width: int) -> Text:
-        ids = ask.get("unblocks_ids") or []
-        if not ids:
-            return Text("")
-        names = [str(snapshot.activities[i].get("title")) for i in ids if i in snapshot.activities]
-        body = truncate("・".join(names), max(width - 16, 10))
-        return palette.text([(f"{UNBLOCKS} 答えると動く: ", YOU), (body, "normal")])
-
     def update_status(self) -> None:
         if not self.is_mounted:
             return
@@ -536,13 +543,13 @@ class AnswerPane(Vertical):
         now = time.monotonic()
         if flow.mode == COUNTDOWN:
             left = flow.remaining(now)
-            status.update(palette.text([(f" {left:.1f}秒後に送る  Esc か Space で取り消す", "warn")]))
+            status.update(palette.text([(f" Sending in {left:.1f}s  Esc or Space to cancel", "warn")]))
             return
         if flow.mode == SENDING:
-            status.update(palette.text([(" 送っている…", "warn")]))
+            status.update(palette.text([(" Sending…", "warn")]))
             return
         if flow.closed is not None:
-            status.update(palette.text([(f" {flow.closed}。送れない", "warn")]))
+            status.update(palette.text([(f" {flow.closed}. Cannot send", "warn")]))
             self.query_one("#send", Button).disabled = True
             return
         if flow.message is not None:
@@ -550,11 +557,11 @@ class AnswerPane(Vertical):
             status.update(palette.text([(" " + text, level)]))
             return
         if flow.enter_pending:
-            status.update(palette.text([(" もう一度 Enter で送る（文字を打てば改行になる）", "you")]))
+            status.update(palette.text([(" Enter again to send (typing makes it a newline)", "you")]))
             return
         if flow.target is not None:
             label = KIND_LABELS[flow.target.kind]
-            status.update(palette.text([(f" {label}  Enter 2回で送る", "dim")]))
+            status.update(palette.text([(f" {label}  Enter twice to send", "dim")]))
         else:
             status.update("")
 

@@ -30,11 +30,11 @@ DISMISS = "dismiss"
 SATISFY = "satisfied"
 WAIVE = "waived"
 KIND_LABELS = {
-    ANSWER: "回答",
-    WITHDRAW: "取り下げる理由",
-    DISMISS: "見送る理由",
-    SATISFY: "どう済んだか",
-    WAIVE: "なぜ要らないか",
+    ANSWER: "Answer",
+    WITHDRAW: "Reason to withdraw",
+    DISMISS: "Reason to dismiss",
+    SATISFY: "How it was done",
+    WAIVE: "Why it is not needed",
 }
 ASK_KINDS = (ANSWER, WITHDRAW, DISMISS)
 CONDITION_KINDS = (SATISFY, WAIVE)
@@ -57,11 +57,11 @@ WARN = "warn"
 ERROR = "error"
 
 ASK_STATUS_LABELS = {
-    "open": "回答待ち",
-    "answered": "回答済み",
-    "promoted": "決定にした",
-    "dismissed": "見送り",
-    "withdrawn": "取り下げ",
+    "open": "open",
+    "answered": "answered",
+    "promoted": "promoted",
+    "dismissed": "dismissed",
+    "withdrawn": "withdrawn",
 }
 
 
@@ -184,13 +184,13 @@ def _first_blocked(ask: dict) -> int | None:
 def can_start(kind: str, ask: dict | None) -> str | None:
     """そのaskにその入力を始めてよいか。だめなら理由の文を返す。"""
     if ask is None:
-        return "askが選ばれていない"
+        return "No ask selected"
     status = str(ask.get("status") or "open")
     if kind in (ANSWER, WITHDRAW) and status != "open":
-        verb = "答え" if kind == ANSWER else "取り下げ"
-        return f"このaskは{ASK_STATUS_LABELS.get(status, status)}なので{verb}られない"
+        verb = "answered" if kind == ANSWER else "withdrawn"
+        return f"This ask is {ASK_STATUS_LABELS.get(status, status)}, so it cannot be {verb}"
     if kind == DISMISS and not (status == "answered" and ask.get("triage") is None):
-        return "見送りにできるのは、答えた後で振り分け前のaskだけ"
+        return "Only an answered ask that is not triaged yet can be dismissed"
     return None
 
 
@@ -251,11 +251,11 @@ class AnswerFlow:
             return IGNORED
         if self.closed is not None:
             self.enter_pending = False
-            self.set_message(f"{self.closed}。送れない（下書きは残してある）", WARN)
+            self.set_message(f"{self.closed}. Cannot send (the draft is kept)", WARN)
             return BLOCKED
         if not text.strip():
             self.enter_pending = False
-            self.set_message("空なので送らない", WARN)
+            self.set_message("Empty, so nothing is sent", WARN)
             return EMPTY
         if self.enter_pending:
             self.enter_pending = False
@@ -288,7 +288,7 @@ class AnswerFlow:
         self.mode = EDIT
         self.deadline = None
         self.enter_pending = False
-        self.set_message("送信を取り消した。下書きはそのまま", WARN)
+        self.set_message("Send cancelled. The draft is kept", WARN)
         return True
 
     def tick(self, now: float) -> Submit | None:
@@ -322,11 +322,11 @@ class AnswerFlow:
             if target.kind != DISMISS and self.closed is None:
                 status = str((latest or {}).get("status") or "")
                 why = ASK_STATUS_LABELS.get(status) if status else None
-                self.closed = f"このaskは他で{why}になった" if why else "このaskは回答待ちの一覧から消えた（他で答えたか取り下げた）"
+                self.closed = f"This ask was {why} elsewhere" if why else "This ask left the open list (answered or withdrawn elsewhere)"
                 if self.mode == COUNTDOWN:
                     self.mode = EDIT
                     self.deadline = None
-                self.set_message(f"{self.closed}。送れないので、下書きは残してある", WARN)
+                self.set_message(f"{self.closed}. Cannot send, the draft is kept", WARN)
             return None
         self.closed = None
         if latest.get("version") == target.version:
@@ -338,9 +338,9 @@ class AnswerFlow:
             self.deadline = None
         self.enter_pending = False
         if has_draft:
-            self.set_message("読んだ後で問いか背景が書き換わった。新しい版を出したので、下書きが合うか確かめてから送って", WARN)
+            self.set_message("The question or context was rewritten after you read it. Check your draft against the new version, then send", WARN)
         else:
-            self.set_message("問いか背景が書き換わったので、新しい版を出した")
+            self.set_message("The question or context was rewritten; showing the new version")
         return fresh
 
     def on_ok(self, result: dict) -> None:
@@ -350,16 +350,14 @@ class AnswerFlow:
         if target is None:
             return
         if target.kind == ANSWER:
-            blocked = result.get("blocked_activities") or []
-            tail = f"（止めていた作業 {len(blocked)} 件に届く）" if blocked else ""
-            text = f"#{target.ref} に答えた{tail}"
+            text = f"Answered #{target.ref}"
         elif target.kind == WITHDRAW:
-            text = f"#{target.ref} を取り下げた"
+            text = f"Withdrew #{target.ref}"
         elif target.kind == DISMISS:
-            text = f"#{target.ref} を見送りにした"
+            text = f"Dismissed #{target.ref}"
         else:
-            text = "済みにした" if target.kind == SATISFY else "要らないにした"
-            text = f"「{target.question}」を{text}"
+            text = "done" if target.kind == SATISFY else "not needed"
+            text = f"Marked \"{target.question}\" {text}"
         self.history.append(text)
         self.set_message(text)
         self.target = None
@@ -369,9 +367,9 @@ class AnswerFlow:
         self.mode = EDIT
         self.enter_pending = False
         if status == 409:
-            self.set_message("読んでいる間にaskが書き換わっていたので送らなかった。新しい版を読み直すので、確かめてから送って", WARN)
+            self.set_message("Not sent: the ask was rewritten while you read it. Reloading the new version; check it, then send", WARN)
             return
-        self.set_message(f"送れなかった: {message}（下書きは残してある）", ERROR)
+        self.set_message(f"Could not send: {message} (the draft is kept)", ERROR)
 
 
 __all__ = [

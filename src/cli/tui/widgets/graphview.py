@@ -1,12 +1,23 @@
-"""統合の点と線のグラフを描く欄。並べ方は src.cli.core.graph にある。
+"""点と線のグラフを描く欄。並べ方は src.cli.core.graph（作業）と src.cli.core.goals（ゴール）にある。
 
-クリック: 点を選ぶ。入れ子の統合（✷）はその場で子を開く・閉じる。あなたの番の点（金色の ◐）は
-答える欄を開く。動いている点と線は空色で、ゆっくり明滅する（動きを減らす設定では明滅しない）。
+2つの見方:
+- 作業: 統合1つの子を、依存の順に点と線で
+- ゴール: つながったゴールのまとまりを、下位のゴール・横の依存の線で
+
+マウス: 点に載せると説明が出る。押すと選んで、横の欄でその点に何かできる（答える・題を変える・
+セッションへ送る・状態を変える・詳しく見る）。入れ子の統合（✷）は押すとその場で開く・閉じる。
+動いている点と線は空色で、ゆっくり明滅する（動きを減らす設定では明滅しない）。
+
+幅2の字（日本語）は升目では2桁を使うが、描くときは同じ様式の続きをまとめて1つの区切りにする
+（1字ずつ区切ると、書き出したSVG等で字の間が空いて見える）。
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from rich.segment import Segment
 from rich.style import Style
+from rich.text import Text
 from textual import events
 from textual.binding import Binding
 from textual.geometry import Size
@@ -14,11 +25,29 @@ from textual.message import Message
 from textual.scroll_view import ScrollView
 from textual.strip import Strip
 
-from src.cli.core import graph
+from src.cli.core import goals, graph
 from src.cli.core.model import RUN, Snapshot
 from src.cli.tui import palette
 
 PULSE_SECONDS = 0.6
+ACTIVITIES = "activities"
+GOALS = "goals"
+
+
+def merge_cells(cells: list[tuple[str, Style]]) -> list[Segment]:
+    """同じ様式の続く字を1つの区切りにまとめる。"""
+    segments: list[Segment] = []
+    buffer: list[str] = []
+    current: Style | None = None
+    for ch, st in cells:
+        if current is not None and st != current:
+            segments.append(Segment("".join(buffer), current))
+            buffer = []
+        current = st
+        buffer.append(ch)
+    if current is not None and buffer:
+        segments.append(Segment("".join(buffer), current))
+    return segments
 
 
 class GraphView(ScrollView, can_focus=True):
@@ -31,11 +60,11 @@ class GraphView(ScrollView, can_focus=True):
     """
 
     BINDINGS = [
-        Binding("left,h", "move(-1, 0)", "左", show=False),
-        Binding("right,l", "move(1, 0)", "右", show=False),
-        Binding("up,k", "move(0, -1)", "上", show=False),
-        Binding("down,j", "move(0, 1)", "下", show=False),
-        Binding("enter", "open", "開く", show=False),
+        Binding("left,h", "move(-1, 0)", "Left", show=False),
+        Binding("right,l", "move(1, 0)", "Right", show=False),
+        Binding("up,k", "move(0, -1)", "Up", show=False),
+        Binding("down,j", "move(0, 1)", "Down", show=False),
+        Binding("enter", "open", "Open", show=False),
     ]
 
     class Picked(Message):
@@ -54,11 +83,15 @@ class GraphView(ScrollView, can_focus=True):
     def __init__(self, *, id: str | None = None) -> None:
         super().__init__(id=id)
         self.snapshot: Snapshot | None = None
+        self.mode = ACTIVITIES
         self.orch_id: int | None = None
+        self.goal_ids: list[int] = []
         self.expanded: set[int] = set()
         self.picture = graph.Picture(rows=[])
         self.selected: int | None = None
+        self.hovered: int | None = None
         self.pulse = False
+        self.describe: Callable[[int], Text | None] | None = None
 
     def on_mount(self) -> None:
         if self.app.animation_level != "none":
@@ -71,16 +104,30 @@ class GraphView(ScrollView, can_focus=True):
         self.refresh()
 
     def show(self, snapshot: Snapshot, orch_id: int | None) -> None:
-        if orch_id != self.orch_id:
+        if orch_id != self.orch_id or self.mode != ACTIVITIES:
             self.expanded = set()
             self.selected = None
             self.scroll_to(0, 0, animate=False)
+        self.mode = ACTIVITIES
         self.snapshot = snapshot
         self.orch_id = orch_id
         self._layout()
 
+    def show_goals(self, snapshot: Snapshot, goal_ids: list[int]) -> None:
+        if goal_ids != self.goal_ids or self.mode != GOALS:
+            self.selected = None
+            self.scroll_to(0, 0, animate=False)
+        self.mode = GOALS
+        self.snapshot = snapshot
+        self.goal_ids = list(goal_ids)
+        self._layout()
+
     def _layout(self) -> None:
-        if self.snapshot is None or self.orch_id is None:
+        if self.snapshot is None:
+            self.picture = graph.Picture(rows=[])
+        elif self.mode == GOALS:
+            self.picture = goals.render(self.snapshot, self.goal_ids)
+        elif self.orch_id is None:
             self.picture = graph.Picture(rows=[])
         else:
             self.picture = graph.render(self.snapshot, self.orch_id, self.expanded)
@@ -151,40 +198,75 @@ class GraphView(ScrollView, can_focus=True):
         self.select(key)
         self.post_message(self.Picked(self, key, open))
 
-    def on_click(self, event: events.Click) -> None:
-        x = int(event.x + self.scroll_offset.x)
-        y = int(event.y + self.scroll_offset.y)
+    def node_at(self, x: int, y: int) -> int | None:
+        """升目の桁にある点（作業のid）。統合の根とゴールは数えない。"""
         activity_id = self.picture.hits.get((x, y))
-        if activity_id is None or activity_id == self.orch_id:
+        if activity_id is None or (self.mode == ACTIVITIES and activity_id == self.orch_id):
+            return None
+        return activity_id
+
+    def _node_under(self, event: events.MouseEvent) -> int | None:
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return None
+        return self.node_at(int(offset.x + self.scroll_offset.x), int(offset.y + self.scroll_offset.y))
+
+    def on_click(self, event: events.Click) -> None:
+        activity_id = self._node_under(event)
+        if activity_id is None:
             return
         event.stop()
         self.focus()
         act = (self.snapshot.activities.get(activity_id) if self.snapshot else None) or {}
-        if act.get("is_orch") and act.get("children"):
+        if self.mode == ACTIVITIES and act.get("is_orch") and act.get("children"):
             self.toggle(activity_id)
-        self._pick(activity_id, open=event.chain >= 2 or bool(act.get("asks")))
+        self._pick(activity_id, open=event.chain >= 2)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        activity_id = self._node_under(event)
+        if activity_id == self.hovered:
+            return
+        self.hovered = activity_id
+        self.tooltip = self.describe(activity_id) if activity_id is not None and self.describe is not None else None
+        self.refresh()
+
+    def on_leave(self, event: events.Leave) -> None:
+        if self.hovered is not None:
+            self.hovered = None
+            self.tooltip = None
+            self.refresh()
 
     # ---- 描画 ----
 
     def render_line(self, y: int) -> Strip:
+        return self._line(y).apply_style(self.rich_style)
+
+    def _line(self, y: int) -> Strip:
         scroll_x, scroll_y = self.scroll_offset
         n = int(y + scroll_y)
         width = self.size.width
         if not self.picture.rows:
-            if y == 0:
-                return Strip([Segment(" 左で統合を選ぶと、ここに点と線で出る", palette.style("dim"))]).crop(0, width)
+            if y == 1:
+                empty = " Pick an orchestration on the left to draw it here" if self.mode == ACTIVITIES else " Pick a goal group on the left"
+                return Strip([Segment(empty, palette.style("dim"))]).crop(0, width)
             return Strip.blank(width)
         if not (0 <= n < len(self.picture.rows)):
             return Strip.blank(width)
-        selected_cells = set()
-        if self.selected is not None:
-            selected_cells = {xy for xy, aid in self.picture.hits.items() if aid == self.selected and xy[1] == n}
-        segments: list[Segment] = []
+        marked: dict[tuple[int, int], Style] = {}
+        for xy, aid in self.picture.hits.items():
+            if xy[1] != n:
+                continue
+            if aid == self.selected:
+                marked[xy] = palette.SELECTED_BG + Style(underline=True)
+            elif aid == self.hovered:
+                marked[xy] = Style(underline=True)
+        cells: list[tuple[str, Style]] = []
         for x, (ch, name) in enumerate(self.picture.rows[n]):
             if ch == "":
                 continue
             st: Style = palette.style("run_dim" if name == RUN and self.pulse else name)
-            if (x, n) in selected_cells:
-                st = st + palette.SELECTED_BG + Style(underline=True)
-            segments.append(Segment(palette.glyph(ch), st))
-        return Strip(segments).crop(int(scroll_x), int(scroll_x) + width).extend_cell_length(width)
+            extra = marked.get((x, n))
+            if extra is not None:
+                st = st + extra
+            cells.append((palette.glyph(ch), st))
+        return Strip(merge_cells(cells)).crop(int(scroll_x), int(scroll_x) + width).extend_cell_length(width)

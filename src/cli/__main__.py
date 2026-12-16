@@ -1,6 +1,8 @@
 """TUIの起動口。
 
-``python -m src.cli [--tab now|graph|ask|list] [--url URL] [--list] [--here] [--ascii]``
+``python -m src.cli [--tab dashboard|graph|asks|list] [--url URL] [--list] [--here] [--ascii]``
+
+前の名前（now・ask）も受け付けて、dashboard・asks として開く。
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ import sys
 from pathlib import Path
 
 from src.cli.core.client import DEFAULT_URL, CalmClient, CalmError
-from src.cli.core.model import Snapshot, stop_label
+from src.cli.core.model import Snapshot
 from src.cli.core.server_keeper import REPO_ROOT, ServerKeeper, installed_plugin_root
 from src.cli.core.text import plain, summarize, truncate
 from src.cli.core.work import VIEW_LABELS, ListState
@@ -22,7 +24,16 @@ from src.cli.core.workview import row_line
 URL_ENV = "CALM_TUI_URL"
 # 前の作業ボード・askボードの環境変数も読む（どちらかを設定していた人がそのまま使えるように）
 FALLBACK_URL_ENVS = ("CALM_ASK_BOARD_URL", "CALM_WORK_BOARD_URL")
-TABS = ("now", "graph", "ask", "list")
+TABS = ("dashboard", "graph", "asks", "list")
+# 前のタブ名 → 今のタブ名（前の起動口や手の癖のまま使えるように）
+TAB_ALIASES = {"now": "dashboard", "ask": "asks"}
+
+
+def tab_name(value: str) -> str:
+    name = TAB_ALIASES.get(value, value)
+    if name not in TABS:
+        raise argparse.ArgumentTypeError(f"choose from {', '.join(TABS)}")
+    return name
 
 
 def default_url() -> str:
@@ -50,7 +61,7 @@ def installed_cli_root(repo_root: Path) -> Path | None:
 
 def build_parser(prog: str = "python -m src.cli") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description="CALMの作業・グラフ・askを1つの画面で見て答える")
-    parser.add_argument("--tab", choices=TABS, default="now", help="最初に開くタブ")
+    parser.add_argument("--tab", type=tab_name, default="dashboard", metavar="{" + ",".join(TABS) + "}", help="最初に開くタブ")
     parser.add_argument(
         "--url",
         default=default_url(),
@@ -73,33 +84,34 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
     if tab == "list":
         state = ListState()
         state.set_board(data)
-        print(f"{VIEW_LABELS[state.view]}: {len(state.rows)}件")
+        print(f"{VIEW_LABELS[state.view]}: {len(state.rows)}")
         for row in state.rows:
             print(plain(row_line(state.items[row.id], width, labels=state.kind_labels)).rstrip())
         return 0
-    if tab == "ask":
-        print(f"回答待ち: {snapshot.ask_counts.get('open', len(snapshot.asks))}件")
+    if tab == "asks":
+        print(f"Open asks: {snapshot.ask_counts.get('open', len(snapshot.asks))}")
         for ask in snapshot.asks:
-            unblocks = ask.get("unblocks") or 0
-            tail = f"  ⇢{unblocks}" if unblocks else ""
-            print(f"#{ask.get('id_raw')}  {truncate(summarize(str(ask.get('question') or '')), width - 20)}{tail}")
+            print(f"#{ask.get('id_raw')}  {truncate(summarize(str(ask.get('question') or '')), width - 20)}")
         return 0
     if tab == "graph":
         orchs = snapshot.orchs()
-        print(f"統合: {len(orchs)}件")
+        print(f"Orchestrations: {len(orchs)}")
         for orch in orchs:
             chain = "".join(c.text for c in snapshot.chain(orch["id"]))
             print(f"#{orch['id']}  {truncate(str(orch.get('title') or ''), 40)}  {chain}")
         return 0
-    queue = snapshot.home_queue()
-    print(f"あなたの番: {len(queue)}件")
-    for q in queue:
-        tail = f"  ⇢{q.unblocks}" if q.unblocks else ""
-        print(f"  {truncate(q.title, width - 20)}{tail}")
-    stuck = snapshot.stuck_elsewhere()
-    print(f"Claude・外部の番で止まってる: {len(stuck)}件")
-    for act in stuck:
-        print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {stop_label(act)}")
+    asks = snapshot.your_asks()
+    print(f"Asks: {len(asks)}")
+    for q in asks:
+        print(f"  {truncate(q.title, width - 20)}")
+    tasks = snapshot.your_tasks()
+    print(f"Your tasks: {len(tasks)}")
+    for q in tasks:
+        print(f"  {truncate(q.title, width - 20)}")
+    recent, more = snapshot.standalone_recent()
+    print(f"Standalone: {len(recent) + more}")
+    for act in recent:
+        print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {act.get('last_touch_at') or ''}")
     return 0
 
 
@@ -121,7 +133,7 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m src.cli") -> i
     logging.getLogger().addHandler(logging.NullHandler())
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if not args.list and not interactive:
-        print("端末で起動して（中身だけなら --list）", file=sys.stderr)
+        print("Run this in a terminal (or use --list for plain text)", file=sys.stderr)
         return 2
     # 端末ごと閉じられた（SIGHUP）ときも、後片付け（登録の解除）を通して終わる
     for name in ("SIGHUP", "SIGTERM"):
@@ -131,12 +143,12 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m src.cli") -> i
     keeper = ServerKeeper(args.url, name="tui")
     if keeper.enabled and not keeper.ensure():
         if keeper.can_start:
-            print(f"CALMサーバー（{args.url}）を起こせなかった。少し待ってから読み直して", file=sys.stderr)
+            print(f"Could not start the CALM server ({args.url}). Wait a moment, then reload", file=sys.stderr)
         else:
             # 本番DBを開くのは配備された版だけにするため、チェックアウトからは起こさない
             print(
-                f"CALMサーバー（{args.url}）が動いていない。プラグインのインストール先が見つからないので、"
-                "ここからは起こさない。Claude Codeを開くとサーバーも起きる",
+                f"The CALM server ({args.url}) is not running. The installed plugin was not found, "
+                "so it is not started from here. Opening Claude Code starts the server",
                 file=sys.stderr,
             )
     client = CalmClient(args.url, recover=keeper.ensure)

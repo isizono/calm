@@ -25,6 +25,7 @@ from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュー�
 )
 from src.cli.core.text import age_text as utc_age_text
 from src.cli.core.work import HOLDER_LABELS, STATUS_LABELS
+from src.cli.core.work import KIND_LABELS as _KIND_LABELS
 
 __all__ = [
     "ACCENT",
@@ -53,7 +54,7 @@ DONE = "done"
 FOCUS = "focus"
 
 HOLDER_STYLES = {"human": HUMAN, "external": EXTERNAL, "claude": CLAUDE, "none": QUIET}
-_ACTOR_LABELS = {"human": "人", "external": "外部", "claude": "Claude"}
+_ACTOR_LABELS = {"human": "You", "external": "External", "claude": "Claude"}
 _STATE_MARKS = {"open": "□", "satisfied": "■", "waived": "－"}
 _SPARK = "▁▂▃▄▅▆▇█"
 SPARK_DAYS = 7
@@ -107,8 +108,8 @@ def children_text(summary: dict | None, labels: dict[str, str]) -> str:
         for kind, count in sorted(summary["by_kind"].items(), key=lambda kv: -kv[1])
         if kind != "done"
     ]
-    head = f"子{summary['total']}（開{summary['open']}）"
-    return head + (": " + "・".join(parts) if parts else "")
+    head = f"{summary['total']} children ({summary['open']} open)"
+    return head + (": " + " · ".join(parts) if parts else "")
 
 
 def row_reason(item: dict, labels: dict[str, str]) -> str:
@@ -120,7 +121,7 @@ def row_reason(item: dict, labels: dict[str, str]) -> str:
         return stop["reason"]
     last = item.get("last_log")
     if last and last.get("title"):
-        return "最後: " + last["title"]
+        return "last: " + last["title"]
     return ""
 
 
@@ -129,7 +130,7 @@ def row_line(item: dict, width: int, *, labels: dict[str, str], selected: bool =
     stop = item.get("stop") or {}
     style = stop_style(item)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
-    badge = _pad(stop.get("label") or stop.get("kind") or "?", _BADGE_WIDTH)
+    badge = _pad(labels.get(stop.get("kind", ""), stop.get("label") or stop.get("kind") or "?"), _BADGE_WIDTH)
     ident = f"#{item['id']} "
     tail_spark = spark(item.get("log_days"))
     tail_age = f" {age_text(item.get('hours_since_touch')):>4}"
@@ -178,7 +179,7 @@ def _ref(items: dict[int, dict], activity_id: int) -> Line:
         (KIND_GLYPHS.get(stop.get("kind", ""), "?") + " ", stop_style(item)),
         (f"#{activity_id} ", DIM),
         (item.get("title") or "", NORMAL),
-        (f"  {stop.get('label') or ''}", stop_style(item)),
+        (f"  {_KIND_LABELS.get(stop.get('kind', ''), stop.get('label') or '')}", stop_style(item)),
     ]
 
 
@@ -188,6 +189,36 @@ def _ref_lines(out: list[Line], title: str, ids: list[int], items: dict[int, dic
     _section(out, title, width)
     for activity_id in ids:
         out.extend(wrap_segments(_ref(items, activity_id), width, ("  ", NORMAL), ("    ", NORMAL)))
+
+
+HARNESS_LABELS = {"claude_code": "Claude", "claude-code": "Claude", "codex": "Codex"}
+
+
+def harness_label(harness: str | None) -> str:
+    return HARNESS_LABELS.get(harness or "", (harness or "?").replace("_", " ").title())
+
+
+def session_name(session: dict) -> str:
+    """セッションの短い名前: 別名があれば別名、無ければ短いid。"""
+    return str(session.get("alias") or session.get("short_id") or "?")
+
+
+def session_line(session: dict, indent: str = "  ") -> Line:
+    """セッション1つの行: ● Claude  investigate-42  Mac mini  12m ago。"""
+    harness = harness_label(session.get("harness"))
+    style = LIVE if session.get("alive") else DIM
+    when = utc_age_text(session.get("last_heartbeat_at") or session.get("last_checkin_at"))
+    line: Line = [
+        (indent + ("●" if session.get("alive") else "○") + " ", style),
+        (f" {harness} ", "codex" if harness == "Codex" else "claude_badge"),
+        (" " + session_name(session), BOLD if session.get("alive") else DIM),
+        (f"  {session.get('host') or '?'}", DIM),
+    ]
+    if when:
+        line.append((f"  {when}", DIM))
+    if not session.get("alive"):
+        line.append(("  ended", DIM))
+    return line
 
 
 def progress_bar(done: int, total: int, width: int = 10) -> str:
@@ -219,9 +250,9 @@ def condition_lines(goal: dict, width: int, resolvable: list[int]) -> list[Line]
         text = c.get("statement") or ""
         if c.get("bound_type") == "activity" and c.get("bound_id"):
             status = STATUS_LABELS.get(c.get("bound_status") or "", c.get("bound_status") or "?")
-            text += f"  → #{c['bound_id']}（{status}）"
+            text += f"  → #{c['bound_id']} ({status})"
         elif c.get("bound_type") == "ask" and c.get("bound_id"):
-            text += f"  → ask #{c['bound_id']}（{c.get('bound_status') or '?'}）"
+            text += f"  → ask #{c['bound_id']} ({c.get('bound_status') or '?'})"
         is_open = not condition_done(c)
         style = HOLDER_STYLES.get(c.get("actor"), NORMAL) if is_open else DIM
         out.extend(
@@ -259,27 +290,33 @@ def detail_lines(
     out.extend(wrap_segments([(item.get("title") or "", HEADING)], width, (f"#{item['id']} ", DIM)))
     meta = (
         f"{STATUS_LABELS.get(item.get('status') or '', item.get('status'))} · "
-        f"最後に動いた {local_time(item.get('last_touch_at'))}（{age_text(item.get('hours_since_touch'))}前） · "
-        f"作成 {local_time(item.get('created_at'))}"
+        f"last touched {local_time(item.get('last_touch_at'))} ({age_text(item.get('hours_since_touch'))} ago) · "
+        f"created {local_time(item.get('created_at'))}"
     )
     out.extend(wrap_segments([(meta, DIM)], width))
     if item.get("tags"):
         out.extend(wrap_segments([(" ".join(item["tags"]), DIM)], width))
 
-    _section(out, "いま", width)
+    _section(out, "Now", width)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
-    out.append([(f"{glyph} {stop.get('label')}", style), (f"  持っている: {holder}", DIM)])
+    label = labels.get(stop.get("kind", ""), stop.get("label") or "")
+    out.append([(f"{glyph} {label}", style), (f"  held by: {holder}", DIM)])
     session = item.get("session")
     if session:
-        where = session.get("host") or "どこかの機械"
+        where = session.get("host") or "some machine"
         since = utc_age_text(session.get("started_at"))
-        out.append([(f"  {where}", LIVE), (f"・{since}から" if since else "", DIM)])
+        out.append([(f"  {where}", LIVE), (f" · since {since}" if since else "", DIM)])
+    sessions = item.get("sessions") or []
+    if sessions:
+        _section(out, "Sessions  m to message", width)
+        for sess in sessions:
+            out.append(session_line(sess))
     if stop.get("reason"):
         out.extend(wrap_segments(parse_inline(stop["reason"]), width, ("  ", NORMAL)))
     roots = stop.get("root_causes") or []
     if roots:
         more = (stop.get("root_cause_count") or len(roots)) - len(roots)
-        _ref_lines(out, "根っこ  o で飛ぶ" + (f"  ほか{more}件" if more > 0 else ""), roots, items, width)
+        _ref_lines(out, "Root causes  o to jump" + (f"  +{more} more" if more > 0 else ""), roots, items, width)
 
     goal = item.get("goal")
     if goal and goal.get("conditions"):
@@ -287,70 +324,70 @@ def detail_lines(
         done = sum(1 for c in conditions if condition_done(c))
         verdict = ""
         if goal.get("closed") and goal.get("verdict"):
-            verdict = "  判定: " + ("達成" if goal["verdict"] == "achieved" else "失敗")
+            verdict = "  verdict: " + ("achieved" if goal["verdict"] == "achieved" else "failed")
         elif goal.get("closed"):
-            verdict = "  閉じている"
+            verdict = "  closed"
         elif goal.get("verdict"):
             # 判定の後に開き直したgoal（verdictは前の判定のまま残る）
-            verdict = "  判定をやり直し中"
-        hint = "  y 済み / n 不要" if resolvable else ""
-        _section(out, f"進み具合 {progress_bar(done, len(conditions))} {done}/{len(conditions)}{verdict}{hint}", width)
+            verdict = "  being judged again"
+        hint = "  y done / n not needed" if resolvable else ""
+        _section(out, f"Progress {progress_bar(done, len(conditions))} {done}/{len(conditions)}{verdict}{hint}", width)
         if goal.get("statement"):
             out.extend(wrap_segments(parse_inline(goal["statement"]), width, ("  ", DIM)))
         out.extend(condition_lines(goal, width, resolvable))
 
     logs = (progress or {}).get("logs")
     last = logs[0] if logs else item.get("last_log")
-    _section(out, "最後にやったこと", width)
+    _section(out, "Last done", width)
     if last:
-        out.extend(wrap_segments([(last.get("title") or "（題なし）", BOLD)], width, (f"  {local_time(last.get('created_at'))}  ", DIM)))
+        out.extend(wrap_segments([(last.get("title") or "(untitled)", BOLD)], width, (f"  {local_time(last.get('created_at'))}  ", DIM)))
         if last.get("excerpt"):
             for line in render_markdown(last["excerpt"], width - 4)[:6]:
                 out.append([("    ", NORMAL), *[(t, DIM if st == NORMAL else st) for t, st in line]])
     else:
-        out.append([("  ログが無い", DIM)])
+        out.append([("  No logs", DIM)])
 
     if progress is not None:
         prs = progress.get("prs") or []
         branches = progress.get("branches") or []
         sessions = progress.get("sessions") or []
         if prs or branches or sessions:
-            hint = "  P でPRの状態を見る" if prs else ""
-            _section(out, f"ブランチ・PR・作業した場所{hint}", width)
+            hint = "  P to check PR states" if prs else ""
+            _section(out, f"Branches · PRs · where it ran{hint}", width)
             for pr in prs[:6]:
                 state = pr_states.get(pr["url"], "")
-                pr_style = {"マージ済み": DONE, "閉じた": DIM}.get(state.split(" ")[0] if state else "", ACCENT)
+                pr_style = {"merged": DONE, "closed": DIM}.get(state.split(" ")[0] if state else "", ACCENT)
                 out.extend(wrap_segments([(_pr_label(pr, pr_states), pr_style)], width, ("  PR  ", DIM)))
             for branch in branches[:6]:
                 out.extend(wrap_segments([(branch, NORMAL)], width, ("  ⎇   ", DIM)))
             for session in sessions[:3]:
                 where = ":".join(x for x in (session.get("host"), session.get("cwd")) if x) or "?"
                 when = local_time(session.get("last_heartbeat_at") or session.get("last_checkin_at"))
-                state = "終わった" if session.get("ended") else "生きている"
+                state = "ended" if session.get("ended") else "alive"
                 out.extend(wrap_segments([(f"{where}  {when} {state}", NORMAL)], width, ("  ▣   ", DIM)))
         if logs:
             count = progress.get("log_count") or len(logs)
-            _section(out, f"記録 新しい順 {len(logs)}/{count}", width)
+            _section(out, f"Logs, newest first {len(logs)}/{count}", width)
             for log in logs:
                 out.extend(
-                    wrap_segments([(log.get("title") or "（題なし）", NORMAL)], width, (f"  {local_time(log.get('created_at'))}  ", DIM))
+                    wrap_segments([(log.get("title") or "(untitled)", NORMAL)], width, (f"  {local_time(log.get('created_at'))}  ", DIM))
                 )
         decisions = progress.get("decisions") or []
         if decisions:
-            _section(out, "決めたこと", width)
+            _section(out, "Decisions", width)
             for d in decisions:
                 out.extend(wrap_segments([(d.get("title") or "", NORMAL)], width, (f"  {local_time(d.get('created_at'))}  ", DIM)))
         materials = progress.get("materials") or []
         if materials:
-            _section(out, "資材", width)
+            _section(out, "Materials", width)
             for m in materials:
                 out.extend(wrap_segments([(m.get("title") or "", NORMAL)], width, (f"  {local_time(m.get('updated_at'))}  ", DIM)))
     else:
-        out.append([("  記録を読んでいる…", DIM)])
+        out.append([("  Reading the records…", DIM)])
 
     asks = item.get("asks") or []
     if asks:
-        _section(out, "回答待ちのask  a で答える", width)
+        _section(out, "Open asks  a to answer", width)
         for ask in asks:
             out.extend(wrap_segments([(f"ask #{ask['id']}  {local_time(ask.get('first_seen_at'))}", DIM)], width, ("  ", NORMAL)))
             for line in render_markdown(ask.get("question") or "", width - 2)[:8]:
@@ -359,13 +396,13 @@ def detail_lines(
     summary = item.get("children_summary")
     if summary:
         _ref_lines(out, children_text(summary, labels), item.get("children") or [], items, width)
-    _ref_lines(out, "待っている依存先", item.get("depends_on") or [], items, width)
-    _ref_lines(out, "これを待っている作業", item.get("blocks") or [], items, width)
-    _ref_lines(out, "親  u で飛ぶ", item.get("parents") or [], items, width)
+    _ref_lines(out, "Depends on", item.get("depends_on") or [], items, width)
+    _ref_lines(out, "Waiting on this", item.get("blocks") or [], items, width)
+    _ref_lines(out, "Parents  u to jump", item.get("parents") or [], items, width)
 
     if item.get("description"):
-        _section(out, "説明", width)
+        _section(out, "Description", width)
         out.extend(render_markdown(item["description"], width))
         if item.get("description_truncated"):
-            out.append([("（長いので途中まで）", DIM)])
+            out.append([("(cut short)", DIM)])
     return out

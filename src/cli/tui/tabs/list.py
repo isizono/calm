@@ -1,7 +1,8 @@
-"""一覧: 作業を 止まってる・作業中・全部・寝かせ で絞り、右に詳しく出す。
+"""List: 作業を Stuck・Running・All・Resting で絞り、右に詳しく出す。
 
 キーは前の作業ボードと同じ（c s S p U y n f F H @ d o u z x、/ で語を絞る）。
 数字の 1〜4 はタブの切り替えに、PRの状態は P に移した。g でグラフに出す。
+R で題を付け直し、m でその作業のセッションへ一言送る（アプリ全体のキー）。
 """
 from __future__ import annotations
 
@@ -50,6 +51,7 @@ class ListTab(Horizontal):
     }
     ListTab #list-views {
         height: 1;
+        margin: 0 0 1 0;
     }
     ListTab #list-filter {
         height: 1;
@@ -72,16 +74,18 @@ class ListTab(Horizontal):
         self.state = ListState()
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="list-left"):
+        with Vertical(id="list-left", classes="panel"):
             yield RowList(id="list-views")
             yield Static(id="list-filter")
             yield Input(id="list-input", compact=True)
-            yield RowList(id="list-rows", empty="ここに出る作業は無い")
-        with VerticalScroll(id="list-detail"):
+            yield RowList(id="list-rows", empty="No work here")
+        with VerticalScroll(id="list-detail", classes="panel"):
             yield Static(id="list-detail-body")
 
     def on_mount(self) -> None:
         self.query_one("#list-views", RowList).can_focus = False
+        self.query_one("#list-left").border_title = "Work"
+        self.query_one("#list-detail").border_title = "Detail"
 
     @property
     def calm(self) -> CalmApp:
@@ -99,7 +103,7 @@ class ListTab(Horizontal):
 
     def render_all(self) -> None:
         state = self.state
-        width = max(self.query_one("#list-left").size.width - 2, 40)
+        width = max(self.query_one("#list-left").size.width - 4, 40)
         segments: list[tuple[str, str]] = []
         hits: list[tuple[int, int, object]] = []
         x = 0
@@ -107,10 +111,10 @@ class ListTab(Horizontal):
             label = f" {VIEW_LABELS[view]} {state.view_count(view)} "
             w = text_width(label)
             hits.append((x, x + w, view))
-            segments.append((label, "focus" if view == state.view else "dim"))
-            segments.append(("│", "dim"))
+            segments.append((label, "focus" if view == state.view else "pill_dim"))
+            segments.append((" ", ""))
             x += w + 1
-        segments[-1] = ("  ← → で切り替え", "dim")
+        segments.append((" ← →", "faint"))
         self.query_one("#list-views", RowList).set_rows([Row(segments, hits=hits)])
         rows = []
         for r in state.rows:
@@ -129,14 +133,14 @@ class ListTab(Horizontal):
         state = self.state
         line: list[tuple[str, str]] = []
         if state.mode == PICK:
-            line.append(("どの条件か、数字で選ぶ（Esc でやめる）", "warn"))
+            line.append(("Pick the condition by number (Esc to stop)", "warn"))
         elif state.message is not None:
             text, level = state.message
             line.append((text, level))
         elif state.filters_active():
-            line.append(("絞り込み: " + state.filter_text() + "  Esc で外す", "accent"))
+            line.append(("Filter: " + state.filter_text() + "  Esc to clear", "accent"))
         else:
-            line.append(("/ で語を絞る  f 止まり方  H 担い手  d ドメイン  g グラフ  Enter 答える・グラフ", "dim"))
+            line.append(("/ words  f kind  H holder  d domain  g graph  Enter answer/graph", "faint"))
         self.query_one("#list-filter", Static).update(palette.text(line))
 
     def _render_detail(self) -> None:
@@ -144,9 +148,9 @@ class ListTab(Horizontal):
         body = self.query_one("#list-detail-body", Static)
         item = state.current
         if item is None:
-            body.update(palette.text([("作業を選ぶと、ここに詳しく出る", "dim")]))
+            body.update(palette.text([("Select a work to see it here", "dim")]))
             return
-        width = max(self.query_one("#list-detail").size.width - 3, 30)
+        width = max(self.query_one("#list-detail").size.width - 4, 30)
         resolvable = [c["id"] for c in state.resolvable_conditions(item)]
         lines = workview.detail_lines(
             item, state.items, width, state.kind_labels, resolvable, state.progress.get(item["id"]), state.pr_states
@@ -221,7 +225,7 @@ class ListTab(Horizontal):
         box = self.query_one("#list-input", Input)
         state = self.state
         target = state.input_target_label()
-        box.placeholder = INPUT_PROMPTS.get(state.input_kind, "") + (f"  {target}" if target else "") + "  Enter で決める・Esc でやめる"
+        box.placeholder = INPUT_PROMPTS.get(state.input_kind, "") + (f"  {target}" if target else "") + "  Enter to confirm · Esc to stop"
         box.value = state.input_text
         box.add_class("shown")
         box.focus()

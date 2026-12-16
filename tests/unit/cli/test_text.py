@@ -96,10 +96,10 @@ def test_summarize_takes_the_next_line_when_the_decision_label_is_alone():
 @pytest.mark.parametrize(
     "seen, expected",
     [
-        ("2026-12-07 11:59:30", "たった今"),
-        ("2026-12-07 11:15:00", "45分前"),
-        ("2026-12-07 02:00:00", "10時間前"),
-        ("2026-12-04 12:00:00", "3日前"),
+        ("2026-12-07 11:59:30", "just now"),
+        ("2026-12-07 11:15:00", "45m ago"),
+        ("2026-12-07 02:00:00", "10h ago"),
+        ("2026-12-04 12:00:00", "3d ago"),
         (None, ""),
         ("broken", ""),
     ],
@@ -121,7 +121,7 @@ def test_list_row_shows_age_work_and_what_to_decide():
         "blocks": [{"title": "[作業] 請求書の送付", "status": "in_progress"}],
     }
     row = render.list_row(ask, 80, now=datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC))
-    assert row == "  #12   3日前   【請求書の送付】今月分を送ってよいか"
+    assert row == "  #12   3d ago  【請求書の送付】今月分を送ってよいか"
     assert render.text_width(render.list_row(ask, 30)) <= 30
 
 
@@ -176,7 +176,7 @@ def test_work_label_keeps_the_count_of_other_live_work():
         ]
     }
     label = render.work_label(ask, 24)
-    assert label.endswith(" ほか1件")
+    assert label.endswith(" +1 more")
     assert render.text_width(label) <= 24
 
 

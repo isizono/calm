@@ -182,11 +182,15 @@ class RowList(ScrollView, can_focus=True):
     # ---- マウス ----
 
     def on_click(self, event: events.Click) -> None:
-        n = int(event.y + self.scroll_offset.y)
+        # 枠（border）の付いた欄でも、中身の左上から数える
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return
+        n = int(offset.y + self.scroll_offset.y)
         if not (0 <= n < len(self.rows)):
             return
         row = self.rows[n]
-        x = int(event.x + self.scroll_offset.x) - 1  # 先頭の1桁は選んだ印
+        x = int(offset.x + self.scroll_offset.x) - 1  # 先頭の1桁は選んだ印
         for start, end, target in row.hits:
             if start <= x < end:
                 event.stop()
@@ -202,6 +206,9 @@ class RowList(ScrollView, can_focus=True):
     # ---- 描画 ----
 
     def render_line(self, y: int) -> Strip:
+        return self._line(y).apply_style(self.rich_style)
+
+    def _line(self, y: int) -> Strip:
         scroll_x, scroll_y = self.scroll_offset
         n = int(y + scroll_y)
         width = self.size.width

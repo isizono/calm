@@ -44,9 +44,11 @@ def test_render_draws_box_lines_arrows_and_short_stop_labels():
     picture = graph.render(_snap(), 1)
     text = picture.text()
     assert "◐ 検証基準を決める" in text
-    assert "あなたの答え待ち" in text
-    assert "Mac mini 12分" in text
-    assert "━" in text and "▶" in text and "◎" in text
+    assert " your answer " in text  # あなたの番は塗った札
+    assert "Mac mini 12m" in text
+    assert "─" in text and graph.ARROW in text and "◎" in text
+    assert "━" not in text  # 線は細い罫線
+    assert any(ch in text for ch in "╭╮╰╯")  # 曲がり角は丸い
     # どの点もクリックでその作業に当たる
     x, y = picture.where(3)
     assert picture.hits[(x, y)] == 3
@@ -58,8 +60,8 @@ def test_simple_chain_is_one_straight_row():
     w.act(2, "一", "done", parent=1)
     w.act(3, "二", "live", parent=1, after=(2,))
     first = graph.render(_snap(w), 1).text().splitlines()[0]
-    assert first.startswith("✶ ────▶✓ 一 ━")
-    assert first.rstrip().endswith("▶◎")
+    assert first.startswith("✶ ────▸✓ 一 ────▸● 二")
+    assert first.rstrip().endswith("▸◎")
 
 
 def test_an_orch_without_children_still_draws_root_to_goal():
@@ -67,3 +69,52 @@ def test_an_orch_without_children_still_draws_root_to_goal():
     w.act(1, "空の統合", "idle", orch=True)
     assert graph.render(_snap(w), 1).text().splitlines()[0].startswith("✶")
     assert graph.render(_snap(w), 99).rows == []
+
+
+def test_wide_characters_use_two_cells_with_an_empty_right_half():
+    picture = graph.render(_snap(), 1)
+    x, y = picture.where(3)
+    row = picture.rows[y]
+    label_start = x + 2  # 記号と空白の後ろ
+    assert row[label_start] == ("検", graph.LABEL)
+    assert row[label_start + 1] == ("", graph.LABEL)  # 幅2の字の右半分は空文字（空白を足さない）
+    assert row[label_start + 2] == ("証", graph.LABEL)
+
+
+def test_edges_take_the_colour_of_their_source_state():
+    picture = graph.render(_snap(), 1)
+    styles = {(e.src, e.dst): graph.edge_style(picture.nodes[e.src], picture.nodes[e.dst]) for e in picture.edges}
+    assert styles[(2, 3)] == "done"  # 済んだ作業から出る線は沈める
+    assert styles[(3, 6)] == "you"  # あなたの番から出る線は金色
+    assert styles[(2, 4)] == "run"  # 動いている作業へ入る線は空色
+
+
+def test_nested_orch_nodes_carry_a_done_over_total_badge():
+    picture = graph.render(_snap(), 1)
+    assert picture.nodes[7].badge == "0/3"
+    assert "zoneとのやりとり 0/3" in picture.text()
+
+
+def test_goal_groups_connect_sub_goals_and_draw_with_badges():
+    from src.cli.core import goals
+
+    snap = _snap()
+    groups = goals.groups(snap)
+    first = groups[0]
+    assert first.title == "CALMの設計思想を根から見直す"
+    assert set(first.goal_ids) == {1, 7, 20, 30, 31}
+    edges = {(int(e.src), int(e.dst)) for e in goals.edges_of(snap, goals.goals_of(snap))}
+    assert {(7, 1), (30, 1), (20, 30), (31, 30)} <= edges
+    picture = goals.render(snap, first.goal_ids)
+    text = picture.text()
+    assert "◎ zoneとのやりとり □□□□ 0/3" in text
+    assert "1 yours" in text
+    # 点の鍵とクリックの当たりは、ゴールを持つ作業のid
+    x, y = picture.where(30)
+    assert picture.hits[(x, y)] == 30
+
+
+def test_tooltip_drops_markdown_marks_from_the_context():
+    from src.cli.core.tooltip import plain_markdown
+
+    assert plain_markdown("## 見出し\n- **全経路**: 漏れが無い\n1. `a`") == "見出し\n• 全経路: 漏れが無い\n• a"

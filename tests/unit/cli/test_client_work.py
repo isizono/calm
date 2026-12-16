@@ -112,10 +112,10 @@ def _fake_gh(monkeypatch, returncode=0, stdout="", stderr=""):
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        ({"state": "OPEN", "isDraft": True, "title": "ボード"}, "下書き ボード"),
-        ({"state": "OPEN", "isDraft": False, "title": "ボード"}, "開いている ボード"),
-        ({"state": "MERGED", "title": "ボード"}, "マージ済み ボード"),
-        ({"state": "CLOSED", "title": ""}, "閉じた"),
+        ({"state": "OPEN", "isDraft": True, "title": "ボード"}, "draft ボード"),
+        ({"state": "OPEN", "isDraft": False, "title": "ボード"}, "open ボード"),
+        ({"state": "MERGED", "title": "ボード"}, "merged ボード"),
+        ({"state": "CLOSED", "title": ""}, "closed"),
     ],
 )
 def test_pr_state_reads_gh_and_names_the_state(monkeypatch, payload, expected):
@@ -126,6 +126,6 @@ def test_pr_state_reads_gh_and_names_the_state(monkeypatch, payload, expected):
 
 def test_pr_state_reports_gh_failures_instead_of_raising(monkeypatch):
     _fake_gh(monkeypatch, returncode=1, stderr="HTTP 404: Not Found\nmore")
-    assert wc.pr_state("u") == "調べられなかった（gh: HTTP 404: Not Found）"
+    assert wc.pr_state("u") == "could not check (gh: HTTP 404: Not Found)"
     monkeypatch.setattr(shutil, "which", lambda name: None)
-    assert wc.pr_state("u") == "gh が無いので調べられない"
+    assert wc.pr_state("u") == "cannot check: gh is not installed"

@@ -55,10 +55,10 @@ def test_url_comes_from_the_new_variable_then_the_old_ones(monkeypatch):
 @pytest.mark.parametrize(
     "tab, first_line, expected",
     [
-        ("now", "あなたの番: 4件", "ルーターで固定IPを振る  ⇢2"),
-        ("ask", "回答待ち: 3件", "#101  E2Eの約束を確かめるテスト、どちらの基準で進める？  ⇢5"),
-        ("graph", "統合: 3件", "✓◐●●↳✷↳↳↳─◎"),
-        ("list", "止まってる:", "自動レビューの鍵"),
+        ("dashboard", "Asks: 3", "Your tasks: 1"),
+        ("asks", "Open asks: 3", "#101  E2Eの約束を確かめるテスト、どちらの基準で進める？\n"),
+        ("graph", "Orchestrations: 3", "✓◐●●↳✷↳↳↳─◎"),
+        ("list", "Stuck:", "自動レビューの鍵"),
     ],
 )
 def test_list_prints_each_tab_as_plain_text(capsys, tab, first_line, expected):
@@ -67,13 +67,25 @@ def test_list_prints_each_tab_as_plain_text(capsys, tab, first_line, expected):
     assert out.splitlines()[0].startswith(first_line)
     assert expected in out
     assert "\x1b" not in out  # 色の制御文字を出さない
+    assert "⇢" not in out  # 答えると動く数は出さない
+
+
+def test_dashboard_list_shows_standalone_recent_work(capsys):
+    assert cli.print_list(FakeClient(), "dashboard") == 0
+    out = capsys.readouterr().out
+    assert "Standalone: 3" in out and "検索のrecency boostを試す" in out
+
+
+@pytest.mark.parametrize("given, opened", [("now", "dashboard"), ("ask", "asks"), ("graph", "graph"), ("list", "list")])
+def test_old_tab_names_still_open_the_matching_tab(given, opened):
+    assert cli.build_parser().parse_args(["--tab", given]).tab == opened
 
 
 def test_main_refuses_to_open_the_screen_without_a_terminal(monkeypatch, capsys):
     monkeypatch.setattr(cli, "installed_cli_root", lambda root: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     assert cli.main(["--here", "--url", "http://example.invalid:1"]) == 2
-    assert "端末で起動して" in capsys.readouterr().err
+    assert "Run this in a terminal" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

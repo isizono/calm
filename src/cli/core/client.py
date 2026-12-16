@@ -26,9 +26,9 @@ VIEW_TRIAGE = "triage"
 VIEW_RECENT = "recent"
 VIEWS = (VIEW_OPEN, VIEW_TRIAGE, VIEW_RECENT)
 VIEW_LABELS = {
-    VIEW_OPEN: "待ち",
-    VIEW_TRIAGE: "振り分け待ち",
-    VIEW_RECENT: "最近",
+    VIEW_OPEN: "Open",
+    VIEW_TRIAGE: "Triage",
+    VIEW_RECENT: "Recent",
 }
 
 
@@ -75,7 +75,7 @@ class CalmClient:
             return False
 
     def _unreachable_error(self, reason: object) -> CalmError:
-        return CalmError(f"CALMサーバー（{self.base_url}）に届かない。サーバーが動いているか確かめて: {reason}")
+        return CalmError(f"Cannot reach the CALM server ({self.base_url}). Check that it is running: {reason}")
 
     def _request_once(self, method: str, path: str, body: dict | None) -> dict:
         data = None
@@ -95,24 +95,24 @@ class CalmClient:
             # 届いたかどうか分からない書き込み（タイムアウト）は再送しない
             if method != "GET" and not _is_refused(e):
                 raise CalmError(
-                    f"CALMサーバー（{self.base_url}）から返事が来なかった。"
-                    f"送れたかは分からないので、一覧を読み直して確かめて: {e}"
+                    f"No reply from the CALM server ({self.base_url}). "
+                    f"It may or may not have been sent; reload and check: {e}"
                 ) from e
             raise _Unreachable(e) from e
         except http.client.HTTPException as e:
             # 応答の途中で切れた（サーバーの再起動等）。書き込みはサーバーに届いて処理されたかもしれない
             raise CalmError(
-                f"CALMサーバー（{self.base_url}）の応答が途中で切れた。{self._maybe_sent(method)}"
+                f"The reply from the CALM server ({self.base_url}) was cut off. {self._maybe_sent(method)}"
                 f"{type(e).__name__}"
             ) from e
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise CalmError(f"サーバーの応答がJSONでない。{self._maybe_sent(method)}{e}") from e
+            raise CalmError(f"The server reply is not JSON. {self._maybe_sent(method)}{e}") from e
 
     @staticmethod
     def _maybe_sent(method: str) -> str:
         if method == "GET":
-            return "読み直して: "
-        return "送れたかは分からないので、一覧を読み直して確かめて: "
+            return "Reload: "
+        return "It may or may not have been sent; reload and check: "
 
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
@@ -148,7 +148,7 @@ class CalmClient:
         query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
         result = self._request("GET", "/api/board?" + query)
         if not isinstance(result.get("activities"), list) or not isinstance(result.get("asks"), list):
-            raise CalmError("サーバーの応答に activities か asks が無い（プラグインを更新すると読める）")
+            raise CalmError("The server reply has no activities or asks (update the plugin to read it)")
         return result
 
     def answer(
@@ -189,6 +189,17 @@ class CalmClient:
             body["seen_touch_at"] = seen_touch_at
         return self._request("POST", f"/api/activities/{int(activity_id)}/stop-reason", body)
 
+    def rename(self, activity_id: int, title: str) -> dict:
+        """作業の題を付け直す（サーバーがupdate_activityと同じ検証をする）。"""
+        return self._request("POST", f"/api/activities/{int(activity_id)}/title", {"title": title})
+
+    def send_message(self, activity_id: int, text: str, session_id: str | None = None, alias: str | None = None) -> dict:
+        """作業のセッションへ一言送る。サーバーはaskとして積んで人の回答にし、待っているセッションが拾う。"""
+        body: dict = {"text": text, "session_id": session_id}
+        if alias:
+            body["alias"] = alias
+        return self._request("POST", f"/api/activities/{int(activity_id)}/message", body)
+
     def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
         return self._request(
             "POST", f"/api/goal-conditions/{int(condition_id)}/resolve", {"state": state, "note": note}
@@ -199,14 +210,14 @@ class CalmClient:
         query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
         result = self._request("GET", "/api/activities/board?" + query)
         if not isinstance(result.get("activities"), list):
-            raise CalmError("サーバーの応答に activities が無い")
+            raise CalmError("The server reply has no activities")
         return result
 
     def progress(self, activity_id: int) -> dict:
         """{"logs": [...], "decisions": [...], "materials": [...], "sessions": [...], "prs": [...], "branches": [...]}"""
         result = self._request("GET", f"/api/activities/{int(activity_id)}/progress")
         if not isinstance(result.get("logs"), list):
-            raise CalmError("サーバーの応答に logs が無い")
+            raise CalmError("The server reply has no logs")
         return result
 
 
@@ -228,7 +239,7 @@ def _check_triage_supported(result: dict) -> None:
     """triage_pending_onlyを知らない古いサーバーは黙ってopenの一覧を返すので、中身で見分ける。"""
     for ask in result.get("asks", []):
         if ask.get("status") != "answered" or ask.get("triage") is not None:
-            raise CalmError("サーバーが振り分け待ちの絞り込みにまだ対応していない（プラグインを更新すると使える）")
+            raise CalmError("The server does not support the triage filter yet (update the plugin to use it)")
 
 
 def _describe_http_error(error: urllib.error.HTTPError) -> str:
@@ -249,13 +260,13 @@ def _describe_http_error(error: urllib.error.HTTPError) -> str:
         message = raw.decode("utf-8", errors="replace").strip()
     if error.code == 404 and not from_api:
         # 取り下げ・見送りのルートが無い古いサーバー
-        return "サーバーがこの操作にまだ対応していない（プラグインを更新すると使える）"
+        return "The server does not support this action yet (update the plugin to use it)"
     if error.code == 400 and message == "Invalid host header":
-        return "サーバーがHostを断った。接続先はlocalhostか127.0.0.1にして"
-    return f"サーバーが断った（{error.code}）: {message or error.reason}"
+        return "The server refused the Host header. Connect to localhost or 127.0.0.1"
+    return f"The server refused ({error.code}): {message or error.reason}"
 
 
-_PR_STATE_LABELS = {"MERGED": "マージ済み", "CLOSED": "閉じた"}
+_PR_STATE_LABELS = {"MERGED": "merged", "CLOSED": "closed"}
 
 
 def pr_state(url: str, timeout: float = 10.0) -> str:
@@ -268,7 +279,7 @@ def pr_state(url: str, timeout: float = 10.0) -> str:
     import subprocess
 
     if shutil.which("gh") is None:
-        return "gh が無いので調べられない"
+        return "cannot check: gh is not installed"
     try:
         done = subprocess.run(
             ["gh", "pr", "view", url, "--json", "state,isDraft,title"],
@@ -278,16 +289,16 @@ def pr_state(url: str, timeout: float = 10.0) -> str:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return "調べられなかった（gh が応えない）"
+        return "could not check (gh did not answer)"
     if done.returncode != 0:
-        return "調べられなかった（gh: " + (done.stderr.strip().splitlines() or ["?"])[0][:60] + "）"
+        return "could not check (gh: " + (done.stderr.strip().splitlines() or ["?"])[0][:60] + ")"
     try:
         data = json.loads(done.stdout)
     except ValueError:
-        return "調べられなかった"
+        return "could not check"
     state = data.get("state")
     if state == "OPEN":
-        label = "下書き" if data.get("isDraft") else "開いている"
+        label = "draft" if data.get("isDraft") else "open"
     else:
         label = _PR_STATE_LABELS.get(state, str(state))
     title = data.get("title") or ""

@@ -1,58 +1,103 @@
-"""グラフ: 左に統合の並び、右に選んだ統合の点と線。あなたの番の点を押すと、答える欄が横に出る。"""
+"""Graph: 左に統合（またはゴールのまとまり）の並び、真ん中に点と線、右に選んだ点の欄。
+
+v（か上の Activities | Goals）で、作業のグラフとゴールどうしのつながりを切り替える。
+点に載せると説明が出る。点を押すと右の欄が開き、その点に対して:
+答える（askか人の作業で止まっている点）・題を変える・セッションへ送る・状態を変える・詳しく見る。
+"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
-from src.cli.core import glyphs
+from src.cli.core import glyphs, goals, tooltip
 from src.cli.core.model import Snapshot, node_glyph, node_style, stop_label
-from src.cli.core.text import truncate
+from src.cli.core.text import text_width, truncate
 from src.cli.tui import palette
 from src.cli.tui.widgets.answer import AnswerPane
-from src.cli.tui.widgets.graphview import GraphView
+from src.cli.tui.widgets.graphview import ACTIVITIES, GOALS, GraphView
+from src.cli.tui.widgets.overview import Overview
 from src.cli.tui.widgets.rows import Row, RowList
 
 if TYPE_CHECKING:
     from src.cli.tui.app import CalmApp
 
+MODE_LABELS = {ACTIVITIES: "Activities", GOALS: "Goals"}
+NODE_ACTIONS = (
+    ("answer", "Answer"),
+    ("rename", "Rename"),
+    ("message", "Message"),
+    ("status", "Status"),
+    ("open", "Detail"),
+)
+
 
 class GraphTab(Horizontal):
     DEFAULT_CSS = """
-    GraphTab #graph-orchs {
-        width: 30;
+    GraphTab #graph-side {
+        width: 32;
+    }
+    GraphTab #graph-mode {
+        height: 1;
+        margin: 0 0 1 0;
     }
     GraphTab #graph-main {
         width: 1fr;
-    }
-    GraphTab #graph-title {
-        height: 1;
     }
     GraphTab #graph-info {
         height: 2;
         color: $text-muted;
     }
+    GraphTab #graph-drawer {
+        width: 46%;
+    }
+    GraphTab #node-actions {
+        height: 1;
+        margin: 0 0 1 0;
+    }
+    GraphTab #node-actions Button {
+        margin: 0 1 0 0;
+    }
     GraphTab #graph-answer {
-        width: 48%;
-        border-left: solid $panel-lighten-2;
+        padding: 0;
     }
     """
 
-    BINDINGS = [Binding("escape", "close_drawer", "答える欄を閉じる", show=False)]
+    BINDINGS = [
+        Binding("escape", "close_drawer", "Close", show=False),
+        Binding("v", "toggle_mode", "Activities/Goals", show=False),
+    ]
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.mode = ACTIVITIES
+        self.group_index = 0
+        self.picked: int | None = None
+        self.answering = False
 
     def compose(self) -> ComposeResult:
-        yield RowList(id="graph-orchs", empty="開いた統合は無い")
-        with Vertical(id="graph-main"):
-            yield Static(id="graph-title")
+        with Vertical(id="graph-side", classes="panel"):
+            yield RowList(id="graph-mode")
+            yield RowList(id="graph-list", empty="Nothing to draw")
+        with Vertical(id="graph-main", classes="panel"):
             yield GraphView(id="graph-view")
             yield Static(id="graph-info")
-        yield AnswerPane(id="graph-answer", empty="点を押すと、ここで答えられる")
+        with Vertical(id="graph-drawer", classes="panel"):
+            with Horizontal(id="node-actions"):
+                for name, label in NODE_ACTIONS:
+                    yield Button(label, name=name, compact=True, variant="primary" if name == "answer" else "default")
+            yield Overview(id="graph-overview")
+            yield AnswerPane(id="graph-answer", empty="Pick a node that waits on you to answer here")
 
     def on_mount(self) -> None:
-        self.pane.display = False
+        self.query_one("#graph-drawer").display = False
+        self.query_one("#graph-mode", RowList).can_focus = False
+        self.view.describe = self.describe
+        self._render_mode()
 
     @property
     def calm(self) -> CalmApp:
@@ -63,49 +108,127 @@ class GraphTab(Horizontal):
         return self.query_one("#graph-answer", AnswerPane)
 
     @property
+    def overview(self) -> Overview:
+        return self.query_one("#graph-overview", Overview)
+
+    @property
     def view(self) -> GraphView:
         return self.query_one("#graph-view", GraphView)
 
     @property
     def orch_list(self) -> RowList:
-        return self.query_one("#graph-orchs", RowList)
+        return self.query_one("#graph-list", RowList)
+
+    @property
+    def drawer_open(self) -> bool:
+        return bool(self.query_one("#graph-drawer").display)
+
+    # ---- 見方の切り替え ----
+
+    def _render_mode(self) -> None:
+        segments: list[tuple[str, str]] = []
+        hits: list[tuple[int, int, object]] = []
+        x = 0
+        for mode in (ACTIVITIES, GOALS):
+            label = f" {MODE_LABELS[mode]} "
+            w = text_width(label)
+            hits.append((x, x + w, mode))
+            segments.append((label, "focus" if mode == self.mode else "pill_dim"))
+            segments.append((" ", ""))
+            x += w + 1
+        segments.append((" v", "faint"))
+        self.query_one("#graph-mode", RowList).set_rows([Row(segments, hits=hits)])
+        self.query_one("#graph-side").border_title = "Orchestrations" if self.mode == ACTIVITIES else "Goal groups"
+
+    def set_mode(self, mode: str) -> None:
+        if mode == self.mode:
+            return
+        self.mode = mode
+        self.close_drawer()
+        self._render_mode()
+        self.update_from(self.calm.snapshot)
+
+    def action_toggle_mode(self) -> None:
+        self.set_mode(GOALS if self.mode == ACTIVITIES else ACTIVITIES)
+
+    # ---- 中身 ----
 
     def update_from(self, snapshot: Snapshot) -> None:
+        if self.mode == GOALS:
+            self._update_goals(snapshot)
+        else:
+            self._update_orchs(snapshot)
+        self.pane.refresh_from(snapshot)
+        if self.picked is not None and self.drawer_open and not self.answering:
+            self._fill_drawer(snapshot, self.picked)
+
+    def _update_orchs(self, snapshot: Snapshot) -> None:
         orchs = snapshot.orchs(top_only=False)
         rows = []
+        queue = snapshot.home_queue()
         for o in orchs:
             nested = any(snapshot.activities.get(p, {}).get("is_orch") for p in o.get("parents") or [])
             mark = glyphs.NESTED if nested else glyphs.ORCH
-            yours = sum(1 for q in snapshot.home_queue() if any(n.get("id") == o["id"] for n in q.path))
-            tail = f" {glyphs.KIND_GLYPHS['ask']}{yours}" if yours else ""
-            rows.append(Row([(("  " if nested else "") + mark + " ", "orch"), (truncate(str(o.get("title") or ""), 22), "normal"), (tail, "you")], key=o["id"]))
+            yours = sum(1 for q in queue if any(n.get("id") == o["id"] for n in q.path))
+            tail: tuple[str, str] = (f" {yours} ", "pill_you") if yours else ("", "")
+            title = truncate(str(o.get("title") or ""), 22 if not nested else 20)
+            rows.append(Row([(("  " if nested else "") + mark + " ", "orch"), (title + " ", "normal"), tail], key=o["id"]))
         self.orch_list.set_rows(rows)
-        current = self.view.orch_id
+        current = self.view.orch_id if self.view.mode == ACTIVITIES else None
         if current not in snapshot.activities and orchs:
             current = orchs[0]["id"]
         self._show(snapshot, current)
-        self.pane.refresh_from(snapshot)
+
+    def _update_goals(self, snapshot: Snapshot) -> None:
+        groups = goals.groups(snapshot)
+        self._groups = groups
+        rows = []
+        for n, g in enumerate(groups):
+            tail: tuple[str, str] = (f" {g.yours} ", "pill_you") if g.yours else ("", "")
+            rows.append(Row([(glyphs.GOAL + " ", "goal"), (truncate(g.title, 20) + " ", "normal"), (f"{len(g.goal_ids)} ", "dim"), tail], key=n))
+        self.orch_list.set_rows(rows)
+        if not groups:
+            self.view.show_goals(snapshot, [])
+            self.query_one("#graph-main").border_title = "Goals"
+            self._info(snapshot)
+            return
+        self.group_index = min(self.group_index, len(groups) - 1)
+        self._show_group(snapshot, self.group_index)
+
+    def _show_group(self, snapshot: Snapshot, index: int) -> None:
+        groups = getattr(self, "_groups", [])
+        if not (0 <= index < len(groups)):
+            return
+        self.group_index = index
+        group = groups[index]
+        self.view.show_goals(snapshot, group.goal_ids)
+        self.orch_list.select_key(index, notify=False)
+        self.query_one("#graph-main").border_title = f"{glyphs.GOAL} {truncate(group.title, 40)} · {len(group.goal_ids)} goals"
+        self.query_one("#graph-main").border_subtitle = "── sub-goal   ┄ goal   badges: conditions met"
+        self._info(snapshot)
 
     def _show(self, snapshot: Snapshot, orch_id: int | None) -> None:
         self.view.show(snapshot, orch_id)
         if orch_id is not None:
             self.orch_list.select_key(orch_id, notify=False)
         orch = snapshot.activities.get(orch_id) if orch_id is not None else None
-        title = self.query_one("#graph-title", Static)
-        if orch is None:
-            title.update("")
-        else:
-            title.update(palette.text([(glyphs.ORCH + " ", "orch"), (str(orch.get("title") or ""), "bold"), ("  ✷ を押すと開く・閉じる", "dim")]))
+        main = self.query_one("#graph-main")
+        main.border_title = f"{glyphs.ORCH} {truncate(str(orch.get('title') or ''), 48)}" if orch else "Graph"
+        main.border_subtitle = "hover for details · click a node to act · ✷ opens"
         self._info(snapshot)
 
     def show_activity(self, activity_id: int) -> None:
         """その作業を含む統合を出して、その点を選ぶ。"""
+        if self.mode != ACTIVITIES:
+            self.mode = ACTIVITIES
+            self._render_mode()
+            self._update_orchs(self.calm.snapshot)
         snapshot = self.calm.snapshot
         orch_id = snapshot.top_orch(activity_id) if not (snapshot.activities.get(activity_id) or {}).get("is_orch") else activity_id
         if orch_id is None:
             orch_id = snapshot.nearest_orch(activity_id)
         if orch_id is None:
-            self.calm.notify_message("この作業はどの統合にも入っていない", "warn")
+            self.calm.notify_message("This work is not in any orchestration", "warn")
             return
         # 入れ子の中にあれば、その入れ子を開いておく
         for node in snapshot.path_of(activity_id)[1:-1]:
@@ -117,56 +240,150 @@ class GraphTab(Horizontal):
         self._info(snapshot)
         self.view.focus()
 
+    def describe(self, activity_id: int) -> Text | None:
+        """点に載せたときの説明。"""
+        snapshot = self.calm.snapshot
+        lines = tooltip.goal_lines(snapshot, activity_id) if self.view.mode == GOALS else tooltip.activity_lines(snapshot, activity_id)
+        return palette.lines(lines) if lines else None
+
     def _info(self, snapshot: Snapshot) -> None:
         info = self.query_one("#graph-info", Static)
         selected = self.view.selected
         act = snapshot.activities.get(selected) if selected is not None else None
         if act is None:
-            info.update(palette.text([("点を選ぶと、ここに止まり方が出る  ← → ↑ ↓ で点を移る・Enter で開く", "dim")]))
+            info.update(palette.text([("Hover a node for details · click to act · ← → ↑ ↓ move · Enter open", "faint")]))
             return
         reason = (act.get("stop") or {}).get("reason") or ""
         first = [(node_glyph(act) + " ", node_style(act)), (str(act.get("title") or ""), "bold"), ("  " + stop_label(act), node_style(act))]
         info.update(palette.lines([first, [("  " + truncate(reason, 100), "dim")]]))
 
-    def open_ask_drawer(self, ask: dict) -> None:
+    # ---- 右の欄 ----
+
+    def _answerable(self, snapshot: Snapshot, activity_id: int) -> tuple[dict | None, tuple[dict, dict] | None]:
+        act = snapshot.activities.get(activity_id) or {}
+        for a in act.get("asks") or []:
+            ask = snapshot.asks_by_id.get(int(a["id"]))
+            if ask is not None:
+                return ask, None
+        for q in snapshot.home_queue():
+            if q.kind == "human" and q.activity is not None and q.activity["id"] == activity_id and q.condition is not None:
+                return None, (q.activity, q.condition)
+        return None, None
+
+    def _fill_drawer(self, snapshot: Snapshot, activity_id: int) -> None:
+        act = snapshot.activities.get(activity_id)
+        if act is None:
+            self.close_drawer()
+            return
+        ask, cond = self._answerable(snapshot, activity_id)
+        for button in self.query("#node-actions Button").results(Button):
+            if button.name == "answer":
+                button.display = ask is not None or cond is not None
+            if button.name == "message":
+                button.disabled = act.get("status") == "completed"
+        drawer = self.query_one("#graph-drawer")
+        drawer.border_title = f"#{activity_id} {truncate(str(act.get('title') or ''), 30)}"
+        if self.view.mode == GOALS:
+            self.overview.show_lines("goal", activity_id, activity_id, tooltip.goal_lines(snapshot, activity_id, 60))
+        else:
+            self.overview.show_activity(snapshot, act, buttons=[])
+
+    def open_node(self, activity_id: int, *, answer: bool = False) -> None:
+        snapshot = self.calm.snapshot
+        self.picked = activity_id
+        self.query_one("#graph-drawer").display = True
+        self._fill_drawer(snapshot, activity_id)
+        ask, cond = self._answerable(snapshot, activity_id)
+        if answer and (ask is not None or cond is not None):
+            self.start_answer(ask, cond)
+        else:
+            self.answering = False
+            self.overview.display = True
+            self.pane.display = False
+
+    def start_answer(self, ask: dict | None, cond: tuple[dict, dict] | None) -> None:
+        self.answering = True
+        self.overview.display = False
         self.pane.display = True
-        self.pane.show_ask(ask, snapshot=self.calm.snapshot)
+        if ask is not None:
+            self.pane.show_ask(ask, snapshot=self.calm.snapshot)
+        elif cond is not None:
+            self.pane.show_condition(cond[0], cond[1], snapshot=self.calm.snapshot)
+
+    def open_ask_drawer(self, ask: dict) -> None:
+        activity_id = self.calm.snapshot.ask_activity(ask)
+        if activity_id is not None:
+            self.picked = activity_id
+            self.query_one("#graph-drawer").display = True
+            self._fill_drawer(self.calm.snapshot, activity_id)
+        else:
+            self.query_one("#graph-drawer").display = True
+        self.start_answer(ask, None)
 
     def open_condition_drawer(self, activity: dict, condition: dict) -> None:
-        self.pane.display = True
-        self.pane.show_condition(activity, condition, snapshot=self.calm.snapshot)
+        self.picked = activity["id"]
+        self.query_one("#graph-drawer").display = True
+        self._fill_drawer(self.calm.snapshot, activity["id"])
+        self.start_answer(None, (activity, condition))
+
+    def close_drawer(self) -> None:
+        if self.is_mounted:
+            self.query_one("#graph-drawer").display = False
+        self.answering = False
+        self.picked = None
 
     def action_close_drawer(self) -> None:
-        if self.pane.display:
-            self.pane.display = False
+        if self.drawer_open:
+            self.close_drawer()
             self.view.focus()
 
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.parent is None or event.button.parent.id != "node-actions":
+            return
+        event.stop()
+        activity_id = self.picked
+        if activity_id is None:
+            return
+        name = event.button.name
+        if name == "answer":
+            ask, cond = self._answerable(self.calm.snapshot, activity_id)
+            self.start_answer(ask, cond)
+            self.pane.focus_box()
+        elif name == "rename":
+            self.calm.rename_activity(activity_id)
+        elif name == "message":
+            self.calm.message_activity(activity_id)
+        elif name == "status":
+            self.calm.change_status(activity_id)
+        elif name == "open":
+            self.calm.open_in_list(activity_id)
+
+    # ---- 左の並び・点 ----
+
     def on_row_list_selected(self, event: RowList.Selected) -> None:
-        if event.rows.id == "graph-orchs" and isinstance(event.key, int):
-            event.stop()
+        if event.rows.id != "graph-list" or not isinstance(event.key, int):
+            return
+        event.stop()
+        self.close_drawer()
+        if self.mode == GOALS:
+            self._show_group(self.calm.snapshot, event.key)
+        else:
             self._show(self.calm.snapshot, event.key)
 
     def on_row_list_activated(self, event: RowList.Activated) -> None:
-        if event.rows.id == "graph-orchs":
+        if event.rows.id == "graph-list":
             event.stop()
             self.view.focus()
 
+    def on_row_list_cell_clicked(self, event: RowList.CellClicked) -> None:
+        if event.rows.id == "graph-mode" and isinstance(event.target, str):
+            event.stop()
+            self.set_mode(event.target)
+
     def on_graph_view_picked(self, event: GraphView.Picked) -> None:
         event.stop()
-        snapshot = self.calm.snapshot
-        self._info(snapshot)
-        act = snapshot.activities.get(event.activity_id) or {}
-        if not event.open:
-            return
-        if act.get("asks"):
-            ask = snapshot.asks_by_id.get(int(act["asks"][0]["id"]))
-            if ask is not None:
-                self.open_ask_drawer(ask)
-                return
-        for q in snapshot.home_queue():
-            if q.kind == "human" and q.activity is not None and q.activity["id"] == event.activity_id and q.condition is not None:
-                self.open_condition_drawer(q.activity, q.condition)
-                return
+        self._info(self.calm.snapshot)
+        self.open_node(event.activity_id, answer=event.open)
 
     def focus_main(self) -> None:
         self.view.focus()

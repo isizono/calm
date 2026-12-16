@@ -3,6 +3,7 @@
 - あなたの番: 開いたaskと、人の作業待ちの条件。答えると動く作業の多い順、同じなら古い順
 - Claude・外部の番で止まってる: 止まっている作業のうち、人の番（ask・人の作業）でも統合でもないもの
 - 動いている: 作業中（セッションが触っている）を先に、進行中を後に
+- 単発の作業: どの統合にも入っていない、閉じていない、最近触った作業（新しい順）
 - 統合ごとの子の並び（依存の深さ順）と、それを1行にした鎖
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from src.cli.core import glyphs
 from src.cli.core.text import _parse_utc, summarize
 from src.cli.core.work import (
+    KIND_LABELS,
     RESTING_STATUSES,
     RUNNING_KINDS,
     resolvable_conditions,
@@ -46,7 +48,9 @@ KIND_STYLES = {
     "resting": QUIET,
 }
 YOUR_KINDS = frozenset({"ask", "human"})
-NO_ORCH = "どの統合にも入っていない"
+NO_ORCH = "Not in any orchestration"
+STANDALONE_HOURS = 24
+STANDALONE_CAP = 10
 
 
 def node_kind(activity: dict) -> str:
@@ -67,18 +71,18 @@ def node_glyph(activity: dict) -> str:
 
 
 def elapsed_text(utc_text: str | None, now: datetime | None = None) -> str:
-    """経った時間を「12分」「1時間」「3日」にする。読めなければ空文字。"""
+    """経った時間を「12m」「1h」「3d」にする。読めなければ空文字。"""
     moment = _parse_utc(utc_text)
     if moment is None:
         return ""
     seconds = max(((now or datetime.now(UTC)) - moment).total_seconds(), 0)
     if seconds < 60:
-        return "1分未満"
+        return "<1m"
     if seconds < 3600:
-        return f"{int(seconds // 60)}分"
+        return f"{int(seconds // 60)}m"
     if seconds < 86400:
-        return f"{int(seconds // 3600)}時間"
-    return f"{int(seconds // 86400)}日"
+        return f"{int(seconds // 3600)}h"
+    return f"{int(seconds // 86400)}d"
 
 
 def stop_label(activity: dict) -> str:
@@ -86,22 +90,22 @@ def stop_label(activity: dict) -> str:
     kind = node_kind(activity)
     stop = activity.get("stop") or {}
     if kind == "done":
-        return "済み"
+        return "done"
     if kind == "live":
         session = activity.get("session") or {}
         host = session.get("host") or ""
         took = elapsed_text(session.get("started_at"))
-        return " ".join(p for p in (host, took) if p) or "作業中"
+        return " ".join(p for p in (host, took) if p) or "live"
     if kind == "ask":
-        return "あなたの答え待ち"
+        return "your answer"
     if kind == "human":
-        return "あなたの作業待ち"
+        return "your task"
     if kind == "dep":
-        return "前の作業待ち"
+        return "blocked"
     if kind == "stalled":
         hours = activity.get("hours_since_touch")
-        return f"{hours}時間止まってる" if isinstance(hours, int) else "止まってる"
-    return str(stop.get("label") or kind)
+        return f"stalled {hours}h" if isinstance(hours, int) else "stalled"
+    return (KIND_LABELS.get(kind) or str(stop.get("label") or kind)).lower()
 
 
 @dataclass
@@ -237,6 +241,34 @@ class Snapshot:
         items.sort(key=lambda q: (-q.unblocks, q.age or "9999", q.key))
         return items
 
+    def your_asks(self) -> list[QueueItem]:
+        return [q for q in self.home_queue() if q.kind == "ask"]
+
+    def your_tasks(self) -> list[QueueItem]:
+        return [q for q in self.home_queue() if q.kind == "human"]
+
+    def is_standalone(self, activity_id: int) -> bool:
+        """どの統合にも入っていない（自分も統合でない）作業か。"""
+        act = self.activities.get(activity_id) or {}
+        if act.get("is_orch"):
+            return False
+        return not any(node["is_orch"] for node in self.path_of(activity_id))
+
+    def standalone_recent(self, hours: int = STANDALONE_HOURS, cap: int = STANDALONE_CAP) -> tuple[list[dict], int]:
+        """どの統合にも入っていない、閉じていない、hours以内に触った作業を新しい順に。
+
+        capまでを返し、残りの数を添える。"""
+        found = []
+        for act in self.activities.values():
+            if act.get("status") == "completed" or not self.is_standalone(act["id"]):
+                continue
+            touched = act.get("hours_since_touch")
+            if not isinstance(touched, int) or touched > hours:
+                continue
+            found.append(act)
+        found.sort(key=lambda a: (_invert(str(a.get("last_touch_at") or "")), a["id"]))
+        return found[:cap], max(len(found) - cap, 0)
+
     def stuck_elsewhere(self) -> list[dict]:
         """止まっている作業のうち、人の番でも統合でもないもの（Claudeか外部が持っている）。"""
         found = [
@@ -263,8 +295,11 @@ class Snapshot:
         return sorted(found, key=key)
 
     def counts(self) -> dict[str, int]:
+        queue = self.home_queue()
         return {
-            "yours": len(self.home_queue()),
+            "yours": len(queue),
+            "asks": len([q for q in queue if q.kind == "ask"]),
+            "tasks": len([q for q in queue if q.kind == "human"]),
             "running": len([a for a in self.activities.values() if node_kind(a) in RUNNING_KINDS]),
             "stuck": len(self.stuck_elsewhere()),
         }
@@ -336,7 +371,7 @@ class Snapshot:
 
 
 def group_asks(snapshot: Snapshot, asks: list[dict]) -> list[tuple[int | None, str, list[dict]]]:
-    """askを統合ごとにまとめる。まとまりの中は答えると動く数の多い順。
+    """askを統合ごとにまとめる。まとまりの中は答えると動く数の多い順（数は画面に出さない）。
 
     まとまりの並びは、中のいちばん大きい「動く数」の多い順。統合に入っていないものは最後。"""
     groups: dict[int | None, tuple[str, list[dict]]] = {}

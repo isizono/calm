@@ -29,19 +29,21 @@ def test_ties_in_unblocks_go_oldest_first():
 
 def test_stuck_elsewhere_leaves_out_your_turn_orchs_and_work_waiting_on_you():
     titles = [a["title"] for a in _snap().stuck_elsewhere()]
-    assert titles == ["自動レビューの鍵", "古い画面を消す", "LLMラッパー"]
+    assert titles == ["自動レビューの鍵", "古い画面を消す", "古いログの掃除", "LLMラッパー"]
 
 
 def test_running_puts_live_work_first_newest_start_first_and_counts_match():
     snap = _snap()
-    assert [a["title"] for a in snap.running()] == ["円卓 設計限界の見直し", "TUIを組む", "履歴の監査"]
-    assert snap.counts() == {"yours": 4, "running": 3, "stuck": 3}
+    assert [a["title"] for a in snap.running()] == [
+        "円卓 設計限界の見直し", "検索のrecency boostを試す", "TUIを組む", "履歴の監査", "README の誤字を直す",
+    ]
+    assert snap.counts() == {"yours": 4, "asks": 3, "tasks": 1, "running": 5, "stuck": 4}
 
 
 def test_chain_orders_children_by_dependency_depth_and_marks_here():
     snap = _snap()
     chain = "".join(c.text for c in snap.chain(1, here=3))
-    assert chain == "✓◐◀ここ●●↳✷↳↳↳─◎"
+    assert chain == "✓◐◀ here●●↳✷↳↳↳─◎"
     assert "".join(c.text for c in snap.chain(7)) == "◐↳○─◎"
 
 
@@ -79,7 +81,31 @@ def test_elapsed_text_is_short():
     from datetime import UTC, datetime
 
     now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
-    assert elapsed_text("2026-12-16 11:48:00", now) == "12分"
-    assert elapsed_text("2026-12-16 10:30:00", now) == "1時間"
-    assert elapsed_text("2026-12-13 12:00:00", now) == "3日"
+    assert elapsed_text("2026-12-16 11:48:00", now) == "12m"
+    assert elapsed_text("2026-12-16 10:30:00", now) == "1h"
+    assert elapsed_text("2026-12-13 12:00:00", now) == "3d"
     assert elapsed_text(None, now) == ""
+
+
+def test_your_asks_and_tasks_split_the_queue():
+    snap = _snap()
+    assert [q.title for q in snap.your_asks()] == [
+        "E2Eの約束を確かめるテスト、どちらの基準で進める？", "zoneとのやりとり、どちらの形で進める？", "10万円の使い道",
+    ]
+    assert [q.title for q in snap.your_tasks()] == ["ルーターで固定IPを振る"]
+
+
+def test_standalone_recent_keeps_open_work_outside_orchs_touched_within_a_day_newest_first():
+    w = sample_world()
+    for n in range(12):
+        w.act(200 + n, f"単発{n}", "working", hours=3 + n % 5)
+    w.act(260, "閉じた単発", "done", hours=0)
+    w.act(261, "古い単発", "working", hours=40)
+    snap = _snap(w)
+    shown, more = snap.standalone_recent()
+    titles = [a["title"] for a in shown]
+    assert titles[:2] == ["検索のrecency boostを試す", "README の誤字を直す"]
+    assert len(shown) == 10 and more == 5
+    assert "閉じた単発" not in titles and "古い単発" not in titles
+    assert all(snap.is_standalone(a["id"]) for a in shown)
+    assert not snap.is_standalone(4) and not snap.is_standalone(1)

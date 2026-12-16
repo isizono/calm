@@ -124,7 +124,7 @@ def test_complete_asks_for_a_reason_and_can_be_undone_once():
     assert board.handle_key("U") == [st.Effect("set_status", activity_id=1, status="in_progress")]
     board.on_done(st.Effect("set_status", activity_id=1, status="in_progress"))
     assert board.handle_key("U") == []
-    assert board.message == ("戻せる変更は無い", st.WARN)
+    assert board.message == ("Nothing to undo", st.WARN)
 
 
 def test_enter_that_arrived_with_pasted_text_does_not_submit():
@@ -138,7 +138,7 @@ def test_enter_that_arrived_with_pasted_text_does_not_submit():
 def test_snooze_shelve_pending_and_already_in_that_status():
     board = _board(_item(1, "idle", status="pending"), view=st.VIEW_ALL)
     assert board.handle_key("p") == []
-    assert "もう未着手" in board.message[0]
+    assert "already Pending" in board.message[0]
     assert board.handle_key("s") == [st.Effect("set_status", activity_id=1, status="snoozed", prev_status="pending")]
     assert board.handle_key("S") == [st.Effect("set_status", activity_id=1, status="shelved", prev_status="pending")]
 
@@ -149,9 +149,9 @@ def test_resolving_picks_among_human_and_external_conditions_and_needs_a_note():
     board.handle_key("y")
     assert board.mode == st.PICK
     board.handle_key("2")
-    assert board.mode == st.INPUT and board.input_target_label() == "「ベンダー」"
+    assert board.mode == st.INPUT and board.input_target_label() == '"ベンダー"'
     assert board.handle_key("ENTER") == []
-    assert board.message == ("理由が空なので送らなかった", st.WARN)
+    assert board.message == ("Not sent: the reason is empty", st.WARN)
     board.handle_key("n")
     board.handle_key("1")
     for ch in "不要":
@@ -264,10 +264,10 @@ def test_p_before_the_records_arrive_says_they_are_still_loading():
     board = _board(_item(1, "stalled"))
     assert board.needs_progress() == 1
     assert board.handle_key("P") == []
-    assert board.message == ("記録をまだ読んでいる。読めてからもう一度 P を押して", st.INFO)
+    assert board.message == ("Still reading the records. Press P again once they load", st.INFO)
     board.set_progress(1, {"logs": [], "error": "届かない"})
     assert board.handle_key("P") == []
-    assert board.message == ("記録を読めなかったのでPRが分からない（r で読み直す）", st.WARN)
+    assert board.message == ("Could not read the records, so the PRs are unknown (r to reload)", st.WARN)
     board.set_progress(1, {"logs": [], "prs": []})
     board.handle_key("P")
-    assert board.message == ("この作業の記録にPRのURLが無い", st.WARN)
+    assert board.message == ("No PR URL in this work's records", st.WARN)

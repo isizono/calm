@@ -1,8 +1,11 @@
 """CALMのTUI。作業・グラフ・askを1つの画面の4つのタブで見て、その場で答える。
 
-上: あなたの番・作業中・止まってる の数（押すとそこへ）。
-タブ: 1 いま / 2 グラフ / 3 ask / 4 一覧。
+上: CALM の札と、Asks・Your tasks・Live・Stuck の数（押すとそこへ）。
+タブ: 1 Dashboard / 2 Graph / 3 Asks / 4 List。
 下: 動いている作業（どの機械で、どれだけ経ったか）と、キーの手引き・知らせ。
+
+どのタブでも、選んでいる作業に対して R で題を付け直し、m でその作業のセッションへ一言送れる
+（送る前に宛先・機械・担い手・本文を見せ、Sendを押したときだけ送る）。
 
 サーバーとのやりとりはすべて別のスレッドで行い、画面は止めない。
 """
@@ -34,26 +37,43 @@ from src.cli.core.answer import (
 from src.cli.core.client import CalmError, pr_state
 from src.cli.core.model import RUN, Snapshot, elapsed_text, node_glyph, node_kind
 from src.cli.core.text import local_time, text_width, truncate
-from src.cli.core.work import Effect
+from src.cli.core.work import STATUS_LABELS, Effect
+from src.cli.core.workview import harness_label, session_name
 from src.cli.tui import palette
 from src.cli.tui.tabs.ask import AskTab
+from src.cli.tui.tabs.dashboard import DashboardTab
 from src.cli.tui.tabs.graph import GraphTab
 from src.cli.tui.tabs.list import ListTab
-from src.cli.tui.tabs.now import NowTab
 from src.cli.tui.widgets.answer import AnswerPane
+from src.cli.tui.widgets.dialogs import MessageDialog, RenameDialog, StatusDialog
+from src.cli.tui.widgets.overview import (
+    ACT_ANSWER,
+    ACT_GRAPH,
+    ACT_MESSAGE,
+    ACT_OPEN,
+    ACT_RENAME,
+    ACT_STATUS,
+    Overview,
+)
 from src.cli.tui.widgets.rows import Row, RowList
 
-TABS = ("now", "graph", "ask", "list")
-TAB_TITLES = {"now": "1 いま", "graph": "2 グラフ", "ask": "3 ask", "list": "4 一覧"}
-TAB_HINTS = {
-    "now": "a 答える  ] [ 次・前  g グラフ  Enter 2回で送る",
-    "graph": "← → ↑ ↓ 点を移る  Enter 開く  ✷ を押すと開く  Esc 答える欄を閉じる",
-    "ask": "← → 待ち・振り分け待ち・最近  a 答える  w 取り下げ  d 見送り  e エディタ",
-    "list": "/ 絞る  f F 止まり方  H 担い手  c 完了  s S p 寝かせ・棚上げ・未着手  y n 済み・不要  P PR",
+TABS = ("dashboard", "graph", "asks", "list")
+# 前のタブ名 → 今のタブ名
+TAB_ALIASES = {"now": "dashboard", "ask": "asks"}
+TAB_TITLES = {"dashboard": "1 Dashboard", "graph": "2 Graph", "asks": "3 Asks", "list": "4 List"}
+TAB_HINTS: dict[str, list[tuple[str, str]]] = {
+    "dashboard": [("↑↓", "move"), ("Tab", "next panel"), ("Enter", "jump"), ("R", "rename"), ("m", "message")],
+    "graph": [("v", "activities/goals"), ("←→↑↓", "move"), ("Enter", "answer"), ("R", "rename"), ("m", "message"), ("Esc", "close")],
+    "asks": [("←→", "open/triage/recent"), ("a", "answer"), ("w", "withdraw"), ("d", "dismiss"), ("e", "editor"), ("m", "message")],
+    "list": [("/", "filter"), ("f F", "kind"), ("H", "holder"), ("c", "done"), ("s S p", "rest"), ("R", "rename"), ("m", "message")],
 }
 NARROW_WIDTH = 100
 QUIT_WINDOW_SECONDS = 3.0
 MESSAGE_SECONDS = 8.0
+
+
+def tab_name(name: str) -> str:
+    return TAB_ALIASES.get(name, name)
 
 
 class CalmApp(App):
@@ -61,32 +81,35 @@ class CalmApp(App):
     TITLE = "CALM"
 
     BINDINGS = [
-        Binding("1", "tab('now')", "いま", show=False),
-        Binding("2", "tab('graph')", "グラフ", show=False),
-        Binding("3", "tab('ask')", "ask", show=False),
-        Binding("4", "tab('list')", "一覧", show=False),
-        Binding("a", "answer", "答える", show=False),
-        Binding("right_square_bracket", "step(1)", "次のask", show=False),
-        Binding("left_square_bracket", "step(-1)", "前のask", show=False),
-        Binding("g", "graph_here", "グラフで見る", show=False),
-        Binding("slash", "search", "絞る", show=False),
-        Binding("r", "reload", "読み直す", show=False),
-        Binding("q", "quit_guarded", "終わる", show=False),
-        Binding("ctrl+c", "quit_guarded", "終わる", show=False, priority=True),
+        Binding("1", "tab('dashboard')", "Dashboard", show=False),
+        Binding("2", "tab('graph')", "Graph", show=False),
+        Binding("3", "tab('asks')", "Asks", show=False),
+        Binding("4", "tab('list')", "List", show=False),
+        Binding("a", "answer", "Answer", show=False),
+        Binding("right_square_bracket", "step(1)", "Next ask", show=False),
+        Binding("left_square_bracket", "step(-1)", "Previous ask", show=False),
+        Binding("g", "graph_here", "Graph", show=False),
+        Binding("R", "rename", "Rename", show=False),
+        Binding("m", "message", "Message", show=False),
+        Binding("slash", "search", "Filter", show=False),
+        Binding("r", "reload", "Reload", show=False),
+        Binding("q", "quit_guarded", "Quit", show=False),
+        Binding("ctrl+c", "quit_guarded", "Quit", show=False, priority=True),
     ]
 
     def __init__(
         self,
         client,
         *,
-        tab: str = "now",
+        tab: str = "dashboard",
         drafts: DraftStore | None = None,
         ascii: bool = False,
         refresh_seconds: float = 10.0,
     ) -> None:
         super().__init__()
         self.client = client
-        self.first_tab = tab if tab in TABS else "now"
+        tab = tab_name(tab)
+        self.first_tab = tab if tab in TABS else "dashboard"
         self.drafts = drafts if drafts is not None else DraftStore(None)
         self.refresh_seconds = refresh_seconds
         self.snapshot = Snapshot()
@@ -96,17 +119,19 @@ class CalmApp(App):
         # 画面を組み終えたか（App.is_mountedは子の確認用で、自分には使えない）
         self.ready = False
         palette.ASCII = ascii
+        self.register_theme(palette.THEME)
+        self.theme = palette.THEME.name
 
     # ---- 組み立て ----
 
     def compose(self) -> ComposeResult:
-        yield Static(id="counts")
+        yield Static(id="header")
         with TabbedContent(initial=self.first_tab, id="tabs"):
-            with TabPane(TAB_TITLES["now"], id="now"):
-                yield NowTab(id="now-tab")
+            with TabPane(TAB_TITLES["dashboard"], id="dashboard"):
+                yield DashboardTab(id="dashboard-tab")
             with TabPane(TAB_TITLES["graph"], id="graph"):
                 yield GraphTab(id="graph-tab")
-            with TabPane(TAB_TITLES["ask"], id="ask"):
+            with TabPane(TAB_TITLES["asks"], id="asks"):
                 yield AskTab(id="ask-tab")
             with TabPane(TAB_TITLES["list"], id="list"):
                 yield ListTab(id="list-tab")
@@ -134,8 +159,8 @@ class CalmApp(App):
     # ---- 部品を引く ----
 
     @property
-    def now_tab(self) -> NowTab:
-        return self.query_one(NowTab)
+    def dashboard_tab(self) -> DashboardTab:
+        return self.query_one(DashboardTab)
 
     @property
     def graph_tab(self) -> GraphTab:
@@ -157,14 +182,18 @@ class CalmApp(App):
     def active_tab(self) -> str:
         return self.query_one("#tabs", TabbedContent).active or self.first_tab
 
-    def focus_list(self) -> None:
-        tabs: dict[str, NowTab | GraphTab | AskTab | ListTab] = {
-            "now": self.now_tab,
+    def focus_list(self, force: bool = False) -> None:
+        tabs: dict[str, DashboardTab | GraphTab | AskTab | ListTab] = {
+            "dashboard": self.dashboard_tab,
             "graph": self.graph_tab,
-            "ask": self.ask_tab,
+            "asks": self.ask_tab,
             "list": self.list_tab,
         }
-        tabs[self.active_tab].focus_main()
+        tab = tabs[self.active_tab]
+        focused = self.focused
+        if not force and focused is not None and tab in focused.ancestors:
+            return  # 移った先で焦点が決まっている（askを開いて答える欄へ、など）
+        tab.focus_main()
 
     # ---- 読み込み ----
 
@@ -176,14 +205,14 @@ class CalmApp(App):
         try:
             data = self.client.snapshot(include_resting)
         except CalmError as e:
-            self.call_from_thread(self.notify_message, f"読めなかった: {e}", "error")
+            self.call_from_thread(self.notify_message, f"Could not load: {e}", "error")
             return
         self.call_from_thread(self.apply_snapshot, data)
 
     def apply_snapshot(self, data: dict) -> None:
         self.snapshot = Snapshot(data)
         self.loaded = True
-        self.now_tab.update_from(self.snapshot)
+        self.dashboard_tab.update_from(self.snapshot)
         self.graph_tab.update_from(self.snapshot)
         self.ask_tab.update_from(self.snapshot)
         self.list_tab.update_from(data)
@@ -211,7 +240,7 @@ class CalmApp(App):
             try:
                 result = self.client.list_asks(view)
             except CalmError as e:
-                self.call_from_thread(self.notify_message, f"askを読めなかった: {e}", "error")
+                self.call_from_thread(self.notify_message, f"Could not load asks: {e}", "error")
                 return
             self.call_from_thread(self.ask_tab.set_listed, view, list(result.get("asks") or []))
 
@@ -242,7 +271,7 @@ class CalmApp(App):
                 self.call_from_thread(tab.state.pr_states.__setitem__, pr["url"], state)
             self.call_from_thread(tab.render_all)
 
-        self.notify_message("PRの状態を調べている…")
+        self.notify_message("Checking PR states…")
         self.run_worker(work, thread=True, group="pr")
 
     def run_list_effect(self, tab: ListTab, effect: Effect) -> None:
@@ -255,7 +284,7 @@ class CalmApp(App):
                     assert effect.condition_id is not None and effect.state is not None
                     self.client.resolve_condition(effect.condition_id, effect.state, effect.reason or "")
             except CalmError as e:
-                self.call_from_thread(self.notify_message, f"変えられなかった: {e}", "error")
+                self.call_from_thread(self.notify_message, f"Could not change it: {e}", "error")
                 return
             self.call_from_thread(self._list_effect_done, tab, effect)
 
@@ -290,7 +319,7 @@ class CalmApp(App):
                 elif target.kind in CONDITION_KINDS:
                     result = self.client.resolve_condition(target.ref, target.kind, submit.text)
                 else:  # pragma: no cover - 種類は上で尽きている
-                    raise CalmError(f"送り方が分からない: {target.kind}")
+                    raise CalmError(f"Unknown kind to send: {target.kind}")
             except CalmError as e:
                 self.call_from_thread(self._send_failed, pane, str(e), e.status)
                 return
@@ -310,7 +339,7 @@ class CalmApp(App):
     def edit_in_editor(self, pane: AnswerPane) -> None:
         target = pane.flow.target
         if target is None:
-            self.notify_message("書く相手が開かれていない", "warn")
+            self.notify_message("Nothing is open to write to", "warn")
             return
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
@@ -321,44 +350,48 @@ class CalmApp(App):
                 subprocess.run([*shlex.split(editor), str(path)], check=False)
             text = path.read_text(encoding="utf-8").rstrip("\n")
         except (OSError, ValueError) as e:
-            self.notify_message(f"エディタを開けなかった: {e}", "error")
+            self.notify_message(f"Could not open the editor: {e}", "error")
             return
         finally:
             path.unlink(missing_ok=True)
         pane.box.load_text(text)
         pane.focus_box()
-        pane.flow.set_message("エディタの内容を下書きに入れた。Enter 2回で送る")
+        pane.flow.set_message("Put the editor text in the draft. Enter twice to send")
         pane.update_status()
 
     # ---- 行き先 ----
 
     def open_ask(self, ask_id: int) -> None:
-        """askをaskタブで開いて、答える欄へ。"""
-        self.action_tab("ask")
+        """askをAsksタブで開いて、答える欄へ。"""
+        self.action_tab("asks")
         if self.ask_tab.open_ask(ask_id):
             self.ask_tab.pane.focus_box()
         else:
-            self.notify_message(f"ask #{ask_id} は回答待ちの一覧に無い", "warn")
+            self.notify_message(f"Ask #{ask_id} is not among the open asks", "warn")
+
+    def open_in_list(self, activity_id: int) -> None:
+        """作業をListタブの詳しい欄で開く。"""
+        self.action_tab("list")
+        self.list_tab.select(activity_id)
 
     def open_activity(self, activity_id: int) -> None:
-        """作業を押した: あなたの番ならその場の答える欄で開く。それ以外はグラフで出す。"""
+        """作業を押した: あなたの番ならその場で答える。それ以外はグラフで出す。"""
         snapshot = self.snapshot
-        act = snapshot.activities.get(activity_id)
-        if act is None:
+        if snapshot.activities.get(activity_id) is None:
             return
         tab = self.active_tab
         for q in snapshot.home_queue():
             if q.activity is None or q.activity["id"] != activity_id:
                 continue
-            if tab == "now":
-                self.now_tab.open_item(q)
-            elif tab == "graph":
+            if tab == "graph":
                 if q.ask is not None:
                     self.graph_tab.open_ask_drawer(q.ask)
                 elif q.condition is not None:
                     self.graph_tab.open_condition_drawer(q.activity, q.condition)
             elif q.ask is not None:
                 self.open_ask(int(q.ask["id_raw"]))
+            else:
+                self.open_in_list(activity_id)
             return
         self.show_in_graph(activity_id)
 
@@ -370,9 +403,109 @@ class CalmApp(App):
         self.message = (text, level, time.monotonic())
         self._render_hints()
 
+    def current_activity(self) -> int | None:
+        """今のタブで選んでいる作業（題を変える・セッションへ送る相手）。"""
+        tab = self.active_tab
+        if tab == "dashboard":
+            return self.dashboard_tab.overview.activity_id
+        if tab == "graph":
+            graph = self.graph_tab
+            return graph.picked if graph.picked is not None else graph.view.selected
+        if tab == "asks":
+            target = self.ask_tab.pane.flow.target
+            if target is not None and target.activity_id is not None:
+                return target.activity_id
+            ask = self.ask_tab.pane.ask
+            return self.snapshot.ask_activity(ask) if ask is not None else None
+        return self.list_tab.selected_activity
+
+    # ---- 題・メッセージ・状態 ----
+
+    def _activity_or_warn(self, activity_id: int | None) -> dict | None:
+        act = self.snapshot.activities.get(activity_id) if activity_id is not None else None
+        if act is None:
+            self.notify_message("Select a work first", "warn")
+        return act
+
+    def rename_activity(self, activity_id: int | None) -> None:
+        act = self._activity_or_warn(activity_id)
+        if act is None:
+            return
+        aid = int(act["id"])
+
+        def done(title: str | None) -> None:
+            if title:
+                self._write(lambda: self.client.rename(aid, title), f'Renamed #{aid} to "{title}"')
+
+        self.push_screen(RenameDialog(aid, str(act.get("title") or "")), done)
+
+    def message_activity(self, activity_id: int | None) -> None:
+        act = self._activity_or_warn(activity_id)
+        if act is None:
+            return
+        if act.get("status") == "completed":
+            self.notify_message("This work is done; no session waits on it", "warn")
+            return
+        aid = int(act["id"])
+        sessions = list(act.get("sessions") or [])
+
+        def done(result: dict | None) -> None:
+            if not result:
+                self.notify_message("Message not sent")
+                return
+            target = next((x for x in sessions if x.get("session_id") == result.get("session_id")), None)
+            to = f"{harness_label(target.get('harness'))} {session_name(target)} on {target.get('host') or '?'}" if target else "the next session on this work"
+            self._write(
+                lambda: self.client.send_message(aid, result["text"], result.get("session_id"), result.get("alias")),
+                f"Sent to {to}",
+            )
+
+        self.push_screen(MessageDialog(act, sessions), done)
+
+    def change_status(self, activity_id: int | None) -> None:
+        act = self._activity_or_warn(activity_id)
+        if act is None:
+            return
+        aid = int(act["id"])
+
+        def done(result: tuple[str, str] | None) -> None:
+            if result:
+                status, reason = result
+                self._write(lambda: self.client.set_status(aid, status, reason or None), f"#{aid} is now {STATUS_LABELS.get(status, status)}")
+
+        self.push_screen(StatusDialog(act), done)
+
+    def _write(self, call, ok: str) -> None:
+        def work() -> None:
+            try:
+                call()
+            except CalmError as e:
+                self.call_from_thread(self.notify_message, f"Not done: {e}", "error")
+                return
+            self.call_from_thread(self.notify_message, ok)
+            self.call_from_thread(self.reload)
+
+        self.run_worker(work, thread=True, group="write")
+
+    def on_overview_action(self, event: Overview.Action) -> None:
+        event.stop()
+        if event.action == ACT_ANSWER and event.kind == "ask" and isinstance(event.ref, int):
+            self.open_ask(event.ref)
+        elif event.action == ACT_OPEN and event.activity_id is not None:
+            self.open_in_list(event.activity_id)
+        elif event.action == ACT_GRAPH and event.activity_id is not None:
+            self.show_in_graph(event.activity_id)
+        elif event.action == ACT_RENAME:
+            self.rename_activity(event.activity_id)
+        elif event.action == ACT_MESSAGE:
+            self.message_activity(event.activity_id)
+        elif event.action == ACT_STATUS:
+            self.change_status(event.activity_id)
+
     # ---- アクション ----
 
     def action_tab(self, name: str) -> None:
+        name = tab_name(name)
         if name not in TABS:
             return
         # 隠れるタブの中に焦点を残すと、Textualがそのタブへ戻してしまうので先に外す
@@ -387,44 +520,44 @@ class CalmApp(App):
 
     def action_answer(self) -> None:
         tab = self.active_tab
-        if tab == "now":
-            self.now_tab.pane.focus_box()
+        if tab == "dashboard":
+            dash = self.dashboard_tab
+            if dash.current is not None:
+                dash.jump(*dash.current)
         elif tab == "graph":
-            if self.graph_tab.pane.display:
-                self.graph_tab.pane.focus_box()
-        elif tab == "ask":
+            graph = self.graph_tab
+            if graph.answering:
+                graph.pane.focus_box()
+            elif graph.view.selected is not None:
+                graph.open_node(graph.view.selected, answer=True)
+                if graph.answering:
+                    graph.pane.focus_box()
+        elif tab == "asks":
             self.ask_tab.pane.focus_box()
         else:
             item = self.list_tab.state.current
             if item is not None and item.get("asks"):
                 self.open_ask(int(item["asks"][0]["id"]))
             else:
-                self.notify_message("この作業を止めているaskは無い", "warn")
+                self.notify_message("No ask blocks this work", "warn")
 
     def action_step(self, delta: int) -> None:
-        if self.active_tab == "ask":
-            self.ask_tab.step(delta)
-            return
-        if self.active_tab != "now":
-            self.action_tab("now")
-        self.now_tab.step(delta)
+        if self.active_tab != "asks":
+            self.action_tab("asks")
+        self.ask_tab.step(delta)
 
     def action_graph_here(self) -> None:
-        tab = self.active_tab
-        activity_id: int | None = None
-        if tab == "list":
-            activity_id = self.list_tab.selected_activity
-        elif tab in ("now", "ask"):
-            pane = self.now_tab.pane if tab == "now" else self.ask_tab.pane
-            target = pane.flow.target
-            activity_id = target.activity_id if target is not None else None
-            if activity_id is None and tab == "now":
-                key = self.query_one("#stuck", RowList).selected_key
-                activity_id = key if isinstance(key, int) else None
+        activity_id = self.current_activity() if self.active_tab != "graph" else None
         if activity_id is None:
             self.action_tab("graph")
             return
         self.show_in_graph(activity_id)
+
+    def action_rename(self) -> None:
+        self.rename_activity(self.current_activity())
+
+    def action_message(self) -> None:
+        self.message_activity(self.current_activity())
 
     def action_search(self) -> None:
         self.action_tab("list")
@@ -432,14 +565,14 @@ class CalmApp(App):
         tab._run(tab.state.handle_key("/"))
 
     def action_reload(self) -> None:
-        self.notify_message("読み直している…")
+        self.notify_message("Reloading…")
         self.reload()
 
     def action_quit_guarded(self) -> None:
         now = time.monotonic()
         if self.drafts.has_any() and (self.quit_armed_at is None or now - self.quit_armed_at > QUIT_WINDOW_SECONDS):
             self.quit_armed_at = now
-            self.notify_message("送っていない下書きがある（ファイルに残る）。終わるならもう一度 q", "warn")
+            self.notify_message("Unsent drafts are kept in a file. Press q again to quit", "warn")
             return
         self.exit()
 
@@ -448,31 +581,43 @@ class CalmApp(App):
         self.list_tab.show_view("running")
 
     def action_goto_stuck(self) -> None:
-        self.action_tab("now")
-        self.query_one("#stuck", RowList).focus()
+        self.action_tab("list")
+        self.list_tab.show_view("stuck")
+
+    def action_goto_dashboard(self, name: str) -> None:
+        self.action_tab("dashboard")
+        self.call_after_refresh(self.dashboard_tab.rows(name).focus)
 
     # ---- 上と下の帯 ----
 
     def _render_counts(self) -> None:
-        counts = self.snapshot.counts() if self.loaded else {"yours": "?", "running": "?", "stuck": "?"}
+        loaded = self.loaded
+        counts = self.snapshot.counts() if loaded else {}
+
+        def n(key: str) -> str:
+            return str(counts.get(key, "?"))
+
         g = palette.glyph
+        bg = palette.BG
         text = (
-            f"[bold {palette.GOLD}][@click=app.tab('now')] {g(glyphs.KIND_GLYPHS['ask'])} あなたの番 {counts['yours']} [/][/]"
-            f"[dim]│[/][{palette.SKY}][@click=app.goto_running] {g(glyphs.KIND_GLYPHS['live'])} 作業中 {counts['running']} [/][/]"
-            f"[dim]│[/][@click=app.goto_stuck] {g(glyphs.KIND_GLYPHS['stalled'])} 止まってる {counts['stuck']} [/]"
+            f"[bold {bg} on {palette.PRIMARY}] {g(glyphs.GOAL)} CALM [/] "
+            f"[@click=app.goto_dashboard('dash-asks')][{palette.GOLD}] {g(glyphs.KIND_GLYPHS['ask'])} Asks [bold]{n('asks')}[/] [/][/]"
+            f"[@click=app.goto_dashboard('dash-tasks')][{palette.GOLD}] {g(glyphs.KIND_GLYPHS['human'])} Your tasks [bold]{n('tasks')}[/] [/][/]"
+            f"[@click=app.goto_running][{palette.SKY}] {g(glyphs.KIND_GLYPHS['live'])} Live [bold]{n('running')}[/] [/][/]"
+            f"[@click=app.goto_stuck][{palette.MUTED}] {g(glyphs.KIND_GLYPHS['stalled'])} Stuck [bold]{n('stuck')}[/] [/][/]"
         )
-        if self.loaded and self.snapshot.generated_at:
-            text += f"[dim]   {local_time(self.snapshot.generated_at)[6:]} に読んだ  r で読み直す[/]"
-        self.query_one("#counts", Static).update(text)
+        if loaded and self.snapshot.generated_at:
+            text += f"[{palette.DIM}]   loaded {local_time(self.snapshot.generated_at)[6:]} · r reload[/]"
+        self.query_one("#header", Static).update(text)
 
     def _render_running(self) -> None:
         running = self.snapshot.running()
-        segments: list[tuple[str, str]] = [("動いている ", "dim")]
+        segments: list[tuple[str, str]] = [(" Live ", "pill_run"), (" ", "")]
         hits: list[tuple[int, int, object]] = []
-        x = text_width("動いている ")
+        x = text_width(" Live  ")
         for n, act in enumerate(running):
             if n:
-                segments.append(("  │  ", "dim"))
+                segments.append(("  ·  ", "faint"))
                 x += 5
             session = act.get("session") or {}
             where = " ".join(p for p in (session.get("host"), elapsed_text(session.get("started_at"))) if p)
@@ -485,7 +630,7 @@ class CalmApp(App):
             segments.extend(chunk)
             x += width
         if not running:
-            segments.append(("いま動いているものは無い", "dim"))
+            segments.append(("Nothing is running now", "dim"))
         self.query_one("#running", RowList).set_rows([Row(segments, hits=hits)])
 
     def on_row_list_cell_clicked(self, event: RowList.CellClicked) -> None:
@@ -501,11 +646,14 @@ class CalmApp(App):
             text, level, _ = self.message
             hints.update(palette.text([(" " + text, level)]))
             return
-        tab = self.active_tab
-        hints.update(palette.text([(" 1-4 タブ  ", "dim"), (TAB_HINTS.get(tab, ""), "dim"), ("  r 読み直す  q 終わる", "dim")]))
+        segments: list[tuple[str, str]] = [(" ", "")]
+        for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), ("r", "reload"), ("q", "quit")]:
+            segments.append((f" {key} ", "key"))
+            segments.append((f" {label}  ", "keydesc"))
+        hints.update(palette.text(segments))
 
 
-def run(client, *, tab: str = "now", ascii: bool = False, drafts_path: Path | None = None) -> None:
+def run(client, *, tab: str = "dashboard", ascii: bool = False, drafts_path: Path | None = None) -> None:
     from src.cli.core.answer import default_draft_path
 
     app = CalmApp(client, tab=tab, ascii=ascii, drafts=DraftStore(drafts_path or default_draft_path()))

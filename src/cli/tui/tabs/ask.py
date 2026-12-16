@@ -1,6 +1,8 @@
-"""ask: 待ち・振り分け待ち・最近を切り替える。待ちは統合ごとにまとめ、答えると動く数の多い順。
+"""Asks: Open・Triage・Recent を切り替える。Openは統合（無ければ作業）ごとにまとめる。
 
-右は答える欄。w で取り下げ、d で見送り（理由が要る）、e で $EDITOR に書く。
+まとまりの中は、答えると動く作業の多い順に並べる（数そのものは出さない）。
+右は答える欄（問いと背景はMarkdownで出す）。w で取り下げ、d で見送り（理由が要る）、
+e で $EDITOR に書く。
 """
 from __future__ import annotations
 
@@ -24,14 +26,13 @@ if TYPE_CHECKING:
 
 
 def ask_row(ask: dict, width: int) -> Row:
-    unblocks = int(ask.get("unblocks") or 0)
-    tail = f"  {glyphs.UNBLOCKS}{unblocks}" if unblocks else ""
-    age = age_text(ask.get("first_seen_at"))
-    room = max(width - 4 - text_width(tail) - text_width(age) - 2, 8)
+    age = age_text(ask.get("first_seen_at")).replace(" ago", "")
+    room = max(width - 4 - text_width(age) - 2, 8)
     glyph = glyphs.KIND_GLYPHS["ask"] if ask.get("status") == "open" else glyphs.KIND_GLYPHS["done"]
     style = YOU if ask.get("status") == "open" else "done"
+    title = truncate(summarize(str(ask.get("question") or "")), room)
     return Row(
-        [("  " + glyph + " ", style), (truncate(summarize(str(ask.get("question") or "")), room), "normal"), (tail, YOU), ("  " + age, "dim")],
+        [("  " + glyph + " ", style), (title + " " * max(room - text_width(title), 0), "normal"), ("  " + age, "dim")],
         key=int(ask["id_raw"]),
     )
 
@@ -44,15 +45,19 @@ class AskTab(Horizontal):
     }
     AskTab #ask-views {
         height: 1;
+        margin: 0 0 1 0;
+    }
+    AskTab #ask-answer {
+        width: 1fr;
     }
     """
 
     BINDINGS = [
-        Binding("left", "view(-1)", "前の表示", show=False),
-        Binding("right", "view(1)", "次の表示", show=False),
-        Binding("w", "withdraw", "取り下げる", show=False),
-        Binding("d", "dismiss", "見送る", show=False),
-        Binding("e", "editor", "エディタで書く", show=False),
+        Binding("left", "view(-1)", "Previous view", show=False),
+        Binding("right", "view(1)", "Next view", show=False),
+        Binding("w", "withdraw", "Withdraw", show=False),
+        Binding("d", "dismiss", "Dismiss", show=False),
+        Binding("e", "editor", "Editor", show=False),
     ]
 
     def __init__(self, **kwargs) -> None:
@@ -61,13 +66,15 @@ class AskTab(Horizontal):
         self.listed: dict[str, list[dict]] = {}
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="ask-left"):
+        with Vertical(id="ask-left", classes="panel"):
             yield RowList(id="ask-views")
-            yield RowList(id="asks", empty="ここに出るaskは無い")
-        yield AnswerPane(id="ask-answer", empty="左でaskを選ぶと、ここで答えられる")
+            yield RowList(id="asks", empty="No asks here")
+        yield AnswerPane(id="ask-answer", classes="panel", empty="Select an ask on the left to answer it here")
 
     def on_mount(self) -> None:
         self.query_one("#ask-views", RowList).can_focus = False
+        self.query_one("#ask-left").border_title = "Asks"
+        self.query_one("#ask-answer").border_title = "Answer"
 
     @property
     def calm(self) -> CalmApp:
@@ -91,11 +98,11 @@ class AskTab(Horizontal):
             label = f" {VIEW_LABELS[view]}" + (f" {count}" if count is not None else "") + " "
             w = text_width(label)
             hits.append((x, x + w, view))
-            segments.append((label, "focus" if view == self.view else "dim"))
-            segments.append(("│", "dim"))
+            segments.append((label, "focus" if view == self.view else "pill_dim"))
+            segments.append((" ", ""))
             x += w + 1
-        segments.append(("  ← → で切り替え", "dim"))
-        return Row(segments[:-2] + segments[-1:], hits=hits)
+        segments.append(("  ← →", "faint"))
+        return Row(segments, hits=hits)
 
     def current_asks(self) -> list[dict]:
         if self.view == VIEW_OPEN:
@@ -114,13 +121,16 @@ class AskTab(Horizontal):
 
     def _rebuild(self) -> None:
         snapshot = self.calm.snapshot
-        width = max(self.query_one("#ask-left").size.width - 2, 30)
+        width = max(self.query_one("#ask-left").size.width - 4, 30)
         rows: list[Row] = []
         asks = self.current_asks()
         if self.view == VIEW_OPEN:
-            for orch_id, title, members in group_asks(snapshot, asks):
+            for n, (orch_id, title, members) in enumerate(group_asks(snapshot, asks)):
+                if n:
+                    rows.append(Row([("", "")]))
                 mark = glyphs.ORCH + " " if orch_id is not None else ""
-                rows.append(Row([(mark, "orch"), (truncate(title if orch_id is not None else NO_ORCH, width - 4), "dim" if orch_id is None else "bold")]))
+                head = title if orch_id is not None else NO_ORCH
+                rows.append(Row([(mark, "orch"), (truncate(head, width - 10), "dim" if orch_id is None else "bold"), (f"  {len(members)}", "faint")]))
                 rows.extend(ask_row(a, width) for a in members)
         else:
             for a in asks:

@@ -1,10 +1,14 @@
 """TUIを実際に動かして、キーとマウスの操作を確かめるテスト（Textual Pilot）。"""
 import pytest
-from textual.widgets import Button
+from textual.widgets import Button, Input, Markdown, TextArea
 
 from src.cli.core.answer import COUNTDOWN, DraftStore
+from src.cli.core.text import plain
 from src.cli.tui.app import CalmApp
 from src.cli.tui.widgets.answer import AnswerBox
+from src.cli.tui.widgets.dialogs import MessageDialog, RenameDialog
+from src.cli.tui.widgets.graphview import ACTIVITIES, GOALS, GraphView
+from src.cli.tui.widgets.rows import RowList
 from tests.unit.cli.fake import FakeClient
 
 SIZE = (120, 34)
@@ -34,44 +38,252 @@ async def write_answer(app, pilot, text):
     await pilot.press(*text)
 
 
+def row_texts(rows: RowList) -> list[str]:
+    return [plain(r.segments) for r in rows.rows]
+
+
+async def click_row(pilot, rows: RowList, key, times=1):
+    """行を押す（枠の内側の、その行の位置）。"""
+    n = next(i for i, r in enumerate(rows.rows) if r.key == key)
+    top = rows.gutter.top
+    left = rows.gutter.left
+    await pilot.click(rows, offset=(left + 4, top + n - int(rows.scroll_offset.y)), times=times)
+    await pilot.pause()
+
+
+# ---- タブ ----
+
+
 @pytest.mark.asyncio
 async def test_number_keys_and_clicks_switch_tabs(tmp_path):
     _, app = make_app(tmp_path)
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
-        assert app.active_tab == "now"
-        for key, name in (("2", "graph"), ("3", "ask"), ("4", "list"), ("1", "now")):
+        assert app.active_tab == "dashboard"
+        for key, name in (("2", "graph"), ("3", "asks"), ("4", "list"), ("1", "dashboard")):
             await pilot.press(key)
             await pilot.pause()
             assert app.active_tab == name
-        await pilot.click("#tabs Tab#--content-tab-ask")
+        await pilot.click("#tabs Tab#--content-tab-asks")
         await pilot.pause()
-        assert app.active_tab == "ask"
+        assert app.active_tab == "asks"
+
+
+@pytest.mark.asyncio
+async def test_old_tab_names_still_open(tmp_path):
+    _, app = make_app(tmp_path, tab="ask")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        assert app.active_tab == "asks"
+
+
+# ---- Dashboard ----
+
+
+@pytest.mark.asyncio
+async def test_dashboard_groups_asks_your_tasks_and_recent_standalone_work(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        assert dash.rows("dash-asks").border_title == "Asks · 3"
+        assert dash.rows("dash-tasks").border_title == "Your tasks · 1"
+        asks = row_texts(dash.rows("dash-asks"))
+        assert asks[0].startswith("◐ E2Eの約束を確かめるテスト")
+        assert not any("⇢" in t for t in asks)  # 答えると動く数は出さない
+        assert row_texts(dash.rows("dash-tasks"))[0].startswith("◐ ルーターで固定IPを振る")
+        standalone = row_texts(dash.rows("dash-standalone"))
+        assert [t.split()[1] for t in standalone] == ["検索のrecency", "README", "古いログの掃除"]
+        assert "Codex" in standalone[0] and "Linux" in standalone[0]
+        assert "Claude" in standalone[1] and "Mac mini" in standalone[1]
+        # Claude・外部の番で止まっているものの欄は無い（Listで見る）
+        assert not app.query("#stuck")
+        # 最初は先頭のaskの概要を右に出す
+        assert dash.overview.kind == "ask" and dash.overview.ref == 101
+        header = str(app.query_one("#header").render())
+        assert "Asks 3" in header and "Your tasks 1" in header
+
+
+@pytest.mark.asyncio
+async def test_selecting_a_task_shows_its_overview_and_double_click_opens_list_detail(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        tasks = dash.rows("dash-tasks")
+        key = tasks.rows[0].key
+        await click_row(pilot, tasks, key)
+        assert dash.overview.kind == "task" and dash.overview.activity_id == 31
+        assert app.active_tab == "dashboard"
+        await click_row(pilot, tasks, key, times=2)
+        await settle(app, pilot)
+        assert app.active_tab == "list"
+        assert app.list_tab.selected_activity == 31
+
+
+@pytest.mark.asyncio
+async def test_double_click_on_an_ask_jumps_to_the_asks_tab_with_it_open(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        asks = app.dashboard_tab.rows("dash-asks")
+        await click_row(pilot, asks, "ask:102", times=2)
+        await settle(app, pilot)
+        assert app.active_tab == "asks"
+        target = app.ask_tab.pane.flow.target
+        assert target is not None and target.ref == 102
+        assert isinstance(app.focused, AnswerBox)
+
+
+@pytest.mark.asyncio
+async def test_enter_on_standalone_work_opens_its_list_detail(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        standalone = dash.rows("dash-standalone")
+        await click_row(pilot, standalone, 50)
+        assert dash.overview.kind == "activity" and dash.overview.activity_id == 50
+        body = str(dash.query_one("#ov-body").render())
+        assert "Codex" in body and "search-tune" in body and "Linux" in body
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app.active_tab == "list" and app.list_tab.selected_activity == 50
+
+
+# ---- 題を付け直す ----
+
+
+@pytest.mark.asyncio
+async def test_rename_from_the_dashboard_saves_only_on_save(tmp_path):
+    client, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        await click_row(pilot, app.dashboard_tab.rows("dash-standalone"), 51)
+        await pilot.press("R")
+        await pilot.pause()
+        dialog = app.screen
+        assert isinstance(dialog, RenameDialog)
+        box = dialog.query_one("#title", Input)
+        assert box.value == "README の誤字を直す"
+        assert dialog.query_one("#save", Button).disabled  # 変えていなければ押せない
+        box.value = "READMEの誤字と言い回しを直す"
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert client.sent == [("rename", 51, "READMEの誤字と言い回しを直す")]
+        assert app.snapshot.activities[51]["title"] == "READMEの誤字と言い回しを直す"
+        assert "Renamed #51" in app.message[0]
+
+
+@pytest.mark.asyncio
+async def test_rename_cancel_sends_nothing_and_works_from_the_list(tmp_path):
+    client, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        await pilot.press("R")
+        await pilot.pause()
+        assert isinstance(app.screen, RenameDialog)
+        assert app.screen.activity_id == app.list_tab.selected_activity
+        await pilot.press("escape")
+        await settle(app, pilot)
+        assert client.sent == []
+
+
+# ---- セッションへ一言送る ----
+
+
+@pytest.mark.asyncio
+async def test_message_is_reviewed_with_session_machine_and_harness_before_send(tmp_path):
+    client, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        await click_row(pilot, app.dashboard_tab.rows("dash-standalone"), 50)
+        await pilot.press("m")
+        await pilot.pause()
+        dialog = app.screen
+        assert isinstance(dialog, MessageDialog)
+        dialog.query_one("#text", TextArea).load_text("recencyの重みを半分にして試して")
+        await pilot.click("#review-btn")
+        await pilot.pause()
+        review = str(dialog.query_one("#review-body").render())
+        assert "search-tune" in review and "Linux" in review and "Codex" in review
+        assert "recencyの重みを半分にして試して" in review
+        assert "Codex sessions may not wake" in str(dialog.query_one("#note").render())
+        assert client.sent == []  # 確かめる画面ではまだ送らない
+        await pilot.click("#back")
+        await pilot.pause()
+        assert client.sent == [] and not dialog.confirming
+        await pilot.click("#review-btn")
+        await pilot.pause()
+        await pilot.click("#send")
+        await settle(app, pilot)
+        assert client.sent == [("message", 50, "recencyの重みを半分にして試して", "s-50")]
+        assert "Sent to Codex search-tune on Linux" in app.message[0]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_message_cannot_be_reviewed_or_sent(tmp_path):
+    client, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        app.message_activity(51)
+        await pilot.pause()
+        await pilot.click("#review-btn")
+        await pilot.pause()
+        assert not app.screen.confirming
+        await pilot.press("escape")
+        await settle(app, pilot)
+        assert client.sent == []
+
+
+# ---- Asks ----
+
+
+@pytest.mark.asyncio
+async def test_asks_stay_grouped_and_render_question_and_context_as_markdown(tmp_path):
+    _, app = make_app(tmp_path, tab="asks")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot, 0.3)
+        texts = row_texts(app.ask_tab.rows)
+        assert texts[0].startswith("✶ CALMの設計思想を根から見直す")
+        assert any(t.startswith("Not in any orchestration") for t in texts)
+        assert not any("⇢" in t for t in texts)
+        pane = app.ask_tab.pane
+        context = pane.query_one("#context", Markdown)
+        assert context.display
+        assert "**全経路**" in context.source
+        assert pane.query_one("#question", Markdown).source.startswith("E2Eの約束")
+        assert "答えると動く" not in str(pane.query_one("#read").render())
+
+
+# ---- 答える（送り方の決まり） ----
 
 
 @pytest.mark.asyncio
 async def test_first_enter_arms_and_the_second_sends_after_the_wait(tmp_path):
-    client, app = make_app(tmp_path)
+    client, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         await write_answer(app, pilot, "Aで")
         await pilot.press("enter")
         await pilot.pause()
-        assert app.now_tab.pane.box.text == "Aで"  # 1回目のEnterでは何も起きない
+        pane = app.ask_tab.pane
+        assert pane.box.text == "Aで"  # 1回目のEnterでは何も起きない
         await pilot.press("enter")
         await pilot.pause()
-        assert app.now_tab.pane.flow.mode == COUNTDOWN
+        assert pane.flow.mode == COUNTDOWN
         assert client.sent == []  # 2秒の取り消し待ちの間は送らない
         await pilot.pause(2.3)
         await settle(app, pilot, 0.3)
         assert [s[:3] for s in client.sent] == [("answer", 101, "Aで")]
-        assert "#101 に答えた" in (app.now_tab.pane.flow.message or ("",))[0]
+        assert "Answered #101" in pane.flow.history, (pane.flow.message, pane.flow.history, app.message)
         assert not app.drafts.has_any()
 
 
 @pytest.mark.asyncio
 async def test_esc_in_the_wait_cancels_and_keeps_the_draft(tmp_path):
-    client, app = make_app(tmp_path)
+    client, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         await write_answer(app, pilot, "まだ")
@@ -81,26 +293,26 @@ async def test_esc_in_the_wait_cancels_and_keeps_the_draft(tmp_path):
         await pilot.pause(2.3)
         await settle(app, pilot)
         assert client.sent == []
-        assert app.now_tab.pane.box.text == "まだ"
+        assert app.ask_tab.pane.box.text == "まだ"
         assert app.drafts.get("answer:101") == "まだ"
 
 
 @pytest.mark.asyncio
 async def test_a_draft_comes_back_in_the_next_start(tmp_path):
-    _, app = make_app(tmp_path)
+    _, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         await write_answer(app, pilot, "書きかけ")
         await pilot.pause()
-    _, again = make_app(tmp_path)
+    _, again = make_app(tmp_path, tab="asks")
     async with again.run_test(size=SIZE) as pilot:
         await settle(again, pilot)
-        assert again.now_tab.pane.box.text == "書きかけ"
+        assert again.ask_tab.pane.box.text == "書きかけ"
 
 
 @pytest.mark.asyncio
 async def test_a_rewritten_ask_is_not_answered_and_the_draft_stays(tmp_path):
-    client, app = make_app(tmp_path)
+    client, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         await write_answer(app, pilot, "Bで")
@@ -108,11 +320,11 @@ async def test_a_rewritten_ask_is_not_answered_and_the_draft_stays(tmp_path):
         await pilot.press("enter", "enter")
         await pilot.pause(2.3)
         await settle(app, pilot, 0.3)
-        pane = app.now_tab.pane
+        pane = app.ask_tab.pane
         assert len(client.sent) == 1
         assert client.world.asks[101]["status"] == "open"
         assert pane.box.text == "Bで"
-        assert "書き換わ" in pane.flow.message[0]
+        assert "rewritten" in pane.flow.message[0]
         # 新しい版を出し直したので、確かめてから送れば通る
         await pilot.press("enter", "enter")
         await pilot.pause(2.3)
@@ -122,19 +334,19 @@ async def test_a_rewritten_ask_is_not_answered_and_the_draft_stays(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_choice_button_fills_the_draft_without_sending(tmp_path):
-    client, app = make_app(tmp_path)
+    client, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
-        button = next(b for b in app.now_tab.pane.query(Button) if b.name == "choice-0")
+        button = next(b for b in app.ask_tab.pane.query(Button) if b.name == "choice-0")
         await pilot.click(button)
         await pilot.pause()
-        assert app.now_tab.pane.box.text == "A 全経路を通す"
+        assert app.ask_tab.pane.box.text == "A 全経路を通す"
         assert client.sent == []
 
 
 @pytest.mark.asyncio
 async def test_q_with_a_draft_asks_once_more_before_quitting(tmp_path):
-    _, app = make_app(tmp_path)
+    _, app = make_app(tmp_path, tab="asks")
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         await write_answer(app, pilot, "残す")
@@ -159,10 +371,124 @@ async def test_q_without_drafts_quits_at_once(tmp_path):
         assert not app.is_running
 
 
+# ---- Graph ----
+
+
+def _cell_of(view: GraphView, activity_id: int) -> tuple[int, int]:
+    x, y = view.picture.where(activity_id)
+    return x + 3 - int(view.scroll_offset.x), y - int(view.scroll_offset.y)
+
+
 @pytest.mark.asyncio
-async def test_narrow_terminal_still_shows_the_queue_and_the_answer(tmp_path):
+async def test_node_tooltips_show_the_question_or_the_state_sessions_and_last_log(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        ask_tip = graph.describe(3).plain
+        assert "E2Eの約束を確かめるテスト" in ask_tip
+        assert "全経路" in ask_tip  # 背景の頭も出す
+        live_tip = graph.describe(4).plain
+        assert "円卓 設計限界の見直し" in live_tip
+        assert "Status  In progress" in live_tip
+        assert "Claude · Mac mini" in live_tip
+        assert "Last  円卓 設計限界の見直しを進めた" in live_tip
+        # マウスを載せると、その点の説明が出る
+        view = graph.view
+        await pilot.hover(view, offset=_cell_of(view, 3))
+        await pilot.pause()
+        assert view.hovered == 3
+        assert view.tooltip is not None and "E2Eの約束" in view.tooltip.plain
+
+
+@pytest.mark.asyncio
+async def test_clicking_a_node_opens_actions_and_an_ask_node_can_be_answered(tmp_path):
+    client, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        view = graph.view
+        await pilot.click(view, offset=_cell_of(view, 4))
+        await pilot.pause()
+        assert graph.drawer_open and graph.picked == 4 and not graph.answering
+        answer = next(b for b in graph.query("#node-actions Button").results(Button) if b.name == "answer")
+        assert not answer.display  # 動いている点には答えるものが無い
+        rename = next(b for b in graph.query("#node-actions Button").results(Button) if b.name == "rename")
+        await pilot.click(rename)
+        await pilot.pause()
+        assert isinstance(app.screen, RenameDialog) and app.screen.activity_id == 4
+        await pilot.press("escape")
+        await pilot.pause()
+        # askで止まっている点: Answerで答える欄が開く
+        await pilot.click(view, offset=_cell_of(view, 3))
+        await pilot.pause()
+        assert graph.picked == 3
+        answer = next(b for b in graph.query("#node-actions Button").results(Button) if b.name == "answer")
+        assert answer.display
+        await pilot.click(answer)
+        await pilot.pause()
+        assert graph.answering and graph.pane.flow.target.ref == 101
+        assert isinstance(app.focused, AnswerBox)
+        assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_node_actions_message_status_and_detail(tmp_path):
+    client, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        graph.open_node(4)
+        await pilot.pause()
+
+        def button(name):
+            return next(b for b in graph.query("#node-actions Button").results(Button) if b.name == name)
+
+        await pilot.click(button("message"))
+        await pilot.pause()
+        assert isinstance(app.screen, MessageDialog)
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.click(button("status"))
+        await pilot.pause()
+        await pilot.click("#st-snoozed")
+        await settle(app, pilot)
+        assert client.sent == [("status", 4, "snoozed", None)]
+        graph.open_node(5)
+        await pilot.pause()
+        await pilot.click(button("open"))
+        await settle(app, pilot)
+        assert app.active_tab == "list" and app.list_tab.selected_activity == 5
+
+
+@pytest.mark.asyncio
+async def test_v_switches_to_goal_dependencies_and_back(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        await pilot.press("v")
+        await pilot.pause()
+        assert graph.mode == GOALS and graph.view.mode == GOALS
+        text = graph.view.picture.text()
+        assert "◎ zoneとのやりとり □□□□ 0/3" in text
+        assert "1 yours" in text
+        assert row_texts(graph.orch_list)[0].startswith("◎ CALMの設計思想")
+        assert graph.query_one("#graph-side").border_title == "Goal groups"
+        assert "全経路" not in graph.describe(1).plain and "Goal  open" in graph.describe(1).plain
+        await pilot.press("v")
+        await pilot.pause()
+        assert graph.mode == ACTIVITIES and graph.view.mode == ACTIVITIES
+
+
+# ---- 狭い端末 ----
+
+
+@pytest.mark.asyncio
+async def test_narrow_terminal_still_shows_the_lists_and_the_overview(tmp_path):
     _, app = make_app(tmp_path)
     async with app.run_test(size=(80, 30)) as pilot:
         await settle(app, pilot)
         assert app.has_class("-narrow")
-        assert app.now_tab.pane.ask is not None
+        assert app.dashboard_tab.overview.kind == "ask"
+        assert app.dashboard_tab.rows("dash-asks").size.height > 0

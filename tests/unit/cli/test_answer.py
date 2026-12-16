@@ -40,7 +40,7 @@ def test_any_cancel_during_the_countdown_keeps_the_draft_and_goes_back_to_editin
     assert flow.cancel() is True
     assert flow.mode == an.EDIT
     assert flow.tick(5.0) is None
-    assert flow.message == ("送信を取り消した。下書きはそのまま", an.WARN)
+    assert flow.message == ("Send cancelled. The draft is kept", an.WARN)
     # Enterも取り消しに使われる（送り直しには、もう一度Enter 2回）
     flow.press_enter("はい", now=6.0)
     flow.press_enter("はい", now=6.1)
@@ -69,7 +69,7 @@ def test_empty_draft_is_never_sent():
     assert flow.press_enter("  \n ", now=0.0) == an.EMPTY
     assert flow.press_enter("", now=0.1) == an.EMPTY
     assert flow.mode == an.EDIT
-    assert flow.message == ("空なので送らない", an.WARN)
+    assert flow.message == ("Empty, so nothing is sent", an.WARN)
 
 
 def test_withdraw_is_refused_for_answered_and_dismiss_for_open_asks():
@@ -87,22 +87,22 @@ def test_failed_send_returns_to_editing_and_a_409_says_the_ask_was_rewritten():
     flow.tick(3.0)
     flow.on_error("届かない")
     assert flow.mode == an.EDIT
-    assert flow.message[1] == an.ERROR and "下書きは残してある" in flow.message[0]
+    assert flow.message[1] == an.ERROR and "the draft is kept" in flow.message[0]
     flow.press_enter("はい", now=4.0)
     flow.press_enter("はい", now=4.1)
     flow.tick(7.0)
     flow.on_error("ask was rewritten", status=409)
-    assert flow.message[1] == an.WARN and "書き換わっていた" in flow.message[0]
+    assert flow.message[1] == an.WARN and "rewritten" in flow.message[0]
 
 
-def test_successful_send_closes_the_target_and_says_how_many_works_it_reaches():
+def test_successful_send_closes_the_target_and_says_it_was_answered():
     flow = _flow()
     flow.press_enter("はい", now=0.0)
     flow.press_enter("はい", now=0.1)
     flow.tick(3.0)
     flow.on_ok({"blocked_activities": [3, 4]})
     assert flow.target is None
-    assert flow.message == ("#7 に答えた（止めていた作業 2 件に届く）", an.INFO)
+    assert flow.message == ("Answered #7", an.INFO)
 
 
 def test_an_ask_closed_elsewhere_blocks_sending_but_keeps_the_draft():
@@ -110,7 +110,7 @@ def test_an_ask_closed_elsewhere_blocks_sending_but_keeps_the_draft():
     flow.press_enter("はい", now=0.0)
     flow.press_enter("はい", now=0.1)
     flow.refresh(_ask(status="answered"), has_draft=True)
-    assert flow.closed is not None and "回答済み" in flow.closed
+    assert flow.closed is not None and "answered" in flow.closed
     assert flow.mode == an.EDIT  # 送信待ちだったものも止める
     assert flow.tick(5.0) is None
     assert flow.press_enter("はい", now=6.0) == an.BLOCKED
@@ -126,7 +126,7 @@ def test_a_rewritten_ask_stops_the_countdown_and_pins_the_new_version():
     assert fresh is not None and fresh.version == "v2"
     assert flow.target.version == "v2"
     assert flow.mode == an.EDIT
-    assert "書き換わった" in flow.message[0]
+    assert "rewritten" in flow.message[0]
     assert flow.refresh(_ask(version="v2"), has_draft=True) is None  # 同じ版なら何もしない
 
 
@@ -150,7 +150,7 @@ def test_condition_targets_name_the_statement_on_success():
     submit = flow.tick(3.0)
     assert submit.target.kind == an.SATISFY and submit.target.ref == 901 and not submit.target.is_ask
     flow.on_ok({})
-    assert flow.message == ("「ルーターで固定IPを振る」を済みにした", an.INFO)
+    assert flow.message == ('Marked "ルーターで固定IPを振る" done', an.INFO)
 
 
 def test_drafts_are_kept_in_a_file_and_restored(tmp_path):

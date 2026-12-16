@@ -49,7 +49,9 @@ class World:
         self.asks: dict[int, dict] = {}
         self.children: dict[int, list[int]] = {}
         self.conditions: dict[int, list[dict]] = {}
+        self.goal_links: dict[int, list[int]] = {}
         self._cond_id = 900
+        self.session_seq = 0
 
     def act(
         self,
@@ -66,6 +68,8 @@ class World:
         started_min: float = 10,
         reason: str = "",
         tags: tuple[str, ...] = ("domain:calm",),
+        harness: str = "claude_code",
+        alias: str | None = None,
     ) -> dict:
         if status is None:
             status = "completed" if kind == "done" else ("in_progress" if kind in ("live", "working", "ask", "human") else "pending")
@@ -105,19 +109,39 @@ class World:
             "is_orch": orch,
             "unblocks": 0,
             "session": None,
+            "sessions": [],
         }
         if kind == "live":
             item["session"] = {
                 "host": host or "Mac mini",
-                "harness": "claude-code",
+                "harness": harness,
                 "cwd": "/Users/me/calm",
                 "started_at": utc(started_min),
                 "last_heartbeat_at": utc(1),
             }
+        if kind in ("live", "working", "ask", "human", "stalled") or host:
+            self.session_seq += 1
+            sid = f"{self.session_seq:04x}" * 8
+            item["sessions"] = [
+                {
+                    "session_id": f"s-{id}",
+                    "short_id": sid[:8],
+                    "alias": alias,
+                    "harness": harness,
+                    "host": host or "Mac mini",
+                    "alive": kind != "stalled",
+                    "last_checkin_at": utc(min(hours * 60, 600)),
+                    "last_heartbeat_at": utc(1 if kind != "stalled" else hours * 60),
+                }
+            ]
         self.acts[id] = item
         if parent is not None:
             self.children.setdefault(parent, []).append(id)
         return item
+
+    def goal_needs(self, owner: int, activity_id: int) -> None:
+        """ownerのゴールに、別の作業（多くは別のゴールを持つ作業）を条件として結ぶ。"""
+        self.goal_links.setdefault(owner, []).append(activity_id)
 
     def human_task(self, activity_id: int, statement: str) -> dict:
         self._cond_id += 1
@@ -205,6 +229,23 @@ class World:
         for owner, conds in self.conditions.items():
             goal = acts[owner].get("goal") or {"goal_id": owner, "statement": "", "closed": False, "verdict": None, "conditions": []}
             goal["conditions"] = list(goal["conditions"]) + conds
+            acts[owner]["goal"] = goal
+        for owner, linked in self.goal_links.items():
+            goal = acts[owner].get("goal") or {"goal_id": owner, "statement": f"{acts[owner]['title']}を終える", "closed": False, "verdict": None, "conditions": []}
+            goal["conditions"] = list(goal["conditions"]) + [
+                {
+                    "id": 700 + k,
+                    "statement": acts[k]["title"],
+                    "actor": "claude",
+                    "state": "satisfied" if acts[k]["status"] == "completed" else "open",
+                    "bound_type": "activity",
+                    "bound_id": k,
+                    "bound_status": acts[k]["status"],
+                    "created_at": utc(500),
+                    "updated_at": utc(500),
+                }
+                for k in linked
+            ]
             acts[owner]["goal"] = goal
         for i, a in acts.items():
             for d in a["depends_on"]:
@@ -314,6 +355,14 @@ def sample_world() -> World:
     w.human_task(31, "ルーターで固定IPを振る")
 
     w.act(40, "家計の見直し", "ask", hours=30, tags=("domain:life",))
+    # どの統合にも入っていない、最近触った作業（後ろにセッションがいる）
+    w.act(50, "検索のrecency boostを試す", "live", hours=0, host="Linux", harness="codex", alias="search-tune", started_min=18)
+    w.act(51, "README の誤字を直す", "working", hours=2, host="Mac mini", alias="readme-fix")
+    w.act(52, "古いログの掃除", "stalled", hours=9, host="Mac mini", reason="9時間記録が無い")
+
+    # ゴールどうしのつながり: 統合のゴールが、別の統合を条件に持つ
+    w.goal_needs(30, 20)
+    w.goal_needs(1, 30)
 
     w.ask(
         101,
@@ -322,8 +371,9 @@ def sample_world() -> World:
         choices=["A 全経路を通す", "B 主要3経路だけ"],
         recommended="A 全経路を通す",
         context=(
-            "E2Eで「書いた記録が次のセッションで読める」約束を確かめたい。\n"
-            "全経路を通すと時間はかかるが、漏れが無い。主要3経路だけなら今日中に回せる。\n"
+            "E2Eで「書いた記録が次のセッションで読める」約束を確かめたい。\n\n"
+            "- **全経路**: 時間はかかるが、漏れが無い\n"
+            "- **主要3経路**: 今日中に回せる\n\n"
             "どちらでも核の数とzoneの作業はこの基準を待っている。"
         ),
         minutes=200,
@@ -397,6 +447,17 @@ class FakeClient:
         self._maybe_fail()
         self.world.acts[activity_id]["status"] = status
         return {"id": activity_id, "status": status}
+
+    def rename(self, activity_id: int, title: str) -> dict:
+        self.sent.append(("rename", activity_id, title))
+        self._maybe_fail()
+        self.world.acts[activity_id]["title"] = title
+        return {"activity_id": activity_id, "title": title, "status": self.world.acts[activity_id]["status"]}
+
+    def send_message(self, activity_id: int, text: str, session_id: str | None = None, alias: str | None = None) -> dict:
+        self.sent.append(("message", activity_id, text, session_id))
+        self._maybe_fail()
+        return {"ask_id": 999, "activity_id": activity_id, "delivery": "ask_waiter", "target": {"session_id": session_id}}
 
     def list_asks(self, view: str) -> dict:
         snap = self.world.snapshot()

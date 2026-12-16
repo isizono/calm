@@ -1,17 +1,37 @@
-/* CALMのTUIの見た目。色は palette.py の様式と揃える。 */
+/* CALMのTUIの見た目。色は palette.py（テーマ calm）と揃える。 */
 
 Screen {
     layout: vertical;
+    background: $background;
 }
 
-#counts {
+#header {
     height: 1;
     padding: 0 1;
-    background: $boost;
+    background: $surface;
 }
 
 #tabs {
     height: 1fr;
+}
+
+Tabs {
+    background: $surface;
+}
+
+Tab {
+    color: $text-muted;
+    padding: 0 2;
+}
+
+Tab.-active {
+    color: $text;
+    text-style: bold;
+}
+
+Tabs .underline--bar {
+    color: $primary;
+    background: $panel;
 }
 
 TabPane {
@@ -20,29 +40,53 @@ TabPane {
 
 #running {
     height: 1;
-    background: $boost;
+    background: $surface;
 }
 
 #hints {
     height: 1;
+    background: $surface;
 }
 
-NowTab, GraphTab, AskTab, ListTab {
+DashboardTab, GraphTab, AskTab, ListTab {
     height: 1fr;
 }
 
+/* 丸い枠に題を載せた欄 */
+.panel {
+    border: round $border;
+    border-title-color: $text-muted;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+    background: $background;
+    padding: 0 1;
+}
+
+.panel:focus-within {
+    border: round $primary;
+    border-title-color: $text;
+}
+
+.panel.-you {
+    border-title-color: $warning;
+}
+
+Button {
+    min-width: 6;
+}
+
 /* 狭い端末: 右の欄を下へ落とす（左右に並べず、上下に積む） */
-.-narrow NowTab #now-main {
+.-narrow DashboardTab #dash-main {
     layout: vertical;
 }
 
-.-narrow NowTab #now-left {
+.-narrow DashboardTab #dash-left {
     width: 100%;
-    height: 45%;
+    height: 55%;
 }
 
-.-narrow NowTab #now-orchs {
-    max-height: 4;
+.-narrow DashboardTab #dash-orchs {
+    max-height: 5;
 }
 
 .-narrow AskTab {
@@ -63,10 +107,30 @@ NowTab, GraphTab, AskTab, ListTab {
     height: 50%;
 }
 
-.-narrow GraphTab #graph-orchs {
-    width: 20;
+.-narrow GraphTab #graph-side {
+    width: 22;
 }
 
-.-narrow GraphTab #graph-answer {
+.-narrow GraphTab #graph-drawer {
     width: 60%;
+}
+
+/* 欄の中の並びは地の色に揃え、スクロールバーは目立たせない */
+RowList, GraphView, VerticalScroll, Markdown {
+    background: $background;
+    scrollbar-background: $background;
+    scrollbar-background-hover: $background;
+    scrollbar-background-active: $background;
+    scrollbar-color: $panel-lighten-2;
+    scrollbar-color-hover: $primary 60%;
+    scrollbar-color-active: $primary;
+    scrollbar-corner-color: $background;
+}
+
+#running, #header {
+    background: $surface;
+}
+
+#running {
+    scrollbar-size: 0 0;
 }

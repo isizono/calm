@@ -46,11 +46,11 @@ def test_row_fits_the_width_and_shows_glyph_label_reason_and_age():
 def test_row_without_reason_shows_the_last_log_and_children_show_their_breakdown():
     working = _item(stop={"kind": "working", "holder": "claude", "label": "進行中", "reason": ""},
                     last_log={"title": "描画を書いた"})
-    assert "最後: 描画を書いた" in render.plain(render.row_line(working, 100, labels=LABELS))
+    assert "last: 描画を書いた" in render.plain(render.row_line(working, 100, labels=LABELS))
     parent = _item(stop={"kind": "children", "holder": "human", "label": "子待ち", "reason": "#8 x"},
                    children_summary={"total": 3, "open": 2, "by_kind": {"ask": 1, "stalled": 1, "done": 1}})
     text = render.plain(render.row_line(parent, 120, labels=LABELS))
-    assert "子3（開2）: 人の回答待ち1・止まってる1" in text
+    assert "3 children (2 open): 人の回答待ち1 · 止まってる1" in text
 
 
 def test_completed_child_counts_as_done_in_progress():
@@ -60,9 +60,9 @@ def test_completed_child_counts_as_done_in_progress():
         {"id": 2, "statement": "見てもらう", "actor": "human", "state": "open", "bound_type": None},
     ]}
     lines = [render.plain(line) for line in render.detail_lines(_item(goal=goal), {}, 80, LABELS, [2], progress=None)]
-    assert any(line.startswith("進み具合 ■■■■■□□□□□ 1/2  y 済み / n 不要") for line in lines)
-    assert "      ■ Claude: 子  → #9（完了）" in lines
-    assert "  [1] □ 人: 見てもらう" in lines
+    assert any(line.startswith("Progress ■■■■■□□□□□ 1/2  y done / n not needed") for line in lines)
+    assert "      ■ Claude: 子  → #9 (Done)" in lines
+    assert "  [1] □ You: 見てもらう" in lines
 
 
 def test_detail_shows_last_work_branch_pr_and_logs_from_progress():
@@ -77,17 +77,17 @@ def test_detail_shows_last_work_branch_pr_and_logs_from_progress():
         "materials": [],
     }
     lines = [render.plain(line) for line in render.detail_lines(
-        _item(), {}, 80, LABELS, [], progress=progress, pr_states={"https://github.com/o/r/pull/3": "マージ済み"})]
+        _item(), {}, 80, LABELS, [], progress=progress, pr_states={"https://github.com/o/r/pull/3": "merged"})]
     text = "\n".join(lines)
-    assert "直した" in lines[lines.index(next(x for x in lines if x.startswith("最後にやったこと"))) + 1]
+    assert "直した" in lines[lines.index(next(x for x in lines if x.startswith("Last done"))) + 1]
     assert "    幅を直した" in lines
-    assert "  PR  o/r#3  マージ済み" in lines
+    assert "  PR  o/r#3  merged" in lines
     assert "  ⎇   feature/x" in lines
-    assert "mini:/w" in text and "終わった" in text
-    assert any(line.startswith("記録 新しい順 2/5") for line in lines)
+    assert "mini:/w" in text and "ended" in text
+    assert any(line.startswith("Logs, newest first 2/5") for line in lines)
 
 
 def test_detail_says_it_is_still_reading_until_progress_arrives():
     lines = [render.plain(line) for line in render.detail_lines(_item(), {}, 60, LABELS, [], progress=None)]
-    assert "  記録を読んでいる…" in lines
-    assert "  ログが無い" in lines
+    assert "  Reading the records…" in lines
+    assert "  No logs" in lines

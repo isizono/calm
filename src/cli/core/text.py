@@ -401,11 +401,11 @@ def plain(line: Line) -> str:
 
 
 _STATUS_TEXT = {
-    "open": "回答待ち",
-    "answered": "回答済み・振り分け待ち",
-    "promoted": "決定にした",
-    "dismissed": "見送り",
-    "withdrawn": "取り下げ",
+    "open": "Open",
+    "answered": "Answered · to triage",
+    "promoted": "Promoted",
+    "dismissed": "Dismissed",
+    "withdrawn": "Withdrawn",
 }
 
 
@@ -430,18 +430,18 @@ def _parse_utc(utc_text: str | None) -> datetime | None:
 
 
 def age_text(utc_text: str | None, now: datetime | None = None) -> str:
-    """DBのUTC時刻から今までの経過を「12分前」「5時間前」「3日前」の形にする。読めなければ空文字。"""
+    """DBのUTC時刻から今までの経過を「12m ago」「5h ago」「3d ago」の形にする。読めなければ空文字。"""
     moment = _parse_utc(utc_text)
     if moment is None:
         return ""
     seconds = max(((now or datetime.now(UTC)) - moment).total_seconds(), 0)
     if seconds < 60:
-        return "たった今"
+        return "just now"
     if seconds < 3600:
-        return f"{int(seconds // 60)}分前"
+        return f"{int(seconds // 60)}m ago"
     if seconds < 86400:
-        return f"{int(seconds // 3600)}時間前"
-    return f"{int(seconds // 86400)}日前"
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
 
 
 _TITLE_PREFIX_RE = re.compile(r"^\s*(\[[^\]]{1,12}\]\s*)+")
@@ -462,14 +462,14 @@ def work_label(ask: dict, width: int = 24) -> str:
     titles = [t for t in titles if t]
     if not titles:
         return ""
-    suffix = f" ほか{len(titles) - 1}件" if len(titles) > 1 else ""
+    suffix = f" +{len(titles) - 1} more" if len(titles) > 1 else ""
     return truncate(titles[0], max(width - text_width(suffix), 4)) + suffix
 
 
 def status_text(ask: dict) -> str:
     status = ask.get("status", "?")
     if status == "answered" and ask.get("triage") is not None:
-        return "回答済み"
+        return "Answered"
     return _STATUS_TEXT.get(status, status)
 
 
@@ -483,7 +483,7 @@ def _section(out: list[Line], title: str, width: int) -> None:
 def _later_records(out: list[Line], ask: dict, width: int) -> None:
     later = ask.get("later_records") or []
     if later:
-        _section(out, "この後にできた関係しそうな記録（もう済んでいないか先に見る）", width)
+        _section(out, "Related records made later (check whether it is already settled)", width)
         for record in later:
             line = f"{record.get('type')} {record.get('title')}  {local_time(record.get('created_at'))}"
             out.extend(wrap_segments([(line, NORMAL)], width, ("• ", ACCENT), ("  ", NORMAL)))
@@ -497,28 +497,28 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
     out: list[Line] = []
     meta = f"#{ask.get('id_raw')}  {status_text(ask)}"
     if ask.get("kind") == "meta":
-        meta += "  メタask"
-    meta += f"  初出 {local_time(ask.get('first_seen_at'))}"
+        meta += "  meta"
+    meta += f"  first seen {local_time(ask.get('first_seen_at'))}"
     age = age_text(ask.get("first_seen_at"))
     if age:
-        meta += f"（{age}）"
+        meta += f" ({age})"
     if (ask.get("occurrence_count") or 1) > 1:
-        meta += f"  {ask['occurrence_count']}回目（最後 {local_time(ask.get('last_seen_at'))}）"
+        meta += f"  asked {ask['occurrence_count']}x (last {local_time(ask.get('last_seen_at'))})"
     out.extend(wrap_segments([(meta, DIM)], width))
     blocks = ask.get("blocks") or []
     if blocks:
-        names = "、".join(f"{b.get('title')}（{b.get('status')}）" for b in blocks)
-        out.extend(wrap_segments([(names, NORMAL)], width, ("止めている作業: ", DIM)))
+        names = ", ".join(f"{b.get('title')} ({b.get('status')})" for b in blocks)
+        out.extend(wrap_segments([(names, NORMAL)], width, ("Blocks: ", DIM)))
     tags = ask.get("tags") or []
     if tags:
-        out.extend(wrap_segments([(", ".join(tags), DIM)], width, ("タグ: ", DIM)))
+        out.extend(wrap_segments([(", ".join(tags), DIM)], width, ("Tags: ", DIM)))
 
-    _section(out, "問い", width)
+    _section(out, "Question", width)
     out.extend(render_markdown(ask.get("question") or "", width))
 
     choices = ask.get("choices") or []
     if choices:
-        title = "選択肢（数字キーで下書きに入る）" if ask.get("status") == "open" else "選択肢"
+        title = "Choices  pick one to put it in the draft" if (ask.get("status") or "open") == "open" else "Choices"
         _section(out, title, width)
         for number, choice in enumerate(choices, start=1):
             out.extend(wrap_segments(parse_inline(choice), width, (f" [{number}] ", ACCENT)))
@@ -529,24 +529,24 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
     if background_first:
         _later_records(out, ask, width)
         if ask.get("context"):
-            _section(out, "背景", width)
+            _section(out, "Context", width)
             out.extend(render_markdown(ask["context"], width))
 
     if ask.get("answer_body"):
-        _section(out, f"回答 {local_time(ask.get('answered_at'))}", width)
+        _section(out, f"Answer {local_time(ask.get('answered_at'))}", width)
         out.extend(render_markdown(ask["answer_body"], width))
     if ask.get("triage"):
-        verdict = "決定にした" if ask["triage"] == "promote" else "見送り"
+        verdict = "promoted" if ask["triage"] == "promote" else "dismissed"
         reason = ask.get("triage_reason") or ""
-        out.extend(wrap_segments([(reason, NORMAL)], width, (f"振り分け: {verdict} ", DIM)))
+        out.extend(wrap_segments([(reason, NORMAL)], width, (f"Triage: {verdict} ", DIM)))
     if ask.get("withdraw_reason"):
-        _section(out, f"取り下げ {local_time(ask.get('withdrawn_at'))}", width)
+        _section(out, f"Withdrawn {local_time(ask.get('withdrawn_at'))}", width)
         out.extend(render_markdown(ask["withdraw_reason"], width))
 
     if not background_first:
         _later_records(out, ask, width)
 
     if ask.get("context") and not background_first:
-        _section(out, "背景", width)
+        _section(out, "Context", width)
         out.extend(render_markdown(ask["context"], width))
     return out

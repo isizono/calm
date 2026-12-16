@@ -16,7 +16,7 @@ VIEW_RUNNING = "running"
 VIEW_ALL = "all"
 VIEW_RESTING = "resting"
 VIEWS = (VIEW_STUCK, VIEW_RUNNING, VIEW_ALL, VIEW_RESTING)
-VIEW_LABELS = {VIEW_STUCK: "止まってる", VIEW_RUNNING: "作業中", VIEW_ALL: "全部", VIEW_RESTING: "寝かせ"}
+VIEW_LABELS = {VIEW_STUCK: "Stuck", VIEW_RUNNING: "Running", VIEW_ALL: "All", VIEW_RESTING: "Resting"}
 
 # モード
 BROWSE = "browse"
@@ -29,10 +29,10 @@ INPUT_COMPLETE = "complete"
 INPUT_SATISFY = "satisfied"
 INPUT_WAIVE = "waived"
 INPUT_PROMPTS = {
-    INPUT_QUERY: "語で絞る",
-    INPUT_COMPLETE: "完了にする理由（空でもよい）",
-    INPUT_SATISFY: "どう済んだか（必須）",
-    INPUT_WAIVE: "なぜ要らないか（必須）",
+    INPUT_QUERY: "Filter by words",
+    INPUT_COMPLETE: "Why it is done (optional)",
+    INPUT_SATISFY: "How it was done (required)",
+    INPUT_WAIVE: "Why it is not needed (required)",
 }
 
 INFO = "info"
@@ -44,16 +44,33 @@ KIND_ORDER = (
     "ask", "human", "dep", "external", "close", "judge", "children",
     "stalled", "unstarted", "live", "working", "idle", "resting", "done",
 )
+# 止まり方の英語の名前（画面の札に出す）
+KIND_LABELS = {
+    "ask": "Your answer",
+    "human": "Your task",
+    "dep": "Blocked",
+    "external": "External",
+    "close": "Close it",
+    "judge": "To judge",
+    "children": "Children",
+    "stalled": "Stalled",
+    "unstarted": "Not picked up",
+    "live": "Live",
+    "working": "Working",
+    "idle": "Idle",
+    "resting": "Resting",
+    "done": "Done",
+}
 STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"})
 RUNNING_KINDS = frozenset({"live", "working"})
 HOLDER_ORDER = ("human", "external", "claude", "none")
-HOLDER_LABELS = {"human": "人", "external": "外部", "claude": "Claude", "none": "なし"}
+HOLDER_LABELS = {"human": "You", "external": "External", "claude": "Claude", "none": "Nobody"}
 STATUS_LABELS = {
-    "completed": "完了",
-    "snoozed": "寝かせ",
-    "shelved": "棚上げ",
-    "pending": "未着手",
-    "in_progress": "進行中",
+    "completed": "Done",
+    "snoozed": "Snoozed",
+    "shelved": "Shelved",
+    "pending": "Pending",
+    "in_progress": "In progress",
 }
 # 人が済み・不要にできる条件の担い手（Claudeの条件はClaudeが閉じる）
 RESOLVABLE_ACTORS = ("human", "external")
@@ -172,13 +189,13 @@ class ListState:
     def filter_text(self) -> str:
         parts = []
         if self.holder_filter:
-            parts.append(f"担い手={HOLDER_LABELS.get(self.holder_filter, self.holder_filter)}")
+            parts.append(f"holder={HOLDER_LABELS.get(self.holder_filter, self.holder_filter)}")
         if self.kind_filter:
-            parts.append(f"止まり方={self.kind_label(self.kind_filter)}")
+            parts.append(f"kind={self.kind_label(self.kind_filter)}")
         if self.domain_filter:
-            parts.append(f"ドメイン={self.domain_filter}")
+            parts.append(f"domain={self.domain_filter}")
         if self.query:
-            parts.append(f"語={self.query}")
+            parts.append(f"words={self.query}")
         return "  ".join(parts)
 
     def kind_label(self, kind: str) -> str:
@@ -200,7 +217,8 @@ class ListState:
     def set_board(self, board: dict) -> None:
         self.items = {item["id"]: item for item in board.get("activities", [])}
         self.counts = dict(board.get("counts") or {})
-        self.kind_labels = dict(board.get("kind_labels") or {})
+        # 画面の部品は英語にそろえる（サーバーの日本語の名前は使わない）
+        self.kind_labels = dict(KIND_LABELS)
         self.progress = {}
         self.loaded = True
         if self.domain_filter and self.domain_filter not in self.domains():
@@ -271,7 +289,7 @@ class ListState:
     def jump_to(self, activity_id: int) -> bool:
         """そのアクティビティを選ぶ。今の表示に無ければ全部に切り替え、絞り込みを外して探す。"""
         if activity_id not in self.items:
-            self.set_message(f"#{activity_id} は一覧に載っていない", WARN)
+            self.set_message(f"#{activity_id} is not on the list", WARN)
             return False
         for n, row in enumerate(self.rows):
             if row.id == activity_id:
@@ -289,7 +307,7 @@ class ListState:
         self.selected_id = activity_id
         self.rebuild()
         if self.current is None or self.current["id"] != activity_id:
-            self.set_message(f"#{activity_id} を一覧で見つけられなかった", WARN)
+            self.set_message(f"Could not find #{activity_id} on the list", WARN)
             return False
         return True
 
@@ -316,7 +334,7 @@ class ListState:
             return self._handle_pick_key(key)
         if pasted and key in _WRITE_KEYS:
             # 貼り付けや日本語入力の確定でまとめて届いた文字を、状態を変える操作として扱わない
-            self.set_message("まとめて届いたキーでは状態を変えない。1つずつ押して", WARN)
+            self.set_message("Keys that arrive in a burst do not change status. Press them one by one", WARN)
             return []
         return self._handle_browse_key(key)
 
@@ -353,18 +371,18 @@ class ListState:
         elif key == "@":
             self.holder_filter = None if self.holder_filter == "human" else "human"
             self.rebuild()
-            self.set_message("人が持っている所だけ" if self.holder_filter else "担い手の絞り込みを外した")
+            self.set_message("Only what you hold" if self.holder_filter else "Holder filter cleared")
         elif key == "P":
             if item is not None:
                 progress = self.progress.get(item["id"])
                 prs = (progress or {}).get("prs") or []
                 if progress is None:
                     # 記録は選んだ後で読むので、選んだ直後はまだ分からない
-                    self.set_message("記録をまだ読んでいる。読めてからもう一度 P を押して")
+                    self.set_message("Still reading the records. Press P again once they load")
                 elif progress.get("error"):
-                    self.set_message("記録を読めなかったのでPRが分からない（r で読み直す）", WARN)
+                    self.set_message("Could not read the records, so the PRs are unknown (r to reload)", WARN)
                 elif not prs:
-                    self.set_message("この作業の記録にPRのURLが無い", WARN)
+                    self.set_message("No PR URL in this work's records", WARN)
                 else:
                     return [Effect("pr_status", activity_id=item["id"])]
         elif key == "d":
@@ -376,15 +394,15 @@ class ListState:
                 self.kind_filter = self.holder_filter = self.domain_filter = None
                 self.query = ""
                 self.rebuild()
-                self.set_message("絞り込みを外した")
+                self.set_message("Filters cleared")
         elif key == "z":
             self.include_resting = not self.include_resting
-            self.set_message("寝かせ・棚上げも出す" if self.include_resting else "寝かせ・棚上げを隠す")
+            self.set_message("Showing snoozed and shelved" if self.include_resting else "Hiding snoozed and shelved")
             return [Effect("reload")]
         elif key == "x":
             self.show_done = not self.show_done
             self.rebuild()
-            self.set_message("全部に完了した作業も出す" if self.show_done else "全部の完了した作業を隠す")
+            self.set_message("All now shows done work" if self.show_done else "All now hides done work")
         elif key == "o":
             self._go_root_cause(item)
         elif key == "u":
@@ -395,12 +413,12 @@ class ListState:
         elif key in ("s", "S", "p"):
             status = {"s": "snoozed", "S": "shelved", "p": "pending"}[key]
             if item is not None and item.get("status") == status:
-                self.set_message(f"#{item['id']} はもう{STATUS_LABELS[status]}", WARN)
+                self.set_message(f"#{item['id']} is already {STATUS_LABELS[status]}", WARN)
             elif item is not None:
                 return [Effect("set_status", activity_id=item["id"], status=status, prev_status=item.get("status"))]
         elif key == "U":
             if self.last_change is None:
-                self.set_message("戻せる変更は無い", WARN)
+                self.set_message("Nothing to undo", WARN)
             else:
                 activity_id, previous = self.last_change
                 self.last_change = None
@@ -413,7 +431,7 @@ class ListState:
         if item is None:
             return False
         if item.get("status") == "completed":
-            self.set_message(f"#{item['id']} はもう完了している（p で未着手に戻せる）", WARN)
+            self.set_message(f"#{item['id']} is already done (p sets it back to pending)", WARN)
             return False
         return True
 
@@ -449,20 +467,20 @@ class ListState:
         roots = (self.items[origin_id].get("stop") or {}).get("root_causes") or []
         if not roots:
             self.root_hop = None
-            self.set_message("根っこは無い（この作業そのものが止まり場所）")
+            self.set_message("No root cause (this work is where it stops)")
             return
         n %= len(roots)
         self.root_hop = (origin_id, n, roots[n])
         self.jump_to(roots[n])
         if len(roots) > 1:
-            self.set_message(f"#{origin_id} の根っこ {n + 1}/{len(roots)}（o で次へ）")
+            self.set_message(f"Root cause {n + 1}/{len(roots)} of #{origin_id} (o for the next)")
 
     def _go_parent(self, item: dict | None) -> None:
         if item is None:
             return
         parents = [p for p in item.get("parents") or [] if p in self.items]
         if not parents:
-            self.set_message("親は無い")
+            self.set_message("No parent")
             return
         self.jump_to(parents[0])
 
@@ -474,7 +492,7 @@ class ListState:
     def _start_resolve(self, item: dict | None, state: str) -> None:
         conditions = self.resolvable_conditions(item)
         if item is None or not conditions:
-            self.set_message("人か外部が持っている開いた条件が無い", WARN)
+            self.set_message("No open condition held by you or an outside party", WARN)
             return
         if len(conditions) == 1:
             self._start_input(state, conditions[0]["id"], "")
@@ -501,9 +519,9 @@ class ListState:
         if key == "ESC":
             self.mode = BROWSE
             if self.input_kind == INPUT_QUERY:
-                self.set_message("語の絞り込みはそのまま")
+                self.set_message("Word filter kept")
             else:
-                self.set_message("取りやめた")
+                self.set_message("Cancelled")
             return []
         if key == "ENTER":
             if pasted:
@@ -544,7 +562,7 @@ class ListState:
             previous = (self.items.get(target) or {}).get("status")
             return [Effect("set_status", activity_id=target, status="completed", reason=text, prev_status=previous)]
         if not text:
-            self.set_message("理由が空なので送らなかった", WARN)
+            self.set_message("Not sent: the reason is empty", WARN)
             return []
         return [Effect("resolve", condition_id=target, state=kind, reason=text)]
 
@@ -559,7 +577,7 @@ class ListState:
         for item in self.items.values():
             for c in ((item.get("goal") or {}).get("conditions") or []):
                 if c.get("id") == self.input_target:
-                    return f"「{c.get('statement')}」"
+                    return f"\"{c.get('statement')}\""
         return ""
 
     def needs_progress(self) -> int | None:
@@ -578,15 +596,15 @@ class ListState:
             if effect.prev_status == "completed" and effect.status != "completed":
                 # 完了へ戻すと、誰がなぜ閉じたかの記録を「一覧から」で上書きしてしまうので戻させない
                 self.last_change = None
-                self.set_message(f"#{effect.activity_id} を{label}にした（完了には U で戻せない。閉じ直すなら c）")
+                self.set_message(f"#{effect.activity_id} set to {label} (U cannot reopen done work; c closes it again)")
             elif effect.prev_status and effect.activity_id is not None and effect.prev_status != effect.status:
                 self.last_change = (effect.activity_id, effect.prev_status)
-                self.set_message(f"#{effect.activity_id} を{label}にした（U で{STATUS_LABELS.get(effect.prev_status, effect.prev_status)}に戻す）")
+                self.set_message(f"#{effect.activity_id} set to {label} (U back to {STATUS_LABELS.get(effect.prev_status, effect.prev_status)})")
             else:
-                self.set_message(f"#{effect.activity_id} を{label}に戻した")
+                self.set_message(f"#{effect.activity_id} back to {label}")
         elif effect.kind == "resolve":
-            label = "済み" if effect.state == INPUT_SATISFY else "不要"
-            self.set_message(f"条件を{label}にした")
+            label = "done" if effect.state == INPUT_SATISFY else "not needed"
+            self.set_message(f"Condition marked {label}")
 
 
 def resolvable_conditions(item: dict | None) -> list[dict]:
