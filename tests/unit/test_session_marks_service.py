@@ -110,6 +110,27 @@ class TestLauncherMarks:
         session_marks_service.apply_launcher_marks("s1", _payload(files=[]))
         assert {m["activity_id"] for m in session_marks_service.get_session_marks("s1")} == {77}
 
+    def test_resend_refreshes_kept_marks_and_follows_a_new_activity_and_label(self, touched_session):
+        """送り直しでは、残る目印の時刻と作業を1文で更新し、表示名が変わったものだけ書き直す。"""
+        session_marks_service.apply_launcher_marks("s1", _payload())
+        _execute("UPDATE session_marks SET updated_at = datetime('now', '-6 days')")
+        _execute("UPDATE sessions SET last_checkin_activity_id = 9 WHERE session_id = 's1'")
+
+        written, changed = session_marks_service.replace_launcher_marks("s1", _payload(repo="isizono/CALM"))
+
+        assert (written, changed) == (4, False)
+        marks = session_marks_service.get_session_marks("s1")
+        assert {m["activity_id"] for m in marks} == {9}
+        assert ("repo", "isizono/calm", "isizono/CALM") in _marks("s1")
+        conn = get_connection()
+        try:
+            stale = conn.execute(
+                "SELECT COUNT(*) FROM session_marks WHERE updated_at < datetime('now', '-1 day')"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert stale == 0
+
     def test_counts_marks_and_cwd_misses_per_runtime(self, touched_session):
         session_marks_service.apply_launcher_marks("s1", _payload(cwd_miss=3))
         session_marks_service.apply_launcher_marks("s1", _payload(harness="claude_code", files=[]))

@@ -132,3 +132,59 @@ def test_index_lookup_is_the_only_work_for_a_session_without_notes(temp_db, monk
     monkeypatch.setattr(session_notes_service, "deliver", lambda sid: called.append(sid) or [])
     _call(SessionNotesMiddleware(ToolCallTouchRecorder(background=False), index))
     assert called == []
+
+
+def test_delivery_reads_the_db_off_the_event_loop_thread(temp_db, monkeypatch, index):
+    # DB の待ち（busy_timeout）でイベントループを止めないよう、配達はワーカースレッドで読む
+    import threading
+
+    _session("me", _activity("A"), "claude_code")
+    _session("peer", _activity("B"), "codex")
+    assert session_notes_service.match_and_queue("me") == 1
+    _request(monkeypatch, {"x-calm-bridge-session-id": "me"})
+    threads = []
+    real_deliver = session_notes_service.deliver
+    monkeypatch.setattr(
+        session_notes_service, "deliver", lambda sid: threads.append(threading.get_ident()) or real_deliver(sid)
+    )
+    result = _call(SessionNotesMiddleware(ToolCallTouchRecorder(background=False), index))
+    assert len(result.content) == 2
+    assert threads and threads[0] != threading.get_ident()
+
+
+def test_delivery_failure_keeps_the_result_and_is_counted(temp_db, monkeypatch, index):
+    from src.services import session_marks_service
+
+    _session("me", _activity("A"), "claude_code")
+    _session("peer", _activity("B"), "codex")
+    assert session_notes_service.match_and_queue("me") == 1
+    _request(monkeypatch, {"x-calm-bridge-session-id": "me"})
+
+    def broken(sid):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(session_notes_service, "deliver", broken)
+    recorder = ToolCallTouchRecorder(background=False)
+    result = _call(SessionNotesMiddleware(recorder, index))
+    assert [c.text for c in result.content] == ["ok"]
+    recorder.flush()
+    counts = {c["name"]: c["count"] for c in session_marks_service.get_counters()}
+    assert counts["deliver_failed"] == 1
+
+
+def test_subagent_checkin_does_not_queue_matching(temp_db, monkeypatch, index):
+    work = _activity("同じ作業")
+    _session("peer", work, "codex")
+    _session("me", work, "claude_code")
+    _request(monkeypatch, {"x-calm-bridge-session-id": "me"})
+    recorder = ToolCallTouchRecorder(background=False)
+    submitted = []
+    monkeypatch.setattr(recorder, "submit", lambda job: submitted.append(job) or True)
+    middleware = SessionNotesMiddleware(recorder, index)
+
+    token = session_identity.set_current_agent_id("agent-1")
+    try:
+        _call(middleware, name="check_in", structured={"anchor": {"activity": {"id_raw": work}}})
+    finally:
+        session_identity.reset_current_agent_id(token)
+    assert submitted == []

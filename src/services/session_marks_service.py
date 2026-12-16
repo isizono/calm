@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from src.config import shared_awareness_excluded_repos
-from src.db import get_connection
+from src.db import get_connection, get_db_path
 from src.infra import marks_protocol
 from src.services import mark_extraction
 
@@ -38,9 +38,42 @@ COUNTER_MARKS_WRITTEN = "marks_written"
 COUNTER_CWD_UNAVAILABLE = "cwd_unavailable"
 COUNTER_HEADER_REJECTED = "header_rejected"
 COUNTER_WRITE_FAILED = "write_failed"
+# 書き手の別スレッドの待ちがあふれて捨てた仕事（session_touch_middleware）
+COUNTER_JOBS_DROPPED = "jobs_dropped"
 
 _cleanup_lock = threading.Lock()
 _last_cleanup: float | None = None
+
+# 目印の書き込みと突き合わせは書き手の別スレッドで目印が変わるたびに走るので、スレッドごとに
+# 接続を持ち回る（接続を開くたびに大きなスキーマを読み直す分、1回あたり1ms以上かかり、
+# その間の Python の処理がツール呼び出しの処理と GIL を取り合うため）。DBのパスが変われば開き直す
+_thread_conns = threading.local()
+
+
+def background_connection() -> sqlite3.Connection:
+    """このスレッドが持ち回る接続。閉じずに使い回す（閉じるのは close_background_connection）。"""
+    path = get_db_path()
+    conn = getattr(_thread_conns, "conn", None)
+    if conn is not None and getattr(_thread_conns, "path", None) == path:
+        return conn
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conn = get_connection(load_vec=False)
+    _thread_conns.conn = conn
+    _thread_conns.path = path
+    return conn
+
+
+def close_background_connection() -> None:
+    """このスレッドが持ち回っている接続を閉じる（テストの後始末用）。"""
+    conn = getattr(_thread_conns, "conn", None)
+    if conn is not None:
+        conn.close()
+    _thread_conns.conn = None
+    _thread_conns.path = None
 
 
 def _today() -> str:
@@ -121,16 +154,24 @@ def apply_launcher_marks(session_id: str, payload: object) -> int:
     Returns:
         書いた目印の数。
     """
+    return replace_launcher_marks(session_id, payload)[0]
+
+
+def replace_launcher_marks(session_id: str, payload: object) -> tuple[int, bool]:
+    """apply_launcher_marks と同じ。(書いた目印の数, 目印の集合が変わったか) を返す。
+
+    集合が変わらなければ（launcherの定期の送り直し・つなぎ直し）、突き合わせ直す必要は無い。
+    """
     clean = marks_protocol.sanitize_payload(payload)
     if clean is None:
         count_rejected_header(session_id)
-        return 0
+        return 0, False
     if marks_protocol.is_repo_excluded(clean["repo"], shared_awareness_excluded_repos()):
         desired: list[tuple[str, str, str]] = []
     else:
         desired = _launcher_marks(clean)
 
-    conn = get_connection(load_vec=False)
+    conn = background_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         # launcherの申告で、台帳の行の空いている harness・host を埋める（別の機械の
@@ -152,20 +193,28 @@ def apply_launcher_marks(session_id: str, payload: object) -> int:
 
         placeholders = ",".join("?" * len(LAUNCHER_KINDS))
         existing = {
-            (r[0], r[1])
+            (r[0], r[1]): r[2]
             for r in conn.execute(
-                f"SELECT kind, fingerprint FROM session_marks "
+                f"SELECT kind, fingerprint, label FROM session_marks "
                 f"WHERE session_id = ? AND kind IN ({placeholders})",
                 (session_id, *LAUNCHER_KINDS),
             )
         }
         wanted = {(kind, fp) for kind, fp, _ in desired}
-        stale = existing - wanted
+        stale = existing.keys() - wanted
+        changed = bool(stale) or bool(wanted - existing.keys())
         conn.executemany(
             "DELETE FROM session_marks WHERE session_id = ? AND kind = ? AND fingerprint = ?",
             [(session_id, kind, fp) for kind, fp in stale],
         )
-        _upsert(conn, session_id, activity_id, desired)
+        # 残る行は1文でまとめて更新し、新しい・表示名の変わった行だけを1行ずつ書く
+        # （書き手のスレッドの1回の重さを、変わった分に比例させる）
+        conn.execute(
+            f"UPDATE session_marks SET activity_id = ?, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE session_id = ? AND kind IN ({placeholders})",
+            (activity_id, session_id, *LAUNCHER_KINDS),
+        )
+        _upsert(conn, session_id, activity_id, [m for m in desired if existing.get((m[0], m[1])) != m[2]])
         _bump(conn, harness, COUNTER_MARKS_WRITTEN, len(desired))
         _bump(conn, harness, COUNTER_CWD_UNAVAILABLE, clean["cwd_miss"])
         conn.commit()
@@ -173,10 +222,8 @@ def apply_launcher_marks(session_id: str, payload: object) -> int:
         conn.rollback()
         bump_counter(clean.get("harness"), COUNTER_WRITE_FAILED)
         raise
-    finally:
-        conn.close()
     _maybe_cleanup()
-    return len(desired)
+    return len(desired), changed
 
 
 def _upsert(
@@ -207,7 +254,7 @@ def add_log_marks(session_id: str, texts: list[str], tags: list[str]) -> int:
     marks = mark_extraction.extract_marks(texts, tags)
     if not marks:
         return 0
-    conn = get_connection(load_vec=False)
+    conn = background_connection()
     harness = None
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -219,8 +266,6 @@ def add_log_marks(session_id: str, texts: list[str], tags: list[str]) -> int:
         conn.rollback()
         bump_counter(harness, COUNTER_WRITE_FAILED)
         raise
-    finally:
-        conn.close()
     _maybe_cleanup()
     return len(marks)
 

@@ -53,7 +53,10 @@ def test_creates_notes_and_keeps_counter_rows():
             assert conn.execute("SELECT day, harness, name, count FROM session_mark_counters").fetchall() == [
                 ("2026-12-16", "codex", "marks_written", 4)
             ]
-            for name in ("matched_strong", "matched_medium", "notes_queued", "notes_delivered", "urgent_asks"):
+            for name in (
+                "matched_strong", "matched_medium", "notes_queued", "notes_delivered", "urgent_asks",
+                "match_failed", "deliver_failed", "jobs_dropped",
+            ):
                 conn.execute(
                     "INSERT INTO session_mark_counters (day, harness, name, count) VALUES ('2026-12-16', 'codex', ?, 1)",
                     (name,),

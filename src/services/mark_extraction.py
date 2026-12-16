@@ -1,7 +1,7 @@
 """ログの本文とタグから、エラーの指紋と外部リソースの名前を抜く（純粋関数）。
 
-元の文字列は外へ出さない。エラーは数字・16進・UUID・パス・URL・メール・引用符の中身・
-長いトークン・パスワード等の値を置き換えてから、照合キー（ハッシュ）と短い表示名にする。
+元の文字列は外へ出さない。エラーは数字・16進・UUID・パス・URL・メール・ホスト名・
+引用符の中身・長いトークン・パスワードやアカウント名等の値を置き換えてから、照合キー（ハッシュ）と短い表示名にする。
 外部リソースは、AWSのARN（アカウント番号を伏せ、種類と名前だけ）、GitHubのissue・PR
 （owner/repo#123）、`res:`で始まるタグ。
 """
@@ -27,8 +27,10 @@ class ExtractedMark(NamedTuple):
 # --- 置き換え（順番に意味がある: 広く飲み込むものから先に） ---
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|authorization|bearer|cookie)"
-    r"(\s*[:=]\s*|\s+)(?:(?:bearer|basic|token)\s+)?(\S+)"
+    r"(\s*[:=]\s*|\s+(?:(?:is|was|of)\s+)?)(?:(?:bearer|basic|token)\s+)?(\S+)"
 )
+# user=alice のような、アカウント名の値（区切りが : か = のときだけ）
+_ACCOUNT_VALUE_RE = re.compile(r"(?i)\b(user(?:name)?|login|uid|owner|host(?:name)?)(\s*[:=]\s*)(\S+)")
 _URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _QUOTED_RES = (
@@ -41,6 +43,10 @@ _QUOTED_RES = (
 )
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\\S*")
+# バックスラッシュを含む語（空白で切れたWindowsのパスの残り・UNCパス・ドライブの無いパス）
+_BACKSLASH_PATH_RE = re.compile(r"\S*\\\S*")
+# ホスト名・ドメイン（db.example.corp のような、点で区切った語。最後は英字2文字以上）
+_HOSTNAME_RE = re.compile(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{1,62}\b")
 _ABS_PATH_RE = re.compile(r"(?<![\w<>])(?:~|\.{1,2})?/[^\s,;:)\]]+")
 _REL_PATH_RE = re.compile(r"\b[\w.-]+(?:/[\w.-]+)+")
 _HEX_PREFIXED_RE = re.compile(r"\b0[xX][0-9a-fA-F]+\b")
@@ -53,14 +59,17 @@ _SPACE_RE = re.compile(r"\s+")
 def normalize_message(text: str) -> str:
     """エラーの文から秘密・個人情報になりうる値を置き換え、空白を詰めて短く切る。"""
     s = _SECRET_VALUE_RE.sub(lambda m: f"{m.group(1)}=<redacted>", text)
+    s = _ACCOUNT_VALUE_RE.sub(lambda m: f"{m.group(1)}=<redacted>", s)
     s = _URL_RE.sub("<url>", s)
     s = _EMAIL_RE.sub("<email>", s)
     for quoted in _QUOTED_RES:
         s = quoted.sub("<str>", s)
     s = _UUID_RE.sub("<uuid>", s)
     s = _WIN_PATH_RE.sub("<path>", s)
+    s = _BACKSLASH_PATH_RE.sub("<path>", s)
     s = _ABS_PATH_RE.sub("<path>", s)
     s = _REL_PATH_RE.sub("<path>", s)
+    s = _HOSTNAME_RE.sub("<host>", s)
     s = _HEX_PREFIXED_RE.sub("<hex>", s)
     s = _HEX_RE.sub("<hex>", s)
     s = _TOKEN_RE.sub("<tok>", s)

@@ -192,6 +192,23 @@ class TestSubmittedJobs:
         assert recorder.submit(lambda: seen.append(3)) is False
         recorder.flush()
         assert seen == [1, 2]
+        # 捨てた仕事は数え上げに残る（黙って止まらない）
+        from src.services import session_marks_service
+
+        assert [(c["harness"], c["name"], c["count"]) for c in session_marks_service.get_counters()] == [
+            ("unknown", "jobs_dropped", 1)
+        ]
+
+    def test_failed_touch_is_counted(self, temp_db, recorder, monkeypatch):
+        def boom(entries):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(session_ledger_service, "touch_tool_calls", boom)
+        recorder.note("s1", "bridge")
+        recorder.flush()
+        from src.services import session_marks_service
+
+        assert [(c["name"], c["count"]) for c in session_marks_service.get_counters()] == [("write_failed", 1)]
 
 
 class TestBackgroundWriter:
@@ -228,6 +245,17 @@ class TestBackgroundWriter:
         recorder._thread = dead
         recorder.note("s1", "bridge")
         assert _wait_until(_rows)
+        assert recorder._thread is not dead
+
+    def test_dead_thread_is_restarted_on_next_submit(self, temp_db):
+        recorder = ToolCallTouchRecorder()
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        recorder._thread = dead
+        done = threading.Event()
+        recorder.submit(done.set)
+        assert done.wait(5)
         assert recorder._thread is not dead
 
 

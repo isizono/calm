@@ -63,6 +63,13 @@ def test_no_secret_survives_in_any_mark():
         ("segfault at 0x7ffd1234 in libc", "segfault at <hex> in libc"),
         ("Authorization: Bearer abc.def.ghi denied", "Authorization=<redacted> denied"),
         ("can't decode", "can't decode"),
+        # 空白を含む Windows パス・UNC パスはまるごと伏せる
+        ("open C:\\Users\\John Smith\\proj\\a.db failed", "open <path> <path> failed"),
+        ("cannot reach \\\\fileserver\\share\\data", "cannot reach <path>"),
+        # 社内のホスト名・「password is X」・ユーザー名の値も残さない
+        ("connect to db.acme-internal.corp refused", "connect to <host> refused"),
+        ("password is hunter2x", "password=<redacted>"),
+        ("login failed for user=alice", "login failed for user=<redacted>"),
     ],
 )
 def test_normalize_message(raw, expected):
