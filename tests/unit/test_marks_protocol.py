@@ -12,6 +12,7 @@ from src.infra.marks_protocol import (
     encode_header,
     filter_paths,
     is_shareable_path,
+    is_valid_branch,
     parse_excluded_repos,
     repo_from_remote_url,
     sanitize_payload,
@@ -69,6 +70,10 @@ class TestShareablePaths:
     def test_non_relative_or_odd_paths_are_not_sent(self, path):
         assert is_shareable_path(path) is False
 
+    @pytest.mark.parametrize("path", ["alice@example.com/notes.md", "src\\a.py"])
+    def test_email_or_backslash_paths_are_not_sent(self, path):
+        assert is_shareable_path(path) is False
+
     def test_ordinary_relative_paths_are_sent(self):
         assert is_shareable_path("src/work_board/patrol.py") is True
         assert is_shareable_path("docs/spec/db-schema.md") is True
@@ -79,6 +84,26 @@ class TestShareablePaths:
         assert out[:3] == ["b.py", "a.py", "f0.py"]
         assert len(out) == MAX_FILES
         assert len(set(out)) == MAX_FILES
+
+
+class TestBranchNames:
+    @pytest.mark.parametrize(
+        "branch",
+        ["/home/alice/proj", "~/work", "C:/Users/bob", "feature\\x", "https://x.example/b",
+         "alice@example.com", "fix/alice@example.com", "a//b", "a/../b", "./x", "HEAD", "", "a b"],
+    )
+    def test_paths_urls_and_emails_are_not_sent(self, branch):
+        # ヘッダーは信用しない: 手元の絶対パスやメールアドレスがブランチ名として載らない
+        assert is_valid_branch(branch) is False
+
+    @pytest.mark.parametrize("branch", ["main", "feature/shared-awareness", "release-1.2"])
+    def test_ordinary_branches_are_sent(self, branch):
+        assert is_valid_branch(branch) is True
+
+    def test_decode_drops_a_personal_branch(self):
+        raw = _raw_header(_payload(branch="/home/alice/proj"))
+        decoded = decode_header(raw)
+        assert decoded is not None and decoded["branch"] is None
 
 
 class TestRepoNames:

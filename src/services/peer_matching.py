@@ -318,26 +318,9 @@ def _near_topic_peers(
 def _drop_own_reconnects(
     conn: sqlite3.Connection, self_session_id: str | None, activity_id: int, peers: list[Peer]
 ) -> list[Peer]:
-    """リモートのつなぎ直しで残った自分の古い行を相手から外す。
-
-    接続IDのある（ephemeral の）行はつなぎ直すと別の行になり、古い行は1時間まで生きて
-    見える。自分も相手も ephemeral で、同じ作業・同じランタイム・同じ機械なら、同じ
-    セッションのつなぎ直しとみなす（launcherの行はつなぎ直しても識別子が変わらない）。
-    """
-    if self_session_id is None:
-        return peers
-    me = conn.execute(
-        "SELECT id_kind, harness, host FROM sessions WHERE session_id = ?", (self_session_id,)
-    ).fetchone()
-    if me is None or me["id_kind"] != "ephemeral":
-        return peers
-    return [
-        p for p in peers
-        if not (
-            p.id_kind == "ephemeral" and p.activity_id == activity_id
-            and p.harness == me["harness"] and p.host == me["host"]
-        )
-    ]
+    """リモートのつなぎ直しで残った自分の古い行を相手から外す（名簿と同じ判定）。"""
+    own_reconnect = session_roster_service.own_reconnect_filter(conn, self_session_id, activity_id)
+    return [p for p in peers if not own_reconnect(p.id_kind, p.activity_id, p.harness, p.host)]
 
 
 def match_peers(

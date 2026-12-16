@@ -243,7 +243,87 @@ class TestRemote:
         assert len(session_notes_service.deliver("new-remote")) == 1
 
 
+    def test_reconnect_notes_move_once_the_old_row_expires(self, temp_db):
+        work = _activity("A")
+        _session("old-remote", work, kind="ephemeral", harness=None, host=None)
+        _session("peer", _activity("B"))
+        _resource("old-remote", "q")
+        _resource("peer", "q")
+        assert session_notes_service.match_and_queue("old-remote") == 1
+        # つなぎ直した直後のcheck_inでは、古い行はまだ生きて見えるので引き継がれない
+        _session("new-remote", work, kind="ephemeral", harness=None, host=None)
+        session_notes_service.on_checkin("new-remote")
+        assert session_notes_service.deliver("new-remote") == []
+        # 古い行が期限切れになったら、掃除のついでに同じ作業の新しい行へ引き継ぐ
+        _sql("UPDATE sessions SET last_tool_call_at = datetime('now', '-2 hours'), "
+             "last_checkin_at = datetime('now', '-2 hours') WHERE session_id = 'old-remote'")
+        assert session_notes_service.takeover_expired_remote_notes() == 1
+        assert session_notes_service.get_index().has("new-remote")
+        assert len(session_notes_service.deliver("new-remote")) == 1
+        assert session_notes_service.takeover_expired_remote_notes() == 0
+
+    def test_takeover_never_hands_a_note_to_the_peer_it_is_about(self, temp_db):
+        work = _activity("同じ作業")
+        _session("old-remote", work, kind="ephemeral", harness=None, host=None)
+        _session("peer-remote", work, kind="ephemeral", harness=None, host="laptop")
+        assert session_notes_service.match_and_queue("old-remote") == 1
+        _sql("UPDATE sessions SET last_tool_call_at = datetime('now', '-2 hours'), "
+             "last_checkin_at = datetime('now', '-2 hours') WHERE session_id = 'old-remote'")
+        # 知らせの相手自身が同じ作業にcheck_inしても、自分のことを知らされない
+        assert session_notes_service.takeover_remote_notes("peer-remote", work) == 0
+        _sql("UPDATE sessions SET host = NULL WHERE session_id = 'peer-remote'")
+        assert session_notes_service.takeover_expired_remote_notes() == 0
+        assert _sql("SELECT recipient_session_id FROM session_notes") == [("old-remote",)]
+
+    def test_launcher_checkin_does_not_take_remote_notes(self, temp_db):
+        work = _activity("A")
+        _session("old-remote", work, kind="ephemeral")
+        _session("peer", _activity("B"))
+        _resource("old-remote", "q")
+        _resource("peer", "q")
+        assert session_notes_service.match_and_queue("old-remote") == 1
+        _sql("UPDATE sessions SET last_tool_call_at = datetime('now', '-2 hours'), "
+             "last_checkin_at = datetime('now', '-2 hours') WHERE session_id = 'old-remote'")
+        _session("launcher", work)
+        session_notes_service.on_checkin("launcher")
+        assert _sql("SELECT recipient_session_id FROM session_notes") == [("old-remote",)]
+
+
+class TestFailures:
+    def test_match_failure_is_counted(self, temp_db, monkeypatch):
+        from src.services import peer_matching
+
+        _session("me", _activity("A"))
+
+        def boom(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(peer_matching, "match_peers", boom)
+        with pytest.raises(sqlite3.OperationalError):
+            session_notes_service.match_and_queue("me")
+        assert _counters()[("claude_code", "match_failed")] == 1
+
+
 class TestPendingIndex:
+    def test_discard_racing_a_new_note_is_repaired_on_the_next_check(self, temp_db):
+        now = [100.0]
+        index = PendingIndex(check_sec=1.0, clock=lambda: now[0])
+        other = sqlite3.connect(temp_db)
+        other.execute(
+            "INSERT INTO session_notes (recipient_session_id, peer_session_id, strength, kind, fingerprint, "
+            "label, pair_key) VALUES ('me', 'p', 'strong', 'resource', 'res:x', 'x', 'k1')"
+        )
+        other.commit()
+        other.close()
+        # 積んだ側が add() した直後に、前の届けを終えた側が discard() した（DBは変わっていない）
+        assert index.has("me")
+        index.add("me")
+        index.discard("me")
+        assert not index.has("me")
+        now[0] += 1.1
+        assert index.has("me")
+
+
     def test_notices_writes_from_another_connection_at_most_once_per_interval(self, temp_db):
         now = [100.0]
         index = PendingIndex(check_sec=1.0, clock=lambda: now[0])

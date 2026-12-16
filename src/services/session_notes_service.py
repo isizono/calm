@@ -59,6 +59,9 @@ COUNTER_MATCHED_MEDIUM = "matched_medium"
 COUNTER_NOTES_QUEUED = "notes_queued"
 COUNTER_NOTES_DELIVERED = "notes_delivered"
 COUNTER_URGENT_ASKS = "urgent_asks"
+# 突き合わせ・届けの失敗（黙って止まっていないかを見回りが読む）
+COUNTER_MATCH_FAILED = "match_failed"
+COUNTER_DELIVER_FAILED = "deliver_failed"
 
 # 接続IDの無いリモートへ渡す知らせの順（同じ作業にいるセッションを先に）
 _KIND_ORDER = {"activity": 0, "resource": 1, "error": 2, "file": 3}
@@ -102,9 +105,16 @@ class PendingIndex:
             self._ids = self._ids | {session_id}
 
     def discard(self, session_id: str) -> None:
+        """届け終えた宛先を外す。次の確かめでは、DBが変わっていなくても集合を作り直す。
+
+        外す直前に別スレッドが同じ宛先へ積んで add() していると、その分まで外してしまう。
+        そのとき data_version は積んだコミットの後に読み済みのことがあり、作り直さないと
+        DBに別の書き込みがあるまで届かない。
+        """
         with self._lock:
             if session_id in self._ids:
                 self._ids = self._ids - {session_id}
+            self._version = None
 
     def refresh(self, now: float | None = None, *, force: bool = False) -> None:
         """DBが書き換わっていれば集合を作り直す。失敗しても集合はそのまま。"""
@@ -170,34 +180,15 @@ def _session_row(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | Non
     ).fetchone()
 
 
-# 突き合わせは目印が変わるたびに走るので、別スレッドごとに接続を持ち回る（接続を開くたびに
-# 大きなスキーマを読み直す分、1回あたり1.5ms前後かかるため）。DBのパスが変われば開き直す
-_thread_conns = threading.local()
-
-
+# 突き合わせは書き手の別スレッドで目印が変わるたびに走るので、目印の書き込みと同じ
+# スレッドごとの接続を持ち回る（session_marks_service.background_connection）
 def _matcher_connection() -> sqlite3.Connection:
-    path = get_db_path()
-    conn = getattr(_thread_conns, "conn", None)
-    if conn is not None and getattr(_thread_conns, "path", None) == path:
-        return conn
-    if conn is not None:
-        try:
-            conn.close()
-        except Exception:
-            pass
-    conn = get_connection(load_vec=False)
-    _thread_conns.conn = conn
-    _thread_conns.path = path
-    return conn
+    return session_marks_service.background_connection()
 
 
 def close_matcher_connection() -> None:
     """このスレッドが持ち回っている接続を閉じる（テストの後始末用）。"""
-    conn = getattr(_thread_conns, "conn", None)
-    if conn is not None:
-        conn.close()
-    _thread_conns.conn = None
-    _thread_conns.path = None
+    session_marks_service.close_background_connection()
 
 
 # 突き合わせの一致数は突き合わせのたびに出るので、DBへは書き込みのついでか
@@ -261,6 +252,7 @@ def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[s
         新しく積んだ知らせの数。
     """
     queued: list[tuple[Peer, Match, bool]] = []
+    row: sqlite3.Row | None = None
     conn = _matcher_connection()
     try:
         row = _session_row(conn, session_id)
@@ -318,6 +310,7 @@ def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[s
         conn.commit()
     except Exception:
         conn.rollback()
+        session_marks_service.bump_counter(row["harness"] if row is not None else None, COUNTER_MATCH_FAILED)
         raise
     if queued:
         _index.add(session_id)
@@ -653,8 +646,10 @@ def anon_notes_for_checkin(activity_id: int) -> list[dict]:
 
 
 def takeover_remote_notes(session_id: str, activity_id: int) -> int:
-    """同じ作業にcheck_inした新しい行へ、期限切れのリモートの行（接続IDの変わった行）の
-    未配達の知らせを引き継ぐ。
+    """同じ作業にcheck_inした新しいリモートの行（接続IDの変わった行）へ、期限切れの
+    リモートの行の未配達の知らせを引き継ぐ。
+
+    相手（peer）がその新しい行自身の知らせは引き継がない（自分のことを知らされるため）。
 
     Returns:
         引き継いだ数。
@@ -665,12 +660,12 @@ def takeover_remote_notes(session_id: str, activity_id: int) -> int:
             f"""
             UPDATE session_notes SET recipient_session_id = ?
             WHERE delivered_at IS NULL AND capped_at IS NULL AND recipient_activity_id = ?
-              AND recipient_session_id != ?
+              AND recipient_session_id != ? AND peer_session_id != ?
               AND recipient_session_id IN (
                   SELECT s.session_id FROM sessions s
                   WHERE s.id_kind = 'ephemeral' AND NOT ({live_condition_sql('s')}))
             """,
-            (session_id, activity_id, session_id),
+            (session_id, activity_id, session_id, session_id),
         ).rowcount
         conn.commit()
     except Exception:
@@ -683,14 +678,63 @@ def takeover_remote_notes(session_id: str, activity_id: int) -> int:
     return moved
 
 
+def takeover_expired_remote_notes() -> int:
+    """期限切れになったリモートの行の未配達の知らせを、同じ作業にcheck_inしている生きた
+    リモートの行（同じランタイム・同じ機械。最後にcheck_inした行）へ引き継ぐ。
+
+    つなぎ直した直後の check_in の時点では古い行はまだ1時間生きて見えるため、
+    on_checkin の引き継ぎでは拾えない。古い行が期限切れになった後の掃除のついでに呼ぶ。
+
+    Returns:
+        引き継いだ数。
+    """
+    new_owner = f"""
+        SELECT s2.session_id FROM sessions s2
+        WHERE s2.id_kind = 'ephemeral' AND {live_condition_sql('s2')}
+          AND s2.last_checkin_activity_id = session_notes.recipient_activity_id
+          AND s2.session_id != session_notes.recipient_session_id
+          AND s2.session_id != session_notes.peer_session_id
+          AND s2.harness IS old.harness AND s2.host IS old.host
+        ORDER BY s2.last_checkin_at DESC LIMIT 1
+    """
+    conn = get_connection(load_vec=False)
+    try:
+        rows = conn.execute(
+            f"""
+            UPDATE session_notes SET recipient_session_id = (
+                SELECT ({new_owner}) FROM sessions old
+                WHERE old.session_id = session_notes.recipient_session_id)
+            WHERE delivered_at IS NULL AND capped_at IS NULL AND recipient_activity_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM sessions old
+                  WHERE old.session_id = session_notes.recipient_session_id
+                    AND old.id_kind = 'ephemeral' AND NOT ({live_condition_sql('old')})
+                    AND ({new_owner}) IS NOT NULL)
+            RETURNING recipient_session_id
+            """
+        ).fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    for r in rows:
+        _index.add(r[0])
+    return len(rows)
+
+
 def on_checkin(session_id: str) -> None:
     """check_inの後の別スレッドの仕事: リモートの引き継ぎと突き合わせ。"""
     conn = get_connection(load_vec=False)
     try:
-        row = _session_row(conn, session_id)
+        row = conn.execute(
+            "SELECT id_kind, last_checkin_activity_id AS activity_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
     finally:
         conn.close()
-    if row is not None and row["activity_id"] is not None:
+    if row is not None and row["activity_id"] is not None and row["id_kind"] == "ephemeral":
         takeover_remote_notes(session_id, row["activity_id"])
     match_and_queue(session_id)
 

@@ -71,6 +71,8 @@ class ToolCallTouchRecorder:
         self._pending: dict[str, str] = {}
         self._last_sweep: float | None = None
         self._jobs: deque[Callable[[], None]] = deque()
+        # 待ちがあふれて捨てた仕事の数（次の flush で jobs_dropped として数える）
+        self._dropped = 0
         # flush() を同時に1つだけ走らせる（テストや終了時の明示のflushが、別スレッドの
         # 書き込みの途中で戻らないように）
         self._flush_lock = threading.Lock()
@@ -103,6 +105,7 @@ class ToolCallTouchRecorder:
         """
         with self._lock:
             if len(self._jobs) >= _MAX_PENDING_JOBS:
+                self._dropped += 1
                 return False
             self._jobs.append(job)
             self._ensure_thread_locked()
@@ -111,7 +114,9 @@ class ToolCallTouchRecorder:
         return True
 
     def _ensure_thread_locked(self) -> None:
-        if self._background and self._thread is None:
+        # 別スレッドが（想定外の例外などで）死んでいたら立て直す。立て直さないと、
+        # 以後の台帳・目印・突き合わせの書き込みが黙って止まる
+        if self._background and (self._thread is None or not self._thread.is_alive()):
             self._thread = threading.Thread(
                 target=self._run, name="calm-session-touch", daemon=True
             )
@@ -133,8 +138,22 @@ class ToolCallTouchRecorder:
                     with self._lock:
                         for sid in batch:
                             self._last_noted.pop(sid, None)
+                    from src.services import session_marks_service
+
+                    session_marks_service.bump_counter(None, session_marks_service.COUNTER_WRITE_FAILED)
             self._maybe_sweep()
             self._run_jobs()
+            self._count_dropped()
+
+    def _count_dropped(self) -> None:
+        with self._lock:
+            dropped, self._dropped = self._dropped, 0
+        if not dropped:
+            return
+        logger.warning("Dropped %d background job(s): the session-awareness queue was full", dropped)
+        from src.services import session_marks_service
+
+        session_marks_service.bump_counter(None, session_marks_service.COUNTER_JOBS_DROPPED, dropped)
 
     def _run_jobs(self) -> None:
         while True:
@@ -158,6 +177,14 @@ class ToolCallTouchRecorder:
                 logger.info("Closed %d idle session row(s)", closed)
         except Exception:
             logger.warning("session ledger idle sweep failed", exc_info=True)
+        try:
+            from src.services import session_notes_service
+
+            moved = session_notes_service.takeover_expired_remote_notes()
+            if moved:
+                logger.info("Handed over %d note(s) from expired remote session row(s)", moved)
+        except Exception:
+            logger.warning("session notes takeover failed", exc_info=True)
 
     def _wait_for_quiet(self) -> None:
         deadline = time.monotonic() + QUIET_WAIT_MAX_SEC
@@ -168,8 +195,12 @@ class ToolCallTouchRecorder:
         while True:
             self._wake.wait()
             self._wake.clear()
-            self._wait_for_quiet()
-            self.flush()
+            try:
+                self._wait_for_quiet()
+                self.flush()
+            except Exception:
+                # ここで抜けるとスレッドが死に、以後の書き込みが黙って止まる
+                logger.warning("session touch background loop failed", exc_info=True)
 
 
 _recorder = ToolCallTouchRecorder()
@@ -185,15 +216,19 @@ class SessionTouchMiddleware(Middleware):
     def __init__(self, recorder: ToolCallTouchRecorder | None = None) -> None:
         self._recorder = recorder
 
-    async def on_call_tool(
-        self,
-        context: MiddlewareContext[mt.CallToolRequestParams],
-        call_next: CallNext[mt.CallToolRequestParams, Any],
-    ) -> Any:
+    def before_call(self) -> None:
+        """ツール呼び出しの前（応答の経路）: 識別子を引いて間引きの辞書に記録を回すだけ。"""
         try:
             identity = session_identity.get_caller_ledger_identity()
             if identity is not None:
                 (self._recorder or _recorder).note(*identity)
         except Exception:
             logger.debug("session touch skipped", exc_info=True)
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, Any],
+    ) -> Any:
+        self.before_call()
         return await call_next(context)

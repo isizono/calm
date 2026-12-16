@@ -1581,7 +1581,8 @@ CREATE TABLE "session_mark_counters" (
   harness TEXT NOT NULL,
   name TEXT NOT NULL CHECK (name IN (
     'marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed',
-    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks')),
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks',
+    'match_failed', 'deliver_failed', 'jobs_dropped')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
   PRIMARY KEY (day, harness, name)
 )

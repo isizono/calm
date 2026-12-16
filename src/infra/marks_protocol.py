@@ -85,17 +85,27 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+# メールアドレスらしい部分（ブランチ名・パスに混ざっていたら送らない）
+_EMAIL_LIKE_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _looks_local_or_personal(value: str) -> bool:
+    """ローカルの絶対パス・ホーム起点・Windowsのパス・URL・メールアドレスらしいか。"""
+    if value.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", value):
+        return True
+    return "\\" in value or "://" in value or _EMAIL_LIKE_RE.search(value) is not None
+
+
 def is_shareable_path(path: object) -> bool:
     """リポジトリからの相対パスとして送ってよいか。
 
     秘密らしい名前（.env・secret・credential・.pem・.key をパスのどこかに含む）、
-    ロックファイル、絶対パス・ホーム起点・親への遡り・URL・制御文字・長すぎるものは送らない。
+    ロックファイル、絶対パス・ホーム起点・親への遡り・URL・メールアドレス・制御文字・
+    長すぎるものは送らない。
     """
     if not isinstance(path, str) or not path or len(path) > MAX_PATH_CHARS:
         return False
-    if _has_control_chars(path) or "\\" in path or "://" in path:
-        return False
-    if path.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", path):
+    if _has_control_chars(path) or _looks_local_or_personal(path):
         return False
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
@@ -148,9 +158,12 @@ def repo_from_remote_url(url: str | None) -> str | None:
 
 
 def is_valid_branch(value: object) -> bool:
+    """送ってよいブランチ名か（パス・URL・メールアドレスらしいものや空の区切りは送らない）。"""
     if not isinstance(value, str) or not value or len(value) > MAX_BRANCH_CHARS:
         return False
-    if _has_control_chars(value) or " " in value or "://" in value:
+    if _has_control_chars(value) or " " in value or _looks_local_or_personal(value):
+        return False
+    if any(part in ("", ".", "..") for part in value.split("/")):
         return False
     return value != "HEAD"
 

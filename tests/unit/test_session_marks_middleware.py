@@ -80,7 +80,7 @@ class TestHeader:
         assert _labels("b1") == [("branch", "main"), ("file", "src/a.py"), ("repo", "isizono/calm")]
 
     def test_same_header_is_not_queued_again(self, temp_db, monkeypatch, recorder, spy_submit):
-        middleware = SessionMarksMiddleware(recorder)
+        middleware = SessionMarksMiddleware(recorder, MarksHeaderTracker(recorder, min_interval_sec=0))
         _request(monkeypatch, {"x-calm-bridge-session-id": "b1", MARKS_HEADER_LOWER: _value()})
         _call(middleware)
         _call(middleware)
@@ -114,7 +114,7 @@ class TestHeader:
 
     def test_failed_write_is_retried_when_the_same_header_comes_again(self, temp_db, monkeypatch, recorder):
         tracker = MarksHeaderTracker(recorder)
-        real = session_marks_service.apply_launcher_marks
+        real = session_marks_service.replace_launcher_marks
         attempts = []
 
         def flaky(session_id, payload):
@@ -123,13 +123,51 @@ class TestHeader:
                 raise RuntimeError("database is locked")
             return real(session_id, payload)
 
-        monkeypatch.setattr(session_marks_service, "apply_launcher_marks", flaky)
+        monkeypatch.setattr(session_marks_service, "replace_launcher_marks", flaky)
         tracker.note("b1", _value())
         recorder.flush()
         tracker.note("b1", _value())
         recorder.flush()
         assert attempts == ["b1", "b1"]
         assert ("repo", "isizono/calm") in _labels("b1")
+
+    def test_changes_are_written_at_most_once_per_interval_and_the_latest_wins(
+        self, temp_db, monkeypatch, recorder, spy_submit
+    ):
+        now = [100.0]
+        tracker = MarksHeaderTracker(recorder, min_interval_sec=10.0, clock=lambda: now[0])
+        tracker.note("b1", _value(files=["src/a.py"]))
+        now[0] += 3
+        tracker.note("b1", _value(files=["src/b.py"]))
+        tracker.note("b1", _value(files=["src/c.py"]))
+        assert len(spy_submit) == 1
+        recorder.flush()
+        assert ("file", "src/a.py") in _labels("b1")
+        # 間隔が空いた後の呼び出しで、その時に届いている最新の値を書く
+        now[0] += 8
+        tracker.note("b1", _value(files=["src/c.py"]))
+        assert len(spy_submit) == 2
+        recorder.flush()
+        assert ("file", "src/c.py") in _labels("b1")
+        assert ("file", "src/a.py") not in _labels("b1")
+        # 別のセッションは間隔を共有しない
+        tracker.note("b2", _value())
+        assert len(spy_submit) == 3
+
+    def test_unchanged_resend_does_not_rematch(self, temp_db, monkeypatch, recorder):
+        from src.services import session_notes_service
+
+        matched = []
+        monkeypatch.setattr(session_notes_service, "match_and_queue", lambda sid, *a: matched.append(sid) or 0)
+        tracker = MarksHeaderTracker(recorder, min_interval_sec=0)
+        tracker.note("b1", _value(files=["src/a.py"]))
+        recorder.flush()
+        # launcherの定期の送り直し（中身は同じでも、cwd_missなどで値が違うことがある）
+        tracker.note("b1", _value(files=["src/a.py"], cwd_miss=1))
+        recorder.flush()
+        tracker.note("b1", _value(files=["src/b.py"]))
+        recorder.flush()
+        assert matched == ["b1", "b1"]
 
     def test_header_failure_does_not_break_the_tool_call(self, temp_db, monkeypatch, recorder):
         def boom():

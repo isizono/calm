@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from src.db import get_connection
@@ -133,6 +134,29 @@ def _orch_family(conn: sqlite3.Connection, activity_id: int) -> set[int]:
     return family
 
 
+def own_reconnect_filter(
+    conn: sqlite3.Connection, self_session_id: str | None, self_activity_id: int
+) -> Callable[[str | None, int | None, str | None, str | None], bool]:
+    """リモートのつなぎ直しで残った自分の古い行かを判定する関数を返す。
+
+    接続IDのある（ephemeral の）行はつなぎ直すと別の行になり、古い行は1時間まで生きて
+    見える。自分も相手も ephemeral で、同じ作業・同じランタイム・同じ機械なら、同じ
+    セッションのつなぎ直しとみなす（launcherの行はつなぎ直しても識別子が変わらない）。
+    判定は (id_kind, activity_id, harness, host) を受け取る。
+    """
+    me = None
+    if self_session_id is not None:
+        me = conn.execute(
+            "SELECT id_kind, harness, host FROM sessions WHERE session_id = ?", (self_session_id,)
+        ).fetchone()
+    if me is None or me["id_kind"] != "ephemeral":
+        return lambda id_kind, activity_id, harness, host: False
+    return lambda id_kind, activity_id, harness, host: (
+        id_kind == "ephemeral" and activity_id == self_activity_id
+        and harness == me["harness"] and host == me["host"]
+    )
+
+
 def _mark_reasons(
     conn: sqlite3.Connection, activity_id: int, self_session_id: str | None
 ) -> dict[str, list[str]]:
@@ -170,7 +194,7 @@ def nearby_sessions(
     候補は生きている他のセッション。並びは「同じ作業にcheck_inしている」→
     「同じトピックか1段relatedなトピックの作業」か目印の一致がある → その他、同じ段の中は最後に
     動いた（ツール呼び出し・check_in）のが新しい順。orchの親子（goalの条件の束縛で
-    つながる作業）にいるセッションは出さない。各件は内部の識別子を出さず、
+    つながる作業）にいるセッションと、リモートのつなぎ直しで残った自分の古い行は出さない。各件は内部の識別子を出さず、
     ランタイム・機械・作業のタイトル・最後に動いてからの分を返す。目印の一致（強・中。
     同じブランチ・ファイルの重なり・同じエラー・同じ外部リソース）があれば reasons に
     短い文で出す（peer_matching）。
@@ -182,7 +206,12 @@ def nearby_sessions(
     if not rows:
         return []
     family = _orch_family(conn, activity_id)
-    rows = [row for row in rows if row["activity_id"] not in family]
+    own_reconnect = own_reconnect_filter(conn, self_session_id, activity_id)
+    rows = [
+        row for row in rows
+        if row["activity_id"] not in family
+        and not own_reconnect(row["id_kind"], row["activity_id"], row["harness"], row["host"])
+    ]
     if not rows:
         return []
 

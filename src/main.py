@@ -410,11 +410,6 @@ from src.middleware.agent_identity_middleware import (  # noqa: E402
 
 mcp.add_middleware(AgentIdentityMiddleware())
 
-# ツールを呼んだセッションをセッション台帳に載せ、最後に動いた時刻を残す middleware を登録する
-from src.middleware.session_touch_middleware import SessionTouchMiddleware  # noqa: E402
-
-mcp.add_middleware(SessionTouchMiddleware())
-
 # tool呼び出し中の未捕捉例外を signal_events へ自動捕捉する middleware を登録する
 from src.services.signal_middleware import SignalCaptureMiddleware  # noqa: E402
 
@@ -425,17 +420,13 @@ from src.middleware.arg_alias_middleware import ArgAliasMiddleware  # noqa: E402
 
 mcp.add_middleware(ArgAliasMiddleware())
 
-# launcherの目印ヘッダーとadd_logsの書き込みから、セッションが今触っているものの目印を拾う
-# middleware を登録する（引数名の書き換えの後に置き、正しい名前の引数を見る）
-from src.middleware.session_marks_middleware import SessionMarksMiddleware  # noqa: E402
+# ツールを呼んだセッションをセッション台帳に載せ、launcherの目印ヘッダーとadd_logsの書き込みから
+# セッションが今触っているものの目印を拾い、同じものを触っている別のセッションの知らせを応答の
+# 末尾に載せる middleware を、1つの層にまとめて登録する（引数名の書き換えの後に置き正しい名前の
+# 引数を見る。差分通知より外側に置き、知らせが応答の一番最後に来るようにする）
+from src.middleware import shared_awareness_middleware  # noqa: E402
 
-mcp.add_middleware(SessionMarksMiddleware())
-
-# 同じものを触っている別のセッションの知らせを応答の末尾に載せる middleware を登録する
-# （差分通知より外側に置き、知らせが応答の一番最後に来るようにする）
-from src.middleware.session_notes_middleware import SessionNotesMiddleware  # noqa: E402
-
-mcp.add_middleware(SessionNotesMiddleware())
+mcp.add_middleware(shared_awareness_middleware.SharedAwarenessMiddleware())
 
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402

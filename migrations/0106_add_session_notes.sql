@@ -27,7 +27,9 @@
 --     created_at / delivered_at  積んだ時刻・届けた時刻
 --     capped_at              1日の上限を超えて届けなかった時刻（その分は名簿の理由にだけ出る）
 --   session_mark_counters  name に matched_strong・matched_medium（突き合わせで見つけた一致の相手数）、
---                          notes_queued（積んだ数）、notes_delivered（届けた数）、urgent_asks（積んだask）を足す
+--                          notes_queued（積んだ数）、notes_delivered（届けた数）、urgent_asks（積んだask）、
+--                          match_failed・deliver_failed（突き合わせ・届けの失敗）、jobs_dropped（書き手の
+--                          別スレッドの待ちがあふれて捨てた仕事）を足す
 
 CREATE TABLE session_notes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,7 +57,8 @@ CREATE TABLE session_mark_counters_new (
   harness TEXT NOT NULL,
   name TEXT NOT NULL CHECK (name IN (
     'marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed',
-    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks')),
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks',
+    'match_failed', 'deliver_failed', 'jobs_dropped')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
   PRIMARY KEY (day, harness, name)
 );

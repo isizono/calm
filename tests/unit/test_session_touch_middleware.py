@@ -4,6 +4,7 @@
 実DB(temp_db)で確かめる。時刻は注入した時計で進める。
 """
 import asyncio
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -181,6 +182,23 @@ class TestSubmittedJobs:
         assert recorder.submit(lambda: seen.append(3)) is False
         recorder.flush()
         assert seen == [1, 2]
+        # 捨てた仕事は数え上げに残る（黙って止まらない）
+        from src.services import session_marks_service
+
+        assert [(c["harness"], c["name"], c["count"]) for c in session_marks_service.get_counters()] == [
+            ("unknown", "jobs_dropped", 1)
+        ]
+
+    def test_failed_touch_is_counted(self, temp_db, recorder, monkeypatch):
+        def boom(entries):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(session_ledger_service, "touch_tool_calls", boom)
+        recorder.note("s1", "bridge")
+        recorder.flush()
+        from src.services import session_marks_service
+
+        assert [(c["name"], c["count"]) for c in session_marks_service.get_counters()] == [("write_failed", 1)]
 
 
 class TestBackgroundWriter:
@@ -192,6 +210,40 @@ class TestBackgroundWriter:
                 break
             asyncio.run(asyncio.sleep(0.02))
         assert _rows() == [("bg-1", "ephemeral", 1)]
+
+
+    def test_loop_survives_an_unexpected_failure(self, temp_db, monkeypatch):
+        recorder = ToolCallTouchRecorder()
+        failures = []
+
+        def sweep_once_broken():
+            if not failures:
+                failures.append(1)
+                raise RuntimeError("unexpected")
+
+        monkeypatch.setattr(recorder, "_maybe_sweep", sweep_once_broken)
+        recorder.submit(lambda: None)
+        for _ in range(250):
+            if failures:
+                break
+            asyncio.run(asyncio.sleep(0.02))
+        assert failures == [1]
+        # 1回目の flush は掃除で落ちたが、スレッドは生きていて次の仕事を走らせる
+        done = threading.Event()
+        recorder.submit(done.set)
+        assert done.wait(5)
+        assert recorder._thread is not None and recorder._thread.is_alive()
+
+    def test_dead_thread_is_restarted_on_next_submit(self, temp_db):
+        recorder = ToolCallTouchRecorder()
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        recorder._thread = dead
+        done = threading.Event()
+        recorder.submit(done.set)
+        assert done.wait(5)
+        assert recorder._thread is not dead
 
 
 class TestMiddleware:

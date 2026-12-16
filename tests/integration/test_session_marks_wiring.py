@@ -60,7 +60,11 @@ def _header(**over) -> str:
     return encode_header(payload)
 
 
-def test_launcher_header_creates_marks_and_fills_ledger_row(client):
+def test_launcher_header_creates_marks_and_fills_ledger_row(client, monkeypatch):
+    # 同じセッションの目印の書き込みは既定で10秒に1回までなので、続けて送る変化を書かせる
+    from src.middleware import session_marks_middleware
+
+    monkeypatch.setattr(session_marks_middleware, "MIN_APPLY_INTERVAL_SEC", 0.0)
     bridge = {"x-calm-bridge-session-id": "wiring-bridge-1"}
     _call(client, "roll_dice", {"sides": 6}, {**bridge, MARKS_HEADER: _header()})
     _flush()
