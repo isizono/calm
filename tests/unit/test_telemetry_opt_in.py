@@ -27,7 +27,7 @@ def _write_all() -> None:
         ),
         precedent_pull_service._record_precedent_telemetry_async("c", {}, "enumerated", {}, 0, 0),
     ]
-    destination_middleware._record_outcomes("check_in", [("goal", ("no_candidates", 0))])
+    destination_middleware._record_outcome("check_in", ("no_candidates", 0))
     for thread in threads:
         if thread is not None:
             thread.join(timeout=5.0)
