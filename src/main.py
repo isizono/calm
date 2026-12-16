@@ -2836,6 +2836,8 @@ def _ask_error_status_code(error: dict) -> int:
     code = error.get("code")
     if code == "VALIDATION_ERROR":
         return 400
+    if code == "CONFLICT":
+        return 409
     return 500
 
 
@@ -2986,11 +2988,22 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
-    answer_body = await _read_string_field(request, "answer_body")
-    if isinstance(answer_body, JSONResponse):
-        return answer_body
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    answer_body = body.get("answer_body")
+    if not isinstance(answer_body, str):
+        return _validation_response("answer_body must be a string")
+    # 答える人が読んだ問いの文と版。渡されたときだけ、読んだ後に問いが書き換わっていないかを確かめる（409）
+    expected: dict[str, str] = {}
+    for field in ("expected_question", "expected_version"):
+        value = body.get(field)
+        if value is not None and not isinstance(value, str):
+            return _validation_response(f"{field} must be a string")
+        if value is not None:
+            expected[field] = value
     result = ask_service.answer_ask(
-        ask_id, answer_body, session_id="dashboard", decided_by="human"
+        ask_id, answer_body, session_id="dashboard", decided_by="human", **expected
     )
     return _ask_result_response(result, "http_answer_ask")
 
@@ -3079,6 +3092,30 @@ async def http_get_work_board(request: Request) -> JSONResponse:
         result = work_board_service.get_work_board(include_resting=include_resting)
     except sqlite3.Error as e:
         logger.error("http_get_work_board: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
+
+
+@mcp.custom_route("/api/board", methods=["GET"])
+async def http_get_board_snapshot(request: Request) -> JSONResponse:
+    """端末のTUI向け、作業（/api/activities/boardと同じ並び）と回答待ちのaskを同じ瞬間でまとめて返す。
+
+    askには答えると動く作業の数（unblocks）と、いちばん上の統合からの道（path）、問いの版（version）が付く。
+    全体の版（version）は中身が変わったときだけ変わる。読み取り専用。認証なし（localhost限定運用前提）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    include_resting = False
+    raw = request.query_params.get("resting")
+    if raw is not None:
+        parsed = _parse_bool_param(raw)
+        if parsed is None:
+            return _validation_response("resting must be true or false")
+        include_resting = parsed
+    try:
+        result = work_board_service.get_board_snapshot(include_resting=include_resting)
+    except sqlite3.Error as e:
+        logger.error("http_get_board_snapshot: %s", e)
         return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
     return JSONResponse(result)
 

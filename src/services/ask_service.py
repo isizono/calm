@@ -10,6 +10,7 @@ AIエージェントが人間の判断を待つ問いを1件積み、人間が�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -1065,12 +1066,29 @@ def _attach_later_records(conn: sqlite3.Connection, result: dict) -> None:
 # ========================================
 
 
+def ask_version(question: str | None, context: str | None, choices: object) -> str:
+    """人が読んだ問いの版。問い・背景・選択肢のどれかが変われば変わる短い文字列。
+
+    同じ問いが積み直されると背景（context）が書き換わる（add_ask_with_conn）ので、
+    読んだ後に背景が変わっていないかを回答の受け付けで確かめるのに使う。choicesは
+    DBの文字列（JSON）でもリストでもよい。"""
+    if isinstance(choices, str):
+        try:
+            choices = json.loads(choices)
+        except ValueError:
+            pass
+    payload = json.dumps([question or "", context or "", choices or []], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def answer_ask_with_conn(
     conn: sqlite3.Connection,
     ask_id: int,
     answer_body: str,
     session_id: str | None = None,
     decided_by: str | None = None,
+    expected_question: str | None = None,
+    expected_version: str | None = None,
 ) -> dict:
     """状態確認とUPDATEを1段クエリに畳んでopen→answeredに遷移する（TOCTOU回避）。
 
@@ -1093,6 +1111,10 @@ def answer_ask_with_conn(
     "_notify_wanted"として戻り値に含める（呼び出し元がcommit後にこれを見て
     書き込みを行い、公開レスポンスからは取り除く）。
 
+    expected_question・expected_version は、答える人が読んだ問いの文と版（ask_version）。
+    渡されたときだけ確かめ、読んだ後に問い・背景・選択肢が書き換わっていれば書き込まずに
+    CONFLICTを返す（古い問いへの答えとして届かないように）。渡さない呼び出しは今まで通り。
+
     Returns:
         成功時: {"id", "status": "answered", "triage_pending": True, "blocked_activities",
             "next_step", "_notify_wanted"}（"_notify_wanted"は呼び出し元専用の内部
@@ -1109,6 +1131,25 @@ def answer_ask_with_conn(
 
     conn.execute("SAVEPOINT answer_ask")
     try:
+        if expected_question is not None or expected_version is not None:
+            current = conn.execute(
+                "SELECT question, context, choices, status FROM asks WHERE id = ?", (ask_id,)
+            ).fetchone()
+            if current is not None and current["status"] == "open":
+                changed = (
+                    expected_question is not None and expected_question != current["question"]
+                ) or (
+                    expected_version is not None
+                    and expected_version != ask_version(current["question"], current["context"], current["choices"])
+                )
+                if changed:
+                    conn.execute("RELEASE SAVEPOINT answer_ask")
+                    return {
+                        "error": {
+                            "code": "CONFLICT",
+                            "message": f"ask id={ask_id} was rewritten after it was read; read it again before answering",
+                        }
+                    }
         cursor = conn.execute(
             """
             UPDATE asks
@@ -1159,12 +1200,23 @@ def answer_ask_with_conn(
 
 
 def answer_ask(
-    ask_id: int, answer_body: str, session_id: str | None = None, decided_by: str | None = None
+    ask_id: int,
+    answer_body: str,
+    session_id: str | None = None,
+    decided_by: str | None = None,
+    expected_question: str | None = None,
+    expected_version: str | None = None,
 ) -> dict:
     conn = get_connection()
     try:
         result = answer_ask_with_conn(
-            conn, ask_id, answer_body, session_id=session_id, decided_by=decided_by
+            conn,
+            ask_id,
+            answer_body,
+            session_id=session_id,
+            decided_by=decided_by,
+            expected_question=expected_question,
+            expected_version=expected_version,
         )
         if "error" in result:
             conn.rollback()
