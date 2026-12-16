@@ -308,7 +308,7 @@ def test_unexpected_error_still_returns_what_was_closed(conn, monkeypatch):
 
 # --- 開発の作業（続いているプロジェクトのdomain）と、閉じないdomain -----------------
 
-BUILD = ["domain:shop", "intent:implement"]
+BUILD = ["domain:shop", "intent:fix"]
 
 
 def _project_ids(conn, days=60) -> list[int]:

@@ -127,8 +127,9 @@ def project_stale_blockers_with_conn(
 ) -> list[str]:
     """止まった開発の作業として閉じてはいけない理由を返す。空なら閉じてよい。
 
-    止まった作業の判定から、続いているプロジェクトのdomainを残す条件だけを外したもの。
-    domainが無い作業と、CALM_AUTOCLOSE_KEEP_DOMAINSのdomainの作業は残す。
+    止まった作業の判定を、続いているプロジェクトのdomainの作業に向けたもの。
+    domainが無い作業、続いているプロジェクトでないdomainだけの作業（止まった作業の
+    判定が受け持つ）、CALM_AUTOCLOSE_KEEP_DOMAINSのdomainの作業は残す。
     """
     return _blockers(conn, activity_id, non_project_domains, oneoff=False, project=True)
 
@@ -155,7 +156,12 @@ def _blockers(
     if oneoff:
         domain_blocked = not domains or not domains <= non_project_domains
     elif project:
-        domain_blocked = not domains or bool(domains & config.AUTOCLOSE_KEEP_DOMAINS)
+        # 続いているプロジェクトでないdomainの作業は、止まった作業の判定に任せる
+        domain_blocked = (
+            not domains
+            or domains <= non_project_domains
+            or bool(domains & config.AUTOCLOSE_KEEP_DOMAINS)
+        )
     else:
         domain_blocked = (
             not domains
@@ -294,7 +300,7 @@ def find_stale_work_with_conn(conn: sqlite3.Connection, now: datetime, days: int
 def find_project_stale_work_with_conn(
     conn: sqlite3.Connection, now: datetime, days: int
 ) -> list[dict]:
-    """days日以上動きの無い、止まった開発の作業も含めた作業を返す（読み取りのみ）。
+    """days日以上動きの無い、続いているプロジェクトのdomainの作業を返す（読み取りのみ）。
 
     返す形はfind_stale_oneoffs_with_connと同じ（kindは"project"）。
     """
@@ -443,7 +449,7 @@ def close_stale_work_with_conn(
 def close_project_stale_work_with_conn(
     conn: sqlite3.Connection, now: datetime, days: int, *, exclude_id: int | None = None
 ) -> list[dict]:
-    """止まった開発の作業も含めて判定して閉じる。閉じたものを返す。days<=0なら何もしない。
+    """止まった開発の作業を判定して閉じる。閉じたものを返す。days<=0なら何もしない。
 
     exclude_idのactivityは、条件を満たしても閉じない。
     """
