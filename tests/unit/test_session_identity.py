@@ -31,6 +31,33 @@ def _outside_http_request(monkeypatch) -> None:
     monkeypatch.setattr(session_identity, "_in_http_request", lambda: False)
 
 
+class TestGetCallerLedgerIdentity:
+    """セッション台帳の行の識別子と種類。値はget_caller_session_id()と揃う。"""
+
+    def test_bridge_header_is_bridge_kind_even_with_mcp_session_id(self, monkeypatch):
+        _inside_http_request(
+            monkeypatch,
+            {session_identity.BRIDGE_SESSION_HEADER: "bridge-1", "mcp-session-id": "negotiated-1"},
+        )
+        assert session_identity.get_caller_ledger_identity() == ("bridge-1", "bridge")
+        assert session_identity.get_caller_session_id() == "bridge-1"
+
+    def test_mcp_session_id_alone_is_ephemeral_kind(self, monkeypatch):
+        _inside_http_request(monkeypatch, {"mcp-session-id": " negotiated-1 "})
+        assert session_identity.get_caller_ledger_identity() == ("negotiated-1", "ephemeral")
+        assert session_identity.get_caller_session_id() == "negotiated-1"
+
+    def test_no_identity_header_is_not_on_the_ledger(self, monkeypatch):
+        _inside_http_request(monkeypatch, {session_identity.BRIDGE_SESSION_HEADER: "  "})
+        assert session_identity.get_caller_ledger_identity() is None
+
+    def test_outside_http_request_is_not_on_the_ledger(self, monkeypatch):
+        """stdio・メモリ内の接続のctx.session_idは台帳に載せない。"""
+        _outside_http_request(monkeypatch)
+        monkeypatch.setattr(session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id")
+        assert session_identity.get_caller_ledger_identity() is None
+
+
 class TestGetCallerSessionId:
     def test_returns_header_value_when_present(self, monkeypatch):
         """ヘッダが存在する場合はその値を返し、ctx.session_idにはフォールバックしない"""

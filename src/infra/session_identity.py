@@ -163,6 +163,31 @@ def get_caller_session_id() -> str | None:
     return None
 
 
+def get_caller_ledger_identity() -> tuple[str, str] | None:
+    """セッション台帳(sessions)の行に使う呼び出し元の識別子と、その種類(id_kind)。
+
+    launcherのヘッダがあれば (それ, 'bridge')、無ければ従来の初期化で張った
+    接続の Mcp-Session-Id で (それ, 'ephemeral') を返す。どちらも無い、または
+    HTTPリクエストの外（stdio・メモリ内の接続・テスト）なら None（台帳に載せない）。
+    識別子の値は get_caller_session_id() と同じ（台帳の行をそれで引けるように）。
+    """
+    if not _in_http_request():
+        return None
+    bridge_id = get_bridge_session_id()
+    if bridge_id:
+        return bridge_id, "bridge"
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers(include={MCP_SESSION_HEADER})
+    except Exception:
+        return None
+    negotiated = headers.get(MCP_SESSION_HEADER)
+    if isinstance(negotiated, str) and negotiated.strip():
+        return negotiated.strip(), "ephemeral"
+    return None
+
+
 def get_bridge_session_id() -> str | None:
     """launcherがヘッダで送る識別子。ヘッダを送らない呼び出し元ならNone。"""
     try:

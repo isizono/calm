@@ -409,6 +409,11 @@ from src.middleware.agent_identity_middleware import (  # noqa: E402
 
 mcp.add_middleware(AgentIdentityMiddleware())
 
+# ツールを呼んだセッションをセッション台帳に載せ、最後に動いた時刻を残す middleware を登録する
+from src.middleware.session_touch_middleware import SessionTouchMiddleware  # noqa: E402
+
+mcp.add_middleware(SessionTouchMiddleware())
+
 # tool呼び出し中の未捕捉例外を signal_events へ自動捕捉する middleware を登録する
 from src.services.signal_middleware import SignalCaptureMiddleware  # noqa: E402
 

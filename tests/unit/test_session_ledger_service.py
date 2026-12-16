@@ -508,3 +508,181 @@ class TestCloseStaleSessions:
         assert closed == 0
         row = _fetch_row("stale-2")
         assert row["ended_at"] is None
+
+
+def _backdate(session_id: str, column: str, seconds_ago: int) -> None:
+    assert column in ("last_heartbeat_at", "last_tool_call_at")
+    conn = get_connection()
+    try:
+        conn.execute(
+            f"UPDATE sessions SET {column} = datetime('now', ?) WHERE session_id = ?",
+            (f"-{seconds_ago} seconds", session_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestCloseStaleSessionsWithToolCalls:
+    def test_keeps_row_without_heartbeat_that_recently_called_a_tool(self, temp_db):
+        """heartbeatを送らない接続（リモート）の行は、最後のツール呼び出しが新しければ閉じない。"""
+        session_ledger_service.touch_tool_calls([("remote-1", "ephemeral")])
+        _backdate("remote-1", "last_tool_call_at", 1800)
+
+        closed = session_ledger_service.close_stale_sessions(300)
+
+        assert closed == 0
+        assert _fetch_row("remote-1")["ended_at"] is None
+
+    def test_closes_row_whose_heartbeat_and_tool_call_are_both_old(self, temp_db, monkeypatch):
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        session_ledger_service.register(
+            "old-1", id_kind="bridge", harness=None, host="host-a", mode="interactive",
+        )
+        session_ledger_service.touch_tool_calls([("old-1", "bridge")])
+        _backdate("old-1", "last_heartbeat_at", 999)
+        _backdate("old-1", "last_tool_call_at", 3700)
+
+        closed = session_ledger_service.close_stale_sessions(300)
+
+        assert closed == 1
+        assert _fetch_row("old-1")["ended_reason"] == "stale_on_startup"
+
+
+class TestTouchToolCalls:
+    def test_creates_row_with_id_kind_and_null_harness_and_host(self, temp_db):
+        session_ledger_service.touch_tool_calls([("b-1", "bridge"), ("mcp-1", "ephemeral")])
+
+        bridge = _fetch_row("b-1")
+        remote = _fetch_row("mcp-1")
+        assert (bridge["id_kind"], bridge["harness"], bridge["host"]) == ("bridge", None, None)
+        assert (remote["id_kind"], remote["harness"], remote["host"]) == ("ephemeral", None, None)
+        assert bridge["last_tool_call_at"] is not None
+        assert bridge["ended_at"] is None and remote["ended_at"] is None
+
+    def test_updates_existing_live_row_without_touching_registration_columns(self, temp_db, monkeypatch):
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="codex", host="host-a", mode="interactive",
+        )
+        session_ledger_service.touch_tool_calls([("s1", "bridge")])
+        _backdate("s1", "last_tool_call_at", 500)
+        before = _fetch_row("s1")["last_tool_call_at"]
+
+        session_ledger_service.touch_tool_calls([("s1", "ephemeral")])
+
+        row = _fetch_row("s1")
+        assert row["last_tool_call_at"] > before
+        assert (row["id_kind"], row["harness"], row["host"]) == ("bridge", "codex", "host-a")
+        assert _row_count() == 1
+
+    def test_registration_after_touch_fills_harness_and_host(self, temp_db, monkeypatch):
+        """ツール呼び出しで先にできた行へ、後から届いたlauncherの登録が申告値を埋める。"""
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        session_ledger_service.touch_tool_calls([("s1", "bridge")])
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="host-b", mode="interactive",
+        )
+        row = _fetch_row("s1")
+        assert (row["harness"], row["host"]) == ("claude_code", "host-b")
+        assert row["last_tool_call_at"] is not None
+
+    def test_revives_rows_closed_by_guess(self, temp_db, monkeypatch):
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        session_ledger_service.touch_tool_calls([("ttl-1", "ephemeral"), ("boot-1", "bridge")])
+        session_ledger_service.mark_ended("ttl-1", "ttl")
+        session_ledger_service.mark_ended("boot-1", "stale_on_startup")
+
+        session_ledger_service.touch_tool_calls([("ttl-1", "ephemeral"), ("boot-1", "bridge")])
+
+        for sid in ("ttl-1", "boot-1"):
+            row = _fetch_row(sid)
+            assert (row["ended_at"], row["ended_reason"]) == (None, None)
+
+    def test_does_not_revive_rows_closed_by_fact(self, temp_db, monkeypatch):
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"},
+        )
+        session_ledger_service.register(
+            "old", id_kind="bridge", harness="claude_code", host="h", mode="interactive",
+        )
+        session_ledger_service.register(
+            "new", id_kind="bridge", harness="claude_code", host="h", mode="interactive",
+        )
+        session_ledger_service.touch_tool_calls([("gone", "bridge")])
+        session_ledger_service.mark_ended("gone", "unregister")
+
+        session_ledger_service.touch_tool_calls([("old", "bridge"), ("gone", "bridge")])
+
+        assert _fetch_row("old")["ended_reason"] == "superseded"
+        assert _fetch_row("gone")["ended_reason"] == "unregister"
+
+    def test_ttl_row_stays_closed_when_newer_generation_is_live(self, temp_db, monkeypatch):
+        """同じ会話識別子の新しい世代が生きていれば、古い行は生き返らせない（一意索引を破らない）。"""
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: {"cli_session_id": "cli-1", "cli_pid": 111, "cwd": "/tmp"},
+        )
+        session_ledger_service.register(
+            "s1", id_kind="bridge", harness="claude_code", host="h", mode="interactive",
+        )
+        session_ledger_service.mark_ended("s1", "ttl")
+        session_ledger_service.register(
+            "s2", id_kind="bridge", harness="claude_code", host="h", mode="interactive",
+        )
+
+        session_ledger_service.touch_tool_calls([("s1", "bridge"), ("fresh", "bridge")])
+
+        assert _fetch_row("s1")["ended_reason"] == "ttl"
+        assert _fetch_row("s2")["ended_at"] is None
+        assert _fetch_row("fresh")["ended_at"] is None
+
+
+class TestCloseIdleSessions:
+    def test_closes_only_rows_idle_for_both_heartbeat_and_tool_call(self, temp_db, monkeypatch):
+        monkeypatch.setattr(session_ledger_service, "resolve_cli_session", lambda sid: None)
+        session_ledger_service.touch_tool_calls(
+            [("idle-remote", "ephemeral"), ("busy-remote", "ephemeral")]
+        )
+        _backdate("idle-remote", "last_tool_call_at", 3700)
+        _backdate("busy-remote", "last_tool_call_at", 3000)
+        session_ledger_service.register(
+            "launcher", id_kind="bridge", harness="claude_code", host="h", mode="interactive",
+        )
+        session_ledger_service.touch_tool_calls([("launcher", "bridge")])
+        _backdate("launcher", "last_tool_call_at", 7200)  # 心拍は今届いている
+
+        closed = session_ledger_service.close_idle_sessions()
+
+        assert closed == 1
+        assert _fetch_row("idle-remote")["ended_reason"] == "ttl"
+        assert _fetch_row("busy-remote")["ended_at"] is None
+        assert _fetch_row("launcher")["ended_at"] is None
+
+    def test_closed_idle_row_comes_back_on_next_tool_call(self, temp_db):
+        session_ledger_service.touch_tool_calls([("r1", "ephemeral")])
+        _backdate("r1", "last_tool_call_at", 3700)
+        session_ledger_service.close_idle_sessions()
+
+        session_ledger_service.touch_tool_calls([("r1", "ephemeral")])
+
+        assert _fetch_row("r1")["ended_at"] is None
+
+
+class TestRecordCheckinCreatesRow:
+    def test_creates_missing_row_when_id_kind_is_known(self, temp_db):
+        """最初の呼び出しがcheck_inで、ツール呼び出しの書き込みがまだでも行が残る。"""
+        session_ledger_service.record_checkin("mcp-1", 42, id_kind="ephemeral")
+
+        row = _fetch_row("mcp-1")
+        assert (row["id_kind"], row["last_checkin_activity_id"]) == ("ephemeral", 42)
+        assert row["last_checkin_at"] is not None and row["last_tool_call_at"] is not None
+
+    def test_updates_existing_row_keeping_its_id_kind(self, temp_db):
+        session_ledger_service.touch_tool_calls([("b-1", "bridge")])
+        session_ledger_service.record_checkin("b-1", 7, id_kind="ephemeral")
+
+        row = _fetch_row("b-1")
+        assert (row["id_kind"], row["last_checkin_activity_id"]) == ("bridge", 7)
+        assert _row_count() == 1
