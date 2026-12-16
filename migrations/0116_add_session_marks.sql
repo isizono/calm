@@ -1,6 +1,6 @@
--- Migration 0105: セッションが今触っているものの目印(session_marks)と、その書き込みの数え上げ表を足す
+-- Migration 0116: セッションが今触っているものの目印(session_marks)と、その書き込みの数え上げ表を足す
 --
--- depends: 0104_continue_request_skips_phase_confirmation
+-- depends: 0111_add_board_questions
 --
 -- 背景:
 --   同じものを触っている別のセッションに気づけるよう、各セッションが今触っている
