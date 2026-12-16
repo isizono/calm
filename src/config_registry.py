@@ -73,7 +73,6 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_HABIT_MANIFEST_DECAY_DAYS", "90", "intelligently層habitのマニフェスト表示から外れるまでの日数", "internal"),
     EnvVar("CALM_TAG_NOTES_DECAY_DAYS", "180", "tag notesの自動注入が1行ポインタに縮退するまでの日数", "internal"),
     EnvVar("CALM_HABITS_RULES_PATH", "~/.claude/rules/cc-memory-habits.md", "habits投影ファイルの書き込み先", "internal"),
-    EnvVar("CALM_PEER_NUDGE_ENABLED", "0", "1で他セッションへの声かけ誘導を有効にする", "internal"),
     EnvVar("CALM_RELATED_RECORDS_BUDGET_CHARS", "600", "関連記録manifest添付の予算（文字数）", "internal"),
     EnvVar("CALM_RELATED_RECORDS_TOP_N", "3", "関連記録manifestの最大件数", "internal"),
     EnvVar("CALM_RELATED_RECORDS_TITLE_MAX_LEN", "40", "関連記録manifestのtitle最大文字数", "internal"),

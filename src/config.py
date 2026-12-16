@@ -106,13 +106,6 @@ PROJECTION_MANIFEST_MAX_ITEMS: int = int(
     env_get("CALM_PROJECTION_MANIFEST_MAX_ITEMS", "30")
 )
 
-# --- Peer coordination ---
-# 既定OFF。ONにすると、boardタグ付きトピックへのadd_logsの応答に関連する
-# 他セッションへの声かけを勧める文言を添え、判定待ちgoalの宛先候補injection
-# （check_in/set_goal/update_goal/judge_goal/update_activity）の推奨文言にも
-# peer-nudgeスキルへの誘導を1行加える。Falseの間は両経路とも応答を変えない
-PEER_NUDGE_ENABLED: bool = env_get("CALM_PEER_NUDGE_ENABLED", "0") == "1"
-
 # --- Direction Layer ---
 # domainごとのactiveな方向性decision(layer:direction)件数がこの値以上になったら
 # direction_overflow hintを発火する（統合・supersede整理をユーザーに促すため）
@@ -233,6 +226,11 @@ _REMOVED_SETTINGS: dict[str, str] = {
     "CALM_RECORDER": (
         "記録役の自動起動は廃止した。記録は話しているセッションがその場で書く。"
         "長い作業を引き継ぐときだけ、CALM_BETAにrecorderを入れてscripts/recorder.py startで付ける"
+    ),
+    "CALM_PEER_NUDGE_ENABLED": (
+        "check_inの近傍・掲示板への投稿で他セッションを宛先候補に出す経路は廃止した。"
+        "近くのセッションはcheck_inのenv.nearby_sessionsに、同じものを触っている別のセッションは"
+        "次のツール呼び出しの応答の末尾の知らせに出る"
     ),
 }
 

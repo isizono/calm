@@ -2,8 +2,8 @@
 
 goal/goal_hintブロックのjudge_ready検出、候補算出SQLの絞り込み、
 is_session_alive/read_cli_sessionによる最終確認、レスポンスへの同梱を検証する。
-add_logsでboardタグ付きトピックへ投稿したときの宛先候補同梱（config.PEER_NUDGE_ENABLED
-配下）も対象に含む。
+宛先候補を出すのは判定待ちgoalの経路だけで、check_inの近傍やboardトピックへの
+add_logsには何も足さないことも確かめる。
 
 sessionsテーブルの行は、候補算出SQLの絞り込み条件を1つずつ単離して検証する
 ため、session_ledger_service.register()（世代交代等の無関係なロジックを含む）
@@ -12,9 +12,7 @@ register_alive_heartbeat_session/register_dead_heartbeat_sessionで実ファイ�
 書いて成立・不成立させ、is_session_alive自体はmonkeypatchしない
 （tests/CLAUDE.mdの規約）。
 """
-import contextlib
 import copy
-import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -43,7 +41,6 @@ def _force_runtime_db_path(monkeypatch):
     動かしていると初回import時の解決結果が固定されたままになりうるため、
     毎テストでNoneへ戻しDISCUSSION_DB_PATH（temp_db）を必ず優先させる。
     """
-    import src.config as config
     monkeypatch.setattr(config, "DB_PATH", None)
 
 
@@ -66,25 +63,6 @@ def _call_next_returning(tool_result: ToolResult):
     return _inner
 
 
-def _call_recorder(return_value=None):
-    """例外を投げず呼び出しを記録するだけのspy。
-
-    on_call_toolの本体はベストエフォートのtry/exceptで囲われているため、
-    「呼ばれてはいけない関数」を例外送出で差し替えると、実際に呼ばれても
-    例外がそこで握りつぶされてテストの外まで伝播しない（検出力が無くなる）。
-    呼び出し回数だけを記録し、正常系と同じ型の値を返すことで、誤って
-    呼ばれた場合でも後続処理をクラッシュさせずに素通りさせ、呼び出し
-    回数のassertでregressionを検出できるようにする。
-    """
-    calls = []
-
-    def _fn(*args, **kwargs):
-        calls.append((args, kwargs))
-        return return_value
-
-    return _fn, calls
-
-
 def _make_activity(title: str = "Act") -> int:
     topic = add_topic(title="T", description="d", tags=["domain:test"])
     activity = add_activity(
@@ -94,12 +72,9 @@ def _make_activity(title: str = "Act") -> int:
     return activity["activity_id"]
 
 
-def _make_board_topic(title: str = "Board Topic", related_topic_id: int | None = None) -> int:
-    """素タグ`board`付きのトピックを作る。related_topic_idを指定すると、そのトピックとrelatedで関連付ける
-    （board skillの手順で「boardトピックはrelated引数で元トピックと同時に関連付ける」形を再現する）。
-    """
-    related = [{"type": "topic", "ids": [related_topic_id]}] if related_topic_id is not None else None
-    topic = add_topic(title=title, description="d", tags=["domain:test", "board"], related=related)
+def _make_board_topic(title: str = "Board Topic") -> int:
+    """素タグ`board`付きのトピックを作る。"""
+    topic = add_topic(title=title, description="d", tags=["domain:test", "board"])
     return topic["topic_id"]
 
 
@@ -538,434 +513,8 @@ class TestIntegration:
 
 
 # ========================================
-# board拡張: config.PEER_NUDGE_ENABLED配下のゲーティング
+# 宛先候補を出すのは判定待ちgoalの経路だけ
 # ========================================
-
-
-class TestBoardGating:
-    @pytest.mark.asyncio
-    async def test_peer_nudge_disabled_never_queries_board_candidates(self, monkeypatch):
-        """既定（PEER_NUDGE_ENABLED=False）ではadd_logsで候補算出処理が一切走らない。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", False)
-
-        is_board_topic, is_board_topic_calls = _call_recorder(return_value=False)
-        monkeypatch.setattr(destination_middleware, "_is_board_topic", is_board_topic)
-        fetch_board_candidates, fetch_board_candidates_calls = _call_recorder(return_value=[])
-        monkeypatch.setattr(destination_middleware, "_fetch_board_candidates", fetch_board_candidates)
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content={"created": [{"topic_id": 1}], "errors": []})
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-        assert is_board_topic_calls == []
-        assert fetch_board_candidates_calls == []
-
-    @pytest.mark.asyncio
-    async def test_non_board_tool_ignored_even_when_enabled(self, monkeypatch):
-        """add_logs以外のツールはPEER_NUDGE_ENABLED=Trueでも board 経路の対象外。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-
-        is_board_topic, is_board_topic_calls = _call_recorder(return_value=False)
-        monkeypatch.setattr(destination_middleware, "_is_board_topic", is_board_topic)
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content={"created": [{"topic_id": 1}], "errors": []})
-        result = await middleware.on_call_tool(
-            _make_context("add_material"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-        assert is_board_topic_calls == []
-
-    @pytest.mark.asyncio
-    async def test_no_created_items_never_queries(self, monkeypatch):
-        """createdが空（全item失敗）ならboard候補算出処理を走らせない。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-
-        is_board_topic, is_board_topic_calls = _call_recorder(return_value=False)
-        monkeypatch.setattr(destination_middleware, "_is_board_topic", is_board_topic)
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content={"created": [], "errors": [{"index": 0, "error": {}}]})
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-        assert is_board_topic_calls == []
-
-    @pytest.mark.asyncio
-    async def test_non_board_topic_never_queries_candidates(self, temp_db, monkeypatch):
-        """投稿先topicがboardタグを持たなければ候補算出処理まで到達しない。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        fetch_board_candidates, fetch_board_candidates_calls = _call_recorder(return_value=[])
-        monkeypatch.setattr(destination_middleware, "_fetch_board_candidates", fetch_board_candidates)
-
-        plain_activity_id = _make_activity("Plain Activity")
-        # plain_activity_idの親topic（boardタグ無し）へ実際にログを投稿する
-        plain_topic_id = _get_belongs_to_topic_id(plain_activity_id)
-        log_result = add_logs([{"topic_id": plain_topic_id, "content": "hello"}])
-        assert not log_result["errors"], log_result
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-        assert fetch_board_candidates_calls == []
-
-
-def _get_belongs_to_topic_id(activity_id: int) -> int:
-    """_make_activityが作ったactivityの親topic_idを取得する。"""
-    with contextlib.closing(get_connection(load_vec=False)) as conn:
-        row = conn.execute(
-            "SELECT target_id FROM relations WHERE source_type='activity' AND source_id=?"
-            " AND target_type='topic' AND relation_type='belongs_to'",
-            (activity_id,),
-        ).fetchone()
-    assert row is not None
-    return row["target_id"]
-
-
-# ========================================
-# board拡張: 候補算出・応答同梱
-# ========================================
-
-
-class TestBoardInjection:
-    @pytest.mark.asyncio
-    async def test_board_topic_post_gains_destination_candidates_from_real_flow(self, temp_db, monkeypatch):
-        """boardタグ付きトピックへの投稿で、関連activityへcheck-inした生存中の他セッションが候補に載る。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_id = _make_board_topic("Design Discussion")
-        board_activity_id = _make_board_activity(board_topic_id, "Design Discussion Activity")
-        pid = register_alive_heartbeat_session("cli-board")
-        _seed_session_row(
-            session_id="board-session", cli_session_id="cli-board", cli_pid=pid,
-            activity_id=board_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
-        assert not log_result["errors"], log_result
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert result.structured_content["destination_candidates"] == [
-            {"name": "test-cli", "activity_id_raw": board_activity_id, "activity_title": "Design Discussion Activity"}
-        ]
-        assert any("test-cli" in block.text for block in result.content if hasattr(block, "text"))
-
-    @pytest.mark.asyncio
-    async def test_caller_itself_excluded_from_board_candidates(self, temp_db, monkeypatch):
-        """呼び出し元自身がboard activityへcheck-inしていても自己除外される。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_id = _make_board_topic()
-        board_activity_id = _make_board_activity(board_topic_id)
-        pid = register_alive_heartbeat_session("cli-self")
-        _seed_session_row(
-            session_id="self-session", cli_session_id="cli-self", cli_pid=pid,
-            activity_id=board_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-
-    @pytest.mark.asyncio
-    async def test_dead_session_excluded_from_board_candidates(self, temp_db, monkeypatch):
-        """生存していないセッションは候補から除外される。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_id = _make_board_topic()
-        board_activity_id = _make_board_activity(board_topic_id)
-        register_dead_heartbeat_session("cli-dead")
-        _seed_session_row(
-            session_id="dead-session", cli_session_id="cli-dead", cli_pid=999999,
-            activity_id=board_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-
-    @pytest.mark.asyncio
-    async def test_multiple_board_topics_dedupe_same_session(self, temp_db, monkeypatch):
-        """一括投稿(最大10件)で複数のboardトピックに同じセッションの候補が重なる場合、1回だけ載る。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_a = _make_board_topic("Board A")
-        board_topic_b = _make_board_topic("Board B")
-        # 同一activityを両方のboardトピックへbelongs_toで関連付ける
-        shared_activity_id = add_activity(
-            title="Shared Activity", description="d", tags=["domain:test"],
-            related=[
-                {"type": "topic", "ids": [board_topic_a]},
-                {"type": "topic", "ids": [board_topic_b]},
-            ],
-            check_in=False,
-        )["activity_id"]
-        pid = register_alive_heartbeat_session("cli-shared-board")
-        _seed_session_row(
-            session_id="shared-board-session", cli_session_id="cli-shared-board", cli_pid=pid,
-            activity_id=shared_activity_id,
-        )
-
-        log_result = add_logs([
-            {"topic_id": board_topic_a, "content": "c1"},
-            {"topic_id": board_topic_b, "content": "c2"},
-        ])
-        assert not log_result["errors"], log_result
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert result.structured_content["destination_candidates"] == [
-            {"name": "test-cli", "activity_id_raw": shared_activity_id, "activity_title": "Shared Activity"}
-        ]
-
-    @pytest.mark.asyncio
-    async def test_same_display_name_different_sessions_both_included(self, temp_db, monkeypatch):
-        """表示名(name)が同じでも別セッション（別session_id）なら両方候補に残ることを確認する。
-
-        nameだけでdedupすると、たまたま同じ表示名を持つ別セッションが黙って
-        片方だけになる（read_cli_sessionはnameの一意性を保証しない）。
-        """
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_a = _make_board_topic("Board A")
-        board_topic_b = _make_board_topic("Board B")
-        activity_a = _make_board_activity(board_topic_a, "Activity A")
-        activity_b = _make_board_activity(board_topic_b, "Activity B")
-
-        # 2つの別セッションが、たまたま同じ表示名("test-cli")を持つ状況を作る。
-        # pidは互いに異なる実在のalive pidにする必要があるため、テストプロセス自身の
-        # pidと親プロセスのpidを使う（どちらもテスト実行中は生存が保証される）。
-        pid_a = register_alive_heartbeat_session("session-a", pid=os.getpid())
-        _seed_session_row(
-            session_id="session-a", cli_session_id="session-a", cli_pid=pid_a,
-            activity_id=activity_a,
-        )
-        pid_b = register_alive_heartbeat_session("session-b", pid=os.getppid())
-        _seed_session_row(
-            session_id="session-b", cli_session_id="session-b", cli_pid=pid_b,
-            activity_id=activity_b,
-        )
-
-        log_result = add_logs([
-            {"topic_id": board_topic_a, "content": "c1"},
-            {"topic_id": board_topic_b, "content": "c2"},
-        ])
-        assert not log_result["errors"], log_result
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        candidates = result.structured_content["destination_candidates"]
-        assert {c["activity_id_raw"] for c in candidates} == {activity_a, activity_b}
-        assert all(c["name"] == "test-cli" for c in candidates)
-
-    @pytest.mark.asyncio
-    async def test_board_topic_related_to_parent_topic_pulls_candidates_from_parent_activity(
-        self, temp_db, monkeypatch
-    ):
-        """[議論]アクティビティを立てない運用では、boardトピック自身へ
-        check-inする者がいない。boardトピックとrelatedで結ばれた元トピック側のアクティビティへ
-        check-inした生存中セッションが候補として拾えることを確認する。
-        """
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        parent_topic_id = _make_plain_topic("Parent Topic")
-        parent_activity_id = add_activity(
-            title="Parent Activity", description="d", tags=["domain:test"],
-            related=[{"type": "topic", "ids": [parent_topic_id]}], check_in=False,
-        )["activity_id"]
-        board_topic_id = _make_board_topic("Announcement Board", related_topic_id=parent_topic_id)
-
-        pid = register_alive_heartbeat_session("cli-parent")
-        _seed_session_row(
-            session_id="parent-session", cli_session_id="cli-parent", cli_pid=pid,
-            activity_id=parent_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 前提が変わりました"}])
-        assert not log_result["errors"], log_result
-
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert result.structured_content["destination_candidates"] == [
-            {"name": "test-cli", "activity_id_raw": parent_activity_id, "activity_title": "Parent Activity"}
-        ]
-
-    @pytest.mark.asyncio
-    async def test_unrelated_topic_activity_not_pulled_as_candidate(self, temp_db, monkeypatch):
-        """boardトピックとrelatedで結ばれていないトピックのアクティビティは候補に含まれない。"""
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        unrelated_activity_id = _make_activity("Unrelated Activity")
-        board_topic_id = _make_board_topic("Isolated Board")  # related_topic_id指定なし
-
-        pid = register_alive_heartbeat_session("cli-unrelated")
-        _seed_session_row(
-            session_id="unrelated-session", cli_session_id="cli-unrelated", cli_pid=pid,
-            activity_id=unrelated_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert "destination_candidates" not in result.structured_content
-
-
-# ========================================
-# フラグOFF時のバイト同一性（1バイトも応答が変わらないこと）
-# ========================================
-
-
-class TestPeerNudgeDisabledResponseParity:
-    @pytest.mark.asyncio
-    async def test_add_logs_response_unchanged_when_disabled_even_with_live_board_candidate(
-        self, temp_db, monkeypatch
-    ):
-        """PEER_NUDGE_ENABLED=False（既定）なら、board候補が実在してもadd_logsの応答は1バイトも変わらない。
-
-        ON時に候補が実際に載る状態（test_board_topic_post_gains_destination_candidates_from_real_flow
-        と同じ仕込み）を用意したうえでOFFにして呼び、構造化コンテンツとcontent件数の両方が
-        投入直後の状態から一切変化しないことを確認する。
-        """
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-
-        board_topic_id = _make_board_topic("Design Discussion")
-        board_activity_id = _make_board_activity(board_topic_id, "Design Discussion Activity")
-        pid = register_alive_heartbeat_session("cli-board-parity")
-        _seed_session_row(
-            session_id="board-parity-session", cli_session_id="cli-board-parity", cli_pid=pid,
-            activity_id=board_activity_id,
-        )
-
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
-        assert not log_result["errors"], log_result
-
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", False)
-        middleware = DestinationCandidateMiddleware()
-        tool_result = ToolResult(structured_content=log_result)
-        original_structured = copy.deepcopy(tool_result.structured_content)
-        original_texts = [block.text for block in tool_result.content if hasattr(block, "text")]
-
-        result = await middleware.on_call_tool(
-            _make_context("add_logs"), _call_next_returning(tool_result)
-        )
-
-        assert result.structured_content == original_structured
-        assert [block.text for block in result.content if hasattr(block, "text")] == original_texts
-
-    @pytest.mark.asyncio
-    async def test_goal_response_off_is_byte_identical_on_adds_one_skill_hint_line(
-        self, temp_db, monkeypatch
-    ):
-        """goal系（set_goal等）の宛先候補injectionは、PEER_NUDGE_ENABLED=Falseのとき
-        フラグ導入前と完全に同じ文言を返す。Trueのときは末尾にpeer-nudgeスキルへの
-        誘導が1行だけ追加される。
-        """
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
-        target_activity_id = _make_activity("Target Activity")
-        pid = register_alive_heartbeat_session("cli-goal-parity")
-        _seed_session_row(
-            session_id="other-session", cli_session_id="cli-goal-parity", cli_pid=pid,
-            activity_id=target_activity_id,
-        )
-        set_goal_result = set_goal(
-            target_activity_id,
-            goal={
-                "new": {
-                    "handle": "parity-goal",
-                    "statement": "stmt",
-                    "conditions": [{"statement": "c1", "actor": "claude", "state": "satisfied"}],
-                }
-            },
-        )
-        assert set_goal_result["goal"]["label"] == "judge_ready"
-
-        middleware = DestinationCandidateMiddleware()
-
-        # ToolResult(structured_content=...)はcontent[0]にJSONシリアライズを自動生成するため、
-        # middlewareが.appendした宛先候補ブロックはcontent[-1]で取り出す。
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", False)
-        off_result = await middleware.on_call_tool(
-            _make_context("set_goal"),
-            _call_next_returning(ToolResult(structured_content=copy.deepcopy(set_goal_result))),
-        )
-        off_text = off_result.content[-1].text
-        assert off_text == (
-            "📮 [宛先候補] 判定待ちのgoalに関連する他セッションが1件あります。必要ならSendMessageで知らせてください。\n"
-            "  - test-cli（Target Activity）"
-        )
-
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
-        on_result = await middleware.on_call_tool(
-            _make_context("set_goal"),
-            _call_next_returning(ToolResult(structured_content=copy.deepcopy(set_goal_result))),
-        )
-        on_text = on_result.content[-1].text
-        assert on_text == off_text + "\n話しかける前にpeer-nudgeスキルを確認してください。"
-
-
-# ========================================
-# check_inの近傍セッション同梱
-# ========================================
-
-def _checkin_result(activity_id: int | None) -> ToolResult:
-    anchor = {"activity": {"id_raw": activity_id}} if activity_id is not None else {}
-    return ToolResult(structured_content={"anchor": anchor})
-
-
-async def _run_check_in(tool_result: ToolResult):
-    return await DestinationCandidateMiddleware().on_call_tool(
-        _make_context("check_in"), _call_next_returning(tool_result)
-    )
 
 
 def _telemetry_rows() -> list[tuple]:
@@ -980,185 +529,100 @@ def _telemetry_rows() -> list[tuple]:
         conn.close()
 
 
-def _seed_alive(session_id: str, activity_id: int, **kwargs) -> None:
+def _seed_alive(session_id: str, activity_id: int) -> None:
     pid = register_alive_heartbeat_session(f"cli-{session_id}")
     _seed_session_row(
-        session_id=session_id, cli_session_id=f"cli-{session_id}", cli_pid=pid,
-        activity_id=activity_id, **kwargs,
+        session_id=session_id, cli_session_id=f"cli-{session_id}", cli_pid=pid, activity_id=activity_id,
     )
 
 
-class TestCheckInNearby:
+class TestGoalPathOnly:
     @pytest.fixture(autouse=True)
-    def _enabled_as_self(self, temp_db, monkeypatch):
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", True)
+    def _as_self(self, temp_db, monkeypatch):
         monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: "self-session")
 
     @pytest.mark.asyncio
-    async def test_session_on_same_topic_is_listed(self):
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        theirs = _make_board_activity(topic_id, "Theirs")
-        _seed_alive("other", theirs)
+    async def test_goal_candidates_text_and_telemetry_row(self):
+        """判定待ちgoalの宛先候補は案内の1行と候補の行だけで、算出した呼び出しは1行残る。"""
+        activity_id = _make_activity("Target Activity")
+        goal_id = _make_judge_ready_goal(activity_id)
+        _seed_alive("other", activity_id)
+        tool_result = ToolResult(structured_content={"goal": {"label": "judge_ready", "goal_id_raw": goal_id}})
 
-        result = await _run_check_in(_checkin_result(mine))
-
-        assert result.structured_content["destination_candidates"] == [
-            {"name": "test-cli", "activity_id_raw": theirs, "activity_title": "Theirs"}
-        ]
-        assert any("📮" in b.text for b in result.content if hasattr(b, "text"))
-        assert _telemetry_rows() == [("check_in", "nearby", 1, "injected")]
-
-    @pytest.mark.asyncio
-    async def test_not_injected_when_ledger_roster_already_lists_nearby_sessions(self):
-        """check_inの応答にセッション台帳の名簿（env.nearby_sessions）があれば、同じ顔ぶれを重ねて出さない。"""
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        theirs = _make_board_activity(topic_id, "Theirs")
-        _seed_alive("other", theirs)
-        tool_result = _checkin_result(mine)
-        roster = [{"harness": "claude_code", "host": "h", "activity_title": "Theirs", "idle_min": 0}]
-        tool_result.structured_content["env"] = {"nearby_sessions": roster}
-
-        result = await _run_check_in(tool_result)
-
-        assert "destination_candidates" not in result.structured_content
-        assert result.structured_content["env"]["nearby_sessions"] == roster
-
-    @pytest.mark.asyncio
-    async def test_session_on_one_hop_related_topic_is_listed(self):
-        other_topic = _make_plain_topic("Other")
-        my_topic = add_topic(
-            title="Mine", description="d", tags=["domain:test"],
-            related=[{"type": "topic", "ids": [other_topic]}],
-        )["topic_id"]
-        mine = _make_board_activity(my_topic, "Mine")
-        theirs = _make_board_activity(other_topic, "Theirs")
-        _seed_alive("other", theirs)
-
-        result = await _run_check_in(_checkin_result(mine))
-
-        assert [c["activity_title"] for c in result.structured_content["destination_candidates"]] == ["Theirs"]
-        assert _telemetry_rows() == [("check_in", "nearby", 1, "injected")]
-
-    @pytest.mark.asyncio
-    async def test_session_on_unrelated_topic_is_not_listed(self):
-        mine = _make_board_activity(_make_plain_topic("A"), "Mine")
-        theirs = _make_board_activity(_make_plain_topic("B"), "Theirs")
-        _seed_alive("other", theirs)
-
-        result = await _run_check_in(_checkin_result(mine))
-
-        assert "destination_candidates" not in result.structured_content
-        assert _telemetry_rows() == [("check_in", "nearby", 0, "no_candidates")]
-
-    @pytest.mark.asyncio
-    async def test_two_hop_related_topic_is_not_listed(self):
-        far = _make_plain_topic("Far")
-        mid = add_topic(title="Mid", description="d", tags=["domain:test"],
-                        related=[{"type": "topic", "ids": [far]}])["topic_id"]
-        near = add_topic(title="Near", description="d", tags=["domain:test"],
-                         related=[{"type": "topic", "ids": [mid]}])["topic_id"]
-        mine = _make_board_activity(near, "Mine")
-        _seed_alive("other", _make_board_activity(far, "Theirs"))
-
-        result = await _run_check_in(_checkin_result(mine))
-
-        assert "destination_candidates" not in result.structured_content
-
-    @pytest.mark.asyncio
-    async def test_caller_itself_and_ended_session_are_excluded(self):
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        theirs = _make_board_activity(topic_id, "Theirs")
-        _seed_alive("self-session", mine)
-        _seed_alive("ended", theirs, ended=True)
-
-        result = await _run_check_in(_checkin_result(mine))
-
-        assert "destination_candidates" not in result.structured_content
-
-    @pytest.mark.asyncio
-    async def test_disabled_flag_leaves_response_and_telemetry_untouched(self, monkeypatch):
-        monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", False)
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        _seed_alive("other", _make_board_activity(topic_id, "Theirs"))
-        tool_result = _checkin_result(mine)
-        before = copy.deepcopy(tool_result.structured_content)
-
-        result = await _run_check_in(tool_result)
-
-        assert result.structured_content == before
-        assert not any("📮" in b.text for b in result.content if hasattr(b, "text"))
-        assert _telemetry_rows() == []
-
-    @pytest.mark.asyncio
-    async def test_early_returns_leave_a_telemetry_row_with_reason(self, monkeypatch):
-        await _run_check_in(_checkin_result(None))
-        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: None)
-        await _run_check_in(_checkin_result(_make_board_activity(_make_plain_topic())))
-
-        assert _telemetry_rows() == [
-            ("check_in", "nearby", 0, "no_activity"),
-            ("check_in", "nearby", 0, "no_caller_session"),
-        ]
-
-    @pytest.mark.asyncio
-    async def test_judge_ready_candidates_are_not_duplicated(self):
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        _seed_alive("other", _make_board_activity(topic_id, "Theirs"))
-        tool_result = _checkin_result(mine)
-        tool_result.structured_content["destination_candidates"] = [{"name": "goal-peer"}]
-
-        result = await _run_check_in(tool_result)
-
-        assert result.structured_content["destination_candidates"] == [{"name": "goal-peer"}]
-        assert _telemetry_rows() == []
-        assert not any("📮" in b.text for b in result.content if hasattr(b, "text"))
-
-    @pytest.mark.asyncio
-    async def test_activity_without_topic_leaves_no_topics_row(self):
-        activity_id = add_activity(
-            title="Orphan", description="d", tags=["domain:test"], check_in=False
-        )["activity_id"]
-
-        await _run_check_in(_checkin_result(activity_id))
-
-        assert _telemetry_rows() == [("check_in", "nearby", 0, "no_topics")]
-
-    @pytest.mark.asyncio
-    async def test_add_logs_to_non_board_topic_leaves_not_board_topic_row(self):
-        topic_id = _make_plain_topic()
-        log_result = add_logs([{"topic_id": topic_id, "content": "c"}])
-
-        await DestinationCandidateMiddleware().on_call_tool(
-            _make_context("add_logs"), _call_next_returning(ToolResult(structured_content=log_result))
+        result = await DestinationCandidateMiddleware().on_call_tool(
+            _make_context("set_goal"), _call_next_returning(tool_result)
         )
 
-        assert _telemetry_rows() == [("add_logs", "board", 0, "not_board_topic")]
+        assert result.content[-1].text == (
+            "📮 [宛先候補] 判定待ちのgoalに関連する他セッションが1件あります。必要ならSendMessageで知らせてください。\n"
+            "  - test-cli（Target Activity）"
+        )
+        assert _telemetry_rows() == [("set_goal", "goal", 1, "injected")]
+
+    @pytest.mark.asyncio
+    async def test_caller_unresolved_leaves_no_caller_session_row(self, monkeypatch):
+        monkeypatch.setattr(destination_middleware, "get_caller_session_id", lambda: None)
+        tool_result = ToolResult(structured_content={"goal": {"label": "judge_ready", "goal_id_raw": 1}})
+
+        await DestinationCandidateMiddleware().on_call_tool(
+            _make_context("judge_goal"), _call_next_returning(tool_result)
+        )
+
+        assert _telemetry_rows() == [("judge_goal", "goal", 0, "no_caller_session")]
 
     @pytest.mark.asyncio
     async def test_telemetry_write_failure_does_not_affect_response(self, monkeypatch):
-        topic_id = _make_plain_topic()
-        mine = _make_board_activity(topic_id, "Mine")
-        _seed_alive("other", _make_board_activity(topic_id, "Theirs"))
-        monkeypatch.setattr(destination_middleware, "_TELEMETRY_INSERT", "INSERT INTO no_such_table VALUES (?, ?, ?, ?, ?)")
+        activity_id = _make_activity("Target Activity")
+        goal_id = _make_judge_ready_goal(activity_id)
+        _seed_alive("other", activity_id)
+        monkeypatch.setattr(
+            destination_middleware, "_TELEMETRY_INSERT", "INSERT INTO no_such_table VALUES (?, ?, ?, ?, ?)"
+        )
+        tool_result = ToolResult(structured_content={"goal": {"label": "judge_ready", "goal_id_raw": goal_id}})
 
-        result = await _run_check_in(_checkin_result(mine))
+        result = await DestinationCandidateMiddleware().on_call_tool(
+            _make_context("set_goal"), _call_next_returning(tool_result)
+        )
 
-        assert [c["activity_title"] for c in result.structured_content["destination_candidates"]] == ["Theirs"]
+        assert [c["activity_title"] for c in result.structured_content["destination_candidates"]] == [
+            "Target Activity"
+        ]
         assert _telemetry_rows() == []
 
     @pytest.mark.asyncio
-    async def test_one_call_writes_all_computed_paths_in_one_go(self):
-        """judge_readyな応答のcheck_inは、goal経路とnearby経路の2行がまとめて残る。"""
-        activity_id = _make_activity("Mine")
-        goal_id = _make_judge_ready_goal(activity_id)
-        result_in = _checkin_result(activity_id)
-        result_in.structured_content["goal"] = {"label": "judge_ready", "goal_id_raw": goal_id}
+    async def test_check_in_next_to_live_session_on_same_topic_is_left_untouched(self):
+        """判定待ちgoalの無いcheck_inは、同じトピックで生きているセッションがいても何も足さず、何も残さない
+        （近くのセッションはcheck_inのenv.nearby_sessionsが出す）。"""
+        topic_id = _make_plain_topic()
+        mine = _make_board_activity(topic_id, "Mine")
+        _seed_alive("other", _make_board_activity(topic_id, "Theirs"))
+        tool_result = ToolResult(structured_content={"anchor": {"activity": {"id_raw": mine}}})
+        before = copy.deepcopy(tool_result.structured_content)
+        texts_before = [b.text for b in tool_result.content if hasattr(b, "text")]
 
-        await _run_check_in(result_in)
+        result = await DestinationCandidateMiddleware().on_call_tool(
+            _make_context("check_in"), _call_next_returning(tool_result)
+        )
 
-        assert {r[1] for r in _telemetry_rows()} == {"goal", "nearby"}
+        assert result.structured_content == before
+        assert [b.text for b in result.content if hasattr(b, "text")] == texts_before
+        assert _telemetry_rows() == []
+
+    @pytest.mark.asyncio
+    async def test_add_logs_to_board_topic_with_live_session_is_left_untouched(self):
+        """boardタグ付きトピックへの投稿は、そこで作業中の生きたセッションがいても応答を変えず、何も残さない。"""
+        board_topic_id = _make_board_topic("Design Discussion")
+        _seed_alive("other", _make_board_activity(board_topic_id, "Design Discussion Activity"))
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
+        assert not log_result["errors"], log_result
+        tool_result = ToolResult(structured_content=log_result)
+        before = copy.deepcopy(tool_result.structured_content)
+        texts_before = [b.text for b in tool_result.content if hasattr(b, "text")]
+
+        result = await DestinationCandidateMiddleware().on_call_tool(
+            _make_context("add_logs"), _call_next_returning(tool_result)
+        )
+
+        assert result.structured_content == before
+        assert [b.text for b in result.content if hasattr(b, "text")] == texts_before
+        assert _telemetry_rows() == []

@@ -731,7 +731,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 ### 3.39 destination_telemetry
 
-宛先候補（他セッションへ話しかける候補）を算出した呼び出しを1行ずつ残す台帳。「何回算出し、なぜ出なかったか」を事後に数えるためのもので、`path`は`goal`（判定待ち）/`board`（掲示板投稿）/`nearby`（check_inの近傍）、`reason`は`injected`または出さなかった理由（`no_candidates` / `no_topics` / `no_activity` / `no_caller_session` / `not_board_topic`）。
+宛先候補（他セッションへ話しかける候補）を算出した呼び出しを1行ずつ残す台帳。「何回算出し、なぜ出なかったか」を事後に数えるためのもので、`path`は`goal`（判定待ち）、`reason`は`injected`または出さなかった理由（`no_candidates` / `no_caller_session`）。廃止した経路の行（`path`が`board`（掲示板投稿）・`nearby`（check_inの近傍）、`reason`が`no_topics` / `no_activity` / `not_board_topic`）は過去の分だけ残る。
 
 補足:
 - FK・UNIQUE制約は張らない（既存telemetryテーブル群と同じ生データ台帳の方針）
