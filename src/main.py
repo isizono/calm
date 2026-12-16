@@ -431,6 +431,12 @@ from src.middleware.session_marks_middleware import SessionMarksMiddleware  # no
 
 mcp.add_middleware(SessionMarksMiddleware())
 
+# 同じものを触っている別のセッションの知らせを応答の末尾に載せる middleware を登録する
+# （差分通知より外側に置き、知らせが応答の一番最後に来るようにする）
+from src.middleware.session_notes_middleware import SessionNotesMiddleware  # noqa: E402
+
+mcp.add_middleware(SessionNotesMiddleware())
+
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
 

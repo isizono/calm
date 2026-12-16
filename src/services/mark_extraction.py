@@ -179,7 +179,7 @@ def extract_marks(texts: list[str], tags: list[str]) -> list[ExtractedMark]:
         for mark in (*extract_errors(text), *extract_resources(text)):
             found.setdefault((mark.kind, mark.fingerprint), mark)
     for tag in tags:
-        mark = resource_from_tag(tag)
-        if mark is not None:
-            found.setdefault((mark.kind, mark.fingerprint), mark)
+        tag_mark = resource_from_tag(tag)
+        if tag_mark is not None:
+            found.setdefault((tag_mark.kind, tag_mark.fingerprint), tag_mark)
     return list(found.values())

@@ -141,6 +141,7 @@ graph TB
 - `src/services/signal_service.py`: signal_events（CALM自身の故障・使用感不満等の生観測データ）のCRUD
 - `src/services/session_registry_service.py`: セッション別名（CLI表示名↔人間可読別名）対応表の読み書き
 - `src/services/session_marks_service.py`（+ `mark_extraction.py`）: セッションが今触っているものの目印（`session_marks`）と、その数え上げ（`session_mark_counters`）の読み書き。launcherが送るrepo・branch・変更中のファイルはセッションの今の集合で置き換え、`add_logs`の本文とタグから抜いたエラーの指紋・外部リソースは足す。元の文字列は保存しない。拾うのは`src/middleware/session_marks_middleware.py`で、書き込みは応答の外（セッション台帳の別スレッド）
+- `src/services/peer_matching.py`（+ `session_notes_service.py`・`src/middleware/session_notes_middleware.py`）: 共有意識の突き合わせと知らせ。目印が変わったとき・check_inの後に、応答の外（セッション台帳の別スレッド）でそのセッションの目印を生きている他のセッションと突き合わせて強・中を決め、強い一致を`session_notes`に積む。宛先の次のツール呼び出しの応答の末尾に1件1〜2行で載せる。呼び出しの経路ではメモリの宛先集合を見るだけで、別のプロセスが積んだ分は`PRAGMA data_version`で1秒に1回まで確かめる。中くらいの一致は`session_roster_service`が名簿の`reasons`に出す
 - `src/services/delta_service.py`: check_in時にスナップショットしたtopicスコープ以降に追加されたdecision/log/materialを取得する純粋クエリ関数群。watermark（既読位置）自体はin-memoryで`src/middleware/delta_middleware.py`が管理する（サーバー再起動でwipeされ次のcheck_inで再ベースライン）
 - `src/services/staleness_service.py`: supersede chainの推移的なhead算出と鮮度メタデータ付与。`direction_service`から呼ばれ方向性decisionの陳腐化把握に使われる
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開

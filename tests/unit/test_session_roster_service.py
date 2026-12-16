@@ -171,6 +171,22 @@ class TestNearbySessions:
         assert [e["activity_title"] for e in result] == ["w0", "w1", "w2", "w3", "w4"]
 
 
+    def test_mark_matches_show_as_reasons_and_lift_the_rank(self, temp_db):
+        mine = _activity("mine", _topic("t1"))
+        _session("me", mine)
+        _session("branch-mate", _activity("x", _topic("t2")), harness="codex", moved_seconds_ago=30)
+        _session("stranger", _activity("y", _topic("t3")), harness="codex")
+        for sid in ("me", "branch-mate"):
+            _sql("INSERT INTO session_marks (session_id, kind, fingerprint, label) "
+                 "VALUES (?, 'branch', 'isizono/calm:main', 'main')", (sid,))
+            _sql("INSERT INTO session_marks (session_id, kind, fingerprint, label) "
+                 "VALUES (?, 'resource', 'res:prod-db', 'prod-db')", (sid,))
+        nearby = _nearby(mine)
+        assert [e["activity_title"] for e in nearby] == ["x", "y"]
+        assert nearby[0]["reasons"] == ["同じ外部リソース（prod-db）", "同じブランチ（main）"]
+        assert "reasons" not in nearby[1]
+
+
 class TestListSessions:
     def test_returns_live_ledger_rows_with_compat_and_new_keys(self, temp_db):
         topic = _topic("t")

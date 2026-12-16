@@ -133,6 +133,32 @@ def _orch_family(conn: sqlite3.Connection, activity_id: int) -> set[int]:
     return family
 
 
+def _mark_reasons(
+    conn: sqlite3.Connection, activity_id: int, self_session_id: str | None
+) -> dict[str, list[str]]:
+    """相手のセッション → 目印の一致（強・中）の理由の文。同じ作業・近いトピックは
+    relation で出すので除く。日の上限で届けなかった強い一致もここに出る。"""
+    if self_session_id is None:
+        return {}
+    from src.services import peer_matching
+
+    try:
+        peers = peer_matching.match_peers(
+            conn, self_session_id=self_session_id, self_activity_id=activity_id
+        )
+    except Exception:
+        logger.debug("nearby mark reasons failed", exc_info=True)
+        return {}
+    result = {}
+    for peer in peers:
+        texts = [
+            peer_matching.reason_text(m) for m in peer.matches if m.kind not in ("activity", "topic")
+        ]
+        if texts:
+            result[peer.session_id] = texts
+    return result
+
+
 def nearby_sessions(
     conn: sqlite3.Connection,
     activity_id: int,
@@ -142,10 +168,12 @@ def nearby_sessions(
     """activity_idへcheck_inした呼び出し元から見た「近くにいるセッション」（最大limit件）。
 
     候補は生きている他のセッション。並びは「同じ作業にcheck_inしている」→
-    「同じトピックか1段relatedなトピックの作業」→ その他、同じ段の中は最後に
+    「同じトピックか1段relatedなトピックの作業」か目印の一致がある → その他、同じ段の中は最後に
     動いた（ツール呼び出し・check_in）のが新しい順。orchの親子（goalの条件の束縛で
     つながる作業）にいるセッションは出さない。各件は内部の識別子を出さず、
-    ランタイム・機械・作業のタイトル・最後に動いてからの分を返す。
+    ランタイム・機械・作業のタイトル・最後に動いてからの分を返す。目印の一致（強・中。
+    同じブランチ・ファイルの重なり・同じエラー・同じ外部リソース）があれば reasons に
+    短い文で出す（peer_matching）。
     """
     rows = [
         row for row in conn.execute(_LIVE_ROWS_SQL).fetchall()
@@ -161,15 +189,19 @@ def nearby_sessions(
     other_ids = {row["activity_id"] for row in rows if row["activity_id"] is not None}
     topics = _topics_of(conn, other_ids | {activity_id})
     near_topics = _with_related_topics(conn, topics.get(activity_id, set()))
+    reasons = _mark_reasons(conn, activity_id, self_session_id)
     now = datetime.now(UTC)
 
     entries = []
     for row in rows:
         other = row["activity_id"]
+        row_reasons = reasons.get(row["session_id"], [])
         if other is not None and other == activity_id:
             rank, relation = 0, RELATION_SAME_ACTIVITY
         elif other is not None and topics.get(other, set()) & near_topics:
             rank, relation = 1, RELATION_NEAR_TOPIC
+        elif row_reasons:
+            rank, relation = 1, None
         else:
             rank, relation = 2, None
         moved = _last_moved(row)
@@ -181,6 +213,8 @@ def nearby_sessions(
         }
         if relation is not None:
             entry["relation"] = relation
+        if row_reasons:
+            entry["reasons"] = row_reasons
         if other is not None and row["activity_title"] is not None:
             entry["activity_id_raw"] = other
         moved_key = moved.timestamp() if moved else float("-inf")

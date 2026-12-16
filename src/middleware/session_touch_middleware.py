@@ -19,7 +19,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, cast
 
 import mcp.types as mt
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -28,6 +28,8 @@ from src.infra import inflight, session_identity
 from src.services import session_ledger_service
 
 logger = logging.getLogger(__name__)
+
+IdKind = Literal["bridge", "ephemeral"]
 
 TOUCH_INTERVAL_SEC = 60.0
 IDLE_SWEEP_INTERVAL_SEC = 300.0
@@ -123,7 +125,9 @@ class ToolCallTouchRecorder:
                 self._pending = {}
             if batch:
                 try:
-                    session_ledger_service.touch_tool_calls(list(batch.items()))
+                    session_ledger_service.touch_tool_calls(
+                        cast(list[tuple[str, IdKind]], list(batch.items()))
+                    )
                 except Exception:
                     logger.warning("session ledger touch failed", exc_info=True)
                     with self._lock:

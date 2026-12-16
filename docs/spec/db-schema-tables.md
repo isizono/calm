@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0105）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0106）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1576,10 +1576,12 @@ CREATE TABLE search_telemetry (
 <details><summary>CREATE文（生成元migration）</summary>
 
 ```sql
-CREATE TABLE session_mark_counters (
+CREATE TABLE "session_mark_counters" (
   day TEXT NOT NULL,
   harness TEXT NOT NULL,
-  name TEXT NOT NULL CHECK (name IN ('marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed')),
+  name TEXT NOT NULL CHECK (name IN (
+    'marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed',
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
   PRIMARY KEY (day, harness, name)
 )
@@ -1617,6 +1619,53 @@ CREATE TABLE session_marks (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE (session_id, kind, fingerprint)
+)
+```
+
+</details>
+
+### session_notes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| recipient_session_id | TEXT | YES | — | — |
+| recipient_activity_id | INTEGER | YES | — | — |
+| peer_session_id | TEXT | NO | — | — |
+| peer_activity_id | INTEGER | YES | — | — |
+| strength | TEXT | NO | — | — |
+| kind | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| label | TEXT | NO | — | — |
+| pair_key | TEXT | NO | — | — |
+| urgent | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| capped_at | TIMESTAMP | YES | — | — |
+
+インデックス:
+- `idx_session_notes_delivered` ON `session_notes`(recipient_session_id, delivered_at)
+- `idx_session_notes_pending` ON `session_notes`(recipient_session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  recipient_session_id TEXT,
+  recipient_activity_id INTEGER,
+  peer_session_id TEXT NOT NULL,
+  peer_activity_id INTEGER,
+  strength TEXT NOT NULL CHECK (strength IN ('strong')),
+  kind TEXT NOT NULL CHECK (kind IN ('file', 'error', 'resource', 'activity')),
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) BETWEEN 1 AND 600),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 300),
+  pair_key TEXT NOT NULL UNIQUE,
+  urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0, 1)),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  delivered_at TIMESTAMP,
+  capped_at TIMESTAMP,
+  CHECK (delivered_at IS NULL OR capped_at IS NULL)
 )
 ```
 

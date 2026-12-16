@@ -18,6 +18,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable
+from typing import Literal, cast
 
 from src.config import (
     ASK_ORPHAN_GRACE_SEC,
@@ -789,7 +790,10 @@ def collect_and_assemble(
             session_ledger_service.record_checkin(
                 bridge_id,
                 activity_id,
-                id_kind=ledger_identity[1] if ledger_identity and ledger_identity[0] == bridge_id else None,
+                id_kind=cast(
+                    Literal["bridge", "ephemeral"] | None,
+                    ledger_identity[1] if ledger_identity and ledger_identity[0] == bridge_id else None,
+                ),
             )
         except Exception:
             logger.debug("session ledger check-in record failed", exc_info=True)
