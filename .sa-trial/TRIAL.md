@@ -140,6 +140,6 @@ lsof -ti tcp:52937 -sTCP:LISTEN | xargs kill
 rm -rf $SA
 ```
 
-終わったら、頼んできたクラウドのセッションに send_message で結果を返す: 4の1〜7の合否、8の health と patrol の出力、5の普段の形・並行8・最悪側の median/p95 と main との差（stats.py の出力）。
+最後に、4の1〜7の合否、8の health と patrol の出力、5の普段の形・並行8・最悪側の median/p95 と main との差（stats.py の出力）をまとめて書き残す。
 
 本番の `:52837` のPID・`~/.claude/rules/cc-memory-habits.md` の更新時刻が試す前と同じことを確かめる。
