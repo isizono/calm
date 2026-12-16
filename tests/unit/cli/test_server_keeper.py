@@ -1,4 +1,4 @@
-"""askボードのサーバー見張り（登録・起動元の選び方）のテスト。
+"""TUIのサーバー見張り（登録・起動元の選び方）のテスト。
 
 サーバー側は外部境界なので、同じプロセス内のHTTPサーバーで受け取ったリクエストを記録する。
 サーバーの起動（launcherのプロセス起動）も外部境界として差し替える。
@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from src import launcher
-from src.ask_board import server_keeper as keeper_module
-from src.ask_board.server_keeper import ServerKeeper, is_local_server
+from src.cli.core import server_keeper as keeper_module
+from src.cli.core.server_keeper import ServerKeeper, is_local_server
 
 
 class _Recorder:

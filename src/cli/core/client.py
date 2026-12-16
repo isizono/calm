@@ -1,6 +1,7 @@
-"""CALMサーバーの /api/asks 系HTTP APIを呼ぶ小さなクライアント。
+"""CALMサーバーのHTTP API（/api/board・/api/asks系・/api/activities系）を呼ぶ小さなクライアント。
 
-標準ライブラリ（urllib）だけで書く。接続先は既定で手元のCALMサーバー
+標準ライブラリ（urllib）だけで書く。届かなければ一度だけサーバーを起こして送り直す。
+書き込みのタイムアウトは届いたか分からないので送り直さない。接続先は既定で手元のCALMサーバー
 （http://localhost:52837）。環境変数のプロキシ設定は使わない（localhostへの接続が
 プロキシに吸われて届かなくなるため）。
 """
@@ -25,13 +26,13 @@ VIEW_TRIAGE = "triage"
 VIEW_RECENT = "recent"
 VIEWS = (VIEW_OPEN, VIEW_TRIAGE, VIEW_RECENT)
 VIEW_LABELS = {
-    VIEW_OPEN: "回答待ち",
+    VIEW_OPEN: "待ち",
     VIEW_TRIAGE: "振り分け待ち",
-    VIEW_RECENT: "最近の全件",
+    VIEW_RECENT: "最近",
 }
 
 
-class AskBoardError(Exception):
+class CalmError(Exception):
     """サーバーに届かない・サーバーが断った、を表す。messageは画面にそのまま出す。
 
     statusはサーバーが断ったときのHTTPの状態コード（届かなかったときはNone）。
@@ -40,7 +41,7 @@ class AskBoardError(Exception):
     status: int | None = None
 
 
-class AskClient:
+class CalmClient:
     def __init__(
         self,
         base_url: str = DEFAULT_URL,
@@ -73,8 +74,8 @@ class AskClient:
         except Exception:  # noqa: BLE001 起こせなかっただけ。届かない旨のエラーで返す
             return False
 
-    def _unreachable_error(self, reason: object) -> AskBoardError:
-        return AskBoardError(f"CALMサーバー（{self.base_url}）に届かない。サーバーが動いているか確かめて: {reason}")
+    def _unreachable_error(self, reason: object) -> CalmError:
+        return CalmError(f"CALMサーバー（{self.base_url}）に届かない。サーバーが動いているか確かめて: {reason}")
 
     def _request_once(self, method: str, path: str, body: dict | None) -> dict:
         data = None
@@ -87,25 +88,25 @@ class AskClient:
             with self._opener.open(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            refused = AskBoardError(_describe_http_error(e))
+            refused = CalmError(_describe_http_error(e))
             refused.status = e.code
             raise refused from e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             # 届いたかどうか分からない書き込み（タイムアウト）は再送しない
             if method != "GET" and not _is_refused(e):
-                raise AskBoardError(
+                raise CalmError(
                     f"CALMサーバー（{self.base_url}）から返事が来なかった。"
                     f"送れたかは分からないので、一覧を読み直して確かめて: {e}"
                 ) from e
             raise _Unreachable(e) from e
         except http.client.HTTPException as e:
             # 応答の途中で切れた（サーバーの再起動等）。書き込みはサーバーに届いて処理されたかもしれない
-            raise AskBoardError(
+            raise CalmError(
                 f"CALMサーバー（{self.base_url}）の応答が途中で切れた。{self._maybe_sent(method)}"
                 f"{type(e).__name__}"
             ) from e
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise AskBoardError(f"サーバーの応答がJSONでない。{self._maybe_sent(method)}{e}") from e
+            raise CalmError(f"サーバーの応答がJSONでない。{self._maybe_sent(method)}{e}") from e
 
     @staticmethod
     def _maybe_sent(method: str) -> str:
@@ -142,14 +143,71 @@ class AskClient:
             _check_triage_supported(result)
         return int(result.get("total_count", 0))
 
-    def answer(self, ask_id: int, answer_body: str) -> dict:
-        return self._request("POST", f"/api/asks/{int(ask_id)}/answer", {"answer_body": answer_body})
+    def snapshot(self, include_resting: bool = False) -> dict:
+        """作業と回答待ちのaskを同じ瞬間でまとめて読む（/api/board）。"""
+        query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
+        result = self._request("GET", "/api/board?" + query)
+        if not isinstance(result.get("activities"), list) or not isinstance(result.get("asks"), list):
+            raise CalmError("サーバーの応答に activities か asks が無い（プラグインを更新すると読める）")
+        return result
+
+    def answer(
+        self,
+        ask_id: int,
+        answer_body: str,
+        expected_question: str | None = None,
+        expected_version: str | None = None,
+    ) -> dict:
+        """回答を送る。expected_* は読んだ問いの文と版。読んだ後に書き換わっていればサーバーが409で断る。"""
+        body: dict = {"answer_body": answer_body}
+        if expected_question is not None:
+            body["expected_question"] = expected_question
+        if expected_version is not None:
+            body["expected_version"] = expected_version
+        return self._request("POST", f"/api/asks/{int(ask_id)}/answer", body)
 
     def withdraw(self, ask_id: int, reason: str) -> dict:
         return self._request("POST", f"/api/asks/{int(ask_id)}/withdraw", {"reason": reason})
 
     def dismiss(self, ask_id: int, dismiss_reason: str) -> dict:
         return self._request("POST", f"/api/asks/{int(ask_id)}/dismiss", {"dismiss_reason": dismiss_reason})
+
+
+    def set_status(self, activity_id: int, status: str, reason: str | None = None) -> dict:
+        body: dict = {"status": status}
+        if reason is not None:
+            body["reason"] = reason
+        return self._request("POST", f"/api/activities/{int(activity_id)}/status", body)
+
+    def set_stop_reason(
+        self, activity_id: int, reason: str, holder: str | None, seen_touch_at: str | None = None
+    ) -> dict:
+        """見回りとして止まっている理由を書く。reasonが空文字なら消す。seen_touch_atは一覧で
+        読んだlast_touch_at（その後に作業が動いていればサーバーが409で断る）。"""
+        body = {"reason": reason, "holder": holder}
+        if seen_touch_at is not None:
+            body["seen_touch_at"] = seen_touch_at
+        return self._request("POST", f"/api/activities/{int(activity_id)}/stop-reason", body)
+
+    def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
+        return self._request(
+            "POST", f"/api/goal-conditions/{int(condition_id)}/resolve", {"state": state, "note": note}
+        )
+
+    def board(self, include_resting: bool = False) -> dict:
+        """{"activities": [...], "counts": {...}, "kind_labels": {...}, "generated_at": str}"""
+        query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
+        result = self._request("GET", "/api/activities/board?" + query)
+        if not isinstance(result.get("activities"), list):
+            raise CalmError("サーバーの応答に activities が無い")
+        return result
+
+    def progress(self, activity_id: int) -> dict:
+        """{"logs": [...], "decisions": [...], "materials": [...], "sessions": [...], "prs": [...], "branches": [...]}"""
+        result = self._request("GET", f"/api/activities/{int(activity_id)}/progress")
+        if not isinstance(result.get("logs"), list):
+            raise CalmError("サーバーの応答に logs が無い")
+        return result
 
 
 class _Unreachable(Exception):
@@ -170,7 +228,7 @@ def _check_triage_supported(result: dict) -> None:
     """triage_pending_onlyを知らない古いサーバーは黙ってopenの一覧を返すので、中身で見分ける。"""
     for ask in result.get("asks", []):
         if ask.get("status") != "answered" or ask.get("triage") is not None:
-            raise AskBoardError("サーバーが振り分け待ちの絞り込みにまだ対応していない（プラグインを更新すると使える）")
+            raise CalmError("サーバーが振り分け待ちの絞り込みにまだ対応していない（プラグインを更新すると使える）")
 
 
 def _describe_http_error(error: urllib.error.HTTPError) -> str:
@@ -195,3 +253,42 @@ def _describe_http_error(error: urllib.error.HTTPError) -> str:
     if error.code == 400 and message == "Invalid host header":
         return "サーバーがHostを断った。接続先はlocalhostか127.0.0.1にして"
     return f"サーバーが断った（{error.code}）: {message or error.reason}"
+
+
+_PR_STATE_LABELS = {"MERGED": "マージ済み", "CLOSED": "閉じた"}
+
+
+def pr_state(url: str, timeout: float = 10.0) -> str:
+    """手元の gh でPRの状態を調べて短い言葉にする。gh が無い・失敗したときはその旨を返す。
+
+    サーバーはGitHubに問い合わせない（DBの記録だけを返す）ので、PRの今の状態は
+    TUIを開いている人の gh の権限で、押したときにだけ読む。
+    """
+    import shutil
+    import subprocess
+
+    if shutil.which("gh") is None:
+        return "gh が無いので調べられない"
+    try:
+        done = subprocess.run(
+            ["gh", "pr", "view", url, "--json", "state,isDraft,title"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "調べられなかった（gh が応えない）"
+    if done.returncode != 0:
+        return "調べられなかった（gh: " + (done.stderr.strip().splitlines() or ["?"])[0][:60] + "）"
+    try:
+        data = json.loads(done.stdout)
+    except ValueError:
+        return "調べられなかった"
+    state = data.get("state")
+    if state == "OPEN":
+        label = "下書き" if data.get("isDraft") else "開いている"
+    else:
+        label = _PR_STATE_LABELS.get(state, str(state))
+    title = data.get("title") or ""
+    return f"{label} {title}".strip()

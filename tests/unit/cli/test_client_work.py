@@ -1,4 +1,4 @@
-"""作業ボードのHTTPクライアントと、PRの状態を gh で読む部分のテスト。
+"""TUIのHTTPクライアント（作業の道）と、PRの状態を gh で読む部分のテスト。
 
 サーバーは同じプロセス内の標準ライブラリのHTTPサーバー、gh は subprocess.run の差し替えで代える
 （どちらも外部境界）。
@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from src.work_board import client as wc
+from src.cli.core import client as wc
 
 
 class _Stub:
@@ -63,7 +63,7 @@ def stub():
 
 
 def test_board_progress_status_and_resolve_use_their_routes(stub):
-    client = wc.WorkClient(stub.url)
+    client = wc.CalmClient(stub.url)
     assert client.board(include_resting=True)["activities"] == []
     assert client.progress(3)["logs"] == []
     client.set_status(5, "completed", "済んだ")
@@ -77,7 +77,7 @@ def test_board_progress_status_and_resolve_use_their_routes(stub):
 
 
 def test_stop_reason_posts_the_seen_touch_and_keeps_the_refusal_status(stub):
-    client = wc.WorkClient(stub.url)
+    client = wc.CalmClient(stub.url)
     client.set_stop_reason(8, "理由不明", "claude", "2026-12-10 00:00:00")
     client.set_stop_reason(8, "", None)
     assert stub.requests[-2:] == [
@@ -85,16 +85,16 @@ def test_stop_reason_posts_the_seen_touch_and_keeps_the_refusal_status(stub):
          {"reason": "理由不明", "holder": "claude", "seen_touch_at": "2026-12-10 00:00:00"}),
         ("POST", "/api/activities/8/stop-reason", {"reason": "", "holder": None}),
     ]
-    with pytest.raises(wc.BoardError) as refused:
+    with pytest.raises(wc.CalmError) as refused:
         client.set_stop_reason(9, "x", "human")
     assert refused.value.status == 409
 
 
 def test_a_reply_without_the_expected_list_is_an_error(stub):
-    with pytest.raises(wc.BoardError, match="logs"):
-        wc.WorkClient(stub.url).progress(4)
-    with pytest.raises(wc.BoardError, match="activities"):
-        wc.WorkClient(stub.url).board()  # resting=false の道は stub が {"ok": true} を返す
+    with pytest.raises(wc.CalmError, match="logs"):
+        wc.CalmClient(stub.url).progress(4)
+    with pytest.raises(wc.CalmError, match="activities"):
+        wc.CalmClient(stub.url).board()  # resting=false の道は stub が {"ok": true} を返す
 
 
 def _fake_gh(monkeypatch, returncode=0, stdout="", stderr=""):

@@ -1,4 +1,4 @@
-"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
+"""TUI向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
 
 custom_route関数をルーティングを経由せずに直接呼ぶ（test_asks_http_api.py と同じパターン）。
 """
@@ -243,7 +243,7 @@ def test_patrol_does_not_write_over_a_current_worker_reason_or_a_moved_activity(
 
 
 def test_patrol_picks_targets_from_the_real_board(temp_db):
-    from src.work_board import patrol
+    from src.cli import patrol
 
     stalled = _activity("止まった", status="in_progress")
     written = _activity("理由あり", status="in_progress")

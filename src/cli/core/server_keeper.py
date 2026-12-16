@@ -1,7 +1,7 @@
-"""手元のCALMサーバーを、ボードを開いている間だけ起こしておく。
+"""手元のCALMサーバーを、TUIを開いている間だけ起こしておく。
 
 CALMの手元サーバーはClaude Codeのセッションが1つも無いと30秒ほどで自分から
-止まる。ボードだけを開いたとき（Claudeを閉じている夜など）にも使えるよう、
+止まる。TUIだけを開いたとき（Claudeを閉じている夜など）にも使えるよう、
 手元のサーバー（localhost / 127.0.0.1 の既定ポート）につなぐ場合に限って次をする。
 
 - `/session/register` に `ledger: false` で登録し、一定間隔で登録し直して
@@ -27,7 +27,7 @@ from src.infra.plugin_install import checkout_plugin_key, resolve_installed_root
 REREGISTER_INTERVAL_SECONDS = 20.0
 _TIMEOUT_SECONDS = 5.0
 _LOCAL_HOSTS = ("localhost", "127.0.0.1")
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def is_local_server(base_url: str) -> bool:
@@ -55,10 +55,10 @@ class ServerKeeper:
         base_url: str,
         interval: float = REREGISTER_INTERVAL_SECONDS,
         start_root: Path | None = None,
-        name: str = "ask-board",
+        name: str = "tui",
     ) -> None:
         """start_rootはサーバーを起こすときの起動元。省略時はプラグインのインストール先。
-        nameはサーバーに登録するときの識別子の頭（どのボードが開いているか見分ける）。"""
+        nameはサーバーに登録するときの識別子の頭（何が開いているか見分ける）。"""
         self.base_url = base_url.rstrip("/")
         self.enabled = is_local_server(self.base_url)
         self.interval = interval

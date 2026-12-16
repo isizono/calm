@@ -1,6 +1,5 @@
-"""作業ボードの操作（表示・絞り込み・ツリー・状態の変更・条件の解決・取り消し）のテスト。"""
-from src.work_board import state as st
-from src.work_board.app import normalize_key
+"""一覧タブの操作（表示・絞り込み・状態の変更・条件の解決・取り消し）のテスト。"""
+from src.cli.core import work as st
 
 LABELS = {"ask": "人の回答待ち", "human": "人の作業待ち", "dep": "依存先待ち", "children": "子待ち",
           "stalled": "止まってる", "working": "進行中", "idle": "未着手", "done": "完了"}
@@ -25,7 +24,7 @@ def _item(id_, kind, holder="claude", *, status="in_progress", hours=1, parents=
 
 
 def _board(*items, **kwargs):
-    board = st.BoardState(**kwargs)
+    board = st.ListState(**kwargs)
     counts = {}
     for item in items:
         if item["status"] != "completed":
@@ -56,7 +55,7 @@ def test_stuck_view_puts_human_held_work_first_then_longest_waiting():
     assert _ids(board) == [3, 2, 5, 1]
 
 
-def test_all_view_hides_completed_and_tree_nests_children_under_parents():
+def test_all_view_hides_completed_until_x_shows_them():
     items = (
         _item(1, "children", children=[2, 3]),
         _item(2, "ask", "human", parents=[1]),
@@ -66,22 +65,8 @@ def test_all_view_hides_completed_and_tree_nests_children_under_parents():
     board = _board(*items, view=st.VIEW_ALL)
     assert sorted(_ids(board)) == [1, 2, 4]
 
-    board.handle_key("2")
-    assert board.view == st.VIEW_TREE
-    assert [(r.id, r.depth) for r in board.rows] == [(1, 0), (2, 1), (4, 0)]
-    board.handle_key("x")  # 完了した子も出す
-    assert [(r.id, r.depth) for r in board.rows] == [(1, 0), (2, 1), (3, 1), (4, 0)]
-
-
-def test_tree_collapse_and_expand_keep_the_selection():
-    board = _board(_item(1, "children", children=[2]), _item(2, "ask", "human", parents=[1]), view=st.VIEW_TREE)
-    board.handle_key("ENTER")
-    assert _ids(board) == [1]
-    board.handle_key("RIGHT")
-    assert _ids(board) == [1, 2]
-    board.handle_key("DOWN")
-    board.handle_key("LEFT")  # 子の上では親へ戻る
-    assert board.current["id"] == 1
+    board.handle_key("x")  # 完了した作業も出す
+    assert sorted(_ids(board)) == [1, 2, 3, 4]
 
 
 def test_filters_by_holder_kind_domain_and_text_and_esc_clears_them():
@@ -123,7 +108,7 @@ def test_o_jumps_to_the_root_cause_even_when_it_is_not_in_the_current_view():
     board = _board(_item(1, "dep", "human", roots=[2]), _item(2, "working"))
     assert _ids(board) == [1]
     board.handle_key("o")
-    assert board.view == st.VIEW_TREE
+    assert board.view == st.VIEW_ALL
     assert board.current["id"] == 2
 
 
@@ -181,37 +166,17 @@ def test_resolving_without_open_human_conditions_says_so():
     assert board.message[1] == st.WARN
 
 
-def test_tab_moves_focus_to_the_detail_where_arrows_scroll():
-    board = _board(_item(1, "stalled"), _item(2, "stalled"))
-    board.handle_key("TAB")
-    assert board.focus == st.FOCUS_DETAIL
-    board.handle_key("DOWN")
-    board.handle_key("DOWN")
-    assert (board.current["id"], board.scroll) == (1, 2)
-    board.handle_key("TAB")
-    board.handle_key("DOWN")
-    assert (board.current["id"], board.scroll) == (2, 0)
-
-
 def test_progress_is_requested_once_per_selection_and_dropped_on_reload():
     items = (_item(1, "stalled"),)
     board = _board(*items)
     assert board.needs_progress() == 1
     board.set_progress(1, {"logs": [], "prs": []})
     assert board.needs_progress() is None
-    assert board.handle_key("g") == []  # PRが無ければ調べない
+    assert board.handle_key("P") == []  # PRが無ければ調べない
     board.set_progress(1, {"logs": [], "prs": [{"url": "https://github.com/o/r/pull/1"}]})
-    assert board.handle_key("g") == [st.Effect("pr_status", activity_id=1)]
+    assert board.handle_key("P") == [st.Effect("pr_status", activity_id=1)]
     board.set_board({"activities": list(items), "counts": {}, "kind_labels": LABELS})
     assert board.needs_progress() == 1
-
-
-def test_normalize_key_names_tab_and_back_tab():
-    import curses
-
-    assert normalize_key("\t") == "TAB"
-    assert normalize_key(curses.KEY_BTAB) == "BTAB"
-    assert normalize_key("@") == "@"
 
 
 def test_status_keys_that_arrive_in_a_pasted_batch_change_nothing():
@@ -234,7 +199,7 @@ def test_o_pressed_again_moves_to_the_next_root_cause():
 
 
 def test_a_completed_activity_reopened_from_the_board_cannot_be_undone_back_to_completed():
-    board = _board(_item(1, "done", status="completed"), view=st.VIEW_TREE)
+    board = _board(_item(1, "done", status="completed"), view=st.VIEW_ALL)
     effect = st.Effect("set_status", activity_id=1, status="pending", prev_status="completed")
     board.on_done(effect)
     assert board.last_change is None
@@ -258,32 +223,15 @@ def test_conditions_tied_to_records_or_open_asks_are_not_offered_for_resolving()
     assert [c["id"] for c in board.resolvable_conditions(board.current)] == [63, 64]
 
 
-def test_enter_in_the_stuck_and_all_views_opens_the_tree_at_that_work():
-    """Enter は止まってる所・全部の表示ではツリーに切り替え、選んでいた作業をツリーで選ぶ
-    （同じ表示の同じ行を選び直すだけで終わらない）。絞り込みもツリー側で外す。"""
-    items = (
-        _item(1, "children", children=[2]),
-        _item(2, "stalled", hours=50, parents=[1]),
-        _item(3, "stalled", hours=10),
-    )
-    board = _board(*items)
-    board.handle_key("@")  # 人の番だけ（該当なし）→ 外してから選ぶ
-    board.handle_key("@")
-    board.handle_key("/")
-    for ch in "作業2":
-        board.handle_key(ch)
-    board.handle_key("ENTER")
-    assert (board.view, board.current["id"]) == (st.VIEW_STUCK, 2)
-    board.handle_key("ENTER")
-    assert board.view == st.VIEW_TREE
-    assert board.current["id"] == 2
-    assert board.query == ""
-    assert _ids(board) == [1, 2, 3]
-
-    board = _board(*items, view=st.VIEW_ALL)
-    board.jump_to(3)
-    board.handle_key("ENTER")
-    assert (board.view, board.current["id"]) == (st.VIEW_TREE, 3)
+def test_enter_answers_the_blocking_ask_or_shows_the_work_in_the_graph():
+    """Enter は、その作業を止めているaskがあれば答えに行き、無ければグラフでその作業を出す。"""
+    asked = _item(1, "ask", "human")
+    asked["asks"] = [{"id": 70, "question": "どちらにする？"}]
+    board = _board(asked, _item(2, "stalled", hours=50))
+    board.jump_to(1)
+    assert board.handle_key("ENTER") == [st.Effect("answer", activity_id=1, ask_id=70)]
+    board.jump_to(2)
+    assert board.handle_key("ENTER") == [st.Effect("graph", activity_id=2)]
 
 
 def test_selection_stays_near_its_row_when_the_selected_work_leaves_the_view():
@@ -299,17 +247,6 @@ def test_selection_stays_near_its_row_when_the_selected_work_leaves_the_view():
     assert board.current["id"] == 2
 
 
-def test_end_and_home_in_the_detail_pane_scroll_the_detail_and_keep_the_selection():
-    board = _board(_item(1, "stalled", hours=50), _item(2, "stalled", hours=40), _item(3, "stalled", hours=30))
-    board.handle_key("TAB")
-    board.handle_key("DOWN")
-    board.handle_key("END")
-    assert board.current["id"] == 1
-    assert board.scroll > 1
-    board.handle_key("HOME")
-    assert (board.current["id"], board.scroll) == (1, 0)
-
-
 def test_all_view_count_matches_its_rows_whether_resting_is_hidden_or_shown():
     items = (
         _item(1, "children", children=[2]),
@@ -323,38 +260,14 @@ def test_all_view_count_matches_its_rows_whether_resting_is_hidden_or_shown():
     assert (shown.view_count(st.VIEW_ALL), len(shown.rows)) == (3, 3)
 
 
-def test_g_before_the_records_arrive_says_they_are_still_loading():
+def test_p_before_the_records_arrive_says_they_are_still_loading():
     board = _board(_item(1, "stalled"))
     assert board.needs_progress() == 1
-    assert board.handle_key("g") == []
-    assert board.message == ("記録をまだ読んでいる。読めてからもう一度 g を押して", st.INFO)
+    assert board.handle_key("P") == []
+    assert board.message == ("記録をまだ読んでいる。読めてからもう一度 P を押して", st.INFO)
     board.set_progress(1, {"logs": [], "error": "届かない"})
-    assert board.handle_key("g") == []
+    assert board.handle_key("P") == []
     assert board.message == ("記録を読めなかったのでPRが分からない（r で読み直す）", st.WARN)
     board.set_progress(1, {"logs": [], "prs": []})
-    board.handle_key("g")
+    board.handle_key("P")
     assert board.message == ("この作業の記録にPRのURLが無い", st.WARN)
-
-
-def test_tree_filter_shows_the_path_to_a_deep_match_and_checks_each_work_once(monkeypatch):
-    """ツリーの絞り込みは、合う作業へ下りていく祖先を残す。打つたびに作り直すので、
-    作業ごとに部分木を辿り直さず、1回の作り直しで各作業を1度だけ照らす。"""
-    n = 40
-    items = [
-        _item(i, "children", children=[i + 1] if i < n else [], parents=[i - 1] if i > 1 else [], title=f"段{i}")
-        for i in range(1, n + 1)
-    ]
-    items.append(_item(n + 1, "stalled", title="ほか"))
-    board = _board(*items, view=st.VIEW_TREE)
-    calls: list[int] = []
-    original = st.BoardState._matches
-
-    def spy(self, item):
-        calls.append(item["id"])
-        return original(self, item)
-
-    monkeypatch.setattr(st.BoardState, "_matches", spy)
-    board.query = f"段{n}"
-    board.rebuild()
-    assert _ids(board) == list(range(1, n + 1))
-    assert sorted(calls) == list(range(1, n + 2))

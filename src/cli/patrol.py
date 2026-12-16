@@ -1,6 +1,6 @@
 """見回りの1段目: 止まっている理由がまだ書かれていない作業を、手元のLLMに分類させて書き置く。
 
-作業ボード（/api/activities/board）は、askや人の条件のように記録から理由が言える止まり方は
+止まり方の一覧（/api/activities/board）は、askや人の条件のように記録から理由が言える止まり方は
 自分で導く。理由が言えないのは「ただ触られていない」もの（止まってる・振ったが未着手・
 orchが振るのを待つ未着手）だけなので、見回りはそれだけを読む。1件ずつ直近の記録を集め、
 OpenAI互換のチャットAPI（LAN内のllama-serverなど）に決まった語彙から1つ選ばせ、
@@ -32,7 +32,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from src.work_board.client import BoardError
+from src.cli.core.client import CalmError as BoardError
 
 # 分類の語彙。値は (ボードに出す言葉, 誰の手か)。誰の手かがNoneのものはボードが導いた担い手のまま。
 CATEGORIES: dict[str, tuple[str, str | None]] = {

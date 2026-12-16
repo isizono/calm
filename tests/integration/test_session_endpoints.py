@@ -102,7 +102,7 @@ class TestSessionRegisterEndpoint:
     def test_register_with_ledger_false_counts_session_but_writes_no_ledger_row(
         self, temp_db, session_manager
     ):
-        """askボード等エージェントでないクライアントは、サーバーの生存にだけ数える。"""
+        """TUI等エージェントでないクライアントは、サーバーの生存にだけ数える。"""
         response = asyncio.run(
             main_module.session_register(
                 _post_request("/session/register", {"session_id": "board", "ledger": False})
@@ -182,7 +182,7 @@ class TestSessionUnregisterEndpoint:
 class TestSessionEndpointsOriginCheck:
     """ブラウザの別サイトのページから、セッションの登録・解除を受け付けない。
 
-    launcherやaskボードはOriginヘッダを付けずに送るので、その経路は従来どおり通る。
+    launcherやTUIはOriginヘッダを付けずに送るので、その経路は従来どおり通る。
     """
 
     def test_register_from_foreign_origin_is_rejected(self, temp_db, session_manager):

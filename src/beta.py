@@ -41,7 +41,7 @@ BETA_FEATURES: dict[str, str] = {
     "stale-autoclose": (
         "続いているプロジェクトでないdomainの止まった作業（in_progress・pending・期限切れsnoozed）を、"
         "動きの無い日数が CALM_STALE_AUTOCLOSE_DAYS に達したら最初のcheck_inで自動で閉じる。"
-        "CALM開発のように作る仕事が続くdomainの作業と、askボードに出ている作業は残す"
+        "CALM開発のように作る仕事が続くdomainの作業と、回答待ちのaskに止められている作業は残す"
     ),
     "skill-cards": (
         "手順カードを、発話に関係するときだけそのターンに届ける（hooks/skill_card_hook.py）。"

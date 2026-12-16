@@ -58,7 +58,7 @@ VALID_STATUSES = REAL_STATUSES | {"active"}
 # update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
 
-# 止まっている理由（作業ボードのstop.reasonに出す一行）を書くときの、誰の手にあるか・誰が書いたか
+# 止まっている理由（止まり方の一覧のstop.reasonに出す一行）を書くときの、誰の手にあるか・誰が書いたか
 STOP_HOLDERS = ("human", "claude", "external")
 STOP_REASON_SOURCES = ("worker", "patrol")
 STOP_REASON_MAX_LEN = 200
@@ -799,7 +799,7 @@ def _db_time(text: str | None) -> datetime | None:
 def _patrol_conflict(conn: sqlite3.Connection, activity_id: int, seen_touch_at: str | None) -> dict | None:
     """見回りが書いてよいか。作業が読んだ後に動いた・作業者の理由がまだ生きている、ならCONFLICT。
 
-    作業者の理由が生きているかは作業ボードと同じ規則（書いてから
+    作業者の理由が生きているかは止まり方の一覧と同じ規則（書いてから
     HEARTBEAT_TIMEOUT_MINUTESを超えて触られていなければ生きている）で見る。
     """
     row = conn.execute(
@@ -827,14 +827,14 @@ def set_stop_reason(
     source: str = "worker",
     seen_touch_at: str | None = None,
 ) -> dict:
-    """止まっている理由を書く（作業ボードのstop.reasonに出す一行）。reasonが空文字なら消す。
+    """止まっている理由を書く（止まり方の一覧のstop.reasonに出す一行）。reasonが空文字なら消す。
 
     holderは誰の手にあるか（human・claude・external、書くときは必須）、sourceは誰が書いたか
     （worker＝作業者・patrol＝見回り）。書いた時刻をstop_reason_atに残す。消すときは4列とも
     NULLにする。updated_atは変えない（理由を書き置くことは作業を進めたことにならないため）。
 
     見回り（patrol）は、作業者がまだ生きている理由を書いていれば上書きしない。seen_touch_at
-    （見回りが読んだときの作業ボードのlast_touch_at）を渡すと、その後に作業が触られていれば
+    （見回りが読んだときの止まり方の一覧のlast_touch_at）を渡すと、その後に作業が触られていれば
     書かない。どちらもCONFLICTを返す。
 
     Returns:
@@ -905,7 +905,7 @@ def update_activity(
         move_ask_ids: move_asks_toと一緒に渡すと、そのaskだけを付け替える。省略時は
             未決着askを全件付け替える。このactivityを止めている未決着askでないidが
             あれば、何も変更せずVALIDATION_ERRORにする
-        stop_reason: 止まっている理由の一行（作業ボードのstop.reasonに出す）。空文字で消す。
+        stop_reason: 止まっている理由の一行（止まり方の一覧のstop.reasonに出す）。空文字で消す。
             書いた主体はworker（作業者）として残す。これだけを渡したときはupdated_atを
             変えず、snoozedも復活させない（set_stop_reason）
         stop_holder: stop_reasonと一緒に、誰の手にあるか（"human"|"claude"|"external"）

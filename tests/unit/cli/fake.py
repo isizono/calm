@@ -1,0 +1,421 @@
+"""TUIのテストと画面の見本に使う、作り物の作業・askとクライアント。
+
+サーバーの /api/board と同じ形の辞書を組み立てる。親子・依存・答えると動く数は
+ここで計算するので、テストは作業とaskを並べるだけでよい。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+
+from src.cli.core.client import CalmError
+
+KIND_LABELS = {
+    "ask": "人の回答待ち",
+    "human": "人の作業待ち",
+    "dep": "依存先待ち",
+    "external": "外部待ち",
+    "close": "閉じ忘れ",
+    "judge": "判定待ち",
+    "children": "子待ち",
+    "stalled": "止まってる",
+    "unstarted": "振ったが未着手",
+    "live": "作業中",
+    "working": "進行中",
+    "idle": "未着手",
+    "resting": "寝かせ",
+    "done": "完了",
+}
+STUCK = {"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"}
+HOLDERS = {"ask": "human", "human": "human", "external": "external", "stalled": "claude", "dep": "claude", "children": "claude"}
+
+
+def utc(minutes_ago: float, now: datetime | None = None) -> str:
+    moment = (now or datetime.now(UTC)) - timedelta(minutes=minutes_ago)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def version_of(question: str, context: str | None, choices: list | None) -> str:
+    body = json.dumps([question, context, choices], ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+class World:
+    """作業とaskを積んで、スナップショットを作る。"""
+
+    def __init__(self) -> None:
+        self.acts: dict[int, dict] = {}
+        self.asks: dict[int, dict] = {}
+        self.children: dict[int, list[int]] = {}
+        self.conditions: dict[int, list[dict]] = {}
+        self._cond_id = 900
+
+    def act(
+        self,
+        id: int,
+        title: str,
+        kind: str = "idle",
+        *,
+        parent: int | None = None,
+        after: tuple[int, ...] = (),
+        orch: bool = False,
+        status: str | None = None,
+        hours: int = 1,
+        host: str | None = None,
+        started_min: float = 10,
+        reason: str = "",
+        tags: tuple[str, ...] = ("domain:calm",),
+    ) -> dict:
+        if status is None:
+            status = "completed" if kind == "done" else ("in_progress" if kind in ("live", "working", "ask", "human") else "pending")
+        item = {
+            "id": id,
+            "title": title,
+            "status": status,
+            "domains": [t.split(":", 1)[1] for t in tags if t.startswith("domain:")],
+            "tags": list(tags),
+            "created_at": utc(hours * 60 + 120),
+            "last_touch_at": utc(hours * 60),
+            "hours_since_touch": hours,
+            "closed_at": utc(30) if kind == "done" else None,
+            "description": f"{title}の背景。",
+            "description_truncated": False,
+            "stop": {
+                "kind": kind,
+                "label": KIND_LABELS.get(kind, kind),
+                "reason": reason,
+                "holder": HOLDERS.get(kind, "none"),
+                "since": utc(hours * 60),
+                "root_causes": [],
+                "root_cause_count": 0,
+                "reason_source": "derived",
+                "can_claude_act": None,
+            },
+            "stuck": kind in STUCK,
+            "children_summary": None,
+            "parents": [],
+            "children": [],
+            "depends_on": list(after),
+            "blocks": [],
+            "asks": [],
+            "goal": None,
+            "last_log": {"title": f"{title}を進めた", "created_at": utc(hours * 60)},
+            "log_days": [0, 1, 0, 2, 1, 0, 3, 1, 0, 0, 2, 1, 0, 1],
+            "is_orch": orch,
+            "unblocks": 0,
+            "session": None,
+        }
+        if kind == "live":
+            item["session"] = {
+                "host": host or "Mac mini",
+                "harness": "claude-code",
+                "cwd": "/Users/me/calm",
+                "started_at": utc(started_min),
+                "last_heartbeat_at": utc(1),
+            }
+        self.acts[id] = item
+        if parent is not None:
+            self.children.setdefault(parent, []).append(id)
+        return item
+
+    def human_task(self, activity_id: int, statement: str) -> dict:
+        self._cond_id += 1
+        cond = {
+            "id": self._cond_id,
+            "statement": statement,
+            "actor": "human",
+            "state": "open",
+            "note": None,
+            "bound_type": None,
+            "bound_id": None,
+            "bound_title": None,
+            "bound_status": None,
+            "created_at": utc(300),
+            "updated_at": utc(300),
+        }
+        self.conditions.setdefault(activity_id, []).append(cond)
+        return cond
+
+    def ask(
+        self,
+        id: int,
+        question: str,
+        blocks: int | None,
+        *,
+        choices: list[str] | None = None,
+        recommended: str | None = None,
+        context: str = "",
+        minutes: float = 90,
+        status: str = "open",
+    ) -> dict:
+        ask = {
+            "id_raw": id,
+            "question": question,
+            "context": context,
+            "choices": choices,
+            "recommended": recommended,
+            "status": status,
+            "kind": "normal",
+            "triage": None,
+            "first_seen_at": utc(minutes),
+            "last_seen_at": utc(minutes),
+            "occurrence_count": 1,
+            "tags": ["domain:calm"],
+            "blocks": [],
+            "requesters": [],
+            "answer_body": None,
+            "_blocks": blocks,
+        }
+        self.asks[id] = ask
+        return ask
+
+    # ---- 組み立て ----
+
+    def snapshot(self) -> dict:
+        acts = {i: dict(a) for i, a in self.acts.items()}
+        for i in acts:
+            acts[i]["parents"] = []
+            acts[i]["blocks"] = []
+            acts[i]["asks"] = []
+        for parent, kids in self.children.items():
+            acts[parent]["children"] = list(kids)
+            conds = [
+                {
+                    "id": 500 + k,
+                    "statement": acts[k]["title"],
+                    "actor": "claude",
+                    "state": "satisfied" if acts[k]["status"] == "completed" else "open",
+                    "bound_type": "activity",
+                    "bound_id": k,
+                    "bound_status": acts[k]["status"],
+                    "created_at": utc(500),
+                    "updated_at": utc(500),
+                }
+                for k in kids
+            ]
+            acts[parent]["goal"] = {"goal_id": parent, "statement": f"{acts[parent]['title']}を終える", "closed": False, "verdict": None, "conditions": conds}
+            for k in kids:
+                acts[k]["parents"].append(parent)
+            by_kind: dict[str, int] = {}
+            for k in kids:
+                kind = acts[k]["stop"]["kind"]
+                by_kind[kind] = by_kind.get(kind, 0) + 1
+            acts[parent]["children_summary"] = {"total": len(kids), "open": len(kids) - by_kind.get("done", 0), "by_kind": by_kind}
+        for owner, conds in self.conditions.items():
+            goal = acts[owner].get("goal") or {"goal_id": owner, "statement": "", "closed": False, "verdict": None, "conditions": []}
+            goal["conditions"] = list(goal["conditions"]) + conds
+            acts[owner]["goal"] = goal
+        for i, a in acts.items():
+            for d in a["depends_on"]:
+                acts[d]["blocks"].append(i)
+
+        def downstream(start: int) -> list[int]:
+            found: list[int] = []
+            stack = list(acts[start]["blocks"])
+            while stack:
+                n = stack.pop(0)
+                if n in found or n == start:
+                    continue
+                found.append(n)
+                stack.extend(acts[n]["blocks"])
+            return found
+
+        for i, a in acts.items():
+            a["unblocks"] = len([d for d in downstream(i) if acts[d]["status"] != "completed"])
+
+        def waits_on_you(i: int, seen: set[int]) -> bool:
+            for d in acts[i]["depends_on"]:
+                if d in seen or acts[d]["status"] == "completed":
+                    continue
+                seen.add(d)
+                if acts[d]["stop"]["kind"] in ("ask", "human") or waits_on_you(d, seen):
+                    return True
+            return False
+
+        for i, a in acts.items():
+            if a["stop"]["kind"] == "dep":
+                a["stop"] = dict(a["stop"], holder="human" if waits_on_you(i, set()) else "claude")
+
+        def path(activity_id: int) -> list[dict]:
+            chain = []
+            current: int | None = activity_id
+            while current is not None:
+                a = acts[current]
+                chain.append({"id": current, "title": a["title"], "is_orch": a["is_orch"]})
+                current = (a["parents"] or [None])[0]
+            return list(reversed(chain))
+
+        asks = []
+        for ask_id, raw in self.asks.items():
+            ask = {k: v for k, v in raw.items() if k != "_blocks"}
+            blocked = raw["_blocks"]
+            if blocked is not None:
+                a = acts[blocked]
+                ask["blocks"] = [{"id_raw": blocked, "title": a["title"], "status": a["status"]}]
+                if raw["status"] == "open":
+                    a["asks"].append({"id": ask_id, "question": raw["question"], "first_seen_at": raw["first_seen_at"]})
+                moved = [d for d in downstream(blocked) if acts[d]["status"] != "completed"]
+                ask["path"] = path(blocked)
+            else:
+                moved = []
+                ask["path"] = []
+            ask["unblocks"] = len(moved)
+            ask["unblocks_ids"] = moved
+            ask["version"] = version_of(raw["question"], raw["context"], raw["choices"])
+            if raw["status"] == "open":
+                asks.append(ask)
+        asks.sort(key=lambda a: (-a["unblocks"], a["first_seen_at"]))
+        counts: dict[str, int] = {}
+        for a in acts.values():
+            if a["status"] != "completed":
+                counts[a["stop"]["kind"]] = counts.get(a["stop"]["kind"], 0) + 1
+        data = {
+            "generated_at": utc(0),
+            "activities": [acts[i] for i in sorted(acts)],
+            "counts": counts,
+            "kind_labels": KIND_LABELS,
+            "asks": asks,
+            "ask_counts": {"open": len(asks), "triage": len([a for a in self.asks.values() if a["status"] == "answered"])},
+        }
+        data["version"] = hashlib.sha256(json.dumps(data["asks"], ensure_ascii=False, default=str).encode()).hexdigest()[:16]
+        return data
+
+
+def sample_world() -> World:
+    """画面の見本とテストに使う、それらしい作業とask。"""
+    w = World()
+    w.act(1, "CALMの設計思想を根から見直す", "children", orch=True, hours=1)
+    w.act(2, "拾い上げ", "done", parent=1)
+    w.act(3, "検証基準を決める", "ask", parent=1, after=(2,))
+    w.act(4, "円卓 設計限界の見直し", "live", parent=1, after=(2,), host="Mac mini", started_min=12)
+    w.act(5, "履歴の監査", "live", parent=1, after=(2,), host="Mac mini", started_min=60)
+    w.act(6, "核の数", "dep", parent=1, after=(3,), reason="検証基準を決める（人の回答待ち）")
+    w.act(7, "zoneとのやりとり", "children", parent=1, after=(3,), orch=True)
+    w.act(8, "zoneの型を書く", "ask", parent=7)
+    w.act(9, "往復の試作", "dep", parent=7, after=(8,))
+    w.act(10, "zoneの受け入れテスト", "idle", parent=7, after=(9,))
+    w.act(12, "E2Eテストを書く", "dep", parent=1, after=(3,))
+    w.act(11, "設計思想のまとめ", "dep", parent=1, after=(6, 7, 4, 5, 12))
+    w.act(13, "リリース判定", "dep", parent=1, after=(11,))
+
+    w.act(20, "作業・グラフ・askを一つのTUIに", "children", orch=True, hours=0)
+    w.act(21, "画面の見本を作る", "done", parent=20)
+    w.act(22, "TUIを組む", "live", parent=20, after=(21,), host="MacBook Air", started_min=35)
+    w.act(23, "古い画面を消す", "dep", parent=20, after=(22,))
+
+    w.act(30, "Duetの作業管理をCALMで保証する", "children", orch=True, hours=3)
+    w.act(31, "ルーターの設定", "human", parent=30)
+    w.act(32, "常時起動の確認", "dep", parent=30, after=(31,))
+    w.act(33, "LLMラッパー", "stalled", parent=30, hours=6, reason="6時間記録が無い")
+    w.act(34, "自動レビューの鍵", "external", parent=30, hours=20, reason="発行待ち")
+    w.act(35, "鍵の置き場", "done", parent=30)
+    w.act(36, "通知の配線", "dep", parent=30, after=(32, 33))
+    w.human_task(31, "ルーターで固定IPを振る")
+
+    w.act(40, "家計の見直し", "ask", hours=30, tags=("domain:life",))
+
+    w.ask(
+        101,
+        "E2Eの約束を確かめるテスト、どちらの基準で進める？",
+        3,
+        choices=["A 全経路を通す", "B 主要3経路だけ"],
+        recommended="A 全経路を通す",
+        context=(
+            "E2Eで「書いた記録が次のセッションで読める」約束を確かめたい。\n"
+            "全経路を通すと時間はかかるが、漏れが無い。主要3経路だけなら今日中に回せる。\n"
+            "どちらでも核の数とzoneの作業はこの基準を待っている。"
+        ),
+        minutes=200,
+    )
+    w.ask(
+        102,
+        "zoneとのやりとり、どちらの形で進める？",
+        8,
+        choices=["A 型を先に決める", "B 試作で探る"],
+        recommended="B 試作で探る",
+        context="zoneとCALMの往復を、型から決めるか、まず動かして探るか。",
+        minutes=50,
+    )
+    w.ask(103, "10万円の使い道", 40, choices=["貯める", "機材を買う"], context="今月の余りの使い道。", minutes=2000)
+    return w
+
+
+class FakeClient:
+    """CalmClientの代わり。送ったものを覚え、決めた答え（エラー等）を返す。"""
+
+    def __init__(self, world: World | None = None) -> None:
+        self.world = world or sample_world()
+        self.sent: list[tuple] = []
+        self.fail_next: CalmError | None = None
+        self.loads = 0
+        self.base_url = "http://fake"
+
+    def snapshot(self, include_resting: bool = False) -> dict:
+        self.loads += 1
+        return self.world.snapshot()
+
+    def _maybe_fail(self) -> None:
+        if self.fail_next is not None:
+            error, self.fail_next = self.fail_next, None
+            raise error
+
+    def answer(self, ask_id: int, answer_body: str, expected_question: str | None = None, expected_version: str | None = None) -> dict:
+        self.sent.append(("answer", ask_id, answer_body, expected_version))
+        self._maybe_fail()
+        ask = self.world.asks[ask_id]
+        if expected_version is not None and expected_version != version_of(ask["question"], ask["context"], ask["choices"]):
+            error = CalmError("ask was rewritten")
+            error.status = 409
+            raise error
+        ask["status"] = "answered"
+        ask["answer_body"] = answer_body
+        return {"id_raw": ask_id, "status": "answered", "blocked_activities": [ask["_blocks"]] if ask["_blocks"] else []}
+
+    def withdraw(self, ask_id: int, reason: str) -> dict:
+        self.sent.append(("withdraw", ask_id, reason))
+        self._maybe_fail()
+        self.world.asks[ask_id]["status"] = "withdrawn"
+        return {"id_raw": ask_id, "status": "withdrawn"}
+
+    def dismiss(self, ask_id: int, dismiss_reason: str) -> dict:
+        self.sent.append(("dismiss", ask_id, dismiss_reason))
+        self._maybe_fail()
+        return {"id_raw": ask_id, "status": "dismissed"}
+
+    def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
+        self.sent.append(("resolve", condition_id, state, note))
+        self._maybe_fail()
+        for conds in self.world.conditions.values():
+            for c in conds:
+                if c["id"] == condition_id:
+                    c["state"] = state
+        return {"id": condition_id, "state": state}
+
+    def set_status(self, activity_id: int, status: str, reason: str | None = None) -> dict:
+        self.sent.append(("status", activity_id, status, reason))
+        self._maybe_fail()
+        self.world.acts[activity_id]["status"] = status
+        return {"id": activity_id, "status": status}
+
+    def list_asks(self, view: str) -> dict:
+        snap = self.world.snapshot()
+        if view == "open":
+            return {"asks": snap["asks"], "total_count": len(snap["asks"])}
+        answered = [
+            {k: v for k, v in a.items() if k != "_blocks"} | {"blocks": [], "path": []}
+            for a in self.world.asks.values()
+            if a["status"] != "open"
+        ]
+        return {"asks": answered, "total_count": len(answered)}
+
+    def progress(self, activity_id: int) -> dict:
+        title = self.world.acts[activity_id]["title"]
+        return {
+            "logs": [{"title": f"{title}を進めた", "excerpt": "ここまで進めた。次は残りを片付ける。", "created_at": utc(20)}],
+            "decisions": [],
+            "materials": [],
+            "sessions": [],
+            "prs": [],
+            "branches": [],
+        }

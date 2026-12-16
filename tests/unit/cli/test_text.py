@@ -1,7 +1,7 @@
-"""askボードの文字整形（表示幅・折り返し・Markdown）のテスト。"""
+"""TUIの文字整形（表示幅・折り返し・Markdown）のテスト。"""
 import pytest
 
-from src.ask_board import render
+from src.cli.core import text as render
 
 
 @pytest.mark.parametrize(
@@ -199,33 +199,6 @@ def test_auto_head_length_matches_the_hook():
     from hooks import absent_ask_hook
 
     assert render._AUTO_HEAD_TITLE_MAX_LEN == absent_ask_hook.HEAD_PART_MAX_LEN
-
-
-def test_print_list_prints_one_row_per_ask(capsys):
-    from src.ask_board.__main__ import print_list
-    from src.ask_board.client import VIEW_OPEN
-
-    class _Client:
-        def list_asks(self, view):
-            return {
-                "total_count": 1,
-                "asks": [
-                    {
-                        "id_raw": 7,
-                        "status": "open",
-                        "first_seen_at": None,
-                        "question": "- 決めてほしいこと：送ってよいか",
-                        "blocks": [{"title": "請求書の送付", "status": "in_progress"}],
-                    }
-                ],
-            }
-
-    assert print_list(_Client(), VIEW_OPEN, width=60) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert len(out) == 2
-    assert out[1].startswith("#7")
-    assert out[1].endswith("【請求書の送付】送ってよいか")
-    assert render.text_width(out[1]) <= 60
 
 
 def test_punctuation_carry_never_pushes_a_line_past_the_width():

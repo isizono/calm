@@ -1,4 +1,4 @@
-"""askボードのHTTPクライアントとサーバー見張りのテスト。
+"""TUIのHTTPクライアントとサーバー見張りのテスト。
 
 サーバー側は外部境界なので、同じプロセス内に標準ライブラリのHTTPサーバーを立てて
 受け取ったリクエストを記録する（サブプロセスは起動しない）。
@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from src.ask_board.client import VIEW_TRIAGE, AskBoardError, AskClient
+from src.cli.core.client import VIEW_TRIAGE, CalmClient, CalmError
 
 
 class _Stub:
@@ -64,7 +64,7 @@ def _free_port() -> int:
 
 
 def test_answer_posts_the_body_to_the_answer_route(stub):
-    AskClient(stub.url).answer(7, "はい")
+    CalmClient(stub.url).answer(7, "はい")
     assert stub.requests == [("POST", "/api/asks/7/answer", {"answer_body": "はい"})]
 
 
@@ -77,7 +77,7 @@ def test_unreachable_server_is_recovered_once_and_the_request_retried():
         return True
 
     try:
-        result = AskClient(f"http://127.0.0.1:{port}", recover=recover).dismiss(3, "済み")
+        result = CalmClient(f"http://127.0.0.1:{port}", recover=recover).dismiss(3, "済み")
         assert result == {"ok": True}
         assert len(started) == 1
         assert started[0].requests == [("POST", "/api/asks/3/dismiss", {"dismiss_reason": "済み"})]
@@ -88,15 +88,15 @@ def test_unreachable_server_is_recovered_once_and_the_request_retried():
 
 def test_unreachable_server_without_recovery_raises_a_readable_error():
     url = f"http://127.0.0.1:{_free_port()}"
-    with pytest.raises(AskBoardError, match="届かない"):
-        AskClient(url, recover=lambda: False).list_asks("open")
+    with pytest.raises(CalmError, match="届かない"):
+        CalmClient(url, recover=lambda: False).list_asks("open")
 
 
 def test_old_server_without_the_route_is_reported_as_needing_an_update():
     s = _Stub(routes={("POST", "/api/asks/1/withdraw"): (404, {"detail": "Not Found"})})
     try:
-        with pytest.raises(AskBoardError, match="プラグインを更新"):
-            AskClient(s.url).withdraw(1, "x")
+        with pytest.raises(CalmError, match="プラグインを更新"):
+            CalmClient(s.url).withdraw(1, "x")
     finally:
         s.close()
 
@@ -104,8 +104,8 @@ def test_old_server_without_the_route_is_reported_as_needing_an_update():
 def test_old_server_ignoring_the_triage_filter_is_detected():
     s = _Stub(routes={("GET", "/api/asks"): (200, {"asks": [{"status": "open", "triage": None}], "total_count": 1})})
     try:
-        with pytest.raises(AskBoardError, match="振り分け待ち"):
-            AskClient(s.url).list_asks(VIEW_TRIAGE)
+        with pytest.raises(CalmError, match="振り分け待ち"):
+            CalmClient(s.url).list_asks(VIEW_TRIAGE)
     finally:
         s.close()
 
@@ -126,8 +126,8 @@ def test_a_post_that_gets_no_reply_is_not_sent_again():
 
         threading.Thread(target=accept_and_hang, daemon=True).start()
         recover_calls: list[int] = []
-        client = AskClient(f"http://127.0.0.1:{port}", timeout=0.5, recover=lambda: recover_calls.append(1) or True)
-        with pytest.raises(AskBoardError, match="送れたかは分からない"):
+        client = CalmClient(f"http://127.0.0.1:{port}", timeout=0.5, recover=lambda: recover_calls.append(1) or True)
+        with pytest.raises(CalmError, match="送れたかは分からない"):
             client.answer(5, "はい")
     assert len(received) == 1
     assert received[0].startswith(b"POST /api/asks/5/answer")
@@ -139,8 +139,8 @@ def test_a_recover_that_raises_is_reported_as_unreachable():
         raise RuntimeError("launcher import failed")
 
     url = f"http://127.0.0.1:{_free_port()}"
-    with pytest.raises(AskBoardError, match="届かない"):
-        AskClient(url, recover=broken_recover).list_asks("open")
+    with pytest.raises(CalmError, match="届かない"):
+        CalmClient(url, recover=broken_recover).list_asks("open")
 
 
 def _serve_raw_once(payload: bytes) -> tuple[str, threading.Thread, list[bytes]]:
@@ -171,8 +171,8 @@ def test_a_broken_reply_to_a_read_is_a_board_error(payload, message):
     """本文が途中で切れた（サーバーの再起動等）・UTF-8でない応答は、画面を落とさずエラーとして出す。"""
     url, thread, _ = _serve_raw_once(payload)
     try:
-        with pytest.raises(AskBoardError, match=message):
-            AskClient(url, timeout=5).list_asks("open")
+        with pytest.raises(CalmError, match=message):
+            CalmClient(url, timeout=5).list_asks("open")
     finally:
         thread.join(5)
 
@@ -181,8 +181,8 @@ def test_a_broken_reply_to_a_read_is_a_board_error(payload, message):
 def test_a_broken_reply_to_a_write_says_it_may_have_gone_through(payload):
     url, thread, received = _serve_raw_once(payload)
     try:
-        with pytest.raises(AskBoardError, match="送れたかは分からない"):
-            AskClient(url, timeout=5).answer(5, "はい")
+        with pytest.raises(CalmError, match="送れたかは分からない"):
+            CalmClient(url, timeout=5).answer(5, "はい")
     finally:
         thread.join(5)
     assert received[0].startswith(b"POST /api/asks/5/answer")

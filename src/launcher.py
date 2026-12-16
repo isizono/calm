@@ -375,7 +375,7 @@ def _start_http_server(root: tuple[Path, str] | None = None) -> bool:
     stderrは可能ならDEVNULLではなくファイルへ向ける（肥大しないよう起動のたびに
     上書きする。蓄積した過去ログが必要になるケースは想定していない）。
 
-    rootを渡すと、そのルート（とsource）から起動する（askボードがプラグインの
+    rootを渡すと、そのルート（とsource）から起動する（TUIがプラグインの
     インストール先を自分で解決して起動するとき用）。
     """
     root_dir, source = root if root is not None else _resolve_server_root()

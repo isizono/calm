@@ -1,6 +1,6 @@
-"""見回りの1段目（src/work_board/patrol.py と scripts/patrol.py）のテスト。
+"""見回りの1段目（src/cli/patrol.py と scripts/patrol.py）のテスト。
 
-作業ボードのAPIは差し替えの偽物、LLMは同じプロセス内の標準ライブラリのHTTPサーバー（外部境界）で代える。
+止まり方の一覧のAPIは差し替えの偽物、LLMは同じプロセス内の標準ライブラリのHTTPサーバー（外部境界）で代える。
 """
 import json
 import threading
@@ -9,8 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from scripts.patrol import main
-from src.work_board import patrol
-from src.work_board.client import BoardError
+from src.cli import patrol
+from src.cli.core.client import CalmError as BoardError
 
 
 def _item(aid: int, kind: str, holder: str = "claude", source: str = "derived", hours: int = 30, **extra) -> dict:

@@ -2698,7 +2698,7 @@ def _drop_null_ask_fields(ask: dict) -> None:
     """get_asksの1件から値がnullのキーを落とす（in-place）。
 
     openのaskでは回答・振り分け・取り下げの列がすべてnullで、1件の半分近くを占める。
-    hookとaskボードはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
+    hookとTUIはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
     """
     for key in [k for k, v in ask.items() if v is None and k not in _ASK_NULL_KEPT_KEYS]:
         del ask[key]
@@ -2785,7 +2785,7 @@ def resolve_ask(
                 session_id=session_id,
             )
         if decided_by is not None:
-            # 決定に結ばない回答で誰が選んだかは分からないとして残す（askボードから答えたものだけhuman）
+            # 決定に結ばない回答で誰が選んだかは分からないとして残す（TUIから答えたものだけhuman）
             return _resolve_ask_error("decided_by is taken only with decision_id")
         if answer_body is None:
             return _resolve_ask_error("answer_body is required for action='answer'")
@@ -3044,7 +3044,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
 
 
 # ----------------------------
-# 作業ボード（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
+# TUIの作業まわり（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
 # ----------------------------
 
 # ボードから変えられるstatus。in_progressは、ボードで変えたものを元に戻す（U）ときに使う。
@@ -3077,7 +3077,7 @@ def _board_result_response(result: dict, context: str) -> JSONResponse:
 
 @mcp.custom_route("/api/activities/board", methods=["GET"])
 async def http_get_work_board(request: Request) -> JSONResponse:
-    """作業ボード向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
+    """TUI向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3122,7 +3122,7 @@ async def http_get_board_snapshot(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/activities/{activity_id}/progress", methods=["GET"])
 async def http_get_activity_progress(request: Request) -> JSONResponse:
-    """作業ボード向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
+    """TUI向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
     check-inしたセッション・記録に出てくるPRとブランチ）。読み取り専用。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
@@ -3140,7 +3140,7 @@ async def http_get_activity_progress(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/activities/{activity_id}/status", methods=["POST"])
 async def http_set_activity_status(request: Request) -> JSONResponse:
-    """作業ボードから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
+    """TUIから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3162,7 +3162,7 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
     kwargs: dict = {"status": status}
     if status == "completed":
         kwargs["closed_by"] = "user"
-        kwargs["closed_reason"] = (reason or "").strip() or "作業ボードから完了にした"
+        kwargs["closed_reason"] = (reason or "").strip() or "TUIから完了にした"
     result = activity_service.update_activity(activity_id, **kwargs)
     return _board_result_response(result, "http_set_activity_status")
 
@@ -3197,7 +3197,7 @@ async def http_set_stop_reason(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
 async def http_resolve_goal_condition(request: Request) -> JSONResponse:
-    """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
+    """TUIから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3495,7 +3495,7 @@ async def health(_request: Request) -> JSONResponse:
 async def session_register(request: Request) -> JSONResponse:
     """セッション登録エンドポイント
 
-    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    launcher・TUIはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
     ページからの送信は、/api/* と同じく_check_originで拒否する。
     """
     origin_error = _check_origin(request)
@@ -3517,7 +3517,7 @@ async def session_register(request: Request) -> JSONResponse:
             )
         is_new = mgr.register(session_id)
         # ledger=false は、エージェントのセッションではないがサーバーを起こして
-        # おきたいクライアント（askボード等）の登録。サーバーの生存管理にだけ
+        # おきたいクライアント（TUI等）の登録。サーバーの生存管理にだけ
         # 数え、セッション台帳には行を作らない（エージェントの作業履歴に混ぜない）。
         if body.get("ledger", True) is False:
             return JSONResponse({
@@ -3555,7 +3555,7 @@ async def session_register(request: Request) -> JSONResponse:
 async def session_unregister(request: Request) -> JSONResponse:
     """セッション解除エンドポイント
 
-    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    launcher・TUIはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
     ページからの送信は、/api/* と同じく_check_originで拒否する。
     """
     origin_error = _check_origin(request)

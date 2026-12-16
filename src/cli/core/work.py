@@ -1,28 +1,27 @@
-"""作業ボードの状態とキー操作（cursesに依存しない状態機械）。
+"""一覧タブの状態とキー操作（画面に依存しない状態機械）。
 
-キーは app.py が文字列に揃えて渡す（askボードと同じ名前: 印字できる文字はその1文字、
-それ以外は "UP" "DOWN" "LEFT" "RIGHT" "PGUP" "PGDN" "HOME" "END" "ENTER"
-"BACKSPACE" "ESC" "TAB" "BTAB" "CTRL_U" "RESIZE"）。
+キーはTUIが文字列に揃えて渡す: 印字できる文字はその1文字、それ以外は "UP" "DOWN"
+"LEFT" "RIGHT" "PGUP" "PGDN" "HOME" "END" "ENTER" "BACKSPACE" "ESC" "CTRL_U"。
 
-handle_key は外に出す仕事（読み直し・状態変更・条件の解決・askボード起動・終了）を
+handle_key は外に出す仕事（読み直し・状態変更・条件の解決・PRの状態・グラフ・ask）を
 Effect の並びで返す。状態機械自身は通信しない。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# 表示
+# 表示（絞り込みの札）
 VIEW_STUCK = "stuck"
-VIEW_TREE = "tree"
+VIEW_RUNNING = "running"
 VIEW_ALL = "all"
-VIEWS = (VIEW_STUCK, VIEW_TREE, VIEW_ALL)
-VIEW_LABELS = {VIEW_STUCK: "止まってる所", VIEW_TREE: "ツリー", VIEW_ALL: "全部"}
+VIEW_RESTING = "resting"
+VIEWS = (VIEW_STUCK, VIEW_RUNNING, VIEW_ALL, VIEW_RESTING)
+VIEW_LABELS = {VIEW_STUCK: "止まってる", VIEW_RUNNING: "作業中", VIEW_ALL: "全部", VIEW_RESTING: "寝かせ"}
 
 # モード
 BROWSE = "browse"
 INPUT = "input"
 PICK = "pick"
-HELP = "help"
 
 # 入力の種類
 INPUT_QUERY = "query"
@@ -46,6 +45,7 @@ KIND_ORDER = (
     "stalled", "unstarted", "live", "working", "idle", "resting", "done",
 )
 STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"})
+RUNNING_KINDS = frozenset({"live", "working"})
 HOLDER_ORDER = ("human", "external", "claude", "none")
 HOLDER_LABELS = {"human": "人", "external": "外部", "claude": "Claude", "none": "なし"}
 STATUS_LABELS = {
@@ -57,22 +57,18 @@ STATUS_LABELS = {
 }
 # 人が済み・不要にできる条件の担い手（Claudeの条件はClaudeが閉じる）
 RESOLVABLE_ACTORS = ("human", "external")
-# 人がボードから済み・不要にしない束縛（子の作業や記録が済めば済む）。サーバーも同じ範囲を断る
+# 人が一覧から済み・不要にしない束縛（子の作業や記録が済めば済む）。サーバーも同じ範囲を断る
 _UNRESOLVABLE_BOUND_TYPES = ("activity", "decision", "log", "material")
 RESTING_STATUSES = ("snoozed", "shelved")
 # 状態を変えるキー。まとめて届いたときは受け付けない
 _WRITE_KEYS = frozenset({"s", "S", "p", "U"})
-# 詳細を末尾まで送るときのscroll。描画側が行数に合わせて詰める
-_SCROLL_END = 1 << 30
-
-
-FOCUS_LIST = "list"
-FOCUS_DETAIL = "detail"
 
 
 @dataclass(frozen=True)
 class Effect:
-    """kind: reload | set_status | resolve | ask_board | pr_status | quit"""
+    """kind: reload | set_status | resolve | pr_status | graph | answer
+
+    answer は activity_id を止めているaskへ回答しに行く（ask_id にそのask）。"""
 
     kind: str
     activity_id: int | None = None
@@ -82,16 +78,12 @@ class Effect:
     state: str | None = None
     # set_status のときの元のstatus（U で戻すため）。戻すときの Effect では None
     prev_status: str | None = None
+    ask_id: int | None = None
 
 
 @dataclass
 class Row:
     id: int
-    depth: int = 0
-    expandable: bool = False
-    expanded: bool = False
-    last: bool = True
-    guides: tuple[bool, ...] = ()
 
 
 def _kind_rank(kind: str) -> int:
@@ -118,16 +110,22 @@ def all_sort_key(item: dict) -> tuple:
     return (_kind_rank(stop.get("kind", "")), -_age(item), item["id"])
 
 
+
+
+def running_sort_key(item: dict) -> tuple:
+    """作業中（セッションが触っている）を先に、その中では最後に動いたのが新しい順。"""
+    stop = item.get("stop") or {}
+    return (0 if stop.get("kind") == "live" else 1, _age(item), item["id"])
+
+
 @dataclass
-class BoardState:
+class ListState:
     view: str = VIEW_STUCK
     items: dict[int, dict] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     rows: list[Row] = field(default_factory=list)
     index: int = 0
     selected_id: int | None = None
-    scroll: int = 0
-    page: int = 10
     list_page: int = 10
     mode: str = BROWSE
     input_kind: str = INPUT_QUERY
@@ -141,16 +139,14 @@ class BoardState:
     query: str = ""
     include_resting: bool = False
     show_done: bool = False
-    collapsed: set[int] = field(default_factory=set)
     message: tuple[str, str] | None = None
     loaded: bool = False
     kind_labels: dict[str, str] = field(default_factory=dict)
-    focus: str = FOCUS_LIST
     # 作業ごとの「どこまでやったか」（/progress の結果）。読み直すたびに捨てる。
     progress: dict[int, dict] = field(default_factory=dict)
-    # PRのURL → 状態の文字列（gh で調べた結果）。読み直しても捨てない（g でだけ調べ直す）
+    # PRのURL → 状態の文字列（gh で調べた結果）。読み直しても捨てない（P でだけ調べ直す）
     pr_states: dict[str, str] = field(default_factory=dict)
-    # 最後にボードから変えたstatus（activity_id, 元のstatus）。U で1回だけ戻せる
+    # 最後に一覧から変えたstatus（activity_id, 元のstatus）。U で1回だけ戻せる
     last_change: tuple[int, str] | None = None
     # o で根っこへ飛んだ元の作業と、何番目の根っこにいるか。続けて o を押すと次の根っこへ
     root_hop: tuple[int, int, int] | None = None
@@ -188,17 +184,13 @@ class BoardState:
     def kind_label(self, kind: str) -> str:
         return self.kind_labels.get(kind, kind)
 
-    def view_count(self, view: str) -> int | None:
-        if view == VIEW_STUCK:
-            return sum(1 for i in self.items.values() if i.get("stuck"))
-        if view == VIEW_ALL:
-            hidden = self._hidden_in_all()
-            return sum(1 for i in self.items.values() if i.get("status") not in hidden)
-        return None
+    def view_count(self, view: str) -> int:
+        return len(self._pool(view))
 
     def _hidden_in_all(self) -> set[str]:
         """全部の表示に出さないstatus。寝かせた作業は、寝かせを出していないときも親・子としては届く。"""
-        return {"completed"} if self.include_resting else {"completed", *RESTING_STATUSES}
+        hidden = {"completed"} if not self.show_done else set()
+        return hidden if self.include_resting else {*hidden, *RESTING_STATUSES}
 
     def set_message(self, text: str, level: str = INFO) -> None:
         self.message = (text, level)
@@ -232,20 +224,22 @@ class BoardState:
                 return False
         return True
 
+    def _pool(self, view: str) -> list[dict]:
+        if view == VIEW_STUCK:
+            return [i for i in self.items.values() if i.get("stuck")]
+        if view == VIEW_RUNNING:
+            return [i for i in self.items.values() if (i.get("stop") or {}).get("kind") in RUNNING_KINDS]
+        if view == VIEW_RESTING:
+            return [i for i in self.items.values() if i.get("status") in RESTING_STATUSES]
+        hidden = self._hidden_in_all()
+        return [i for i in self.items.values() if i.get("status") not in hidden]
+
     def rebuild(self) -> None:
-        """表示・絞り込み・畳み方から行を作り直す。選んでいたアクティビティは選んだままにする。"""
+        """表示・絞り込みから行を作り直す。選んでいたアクティビティは選んだままにする。"""
         keep = self.selected_id
-        if self.view == VIEW_TREE:
-            self.rows = self._tree_rows()
-        else:
-            if self.view == VIEW_STUCK:
-                pool = [i for i in self.items.values() if i.get("stuck")]
-                key = stuck_sort_key
-            else:
-                hidden = self._hidden_in_all()
-                pool = [i for i in self.items.values() if i.get("status") not in hidden]
-                key = all_sort_key
-            self.rows = [Row(id=i["id"]) for i in sorted((i for i in pool if self._matches(i)), key=key)]
+        key = {VIEW_STUCK: stuck_sort_key, VIEW_RUNNING: running_sort_key}.get(self.view, all_sort_key)
+        pool = self._pool(self.view)
+        self.rows = [Row(id=i["id"]) for i in sorted((i for i in pool if self._matches(i)), key=key)]
         # 選んでいた作業が見えなくなったら、先頭へ飛ばず同じ位置（はみ出すなら最後）の行を選ぶ
         if keep is not None:
             for n, row in enumerate(self.rows):
@@ -254,88 +248,19 @@ class BoardState:
                     break
         self._sync_selected()
 
-    def _visible_in_tree(self, item: dict) -> bool:
-        return item.get("status") != "completed" or self.show_done
-
-    def _children_of(self, parent_id: int) -> list[int]:
-        kids = [k for k in (self.items[parent_id].get("children") or []) if k in self.items]
-        kids = [k for k in kids if self._visible_in_tree(self.items[k]) or self._has_open_descendant(k, set())]
-        return sorted(kids, key=lambda k: all_sort_key(self.items[k]))
-
-    def _has_open_descendant(self, node: int, seen: set[int]) -> bool:
-        if node in seen:
-            return False
-        seen.add(node)
-        for kid in self.items[node].get("children") or []:
-            if kid in self.items and (self.items[kid].get("status") != "completed" or self._has_open_descendant(kid, seen)):
-                return True
-        return False
-
-    def _leading_to_matches(self, children: dict[int, list[int]]) -> set[int]:
-        """絞り込みに合う作業と、ツリーでそこへ下りていける作業（祖先）の集まり。
-
-        合う作業から子→親の向きに1回だけ辿る（作業ごとに部分木を辿り直さない）。"""
-        parents: dict[int, list[int]] = {}
-        for node, kids in children.items():
-            for kid in kids:
-                parents.setdefault(kid, []).append(node)
-        found = {node for node in children if self._matches(self.items[node])}
-        stack = list(found)
-        while stack:
-            for parent in parents.get(stack.pop(), []):
-                if parent not in found:
-                    found.add(parent)
-                    stack.append(parent)
-        return found
-
-    def _tree_rows(self) -> list[Row]:
-        rows: list[Row] = []
-        roots = []
-        for item in self.items.values():
-            parents = [p for p in (item.get("parents") or []) if p in self.items]
-            if parents:
-                continue
-            if item.get("status") == "completed" and not self._has_open_descendant(item["id"], set()) and not self.show_done:
-                continue
-            roots.append(item["id"])
-        roots.sort(key=lambda i: all_sort_key(self.items[i]))
-        filtering = self.filters_active()
-        children: dict[int, list[int]] = {}
-        shown: set[int] = set()
-        if filtering:
-            children = {node: self._children_of(node) for node in self.items}
-            shown = self._leading_to_matches(children)
-
-        def walk(node: int, depth: int, guides: tuple[bool, ...], last: bool, path: frozenset[int]) -> None:
-            if filtering and node not in shown:
-                return
-            kids = [k for k in (children[node] if filtering else self._children_of(node)) if k not in path]
-            if filtering:
-                kids = [k for k in kids if k in shown]
-            expanded = node not in self.collapsed
-            rows.append(Row(id=node, depth=depth, expandable=bool(kids), expanded=expanded, last=last, guides=guides))
-            if not expanded:
-                return
-            for n, kid in enumerate(kids):
-                walk(kid, depth + 1, (*guides, not last) if depth > 0 else guides, n == len(kids) - 1, path | {kid})
-
-        roots = [r for r in roots if not filtering or r in shown]
-        for root in roots:
-            walk(root, 0, (), True, frozenset({root}))
-        return rows
-
     def _sync_selected(self) -> None:
         if not self.rows:
             self.index = 0
             self.selected_id = None
             return
         self.index = min(max(self.index, 0), len(self.rows) - 1)
-        new_id = self.rows[self.index].id
-        if new_id != self.selected_id:
-            self.scroll = 0
-        self.selected_id = new_id
+        self.selected_id = self.rows[self.index].id
 
     # ---- 移動 ----
+
+    def select_index(self, index: int) -> None:
+        self.index = index
+        self._sync_selected()
 
     def _move(self, delta: int) -> None:
         if not self.rows:
@@ -344,62 +269,47 @@ class BoardState:
         self._sync_selected()
 
     def jump_to(self, activity_id: int) -> bool:
-        """そのアクティビティを選ぶ。今の表示に無ければツリーに切り替え、絞り込みを外して探す。"""
+        """そのアクティビティを選ぶ。今の表示に無ければ全部に切り替え、絞り込みを外して探す。"""
         if activity_id not in self.items:
-            self.set_message(f"#{activity_id} はボードに載っていない", WARN)
+            self.set_message(f"#{activity_id} は一覧に載っていない", WARN)
             return False
         for n, row in enumerate(self.rows):
             if row.id == activity_id:
                 self.index = n
                 self._sync_selected()
                 return True
-        self.view = VIEW_TREE
+        self.view = VIEW_ALL
         self.kind_filter = self.holder_filter = self.domain_filter = None
         self.query = ""
-        if self.items[activity_id].get("status") == "completed":
+        status = self.items[activity_id].get("status")
+        if status == "completed":
             self.show_done = True
-        # 祖先を開く
-        stack = [activity_id]
-        seen: set[int] = set()
-        while stack:
-            node = stack.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            for parent in self.items[node].get("parents") or []:
-                if parent in self.items:
-                    self.collapsed.discard(parent)
-                    stack.append(parent)
+        if status in RESTING_STATUSES:
+            self.view = VIEW_RESTING
         self.selected_id = activity_id
         self.rebuild()
         if self.current is None or self.current["id"] != activity_id:
-            self.set_message(f"#{activity_id} をツリーで見つけられなかった", WARN)
+            self.set_message(f"#{activity_id} を一覧で見つけられなかった", WARN)
             return False
         return True
 
-    def _switch_view(self, view: str) -> None:
+    def switch_view(self, view: str) -> list[Effect]:
+        """表示を替える。寝かせは読み込みに寝かせた作業を含めないと出ないので、読み直しを頼む。"""
         if view == self.view:
-            return
+            return []
         self.view = view
         # 選んでいた作業が新しい表示に無ければ先頭から
         self.index = 0
+        effects: list[Effect] = []
+        if view == VIEW_RESTING and not self.include_resting:
+            self.include_resting = True
+            effects.append(Effect("reload"))
         self.rebuild()
-
-    def _open_in_tree(self, activity_id: int) -> None:
-        """ツリーに切り替えて、その作業を選ぶ。絞り込みは外す（親子の並びの中で見るため）。"""
-        self.view = VIEW_TREE
-        self.kind_filter = self.holder_filter = self.domain_filter = None
-        self.query = ""
-        self.index = 0
-        self.rebuild()
-        self.jump_to(activity_id)
+        return effects
 
     # ---- キー ----
 
     def handle_key(self, key: str, pasted: bool = False) -> list[Effect]:
-        if self.mode == HELP:
-            self.mode = BROWSE
-            return []
         if self.mode == INPUT:
             return self._handle_input_key(key, pasted)
         if self.mode == PICK:
@@ -413,22 +323,6 @@ class BoardState:
     def _handle_browse_key(self, key: str) -> list[Effect]:
         self.message = None
         item = self.current
-        if key in ("q",):
-            return [Effect("quit")]
-        if key == "?":
-            self.mode = HELP
-            return []
-        if self.focus == FOCUS_DETAIL and key in ("DOWN", "j", "UP", "k", "PGDN", "PGUP", "HOME", "END"):
-            step = {"DOWN": 1, "j": 1, "UP": -1, "k": -1}.get(key, max(self.page - 2, 1))
-            if key in ("PGUP", "UP", "k"):
-                step = -abs(step)
-            if key == "HOME":
-                self.scroll = 0
-            elif key == "END":
-                self.scroll = _SCROLL_END
-            else:
-                self.scroll = max(self.scroll + step, 0)
-            return []
         if key in ("DOWN", "j"):
             self._move(1)
         elif key in ("UP", "k"):
@@ -437,32 +331,19 @@ class BoardState:
             self._move(max(self.list_page - 1, 1))
         elif key == "PGUP":
             self._move(-max(self.list_page - 1, 1))
-        elif key in ("HOME",):
+        elif key == "HOME":
             self._move(-len(self.rows))
-        elif key in ("END",):
+        elif key == "END":
             self._move(len(self.rows))
-        elif key in (" ",):
-            self.scroll += max(self.page - 2, 1)
-        elif key == "b":
-            self.scroll = max(self.scroll - max(self.page - 2, 1), 0)
-        elif key in ("TAB", "BTAB"):
-            self.focus = FOCUS_DETAIL if self.focus == FOCUS_LIST else FOCUS_LIST
-        elif key == "]":
-            self._switch_view(VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)])
-        elif key == "[":
-            self._switch_view(VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)])
-        elif key in ("1", "2", "3"):
-            self._switch_view(VIEWS[int(key) - 1])
-        elif key in ("RIGHT", "l"):
-            self._expand(True)
-        elif key in ("LEFT", "h"):
-            self._expand(False)
+        elif key == "RIGHT":
+            return self.switch_view(VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)])
+        elif key == "LEFT":
+            return self.switch_view(VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)])
         elif key == "ENTER":
+            if item is not None and item.get("asks"):
+                return [Effect("answer", activity_id=item["id"], ask_id=item["asks"][0]["id"])]
             if item is not None:
-                if self.view == VIEW_TREE:
-                    self._toggle()
-                else:
-                    self._open_in_tree(item["id"])
+                return [Effect("graph", activity_id=item["id"])]
         elif key == "f":
             self._cycle_kind(1)
         elif key == "F":
@@ -473,13 +354,13 @@ class BoardState:
             self.holder_filter = None if self.holder_filter == "human" else "human"
             self.rebuild()
             self.set_message("人が持っている所だけ" if self.holder_filter else "担い手の絞り込みを外した")
-        elif key == "g":
+        elif key == "P":
             if item is not None:
                 progress = self.progress.get(item["id"])
                 prs = (progress or {}).get("prs") or []
                 if progress is None:
-                    # 記録はキーが止まったときに読むので、選んだ直後はまだ分からない
-                    self.set_message("記録をまだ読んでいる。読めてからもう一度 g を押して")
+                    # 記録は選んだ後で読むので、選んだ直後はまだ分からない
+                    self.set_message("記録をまだ読んでいる。読めてからもう一度 P を押して")
                 elif progress.get("error"):
                     self.set_message("記録を読めなかったのでPRが分からない（r で読み直す）", WARN)
                 elif not prs:
@@ -503,15 +384,11 @@ class BoardState:
         elif key == "x":
             self.show_done = not self.show_done
             self.rebuild()
-            self.set_message("ツリーに完了した子も出す" if self.show_done else "ツリーの完了した子を隠す")
+            self.set_message("全部に完了した作業も出す" if self.show_done else "全部の完了した作業を隠す")
         elif key == "o":
             self._go_root_cause(item)
         elif key == "u":
             self._go_parent(item)
-        elif key == "r":
-            return [Effect("reload")]
-        elif key == "A":
-            return [Effect("ask_board")]
         elif key == "c":
             if item is not None and self._can_change(item):
                 self._start_input(INPUT_COMPLETE, item["id"], "")
@@ -540,47 +417,14 @@ class BoardState:
             return False
         return True
 
-    def _expand(self, open_: bool) -> None:
-        if self.view != VIEW_TREE or not self.rows:
-            # ツリー以外では ←→ で表示を切り替える
-            if self.view != VIEW_TREE:
-                step = 1 if open_ else -1
-                self._switch_view(VIEWS[(VIEWS.index(self.view) + step) % len(VIEWS)])
-            return
-        row = self.rows[self.index]
-        if open_:
-            if row.expandable and not row.expanded:
-                self.collapsed.discard(row.id)
-                self.rebuild()
-            elif row.expandable:
-                self._move(1)
-        else:
-            if row.expandable and row.expanded:
-                self.collapsed.add(row.id)
-                self.rebuild()
-            elif row.depth > 0:
-                for n in range(self.index - 1, -1, -1):
-                    if self.rows[n].depth < row.depth:
-                        self.index = n
-                        self._sync_selected()
-                        break
-
-    def _toggle(self) -> None:
-        row = self.rows[self.index]
-        if not row.expandable:
-            return
-        if row.expanded:
-            self.collapsed.add(row.id)
-        else:
-            self.collapsed.discard(row.id)
-        self.rebuild()
-
     def _cycle_kind(self, step: int) -> None:
         present = [k for k in KIND_ORDER if self.counts.get(k)]
         options: list[str | None] = [None, *present]
         current = self.kind_filter if self.kind_filter in options else None
         self.kind_filter = options[(options.index(current) + step) % len(options)]
         if self.kind_filter and self.view == VIEW_STUCK and self.kind_filter not in STUCK_KINDS:
+            self.view = VIEW_ALL
+        elif self.kind_filter and self.view == VIEW_RUNNING and self.kind_filter not in RUNNING_KINDS:
             self.view = VIEW_ALL
         self.rebuild()
 
@@ -625,17 +469,7 @@ class BoardState:
     # ---- 入力 ----
 
     def resolvable_conditions(self, item: dict | None) -> list[dict]:
-        goal = (item or {}).get("goal") or {}
-        if goal.get("closed"):
-            return []
-        return [
-            c
-            for c in goal.get("conditions") or []
-            if c.get("state") == "open"
-            and c.get("actor") in RESOLVABLE_ACTORS
-            and c.get("bound_type") not in _UNRESOLVABLE_BOUND_TYPES
-            and not (c.get("bound_type") == "ask" and c.get("bound_status") == "open")
-        ]
+        return resolvable_conditions(item)
 
     def _start_resolve(self, item: dict | None, state: str) -> None:
         conditions = self.resolvable_conditions(item)
@@ -673,7 +507,7 @@ class BoardState:
             return []
         if key == "ENTER":
             if pasted:
-                # まとめて届いたEnter（貼り付け・日本語入力の確定）では送らない
+                # まとめて届いたEnter（貼り付け・日本語入力の確定）では決めない
                 return []
             return self._finish_input()
         if key == "BACKSPACE":
@@ -683,9 +517,18 @@ class BoardState:
         elif len(key) == 1:
             self.input_text += key
         if self.input_kind == INPUT_QUERY:
-            self.query = self.input_text.strip()
-            self.rebuild()
+            self.set_query(self.input_text)
         return []
+
+    def set_query(self, text: str) -> None:
+        self.input_text = text
+        self.query = text.strip()
+        self.rebuild()
+
+    def finish_input(self, text: str) -> list[Effect]:
+        """入力欄で決めた文で入力を終える（TUIの入力欄から呼ぶ）。"""
+        self.input_text = text
+        return self._finish_input()
 
     def _finish_input(self) -> list[Effect]:
         text = self.input_text.strip()
@@ -733,7 +576,7 @@ class BoardState:
         if effect.kind == "set_status":
             label = STATUS_LABELS.get(effect.status or "", effect.status)
             if effect.prev_status == "completed" and effect.status != "completed":
-                # 完了へ戻すと、誰がなぜ閉じたかの記録を「ボードから」で上書きしてしまうので戻させない
+                # 完了へ戻すと、誰がなぜ閉じたかの記録を「一覧から」で上書きしてしまうので戻させない
                 self.last_change = None
                 self.set_message(f"#{effect.activity_id} を{label}にした（完了には U で戻せない。閉じ直すなら c）")
             elif effect.prev_status and effect.activity_id is not None and effect.prev_status != effect.status:
@@ -744,3 +587,18 @@ class BoardState:
         elif effect.kind == "resolve":
             label = "済み" if effect.state == INPUT_SATISFY else "不要"
             self.set_message(f"条件を{label}にした")
+
+
+def resolvable_conditions(item: dict | None) -> list[dict]:
+    """人か外部が持っていて、人が済み・不要にできる開いた条件。"""
+    goal = (item or {}).get("goal") or {}
+    if goal.get("closed"):
+        return []
+    return [
+        c
+        for c in goal.get("conditions") or []
+        if c.get("state") == "open"
+        and c.get("actor") in RESOLVABLE_ACTORS
+        and c.get("bound_type") not in _UNRESOLVABLE_BOUND_TYPES
+        and not (c.get("bound_type") == "ask" and c.get("bound_status") == "open")
+    ]

@@ -494,7 +494,7 @@ def _answered_ask(question: str = "q?") -> int:
 
 
 class TestHttpGetAsksBoardFilters:
-    """askボードが使う絞り込み（triage_pending_only・kind）。"""
+    """TUIが使う絞り込み（triage_pending_only・kind）。"""
 
     def test_triage_pending_only_returns_answered_untriaged_asks_only(self, temp_db):
         act = _make_activity()

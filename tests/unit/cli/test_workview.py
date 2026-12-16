@@ -1,6 +1,5 @@
-"""作業ボードの行と詳細欄の組み立てのテスト。"""
-from src.work_board import render
-from src.work_board.state import Row
+"""一覧タブの行と詳細欄の組み立てのテスト。"""
+from src.cli.core import workview as render
 
 LABELS = {"ask": "人の回答待ち", "children": "子待ち", "done": "完了", "stalled": "止まってる"}
 
@@ -36,10 +35,10 @@ def test_age_and_spark_are_short():
 
 
 def test_row_fits_the_width_and_shows_glyph_label_reason_and_age():
-    line = render.row_line(_item(), Row(id=7), 100, tree=False, labels=LABELS, selected=True)
+    line = render.row_line(_item(), 100, labels=LABELS, selected=True)
     text = render.plain(line)
     assert render.text_width(text) == 100
-    assert text.startswith("▌◐ 人の回答待ち")
+    assert text.startswith("◐ 人の回答待ち")
     assert "#7 TUIを書く  配色は？" in text
     assert text.rstrip().endswith("▃█   5h")
 
@@ -47,17 +46,11 @@ def test_row_fits_the_width_and_shows_glyph_label_reason_and_age():
 def test_row_without_reason_shows_the_last_log_and_children_show_their_breakdown():
     working = _item(stop={"kind": "working", "holder": "claude", "label": "進行中", "reason": ""},
                     last_log={"title": "描画を書いた"})
-    assert "最後: 描画を書いた" in render.plain(render.row_line(working, Row(id=7), 100, tree=False, labels=LABELS))
+    assert "最後: 描画を書いた" in render.plain(render.row_line(working, 100, labels=LABELS))
     parent = _item(stop={"kind": "children", "holder": "human", "label": "子待ち", "reason": "#8 x"},
                    children_summary={"total": 3, "open": 2, "by_kind": {"ask": 1, "stalled": 1, "done": 1}})
-    text = render.plain(render.row_line(parent, Row(id=7), 120, tree=False, labels=LABELS))
+    text = render.plain(render.row_line(parent, 120, labels=LABELS))
     assert "子3（開2）: 人の回答待ち1・止まってる1" in text
-
-
-def test_tree_rows_draw_branches():
-    row = Row(id=7, depth=2, last=True, guides=(True,))
-    text = render.plain(render.row_line(_item(), row, 100, tree=True, labels=LABELS))
-    assert text.startswith(" │ └── ◐ 人の回答待ち")
 
 
 def test_completed_child_counts_as_done_in_progress():

@@ -1,11 +1,12 @@
-"""作業ボードの行と詳細欄を組み立てる純粋関数群（cursesに依存しない）。
+"""作業の行と詳細欄を組み立てる純粋関数群（画面に依存しない）。
 
-文字幅・折り返し・Markdownはaskボードのrenderを使う。担い手ごとの様式（HUMAN など）は
-描画側（app.py）が色に置き換える。
+文字幅・折り返し・Markdownは text を使う。担い手ごとの様式（HUMAN など）は
+描画側（TUIの palette）が色に置き換える。
 """
 from __future__ import annotations
 
-from src.ask_board.render import (  # noqa: F401  # 描画側がこのモジュール経由で使う
+from src.cli.core.glyphs import KIND_GLYPHS
+from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュール経由で使う
     ACCENT,
     BOLD,
     CODE,
@@ -22,7 +23,8 @@ from src.ask_board.render import (  # noqa: F401  # 描画側がこのモジュ�
     truncate,
     wrap_segments,
 )
-from src.work_board.state import HOLDER_LABELS, STATUS_LABELS, Row
+from src.cli.core.text import age_text as utc_age_text
+from src.cli.core.work import HOLDER_LABELS, STATUS_LABELS
 
 __all__ = [
     "ACCENT",
@@ -51,23 +53,6 @@ DONE = "done"
 FOCUS = "focus"
 
 HOLDER_STYLES = {"human": HUMAN, "external": EXTERNAL, "claude": CLAUDE, "none": QUIET}
-# 止まり方の記号（agent-deck の ● 動いている / ◐ 人待ち / ○ 何もしていない / ✕ 異常 に倣う）
-KIND_GLYPHS = {
-    "ask": "◐",
-    "human": "◐",
-    "external": "◒",
-    "dep": "↳",
-    "children": "↳",
-    "close": "◆",
-    "judge": "◆",
-    "stalled": "✕",
-    "unstarted": "○",
-    "live": "●",
-    "working": "●",
-    "idle": "○",
-    "resting": "◌",
-    "done": "✓",
-}
 _ACTOR_LABELS = {"human": "人", "external": "外部", "claude": "Claude"}
 _STATE_MARKS = {"open": "□", "satisfied": "■", "waived": "－"}
 _SPARK = "▁▂▃▄▅▆▇█"
@@ -113,15 +98,6 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(width - text_width(text), 0)
 
 
-def _tree_prefix(row: Row) -> str:
-    if row.depth == 0:
-        return ("▾ " if row.expanded else "▸ ") if row.expandable else "  "
-    guides = "".join("│ " if g else "  " for g in row.guides)
-    branch = "└─" if row.last else "├─"
-    mark = ("▾" if row.expanded else "▸") if row.expandable else "─"
-    return f"{guides}{branch}{mark} "
-
-
 def children_text(summary: dict | None, labels: dict[str, str]) -> str:
     """子の内訳「子4（開3）: 人の作業待ち1・止まってる1」。完了は数だけ。"""
     if not summary:
@@ -148,26 +124,24 @@ def row_reason(item: dict, labels: dict[str, str]) -> str:
     return ""
 
 
-def row_line(item: dict, row: Row, width: int, *, tree: bool, labels: dict[str, str], selected: bool = False) -> Line:
-    """一覧の1行: ▌ [枝] ◐ 止まり方 #id 題名 …… 理由  ▁▃· 経過。"""
+def row_line(item: dict, width: int, *, labels: dict[str, str], selected: bool = False) -> Line:
+    """一覧の1行: ◐ 止まり方 #id 題名 …… 理由  ▁▃· 経過。選んだ印は描画側（行の並び）が付ける。"""
     stop = item.get("stop") or {}
     style = stop_style(item)
-    bar = ("▌", FOCUS) if selected else (" ", NORMAL)
-    prefix = _tree_prefix(row) if tree else ""
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
     badge = _pad(stop.get("label") or stop.get("kind") or "?", _BADGE_WIDTH)
     ident = f"#{item['id']} "
     tail_spark = spark(item.get("log_days"))
     tail_age = f" {age_text(item.get('hours_since_touch')):>4}"
     show_spark = width >= 72
-    fixed = 1 + text_width(prefix) + 2 + _BADGE_WIDTH + 1 + text_width(ident) + text_width(tail_age)
+    fixed = 2 + _BADGE_WIDTH + 1 + text_width(ident) + text_width(tail_age)
     if show_spark:
         fixed += 1 + text_width(tail_spark)
     room = width - fixed
     title = item.get("title") or ""
     reason = row_reason(item, labels)
     title_style = BOLD if selected else (DONE if stop.get("kind") == "done" else NORMAL)
-    line: Line = [bar, (prefix, DIM), (glyph + " ", style), (badge + " ", style), (ident, DIM)]
+    line: Line = [(glyph + " ", style), (badge + " ", style), (ident, DIM)]
     if room <= 6 or not reason:
         shown = truncate(title, max(room, 1))
         line.append((shown, title_style))
@@ -295,6 +269,11 @@ def detail_lines(
     _section(out, "いま", width)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
     out.append([(f"{glyph} {stop.get('label')}", style), (f"  持っている: {holder}", DIM)])
+    session = item.get("session")
+    if session:
+        where = session.get("host") or "どこかの機械"
+        since = utc_age_text(session.get("started_at"))
+        out.append([(f"  {where}", LIVE), (f"・{since}から" if since else "", DIM)])
     if stop.get("reason"):
         out.extend(wrap_segments(parse_inline(stop["reason"]), width, ("  ", NORMAL)))
     roots = stop.get("root_causes") or []
@@ -336,7 +315,7 @@ def detail_lines(
         branches = progress.get("branches") or []
         sessions = progress.get("sessions") or []
         if prs or branches or sessions:
-            hint = "  g でPRの状態を見る" if prs else ""
+            hint = "  P でPRの状態を見る" if prs else ""
             _section(out, f"ブランチ・PR・作業した場所{hint}", width)
             for pr in prs[:6]:
                 state = pr_states.get(pr["url"], "")
@@ -371,7 +350,7 @@ def detail_lines(
 
     asks = item.get("asks") or []
     if asks:
-        _section(out, "回答待ちのask  A でaskボード", width)
+        _section(out, "回答待ちのask  a で答える", width)
         for ask in asks:
             out.extend(wrap_segments([(f"ask #{ask['id']}  {local_time(ask.get('first_seen_at'))}", DIM)], width, ("  ", NORMAL)))
             for line in render_markdown(ask.get("question") or "", width - 2)[:8]:

@@ -1,8 +1,8 @@
 """見回りの1段目を1回動かすCLI（定期ジョブ用）。
 
-手元で動いているCALMサーバーの作業ボードを読み、理由がまだ書かれていない「ただ触られて
+手元で動いているCALMサーバーの止まり方の一覧を読み、理由がまだ書かれていない「ただ触られて
 いない」作業を、OpenAI互換のチャットAPI（LAN内のllama-serverなど）で分類して理由を書き置く。
-何を見て何を書くかは src/work_board/patrol.py を参照。サーバーの起動はしない。
+何を見て何を書くかは src/cli/patrol.py を参照。サーバーの起動はしない。
 
 LLMの宛先は --llm-url か環境変数 CALM_PATROL_LLM_URL（例: http://192.0.2.10:8080）。
 無ければ分類を待っている件数を数えるだけで終わる。最初にLLMの機械へ数秒でつながるかを確かめ、
@@ -14,7 +14,7 @@ LLMの宛先は --llm-url か環境変数 CALM_PATROL_LLM_URL（例: http://192.
     uv run python scripts/patrol.py                      # 分類して書く
 
 終了コード: 0=回った（LLMに届かなかった回・読んだ後に動いた作業を飛ばした回も含む） /
-1=分類か書き込みに失敗した作業がある / 2=作業ボードを読めない（サーバーにつながらない・
+1=分類か書き込みに失敗した作業がある / 2=止まり方の一覧を読めない（サーバーにつながらない・
 サーバーがエラーを返した）か、引数の誤り
 """
 from __future__ import annotations
@@ -29,8 +29,10 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.work_board import patrol  # noqa: E402
-from src.work_board.client import DEFAULT_URL, BoardError, WorkClient  # noqa: E402
+from src.cli import patrol  # noqa: E402
+from src.cli.core.client import DEFAULT_URL  # noqa: E402
+from src.cli.core.client import CalmClient as WorkClient  # noqa: E402
+from src.cli.core.client import CalmError as BoardError  # noqa: E402
 
 _LLM_URL_ENV = "CALM_PATROL_LLM_URL"
 _LLM_MODEL_ENV = "CALM_PATROL_LLM_MODEL"
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None, api: patrol.BoardApi | None = None, llm:
             include_backlog=args.include_backlog, limit=args.limit, dry_run=args.dry_run,
         )
     except BoardError as e:
-        print(f"作業ボードを読めなかった: {e}", file=sys.stderr)
+        print(f"止まり方の一覧を読めなかった: {e}", file=sys.stderr)
         return 2
     print("\n".join(format_outcome(outcome, llm_url, args.dry_run)))
     return 1 if outcome.failed else 0
