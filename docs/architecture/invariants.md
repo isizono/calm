@@ -81,3 +81,6 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 | 17 | `src/services/session_ledger_service.py` の `close_stale_sessions` | 生存の申告が途絶えている台帳の行を閉じる | サーバーの起動時（1回） | 次の heartbeat で生き返る | `ended_reason='stale_on_startup'` |
 | 18 | `src/services/session_ledger_service.py` の `register` | 同じ harness・同じ CLI 会話の、閉じていない別の行を閉じる（世代交代） | 新しい launcher の登録 | 戻らない（意図どおり） | `ended_reason='superseded'` |
 | 19 | `src/services/session_registry_service.py` の `_gc`・`register_checkin` | セッションの対応表（`~/.cc-memory/session_aliases.json`）から、生存していない行・7日を超えた行を消す。別の activity へ `check_in` すると、手で付けた別名を捨てて自動の別名に戻す | `check_in`・`get_sessions`・`set_session_alias` | 戻らない | 無い（DB の外のファイル） |
+| 20 | `src/services/session_marks_service.py` の `apply_launcher_marks`（`src/middleware/session_marks_middleware.py` が応答の外で呼ぶ） | そのセッションの目印（`session_marks`）の repo・branch・file を、launcherが送った今の集合で置き換える（無くなったものは消す）。目印を出さないリポジトリなら全部消す。台帳（`sessions`）の行の空いている `harness`・`host` を埋める | launcherの `X-Calm-Marks` ヘッダーが前回と違うツール呼び出し | 次のヘッダーで置き換わる。埋めた `harness`・`host` は戻らない | 無い（`updated_at` が動くだけ） |
+| 21 | `src/services/session_marks_service.py` の `add_log_marks`（同上） | ログの本文とタグから抜いたエラー・外部リソースの目印を足す | `add_logs` で書けたログ | 戻らない（下の 22 で消える） | 無い |
+| 22 | `src/services/session_marks_service.py` の `cleanup_stale_marks` | 7日書かれていない error・resource の目印と、終わったセッションの repo・branch・file の目印を消す | 目印の書き込みのついで（1時間に1回まで） | 戻らない | 無い |

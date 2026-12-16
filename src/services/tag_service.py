@@ -10,7 +10,9 @@ from src.db import get_connection, row_to_dict
 from src.infra.session_identity import delivery_key, evict_for_new_key
 from src.services.decay_utils import is_decay_eligible
 
-VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer'}
+# res: は外部リソースの名前（例: res:prod-db）。ログに付けると、そのセッションの目印になる
+# （session_marks_service.add_log_marks）
+VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer', 'res'}
 
 # tags.notesのDBトリガー天井（migrations/0066_add_tags_notes_ratchet_trigger.sql）と
 # 同値。ここでの事前検証はUX目的（VALIDATION_ERRORでの案内）であり、実際の強制は

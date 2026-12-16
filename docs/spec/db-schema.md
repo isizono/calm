@@ -631,7 +631,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `(harness, cli_session_id)`の一意性は「`cli_session_id`がNULLでなく、かつ終了していない」行に限定した部分一意索引(`idx_sessions_cli_live`)で担保する。会話識別子が解決できない行、およびharnessが異なる行同士は複数存在してよい。一意性をharnessでも区切るのは、会話識別子の番号体系がharnessごとに異なり、異なるharness間で同じ`cli_session_id`値が偶然一致しても別の会話として扱う必要があるため
 - 世代交代(同じharness・同じ`cli_session_id`を持つ新しい`session_id`の登録)は、新しい行を立てる前に旧行を`ended_reason='superseded'`で閉じ、閉じる処理と新行の挿入を同一トランザクションで行うことで部分一意索引違反を避ける。この順序はDB制約ではなくサービス層(`session_ledger_service.register`)が保証する
 - 既にended済みの行はheartbeat再送等で復活させない(`ON CONFLICT DO UPDATE ... WHERE ended_at IS NULL`によりno-opにする)。復活を許すと、supersededで閉じた旧世代の行に遅延したheartbeatが届いた際、新世代の生存行と`cli_session_id`が重複して部分一意索引違反になるため
-- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。サブエージェントの呼び出しは親の行として扱う`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
+- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。登録の届かない別の機械の起動器も、ツール呼び出しに添える目印のヘッダー(`X-Calm-Marks`、§3.41)で`harness`・`host`を送り、空いていれば埋める。サブエージェントの呼び出しは親の行として扱う`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない
 - 生きている判定は「閉じておらず、`last_heartbeat_at`と`last_tool_call_at`の新しい方が1時間(`session_ledger_service.IDLE_TIMEOUT_SEC`)以内」。どちらも1時間無い行は、ツール呼び出しの書き込みのついでに5分に1回まで走る掃除(`close_idle_sessions`)が`ended_reason='ttl'`で閉じる(心拍を送らない接続の行はin-memoryのliveness reaperが見ないため)
@@ -758,6 +758,32 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 関連 migration: 0099_add_skill_cards, 0100_skill_cards_unique_source_path
 
 カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
+
+### 3.41 session_marks / session_mark_counters
+
+セッションが今触っているものの目印。同じものを触っている別のセッションに気づくための土台で、自己申告させず（ツールの引数は増やさない）launcherとログから自動で取る。`(session_id, kind, fingerprint)`で一意。
+
+| kind | 書き手 | fingerprint（照合キー） | label（表示名） | 書き方 |
+|---|---|---|---|---|
+| `repo` | launcher | 小文字の`owner/name` | `owner/name` | そのセッションの今の集合で置き換える |
+| `branch` | launcher | `owner/name:ブランチ` | ブランチ名 | 同上 |
+| `file` | launcher | `owner/name:相対パス` | 相対パス | 同上（変更が無くなったファイルは消す） |
+| `error` | サーバー（`add_logs`の本文） | 正規化した文のハッシュ（16桁） | 正規化した文を短く切ったもの | 追記 |
+| `resource` | サーバー（`add_logs`の本文とタグ） | `aws:<種類>:<名前>` / `gh:owner/repo#N` / `res:<タグの名前>` | `AWS <種類> <名前>` / `owner/repo#N` / タグの名前 | 追記 |
+
+補足:
+- launcherは起動元のエージェントCLI（Claude Code・Codex）の作業フォルダをpsutilで読み、gitから origin の owner/name・ブランチ・変更中のファイル（未コミットの変更と、`origin/HEAD`（無ければ`origin/main`）との merge-base 以降にコミットした分。最大50件）を集めて、ツール呼び出しの`X-Calm-Marks`ヘッダー（JSONをbase64urlにしたもの、8192字まで）で送る。送るのは中身が変わったとき・接続し直したとき・10分ごとだけ。形と判定は`src/infra/marks_protocol.py`
+- 秘密と個人情報は入れない。ローカルのパス・ファイルの中身・エラーの元の文は保存しない。`.env`・`secret`・`credential`・`.pem`・`.key`をパスのどこかに含むファイルとロックファイルは、launcherでもサーバーでも除く（サーバーは届いた値を信用せず検査し直す）。エラーは数字・16進・UUID・パス・URL・メール・引用符の中身・長いトークン・パスワード等の値を置き換えてから指紋にする（`src/services/mark_extraction.py`）。ARNはアカウント番号・リージョン・ID類を落として種類と名前だけにする
+- `CALM_SHARED_AWARENESS_EXCLUDE_REPOS`に挙げたリポジトリでは、repo・branch・fileの目印を出さない（launcherは送らず、サーバーは届いても消す）
+- `session_id`は台帳（`sessions`）の識別子。サブエージェントの分は親の行に付く。台帳の行より先に書かれることがあるので外部キーは張らない。`activity_id`は書いたときのそのセッションの`last_checkin_activity_id`
+- 書き込みは応答の外。ツール呼び出しの経路ではヘッダーを読んで前回と同じかをメモリで比べるだけで、解読・書き込み・ログからの抜き出しは台帳の別スレッド（`session_touch_middleware`の recorder）が後から行う（`src/middleware/session_marks_middleware.py`）
+- 同じヘッダーにある harness・host で、台帳の行の空いている列を埋める（別の機械のlauncherは登録が届かず、ツール呼び出しで作った行が空のままになるため。会話識別子のある行の harness は部分一意索引に使うので触らない）
+- 掃除（`session_marks_service.cleanup_stale_marks`、書き込みのついでに1時間に1回まで）: `error`・`resource`は7日書かれていないもの、`repo`・`branch`・`file`は終わった（または台帳に無い）セッションの7日書かれていないものを消す
+- `session_mark_counters`はランタイム（harness、分からなければ`unknown`）・日（UTC）ごとの数え上げで、黙って壊れていないかを見回りが読む（`session_marks_service.get_counters`）。`marks_written`は書いた目印の数、`cwd_unavailable`はlauncherが作業フォルダを読めなかった回数（ヘッダーで送られる）、`header_rejected`は壊れた・大きすぎるヘッダー、`write_failed`は書き込みの失敗
+
+関連 migration: 0105_add_session_marks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `session_marks`・`session_mark_counters` 節参照。
 
 ## 4. 関係メカニズム
 

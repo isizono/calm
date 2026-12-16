@@ -151,6 +151,38 @@ class TestRecorderThrottle:
         assert sweeps == [1000.0, 1300.0]
 
 
+class TestSubmittedJobs:
+    def test_jobs_run_after_the_touch_in_submit_order(self, temp_db, recorder):
+        """積んだ仕事は flush で台帳の書き込みの後に、積んだ順に走る（行がある状態で動ける）。"""
+        seen = []
+        recorder.note("s1", "bridge")
+        recorder.submit(lambda: seen.append(("first", _rows())))
+        recorder.submit(lambda: seen.append(("second", None)))
+        assert seen == []
+        recorder.flush()
+        assert seen == [("first", [("s1", "bridge", 1)]), ("second", None)]
+
+    def test_failing_job_does_not_stop_the_rest(self, temp_db, recorder):
+        seen = []
+
+        def boom():
+            raise RuntimeError("write failed")
+
+        recorder.submit(boom)
+        recorder.submit(lambda: seen.append("after"))
+        recorder.flush()
+        assert seen == ["after"]
+
+    def test_submit_refuses_beyond_the_pending_limit(self, temp_db, recorder, monkeypatch):
+        monkeypatch.setattr(session_touch_middleware, "_MAX_PENDING_JOBS", 2)
+        seen = []
+        assert recorder.submit(lambda: seen.append(1)) is True
+        assert recorder.submit(lambda: seen.append(2)) is True
+        assert recorder.submit(lambda: seen.append(3)) is False
+        recorder.flush()
+        assert seen == [1, 2]
+
+
 class TestBackgroundWriter:
     def test_background_thread_writes_without_flush(self, temp_db):
         recorder = ToolCallTouchRecorder()

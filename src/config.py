@@ -54,6 +54,17 @@ def telemetry_enabled() -> bool:
     return env_get("CALM_TELEMETRY", "false").lower() in ("true", "1")
 
 
+# --- 目印（セッションが今触っているリポジトリ・ブランチ・ファイル） ---
+def shared_awareness_excluded_repos() -> frozenset[str]:
+    """目印を出さないリポジトリ（小文字のowner/name）。既定は空で、全部出す。
+
+    呼ぶたびに環境変数を読む（launcherとサーバーの両方が読み、テストで差し替えられるように）。
+    """
+    from src.infra.marks_protocol import EXCLUDE_REPOS_ENV, parse_excluded_repos
+
+    return parse_excluded_repos(env_get(EXCLUDE_REPOS_ENV))
+
+
 # --- Search health（search_telemetryの直近記録からの縮退・クエリ拡張停止検知） ---
 # 集計対象ウィンドウ（日数）と、その中で見る最大件数（timestamp降順）
 SEARCH_HEALTH_WINDOW_DAYS: int = int(env_get("CALM_SEARCH_HEALTH_WINDOW_DAYS", "7"))

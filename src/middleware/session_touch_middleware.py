@@ -8,18 +8,23 @@ TOUCH_INTERVAL_SEC に1回まで、別スレッドでまとめて行う（応答
 IDLE_SWEEP_INTERVAL_SEC に1回まで走らせる。
 
 識別子が取れない呼び出し（ヘッダも Mcp-Session-Id も無い、HTTPの外）は何もしない。
+
+同じ別スレッドで、他の書き口（目印の書き込み: session_marks_middleware）の仕事も
+submit() で受けて、台帳の書き込みの後に順に走らせる。
 """
 from __future__ import annotations
 
 import logging
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import mcp.types as mt
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from src.infra import session_identity
+from src.infra import inflight, session_identity
 from src.services import session_ledger_service
 
 logger = logging.getLogger(__name__)
@@ -28,6 +33,15 @@ TOUCH_INTERVAL_SEC = 60.0
 IDLE_SWEEP_INTERVAL_SEC = 300.0
 # 間引き用の辞書がこれを超えたら、間引きの窓を過ぎた（次の呼び出しで書く）エントリを捨てる
 _THROTTLE_PRUNE_AT = 1024
+# submit() で待たせておける仕事の上限。書き込みが詰まったときに溜め込み続けないため、
+# 超えた分は捨てる（載せるのは落としてもよい補助の記録だけ。目印のヘッダーは、捨てたら
+# 覚えた値を忘れて次の送り直しで書き直す）
+_MAX_PENDING_JOBS = 1000
+# 別スレッドは、処理中のリクエストが無くなるまで最大この秒数待ってから書く。処理中の
+# ツールの書き込み（読んでから書くトランザクション）の間に別の接続がコミットすると、
+# そちらが「database is locked」で失敗するため、書き込みの時期をずらす
+QUIET_WAIT_MAX_SEC = 1.0
+_QUIET_POLL_SEC = 0.02
 
 
 class ToolCallTouchRecorder:
@@ -54,6 +68,10 @@ class ToolCallTouchRecorder:
         self._last_noted: dict[str, float] = {}
         self._pending: dict[str, str] = {}
         self._last_sweep: float | None = None
+        self._jobs: deque[Callable[[], None]] = deque()
+        # flush() を同時に1つだけ走らせる（テストや終了時の明示のflushが、別スレッドの
+        # 書き込みの途中で戻らないように）
+        self._flush_lock = threading.Lock()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -72,28 +90,58 @@ class ToolCallTouchRecorder:
                 }
             self._last_noted[session_id] = now
             self._pending[session_id] = id_kind
-            if self._background and self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, name="calm-session-touch", daemon=True
-                )
-                self._thread.start()
+            self._ensure_thread_locked()
         if self._background:
             self._wake.set()
 
-    def flush(self) -> None:
-        """待っている書き込みを今のスレッドで済ませる（掃除の番なら掃除も）。"""
+    def submit(self, job: Callable[[], None]) -> bool:
+        """応答の外で走らせる仕事を積む。台帳の書き込みの後に、積んだ順に走る。
+
+        待ちが _MAX_PENDING_JOBS に達していれば積まずに False を返す。
+        """
         with self._lock:
-            batch = self._pending
-            self._pending = {}
-        if batch:
+            if len(self._jobs) >= _MAX_PENDING_JOBS:
+                return False
+            self._jobs.append(job)
+            self._ensure_thread_locked()
+        if self._background:
+            self._wake.set()
+        return True
+
+    def _ensure_thread_locked(self) -> None:
+        if self._background and self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="calm-session-touch", daemon=True
+            )
+            self._thread.start()
+
+    def flush(self) -> None:
+        """待っている書き込みを今のスレッドで済ませる（掃除の番なら掃除も、積まれた仕事も）。"""
+        with self._flush_lock:
+            with self._lock:
+                batch = self._pending
+                self._pending = {}
+            if batch:
+                try:
+                    session_ledger_service.touch_tool_calls(list(batch.items()))
+                except Exception:
+                    logger.warning("session ledger touch failed", exc_info=True)
+                    with self._lock:
+                        for sid in batch:
+                            self._last_noted.pop(sid, None)
+            self._maybe_sweep()
+            self._run_jobs()
+
+    def _run_jobs(self) -> None:
+        while True:
+            with self._lock:
+                if not self._jobs:
+                    return
+                job = self._jobs.popleft()
             try:
-                session_ledger_service.touch_tool_calls(list(batch.items()))
+                job()
             except Exception:
-                logger.warning("session ledger touch failed", exc_info=True)
-                with self._lock:
-                    for sid in batch:
-                        self._last_noted.pop(sid, None)
-        self._maybe_sweep()
+                logger.warning("background job failed", exc_info=True)
 
     def _maybe_sweep(self) -> None:
         now = self._clock()
@@ -107,10 +155,16 @@ class ToolCallTouchRecorder:
         except Exception:
             logger.warning("session ledger idle sweep failed", exc_info=True)
 
+    def _wait_for_quiet(self) -> None:
+        deadline = time.monotonic() + QUIET_WAIT_MAX_SEC
+        while inflight.inflight_count() > 0 and time.monotonic() < deadline:
+            time.sleep(_QUIET_POLL_SEC)
+
     def _run(self) -> None:
         while True:
             self._wake.wait()
             self._wake.clear()
+            self._wait_for_quiet()
             self.flush()
 
 

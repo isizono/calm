@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0104）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0105）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1558,6 +1558,66 @@ CREATE TABLE search_telemetry (
     result_count INTEGER NOT NULL,
     timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 , results_json TEXT, diagnostics_json TEXT, caller_session_id TEXT)
+```
+
+</details>
+
+### session_mark_counters
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| day | TEXT | NO | — | PK |
+| harness | TEXT | NO | — | PK |
+| name | TEXT | NO | — | PK |
+| count | INTEGER | NO | `0` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_mark_counters (
+  day TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  name TEXT NOT NULL CHECK (name IN ('marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed')),
+  count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+  PRIMARY KEY (day, harness, name)
+)
+```
+
+</details>
+
+### session_marks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | — | — |
+| kind | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| label | TEXT | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_session_marks_updated` ON `session_marks`(kind, updated_at)
+- `idx_session_marks_match` ON `session_marks`(kind, fingerprint)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_marks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  activity_id INTEGER,
+  kind TEXT NOT NULL CHECK (kind IN ('repo', 'branch', 'file', 'error', 'resource')),
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) BETWEEN 1 AND 600),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 300),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (session_id, kind, fingerprint)
+)
 ```
 
 </details>

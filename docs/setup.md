@@ -53,6 +53,7 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_SNAPSHOT_MAX_COUNT` | `5` | スナップショット最大保持数 |
 | `CALM_SNAPSHOT_ANOMALY_THRESHOLD` | `100` | 行数減少の異常検知閾値（件） |
 | `CALM_TELEMETRY` | `false` | 検索語・取得した記録・添付の提示・宛先候補・判例の引き当ての記録を、手元のDBに残すか（`true`か`1`で残す）。外部へは送らない。無効だと下の検索縮退・クエリ拡張停止の検知は、記録が足りず常に健全扱いになる（全文索引の不整合の検知は効く）。MCPサーバーが読むため、サーバーを別に起動しているならその環境にも置く |
+| `CALM_SHARED_AWARENESS_EXCLUDE_REPOS` | 未設定（全部記録する） | セッションが今触っているもの（リポジトリ・ブランチ・変更中のファイル）を記録しないリポジトリ。`owner/name`をカンマ区切りで並べる（例: `myorg/private-repo`）。ログから拾うエラーと外部リソースの記録は止めない（launcherとMCPサーバーの両方が読むため、サーバーを別に起動しているならその環境にも置く） |
 | `CALM_SEARCH_HEALTH_WINDOW_DAYS` | `7` | 検索縮退・クエリ拡張停止検知の集計対象ウィンドウ（日） |
 | `CALM_SEARCH_HEALTH_MAX_SAMPLE` | `100` | 同集計で見る最大件数（timestamp降順） |
 | `CALM_SEARCH_HEALTH_MIN_SAMPLE` | `20` | 同集計の判定に必要な最小サンプル数（未満なら常に健全扱い） |
