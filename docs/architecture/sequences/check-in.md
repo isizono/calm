@@ -155,6 +155,7 @@ sequenceDiagram
 | env.coverage | object | `decisions / materials / logs` を `"取得済/全体"` 形式で返す |
 | env.session | object | セッション別名レジストリの登録結果 |
 | env.flow_guide | str | セッション内で最初のcheck_inのときのみ |
+| env.nearby_sessions | array | セッション台帳で生きている他のセッション（最大5件、同じ作業→近いトピック→最後に動いた順）。サブエージェントには付かない |
 
 応答全体が10,000字を超えるときはtruncatedキーが付く（切り詰めの詳細はresponse_budgetモジュール、mcp-tools.md 2.18参照）。旧フラット形にあった`topic`（related_topicsが1件のときの重複キー）と`summary`（2行サマリー）は削除された。
 

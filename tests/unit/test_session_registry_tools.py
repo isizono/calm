@@ -68,35 +68,60 @@ class TestToolRegistration:
 
 
 class TestGetSessions:
-    def test_returns_descending_order_with_self_flag(self, registry_path, monkeypatch):
+    """get_sessionsはセッション台帳の生きている行を返し、別名は別名ファイルから引く。"""
+
+    @staticmethod
+    def _activity(title: str) -> int:
+        from src.services.activity_service import add_activity
+
+        return add_activity(title=title, description="d", tags=["domain:test"], check_in=False)["activity_id"]
+
+    def test_returns_descending_order_with_self_flag(self, temp_db, disable_embedding, registry_path, monkeypatch):
+        from src.db import get_connection
+        from src.services import session_ledger_service
+
+        world = {
+            "bridge-a": {"cli_pid": 100, "cli_session_id": "cli-1", "name": "workspace-a1"},
+            "bridge-b": {"cli_pid": 200, "cli_session_id": "cli-2", "name": "workspace-b1"},
+        }
         _sequential_timestamps(monkeypatch)
-        _stub_world(
-            monkeypatch,
-            {
-                "bridge-a": {"cli_pid": 100, "cli_session_id": "cli-1", "name": "workspace-a1"},
-                "bridge-b": {"cli_pid": 200, "cli_session_id": "cli-2", "name": "workspace-b1"},
-            },
+        _stub_world(monkeypatch, world)
+        monkeypatch.setattr(
+            session_ledger_service, "resolve_cli_session",
+            lambda sid: dict(world[sid], cwd="/repo") if sid in world else None,
         )
-        srs.register_checkin(
-            bridge_session_id="bridge-a", activity_id=1, activity_title="First", activity_status="in_progress"
-        )
-        srs.register_checkin(
-            bridge_session_id="bridge-b", activity_id=2, activity_title="Second", activity_status="in_progress"
-        )
+        first, second = self._activity("First"), self._activity("Second")
+        for bridge, aid, title in (("bridge-a", first, "First"), ("bridge-b", second, "Second")):
+            session_ledger_service.register(
+                bridge, id_kind="bridge", harness="claude_code", host="mac", mode="interactive",
+            )
+            session_ledger_service.record_checkin(bridge, aid)
+            srs.register_checkin(
+                bridge_session_id=bridge, activity_id=aid, activity_title=title, activity_status="pending"
+            )
+        conn = get_connection()
+        conn.execute("UPDATE sessions SET last_checkin_at = datetime('now', '-60 seconds') WHERE session_id = 'bridge-a'")
+        conn.commit()
+        conn.close()
+        session_ledger_service.touch_tool_calls([("mcp-remote", "ephemeral")])
         _set_caller(monkeypatch, "bridge-b")
 
         result = main_module.get_sessions()
 
-        assert result["count"] == 2
-        assert [s["activity_title"] for s in result["sessions"]] == ["Second", "First"]
-        assert result["sessions"][0]["is_self"] is True
-        assert result["sessions"][1]["is_self"] is False
+        assert result["count"] == 3
+        assert [(s["activity_title"], s["alias"], s["name"], s["is_self"]) for s in result["sessions"]] == [
+            ("Second", "Second", "workspace-b1", True),
+            ("First", "First", "workspace-a1", False),
+            (None, None, None, False),
+        ]
+        assert [(s["harness"], s["id_kind"]) for s in result["sessions"]] == [
+            ("claude_code", "bridge"), ("claude_code", "bridge"), (None, "ephemeral"),
+        ]
 
-    def test_empty_registry_returns_empty_list_with_zero_count(self, registry_path, monkeypatch):
+    def test_empty_registry_returns_empty_list_with_zero_count(self, temp_db, registry_path, monkeypatch):
         _set_caller(monkeypatch, None)
         result = main_module.get_sessions()
         assert result == {"sessions": [], "count": 0}
-
 
 class TestSetSessionAliasNotRegistered:
     def test_returns_not_registered_when_never_checked_in(self, registry_path, monkeypatch):

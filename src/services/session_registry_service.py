@@ -303,6 +303,16 @@ def register_checkin(
     return {"name": cli["name"], "alias": alias, "collided": collided}
 
 
+def live_alias_entries() -> dict[str, dict]:
+    """生存している行の写し（cli_session_id → 行）。list_sessionsと同じくGCしてから返す。"""
+    with _locked():
+        data = _load()
+        sessions = data["sessions"]
+        if _gc(sessions):
+            _save(data)
+        return copy.deepcopy(sessions)
+
+
 def list_sessions(*, self_bridge_session_id: str | None = None) -> list[dict]:
     """稼働中セッションの一覧を updated_at 降順で返す。
 
@@ -414,6 +424,7 @@ __all__ = [
     "restore_checkin_entry",
     "snapshot_checkin_entry",
     "list_sessions",
+    "live_alias_entries",
     "set_alias",
     "is_session_alive",
 ]

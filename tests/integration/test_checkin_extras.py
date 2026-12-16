@@ -415,3 +415,57 @@ def test_unresolvable_cli_session_falls_back_to_the_bridge_once(activity_id, mon
 
     assert _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
     assert not _first_dashboard(_call("check_in", {"activity_id": activity_id})["env"])
+
+
+def _over_http(monkeypatch, headers: dict[str, str]) -> None:
+    """ツール呼び出しがHTTPで届いた状態（ヘッダは外部境界なので差し替える）。"""
+    from src.infra import session_identity
+
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
+
+    def fake_get_http_headers(include_all=False, include=None):
+        hidden = set() if include_all else {"mcp-session-id"} - {h.lower() for h in include or ()}
+        return {k: v for k, v in headers.items() if k not in hidden}
+
+    monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", fake_get_http_headers)
+
+
+def test_remote_session_checking_in_first_shows_up_as_nearby_for_launcher_session(activity_id, monkeypatch):
+    """Mcp-Session-Idだけのリモート接続が最初にcheck_inしても台帳に載り、同じ作業へ
+    check_inしたlauncherのセッションの「近くにいるセッション」に出る。自分自身は出ない。"""
+    from src.infra import session_identity
+    from src.middleware import session_touch_middleware
+
+    recorder = session_touch_middleware.ToolCallTouchRecorder(background=False)
+    monkeypatch.setattr(session_touch_middleware, "_recorder", recorder)
+
+    _over_http(monkeypatch, {"mcp-session-id": "remote-conn-1"})
+    remote_env = _call("check_in", {"activity_id": activity_id})["env"]
+    assert "nearby_sessions" not in remote_env
+
+    _over_http(monkeypatch, {session_identity.BRIDGE_SESSION_HEADER: "bridge-local"})
+    _as_caller(monkeypatch, "bridge-local")
+    local_env = _call("check_in", {"activity_id": activity_id})["env"]
+    recorder.flush()
+
+    assert local_env["nearby_sessions"] == [
+        {
+            "harness": None, "host": None, "activity_title": "[作業] 付け方の確認", "idle_min": 0,
+            "relation": "same_activity", "activity_id_raw": activity_id,
+        }
+    ]
+    import contextlib
+
+    with contextlib.closing(get_connection()) as conn:
+        rows = {
+            r["session_id"]: (r["id_kind"], r["last_checkin_activity_id"], r["last_tool_call_at"] is not None)
+            for r in conn.execute("SELECT * FROM sessions")
+        }
+    assert rows == {
+        "remote-conn-1": ("ephemeral", activity_id, True),
+        "bridge-local": ("bridge", activity_id, True),
+    }
+
+    _over_http(monkeypatch, {"mcp-session-id": "remote-conn-1"})
+    again = _call("check_in", {"activity_id": activity_id})["env"]
+    assert [e["relation"] for e in again["nearby_sessions"]] == ["same_activity"]
