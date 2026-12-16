@@ -58,7 +58,6 @@ _ACTOR_LABELS = {"human": "You", "external": "External", "claude": "Claude"}
 _STATE_MARKS = {"open": "□", "satisfied": "■", "waived": "－"}
 _SPARK = "▁▂▃▄▅▆▇█"
 SPARK_DAYS = 7
-_BADGE_WIDTH = 12
 
 
 def age_text(hours: int | None) -> str:
@@ -94,11 +93,6 @@ def stop_style(item: dict) -> str:
     return HOLDER_STYLES.get(stop.get("holder", "none"), QUIET)
 
 
-def _pad(text: str, width: int) -> str:
-    text = truncate(text, width)
-    return text + " " * max(width - text_width(text), 0)
-
-
 def children_text(summary: dict | None, labels: dict[str, str]) -> str:
     """子の内訳「子4（開3）: 人の作業待ち1・止まってる1」。完了は数だけ。"""
     if not summary:
@@ -112,50 +106,24 @@ def children_text(summary: dict | None, labels: dict[str, str]) -> str:
     return head + (": " + " · ".join(parts) if parts else "")
 
 
-def row_reason(item: dict, labels: dict[str, str]) -> str:
-    """一覧の行の右側に出す一言。止まっていればその理由、動いていれば最後のログ。"""
-    stop = item.get("stop") or {}
-    if stop.get("kind") == "children":
-        return children_text(item.get("children_summary"), labels) or stop.get("reason") or ""
-    if stop.get("reason"):
-        return stop["reason"]
-    last = item.get("last_log")
-    if last and last.get("title"):
-        return "last: " + last["title"]
-    return ""
-
-
 def row_line(item: dict, width: int, *, labels: dict[str, str], selected: bool = False) -> Line:
-    """一覧の1行: ◐ 止まり方 #id 題名 …… 理由  ▁▃· 経過。選んだ印は描画側（行の並び）が付ける。"""
+    """一覧の1行: ◐ #id 題名 ……  ▁▃· 経過。止まり方は記号と色だけで示す。選んだ印は描画側（行の並び）が付ける。"""
     stop = item.get("stop") or {}
     style = stop_style(item)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
-    badge = _pad(labels.get(stop.get("kind", ""), stop.get("label") or stop.get("kind") or "?"), _BADGE_WIDTH)
     ident = f"#{item['id']} "
     tail_spark = spark(item.get("log_days"))
     tail_age = f" {age_text(item.get('hours_since_touch')):>4}"
     show_spark = width >= 72
-    fixed = 2 + _BADGE_WIDTH + 1 + text_width(ident) + text_width(tail_age)
+    fixed = 2 + text_width(ident) + text_width(tail_age)
     if show_spark:
         fixed += 1 + text_width(tail_spark)
     room = width - fixed
     title = item.get("title") or ""
-    reason = row_reason(item, labels)
     title_style = BOLD if selected else (DONE if stop.get("kind") == "done" else NORMAL)
-    line: Line = [(glyph + " ", style), (badge + " ", style), (ident, DIM)]
-    if room <= 6 or not reason:
-        shown = truncate(title, max(room, 1))
-        line.append((shown, title_style))
-        rest = room - text_width(shown)
-    else:
-        title_room = max(min(text_width(title), room * 3 // 5), min(room, 10))
-        shown = truncate(title, title_room)
-        line.append((shown, title_style))
-        rest = room - text_width(shown)
-        if rest > 6:
-            seg = "  " + truncate(reason, rest - 2)
-            line.append((seg, DIM))
-            rest -= text_width(seg)
+    shown = truncate(title, max(room, 1))
+    line: Line = [(glyph + " ", style), (ident, DIM), (shown, title_style)]
+    rest = room - text_width(shown)
     line.append((" " * max(rest, 0), NORMAL))
     if show_spark:
         line.append((" " + tail_spark, LIVE if any(item.get("log_days") or []) else DIM))

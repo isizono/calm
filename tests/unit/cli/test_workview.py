@@ -34,23 +34,23 @@ def test_age_and_spark_are_short():
     assert render.spark(None) == "·······"
 
 
-def test_row_fits_the_width_and_shows_glyph_label_reason_and_age():
+def test_row_fits_the_width_and_shows_glyph_title_and_age():
     line = render.row_line(_item(), 100, labels=LABELS, selected=True)
     text = render.plain(line)
     assert render.text_width(text) == 100
-    assert text.startswith("◐ 人の回答待ち")
-    assert "#7 TUIを書く  配色は？" in text
+    assert text.startswith("◐ #7 TUIを書く")
     assert text.rstrip().endswith("▃█   5h")
 
 
-def test_row_without_reason_shows_the_last_log_and_children_show_their_breakdown():
-    working = _item(stop={"kind": "working", "holder": "claude", "label": "進行中", "reason": ""},
-                    last_log={"title": "描画を書いた"})
-    assert "last: 描画を書いた" in render.plain(render.row_line(working, 100, labels=LABELS))
-    parent = _item(stop={"kind": "children", "holder": "human", "label": "子待ち", "reason": "#8 x"},
-                   children_summary={"total": 3, "open": 2, "by_kind": {"ask": 1, "stalled": 1, "done": 1}})
-    text = render.plain(render.row_line(parent, 120, labels=LABELS))
-    assert "3 children (2 open): 人の回答待ち1 · 止まってる1" in text
+def test_row_shows_only_the_title_and_gives_it_the_whole_room():
+    """行に出すのは記号と題だけ。止まり方の名前・止まった理由・最後のログ・子の内訳は行に出さない。"""
+    item = _item(title="長い題" * 20, last_log={"title": "描画を書いた"},
+                 children_summary={"total": 3, "open": 2, "by_kind": {"ask": 1}})
+    text = render.plain(render.row_line(item, 100, labels=LABELS))
+    assert render.text_width(text) == 100
+    assert "配色は？" not in text and "描画を書いた" not in text and "children" not in text
+    assert "人の回答待ち" not in text
+    assert text.count("長い題") == 13
 
 
 def test_completed_child_counts_as_done_in_progress():

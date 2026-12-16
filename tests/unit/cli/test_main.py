@@ -57,7 +57,7 @@ def test_url_comes_from_the_new_variable_then_the_old_ones(monkeypatch):
     [
         ("dashboard", "Asks: 3", "Your tasks: 1"),
         ("asks", "Open asks: 3", "#101  E2Eの約束を確かめるテスト、どちらの基準で進める？\n"),
-        ("graph", "Orchestrations: 3", "✓◐●●↳✷↳↳↳─◎"),
+        ("graph", "Orchestrations: 3", "✓◐●●◷✷◷◷◷─◎"),
         ("list", "Stuck:", "自動レビューの鍵"),
     ],
 )

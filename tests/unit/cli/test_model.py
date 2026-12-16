@@ -43,8 +43,8 @@ def test_running_puts_live_work_first_newest_start_first_and_counts_match():
 def test_chain_orders_children_by_dependency_depth_and_marks_here():
     snap = _snap()
     chain = "".join(c.text for c in snap.chain(1, here=3))
-    assert chain == "✓◐◀ here●●↳✷↳↳↳─◎"
-    assert "".join(c.text for c in snap.chain(7)) == "◐↳○─◎"
+    assert chain == "✓◐◀ here●●◷✷◷◷◷─◎"
+    assert "".join(c.text for c in snap.chain(7)) == "◐◷○─◎"
 
 
 def test_orchs_put_the_one_with_your_turn_first_and_skip_nested_ones():
