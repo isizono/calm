@@ -615,6 +615,7 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             stop[i]["reason"] = "依存か親子が輪になっていて根っこが無い"
 
     running = _load_running_sessions(conn, [i for i in ids if stop[i]["kind"] == "live"])
+    behind = _load_sessions(conn, [i for i in ids if acts[i]["status"] != "completed"])
     downstream = {i: _downstream(i, blocks) for i in ids}
 
     counts: dict[str, int] = {}
@@ -654,6 +655,7 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             "is_orch": _is_orch(a, tag_list),
             "unblocks": len([d for d in downstream[i] if _is_open(d)]),
             "session": running.get(i),
+            "sessions": behind.get(i, []),
         }
         items.append(item)
         # 親・子・依存先として載っただけの寝かせた作業は、隠すときは数えない
@@ -710,6 +712,63 @@ def _load_running_sessions(conn: sqlite3.Connection, ids: list[int]) -> dict[int
                 "started_at": r["last_checkin_at"],
                 "last_heartbeat_at": r["last_heartbeat_at"],
             },
+        )
+    return result
+
+
+# 作業の後ろにいるセッションとして返す数と、終わったセッションを載せる長さ
+_SESSIONS_PER_ACTIVITY = 3
+_ENDED_SESSION_HOURS = 24
+
+
+def _short_session_id(session_id: str | None) -> str:
+    return (session_id or "")[:8]
+
+
+def _session_aliases() -> dict[str, str]:
+    """会話識別子 → 人が読める別名（session_registry_serviceの対応表）。読めなければ空。"""
+    from src.services import session_registry_service
+
+    try:
+        return session_registry_service.aliases_by_cli_session()
+    except Exception:  # noqa: BLE001 別名は飾り。読めなくてもボードは返す
+        return {}
+
+
+def _load_sessions(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict]]:
+    """作業ごとに、その作業へ最後にcheck-inしたセッション（生きているものを先に、
+    終わったものは_ENDED_SESSION_HOURS時間以内のものだけ）。TUIが「この作業の後ろにいる
+    セッション」を見せ、そこへメッセージを送る先を選ぶため。"""
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    aliases = _session_aliases()
+    result: dict[int, list[dict]] = {}
+    for r in conn.execute(
+        f"""
+        SELECT last_checkin_activity_id AS activity_id, session_id, cli_session_id, harness, host,
+               last_checkin_at, last_heartbeat_at, ended_at
+        FROM sessions
+        WHERE last_checkin_activity_id IN ({id_list})
+          AND (ended_at IS NULL OR ended_at >= datetime('now', '-{_ENDED_SESSION_HOURS} hours'))
+        ORDER BY (ended_at IS NULL) DESC, last_checkin_at DESC
+        """
+    ):
+        found = result.setdefault(r["activity_id"], [])
+        if len(found) >= _SESSIONS_PER_ACTIVITY:
+            continue
+        key = r["cli_session_id"] or r["session_id"]
+        found.append(
+            {
+                "session_id": r["session_id"],
+                "short_id": _short_session_id(key),
+                "alias": aliases.get(r["cli_session_id"] or ""),
+                "harness": r["harness"],
+                "host": r["host"],
+                "alive": r["ended_at"] is None,
+                "last_checkin_at": r["last_checkin_at"],
+                "last_heartbeat_at": r["last_heartbeat_at"],
+            }
         )
     return result
 

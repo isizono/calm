@@ -56,6 +56,7 @@ from src.services import (
     retract_service,
     search_service,
     session_ledger_service,
+    session_message_service,
     session_registry_service,
     signal_service,
     skill_card_service,
@@ -3165,6 +3166,47 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
         kwargs["closed_reason"] = (reason or "").strip() or "TUIから完了にした"
     result = activity_service.update_activity(activity_id, **kwargs)
     return _board_result_response(result, "http_set_activity_status")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/title", methods=["POST"])
+async def http_rename_activity(request: Request) -> JSONResponse:
+    """TUIから人が作業の題を付け直す（update_activityのtitleと同じ検証: 空でなく、長さの上限内）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    title = await _read_string_field(request, "title")
+    if isinstance(title, JSONResponse):
+        return title
+    result = activity_service.rename_activity(activity_id, title)
+    return _board_result_response(result, "http_rename_activity")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/message", methods=["POST"])
+async def http_send_session_message(request: Request) -> JSONResponse:
+    """TUIから人が作業のセッションへ一言送る。メッセージは作業を止めるメタaskとして積み、
+    すぐに人の回答にする。その作業で待っているセッションのStop hookが回答として拾って起きる
+    （session_message_service）。session_idは宛てたセッション（その作業にcheck-inしたもの）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    text = body.get("text")
+    session_id = body.get("session_id")
+    alias = body.get("alias")
+    if not isinstance(text, str):
+        return _validation_response("text must be a string")
+    if any(v is not None and not isinstance(v, str) for v in (session_id, alias)):
+        return _validation_response("session_id and alias must be strings or null")
+    result = session_message_service.send_message(activity_id, text, session_id=session_id, alias=alias)
+    return _board_result_response(result, "http_send_session_message")
 
 
 @mcp.custom_route("/api/activities/{activity_id}/stop-reason", methods=["POST"])

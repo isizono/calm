@@ -1256,3 +1256,25 @@ def update_activity(
         }
     finally:
         conn.close()
+
+
+def rename_activity(activity_id: int, title: str) -> dict:
+    """人が端末から題だけを付け直す。検証はupdate_activityと同じ（長さ・空文字）。
+
+    寝かせた作業は、題を変えただけで未着手に戻らないよう、statusを寝かせのまま渡す
+    （update_activityはstatus指定なしの更新で寝かせを起こすため）。"""
+    if not isinstance(title, str):
+        return {"error": {"code": "VALIDATION_ERROR", "message": "title must be a string"}}
+    title = title.strip()
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
+    keep = "snoozed" if row["status"] == "snoozed" else None
+    result = update_activity(activity_id, title=title, status=keep)
+    if "error" in result:
+        return result
+    return {"activity_id": activity_id, "title": title, "status": result.get("status")}

@@ -342,6 +342,17 @@ def list_sessions(*, self_bridge_session_id: str | None = None) -> list[dict]:
     return items
 
 
+def aliases_by_cli_session() -> dict[str, str]:
+    """会話識別子 → 別名の対応だけを読む（GCも書き戻しもしない、表示用）。"""
+    with _locked():
+        sessions = _load()["sessions"]
+    return {
+        key: str(entry["alias"])
+        for key, entry in sessions.items()
+        if isinstance(entry, dict) and entry.get("alias")
+    }
+
+
 def _normalize_manual_alias(alias: str) -> str | None:
     """set_alias 用の手動 alias 検証。改行・制御文字を含む、または前後空白を
     除いて1〜24文字の範囲外なら None（呼び出し側は VALIDATION_ERROR にする）。
