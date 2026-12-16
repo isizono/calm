@@ -8,6 +8,9 @@
 - add_logs: 書き込みが成功したログの本文とタグを、同じ別スレッドに積み、そこで
   エラーと外部リソースの目印を抜いて書く（add_logs の応答を待たせない）
 
+どちらも目印を書いた後、同じ別スレッドで他のセッションの目印と突き合わせ、強い一致を
+知らせとして積む（session_notes_service.match_and_queue）。
+
 目印はlauncherの識別子（サブエージェントも親と同じ）か、リモート接続の Mcp-Session-Id の
 行に付ける。どちらも無い呼び出しは何もしない。
 """
@@ -23,7 +26,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from src.infra import marks_protocol, session_identity
 from src.middleware import session_touch_middleware
 from src.middleware.session_touch_middleware import ToolCallTouchRecorder
-from src.services import session_marks_service
+from src.services import session_marks_service, session_notes_service
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,8 @@ class MarksHeaderTracker:
         except Exception:
             self.forget(session_id, value)
             raise
+        # 目印が変わったので、他のセッションと突き合わせる（同じ別スレッドの中）
+        session_notes_service.match_and_queue(session_id)
 
 
 def _created_logs(items: object, result: Any) -> tuple[list[str], list[str]]:
@@ -156,6 +161,7 @@ class SessionMarksMiddleware(Middleware):
         if not texts and not tags:
             return
         session_id = identity[0]
-        self._get_recorder().submit(
-            lambda: session_marks_service.add_log_marks(session_id, texts, tags)
-        )
+        def job() -> None:
+            session_notes_service.after_log_marks(session_id, texts, tags)
+
+        self._get_recorder().submit(job)
