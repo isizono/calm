@@ -209,7 +209,7 @@ async def test_message_is_reviewed_with_session_machine_and_harness_before_send(
         review = str(dialog.query_one("#review-body").render())
         assert "search-tune" in review and "Linux" in review and "Codex" in review
         assert "recencyの重みを半分にして試して" in review
-        assert "Codex sessions may not wake" in str(dialog.query_one("#note").render())
+        assert str(dialog.query_one("#note").render()) == "Codex reads it at its next check-in."
         assert client.sent == []  # 確かめる画面ではまだ送らない
         await pilot.click("#back")
         await pilot.pause()
@@ -433,6 +433,79 @@ async def test_clicking_a_node_opens_actions_and_an_ask_node_can_be_answered(tmp
 
 
 @pytest.mark.asyncio
+async def test_the_whole_graph_fits_the_canvas_at_120_columns(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        view = app.graph_tab.view
+        picture = view.picture
+        assert picture.fits and picture.width <= view.scrollable_content_region.width
+        assert not view.show_horizontal_scrollbar  # 横のスクロールバー（空の灰色の帯）は出ない
+        # いちばん右の作業も、題を…で切らずに見える
+        last = picture.nodes[13]
+        assert last.x + last.footprint <= view.scrollable_content_region.width
+        assert "".join(last.lines) == "リリース判定"
+        assert picture.line_cells.isdisjoint(picture.text_cells)
+        await pilot.press("v")
+        await pilot.pause()
+        goals_picture = view.picture
+        assert goals_picture.fits and goals_picture.width <= view.scrollable_content_region.width
+        assert not view.show_horizontal_scrollbar
+
+
+@pytest.mark.asyncio
+async def test_node_actions_open_below_the_graph_and_keep_its_width(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        view = graph.view
+        width_before = view.size.width
+        layout_before = {k: (n.x, n.lines) for k, n in view.picture.nodes.items()}
+        await pilot.click(view, offset=_cell_of(view, 12))
+        await settle(app, pilot)
+        assert graph.drawer_open and graph.picked == 12
+        drawer = graph.query_one("#graph-drawer")
+        assert drawer.region.y >= graph.query_one("#graph-main").region.bottom  # グラフの下に開く
+        assert view.size.width == width_before
+        # 点の並びも題の折り方も変わらない（縦のスクロールバーの分だけ並べ直すことはある）
+        after = {k: (n.x, n.lines) for k, n in view.picture.nodes.items()}
+        assert [lines for _x, lines in after.values()] == [lines for _x, lines in layout_before.values()] or view.show_vertical_scrollbar
+        # 押した点は選ばれたまま、見えるところにある
+        assert view.selected == 12
+        x, y = view.picture.where(12)
+        node = view.picture.nodes[12]
+        top, left = int(view.scroll_offset.y), int(view.scroll_offset.x)
+        region = view.scrollable_content_region
+        assert top <= y and node.stop_y < top + region.height
+        assert left <= x < left + region.width
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not graph.drawer_open and view.size.width == width_before
+
+
+@pytest.mark.asyncio
+async def test_the_line_under_the_graph_shows_only_the_focused_node(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        info = graph.query_one("#graph-info")
+        assert not info.display  # 何も選んでいなければ空の行も出さない
+        graph.view.focus()
+        await pilot.press("right")
+        await pilot.pause()
+        assert graph.drawer_open and not info.display  # 下の欄が開いている間は欄が同じことを出す
+        await pilot.press("escape")
+        await pilot.pause()
+        selected = graph.view.selected
+        assert selected is not None and info.display
+        shown = str(info.render())
+        assert "\n" not in shown and "Hover" not in shown
+        assert str(app.snapshot.activities[selected]["title"]) in shown
+
+
+@pytest.mark.asyncio
 async def test_node_actions_message_status_and_detail(tmp_path):
     client, app = make_app(tmp_path, tab="graph")
     async with app.run_test(size=SIZE) as pilot:
@@ -470,9 +543,11 @@ async def test_v_switches_to_goal_dependencies_and_back(tmp_path):
         await pilot.press("v")
         await pilot.pause()
         assert graph.mode == GOALS and graph.view.mode == GOALS
-        text = graph.view.picture.text()
-        assert "◎ zoneとのやりとり □□□□ 0/3" in text
-        assert "1 yours" in text
+        picture = graph.view.picture
+        zone = next(n for n in picture.nodes.values() if n.label == "zoneとのやりとり")
+        assert "".join(zone.lines) == "zoneとのやりとり" and zone.badge == "□□□□ 0/3"  # 欄に収めるため2行に折る
+        assert "1 yours" in picture.text()
+        assert "badges" not in (graph.query_one("#graph-main").border_subtitle or "")
         assert row_texts(graph.orch_list)[0].startswith("◎ CALMの設計思想")
         assert graph.query_one("#graph-side").border_title == "Goal groups"
         assert "全経路" not in graph.describe(1).plain and "Goal  open" in graph.describe(1).plain

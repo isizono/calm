@@ -111,10 +111,6 @@ Button {
     width: 22;
 }
 
-.-narrow GraphTab #graph-drawer {
-    width: 60%;
-}
-
 /* 欄の中の並びは地の色に揃え、スクロールバーは目立たせない */
 RowList, GraphView, VerticalScroll, Markdown {
     background: $background;

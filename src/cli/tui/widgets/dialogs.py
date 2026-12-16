@@ -199,9 +199,12 @@ class MessageDialog(ModalScreen[dict | None]):
         for line in self.text.splitlines() or [""]:
             rows.append([(line, "normal")])
         self.query_one("#review-body", Static).update(palette.lines(rows))
-        note = "Stored as an answered ask on this work. The session that last finished a turn here wakes and reads it."
-        if target is not None and harness_label(target.get("harness")) == "Codex":
-            note += " Codex sessions may not wake on their own; it is read at the next check-in."
+        if target is None:
+            note = "Read by the next session that picks up this work."
+        elif harness_label(target.get("harness")) == "Codex":
+            note = "Codex reads it at its next check-in."
+        else:
+            note = "Delivered when this session next stops."
         self.query_one("#note", Static).update(note)
         self.query_one("#compose").display = False
         self.query_one("#confirm").display = True

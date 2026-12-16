@@ -27,7 +27,7 @@ Segment = tuple[str, str]
 Line = list[Segment]
 
 # 行頭に置かない文字（簡易の禁則）。
-_NO_LINE_START = set("、。，．,.)）」』】〕〉》！？!?ー…・：:；;ゃゅょっャュョッぁぃぅぇぉァィゥェォ")
+NO_LINE_START = set("、。，．,.)）」』】〕〉》！？!?ー…・：:；;ゃゅょっャュョッぁぃぅぇぉァィゥェォ")
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_./:\-@#%+=~?&]+")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -187,7 +187,7 @@ def wrap_segments(
             continue
         carry: list[list[tuple[str, str]]] = []
         if (
-            unit[0][0] in _NO_LINE_START
+            unit[0][0] in NO_LINE_START
             and len(current) > 1
             and _unit_width(current[-1]) + w <= full_room
         ):

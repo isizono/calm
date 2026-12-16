@@ -118,3 +118,71 @@ def test_tooltip_drops_markdown_marks_from_the_context():
     from src.cli.core.tooltip import plain_markdown
 
     assert plain_markdown("## 見出し\n- **全経路**: 漏れが無い\n1. `a`") == "見出し\n• 全経路: 漏れが無い\n• a"
+
+
+def _assert_no_line_on_text(picture):
+    clash = picture.line_cells & picture.text_cells
+    assert not clash, f"lines over node text at {sorted(clash)}\n{picture.text()}"
+
+
+def test_edges_never_overwrite_node_text_in_the_sample_at_any_width():
+    from src.cli.core import goals
+
+    snap = _snap()
+    for width in (None, 120, 100, 84, 70, 60, 40):
+        for expanded in (set(), {7}):
+            _assert_no_line_on_text(graph.render(snap, 1, expanded, width))
+        _assert_no_line_on_text(goals.render(snap, goals.groups(snap)[0].goal_ids, width))
+
+
+def test_edges_never_overwrite_node_text_in_crossing_prone_layouts():
+    import random
+
+    rng = random.Random(7)
+    for _ in range(60):
+        count = rng.randint(4, 14)
+        nodes = {
+            k: graph.Node(k, "●", "作業" * rng.randint(1, 6), "label", "blocked" if k % 2 else "Mac mini 12m", activity_id=k)
+            for k in range(1, count + 1)
+        }
+        edges = []
+        for k in range(2, count + 1):
+            for d in rng.sample(range(1, k), min(k - 1, rng.randint(0, 3))):
+                edges.append(graph.Edge(d, k, graph.DEP))
+        for width in (None, 90, 60):
+            fresh = {k: graph.Node(n.key, n.glyph, n.label, n.style, n.stop, activity_id=n.activity_id) for k, n in nodes.items()}
+            picture = graph.draw(fresh, edges, graph.layout(fresh, edges, width))
+            _assert_no_line_on_text(picture)
+
+
+def test_a_long_edge_runs_through_its_own_row_past_the_middle_column():
+    nodes, edges = graph.build(_snap(), 1)
+    plan = graph.layout(nodes, edges)
+    # 円卓と履歴の監査（段2）から設計思想のまとめ（段4）への線は、段3に通り道を1つ共にして抜ける
+    vias = [v for v in plan.vias.values() if v.layer == 3]
+    assert len(vias) == 1
+    taken = {nodes[k].slot for k in (6, 7, 12)}
+    assert vias[0].slot not in taken
+    picture = graph.draw(nodes, edges, plan)
+    row = picture.rows[vias[0].y]
+    column = plan.columns[3]
+    assert {ch for ch, _ in row[vias[0].x:vias[0].x + column]} == {"─"}
+
+
+def test_layout_fits_the_width_by_tightening_gaps_then_folding_titles():
+    snap = _snap()
+    roomy = graph.render(snap, 1, width=200)
+    assert roomy.fits and roomy.nodes[3].lines == ("検証基準を決める",)
+    tight = graph.render(snap, 1, width=84)
+    assert tight.fits and tight.width <= 84
+    assert "".join(tight.nodes[3].lines) == "検証基準を決める" and len(tight.nodes[3].lines) == 2
+    too_narrow = graph.render(snap, 1, width=20)
+    assert not too_narrow.fits  # 収まらなければいちばん詰めた形で、横にスクロールして見る
+
+
+def test_wrap_label_folds_at_a_space_or_the_middle_and_keeps_long_vowel_marks_attached():
+    assert graph.wrap_label("検証基準を決める", 10, 2) == ("検証基準", "を決める")
+    assert graph.wrap_label("Fix the README typo now", 12, 2) == ("Fix the", "README typo…")
+    assert graph.wrap_label("ルーターの設定", 12, 2) == ("ルーター", "の設定")
+    assert graph.wrap_label("短い", 12, 2) == ("短い",)
+    assert graph.wrap_label("一行だけの長い題を切る", 8, 1) == ("一行だ…",)

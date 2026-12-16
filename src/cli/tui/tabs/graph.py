@@ -1,8 +1,9 @@
-"""Graph: 左に統合（またはゴールのまとまり）の並び、真ん中に点と線、右に選んだ点の欄。
+"""Graph: 左に統合（またはゴールのまとまり）の並び、右に点と線、その下に選んだ点の欄。
 
 v（か上の Activities | Goals）で、作業のグラフとゴールどうしのつながりを切り替える。
-点に載せると説明が出る。点を押すと右の欄が開き、その点に対して:
+点に載せると説明が出る。点を押すとグラフの下に欄が開き（グラフの幅はそのまま）、その点に対して:
 答える（askか人の作業で止まっている点）・題を変える・セッションへ送る・状態を変える・詳しく見る。
+矢印で点を選んでいる間は、グラフの下の1行にその点の要約を出す。
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from src.cli.tui.app import CalmApp
 
 MODE_LABELS = {ACTIVITIES: "Activities", GOALS: "Goals"}
+HINT = "hover for details · click a node to act · ←→↑↓ move"
 NODE_ACTIONS = (
     ("answer", "Answer"),
     ("rename", "Rename"),
@@ -45,15 +47,21 @@ class GraphTab(Horizontal):
         height: 1;
         margin: 0 0 1 0;
     }
-    GraphTab #graph-main {
+    GraphTab #graph-center {
         width: 1fr;
     }
+    GraphTab #graph-main {
+        height: 1fr;
+    }
     GraphTab #graph-info {
-        height: 2;
+        height: 1;
         color: $text-muted;
     }
     GraphTab #graph-drawer {
-        width: 46%;
+        height: 50%;
+    }
+    GraphTab #graph-drawer.-answering {
+        height: 70%;
     }
     GraphTab #node-actions {
         height: 1;
@@ -83,15 +91,16 @@ class GraphTab(Horizontal):
         with Vertical(id="graph-side", classes="panel"):
             yield RowList(id="graph-mode")
             yield RowList(id="graph-list", empty="Nothing to draw")
-        with Vertical(id="graph-main", classes="panel"):
-            yield GraphView(id="graph-view")
-            yield Static(id="graph-info")
-        with Vertical(id="graph-drawer", classes="panel"):
-            with Horizontal(id="node-actions"):
-                for name, label in NODE_ACTIONS:
-                    yield Button(label, name=name, compact=True, variant="primary" if name == "answer" else "default")
-            yield Overview(id="graph-overview")
-            yield AnswerPane(id="graph-answer", empty="Pick a node that waits on you to answer here")
+        with Vertical(id="graph-center"):
+            with Vertical(id="graph-main", classes="panel"):
+                yield GraphView(id="graph-view")
+                yield Static(id="graph-info")
+            with Vertical(id="graph-drawer", classes="panel"):
+                with Horizontal(id="node-actions"):
+                    for name, label in NODE_ACTIONS:
+                        yield Button(label, name=name, compact=True, variant="primary" if name == "answer" else "default")
+                yield Overview(id="graph-overview")
+                yield AnswerPane(id="graph-answer", empty="Pick a node that waits on you to answer here")
 
     def on_mount(self) -> None:
         self.query_one("#graph-drawer").display = False
@@ -204,7 +213,7 @@ class GraphTab(Horizontal):
         self.view.show_goals(snapshot, group.goal_ids)
         self.orch_list.select_key(index, notify=False)
         self.query_one("#graph-main").border_title = f"{glyphs.GOAL} {truncate(group.title, 40)} · {len(group.goal_ids)} goals"
-        self.query_one("#graph-main").border_subtitle = "── sub-goal   ┄ goal   badges: conditions met"
+        self.query_one("#graph-main").border_subtitle = HINT
         self._info(snapshot)
 
     def _show(self, snapshot: Snapshot, orch_id: int | None) -> None:
@@ -214,7 +223,7 @@ class GraphTab(Horizontal):
         orch = snapshot.activities.get(orch_id) if orch_id is not None else None
         main = self.query_one("#graph-main")
         main.border_title = f"{glyphs.ORCH} {truncate(str(orch.get('title') or ''), 48)}" if orch else "Graph"
-        main.border_subtitle = "hover for details · click a node to act · ✷ opens"
+        main.border_subtitle = HINT + " · ✷ opens"
         self._info(snapshot)
 
     def show_activity(self, activity_id: int) -> None:
@@ -247,15 +256,19 @@ class GraphTab(Horizontal):
         return palette.lines(lines) if lines else None
 
     def _info(self, snapshot: Snapshot) -> None:
+        """矢印で選んだ点の要約を1行。何も選んでいないか、下の欄が開いていれば出さない。"""
         info = self.query_one("#graph-info", Static)
         selected = self.view.selected
         act = snapshot.activities.get(selected) if selected is not None else None
-        if act is None:
-            info.update(palette.text([("Hover a node for details · click to act · ← → ↑ ↓ move · Enter open", "faint")]))
+        if act is None or self.drawer_open:
+            info.display = False
             return
         reason = (act.get("stop") or {}).get("reason") or ""
-        first = [(node_glyph(act) + " ", node_style(act)), (str(act.get("title") or ""), "bold"), ("  " + stop_label(act), node_style(act))]
-        info.update(palette.lines([first, [("  " + truncate(reason, 100), "dim")]]))
+        line = [(node_glyph(act) + " ", node_style(act)), (str(act.get("title") or ""), "bold"), ("  " + stop_label(act), node_style(act))]
+        if reason:
+            line.append(("  " + reason.splitlines()[0], "dim"))
+        info.update(palette.text(line))
+        info.display = True
 
     # ---- 右の欄 ----
 
@@ -288,21 +301,33 @@ class GraphTab(Horizontal):
         else:
             self.overview.show_activity(snapshot, act, buttons=[])
 
+    def _open_drawer(self, activity_id: int | None) -> None:
+        """グラフの下に欄を開く。グラフの幅は変えず、選んだ点が見えるようにスクロールする。"""
+        drawer = self.query_one("#graph-drawer")
+        drawer.display = True
+        self.query_one("#graph-info").display = False
+        if activity_id is not None:
+            self.picked = activity_id
+            self._fill_drawer(self.calm.snapshot, activity_id)
+            if activity_id in self.view.picture.nodes and self.view.selected != activity_id:
+                self.view.select(activity_id)
+            self.call_after_refresh(self.view.keep_selected_visible)
+
     def open_node(self, activity_id: int, *, answer: bool = False) -> None:
         snapshot = self.calm.snapshot
-        self.picked = activity_id
-        self.query_one("#graph-drawer").display = True
-        self._fill_drawer(snapshot, activity_id)
+        self._open_drawer(activity_id)
         ask, cond = self._answerable(snapshot, activity_id)
         if answer and (ask is not None or cond is not None):
             self.start_answer(ask, cond)
         else:
             self.answering = False
+            self.query_one("#graph-drawer").remove_class("-answering")
             self.overview.display = True
             self.pane.display = False
 
     def start_answer(self, ask: dict | None, cond: tuple[dict, dict] | None) -> None:
         self.answering = True
+        self.query_one("#graph-drawer").add_class("-answering")
         self.overview.display = False
         self.pane.display = True
         if ask is not None:
@@ -311,26 +336,21 @@ class GraphTab(Horizontal):
             self.pane.show_condition(cond[0], cond[1], snapshot=self.calm.snapshot)
 
     def open_ask_drawer(self, ask: dict) -> None:
-        activity_id = self.calm.snapshot.ask_activity(ask)
-        if activity_id is not None:
-            self.picked = activity_id
-            self.query_one("#graph-drawer").display = True
-            self._fill_drawer(self.calm.snapshot, activity_id)
-        else:
-            self.query_one("#graph-drawer").display = True
+        self._open_drawer(self.calm.snapshot.ask_activity(ask))
         self.start_answer(ask, None)
 
     def open_condition_drawer(self, activity: dict, condition: dict) -> None:
-        self.picked = activity["id"]
-        self.query_one("#graph-drawer").display = True
-        self._fill_drawer(self.calm.snapshot, activity["id"])
+        self._open_drawer(activity["id"])
         self.start_answer(None, (activity, condition))
 
     def close_drawer(self) -> None:
-        if self.is_mounted:
-            self.query_one("#graph-drawer").display = False
         self.answering = False
         self.picked = None
+        if self.is_mounted:
+            drawer = self.query_one("#graph-drawer")
+            drawer.display = False
+            drawer.remove_class("-answering")
+            self._info(self.calm.snapshot)
 
     def action_close_drawer(self) -> None:
         if self.drawer_open:

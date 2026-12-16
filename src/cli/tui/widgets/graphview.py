@@ -4,7 +4,10 @@
 - 作業: 統合1つの子を、依存の順に点と線で
 - ゴール: つながったゴールのまとまりを、下位のゴール・横の依存の線で
 
-マウス: 点に載せると説明が出る。押すと選んで、横の欄でその点に何かできる（答える・題を変える・
+欄の幅に収まるように並べる（段の間を詰め、題を2行に折り、短くする）。どうしても収まらない
+ときだけ横にスクロールする。幅が変われば並べ直す。
+
+マウス: 点に載せると説明が出る。押すと選んで、下の欄でその点に何かできる（答える・題を変える・
 セッションへ送る・状態を変える・詳しく見る）。入れ子の統合（✷）は押すとその場で開く・閉じる。
 動いている点と線は空色で、ゆっくり明滅する（動きを減らす設定では明滅しない）。
 
@@ -122,19 +125,35 @@ class GraphView(ScrollView, can_focus=True):
         self.goal_ids = list(goal_ids)
         self._layout()
 
-    def _layout(self) -> None:
+    def _draw(self, width: int | None) -> graph.Picture:
         if self.snapshot is None:
-            self.picture = graph.Picture(rows=[])
-        elif self.mode == GOALS:
-            self.picture = goals.render(self.snapshot, self.goal_ids)
-        elif self.orch_id is None:
-            self.picture = graph.Picture(rows=[])
-        else:
-            self.picture = graph.render(self.snapshot, self.orch_id, self.expanded)
-        self.virtual_size = Size(self.picture.width + 1, self.picture.height + 1)
+            return graph.Picture(rows=[])
+        if self.mode == GOALS:
+            return goals.render(self.snapshot, self.goal_ids, width)
+        if self.orch_id is None:
+            return graph.Picture(rows=[])
+        return graph.render(self.snapshot, self.orch_id, self.expanded, width)
+
+    def _layout(self) -> None:
+        width = self.size.width or None
+        self.picture = self._draw(width)
+        if width is not None and self.picture.height > self.size.height:
+            # 縦のスクロールバーが出る分だけ狭く並べ直す
+            self.picture = self._draw(max(width - self.scrollbar_size_vertical, 1))
+        self.virtual_size = Size(self.picture.width, self.picture.height)
         if self.selected is not None and self.selected not in self.picture.nodes:
             self.selected = None
         self.refresh()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._layout()
+        self.call_after_refresh(self.keep_selected_visible)
+
+    def keep_selected_visible(self) -> None:
+        if self.selected is not None:
+            where = self.picture.where(self.selected)
+            if where is not None:
+                self.scroll_to_region_of(*where)
 
     def toggle(self, activity_id: int) -> None:
         """入れ子の統合を開く・閉じる。"""
@@ -152,13 +171,16 @@ class GraphView(ScrollView, can_focus=True):
         self.refresh()
 
     def scroll_to_region_of(self, x: int, y: int) -> None:
-        width, height = self.size.width, self.size.height
+        region = self.scrollable_content_region
+        width, height = region.width, region.height
+        node = self.picture.nodes.get(self.selected) if self.selected is not None else None
+        tall = (node.stop_y + 1 - node.y) if node is not None else 3
         target_x = self.scroll_offset.x
         target_y = self.scroll_offset.y
         if x < target_x or x > target_x + width - 20:
             target_x = max(x - 4, 0)
-        if y < target_y or y > target_y + height - 3:
-            target_y = max(y - 2, 0)
+        if y < target_y or y + tall > target_y + height:
+            target_y = max(y - 1, 0)
         self.scroll_to(target_x, target_y, animate=False)
 
     # ---- 操作 ----

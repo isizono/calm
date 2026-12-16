@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from src.cli.core import glyphs
 from src.cli.core.graph import (
     DEP,
-    LABEL_WIDTH,
     PARENT,
     Edge,
     Node,
@@ -24,7 +23,6 @@ from src.cli.core.graph import (
     layout,
 )
 from src.cli.core.model import BAD, DONE, GOAL, RUN, YOU, Snapshot, node_kind
-from src.cli.core.text import truncate
 
 
 @dataclass
@@ -194,7 +192,7 @@ def groups(snapshot: Snapshot) -> list[Group]:
     return result
 
 
-def render(snapshot: Snapshot, goal_ids: list[int]) -> Picture:
+def render(snapshot: Snapshot, goal_ids: list[int], width: int | None = None) -> Picture:
     """まとまりのゴールを点と線で描く。点の鍵とhitsは、ゴールを持つ作業のid。"""
     goals = goals_of(snapshot)
     wanted = [g for g in goal_ids if g in goals]
@@ -207,7 +205,7 @@ def render(snapshot: Snapshot, goal_ids: list[int]) -> Picture:
         nodes[info.owner] = Node(
             info.owner,
             glyph_of(info),
-            truncate(str(owner.get("title") or info.statement), LABEL_WIDTH),
+            str(owner.get("title") or info.statement),
             style_of(info),
             stop_of(info),
             activity_id=info.owner,
@@ -218,5 +216,4 @@ def render(snapshot: Snapshot, goal_ids: list[int]) -> Picture:
         for e in edges_of(snapshot, goals)
         if e.src in wanted and e.dst in wanted
     ]
-    layout(nodes, edges)
-    return draw(nodes, edges)
+    return draw(nodes, edges, layout(nodes, edges, width))
