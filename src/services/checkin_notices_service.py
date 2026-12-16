@@ -1,9 +1,11 @@
-"""check_in応答に添える、アクティビティ非依存の情報（env.alerts / dashboard / notices）。
+"""check_in応答に添える情報（env.alerts / nearby_sessions / dashboard / notices）。
 
 check_inの全体予算の計算とは別枠で、応答の組み立てと切り詰めが済んだ後に足す。
 dashboard・noticesは同じ呼び出し元セッションの最初のcheck_inにだけ付け、
 サブエージェントには付けない。呼び出し元を特定できないときは毎回付ける。
-alertsはDB異常が続く間は毎回付ける。どの節の失敗もcheck_inを失敗させない。
+alertsはDB異常が続く間は毎回付ける。nearby_sessions（セッション台帳から引く、近くに
+いる他のセッション）は毎回付け、サブエージェントには付けない。どの節の失敗も
+check_inを失敗させない。
 """
 import functools
 import logging
@@ -22,6 +24,7 @@ from src.services import (
     dashboard_service,
     habit_projection,
     oneoff_autoclose_service,
+    session_roster_service,
 )
 from src.services.injection_compositor import Section, compose
 from src.services.search_health_service import (
@@ -665,8 +668,21 @@ def _health_warning() -> str | None:
     return backup_service.check_health_and_snapshot(db_path)
 
 
+def _build_nearby_sessions(activity_id: int | None) -> list[dict]:
+    """セッション台帳から、このcheck_inの近くにいる他のセッション（最大5件）。"""
+    if not isinstance(activity_id, int):
+        return []
+    conn = get_connection(load_vec=False)
+    try:
+        return session_roster_service.nearby_sessions(
+            conn, activity_id, session_identity.get_caller_session_id()
+        )
+    finally:
+        conn.close()
+
+
 def attach_checkin_extras(result: dict) -> None:
-    """check_inの成功応答のenvに alerts・dashboard・notices を足す（in-place）。"""
+    """check_inの成功応答のenvに alerts・nearby_sessions・dashboard・notices を足す（in-place）。"""
     env = result.setdefault("env", {})
     try:
         warning = _health_warning()
@@ -678,6 +694,13 @@ def attach_checkin_extras(result: dict) -> None:
 
     if session_identity.current_agent_id() is not None:
         return
+    try:
+        nearby = _build_nearby_sessions(result.get("anchor", {}).get("activity", {}).get("id_raw"))
+        if nearby:
+            env["nearby_sessions"] = nearby
+    except Exception as e:
+        logger.warning("check_in nearby sessions failed", exc_info=True)
+        capture_signal_safe(kind="machine_error", summary=f"nearby sessions failed: {e}"[:200], source="checkin:nearby")
     try:
         env.update(_build_overview(result.get("anchor", {}).get("activity", {}).get("id_raw")))
     except Exception as e:

@@ -1010,6 +1010,22 @@ class TestCheckInNearby:
         assert _telemetry_rows() == [("check_in", "nearby", 1, "injected")]
 
     @pytest.mark.asyncio
+    async def test_not_injected_when_ledger_roster_already_lists_nearby_sessions(self):
+        """check_inの応答にセッション台帳の名簿（env.nearby_sessions）があれば、同じ顔ぶれを重ねて出さない。"""
+        topic_id = _make_plain_topic()
+        mine = _make_board_activity(topic_id, "Mine")
+        theirs = _make_board_activity(topic_id, "Theirs")
+        _seed_alive("other", theirs)
+        tool_result = _checkin_result(mine)
+        roster = [{"harness": "claude_code", "host": "h", "activity_title": "Theirs", "idle_min": 0}]
+        tool_result.structured_content["env"] = {"nearby_sessions": roster}
+
+        result = await _run_check_in(tool_result)
+
+        assert "destination_candidates" not in result.structured_content
+        assert result.structured_content["env"]["nearby_sessions"] == roster
+
+    @pytest.mark.asyncio
     async def test_session_on_one_hop_related_topic_is_listed(self):
         other_topic = _make_plain_topic("Other")
         my_topic = add_topic(

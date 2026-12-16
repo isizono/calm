@@ -57,6 +57,7 @@ from src.services import (
     search_service,
     session_ledger_service,
     session_registry_service,
+    session_roster_service,
     signal_service,
     skill_card_service,
     subject_service,
@@ -3192,36 +3193,24 @@ async def http_resolve_goal_condition(request: Request) -> JSONResponse:
 def get_sessions() -> dict:
     """Choose: ListAgents 等で見えた他セッションの自動生成名（例: workspace-a2）が、どのアクティビティを担当しているのか知りたいとき（get sessions, session name lookup）。
 
-    稼働中の Claude Code セッションについて「CLI 表示名 → 人間可読な別名」の対応表を
-    返す。別名は各セッションが check_in したアクティビティから自動生成され、
-    set_session_alias で上書きできる。CLI プロセスが消滅したセッションの行は
-    自動的に除外される。
+    いま動いているセッション（Claude Code・Codex・リモート接続）を、最後に check_in した
+    アクティビティと共に返す。alias は check_in したアクティビティから自動生成した別名
+    （set_session_alias で上書き可）で、Claude Code のセッションにだけ付く。ListAgents /
+    Peer sessions を見せるときは name を alias に変換して見せ、表に無い名前は「未 check-in」と添える。
 
-    ListAgents / Peer sessions の情報をユーザーに提示するときは、本ツールで別名に
-    変換してから見せること。生の自動生成名のままではどのセッションが何をしているか
-    判別できない。対応表に無い名前はそのまま表示し「未 check-in」と添える。
-
-    name は CLI 側で変わりうる宛先、cli_session_id と cli_pid は見分けのための値。
-    /resume の後は同じ cli_session_id のプロセスが複数ありうるので、見分けには
-    cli_pid を使う。
-
-    name が同じ行が複数あり ListAgents の宛先を1つに絞れないとき:
-    1. 目的のアクティビティの行を選び、その行の cli_pid を取る
-    2. `claude agents --json` でその pid の行を探し、kind と startedAt を見る
-    3. ListAgents で同じ名前の行のうち種類と「started 〜 ago」が合う行の ref を使い、
-       「名前 [ref]」で SendMessage する
-    4. それでも絞れなければ、候補全部へ目的のアクティビティ名を名指しし
-       「該当しなければ無視」と添えて送る
+    name・cli_session_id・cli_pid は Claude Code の宛先と見分けの値。/resume の後は同じ
+    cli_session_id が複数ありうるので cli_pid で見分け（`claude agents --json` の pid・
+    kind・startedAt と ListAgents の「started 〜 ago」を突き合わせ「名前 [ref]」で SendMessage）、
+    絞れなければ候補全部へ目的のアクティビティ名を名指しし「該当しなければ無視」と添えて送る。
 
     Returns:
         {sessions: [{name, alias, alias_source（derived|manual）, activity_id, activity_title,
-        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at}], count}。cli_session_idと
-        cli_pidは `claude agents --json` のsessionIdとpidと同じ値。updated_at降順。呼び出し元自身の行は
-        is_self: true（peerとして再掲しないこと）
+        activity_status, cwd, cli_session_id, cli_pid, is_self, updated_at, harness, host,
+        last_active_at, id_kind}], count}。updated_at（最後のcheck_in）降順。last_active_at は
+        心拍と最後のツール呼び出しの新しい方。自分の行は is_self: true（peerとして再掲しない）
     """
     caller_session_id = get_caller_session_id()
-    sessions = session_registry_service.list_sessions(self_bridge_session_id=caller_session_id)
-    return {"sessions": sessions, "count": len(sessions)}
+    return session_roster_service.get_sessions_result(caller_session_id)
 
 
 @mcp.tool()

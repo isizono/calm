@@ -19,7 +19,8 @@ config.PEER_NUDGE_ENABLEDがTrueのときは、goal系の推奨文言にもpeer-
 check_inの応答には、config.PEER_NUDGE_ENABLEDがTrueのときに限り、check-inした
 アクティビティと同じトピック（または1段relatedなトピック）で作業中の他セッション
 を宛先候補として同梱する（呼び出した本人の応答に見せるだけで、他セッションへは
-何も送らない）。判定待ちの宛先候補が既に同梱されている応答には重ねない。
+何も送らない）。判定待ちの宛先候補が既に同梱されている応答と、セッション台帳の
+名簿（env.nearby_sessions）が付いた応答には重ねない。
 
 記録が有効な場合、宛先候補を算出した呼び出しは、早期returnを含めdestination_telemetryに1行残す。
 算出に入る前の安価な早期return（対象外ツール・judge_readyでない等）は残さない。
@@ -359,6 +360,10 @@ def _maybe_inject_nearby(result: Any) -> _Outcome | None:
         return None
     if "destination_candidates" in structured:
         # 判定待ちの宛先候補が既にあるときは重ねない
+        return None
+    env = structured.get("env")
+    if isinstance(env, dict) and env.get("nearby_sessions"):
+        # セッション台帳の名簿（env.nearby_sessions）が既に近くのセッションを出している
         return None
 
     anchor = structured.get("anchor")
