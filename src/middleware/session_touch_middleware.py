@@ -8,13 +8,18 @@ TOUCH_INTERVAL_SEC に1回まで、別スレッドでまとめて行う（応答
 IDLE_SWEEP_INTERVAL_SEC に1回まで走らせる。
 
 識別子が取れない呼び出し（ヘッダも Mcp-Session-Id も無い、HTTPの外）は何もしない。
+
+同じ別スレッドで、他の書き口（目印の書き込み: session_marks_middleware）の仕事も
+submit() で受けて、台帳の書き込みの後に順に走らせる。
 """
 from __future__ import annotations
 
 import logging
 import threading
 import time
-from typing import Any, Literal, cast
+from collections import deque
+from collections.abc import Callable
+from typing import Any
 
 import mcp.types as mt
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -24,12 +29,14 @@ from src.services import session_ledger_service
 
 logger = logging.getLogger(__name__)
 
-IdKind = Literal["bridge", "ephemeral"]
-
 TOUCH_INTERVAL_SEC = 60.0
 IDLE_SWEEP_INTERVAL_SEC = 300.0
 # 間引き用の辞書がこれを超えたら、間引きの窓を過ぎた（次の呼び出しで書く）エントリを捨てる
 _THROTTLE_PRUNE_AT = 1024
+# submit() で待たせておける仕事の上限。書き込みが詰まったときに溜め込み続けないため、
+# 超えた分は捨てる（載せるのは落としてもよい補助の記録だけ。目印のヘッダーは、捨てたら
+# 覚えた値を忘れて次の送り直しで書き直す）
+_MAX_PENDING_JOBS = 1000
 # 別スレッドは、処理中のリクエストが無くなるまで最大この秒数待ってから書く。処理中の
 # ツールの書き込み（読んでから書くトランザクション）の間に別の接続がコミットすると、
 # そちらが「database is locked」で失敗するため、書き込みの時期をずらす
@@ -61,6 +68,7 @@ class ToolCallTouchRecorder:
         self._last_noted: dict[str, float] = {}
         self._pending: dict[str, str] = {}
         self._last_sweep: float | None = None
+        self._jobs: deque[Callable[[], None]] = deque()
         # flush() を同時に1つだけ走らせる（テストや終了時の明示のflushが、別スレッドの
         # 書き込みの途中で戻らないように）
         self._flush_lock = threading.Lock()
@@ -86,32 +94,54 @@ class ToolCallTouchRecorder:
         if self._background:
             self._wake.set()
 
+    def submit(self, job: Callable[[], None]) -> bool:
+        """応答の外で走らせる仕事を積む。台帳の書き込みの後に、積んだ順に走る。
+
+        待ちが _MAX_PENDING_JOBS に達していれば積まずに False を返す。
+        """
+        with self._lock:
+            if len(self._jobs) >= _MAX_PENDING_JOBS:
+                return False
+            self._jobs.append(job)
+            self._ensure_thread_locked()
+        if self._background:
+            self._wake.set()
+        return True
+
     def _ensure_thread_locked(self) -> None:
-        # 別スレッドが（想定外の例外などで）死んでいたら立て直す。立て直さないと、
-        # 以後の台帳の書き込みが黙って止まる
-        if self._background and (self._thread is None or not self._thread.is_alive()):
+        if self._background and self._thread is None:
             self._thread = threading.Thread(
                 target=self._run, name="calm-session-touch", daemon=True
             )
             self._thread.start()
 
     def flush(self) -> None:
-        """待っている書き込みを今のスレッドで済ませる（掃除の番なら掃除も）。"""
+        """待っている書き込みを今のスレッドで済ませる（掃除の番なら掃除も、積まれた仕事も）。"""
         with self._flush_lock:
             with self._lock:
                 batch = self._pending
                 self._pending = {}
             if batch:
                 try:
-                    session_ledger_service.touch_tool_calls(
-                        cast(list[tuple[str, IdKind]], list(batch.items()))
-                    )
+                    session_ledger_service.touch_tool_calls(list(batch.items()))
                 except Exception:
                     logger.warning("session ledger touch failed", exc_info=True)
                     with self._lock:
                         for sid in batch:
                             self._last_noted.pop(sid, None)
             self._maybe_sweep()
+            self._run_jobs()
+
+    def _run_jobs(self) -> None:
+        while True:
+            with self._lock:
+                if not self._jobs:
+                    return
+                job = self._jobs.popleft()
+            try:
+                job()
+            except Exception:
+                logger.warning("background job failed", exc_info=True)
 
     def _maybe_sweep(self) -> None:
         now = self._clock()
@@ -134,12 +164,8 @@ class ToolCallTouchRecorder:
         while True:
             self._wake.wait()
             self._wake.clear()
-            try:
-                self._wait_for_quiet()
-                self.flush()
-            except Exception:
-                # ここで抜けるとスレッドが死に、以後の書き込みが黙って止まる
-                logger.warning("session touch background loop failed", exc_info=True)
+            self._wait_for_quiet()
+            self.flush()
 
 
 _recorder = ToolCallTouchRecorder()
@@ -155,19 +181,15 @@ class SessionTouchMiddleware(Middleware):
     def __init__(self, recorder: ToolCallTouchRecorder | None = None) -> None:
         self._recorder = recorder
 
-    def before_call(self) -> None:
-        """ツール呼び出しの前（応答の経路）: 識別子を引いて間引きの辞書に記録を回すだけ。"""
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, Any],
+    ) -> Any:
         try:
             identity = session_identity.get_caller_ledger_identity()
             if identity is not None:
                 (self._recorder or _recorder).note(*identity)
         except Exception:
             logger.debug("session touch skipped", exc_info=True)
-
-    async def on_call_tool(
-        self,
-        context: MiddlewareContext[mt.CallToolRequestParams],
-        call_next: CallNext[mt.CallToolRequestParams, Any],
-    ) -> Any:
-        self.before_call()
         return await call_next(context)
