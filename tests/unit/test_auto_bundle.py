@@ -39,7 +39,7 @@ def _now() -> datetime:
 
 
 def _work(title: str, theme: str | None = None, domain: str = "shop") -> int:
-    tags = [f"domain:{domain}", "intent:implement"] + ([theme] if theme else [])
+    tags = [f"domain:{domain}", "intent:fix"] + ([theme] if theme else [])
     return add_activity(title, "d", tags, check_in=False)["activity_id"]
 
 
@@ -163,7 +163,8 @@ def test_stale_works_are_not_bundled(conn):
         conn.execute(
             "UPDATE activities SET updated_at = datetime('now', '-30 days') WHERE id = ?", (wid,)
         )
-    conn.commit()
+        # 次のadd_activityは別の接続で書くので、書き込みのロックをここで離す
+        conn.commit()
 
     assert svc.bundle_with_conn(conn, _now()) == []
 

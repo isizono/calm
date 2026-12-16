@@ -165,7 +165,7 @@ def project_on(monkeypatch):
 
 def _project_work(title: str, days: int, domain: str = "shop") -> int:
     activity_id = add_activity(
-        title, "d", [f"domain:{domain}", "intent:implement"], check_in=False
+        title, "d", [f"domain:{domain}", "intent:fix"], check_in=False
     )["activity_id"]
     _execute(
         "UPDATE activities SET updated_at = datetime('now', ?) WHERE id = ?",
