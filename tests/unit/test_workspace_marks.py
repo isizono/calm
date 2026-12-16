@@ -134,6 +134,18 @@ class TestWhenToSend:
         second = decode_header(marks.header_for_tool_call())
         assert second["cwd_miss"] == 1  # 送った分は数え直す
 
+    def test_repeated_unreadable_cwd_sends_a_different_header_each_time(self):
+        """読めない回が続いてもヘッダーの文字列が毎回変わり、サーバーが同じ中身として捨てない"""
+        clock = _Clock()
+        marks = _marks(clock, pid=None)
+        first = marks.header_for_tool_call()
+        clock.now += 30
+        second = marks.header_for_tool_call()
+        assert first is not None and second is not None
+        assert first != second
+        # 通算の値はサーバーが中身を整えるときに捨てる
+        assert "miss_seq" not in decode_header(second)
+
     def test_excluded_repo_sends_no_repo_branch_or_files(self):
         clock = _Clock()
         marks = _marks(clock, excluded=frozenset({"isizono/calm"}))

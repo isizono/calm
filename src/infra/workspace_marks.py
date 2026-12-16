@@ -148,6 +148,9 @@ class WorkspaceMarks:
         self._agent_pid_resolved = False
         self._current: dict | None = None
         self._cwd_miss = 0
+        # 読めなかった回数の通算。読めない回が続くとヘッダーが毎回同じ中身になり、
+        # サーバーが「前と同じ」として数えずに捨てるので、通算を添えて中身を変える
+        self._cwd_miss_total = 0
         self._last_sent: str | None = None
         self._last_sent_at: float | None = None
         self._last_refresh_at: float | None = None
@@ -183,6 +186,7 @@ class WorkspaceMarks:
             self._current = payload
             if missed:
                 self._cwd_miss += 1
+                self._cwd_miss_total += 1
             self._refreshing = False
 
     def _request_refresh(self, now: float) -> None:
@@ -215,6 +219,9 @@ class WorkspaceMarks:
             if self._current is None:
                 return None
             payload = {**self._current, "cwd_miss": self._cwd_miss}
+            if self._cwd_miss > 0:
+                # サーバーは中身を整えるときにこの値を捨てる。ヘッダーの文字列を変えるためだけのもの
+                payload["miss_seq"] = self._cwd_miss_total
             key = repr(sorted(self._current.items()))
             due = (
                 key != self._last_sent
