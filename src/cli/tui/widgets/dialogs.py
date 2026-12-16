@@ -9,8 +9,19 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, RadioButton, RadioSet, Static, TextArea
+from textual.widgets import (
+    Button,
+    Input,
+    OptionList,
+    RadioButton,
+    RadioSet,
+    Static,
+    TextArea,
+)
+from textual.widgets.option_list import Option
 
+from src.cli.core import glyphs
+from src.cli.core.work import KIND_LABELS, KIND_ORDER
 from src.cli.core.workview import harness_label, session_name
 from src.cli.tui import palette
 
@@ -282,6 +293,101 @@ class StatusDialog(ModalScreen[tuple[str, str] | None]):
             self.dismiss((button[3:], self.query_one("#reason", Input).value.strip()))
         else:
             self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+# 記号の意味と、案内の帯に出さないキー。? か h で開く
+HELP_KEYS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("Everywhere", [("1-4", "tabs"), ("/", "search"), ("R", "rename"), ("m", "message a session"), ("g", "show in graph"), ("r", "reload"), ("q", "quit")]),
+    ("Dashboard", [("↑↓", "move"), ("Tab", "next panel"), ("Enter", "jump"), ("O", "older work")]),
+    ("Graph", [("←→↑↓", "move"), ("v", "activities / goals"), ("Enter", "answer"), ("Esc", "close")]),
+    ("Asks", [("←→", "open / triage / recent"), ("a", "answer"), ("[ ]", "previous / next"), ("w", "withdraw"), ("d", "dismiss"), ("e", "editor")]),
+    ("List", [("←→", "stuck / running / all"), ("f", "filter"), ("Esc", "clear filter"), ("O", "older work"), ("o", "jump to what blocks it"), ("u", "jump to parent"), ("c", "done"), ("s S p", "snooze / shelve / pending"), ("U", "undo"), ("y n", "condition done / not needed"), ("P", "PR status"), ("z x", "show resting / done")]),
+]
+
+
+# 記号の見本に付ける色（一覧では誰の番かで色が決まるので、いちばんよく出る色で見せる）
+_LEGEND_STYLES = {
+    "ask": "holder_human", "human": "holder_human", "dep": "dim", "children": "dim", "external": "holder_external",
+    "close": "accent", "judge": "accent", "stalled": "stalled", "unstarted": "quiet", "live": "live",
+    "working": "live", "idle": "quiet", "resting": "quiet", "done": "done",
+}
+
+
+class HelpDialog(ModalScreen[None]):
+    """記号の意味とキーの一覧。画面には出しっぱなしにせず、ここでだけ見せる。"""
+
+    DEFAULT_CSS = _DIALOG_CSS.format(name="HelpDialog")
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("question_mark", "close", "Close", show=False),
+        Binding("h", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="frame") as frame:
+            frame.border_title = "Help"
+            frame.border_subtitle = "Esc to close"
+            yield Static(palette.text(self._segments()))
+
+    def _segments(self) -> list[tuple[str, str]]:
+        segments: list[tuple[str, str]] = [("Status\n", "heading")]
+        seen: set[tuple[str, str]] = set()
+        for kind in KIND_ORDER:
+            glyph = glyphs.kind_glyph(kind)
+            style = _LEGEND_STYLES.get(kind, "normal")
+            if (glyph, style) in seen:
+                # 同じ記号・同じ色のものは1行にまとめる
+                continue
+            same = [KIND_LABELS.get(k, k) for k in KIND_ORDER if glyphs.kind_glyph(k) == glyph and _LEGEND_STYLES.get(k, "normal") == style]
+            seen.add((glyph, style))
+            segments.append((f"  {glyph}  ", style))
+            segments.append((" / ".join(same) + "\n", "normal"))
+        for title, keys in HELP_KEYS:
+            segments.append((f"\n{title}\n", "heading"))
+            for key, label in keys:
+                segments.append((f"  {key:<8}", "accent"))
+                segments.append((f"{label}\n", "normal"))
+        return segments
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class FilterDialog(ModalScreen[tuple[str, str | None] | None]):
+    """一覧の絞り込みを上下で選ぶ。Enterで決める、Escでやめる。"""
+
+    DEFAULT_CSS = _DIALOG_CSS.format(name="FilterDialog") + """
+FilterDialog OptionList {
+    height: auto;
+    max-height: 20;
+    border: none;
+    background: $surface;
+    padding: 0;
+}
+"""
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(self, choices: list[tuple[str, str | None, str]]) -> None:
+        super().__init__()
+        self.choices = choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="frame") as frame:
+            frame.border_title = "Filter"
+            frame.border_subtitle = "↑↓ choose · Enter apply · Esc cancel"
+            yield OptionList(*[Option(palette.glyph(label), id=str(n)) for n, (_, _, label) in enumerate(self.choices)])
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        field, value, _ = self.choices[int(event.option.id or 0)]
+        self.dismiss((field, value))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

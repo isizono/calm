@@ -24,8 +24,8 @@ from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュー�
     wrap_segments,
 )
 from src.cli.core.text import age_text as utc_age_text
-from src.cli.core.work import HOLDER_LABELS, STATUS_LABELS
 from src.cli.core.work import KIND_LABELS as _KIND_LABELS
+from src.cli.core.work import STATUS_LABELS
 
 __all__ = [
     "ACCENT",
@@ -189,13 +189,6 @@ def session_line(session: dict, indent: str = "  ") -> Line:
     return line
 
 
-def progress_bar(done: int, total: int, width: int = 10) -> str:
-    if total <= 0:
-        return ""
-    filled = round(width * done / total)
-    return "■" * filled + "□" * (width - filled)
-
-
 def condition_done(c: dict) -> bool:
     """条件が済んでいるか。作業に束縛された条件は、束縛先の作業が完了していれば済みとみなす
     （判定前は条件の状態がopenのままのことがあるため）。"""
@@ -253,7 +246,6 @@ def detail_lines(
     pr_states = pr_states or {}
     out: list[Line] = []
     stop = item.get("stop") or {}
-    holder = HOLDER_LABELS.get(stop.get("holder", "none"), "?")
     style = stop_style(item)
     out.extend(wrap_segments([(item.get("title") or "", HEADING)], width, (f"#{item['id']} ", DIM)))
     meta = (
@@ -268,7 +260,7 @@ def detail_lines(
     _section(out, "Now", width)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
     label = labels.get(stop.get("kind", ""), stop.get("label") or "")
-    out.append([(f"{glyph} {label}", style), (f"  held by: {holder}", DIM)])
+    out.append([(f"{glyph} {label}", style)])
     session = item.get("session")
     if session:
         where = session.get("host") or "some machine"
@@ -288,8 +280,6 @@ def detail_lines(
 
     goal = item.get("goal")
     if goal and goal.get("conditions"):
-        conditions = goal["conditions"]
-        done = sum(1 for c in conditions if condition_done(c))
         verdict = ""
         if goal.get("closed") and goal.get("verdict"):
             verdict = "  verdict: " + ("achieved" if goal["verdict"] == "achieved" else "failed")
@@ -299,7 +289,8 @@ def detail_lines(
             # 判定の後に開き直したgoal（verdictは前の判定のまま残る）
             verdict = "  being judged again"
         hint = "  y done / n not needed" if resolvable else ""
-        _section(out, f"Progress {progress_bar(done, len(conditions))} {done}/{len(conditions)}{verdict}{hint}", width)
+        # 条件の数は作業ごとにばらばらなので、割合の棒や n/m は出さない。残っている条件そのものを並べる
+        _section(out, f"Conditions{verdict}{hint}", width)
         if goal.get("statement"):
             out.extend(wrap_segments(parse_inline(goal["statement"]), width, ("  ", DIM)))
         out.extend(condition_lines(goal, width, resolvable))

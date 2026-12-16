@@ -60,7 +60,8 @@ def test_completed_child_counts_as_done_in_progress():
         {"id": 2, "statement": "見てもらう", "actor": "human", "state": "open", "bound_type": None},
     ]}
     lines = [render.plain(line) for line in render.detail_lines(_item(goal=goal), {}, 80, LABELS, [2], progress=None)]
-    assert any(line.startswith("Progress ■■■■■□□□□□ 1/2  y done / n not needed") for line in lines)
+    assert any(line.startswith("Conditions  y done / n not needed") for line in lines)
+    assert not any("1/2" in line or "held by" in line for line in lines)
     assert "      ■ Claude: 子  → #9 (Done)" in lines
     assert "  [1] □ You: 見てもらう" in lines
 

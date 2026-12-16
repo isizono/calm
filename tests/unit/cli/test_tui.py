@@ -675,3 +675,53 @@ async def test_g_on_work_outside_any_orch_shows_it_on_the_state_board(tmp_path):
         assert graph.view.selected == 51
         # 統合のある画面でも、左の並びの最後に面がある
         assert graph.orch_list.rows[-1].key == "board"
+
+
+@pytest.mark.asyncio
+async def test_help_opens_with_question_mark_or_h_and_lists_the_status_marks(tmp_path):
+    from src.cli.tui.widgets.dialogs import HelpDialog
+
+    client, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        for key in ("question_mark", "h"):
+            await pilot.press(key)
+            await pilot.pause()
+            assert isinstance(app.screen, HelpDialog)
+            shown = str(app.screen.query_one("#frame Static").render())
+            assert "Your answer / Your task" in shown and "◷" in shown and "↗" in shown
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, HelpDialog)
+        hints = str(app.query_one("#hints").render())
+        assert "help" in hints and "filter" in hints
+        assert "holder" not in hints and "rest" not in hints
+
+
+@pytest.mark.asyncio
+async def test_f_opens_a_filter_picker_and_enter_applies_the_choice(tmp_path):
+    from src.cli.tui.widgets.dialogs import FilterDialog
+
+    client, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        state = app.list_tab.state
+        await pilot.press("f")
+        await pilot.pause()
+        assert isinstance(app.screen, FilterDialog)
+        choices = app.screen.choices
+        assert choices[0][0] == "clear" and choices[1] == ("holder", "human", "Only what you hold")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, FilterDialog)
+        assert state.holder_filter == "human" and state.kind_filter is None
+        await pilot.press("f")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert state.holder_filter == "human"
+        await pilot.press("f")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not state.filters_active()

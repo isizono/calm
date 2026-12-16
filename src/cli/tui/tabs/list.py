@@ -155,7 +155,7 @@ class ListTab(Horizontal):
         elif state.filters_active():
             line.append(("Filter: " + state.filter_text() + "  Esc to clear", "accent"))
         else:
-            line.append(("/ words  f kind  H holder  d domain  O older  g graph  Enter answer/graph", "faint"))
+            line.append(("", "faint"))
         self.query_one("#list-filter", Static).update(palette.text(line))
 
     def _render_detail(self) -> None:
@@ -211,6 +211,9 @@ class ListTab(Horizontal):
         if name is None:
             return
         event.stop()
+        if name == "f":
+            self.app.pick_filter()
+            return
         self._run(state.handle_key(name))
 
     def on_row_list_selected(self, event: RowList.Selected) -> None:
