@@ -26,6 +26,7 @@ from itertools import permutations
 from src.cli.core import glyphs
 from src.cli.core.model import (
     BAD,
+    CLAUDE,
     DONE,
     GOAL,
     ORCH,
@@ -33,8 +34,10 @@ from src.cli.core.model import (
     RUN,
     YOU,
     Snapshot,
+    elapsed_text,
     layers,
     node_glyph,
+    node_kind,
     node_style,
     stop_label,
 )
@@ -93,6 +96,8 @@ class Node:
     pitch: int = ROW_PITCH
     # 段を2つ以上またぐ線の通り道（字は無い）
     via: bool = False
+    # 上に空ける行（状態ごとの面の見出しの分）
+    top: int = 0
 
     @property
     def label_lines(self) -> tuple[str, ...]:
@@ -127,7 +132,7 @@ class Node:
 
     @property
     def y(self) -> int:
-        return self.slot * self.pitch
+        return self.top + self.slot * self.pitch
 
     @property
     def stop_y(self) -> int:
@@ -643,3 +648,103 @@ def _stop_style(style: str) -> str:
     if style == LABEL:
         return STOP
     return style if style != "claude" else STOP
+
+
+# ---- 状態ごとの面（統合の線が無い作業を並べる） ----
+
+# (見出し, その様式, 入る止まり方)。空の列は出さない
+BOARD_COLUMNS = (
+    ("Your turn", YOU, frozenset({"ask", "human"})),
+    ("Running", RUN, frozenset({"live", "working"})),
+    ("Stuck", BAD, frozenset({"stalled", "dep", "external", "close", "judge", "children", "unstarted"})),
+    ("Not started", CLAUDE, frozenset({"idle"})),
+)
+# 1列に並べる点の上限（超えた分は列の下に数だけ出す）
+BOARD_COLUMN_CAP = 12
+BOARD_TOP = 2
+
+
+def board_columns(snapshot: Snapshot, activity_ids: list[int]) -> list[tuple[str, str, list[dict]]]:
+    """作業を状態の列に分ける。列の中は渡された順のまま。どの列にも入らない止まり方は最後の列へ。"""
+    columns: list[tuple[str, str, list[dict]]] = [(title, style, []) for title, style, _ in BOARD_COLUMNS]
+    for activity_id in activity_ids:
+        act = snapshot.activities.get(activity_id)
+        if act is None:
+            continue
+        kind = node_kind(act)
+        for n, (_title, _style, kinds) in enumerate(BOARD_COLUMNS):
+            if kind in kinds:
+                columns[n][2].append(act)
+                break
+        else:
+            columns[-1][2].append(act)
+    return [c for c in columns if c[2]]
+
+
+def board_stop(activity: dict) -> str:
+    """面の点の下の1行: 止まり方に、時刻の入っていないものには最後に触ってからの時間を添える。"""
+    label = stop_label(activity)
+    if node_kind(activity) in ("live", "stalled"):
+        return label
+    touched = elapsed_text(activity.get("last_touch_at"))
+    return f"{label} · {touched}" if touched else label
+
+
+def board(snapshot: Snapshot, activity_ids: list[int], width: int | None = None) -> Picture:
+    """統合の線が無い作業を、状態の列（Your turn・Running・Stuck・Not started）に並べる。
+
+    線は引かない。列の上に見出しと数、列に入りきらない分は列の下に「+N more」。"""
+    columns = board_columns(snapshot, activity_ids)
+    if not columns:
+        return Picture(rows=[])
+    nodes: dict[str | int, Node] = {}
+    overflow: dict[int, int] = {}
+    for layer, (_title, _style, acts) in enumerate(columns):
+        for slot, act in enumerate(acts[:BOARD_COLUMN_CAP]):
+            nodes[act["id"]] = Node(
+                act["id"], node_glyph(act), str(act.get("title") or ""), node_style(act), board_stop(act),
+                layer=layer, slot=slot, activity_id=act["id"], top=BOARD_TOP,
+            )
+        overflow[layer] = max(len(acts) - BOARD_COLUMN_CAP, 0)
+    plan = None
+    for fit in FITS if width is not None else FITS[:1]:
+        plan = _place(nodes, {}, {}, {}, fit)
+        right = max(n.x + n.footprint for n in nodes.values()) + 1
+        if width is None or right <= width:
+            plan.fits = True
+            break
+        plan.fits = False
+    assert plan is not None
+    picture = draw(nodes, [], plan)
+    xs = {n.layer: n.x for n in nodes.values()}
+    extra = 0
+    for layer in overflow:
+        if overflow[layer]:
+            column = [n for n in nodes.values() if n.layer == layer]
+            extra = max(extra, max(n.stop_y for n in column) + 2 - picture.height)
+    for _ in range(max(extra, 0)):
+        picture.rows.append([(" ", "")] * picture.width)
+    for layer, (title, style, acts) in enumerate(columns):
+        x = xs[layer]
+        room = max(plan.columns.get(layer, 0), 8)
+        _write(picture, x, 0, truncate(title, room - 3), style)
+        _write(picture, x + _width(truncate(title, room - 3)) + 1, 0, str(len(acts)), "faint")
+        if overflow[layer]:
+            bottom = max(n.stop_y for n in nodes.values() if n.layer == layer) + 1
+            _write(picture, x, bottom, f"+{overflow[layer]} more", "faint")
+    return picture
+
+
+def _write(picture: Picture, x: int, y: int, text: str, style: str) -> None:
+    """升目の行yの桁xから字を置く（幅をはみ出す分は置かない）。"""
+    if not (0 <= y < len(picture.rows)):
+        return
+    row = picture.rows[y]
+    for ch in text:
+        w = char_width(ch)
+        if x + w > len(row):
+            break
+        row[x] = (ch, style)
+        if w == 2:
+            row[x + 1] = ("", style)
+        x += w

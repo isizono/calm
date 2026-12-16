@@ -186,3 +186,36 @@ def test_wrap_label_folds_at_a_space_or_the_middle_and_keeps_long_vowel_marks_at
     assert graph.wrap_label("ルーターの設定", 12, 2) == ("ルーター", "の設定")
     assert graph.wrap_label("短い", 12, 2) == ("短い",)
     assert graph.wrap_label("一行だけの長い題を切る", 8, 1) == ("一行だ…",)
+
+
+# ---- 状態ごとの面 ----
+
+
+def test_board_lays_out_work_in_state_columns_without_lines():
+    from tests.unit.cli.fake import regular_world
+
+    snap = _snap(regular_world())
+    ids = [a["id"] for a in snap.open_work()[0]]
+    columns = graph.board_columns(snap, ids)
+    assert [c[0] for c in columns] == ["Your turn", "Running", "Stuck", "Not started"]
+    assert [len(c[2]) for c in columns] == [2, 3, 4, 6]
+    picture = graph.board(snap, ids, width=84)
+    assert picture.fits and picture.width <= 84
+    assert not picture.line_cells
+    assert set(picture.hits.values()) == set(ids)
+    assert picture.text().splitlines()[0].startswith("Your turn 2")
+    # 同じ列の点は縦に並ぶ
+    xs = {picture.nodes[a["id"]].x for a in columns[3][2]}
+    assert len(xs) == 1
+
+
+def test_board_leaves_out_empty_columns_and_counts_the_overflow():
+    w = World()
+    for n in range(graph.BOARD_COLUMN_CAP + 3):
+        w.act(n + 1, f"作業{n}", "idle", hours=n)
+    snap = _snap(w)
+    picture = graph.board(snap, sorted(snap.activities), width=80)
+    assert [c[0] for c in graph.board_columns(snap, sorted(snap.activities))] == ["Not started"]
+    assert len(picture.nodes) == graph.BOARD_COLUMN_CAP
+    assert "+3 more" in picture.text()
+    assert graph.board(snap, []).rows == []

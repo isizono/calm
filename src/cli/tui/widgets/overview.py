@@ -33,6 +33,9 @@ ACTION_LABELS = {
 
 
 def crumb_line(snapshot: Snapshot, activity_id: int | None) -> Line:
+    """統合からその作業までの道。統合を使っていないときは、統合に触れる言葉を出さない（空）。"""
+    if not snapshot.integrated:
+        return []
     if activity_id is None:
         return [("Not in any orchestration", "dim")]
     path = snapshot.path_of(activity_id)
@@ -48,7 +51,9 @@ def crumb_line(snapshot: Snapshot, activity_id: int | None) -> Line:
 
 def activity_body(snapshot: Snapshot, act: dict, width: int) -> list[Line]:
     out: list[Line] = []
-    out.append(crumb_line(snapshot, act["id"]))
+    crumb = crumb_line(snapshot, act["id"])
+    if crumb:
+        out.append(crumb)
     out.extend(wrap_segments([(str(act.get("title") or ""), "heading")], width, (node_glyph(act) + " ", node_style(act))))
     status = STATUS_LABELS.get(str(act.get("status") or ""), str(act.get("status") or ""))
     touched = age_text(act.get("last_touch_at"))
@@ -165,7 +170,8 @@ class Overview(Vertical):
     def show_ask(self, snapshot: Snapshot, ask: dict) -> None:
         self.kind, self.ref = "ask", int(ask["id_raw"])
         self.activity_id = snapshot.ask_activity(ask)
-        head: list[Line] = [crumb_line(snapshot, self.activity_id) if self.activity_id is not None else [("Not tied to any work", "dim")]]
+        crumb = crumb_line(snapshot, self.activity_id) if self.activity_id is not None else [("Not tied to any work", "dim")]
+        head: list[Line] = [crumb] if crumb else []
         head.append([(" Your answer ", "pill_you"), (f"  #{ask.get('id_raw')} · asked {age_text(ask.get('first_seen_at'))}", "dim")])
         head.append([("", "")])
         markdown = str(ask.get("question") or "")
@@ -186,7 +192,8 @@ class Overview(Vertical):
         act = q.activity or {}
         self.kind, self.ref = "task", q.key
         self.activity_id = act.get("id")
-        head: list[Line] = [crumb_line(snapshot, self.activity_id)]
+        crumb = crumb_line(snapshot, self.activity_id)
+        head: list[Line] = [crumb] if crumb else []
         head.append([(" Your task ", "pill_you"), (f"  since {age_text(q.age)}" if q.age else "", "dim")])
         head.append([("", "")])
         head.extend(wrap_segments([(q.title, "heading")], self.width))

@@ -1,5 +1,8 @@
 """List: 作業を Stuck・Running・All・Resting で絞り、右に詳しく出す。
 
+Stuck・All では、しばらく（14日）触られていない作業を最後の1行に畳む。O か、その行のEnter・
+ダブルクリックで下に開く・畳む。語で絞っている間は畳まない。
+
 キーは前の作業ボードと同じ（c s S p U y n f F H @ d o u z x、/ で語を絞る）。
 数字の 1〜4 はタブの切り替えに、PRの状態は P に移した。g でグラフに出す。
 R で題を付け直し、m でその作業のセッションへ一言送る（アプリ全体のキー）。
@@ -16,14 +19,19 @@ from textual.widgets import Input, Static
 from src.cli.core import workview
 from src.cli.core.text import text_width
 from src.cli.core.work import (
+    FOLD_ROW,
+    FOLDING_VIEWS,
     INPUT,
     INPUT_PROMPTS,
     INPUT_QUERY,
     PICK,
+    STALE_DAYS,
+    VIEW_ALL,
     VIEW_LABELS,
     VIEWS,
     Effect,
     ListState,
+    fold_text,
 )
 from src.cli.tui import palette
 from src.cli.tui.widgets.rows import Row, RowList
@@ -40,7 +48,7 @@ _KEY_NAMES = {
     "ctrl+u": "CTRL_U",
 }
 # 一覧の状態機械に渡す文字のキー（ほかの文字はタブの切り替えなどアプリのキーへ流す）
-_STATE_CHARS = frozenset("csSpUynfFH@douzxP/")
+_STATE_CHARS = frozenset("csSpUynfFH@douzxPO/")
 
 
 class ListTab(Horizontal):
@@ -118,8 +126,15 @@ class ListTab(Horizontal):
         self.query_one("#list-views", RowList).set_rows([Row(segments, hits=hits)])
         rows = []
         for r in state.rows:
+            if r.id == FOLD_ROW:
+                rows.append(Row([(" " + fold_text(state.folded, state.show_stale), "dim")], key=FOLD_ROW))
+                continue
             item = state.items[r.id]
-            rows.append(Row(workview.row_line(item, width, labels=state.kind_labels), key=r.id))
+            line = workview.row_line(item, width, labels=state.kind_labels)
+            if state.show_stale and state.folds() and state.stale(item):
+                # 畳んだ行の下の古い作業は、色を落として出す
+                line = [(text, "faint") for text, _ in line]
+            rows.append(Row(line, key=r.id))
         self.rows.set_rows(rows)
         if state.selected_id is not None:
             self.rows.select_key(state.selected_id, notify=False)
@@ -140,13 +155,23 @@ class ListTab(Horizontal):
         elif state.filters_active():
             line.append(("Filter: " + state.filter_text() + "  Esc to clear", "accent"))
         else:
-            line.append(("/ words  f kind  H holder  d domain  g graph  Enter answer/graph", "faint"))
+            line.append(("/ words  f kind  H holder  d domain  O older  g graph  Enter answer/graph", "faint"))
         self.query_one("#list-filter", Static).update(palette.text(line))
 
     def _render_detail(self) -> None:
         state = self.state
         body = self.query_one("#list-detail-body", Static)
         item = state.current
+        if item is None and state.on_fold_row:
+            action = "fold them again" if state.show_stale else "list them below"
+            body.update(palette.lines([
+                [(f"{state.folded} work untouched for {STALE_DAYS}+ days", "heading")],
+                [("", "")],
+                [("Still open, folded at the end so the recent work comes first.", "normal")],
+                [("", "")],
+                [("Enter or O", "key"), (f" {action}", "dim")],
+            ]))
+            return
         if item is None:
             body.update(palette.text([("Select a work to see it here", "dim")]))
             return
@@ -215,6 +240,21 @@ class ListTab(Horizontal):
         self._run(self.state.switch_view(view))
         self.render_all()
 
+    def toggle_stale(self) -> None:
+        self.state.toggle_stale()
+        self.render_all()
+
+    def show_older(self) -> None:
+        """畳んだ古い作業を開いて、その見出しの行を選ぶ（Graphから O で来たとき）。"""
+        state = self.state
+        if state.view not in FOLDING_VIEWS:
+            self._run(state.switch_view(VIEW_ALL))
+        state.show_stale = True
+        state.selected_id = FOLD_ROW
+        state.rebuild()
+        self.render_all()
+        self.rows.focus()
+
     def select(self, activity_id: int) -> None:
         self.state.jump_to(activity_id)
         self.render_all()
@@ -275,7 +315,7 @@ class ListTab(Horizontal):
 
     @property
     def selected_activity(self) -> int | None:
-        return self.state.selected_id
+        return self.state.selected_activity
 
 
 __all__ = ["ListTab"]

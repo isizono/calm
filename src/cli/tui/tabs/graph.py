@@ -1,6 +1,9 @@
 """Graph: 左に統合（またはゴールのまとまり）の並び、右に点と線、その下に選んだ点の欄。
 
 v（か上の Activities | Goals）で、作業のグラフとゴールどうしのつながりを切り替える。
+左の並びの最後の Work は、どの統合にも入っていない最近の作業を状態の列に並べた面（統合を
+使っていなければこれだけが出る）。しばらく（14日）触られていない作業は描かず、その下の行か O で
+Listタブの畳んだ行を開いて見せる。goalのつながりが無ければ、Activities | Goals の切り替えは出さない。
 点に載せると説明が出る。点を押すとグラフの下に欄が開き（グラフの幅はそのまま）、その点に対して:
 答える（askか人の作業で止まっている点）・題を変える・セッションへ送る・状態を変える・詳しく見る。
 矢印で点を選んでいる間は、グラフの下の1行にその点の要約を出す。
@@ -18,9 +21,10 @@ from textual.widgets import Button, Static
 from src.cli.core import glyphs, goals, tooltip
 from src.cli.core.model import Snapshot, node_glyph, node_style, stop_label
 from src.cli.core.text import text_width, truncate
+from src.cli.core.work import RESTING_STATUSES, STALE_DAYS
 from src.cli.tui import palette
 from src.cli.tui.widgets.answer import AnswerPane
-from src.cli.tui.widgets.graphview import ACTIVITIES, GOALS, GraphView
+from src.cli.tui.widgets.graphview import ACTIVITIES, BOARD, GOALS, GraphView
 from src.cli.tui.widgets.overview import Overview
 from src.cli.tui.widgets.rows import Row, RowList
 
@@ -29,6 +33,9 @@ if TYPE_CHECKING:
 
 MODE_LABELS = {ACTIVITIES: "Activities", GOALS: "Goals"}
 HINT = "hover for details · click a node to act · ←→↑↓ move"
+# 左の並びの、状態の面と、畳んだ古い作業の行の鍵（統合の行の鍵は作業のid）
+BOARD_ROW = "board"
+OLDER_ROW = "older"
 NODE_ACTIONS = (
     ("answer", "Answer"),
     ("rename", "Rename"),
@@ -86,6 +93,9 @@ class GraphTab(Horizontal):
         self.group_index = 0
         self.picked: int | None = None
         self.answering = False
+        # 状態の面に、古くても一度だけ載せる作業（g で古い作業を開いたとき）
+        self.board_pin: int | None = None
+        self.has_goal_links = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="graph-side", classes="panel"):
@@ -129,6 +139,10 @@ class GraphTab(Horizontal):
         return self.query_one("#graph-list", RowList)
 
     @property
+    def showing_board(self) -> bool:
+        return self.mode == ACTIVITIES and self.view.mode == BOARD
+
+    @property
     def drawer_open(self) -> bool:
         return bool(self.query_one("#graph-drawer").display)
 
@@ -146,8 +160,17 @@ class GraphTab(Horizontal):
             segments.append((" ", ""))
             x += w + 1
         segments.append((" v", "faint"))
-        self.query_one("#graph-mode", RowList).set_rows([Row(segments, hits=hits)])
-        self.query_one("#graph-side").border_title = "Orchestrations" if self.mode == ACTIVITIES else "Goal groups"
+        mode_row = self.query_one("#graph-mode", RowList)
+        mode_row.set_rows([Row(segments, hits=hits)])
+        # goalのつながりが1つも無ければ、Goalsの面は空なので切り替えを出さない
+        mode_row.display = self.has_goal_links or self.mode == GOALS
+        if self.mode == GOALS:
+            title = "Goal groups"
+        elif self.calm.loaded and not self.calm.snapshot.orchs(top_only=False):
+            title = "Work"
+        else:
+            title = "Orchestrations"
+        self.query_one("#graph-side").border_title = title
 
     def set_mode(self, mode: str) -> None:
         if mode == self.mode:
@@ -158,11 +181,18 @@ class GraphTab(Horizontal):
         self.update_from(self.calm.snapshot)
 
     def action_toggle_mode(self) -> None:
+        if self.mode == ACTIVITIES and not self.has_goal_links:
+            self.calm.notify_message("No goal links yet. They show here once a goal's condition is bound to another work")
+            return
         self.set_mode(GOALS if self.mode == ACTIVITIES else ACTIVITIES)
 
     # ---- 中身 ----
 
     def update_from(self, snapshot: Snapshot) -> None:
+        self.has_goal_links = bool(goals.groups(snapshot))
+        if self.mode == GOALS and not self.has_goal_links:
+            self.mode = ACTIVITIES
+        self._render_mode()
         if self.mode == GOALS:
             self._update_goals(snapshot)
         else:
@@ -170,6 +200,20 @@ class GraphTab(Horizontal):
         self.pane.refresh_from(snapshot)
         if self.picked is not None and self.drawer_open and not self.answering:
             self._fill_drawer(snapshot, self.picked)
+
+    def _board_ids(self, snapshot: Snapshot) -> tuple[list[int], int]:
+        """状態の面に載せる作業（どの統合にも入っていない、閉じていない、最近の作業）と、畳んだ古い作業の数。"""
+        recent: list[int] = []
+        old = 0
+        fresh, stale = snapshot.open_work()
+        for act in fresh + stale:
+            if not snapshot.is_standalone(act["id"]):
+                continue
+            if snapshot.stale(act) and act["id"] != self.board_pin:
+                old += 1
+            else:
+                recent.append(act["id"])
+        return recent, old
 
     def _update_orchs(self, snapshot: Snapshot) -> None:
         orchs = snapshot.orchs(top_only=False)
@@ -182,11 +226,34 @@ class GraphTab(Horizontal):
             tail: tuple[str, str] = (f" {yours} ", "pill_you") if yours else ("", "")
             title = truncate(str(o.get("title") or ""), 22 if not nested else 20)
             rows.append(Row([(("  " if nested else "") + mark + " ", "orch"), (title + " ", "normal"), tail], key=o["id"]))
+        board_ids, old = self._board_ids(snapshot)
+        if board_ids or old:
+            if rows:
+                rows.append(Row([("", "")]))
+            label = "Work by state" if orchs else "By state"
+            yours = sum(1 for a in board_ids if node_style(snapshot.activities[a]) == "you")
+            tail = (f" {yours} ", "pill_you") if yours else ("", "")
+            rows.append(Row([(glyphs.BOARD + " ", "accent"), (f"{label} ", "normal"), (f"{len(board_ids)} ", "dim"), tail], key=BOARD_ROW))
+        if old:
+            rows.append(Row([(f"  ▸ {old} older than {STALE_DAYS}d", "faint"), ("  O", "faint")], key=OLDER_ROW))
         self.orch_list.set_rows(rows)
+        if self.view.mode == BOARD or not orchs:
+            self._show_board(snapshot, board_ids)
+            return
         current = self.view.orch_id if self.view.mode == ACTIVITIES else None
         if current not in snapshot.activities and orchs:
             current = orchs[0]["id"]
         self._show(snapshot, current)
+
+    def _show_board(self, snapshot: Snapshot, board_ids: list[int] | None = None) -> None:
+        if board_ids is None:
+            board_ids = self._board_ids(snapshot)[0]
+        self.view.show_board(snapshot, board_ids)
+        self.orch_list.select_key(BOARD_ROW, notify=False)
+        main = self.query_one("#graph-main")
+        main.border_title = f"{glyphs.BOARD} Work by state · {len(board_ids)} touched in {STALE_DAYS}d"
+        main.border_subtitle = HINT + " · O older work"
+        self._info(snapshot)
 
     def _update_goals(self, snapshot: Snapshot) -> None:
         groups = goals.groups(snapshot)
@@ -237,7 +304,18 @@ class GraphTab(Horizontal):
         if orch_id is None:
             orch_id = snapshot.nearest_orch(activity_id)
         if orch_id is None:
-            self.calm.notify_message("This work is not in any orchestration", "warn")
+            act = snapshot.activities.get(activity_id) or {}
+            if act.get("status") == "completed" or act.get("status") in RESTING_STATUSES:
+                self.calm.notify_message("This work is not in any orchestration", "warn")
+                return
+            # どの統合にも入っていない作業は、状態の面で出す（古い作業もこのときだけ載せる）
+            self.board_pin = activity_id if snapshot.stale(act) else None
+            self.close_drawer()
+            self._update_orchs(snapshot)
+            self._show_board(snapshot)
+            self.view.select(activity_id)
+            self._info(snapshot)
+            self.view.focus()
             return
         # 入れ子の中にあれば、その入れ子を開いておく
         for node in snapshot.path_of(activity_id)[1:-1]:
@@ -381,10 +459,18 @@ class GraphTab(Horizontal):
     # ---- 左の並び・点 ----
 
     def on_row_list_selected(self, event: RowList.Selected) -> None:
-        if event.rows.id != "graph-list" or not isinstance(event.key, int):
+        if event.rows.id != "graph-list":
+            return
+        if event.key == BOARD_ROW:
+            event.stop()
+            self.close_drawer()
+            self._show_board(self.calm.snapshot)
+            return
+        if not isinstance(event.key, int):
             return
         event.stop()
         self.close_drawer()
+        self.board_pin = None
         if self.mode == GOALS:
             self._show_group(self.calm.snapshot, event.key)
         else:
@@ -393,6 +479,9 @@ class GraphTab(Horizontal):
     def on_row_list_activated(self, event: RowList.Activated) -> None:
         if event.rows.id == "graph-list":
             event.stop()
+            if event.key == OLDER_ROW:
+                self.calm.open_older_in_list()
+                return
             self.view.focus()
 
     def on_row_list_cell_clicked(self, event: RowList.CellClicked) -> None:

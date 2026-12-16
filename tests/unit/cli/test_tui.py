@@ -567,3 +567,111 @@ async def test_narrow_terminal_still_shows_the_lists_and_the_overview(tmp_path):
         assert app.has_class("-narrow")
         assert app.dashboard_tab.overview.kind == "ask"
         assert app.dashboard_tab.rows("dash-asks").size.height > 0
+
+
+# ---- 統合を使っていない使い手 ----
+
+
+def regular_app(tmp_path, old=0, **kwargs):
+    from tests.unit.cli.fake import regular_world
+
+    return make_app(tmp_path, FakeClient(regular_world(old=old)), **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_without_integration_the_dashboard_shows_work_and_hides_orch_only_parts(tmp_path):
+    _, app = regular_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        assert dash.plain
+        assert not dash.rows("dash-tasks").display and not dash.rows("dash-orchs").display
+        work = dash.rows("dash-standalone")
+        assert work.border_title == "Work · 15 touched in 14d"
+        texts = row_texts(work)
+        assert len(texts) == 15 and "untouched" not in " ".join(texts)
+        assert texts[0].startswith("● ログイン画面") and "Claude" in texts[0]
+        # Asksの欄はaskの数に合わせて縮み、作業の欄が広い
+        assert dash.rows("dash-asks").outer_size.height == 4
+        assert work.size.height > 15
+        header = str(app.query_one("#header").render())
+        assert "Your tasks" not in header and "Stuck 4" in header
+        # 概要に統合の道筋（Standalone等）を出さない
+        await click_row(pilot, work, 208)
+        assert "Standalone" not in str(dash.query_one("#ov-body").render())
+        assert "orchestration" not in str(dash.query_one("#ov-body").render())
+
+
+@pytest.mark.asyncio
+async def test_old_work_folds_into_one_row_that_o_or_enter_opens(tmp_path):
+    _, app = regular_app(tmp_path, old=300)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        work = dash.rows("dash-standalone")
+        texts = row_texts(work)
+        assert len(texts) == 16 and texts[-1].strip().startswith("▸ 300 untouched for 14+ days")
+        await click_row(pilot, work, "fold")
+        assert "300 open work untouched" in str(dash.query_one("#ov-body").render())
+        await pilot.press("enter")
+        await pilot.pause()
+        texts = row_texts(work)
+        assert len(texts) == 316 and texts[15].strip().startswith("▾ 300")
+        await pilot.press("O")
+        await pilot.pause()
+        assert len(row_texts(work)) == 16 and work.selected_key == "fold"
+
+
+@pytest.mark.asyncio
+async def test_without_orchs_the_graph_lays_work_out_by_state_and_hides_goal_mode(tmp_path):
+    _, app = regular_app(tmp_path, old=300, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        assert graph.showing_board
+        assert graph.query_one("#graph-side").border_title == "Work"
+        assert not graph.query_one("#graph-mode").display
+        picture = graph.view.picture
+        assert len(picture.nodes) == 15 and picture.fits
+        assert picture.text().splitlines()[0].split() == ["Your", "turn", "2", "Running", "3", "Stuck", "4", "Not", "started", "6"]
+        assert row_texts(graph.orch_list)[1].strip().startswith("▸ 300 older than 14d")
+        await pilot.press("v")
+        await pilot.pause()
+        assert graph.mode == ACTIVITIES and "No goal links" in str(app.query_one("#hints").render())
+        # 点を押すと、統合の点と同じく操作の欄が開く
+        view = graph.view
+        x, y = view.picture.where(205)
+        await pilot.click(view, offset=(x + 3, y))
+        await pilot.pause()
+        assert graph.drawer_open and graph.picked == 205
+        # 古い作業はListで開く
+        await pilot.press("escape")
+        await pilot.press("O")
+        await settle(app, pilot)
+        assert app.active_tab == "list"
+        state = app.list_tab.state
+        assert state.show_stale and state.on_fold_row
+
+
+@pytest.mark.asyncio
+async def test_asks_are_not_grouped_under_orchestration_headings_without_orchs(tmp_path):
+    _, app = regular_app(tmp_path, tab="asks")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        texts = row_texts(app.ask_tab.rows)
+        assert len(texts) == 2 and "orchestration" not in " ".join(texts)
+
+
+@pytest.mark.asyncio
+async def test_g_on_work_outside_any_orch_shows_it_on_the_state_board(tmp_path):
+    _, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        app.list_tab.select(51)
+        await pilot.press("g")
+        await settle(app, pilot)
+        graph = app.graph_tab
+        assert app.active_tab == "graph" and graph.showing_board
+        assert graph.view.selected == 51
+        # 統合のある画面でも、左の並びの最後に面がある
+        assert graph.orch_list.rows[-1].key == "board"

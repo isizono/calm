@@ -124,7 +124,11 @@ class AskTab(Horizontal):
         width = max(self.query_one("#ask-left").size.width - 4, 30)
         rows: list[Row] = []
         asks = self.current_asks()
-        if self.view == VIEW_OPEN:
+        if self.view == VIEW_OPEN and not snapshot.integrated:
+            # 統合を使っていなければ、統合ごとのまとまりの見出しは出さない（どれも「統合に入っていない」になる）
+            for _orch_id, _title, members in group_asks(snapshot, asks):
+                rows.extend(ask_row(a, width) for a in members)
+        elif self.view == VIEW_OPEN:
             for n, (orch_id, title, members) in enumerate(group_asks(snapshot, asks)):
                 if n:
                     rows.append(Row([("", "")]))

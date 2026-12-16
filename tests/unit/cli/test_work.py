@@ -271,3 +271,71 @@ def test_p_before_the_records_arrive_says_they_are_still_loading():
     board.set_progress(1, {"logs": [], "prs": []})
     board.handle_key("P")
     assert board.message == ("No PR URL in this work's records", st.WARN)
+
+
+# ---- しばらく触られていない作業を畳む ----
+
+OLD = st.STALE_HOURS + 24
+
+
+def test_stuck_and_all_fold_work_untouched_for_two_weeks_into_one_row_at_the_end():
+    board = _board(
+        _item(1, "stalled", hours=OLD + 500),
+        _item(2, "stalled", hours=30),
+        _item(3, "idle", "human", status="pending", hours=OLD),
+        _item(4, "idle", "human", status="pending", hours=5),
+    )
+    assert _ids(board) == [2, st.FOLD_ROW]
+    assert board.folded == 1
+    assert board.view_count(st.VIEW_STUCK) == 1  # 札の数は畳んだ分を数えない
+    board.switch_view(st.VIEW_ALL)
+    assert _ids(board) == [2, 4, st.FOLD_ROW]
+    assert board.folded == 2
+
+
+def test_o_and_enter_on_the_fold_row_show_the_old_work_newest_first_and_fold_it_again():
+    board = _board(_item(1, "stalled", hours=OLD + 500), _item(2, "stalled", hours=OLD), _item(3, "stalled", hours=30))
+    board.handle_key("O")
+    assert _ids(board) == [3, st.FOLD_ROW, 2, 1]
+    board.handle_key("END")
+    assert board.current["id"] == 1
+    board.handle_key("O")
+    # 開いた中を選んだまま畳むと、畳んだ行を選ぶ
+    assert _ids(board) == [3, st.FOLD_ROW]
+    assert board.on_fold_row and board.selected_activity is None
+    assert board.handle_key("ENTER") == []
+    assert _ids(board) == [3, st.FOLD_ROW, 2, 1]
+
+
+def test_work_waiting_on_you_running_work_and_orchs_with_fresh_children_never_fold():
+    board = _board(
+        _item(1, "ask", "human", hours=OLD),
+        _item(2, "live", hours=OLD),
+        _item(3, "children", hours=OLD, children=[4]),
+        _item(4, "working", hours=2, parents=[3]),
+        _item(5, "children", hours=OLD, children=[6]),
+        _item(6, "stalled", hours=OLD, parents=[5]),
+    )
+    board.switch_view(st.VIEW_ALL)
+    assert set(_ids(board)) == {1, 2, 3, 4, st.FOLD_ROW}
+    assert board.folded == 2
+
+
+def test_running_and_resting_views_do_not_fold():
+    board = _board(_item(1, "resting", status="snoozed", hours=OLD), include_resting=True)
+    board.switch_view(st.VIEW_RESTING)
+    assert _ids(board) == [1]
+    assert board.handle_key("O") == []
+    assert "Nothing here" in board.message[0]
+
+
+def test_a_word_filter_searches_the_old_work_too():
+    board = _board(_item(1, "stalled", hours=OLD, title="古いバッチ"), _item(2, "stalled", hours=3, title="新しい"))
+    board.set_query("バッチ")
+    assert _ids(board) == [1]
+
+
+def test_jumping_to_folded_work_opens_the_fold():
+    board = _board(_item(1, "stalled", hours=OLD), _item(2, "stalled", hours=3))
+    assert board.jump_to(1)
+    assert board.show_stale and board.current["id"] == 1

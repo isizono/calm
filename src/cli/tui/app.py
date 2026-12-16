@@ -65,7 +65,7 @@ TAB_HINTS: dict[str, list[tuple[str, str]]] = {
     "dashboard": [("↑↓", "move"), ("Tab", "next panel"), ("Enter", "jump"), ("R", "rename"), ("m", "message")],
     "graph": [("v", "activities/goals"), ("←→↑↓", "move"), ("Enter", "answer"), ("R", "rename"), ("m", "message"), ("Esc", "close")],
     "asks": [("←→", "open/triage/recent"), ("a", "answer"), ("w", "withdraw"), ("d", "dismiss"), ("e", "editor"), ("m", "message")],
-    "list": [("/", "filter"), ("f F", "kind"), ("H", "holder"), ("c", "done"), ("s S p", "rest"), ("R", "rename"), ("m", "message")],
+    "list": [("/", "filter"), ("f F", "kind"), ("H", "holder"), ("O", "older"), ("c", "done"), ("s S p", "rest"), ("R", "rename"), ("m", "message")],
 }
 NARROW_WIDTH = 100
 QUIT_WINDOW_SECONDS = 3.0
@@ -91,6 +91,7 @@ class CalmApp(App):
         Binding("g", "graph_here", "Graph", show=False),
         Binding("R", "rename", "Rename", show=False),
         Binding("m", "message", "Message", show=False),
+        Binding("O", "older", "Older work", show=False),
         Binding("slash", "search", "Filter", show=False),
         Binding("r", "reload", "Reload", show=False),
         Binding("q", "quit_guarded", "Quit", show=False),
@@ -218,6 +219,7 @@ class CalmApp(App):
         self.list_tab.update_from(data)
         self._render_counts()
         self._render_running()
+        self._render_hints()
         self._prune_drafts()
 
     def _prune_drafts(self) -> None:
@@ -576,6 +578,21 @@ class CalmApp(App):
             return
         self.exit()
 
+    def action_older(self) -> None:
+        """しばらく触られていない作業を開く・畳む（Listはタブの中で受ける）。"""
+        tab = self.active_tab
+        if tab == "dashboard":
+            self.dashboard_tab.toggle_stale()
+        elif tab == "graph":
+            self.open_older_in_list()
+        elif tab == "list":
+            self.list_tab.toggle_stale()
+
+    def open_older_in_list(self) -> None:
+        """Listタブで、畳んだ古い作業を開いて見せる。"""
+        self.action_tab("list")
+        self.list_tab.show_older()
+
     def action_goto_running(self) -> None:
         self.action_tab("list")
         self.list_tab.show_view("running")
@@ -599,11 +616,18 @@ class CalmApp(App):
 
         g = palette.glyph
         bg = palette.BG
+        # 人の作業待ち（goalの条件）は統合を使っていなければ出ない数なので、そのときは0なら出さない
+        show_tasks = not loaded or self.snapshot.integrated or bool(counts.get("tasks"))
+        tasks = (
+            f"[@click=app.goto_dashboard('dash-tasks')][{palette.GOLD}] {g(glyphs.KIND_GLYPHS['human'])} Your tasks [bold]{n('tasks')}[/] [/][/]"
+            if show_tasks
+            else ""
+        )
         text = (
             f"[bold {bg} on {palette.PRIMARY}] {g(glyphs.GOAL)} CALM [/] "
             f"[@click=app.goto_dashboard('dash-asks')][{palette.GOLD}] {g(glyphs.KIND_GLYPHS['ask'])} Asks [bold]{n('asks')}[/] [/][/]"
-            f"[@click=app.goto_dashboard('dash-tasks')][{palette.GOLD}] {g(glyphs.KIND_GLYPHS['human'])} Your tasks [bold]{n('tasks')}[/] [/][/]"
-            f"[@click=app.goto_running][{palette.SKY}] {g(glyphs.KIND_GLYPHS['live'])} Live [bold]{n('running')}[/] [/][/]"
+            + tasks
+            + f"[@click=app.goto_running][{palette.SKY}] {g(glyphs.KIND_GLYPHS['live'])} Live [bold]{n('running')}[/] [/][/]"
             f"[@click=app.goto_stuck][{palette.MUTED}] {g(glyphs.KIND_GLYPHS['stalled'])} Stuck [bold]{n('stuck')}[/] [/][/]"
         )
         if loaded and self.snapshot.generated_at:
@@ -647,7 +671,12 @@ class CalmApp(App):
             hints.update(palette.text([(" " + text, level)]))
             return
         segments: list[tuple[str, str]] = [(" ", "")]
-        for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), ("r", "reload"), ("q", "quit")]:
+        extra: list[tuple[str, str]] = []
+        if self.active_tab == "dashboard" and self.dashboard_tab.plain:
+            extra = [("O", "older")]
+        elif self.active_tab == "graph" and self.graph_tab.showing_board:
+            extra = [("O", "older")]
+        for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), *extra, ("r", "reload"), ("q", "quit")]:
             segments.append((f" {key} ", "key"))
             segments.append((f" {label}  ", "keydesc"))
         hints.update(palette.text(segments))

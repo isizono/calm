@@ -1,8 +1,10 @@
 """点と線のグラフを描く欄。並べ方は src.cli.core.graph（作業）と src.cli.core.goals（ゴール）にある。
 
-2つの見方:
+3つの見方:
 - 作業: 統合1つの子を、依存の順に点と線で
 - ゴール: つながったゴールのまとまりを、下位のゴール・横の依存の線で
+- 状態の面: どの統合にも入っていない最近の作業を、状態の列（あなたの番・動いている・止まっている・
+  未着手）に並べる（線は無い）
 
 欄の幅に収まるように並べる（段の間を詰め、題を2行に折り、短くする）。どうしても収まらない
 ときだけ横にスクロールする。幅が変われば並べ直す。
@@ -35,6 +37,7 @@ from src.cli.tui import palette
 PULSE_SECONDS = 0.6
 ACTIVITIES = "activities"
 GOALS = "goals"
+BOARD = "board"
 
 
 def merge_cells(cells: list[tuple[str, Style]]) -> list[Segment]:
@@ -89,6 +92,7 @@ class GraphView(ScrollView, can_focus=True):
         self.mode = ACTIVITIES
         self.orch_id: int | None = None
         self.goal_ids: list[int] = []
+        self.board_ids: list[int] = []
         self.expanded: set[int] = set()
         self.picture = graph.Picture(rows=[])
         self.selected: int | None = None
@@ -125,9 +129,21 @@ class GraphView(ScrollView, can_focus=True):
         self.goal_ids = list(goal_ids)
         self._layout()
 
+    def show_board(self, snapshot: Snapshot, activity_ids: list[int]) -> None:
+        if self.mode != BOARD:
+            self.selected = None
+            self.scroll_to(0, 0, animate=False)
+        self.mode = BOARD
+        self.orch_id = None
+        self.snapshot = snapshot
+        self.board_ids = list(activity_ids)
+        self._layout()
+
     def _draw(self, width: int | None) -> graph.Picture:
         if self.snapshot is None:
             return graph.Picture(rows=[])
+        if self.mode == BOARD:
+            return graph.board(self.snapshot, self.board_ids, width)
         if self.mode == GOALS:
             return goals.render(self.snapshot, self.goal_ids, width)
         if self.orch_id is None:
@@ -269,7 +285,11 @@ class GraphView(ScrollView, can_focus=True):
         width = self.size.width
         if not self.picture.rows:
             if y == 1:
-                empty = " Pick an orchestration on the left to draw it here" if self.mode == ACTIVITIES else " Pick a goal group on the left"
+                empty = {
+                    ACTIVITIES: " Pick an orchestration on the left to draw it here",
+                    GOALS: " Pick a goal group on the left",
+                    BOARD: " No open work was touched lately",
+                }[self.mode]
                 return Strip([Segment(empty, palette.style("dim"))]).crop(0, width)
             return Strip.blank(width)
         if not (0 <= n < len(self.picture.rows)):

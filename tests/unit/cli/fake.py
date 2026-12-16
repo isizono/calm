@@ -480,3 +480,75 @@ class FakeClient:
             "prs": [],
             "branches": [],
         }
+
+
+# ---- ふだんの使い手の形 ----
+# 統合を作らず（goalの依存も無い）、作業を閉じずに溜めていく使い方。
+
+REGULAR_TITLES = [
+    # (id, 題, 止まり方, 最後に触ってからの時間, 機械, 担い手, ドメイン)
+    (201, "ログイン画面のバリデーションを直す", "live", 0, "MacBook Pro", "claude_code", "app"),
+    (202, "決済APIのリトライを入れる", "live", 0, "dev-linux", "codex", "app"),
+    (203, "CIのキャッシュが効かない件", "working", 3, "MacBook Pro", "claude_code", "infra"),
+    (204, "READMEのセットアップ手順を更新", "stalled", 20, "MacBook Pro", "claude_code", "docs"),
+    (205, "通知メールの文面を見直す", "ask", 5, None, "claude_code", "app"),
+    (206, "Terraformのstateを分割する", "ask", 26, None, "claude_code", "infra"),
+    (207, "Slack連携のトークン更新", "stalled", 40, "MacBook Pro", "claude_code", "infra"),
+    (208, "検索のインデックス再構築", "idle", 50, None, "claude_code", "app"),
+    (209, "ダークモードの配色を詰める", "idle", 70, None, "claude_code", "app"),
+    (210, "依存パッケージの更新", "stalled", 100, "dev-linux", "codex", "infra"),
+    (211, "週報のテンプレを作る", "idle", 150, None, "claude_code", "docs"),
+    (212, "E2Eテストのflakyを潰す", "stalled", 200, "dev-linux", "codex", "app"),
+    (213, "請求書PDFのレイアウト崩れ", "idle", 260, None, "claude_code", "app"),
+    (214, "社内勉強会の資料", "idle", 290, None, "claude_code", "docs"),
+    (215, "ステージングのDBを入れ替える", "idle", 330, None, "claude_code", "infra"),
+]
+
+# 古いまま開いている作業の題（番号を付けて300件に増やす）
+OLD_TITLE_STEMS = [
+    "バッチの失敗を調べる", "画面の文言を直す", "管理画面の権限を整理", "ログの出し方を揃える",
+    "APIの型を書き直す", "テストを足す", "設定ファイルの整理", "古いブランチの掃除",
+    "パフォーマンス計測", "エラーメッセージの改善", "ドキュメントの誤字", "監視のアラート調整",
+]
+
+
+def regular_world(old: int = 0, seed: int = 7) -> World:
+    """ふだんの使い手のデータ。統合もgoalの依存も無い、ふつうの作業が15件ほど。
+
+    oldを渡すと、1〜12か月触られていない pending・in_progress の作業をその数だけ足す
+    （閉じずに溜まった作業）。"""
+    import random
+
+    rng = random.Random(seed)
+    w = World()
+    for id, title, kind, hours, host, harness, domain in REGULAR_TITLES:
+        alias = None
+        w.act(
+            id, title, kind, hours=hours, host=host, harness=harness, alias=alias,
+            started_min=25 if harness == "codex" else 8, tags=(f"domain:{domain}", "intent:build"),
+            reason="in_progressのまま触られていない" if kind == "stalled" else "",
+        )
+        if host is None:
+            # askで止まっているだけの作業は、後ろのセッションを持たない
+            w.acts[id]["sessions"] = []
+    for n in range(old):
+        id = 1000 + n
+        hours = rng.randint(24 * 30, 24 * 365)
+        status = rng.choice(("pending", "pending", "in_progress"))
+        kind = "stalled" if status == "in_progress" else "idle"
+        title = f"{OLD_TITLE_STEMS[n % len(OLD_TITLE_STEMS)]} その{n // len(OLD_TITLE_STEMS) + 1}"
+        w.act(id, title, kind, status=status, hours=hours, tags=(f"domain:{rng.choice(('app', 'infra', 'docs'))}", "intent:build"),
+              reason="in_progressのまま触られていない" if kind == "stalled" else "")
+        w.acts[id]["sessions"] = []
+        w.acts[id]["log_days"] = [0] * 14
+    w.ask(
+        301,
+        "通知メールの件名、どちらにする？",
+        205,
+        choices=["A 【重要】を付ける", "B 付けない"],
+        recommended="B 付けない",
+        context="開封率を上げたいが、毎回【重要】だと埋もれる。",
+        minutes=5 * 60,
+    )
+    w.ask(302, "stateの分け方、環境ごと？サービスごと？", 206, choices=["環境ごと", "サービスごと"], context="今は1つのstateに全部入っている。", minutes=26 * 60)
+    return w

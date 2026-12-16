@@ -77,6 +77,13 @@ RESOLVABLE_ACTORS = ("human", "external")
 # 人が一覧から済み・不要にしない束縛（子の作業や記録が済めば済む）。サーバーも同じ範囲を断る
 _UNRESOLVABLE_BOUND_TYPES = ("activity", "decision", "log", "material")
 RESTING_STATUSES = ("snoozed", "shelved")
+# これだけ触られていない作業は、一覧の終わりの1行（畳んだ行）にまとめる
+STALE_DAYS = 14
+STALE_HOURS = STALE_DAYS * 24
+# 畳んだ行の行のid（作業のidは正の数）
+FOLD_ROW = -1
+# 畳む表示（寝かせは自分で寝かせたものなので畳まない。動いているものは古くならない）
+FOLDING_VIEWS = (VIEW_STUCK, VIEW_ALL)
 # 状態を変えるキー。まとめて届いたときは受け付けない
 _WRITE_KEYS = frozenset({"s", "S", "p", "U"})
 
@@ -116,6 +123,36 @@ def _age(item: dict) -> int:
     return hours if isinstance(hours, int) else -1
 
 
+def is_stale(item: dict, items: dict[int, dict] | None = None, _seen: frozenset[int] = frozenset()) -> bool:
+    """しばらく（STALE_HOURS）触られていない、閉じていない作業か。
+
+    人の番（ask・人の作業）と動いているものは古くても畳まない。統合は、子に新しいものが
+    あれば畳まない（子が動いている統合を隠さない）。"""
+    if item.get("status") == "completed":
+        return False
+    hours = item.get("hours_since_touch")
+    if not isinstance(hours, int) or hours <= STALE_HOURS:
+        return False
+    if (item.get("stop") or {}).get("kind") in ("ask", "human", *RUNNING_KINDS):
+        return False
+    if items is not None:
+        seen = _seen | {item["id"]}
+        for kid in item.get("children") or []:
+            child = items.get(kid)
+            if kid in seen or child is None or child.get("status") == "completed":
+                continue
+            if not is_stale(child, items, seen):
+                return False
+    return True
+
+
+def fold_text(count: int, shown: bool) -> str:
+    """畳んだ行の文。"""
+    mark = "▾" if shown else "▸"
+    action = "O to fold" if shown else "O or Enter to show"
+    return f"{mark} {count} untouched for {STALE_DAYS}+ days · {action}"
+
+
 def stuck_sort_key(item: dict) -> tuple:
     """人が持っているものを先に、同じ担い手なら止まり方の順、その中では長く止まっている順。"""
     stop = item.get("stop") or {}
@@ -126,6 +163,10 @@ def all_sort_key(item: dict) -> tuple:
     stop = item.get("stop") or {}
     return (_kind_rank(stop.get("kind", "")), -_age(item), item["id"])
 
+
+def stale_sort_key(item: dict) -> tuple:
+    """畳んだ作業の中は、最後に触ったのが新しい順。"""
+    return (_age(item), item["id"])
 
 
 
@@ -167,6 +208,10 @@ class ListState:
     last_change: tuple[int, str] | None = None
     # o で根っこへ飛んだ元の作業と、何番目の根っこにいるか。続けて o を押すと次の根っこへ
     root_hop: tuple[int, int, int] | None = None
+    # しばらく触られていない作業を畳んだ行の下に開いているか（O か畳んだ行のEnterで切り替え）
+    show_stale: bool = False
+    # 今の表示で畳んだ作業の数
+    folded: int = 0
 
     # ---- 参照 ----
 
@@ -175,6 +220,18 @@ class ListState:
         if 0 <= self.index < len(self.rows):
             return self.items.get(self.rows[self.index].id)
         return None
+
+    @property
+    def on_fold_row(self) -> bool:
+        return 0 <= self.index < len(self.rows) and self.rows[self.index].id == FOLD_ROW
+
+    @property
+    def selected_activity(self) -> int | None:
+        """選んでいる作業のid（畳んだ行を選んでいればNone）。"""
+        return None if self.selected_id == FOLD_ROW else self.selected_id
+
+    def stale(self, item: dict) -> bool:
+        return is_stale(item, self.items)
 
     def domains(self) -> list[str]:
         found: set[str] = set()
@@ -202,7 +259,15 @@ class ListState:
         return self.kind_labels.get(kind, kind)
 
     def view_count(self, view: str) -> int:
-        return len(self._pool(view))
+        """表示の札に出す数。畳む表示では畳んだ作業を数えない（畳んだ行がその数を出す）。"""
+        pool = self._pool(view)
+        if view in FOLDING_VIEWS:
+            pool = [i for i in pool if not self.stale(i)]
+        return len(pool)
+
+    def folds(self) -> bool:
+        """今の表示で古い作業を畳むか。語で絞っているときは、古いものも探せるよう畳まない。"""
+        return self.view in FOLDING_VIEWS and not self.query
 
     def _hidden_in_all(self) -> set[str]:
         """全部の表示に出さないstatus。寝かせた作業は、寝かせを出していないときも親・子としては届く。"""
@@ -256,8 +321,17 @@ class ListState:
         """表示・絞り込みから行を作り直す。選んでいたアクティビティは選んだままにする。"""
         keep = self.selected_id
         key = {VIEW_STUCK: stuck_sort_key, VIEW_RUNNING: running_sort_key}.get(self.view, all_sort_key)
-        pool = self._pool(self.view)
-        self.rows = [Row(id=i["id"]) for i in sorted((i for i in pool if self._matches(i)), key=key)]
+        pool = [i for i in self._pool(self.view) if self._matches(i)]
+        old: list[dict] = []
+        if self.folds():
+            old = [i for i in pool if self.stale(i)]
+            pool = [i for i in pool if not self.stale(i)]
+        self.folded = len(old)
+        self.rows = [Row(id=i["id"]) for i in sorted(pool, key=key)]
+        if old:
+            self.rows.append(Row(id=FOLD_ROW))
+            if self.show_stale:
+                self.rows.extend(Row(id=i["id"]) for i in sorted(old, key=stale_sort_key))
         # 選んでいた作業が見えなくなったら、先頭へ飛ばず同じ位置（はみ出すなら最後）の行を選ぶ
         if keep is not None:
             for n, row in enumerate(self.rows):
@@ -296,6 +370,12 @@ class ListState:
                 self.index = n
                 self._sync_selected()
                 return True
+        if self.folds() and not self.show_stale and self._matches(self.items[activity_id]) and self.items[activity_id] in self._pool(self.view):
+            # 今の表示で畳んだ行の下にある: 開いてそれを選ぶ
+            self.show_stale = True
+            self.selected_id = activity_id
+            self.rebuild()
+            return self.current is not None and self.current["id"] == activity_id
         self.view = VIEW_ALL
         self.kind_filter = self.holder_filter = self.domain_filter = None
         self.query = ""
@@ -304,6 +384,8 @@ class ListState:
             self.show_done = True
         if status in RESTING_STATUSES:
             self.view = VIEW_RESTING
+        if self.stale(self.items[activity_id]):
+            self.show_stale = True
         self.selected_id = activity_id
         self.rebuild()
         if self.current is None or self.current["id"] != activity_id:
@@ -357,6 +439,8 @@ class ListState:
             return self.switch_view(VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)])
         elif key == "LEFT":
             return self.switch_view(VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)])
+        elif key == "O" or (key == "ENTER" and self.on_fold_row):
+            self.toggle_stale()
         elif key == "ENTER":
             if item is not None and item.get("asks"):
                 return [Effect("answer", activity_id=item["id"], ask_id=item["asks"][0]["id"])]
@@ -426,6 +510,17 @@ class ListState:
         elif key in ("y", "n"):
             self._start_resolve(item, INPUT_SATISFY if key == "y" else INPUT_WAIVE)
         return []
+
+    def toggle_stale(self) -> None:
+        """しばらく触られていない作業を、畳んだ行の下に出す・畳む。"""
+        if not self.folds() or not any(self.stale(i) for i in self._pool(self.view) if self._matches(i)):
+            self.set_message(f"Nothing here is untouched for {STALE_DAYS}+ days")
+            return
+        self.show_stale = not self.show_stale
+        if not self.show_stale and self.current is not None and self.stale(self.current):
+            # 開いた中の作業を選んだまま畳んだ: 畳んだ行を選ぶ
+            self.selected_id = FOLD_ROW
+        self.rebuild()
 
     def _can_change(self, item: dict | None) -> bool:
         if item is None:

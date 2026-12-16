@@ -100,3 +100,19 @@ def test_old_entrances_open_their_tab_and_pass_url_list_and_here(monkeypatch, ol
     module = importlib.import_module(old)
     assert module.main(["--url", "http://x", "--list", "--view", "tree", "--resting", "--here"]) == 0
     assert seen == [["--tab", tab, "--url", "http://x", "--list", "--here"]]
+
+
+def test_list_for_a_regular_user_shows_recent_work_and_counts_the_old(capsys):
+    from tests.unit.cli.fake import regular_world
+
+    client = FakeClient(regular_world(old=300))
+    assert cli.print_list(client, "dashboard") == 0
+    out = capsys.readouterr().out
+    assert "Work: 15" in out and "Your tasks" not in out and "Standalone" not in out
+    assert "300 more untouched for 14+ days" in out
+    assert cli.print_list(client, "graph") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Your turn: 2") and "Not started: 6" in out and "Orchestrations" not in out
+    assert cli.print_list(client, "list") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Stuck: 6") and "94 more untouched for 14+ days" in out

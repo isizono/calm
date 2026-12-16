@@ -464,7 +464,7 @@ class AnswerPane(Vertical):
         snapshot = self.snapshot or self.calm.snapshot
         activity_id = target.activity_id
         path = snapshot.ask_path(self.ask) if self.ask is not None else (snapshot.path_of(activity_id) if activity_id else [])
-        crumb.update(self._crumb(path, width))
+        crumb.update(self._crumb(path, width, snapshot.integrated))
         chain.set_rows(self._chain_rows(snapshot, path, activity_id))
         chain.display = bool(chain.rows)
         if self.ask is not None:
@@ -503,9 +503,9 @@ class AnswerPane(Vertical):
         self.query_one("#send", Button).disabled = True
         self.update_status()
 
-    def _crumb(self, path: list[dict], width: int) -> Text:
+    def _crumb(self, path: list[dict], width: int, integrated: bool = True) -> Text:
         if not path:
-            return palette.text([("Not in any orchestration", "dim")])
+            return palette.text([("Not in any orchestration" if integrated else "Not tied to any work", "dim")])
         parts: list[tuple[str, str]] = []
         for n, node in enumerate(path):
             if n:

@@ -4,6 +4,7 @@
 - Claude・外部の番で止まってる: 止まっている作業のうち、人の番（ask・人の作業）でも統合でもないもの
 - 動いている: 作業中（セッションが触っている）を先に、進行中を後に
 - 単発の作業: どの統合にも入っていない、閉じていない、最近触った作業（新しい順）
+- 統合を使っていないとき（統合もgoalの条件も無い）の、最近の作業と、しばらく触られていない作業
 - 統合ごとの子の並び（依存の深さ順）と、それを1行にした鎖
 """
 from __future__ import annotations
@@ -17,7 +18,9 @@ from src.cli.core.work import (
     KIND_LABELS,
     RESTING_STATUSES,
     RUNNING_KINDS,
+    is_stale,
     resolvable_conditions,
+    stale_sort_key,
     stuck_sort_key,
 )
 
@@ -151,6 +154,8 @@ class Snapshot:
         self.version: str | None = data.get("version")
         self.generated_at: str | None = data.get("generated_at")
         self._queue: list[QueueItem] | None = None
+        self._integrated: bool | None = None
+        self._stale: dict[int, bool] = {}
 
     # ---- 道（統合からその作業まで） ----
 
@@ -269,12 +274,60 @@ class Snapshot:
         found.sort(key=lambda a: (_invert(str(a.get("last_touch_at") or "")), a["id"]))
         return found[:cap], max(len(found) - cap, 0)
 
+    @property
+    def integrated(self) -> bool:
+        """統合を使っているか: 開いた統合か、条件の付いた開いたgoalが1つでもある。
+
+        無ければ（ふつうの作業だけ）、画面は統合の鎖・人の作業待ちの欄を出さず、最近の作業を主に出す。"""
+        if self._integrated is None:
+            self._integrated = self._find_integration()
+        return self._integrated
+
+    def _find_integration(self) -> bool:
+        for a in self.activities.values():
+            if a.get("status") == "completed" or a.get("status") in RESTING_STATUSES:
+                continue
+            if a.get("is_orch"):
+                return True
+            goal = a.get("goal") or {}
+            if goal.get("conditions") and not goal.get("closed"):
+                return True
+        return False
+
+    def stale(self, activity: dict) -> bool:
+        """しばらく（14日）触られていない作業か（src.cli.core.work.is_stale）。"""
+        key = activity.get("id")
+        if not isinstance(key, int):
+            return is_stale(activity, self.activities)
+        if key not in self._stale:
+            self._stale[key] = is_stale(activity, self.activities)
+        return self._stale[key]
+
+    def open_work(self) -> tuple[list[dict], list[dict]]:
+        """閉じていない・寝かせていない作業を、最近のもの（新しい順）と、しばらく触られていないもの
+        （その中も新しい順）に分ける。統合を使っていないときのDashboardの主な欄。"""
+        recent: list[dict] = []
+        old: list[dict] = []
+        for act in self.activities.values():
+            if act.get("status") == "completed" or act.get("status") in RESTING_STATUSES or act.get("is_orch"):
+                continue
+            (old if self.stale(act) else recent).append(act)
+
+        def key(a: dict) -> tuple:
+            # 作業中を先に、その中・残りは最後に触ったのが新しい順
+            return (0 if node_kind(a) == "live" else 1, _invert(str(a.get("last_touch_at") or "")), a["id"])
+
+        return sorted(recent, key=key), sorted(old, key=stale_sort_key)
+
     def stuck_elsewhere(self) -> list[dict]:
-        """止まっている作業のうち、人の番でも統合でもないもの（Claudeか外部が持っている）。"""
+        """止まっている作業のうち、人の番でも統合でもないもの（Claudeか外部が持っている）。
+
+        しばらく（14日）触られていないものは数えない（一覧で畳んである）。"""
         found = [
             a
             for a in self.activities.values()
             if a.get("stuck")
+            and not self.stale(a)
             and node_kind(a) not in YOUR_KINDS
             and (a.get("stop") or {}).get("holder") != "human"
             and not a.get("is_orch")

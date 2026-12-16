@@ -109,3 +109,35 @@ def test_standalone_recent_keeps_open_work_outside_orchs_touched_within_a_day_ne
     assert "閉じた単発" not in titles and "古い単発" not in titles
     assert all(snap.is_standalone(a["id"]) for a in shown)
     assert not snap.is_standalone(4) and not snap.is_standalone(1)
+
+
+# ---- 統合を使っていないとき ----
+
+
+def test_sample_with_orchs_is_integrated_and_regular_users_work_is_not():
+    from tests.unit.cli.fake import regular_world
+
+    assert _snap().integrated
+    assert not _snap(regular_world()).integrated
+    w = World()
+    w.act(1, "ひとつ", "human")
+    w.human_task(1, "確かめる")
+    assert _snap(w).integrated  # 条件の付いたgoalがあれば、人の作業待ちが出るので統合として扱う
+
+
+def test_open_work_puts_live_first_then_newest_and_folds_untouched_work():
+    from tests.unit.cli.fake import regular_world
+
+    snap = _snap(regular_world(old=30))
+    recent, old = snap.open_work()
+    assert [a["id"] for a in recent[:2]] == [201, 202]
+    assert len(recent) == 15 and len(old) == 30
+    hours = [a["hours_since_touch"] for a in old]
+    assert hours == sorted(hours)  # 畳んだ中も新しい順
+    assert all(snap.stale(a) for a in old)
+
+
+def test_stuck_count_leaves_out_work_untouched_for_two_weeks():
+    from tests.unit.cli.fake import regular_world
+
+    assert _snap(regular_world()).counts()["stuck"] == _snap(regular_world(old=300)).counts()["stuck"] == 4

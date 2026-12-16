@@ -15,10 +15,11 @@ import sys
 from pathlib import Path
 
 from src.cli.core.client import DEFAULT_URL, CalmClient, CalmError
+from src.cli.core.graph import board_columns, board_stop
 from src.cli.core.model import Snapshot
 from src.cli.core.server_keeper import REPO_ROOT, ServerKeeper, installed_plugin_root
 from src.cli.core.text import plain, summarize, truncate
-from src.cli.core.work import VIEW_LABELS, ListState
+from src.cli.core.work import FOLD_ROW, STALE_DAYS, VIEW_LABELS, ListState
 from src.cli.core.workview import row_line
 
 URL_ENV = "CALM_TUI_URL"
@@ -84,14 +85,26 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
     if tab == "list":
         state = ListState()
         state.set_board(data)
-        print(f"{VIEW_LABELS[state.view]}: {len(state.rows)}")
+        print(f"{VIEW_LABELS[state.view]}: {state.view_count(state.view)}")
         for row in state.rows:
+            if row.id == FOLD_ROW:
+                print(f"{state.folded} more untouched for {STALE_DAYS}+ days")
+                continue
             print(plain(row_line(state.items[row.id], width, labels=state.kind_labels)).rstrip())
         return 0
     if tab == "asks":
         print(f"Open asks: {snapshot.ask_counts.get('open', len(snapshot.asks))}")
         for ask in snapshot.asks:
             print(f"#{ask.get('id_raw')}  {truncate(summarize(str(ask.get('question') or '')), width - 20)}")
+        return 0
+    if tab == "graph" and not snapshot.integrated:
+        recent, old = snapshot.open_work()
+        for title, _style, acts in board_columns(snapshot, [a["id"] for a in recent]):
+            print(f"{title}: {len(acts)}")
+            for act in acts:
+                print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {board_stop(act)}")
+        if old:
+            print(f"{len(old)} more untouched for {STALE_DAYS}+ days")
         return 0
     if tab == "graph":
         orchs = snapshot.orchs()
@@ -104,6 +117,14 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
     print(f"Asks: {len(asks)}")
     for q in asks:
         print(f"  {truncate(q.title, width - 20)}")
+    if not snapshot.integrated:
+        recent, old = snapshot.open_work()
+        print(f"Work: {len(recent)}")
+        for act in recent:
+            print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {act.get('last_touch_at') or ''}")
+        if old:
+            print(f"  {len(old)} more untouched for {STALE_DAYS}+ days")
+        return 0
     tasks = snapshot.your_tasks()
     print(f"Your tasks: {len(tasks)}")
     for q in tasks:
