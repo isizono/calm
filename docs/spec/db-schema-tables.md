@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0106）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0107）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1580,7 +1580,7 @@ CREATE TABLE "session_mark_counters" (
   day TEXT NOT NULL,
   harness TEXT NOT NULL,
   name TEXT NOT NULL CHECK (name IN (
-    'marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed',
+    'marks_written', 'cwd_unavailable', 'cwd_read', 'header_rejected', 'write_failed',
     'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks',
     'match_failed', 'deliver_failed', 'jobs_dropped')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),

@@ -779,9 +779,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 書き込みは応答の外。ツール呼び出しの経路ではヘッダーを読んで前回と同じかをメモリで比べるだけで、解読・書き込み・ログからの抜き出しは台帳の別スレッド（`session_touch_middleware`の recorder）が後から行う（`src/middleware/session_marks_middleware.py`）
 - 同じヘッダーにある harness・host で、台帳の行の空いている列を埋める（別の機械のlauncherは登録が届かず、ツール呼び出しで作った行が空のままになるため。会話識別子のある行の harness は部分一意索引に使うので触らない）
 - 掃除（`session_marks_service.cleanup_stale_marks`、書き込みのついでに1時間に1回まで）: `error`・`resource`は7日書かれていないもの、`repo`・`branch`・`file`は終わった（または台帳に無い）セッションの7日書かれていないものを消す
-- `session_mark_counters`はランタイム（harness、分からなければ`unknown`）・日（UTC）ごとの数え上げで、黙って壊れていないかを見回りが読む（`session_marks_service.get_counters`。日ごとなので「直近24時間」は今日と昨日の行で見る）。`marks_written`は書いた目印の数、`cwd_unavailable`はlauncherが作業フォルダを読めなかった回数（ヘッダーで送られる）、`header_rejected`は壊れた・大きすぎるヘッダー、`write_failed`は書き込みの失敗。突き合わせと知らせ（3.42）の分は、`matched_strong`・`matched_medium`（突き合わせのたびに、強い／中くらいの一致があった相手の数）、`notes_queued`（積んだ知らせ）、`notes_delivered`（届けた知らせ）、`urgent_asks`（急ぎで積んだask）、`match_failed`（突き合わせの失敗）、`deliver_failed`（届ける読み書きの失敗。応答はそのまま返す）。`jobs_dropped`は応答の外の仕事の列があふれて捨てた数。ランタイムは知らせの宛先の側
+- `session_mark_counters`はランタイム（harness、分からなければ`unknown`）・日（UTC）ごとの数え上げで、黙って壊れていないかを見回り（`scripts/patrol.py`が`/api/shared-awareness/health`を呼び、`src/services/shared_awareness_health.py`が判定する）が読む。日ごとなので「直近24時間」は今日と昨日の行で見る。`marks_written`は書いた目印の数、`cwd_unavailable`はlauncherが作業フォルダを読めなかった回数（ヘッダーで送られる）、`cwd_read`は作業フォルダを読めたと報告した（`cwd_miss`が0の）ヘッダーの数（読めなかった回の割合を見る分母）、`header_rejected`は壊れた・大きすぎるヘッダー、`write_failed`は書き込みの失敗。突き合わせと知らせ（3.42）の分は、`matched_strong`・`matched_medium`（突き合わせのたびに、強い／中くらいの一致があった相手の数）、`notes_queued`（積んだ知らせ）、`notes_delivered`（届けた知らせ）、`urgent_asks`（急ぎで積んだask）、`match_failed`（突き合わせの失敗）、`deliver_failed`（届ける読み書きの失敗。応答はそのまま返す）。`jobs_dropped`は応答の外の仕事の列があふれて捨てた数。ランタイムは知らせの宛先の側
 
-関連 migration: 0105_add_session_marks, 0106_add_session_notes
+関連 migration: 0105_add_session_marks, 0106_add_session_notes, 0107_session_mark_counters_add_cwd_read
 
 カラム一覧・インデックス: `db-schema-tables.md` の `session_marks`・`session_mark_counters` 節参照。
 

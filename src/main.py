@@ -58,6 +58,7 @@ from src.services import (
     session_ledger_service,
     session_registry_service,
     session_roster_service,
+    shared_awareness_health,
     signal_service,
     skill_card_service,
     subject_service,
@@ -3165,6 +3166,25 @@ async def http_set_stop_reason(request: Request) -> JSONResponse:
         activity_id, reason, holder or None, source="patrol", seen_touch_at=seen
     )
     return _board_result_response(result, "http_set_stop_reason")
+
+
+@mcp.custom_route("/api/shared-awareness/health", methods=["GET", "POST"])
+async def http_shared_awareness_health(request: Request) -> JSONResponse:
+    """手元の見回り（scripts/patrol.py）が、共有意識が黙って壊れていないかを確かめる。
+
+    GETは読むだけ。POSTは同じ結果を返し、挙がった異常をシグナルに書く（signals に結果）。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    try:
+        result = shared_awareness_health.check()
+        if request.method == "POST":
+            result["signals"] = shared_awareness_health.report(result["alarms"])
+    except (sqlite3.Error, ValueError) as e:
+        logger.error("http_shared_awareness_health: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
 
 
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])

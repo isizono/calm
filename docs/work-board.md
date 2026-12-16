@@ -91,6 +91,7 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 | GET | `/api/activities/{activity_id}/progress` | 記録（新しい順12件と本文の頭）・決めたこと・資材・セッション・拾ったPRとブランチ |
 | POST | `/api/activities/{activity_id}/status` | `{"status": "completed|snoozed|shelved|pending|in_progress", "reason": ...}`。reasonは完了のときだけ受け付ける |
 | POST | `/api/activities/{activity_id}/stop-reason` | `{"reason": ..., "holder": "human|claude|external", "seen_touch_at": ...}`。見回り（下の「見回り」）が止まっている理由と誰の手かを書き置く。書いた主体は`patrol`になる（bodyで主体は選べない）。reasonが空文字なら消す（holderは渡さない）。作業の最後に触った時刻は変えない。作業者の理由がまだ使われている、または`seen_touch_at`（ボードで読んだ`last_touch_at`）の後に作業が触られていれば409 |
+| GET / POST | `/api/shared-awareness/health` | 共有意識が黙って壊れていないかの見回り（下の「見回り」）。ランタイムごとの直近24時間のセッション数・持っている目印の数・今日と昨日の数え上げ（`runtimes`）と、挙がった異常（`alarms`: `{harness, kind, summary, detail}`）。GETは読むだけ。POSTは挙がった異常をシグナル（`machine_error`、出どころ`patrol:shared_awareness`）にも書き、結果を`signals`に返す |
 | POST | `/api/goal-conditions/{condition_id}/resolve` | `{"state": "satisfied|waived", "note": ...}`。開いたgoalの、開いている人・外部の条件で、作業・記録・open askに結んでいないものだけ。それ以外は409 |
 
 ## 見回り
@@ -103,6 +104,11 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 - 返事を語彙に当てはめられないときは「理由不明」として、ボードが導いた理由と担い手のまま書く（毎回同じ作業でつまずかないように）
 - 見回りの理由は、書いた後に一度でも触られるか、今の止まり方が書いた後に始まった（未着手が振ったが未着手になった等）ときは使われない。作業者の理由と違い、書いてから20分の猶予は無い。使われなくなった作業が再びただ触られていない止まり方になっていれば、次の回で分類し直される
 - 人が決める積み残しの未着手は `--include-backlog` のときだけ分類する
+- 同じ回に、共有意識（セッションの目印・突き合わせ・知らせ）が黙って壊れていないかも `/api/shared-awareness/health` で確かめる。LLMは使わず、サーバーが台帳と数え上げから決まった規則で挙げる（`src/services/shared_awareness_health.py`）
+  - 直近24時間にツールを呼んだlauncherのセッションがあるのに、目印（repo・branch・file）が1つも無いランタイム（今日と昨日の`marks_written`が0で、そのランタイムのセッションが持っている目印も無い）。launcherの無いリモートの接続は、目印がログにエラーや外部リソースが出たときにしか生まれないので挙げない。作業フォルダがどれもgitの外か、リポジトリをすべて目印から外しているランタイムでは誤報になる
+  - 今日と昨日の`write_failed`・`match_failed`・`jobs_dropped`・`deliver_failed`が1以上（ランタイムを合わせて名前ごとに1件）
+  - launcherが作業フォルダを読めなかった回（`cwd_unavailable`、3回以上）が、読めたと報告したヘッダー（`cwd_read`）との合計の過半数のランタイム
+  - 挙がった異常は出力に書き、`--dry-run`でなければCALMのシグナルにも書く。同じ異常は新しいうちは1件にまとまり、直近24時間に片付けた（newでなくした）同じ異常は書き直さない。作業には何も書かない。サーバーが古くて確かめられなかった回は終了コード1
 - 定期ジョブの雛形は `ops/patrol/`
 
 ## 見た目の出どころ

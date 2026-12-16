@@ -1,4 +1,5 @@
-"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
+"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）と、
+見回りが呼ぶ /api/shared-awareness/health の統合テスト。
 
 custom_route関数をルーティングを経由せずに直接呼ぶ（test_asks_http_api.py と同じパターン）。
 """
@@ -14,6 +15,7 @@ from src.main import (
     http_resolve_goal_condition,
     http_set_activity_status,
     http_set_stop_reason,
+    http_shared_awareness_health,
 )
 from src.services import goal_service, work_board_service
 from src.services.activity_service import add_activity, set_stop_reason, update_activity
@@ -266,3 +268,35 @@ def test_patrol_picks_targets_from_the_real_board(temp_db):
     assert written not in ids and backlog not in ids and orch not in ids
     assert all(t.get("last_touch_at") for t in targets)
     assert total == len(ids)
+
+
+def test_shared_awareness_health_reads_on_get_and_writes_signals_on_post(temp_db):
+    """launcherのセッションが目印を書いていないランタイムを、GETは挙げるだけ、POSTはシグナルにも書く。"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, harness, mode, last_tool_call_at) "
+            "VALUES ('cx', 'bridge', 'codex', 'interactive', CURRENT_TIMESTAMP)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _signal_count() -> int:
+        c = get_connection()
+        try:
+            return c.execute("SELECT COUNT(*) FROM signal_events WHERE source = 'patrol:shared_awareness'").fetchone()[0]
+        finally:
+            c.close()
+
+    status, body = _call(http_shared_awareness_health, _get("/api/shared-awareness/health"))
+    assert status == 200
+    assert [(a["harness"], a["kind"]) for a in body["alarms"]] == [("codex", "no_marks")]
+    assert "signals" not in body and _signal_count() == 0
+
+    status, body = _call(http_shared_awareness_health, _post("/api/shared-awareness/health", b"{}", {}))
+    assert status == 200
+    assert [s["deduped"] for s in body["signals"]] == [False] and _signal_count() == 1
+
+    evil = _get("/api/shared-awareness/health", origin="https://evil.example")
+    assert _call(http_shared_awareness_health, evil)[0] == 403

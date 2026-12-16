@@ -19,6 +19,11 @@ LLMにつながらない（つなげない・5xxを返す）と分かった時�
 
 読んでから書くまでに作業が触られた、または作業者がまだ生きている理由を書いていれば、
 サーバーが断る（409）。その作業は飛ばす。
+
+同じ回に、共有意識（セッションの目印・突き合わせ・知らせ）が黙って壊れていないかも確かめる
+（check_shared_awareness）。判定はサーバー（src/services/shared_awareness_health.py）が台帳と
+数え上げから決まった規則で行い、LLMは使わない。見回りは結果を出力に書き、書く回なら
+挙がった異常をサーバーにシグナルとして書かせる。作業には何も書かない。
 """
 from __future__ import annotations
 
@@ -87,6 +92,8 @@ class BoardApi(Protocol):
     def set_stop_reason(
         self, activity_id: int, reason: str, holder: str | None, seen_touch_at: str | None = None
     ) -> dict: ...
+
+    def shared_awareness_health(self, record: bool = False) -> dict: ...
 
 
 class LlmUnreachable(Exception):
@@ -169,6 +176,28 @@ class Outcome:
     skipped: list[dict] = field(default_factory=list)
     failed: list[dict] = field(default_factory=list)
     llm_unreachable: str | None = None
+
+
+@dataclass
+class HealthOutcome:
+    runtimes: list[dict] = field(default_factory=list)
+    alarms: list[dict] = field(default_factory=list)
+    signals: list[dict] = field(default_factory=list)
+    error: str | None = None
+
+
+def check_shared_awareness(api: BoardApi, *, dry_run: bool = False) -> HealthOutcome:
+    """共有意識の見回り。dry_runなら読むだけ、そうでなければ異常をシグナルに書かせる。
+    サーバーに届かない・断られたときは error に理由を入れて返す（作業の見回りは止めない）。"""
+    try:
+        result = api.shared_awareness_health(record=not dry_run)
+    except BoardError as e:
+        return HealthOutcome(error=str(e))
+    return HealthOutcome(
+        runtimes=list(result.get("runtimes") or []),
+        alarms=list(result.get("alarms") or []),
+        signals=list(result.get("signals") or []),
+    )
 
 
 def pick_targets(board: dict, include_backlog: bool = False, limit: int = DEFAULT_LIMIT) -> tuple[list[dict], int]:
