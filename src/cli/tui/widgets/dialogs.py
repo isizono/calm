@@ -9,7 +9,16 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, RadioButton, RadioSet, Static, TextArea
+from textual.widgets import (
+    Button,
+    Input,
+    OptionList,
+    RadioButton,
+    RadioSet,
+    Static,
+    TextArea,
+)
+from textual.widgets.option_list import Option
 
 from src.cli.core.workview import harness_label, session_name
 from src.cli.tui import palette
@@ -282,6 +291,42 @@ class StatusDialog(ModalScreen[tuple[str, str] | None]):
             self.dismiss((button[3:], self.query_one("#reason", Input).value.strip()))
         else:
             self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class FilterDialog(ModalScreen[tuple[str, str | None] | None]):
+    """一覧の絞り込みを上下で選ぶ。Enterで決める、Escでやめる。"""
+
+    DEFAULT_CSS = _DIALOG_CSS.format(name="FilterDialog") + """
+FilterDialog OptionList {
+    height: auto;
+    max-height: 20;
+    border: none;
+    background: $surface;
+    padding: 0;
+}
+"""
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(self, choices: list[tuple[str, str | None, str]]) -> None:
+        super().__init__()
+        self.choices = choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="frame") as frame:
+            frame.border_title = "Filter"
+            frame.border_subtitle = "↑↓ choose · Enter apply · Esc cancel"
+            yield OptionList(*[Option(palette.glyph(label), id=str(n)) for n, (_, _, label) in enumerate(self.choices)])
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        field, value, _ = self.choices[int(event.option.id or 0)]
+        self.dismiss((field, value))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

@@ -66,6 +66,7 @@ def test_conditions_are_listed_one_per_line_with_met_and_not_met_marks():
     assert any(line.startswith("Conditions  y done / n not needed ─") for line in lines)
     assert not any(line.startswith("Progress") for line in lines)
     assert not any("1/2" in line or "2/4" in line or "3/4" in line for line in lines)
+    assert not any("held by" in line for line in lines)
     assert "      ■ Claude: 子  → #9 (Done)" in lines
     assert "  [1] □ You: 見てもらう" in lines
     assert "      ⊟ You: 手順書  (not needed)" in lines

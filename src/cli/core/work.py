@@ -541,6 +541,32 @@ class ListState:
             self.view = VIEW_ALL
         self.rebuild()
 
+    def filter_choices(self) -> list[tuple[str, str | None, str]]:
+        """絞り込みの窓に並べる選択肢: (種類, 値, 表示)。今ある止まり方とドメインだけを出す。"""
+        choices: list[tuple[str, str | None, str]] = [("clear", None, "Everything")]
+        choices.append(("holder", "human", "Only what you hold"))
+        for kind in KIND_ORDER:
+            if self.counts.get(kind):
+                choices.append(("kind", kind, f"{self.kind_label(kind)}  {self.counts[kind]}"))
+        for domain in self.domains():
+            choices.append(("domain", domain, f"domain: {domain}"))
+        return choices
+
+    def apply_filter(self, field: str, value: str | None) -> None:
+        """絞り込みの窓で選んだ1つに絞る（前の絞り込みは外す。語での絞り込みは残す）。"""
+        self.kind_filter = self.holder_filter = self.domain_filter = None
+        if field == "kind":
+            self.kind_filter = value
+            if value and self.view == VIEW_STUCK and value not in STUCK_KINDS:
+                self.view = VIEW_ALL
+            elif value and self.view == VIEW_RUNNING and value not in RUNNING_KINDS:
+                self.view = VIEW_ALL
+        elif field == "holder":
+            self.holder_filter = value
+        elif field == "domain":
+            self.domain_filter = value
+        self.rebuild()
+
     def _cycle_holder(self) -> None:
         options: list[str | None] = [None, "human", "external", "claude", "none"]
         self.holder_filter = options[(options.index(self.holder_filter) + 1) % len(options)]

@@ -45,7 +45,12 @@ from src.cli.tui.tabs.dashboard import DashboardTab
 from src.cli.tui.tabs.graph import GraphTab
 from src.cli.tui.tabs.list import ListTab
 from src.cli.tui.widgets.answer import AnswerPane
-from src.cli.tui.widgets.dialogs import MessageDialog, RenameDialog, StatusDialog
+from src.cli.tui.widgets.dialogs import (
+    FilterDialog,
+    MessageDialog,
+    RenameDialog,
+    StatusDialog,
+)
 from src.cli.tui.widgets.help import HelpScreen
 from src.cli.tui.widgets.overview import (
     ACT_ANSWER,
@@ -62,11 +67,12 @@ TABS = ("dashboard", "graph", "asks", "list")
 # 前のタブ名 → 今のタブ名
 TAB_ALIASES = {"now": "dashboard", "ask": "asks"}
 TAB_TITLES = {"dashboard": "1 Dashboard", "graph": "2 Graph", "asks": "3 Asks", "list": "4 List"}
+# 下の帯に出すのは、その画面でまず要るキーだけ。残りは ? のヘルプに並べる
 TAB_HINTS: dict[str, list[tuple[str, str]]] = {
-    "dashboard": [("↑↓", "move"), ("Tab", "next panel"), ("Enter", "jump"), ("R", "rename"), ("m", "message")],
-    "graph": [("v", "activities/goals"), ("←→↑↓", "move"), ("Enter", "answer"), ("R", "rename"), ("m", "message"), ("Esc", "close")],
-    "asks": [("←→", "open/triage/recent"), ("a", "answer"), ("w", "withdraw"), ("d", "dismiss"), ("e", "editor"), ("m", "message")],
-    "list": [("/", "filter"), ("f F", "kind"), ("H", "holder"), ("O", "older"), ("c", "done"), ("s S p", "rest"), ("R", "rename"), ("m", "message")],
+    "dashboard": [("↑↓", "move"), ("Enter", "jump")],
+    "graph": [("←→↑↓", "move"), ("Enter", "answer")],
+    "asks": [("a", "answer")],
+    "list": [("/", "search"), ("f", "filter")],
 }
 NARROW_WIDTH = 100
 QUIT_WINDOW_SECONDS = 3.0
@@ -569,6 +575,17 @@ class CalmApp(App):
         tab = self.list_tab
         tab._run(tab.state.handle_key("/"))
 
+    def pick_filter(self) -> None:
+        """一覧の絞り込みを、上下で選ぶ窓から選ぶ。"""
+        state = self.list_tab.state
+
+        def done(result: tuple[str, str | None] | None) -> None:
+            if result is not None:
+                state.apply_filter(*result)
+                self.list_tab.render_all()
+
+        self.push_screen(FilterDialog(state.filter_choices()), done)
+
     def action_reload(self) -> None:
         self.notify_message("Reloading…")
         self.reload()
@@ -679,12 +696,7 @@ class CalmApp(App):
             hints.update(palette.text([(" " + text, level)]))
             return
         segments: list[tuple[str, str]] = [(" ", "")]
-        extra: list[tuple[str, str]] = []
-        if self.active_tab == "dashboard" and self.dashboard_tab.plain:
-            extra = [("O", "older")]
-        elif self.active_tab == "graph" and self.graph_tab.showing_board:
-            extra = [("O", "older")]
-        for key, label in [("1-4", "tabs"), ("h", "help"), *TAB_HINTS.get(self.active_tab, []), *extra, ("r", "reload"), ("q", "quit")]:
+        for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), ("?", "help"), ("q", "quit")]:
             segments.append((f" {key} ", "key"))
             segments.append((f" {label}  ", "keydesc"))
         hints.update(palette.text(segments))

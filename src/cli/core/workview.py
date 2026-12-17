@@ -327,6 +327,7 @@ def detail_lines(
             # 判定の後に開き直したgoal（verdictは前の判定のまま残る）
             verdict = "  being judged again"
         hint = "  y done / n not needed" if resolvable else ""
+        # 済んだ数や割合の棒は出さない（要らなくなった条件も済みに数えてしまう）。条件そのものを並べる
         _section(out, f"Conditions{verdict}{hint}", width)
         if goal.get("statement"):
             out.extend(wrap_segments(parse_inline(goal["statement"]), width, ("  ", DIM)))

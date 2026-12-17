@@ -99,7 +99,7 @@ async def test_h_and_question_mark_open_the_help_from_every_tab_and_each_close_k
                 await pilot.pause()
                 assert not isinstance(app.screen, HelpScreen), (tab, opener)
                 assert app.is_running and app.active_tab == tab  # q はヘルプを閉じるだけで、終わらない
-        assert " h  help" in str(app.query_one("#hints").render())
+        assert " ?  help" in str(app.query_one("#hints").render())
 
 
 @pytest.mark.asyncio
@@ -124,7 +124,7 @@ async def test_help_lists_the_status_marks_condition_marks_and_keys(tmp_path):
             assert glyph in line, (glyph, meaning)
         for tab in ("Everywhere", "Dashboard", "Graph", "Asks", "List"):
             assert tab in keys
-        for key in (" 1-4  tabs", " h ?  this help", " Tab  next panel", " v  activities / goals", " w  withdraw", " y n  condition"):
+        for key in (" 1-4  tabs", " h ?  this help", " Tab  next panel", " v  activities / goals", " w  withdraw", " y n  condition", " f  filter"):
             assert key in keys
 
 
@@ -759,3 +759,42 @@ async def test_g_on_work_outside_any_orch_shows_it_on_the_state_board(tmp_path):
         assert graph.view.selected == 51
         # 統合のある画面でも、左の並びの最後に面がある
         assert graph.orch_list.rows[-1].key == "board"
+
+
+@pytest.mark.asyncio
+async def test_the_hints_bar_keeps_only_the_first_keys_and_points_to_the_help(tmp_path):
+    client, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        hints = str(app.query_one("#hints").render())
+        assert "help" in hints and "filter" in hints
+        assert "holder" not in hints and "rest" not in hints
+
+
+@pytest.mark.asyncio
+async def test_f_opens_a_filter_picker_and_enter_applies_the_choice(tmp_path):
+    from src.cli.tui.widgets.dialogs import FilterDialog
+
+    client, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        state = app.list_tab.state
+        await pilot.press("f")
+        await pilot.pause()
+        assert isinstance(app.screen, FilterDialog)
+        choices = app.screen.choices
+        assert choices[0][0] == "clear" and choices[1] == ("holder", "human", "Only what you hold")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, FilterDialog)
+        assert state.holder_filter == "human" and state.kind_filter is None
+        await pilot.press("f")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert state.holder_filter == "human"
+        await pilot.press("f")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not state.filters_active()
