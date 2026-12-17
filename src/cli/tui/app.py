@@ -46,6 +46,7 @@ from src.cli.tui.tabs.graph import GraphTab
 from src.cli.tui.tabs.list import ListTab
 from src.cli.tui.widgets.answer import AnswerPane
 from src.cli.tui.widgets.dialogs import MessageDialog, RenameDialog, StatusDialog
+from src.cli.tui.widgets.help import HelpScreen
 from src.cli.tui.widgets.overview import (
     ACT_ANSWER,
     ACT_GRAPH,
@@ -94,6 +95,7 @@ class CalmApp(App):
         Binding("O", "older", "Older work", show=False),
         Binding("slash", "search", "Filter", show=False),
         Binding("r", "reload", "Reload", show=False),
+        Binding("h,question_mark", "help", "Help", show=False),
         Binding("q", "quit_guarded", "Quit", show=False),
         Binding("ctrl+c", "quit_guarded", "Quit", show=False, priority=True),
     ]
@@ -120,6 +122,7 @@ class CalmApp(App):
         # 画面を組み終えたか（App.is_mountedは子の確認用で、自分には使えない）
         self.ready = False
         palette.ASCII = ascii
+        glyphs.ASCII = ascii
         self.register_theme(palette.THEME)
         self.theme = palette.THEME.name
 
@@ -570,6 +573,11 @@ class CalmApp(App):
         self.notify_message("Reloading…")
         self.reload()
 
+    def action_help(self) -> None:
+        """記号の意味と主なキーを開く。題の付け直しなどの窓の上には重ねない。"""
+        if len(self.screen_stack) == 1:
+            self.push_screen(HelpScreen())
+
     def action_quit_guarded(self) -> None:
         now = time.monotonic()
         if self.drafts.has_any() and (self.quit_armed_at is None or now - self.quit_armed_at > QUIT_WINDOW_SECONDS):
@@ -676,7 +684,7 @@ class CalmApp(App):
             extra = [("O", "older")]
         elif self.active_tab == "graph" and self.graph_tab.showing_board:
             extra = [("O", "older")]
-        for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), *extra, ("r", "reload"), ("q", "quit")]:
+        for key, label in [("1-4", "tabs"), ("h", "help"), *TAB_HINTS.get(self.active_tab, []), *extra, ("r", "reload"), ("q", "quit")]:
             segments.append((f" {key} ", "key"))
             segments.append((f" {label}  ", "keydesc"))
         hints.update(palette.text(segments))

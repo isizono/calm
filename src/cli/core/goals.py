@@ -151,13 +151,6 @@ def stop_of(info: GoalInfo) -> str:
     return " · ".join(parts)
 
 
-def badge_of(info: GoalInfo) -> str:
-    if info.total <= 0:
-        return ""
-    filled = min(round(info.satisfied / info.total * 4), 4)
-    return "■" * filled + "□" * (4 - filled) + f" {info.satisfied}/{info.total}"
-
-
 def groups(snapshot: Snapshot) -> list[Group]:
     """つながったゴールのまとまり。開いたゴールを含むものだけ。あなたの番の多い順、次に大きい順。"""
     goals = goals_of(snapshot)
@@ -209,7 +202,6 @@ def render(snapshot: Snapshot, goal_ids: list[int], width: int | None = None) ->
             style_of(info),
             stop_of(info),
             activity_id=info.owner,
-            badge=badge_of(info),
         )
     edges = [
         Edge(goals[int(e.src)].owner, goals[int(e.dst)].owner, e.kind)

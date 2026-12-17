@@ -66,8 +66,9 @@ class GraphView(ScrollView, can_focus=True):
     """
 
     BINDINGS = [
-        Binding("left,h", "move(-1, 0)", "Left", show=False),
-        Binding("right,l", "move(1, 0)", "Right", show=False),
+        # h は（どのタブでも）ヘルプを開くので、左右は矢印だけ
+        Binding("left", "move(-1, 0)", "Left", show=False),
+        Binding("right", "move(1, 0)", "Right", show=False),
         Binding("up,k", "move(0, -1)", "Up", show=False),
         Binding("down,j", "move(0, 1)", "Down", show=False),
         Binding("enter", "open", "Open", show=False),

@@ -95,7 +95,7 @@ def test_nested_orch_nodes_carry_a_done_over_total_badge():
     assert "zoneとのやりとり 0/3" in picture.text()
 
 
-def test_goal_groups_connect_sub_goals_and_draw_with_badges():
+def test_goal_groups_connect_sub_goals_and_show_open_counts_without_a_badge():
     from src.cli.core import goals
 
     snap = _snap()
@@ -107,8 +107,9 @@ def test_goal_groups_connect_sub_goals_and_draw_with_badges():
     assert {(7, 1), (30, 1), (20, 30), (31, 30)} <= edges
     picture = goals.render(snap, first.goal_ids)
     text = picture.text()
-    assert "◎ zoneとのやりとり □□□□ 0/3" in text
-    assert "1 yours" in text
+    # 済んだ数の札は付けない（要らなくなった条件も済みに数えてしまうため）。まだの数とあなたの番の数だけ
+    assert "◎ zoneとのやりとり ─" in text and "0/3" not in text and "□" not in text
+    assert "3 open · 1 yours" in text
     # 点の鍵とクリックの当たりは、ゴールを持つ作業のid
     x, y = picture.where(30)
     assert picture.hits[(x, y)] == 30
@@ -219,3 +220,30 @@ def test_board_leaves_out_empty_columns_and_counts_the_overflow():
     assert len(picture.nodes) == graph.BOARD_COLUMN_CAP
     assert "+3 more" in picture.text()
     assert graph.board(snap, []).rows == []
+
+
+def test_overview_and_goal_tooltip_list_conditions_with_marks_and_no_count():
+    """概要とゴールの点の説明は、条件を1つ1行で ■ 満たした・□ まだ・⊟ 要らなくなった で並べる。済んだ数は出さない。"""
+    from src.cli.core.text import plain
+    from src.cli.core.tooltip import goal_lines
+    from src.cli.tui.widgets.overview import activity_body
+
+    world = sample_world()
+    world.human_task(20, "見た目をスクショで確かめる")
+    world.human_task(20, "古い起動口の案内を書く")["state"] = "waived"
+    snap = _snap(world)
+    body = [plain(x) for x in activity_body(snap, snap.activities[20], 60)]
+    start = body.index("Conditions")
+    assert body[start + 1:start + 6] == [
+        "■ 画面の見本を作る",
+        "□ TUIを組む",
+        "□ 古い画面を消す",
+        "□ 見た目をスクショで確かめる",
+        "⊟ 古い起動口の案内を書く",
+    ]
+    tip = [plain(x) for x in goal_lines(snap, 20)]
+    assert "Goal  open" in tip and "■ 画面の見本を作る" in tip and "⊟ 古い起動口の案内を書く" in tip
+    assert not any("conditions met" in x or "/5" in x for x in tip)
+    # 条件の無い作業には条件の欄を出さない
+    plain_body = [plain(x) for x in activity_body(snap, snap.activities[50], 60)]
+    assert "Conditions" not in plain_body

@@ -53,16 +53,57 @@ def test_row_shows_only_the_title_and_gives_it_the_whole_room():
     assert text.count("長い題") == 13
 
 
-def test_completed_child_counts_as_done_in_progress():
+def test_conditions_are_listed_one_per_line_with_met_and_not_met_marks():
+    """条件は1つ1行で ■ 満たした・□ まだ・⊟ 要らなくなった。数や棒は出さない（不要にした条件も済みに数えてしまうため）。"""
     goal = {"closed": False, "statement": "使える", "conditions": [
         {"id": 1, "statement": "子", "actor": "claude", "state": "open", "bound_type": "activity", "bound_id": 9,
          "bound_status": "completed"},
         {"id": 2, "statement": "見てもらう", "actor": "human", "state": "open", "bound_type": None},
+        {"id": 3, "statement": "手順書", "actor": "human", "state": "waived", "bound_type": None},
+        {"id": 4, "statement": "測る", "actor": "claude", "state": "satisfied", "bound_type": None},
     ]}
     lines = [render.plain(line) for line in render.detail_lines(_item(goal=goal), {}, 80, LABELS, [2], progress=None)]
-    assert any(line.startswith("Progress ■■■■■□□□□□ 1/2  y done / n not needed") for line in lines)
+    assert any(line.startswith("Conditions  y done / n not needed ─") for line in lines)
+    assert not any(line.startswith("Progress") for line in lines)
+    assert not any("1/2" in line or "2/4" in line or "3/4" in line for line in lines)
     assert "      ■ Claude: 子  → #9 (Done)" in lines
     assert "  [1] □ You: 見てもらう" in lines
+    assert "      ⊟ You: 手順書  (not needed)" in lines
+    assert "      ■ Claude: 測る" in lines
+    assert not hasattr(render, "progress_bar")
+
+
+def test_a_closed_goal_keeps_its_verdict_on_the_conditions_heading():
+    goal = {"closed": True, "verdict": "achieved", "conditions": [
+        {"id": 1, "statement": "測る", "actor": "claude", "state": "satisfied", "bound_type": None},
+    ]}
+    lines = [render.plain(line) for line in render.detail_lines(_item(goal=goal), {}, 80, LABELS, [], progress=None)]
+    assert any(line.startswith("Conditions  verdict: achieved ─") for line in lines)
+
+
+def test_no_conditions_section_without_conditions_and_no_held_by_line():
+    """条件の書かれていないgoal・goalの無い作業には、条件の欄を出さない。いまの行に「held by」は出さない。"""
+    for goal in (None, {"closed": False, "statement": "使える", "conditions": []}):
+        lines = [render.plain(line) for line in render.detail_lines(_item(goal=goal), {}, 80, LABELS, [], progress=None)]
+        assert not any(line.startswith(("Conditions", "Progress")) for line in lines)
+        assert not any("held by" in line for line in lines)
+        now = lines.index(next(x for x in lines if x.startswith("Now ")))
+        assert lines[now + 1] == "◐ 人の回答待ち"
+
+
+def test_checklist_marks_switch_to_brackets_in_ascii(monkeypatch):
+    from src.cli.core import glyphs
+
+    goal = {"conditions": [
+        {"id": 1, "statement": "子", "actor": "claude", "state": "satisfied"},
+        {"id": 2, "statement": "見てもらう", "actor": "human", "state": "open"},
+        {"id": 3, "statement": "手順書", "actor": "human", "state": "waived"},
+    ]}
+    assert [render.plain(x) for x in render.checklist_lines(goal, 40)] == ["■ 子", "□ 見てもらう", "⊟ 手順書"]
+    monkeypatch.setattr(glyphs, "ASCII", True)
+    assert [render.plain(x) for x in render.checklist_lines(goal, 40)] == ["[x] 子", "[ ] 見てもらう", "[-] 手順書"]
+    assert render.checklist_lines({"conditions": []}, 40) == [] and render.checklist_lines(None, 40) == []
+    assert [render.plain(x) for x in render.checklist_lines(goal, 40, limit=1)] == ["[x] 子", "+2 more conditions"]
 
 
 def test_detail_shows_last_work_branch_pr_and_logs_from_progress():

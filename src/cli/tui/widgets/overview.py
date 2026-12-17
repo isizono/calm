@@ -1,7 +1,7 @@
 """概要の欄。Dashboardの右と、グラフの点の横に出す。
 
-askなら問いと背景をMarkdownで、人の作業ならその条件を、作業なら止まり方・セッション・最後の記録を
-出し、下に押せるボタンを並べる（押すと Overview.Action が上へ届く。何をするかはアプリが決める）。
+askなら問いと背景をMarkdownで、人の作業ならその条件を、作業なら止まり方・ゴールの条件（書いてあるときだけ）・
+セッション・最後の記録を出し、下に押せるボタンを並べる（押すと Overview.Action が上へ届く。何をするかはアプリが決める）。
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from textual.widgets import Button, Markdown, Static
 from src.cli.core.model import QueueItem, Snapshot, node_glyph, node_style, stop_label
 from src.cli.core.text import Line, age_text, local_time, truncate, wrap_segments
 from src.cli.core.work import STATUS_LABELS
-from src.cli.core.workview import session_line
+from src.cli.core.workview import checklist_lines, session_line
 from src.cli.tui import palette
 
 ACT_ANSWER = "answer"
@@ -62,6 +62,11 @@ def activity_body(snapshot: Snapshot, act: dict, width: int) -> list[Line]:
     if reason and act.get("status") != "completed":
         out.append([("", "")])
         out.extend(wrap_segments([(reason, "normal")], width, ("Why  ", "dim"), ("     ", "dim")))
+    conditions = checklist_lines(act.get("goal"), width)
+    if conditions:
+        out.append([("", "")])
+        out.append([("Conditions", "heading")])
+        out.extend(conditions)
     sessions = act.get("sessions") or []
     out.append([("", "")])
     if sessions:

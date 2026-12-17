@@ -5,7 +5,13 @@
 """
 from __future__ import annotations
 
-from src.cli.core.glyphs import KIND_GLYPHS
+from src.cli.core.glyphs import (
+    CHECK_MET,
+    CHECK_OPEN,
+    CHECK_WAIVED,
+    KIND_GLYPHS,
+    check_mark,
+)
 from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュール経由で使う
     ACCENT,
     BOLD,
@@ -24,8 +30,8 @@ from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュー�
     wrap_segments,
 )
 from src.cli.core.text import age_text as utc_age_text
-from src.cli.core.work import HOLDER_LABELS, STATUS_LABELS
 from src.cli.core.work import KIND_LABELS as _KIND_LABELS
+from src.cli.core.work import STATUS_LABELS
 
 __all__ = [
     "ACCENT",
@@ -55,7 +61,10 @@ FOCUS = "focus"
 
 HOLDER_STYLES = {"human": HUMAN, "external": EXTERNAL, "claude": CLAUDE, "none": QUIET}
 _ACTOR_LABELS = {"human": "You", "external": "External", "claude": "Claude"}
-_STATE_MARKS = {"open": "□", "satisfied": "■", "waived": "－"}
+MET = "met"
+NOT_MET = "open"
+WAIVED = "waived"
+_CHECK_MARKS = {MET: CHECK_MET, NOT_MET: CHECK_OPEN, WAIVED: CHECK_WAIVED}
 _SPARK = "▁▂▃▄▅▆▇█"
 SPARK_DAYS = 7
 
@@ -189,29 +198,48 @@ def session_line(session: dict, indent: str = "  ") -> Line:
     return line
 
 
-def progress_bar(done: int, total: int, width: int = 10) -> str:
-    if total <= 0:
-        return ""
-    filled = round(width * done / total)
-    return "■" * filled + "□" * (width - filled)
+def condition_state(c: dict) -> str:
+    """条件が満たされたか（MET）・まだか（NOT_MET）・要らなくなったか（WAIVED）。
+
+    作業に束縛された条件は、束縛先の作業が完了していれば満たしたとみなす（判定前は条件の状態が
+    openのままのことがあるため）。要らなくなった条件は満たしたとは数えない。"""
+    state = c.get("state")
+    if state == "waived":
+        return WAIVED
+    if state == "satisfied":
+        return MET
+    if c.get("bound_type") == "activity" and c.get("bound_status") == "completed":
+        return MET
+    return NOT_MET
 
 
-def condition_done(c: dict) -> bool:
-    """条件が済んでいるか。作業に束縛された条件は、束縛先の作業が完了していれば済みとみなす
-    （判定前は条件の状態がopenのままのことがあるため）。"""
-    if c.get("state") != "open":
-        return True
-    return c.get("bound_type") == "activity" and c.get("bound_status") == "completed"
+def condition_mark(c: dict) -> str:
+    return check_mark(_CHECK_MARKS[condition_state(c)])
+
+
+def checklist_lines(goal: dict | None, width: int, limit: int | None = None) -> list[Line]:
+    """goalの条件を1つ1行で、■ 満たした・□ まだ・⊟ 要らなくなった の印を付けて並べる。条件が無ければ空。
+
+    limitを渡すと、その数の条件まで並べ、残りは「+N more conditions」の1行にする。"""
+    out: list[Line] = []
+    conditions = list((goal or {}).get("conditions") or [])
+    shown = conditions if limit is None else conditions[:limit]
+    for c in shown:
+        state = condition_state(c)
+        mark = condition_mark(c)
+        style = HOLDER_STYLES.get(c.get("actor"), NORMAL) if state == NOT_MET else DIM
+        out.extend(wrap_segments([(c.get("statement") or "", NORMAL if state == NOT_MET else DIM)], width, (f"{mark} ", style)))
+    if len(conditions) > len(shown):
+        out.append([(f"+{len(conditions) - len(shown)} more conditions", DIM)])
+    return out
 
 
 def condition_lines(goal: dict, width: int, resolvable: list[int]) -> list[Line]:
-    """goalの条件。人・外部が持つ開いた条件には y/n で選ぶ番号を振る。"""
+    """goalの条件を1つ1行で。人・外部が持つ開いた条件には y/n で選ぶ番号を振る。"""
     out: list[Line] = []
     numbers = {cid: n for n, cid in enumerate(resolvable, start=1)}
     for c in goal.get("conditions") or []:
-        mark = _STATE_MARKS.get(c.get("state"), "?")
-        if c.get("state") == "open" and condition_done(c):
-            mark = _STATE_MARKS["satisfied"]
+        mark = condition_mark(c)
         actor = _ACTOR_LABELS.get(c.get("actor"), c.get("actor") or "?")
         number = numbers.get(c["id"])
         lead = f"[{number}] " if number else "    "
@@ -221,13 +249,16 @@ def condition_lines(goal: dict, width: int, resolvable: list[int]) -> list[Line]
             text += f"  → #{c['bound_id']} ({status})"
         elif c.get("bound_type") == "ask" and c.get("bound_id"):
             text += f"  → ask #{c['bound_id']} ({c.get('bound_status') or '?'})"
-        is_open = not condition_done(c)
+        if condition_state(c) == WAIVED:
+            text += "  (not needed)"
+        is_open = condition_state(c) == NOT_MET
         style = HOLDER_STYLES.get(c.get("actor"), NORMAL) if is_open else DIM
         out.extend(
             wrap_segments([(text, NORMAL if is_open else DIM)], width, (f"  {lead}{mark} {actor}: ", style))
         )
         if c.get("note"):
-            out.extend(wrap_segments([(c["note"], DIM)], width, ("          ", DIM)))
+            indent = " " * text_width(f"  {lead}{mark} ")
+            out.extend(wrap_segments([(c["note"], DIM)], width, (indent, DIM)))
     return out
 
 
@@ -245,15 +276,14 @@ def detail_lines(
     progress: dict | None = None,
     pr_states: dict[str, str] | None = None,
 ) -> list[Line]:
-    """詳細欄: いま → 進み具合 → 最後にやったこと → ブランチ・PR → 記録 → ask → つながり → 説明。
+    """詳細欄: いま → 条件 → 最後にやったこと → ブランチ・PR → 記録 → ask → つながり → 説明。
 
     「タスクを振ったけど、どこまでやったっけ」が1画面で読めるように、終わったこと（条件の済み・
-    ログ）と残り（開いた条件・子）と、コードの在り処（ブランチ・PR・作業した場所）を先に置く。
+    ログ）と残り（まだの条件・子）と、コードの在り処（ブランチ・PR・作業した場所）を先に置く。
     """
     pr_states = pr_states or {}
     out: list[Line] = []
     stop = item.get("stop") or {}
-    holder = HOLDER_LABELS.get(stop.get("holder", "none"), "?")
     style = stop_style(item)
     out.extend(wrap_segments([(item.get("title") or "", HEADING)], width, (f"#{item['id']} ", DIM)))
     meta = (
@@ -268,7 +298,7 @@ def detail_lines(
     _section(out, "Now", width)
     glyph = KIND_GLYPHS.get(stop.get("kind", ""), "?")
     label = labels.get(stop.get("kind", ""), stop.get("label") or "")
-    out.append([(f"{glyph} {label}", style), (f"  held by: {holder}", DIM)])
+    out.append([(f"{glyph} {label}", style)])
     session = item.get("session")
     if session:
         where = session.get("host") or "some machine"
@@ -288,8 +318,6 @@ def detail_lines(
 
     goal = item.get("goal")
     if goal and goal.get("conditions"):
-        conditions = goal["conditions"]
-        done = sum(1 for c in conditions if condition_done(c))
         verdict = ""
         if goal.get("closed") and goal.get("verdict"):
             verdict = "  verdict: " + ("achieved" if goal["verdict"] == "achieved" else "failed")
@@ -299,7 +327,7 @@ def detail_lines(
             # 判定の後に開き直したgoal（verdictは前の判定のまま残る）
             verdict = "  being judged again"
         hint = "  y done / n not needed" if resolvable else ""
-        _section(out, f"Progress {progress_bar(done, len(conditions))} {done}/{len(conditions)}{verdict}{hint}", width)
+        _section(out, f"Conditions{verdict}{hint}", width)
         if goal.get("statement"):
             out.extend(wrap_segments(parse_inline(goal["statement"]), width, ("  ", DIM)))
         out.extend(condition_lines(goal, width, resolvable))

@@ -8,6 +8,7 @@ from src.cli.tui.app import CalmApp
 from src.cli.tui.widgets.answer import AnswerBox
 from src.cli.tui.widgets.dialogs import MessageDialog, RenameDialog
 from src.cli.tui.widgets.graphview import ACTIVITIES, GOALS, GraphView
+from src.cli.tui.widgets.help import HelpScreen
 from src.cli.tui.widgets.rows import RowList
 from tests.unit.cli.fake import FakeClient
 
@@ -75,6 +76,89 @@ async def test_old_tab_names_still_open(tmp_path):
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         assert app.active_tab == "asks"
+
+
+# ---- ヘルプ ----
+
+
+@pytest.mark.asyncio
+async def test_h_and_question_mark_open_the_help_from_every_tab_and_each_close_key_closes_it(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        closers = iter(["escape", "q", "h", "question_mark"] * 2)
+        for tab_key, tab in (("1", "dashboard"), ("2", "graph"), ("3", "asks"), ("4", "list")):
+            await pilot.press(tab_key)
+            await pilot.pause()
+            assert app.active_tab == tab
+            for opener in ("h", "question_mark"):
+                await pilot.press(opener)
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen), (tab, opener)
+                await pilot.press(next(closers))
+                await pilot.pause()
+                assert not isinstance(app.screen, HelpScreen), (tab, opener)
+                assert app.is_running and app.active_tab == tab  # q はヘルプを閉じるだけで、終わらない
+        assert " h  help" in str(app.query_one("#hints").render())
+
+
+@pytest.mark.asyncio
+async def test_help_lists_the_status_marks_condition_marks_and_keys(tmp_path):
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        await pilot.press("question_mark")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, HelpScreen)
+        await pilot.pause()
+        marks = str(screen.query_one("#help-marks-left").render()) + "\n" + str(screen.query_one("#help-marks-right").render())
+        keys = str(screen.query_one("#help-keys").render())
+        for glyph, meaning in (
+            ("◐", "Your turn"), ("●", "Running"), ("✕", "Stalled"), ("↗", "Waiting on someone outside"),
+            ("◷", "Blocked"), ("◆", "Ready to close"), ("○", "Not picked up"), ("◌", "Resting"), ("✓", "Done"),
+            ("✶", "hands work"), ("✷", "inside another"), ("◎", "Goal the work"), ("▸", "Folded"), ("◀", "in its flow"),
+            ("■", "Met"), ("□", "Not met yet"), ("⊟", "No longer needed"), ("Claude", "Claude Code"), ("Codex", "Codex"),
+        ):
+            line = next((x for x in marks.splitlines() if meaning in x), "")
+            assert glyph in line, (glyph, meaning)
+        for tab in ("Everywhere", "Dashboard", "Graph", "Asks", "List"):
+            assert tab in keys
+        for key in (" 1-4  tabs", " h ?  this help", " Tab  next panel", " v  activities / goals", " w  withdraw", " y n  condition"):
+            assert key in keys
+
+
+@pytest.mark.asyncio
+async def test_typing_h_or_question_mark_in_a_text_box_types_it(tmp_path):
+    _, app = make_app(tmp_path, tab="list")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        await pilot.press("slash")
+        await pilot.pause()
+        box = app.list_tab.query_one("#list-input", Input)
+        assert box.has_focus
+        await pilot.press("h", "question_mark")
+        await pilot.pause()
+        assert box.value == "h?" and not isinstance(app.screen, HelpScreen)
+        await pilot.press("escape")
+        await pilot.press("3")
+        await pilot.pause()
+        await write_answer(app, pilot, "h?")
+        assert app.focused.text == "h?" and not isinstance(app.screen, HelpScreen)
+
+
+@pytest.mark.asyncio
+async def test_h_in_the_graph_opens_the_help_instead_of_moving(tmp_path):
+    _, app = make_app(tmp_path, tab="graph")
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        view = app.graph_tab.view
+        view.focus()
+        view.select(4)
+        await pilot.pause()
+        await pilot.press("h")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen) and view.selected == 4
 
 
 # ---- Dashboard ----
@@ -545,7 +629,7 @@ async def test_v_switches_to_goal_dependencies_and_back(tmp_path):
         assert graph.mode == GOALS and graph.view.mode == GOALS
         picture = graph.view.picture
         zone = next(n for n in picture.nodes.values() if n.label == "zoneとのやりとり")
-        assert "".join(zone.lines) == "zoneとのやりとり" and zone.badge == "□□□□ 0/3"  # 欄に収めるため2行に折る
+        assert "".join(zone.lines) == "zoneとのやりとり" and zone.badge == ""
         assert "1 yours" in picture.text()
         assert "badges" not in (graph.query_one("#graph-main").border_subtitle or "")
         assert row_texts(graph.orch_list)[0].startswith("◎ CALMの設計思想")

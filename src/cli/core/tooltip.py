@@ -2,7 +2,7 @@
 
 - askで止まっている点: 問いと、背景の頭
 - それ以外の点: 状態・止まり方の理由・後ろにいるセッション・最後の記録
-- ゴールの点: ゴールの文と条件の数
+- ゴールの点: ゴールの文と、条件ごとの済み（■）・まだ（□）・要らなくなった（⊟）
 """
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import re
 from src.cli.core.model import Snapshot, node_kind, node_style, stop_label
 from src.cli.core.text import Line, summarize, truncate, wrap_segments
 from src.cli.core.work import STATUS_LABELS
-from src.cli.core.workview import harness_label, session_name
+from src.cli.core.workview import checklist_lines, harness_label, session_name
 
 TOOLTIP_WIDTH = 56
 CONTEXT_LINES = 3
+GOAL_CONDITIONS = 8
 
 
 _MARKUP = re.compile(r"(\*\*|__|`)")
@@ -88,11 +89,7 @@ def goal_lines(snapshot: Snapshot, owner_id: int, width: int = TOOLTIP_WIDTH) ->
     out: list[Line] = [[(truncate(str(act.get("title") or ""), width), "bold")]]
     if goal.get("statement"):
         out.extend(_wrapped(str(goal["statement"]), "normal", width, 2))
-    conds = goal.get("conditions") or []
-    done = len([c for c in conds if c.get("state") in ("satisfied", "waived")])
     state = "closed" if goal.get("closed") else "open"
-    out.append([("Goal  ", "dim"), (state, "normal"), (f"  ·  {done}/{len(conds)} conditions met", "dim")])
-    for c in [c for c in conds if c.get("state") == "open"][:4]:
-        mark = "you" if c.get("actor") == "human" else "dim"
-        out.append([("□ ", mark), (truncate(str(c.get("statement") or ""), width - 2), "normal")])
+    out.append([("Goal  ", "dim"), (state, "normal")])
+    out.extend(checklist_lines(goal, width, GOAL_CONDITIONS))
     return out
