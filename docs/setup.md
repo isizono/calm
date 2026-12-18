@@ -42,7 +42,12 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
 | `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。記録役が付いているセッションでは、記録役が書いた分は書き直さず、記録役が退避した決定事項の候補を閉じさせる。Claudeのサブスクリプションではメインの会話のキャッシュが1時間持つため、50分くらいまでなら起こしたときの読み直しがキャッシュから安く済む（起こすのは指定より少し遅れる。APIキー利用では5分で切れるので、値によらず読み直しは同じ費用。キャッシュの持ちはClaude Code側の仕様で変わりうる）。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
-| `CALM_STALE_AUTOCLOSE_DAYS` | `30` | 止まった作業（続いているプロジェクトでないdomainのin_progress・pending・期限切れsnoozedアクティビティ。intentは問わない）を、動きの無い日数がこの値に達したら自動で閉じる。CALM開発のように作る仕事が続くdomain、askボードに出ている作業、pinされた作業、未判定goalの作業、未完了の作業と繋がっている作業は残す。0で無効。ベータ機能 stale-autoclose を有効にしたときだけ効く。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
+| `CALM_STALE_AUTOCLOSE_DAYS` | `30` | 止まった作業（続いているプロジェクトでないdomainのin_progress・pending・期限切れsnoozedアクティビティ。intentは問わない）を、動きの無い日数がこの値に達したら最初のcheck_inで自動で閉じ、閉じたものをその応答に一度だけ出す。askボードに出ている作業、pinされた作業、未判定goalの作業（自動の束は除く）、未完了の作業と繋がっている作業は残す。閉じたものは `check_in` で再開できる。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
+| `CALM_PROJECT_STALE_DAYS` | `60` | 続いているプロジェクト（作る仕事のintentが4分の1以上のdomain）の止まった作業を、動きの無い日数がこの値に達したら自動で閉じる。残す条件は `CALM_STALE_AUTOCLOSE_DAYS` と同じ。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
+| `CALM_AUTOCLOSE_KEEP_DOMAINS` | （空） | 止まった作業の自動クローズ（`CALM_STALE_AUTOCLOSE_DAYS`・`CALM_PROJECT_STALE_DAYS`）で閉じないdomain。カンマ区切りで、`domain:` は付けない（例: `calm`）。一回きりの相談・調査の自動クローズには効かない |
+| `CALM_AUTO_BUNDLE` | `1` | 同じdomainで同じ素タグを持つ未完了の作業が `CALM_AUTO_BUNDLE_MIN` 件以上あれば、check_inのたびに「[統合] <タグ>」の作業とgoalを作り、子ごとの条件で束ねる（1回に新しく作る束は2つまで。タグがそのdomainの未完了の作業の3分の1を超えるなら束ねない）。どのgoalの条件にも入っていない作業だけを束ね、同じテーマの束が開いていればそこへ足す。子が全部閉じた束は自分で閉じる。違う子は条件をwaivedにすれば外れ、束を棚上げにすれば子は放される。0で無効 |
+| `CALM_AUTO_BUNDLE_MIN` | `3` | 自動で束ねるのに要る作業の数（同じdomain・同じ素タグ）。2未満は2として扱う |
+| `CALM_AUTO_BUNDLE_RECENT_DAYS` | `14` | 自動で束ねる作業を、動きの無い日数がこの値未満のものに限る |
 | `CALM_TIER2_MAX_AGE_DAYS` | `7` | アクティビティ一覧の階層2にin_progressアクティビティを載せるupdated_at上限（日） |
 | `CALM_TIER2_MAX_ITEMS` | `5` | アクティビティ一覧の『優先』に出す件数の上限。一覧はCALMサーバーが組むため、変更はサーバーの再起動後に効く。増やすときは`CALM_INJECTION_BUDGET_ACTIVITIES`も上げる（`CALM_TOTAL_INJECTION_BUDGET_CHARS`（既定12000）を超える値にすると一覧が出なくなる） |
 | `CALM_PIN_SURFACE_DECAY_DAYS` | `60` | pinnedアクティビティが階層2表示を維持できるupdated_at上限（日） |
@@ -75,6 +80,5 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `idle-sweep` | 人の発話が途絶えてしばらく経ったら、セッションを起こして記録の取りこぼしを無言で掃かせる。待ち時間は `CALM_IDLE_SWEEP_MINUTES` |
 | `recorder` | 記録役（別セッションで記録だけをする補助）を `scripts/recorder.py start` で付けられるようにする。記録は話しているセッションがその場で書くのが本筋で、記録役は長い作業を引き継ぐときだけ明示的に付ける。自動では付かない |
 | `panes` | 子セッション・相談役を `scripts/spawn_pane.py` で tmux の新しいウィンドウに対話セッションとして起こせるようにする（窓口が tmux の中で動いているときだけ）。ペインの子は報告のあとも残り、続きを頼める。無効なら子は bg（`claude --bg`）の単発で振り、報告したら終わる |
-| `stale-autoclose` | 止まった作業（続いているプロジェクトでないdomainの in_progress・pending・期限切れ snoozed）を、動きの無い日数が `CALM_STALE_AUTOCLOSE_DAYS`（既定30日）に達したら最初のcheck_inで自動で閉じ、閉じたものをその応答に一度だけ出す。CALM開発のように作る仕事（implement・design・fix・refactor）が4分の1以上を占めるdomainの作業、askボードに出ている作業、pinされた作業、未判定goalに紐づく作業、未完了の作業と依存・後から作られた関連で繋がる作業は残す。閉じたものは `check_in` で再開できる |
 | `improvement-notes` | 最初のcheck_inの応答に、使っていて気づいた改善案を作業を止めずに `report_signal(kind="friction")` へ残すよう一言添える。リモート接続でも出る。残した案は定期の改善スキャンが拾う |
 | `skill-cards` | 手順カード（手順・ワークフロー・長めのルール）を、発話に関係するときだけそのターンに届ける（`hooks/skill_card_hook.py`）。当たったカードの見出し（短いものは本文ごと）が出て、何も当たらなければ何も出ない。sync-memory が、その場で通った手順をカードに書く。カードを書く・開く・アーカイブするツール（`write_skill_card` / `get_skill_cards`）はフラグに関係なく使える |

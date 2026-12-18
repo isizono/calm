@@ -138,6 +138,21 @@ def _clear_ow_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _quiet_checkin_housekeeping(monkeypatch):
+    """check_inの自動クローズ（止まった作業・開発の作業）と自動の束ねを、テスト中は止める。
+
+    どちらも既定で有効で、check_inの通知を組むたびにDBを書き換える。日付をずらした作業や
+    同じタグの作業を並べる既存テストが巻き込まれないよう既定では止め、確かめるテストが
+    個別に戻す。一回きりの相談・調査の自動クローズはそのまま動かす。
+    """
+    import src.config as config
+
+    monkeypatch.setattr(config, "STALE_AUTOCLOSE_DAYS", 0)
+    monkeypatch.setattr(config, "PROJECT_STALE_DAYS", 0)
+    monkeypatch.setattr(config, "AUTO_BUNDLE", False)
+
+
+@pytest.fixture(autouse=True)
 def _enable_telemetry(monkeypatch):
     """利用の記録は既定で無効なので、テスト中は有効にする。既定値を検証するテストは個別に外す。"""
     monkeypatch.setenv("CALM_TELEMETRY", "1")

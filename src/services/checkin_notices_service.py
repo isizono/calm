@@ -18,6 +18,7 @@ from src.infra.plugin_install import resolve_installed_plugin_root
 from src.services import (
     ask_handover_service,
     ask_service,
+    auto_bundle_service,
     backup_service,
     dashboard_service,
     habit_projection,
@@ -476,35 +477,52 @@ _AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じ�
 _AUTOCLOSE_NOTE_WITH_STALE = "動きが無かったアクティビティを閉じた。check_inで再開できる"
 
 
+def _close_safely(conn, closer, summary: str, source: str) -> list[dict]:
+    """閉じる処理を1つ走らせる。落ちても他の処理とcheck_inを止めない。"""
+    try:
+        return closer()
+    except Exception as e:
+        conn.rollback()
+        capture_signal_safe(
+            "machine_error", summary, source=source, detail=f"{type(e).__name__}: {e}"
+        )
+        return []
+
+
 def _build_oneoff_autoclose_section(
     conn, session_id: str | None = None, *, exclude_id: int | None = None
 ) -> str:
     """動きの無いアクティビティを閉じ、閉じたものの題名と閉じ方を返す。
 
-    一回きりの相談・調査を先に閉じ、ベータ機能 stale-autoclose が有効なら続けて
-    止まった作業を閉じる。アクティビティ一覧より前に動かす（閉じたものを一覧に
-    出さないため）。exclude_id（いまcheck_inしているアクティビティ）は閉じない。
-    閉じたものは次回以降の判定に掛からないので、表示は閉じた回の1回だけになる。
-    宣言予算に収まらない分は件数だけを出す。
+    一回きりの相談・調査、止まった作業（CALM_STALE_AUTOCLOSE_DAYS）、開発の作業
+    （CALM_PROJECT_STALE_DAYS）の順に閉じる。日数が0の種類は閉じない。アクティビティ
+    一覧より前に動かす（閉じたものを一覧に出さないため）。exclude_id（いまcheck_inして
+    いるアクティビティ）は閉じない。閉じたものは次回以降の判定に掛からないので、表示は
+    閉じた回の1回だけになる。宣言予算に収まらない分は件数だけを出す。
     """
     now = datetime.now(UTC)
     closed = oneoff_autoclose_service.close_stale_oneoffs_with_conn(
         conn, now, config.ONEOFF_AUTOCLOSE_DAYS, exclude_id=exclude_id
     )
-    if beta.is_enabled("stale-autoclose"):
-        # 止まった作業の判定が落ちても、閉じ終えた一回きりの分は出す
-        try:
-            closed += oneoff_autoclose_service.close_stale_work_with_conn(
+    # 止まった作業・開発の作業の判定が落ちても、閉じ終えた一回きりの分は出す
+    if config.STALE_AUTOCLOSE_DAYS > 0:
+        closed += _close_safely(
+            conn,
+            lambda: oneoff_autoclose_service.close_stale_work_with_conn(
                 conn, now, config.STALE_AUTOCLOSE_DAYS, exclude_id=exclude_id
-            )
-        except Exception as e:
-            conn.rollback()
-            capture_signal_safe(
-                "machine_error",
-                "止まった作業の自動クローズの判定に失敗",
-                source="hook:stale_autoclose",
-                detail=f"{type(e).__name__}: {e}",
-            )
+            ),
+            "止まった作業の自動クローズの判定に失敗",
+            "hook:stale_autoclose",
+        )
+    if config.PROJECT_STALE_DAYS > 0:
+        closed += _close_safely(
+            conn,
+            lambda: oneoff_autoclose_service.close_project_stale_work_with_conn(
+                conn, now, config.PROJECT_STALE_DAYS, exclude_id=exclude_id
+            ),
+            "開発の作業の自動クローズの判定に失敗",
+            "hook:project_stale_autoclose",
+        )
     if not closed:
         return ""
 
@@ -518,6 +536,60 @@ def _build_oneoff_autoclose_section(
         line = f"- {dashboard_service.format_readable_id(c['id'], c['title'])}（{c['status']}）"
         if _section_text_len([*lines, line]) > budget:
             lines.append(f"他{len(closed) - i}件")
+            break
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+_AUTO_BUNDLE_NOTE = (
+    "同じタグの作業を[統合]に束ねた。違う子はgoalの条件をwaivedに、"
+    "束ごと要らなければ束を棚上げにする"
+)
+_STATUS_LABEL = {"completed": "完了", "shelved": "棚上げ"}
+
+
+def _build_auto_bundle_section(
+    conn, session_id: str | None = None, *, exclude_id: int | None = None
+) -> str:
+    """子が閉じた自動の束を片付け、同じテーマの作業を束ね、したことを返す。
+
+    片付けを先にする（子が全部閉じた束を閉じてから、残りを束ねる）。どちらかが落ちても
+    もう片方とcheck_inは止めない。CALM_AUTO_BUNDLE=0なら何もしない。
+    """
+    if not config.AUTO_BUNDLE:
+        return ""
+    now = datetime.now(UTC)
+    settled = _close_safely(
+        conn,
+        lambda: auto_bundle_service.settle_with_conn(conn, now, exclude_id=exclude_id),
+        "自動の束の片付けに失敗",
+        "hook:auto_bundle",
+    )
+    bundled = _close_safely(
+        conn,
+        lambda: auto_bundle_service.bundle_with_conn(conn, now),
+        "作業の自動の束ねに失敗",
+        "hook:auto_bundle",
+    )
+    if not settled and not bundled:
+        return ""
+
+    lines = ["# 自動で束ねた作業"]
+    if bundled:
+        lines.append(_AUTO_BUNDLE_NOTE)
+    entries = [
+        f"- {dashboard_service.format_readable_id(b['id'], b['title'])}"
+        f"（{'作った' if b['created'] else '足した'}: {len(b['children'])}件）"
+        for b in bundled
+    ] + [
+        f"- {dashboard_service.format_readable_id(s['id'], s['title'])}"
+        f"（子が全部閉じたので{_STATUS_LABEL.get(s['status'], s['status'])}にした）"
+        for s in settled
+    ]
+    budget = config.INJECTION_BUDGET_AUTO_BUNDLE_CHARS - len(f"他{len(entries)}件") - 1
+    for i, line in enumerate(entries):
+        if _section_text_len([*lines, line]) > budget:
+            lines.append(f"他{len(entries) - i}件")
             break
         lines.append(line)
     return "\n".join(lines) + "\n"
@@ -548,14 +620,21 @@ _NOTICE_SECTIONS: list[Section] = [
 
 
 def _notice_sections(activity_id: int | None) -> list[Section]:
-    """noticesの節。自動クローズは、check_in中のアクティビティを外すためにここで足す。"""
+    """noticesの節。自動クローズと自動の束ねは、check_in中のアクティビティを外すためにここで足す。"""
     autoclose = Section(
         "oneoff_autoclose",
         functools.partial(_build_oneoff_autoclose_section, exclude_id=activity_id),
         config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS,
         priority=7,
     )
-    return [autoclose, *_NOTICE_SECTIONS]
+    # 自動クローズの後に動かす（閉じた子の条件を、同じcheck_inのうちに片付けるため）
+    auto_bundle = Section(
+        "auto_bundle",
+        functools.partial(_build_auto_bundle_section, exclude_id=activity_id),
+        config.INJECTION_BUDGET_AUTO_BUNDLE_CHARS,
+        priority=8,
+    )
+    return [autoclose, auto_bundle, *_NOTICE_SECTIONS]
 
 _DASHBOARD_SECTIONS: list[Section] = [
     Section("activities", dashboard_service._build_activities_section, config.INJECTION_BUDGET_ACTIVITIES_CHARS, priority=10),
