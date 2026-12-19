@@ -443,6 +443,18 @@ class HookState:
             self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in merged))
             self._remove_tracked_unlocked(ask_ids)
 
+    def unmark_asks_delivered(self, ask_ids: list[int]) -> None:
+        """知らせ済みの印を外す（取り下げたaskをreopenでopenに戻したとき、次の回答を知らせ直すため）。"""
+        if not ask_ids:
+            return
+        remove_set = set(ask_ids)
+        with self._ask_ids_lock():
+            remaining = sorted(self.get_delivered_ask_ids() - remove_set)
+            if remaining:
+                self._write(self._path("delivered_ask_ids"), "\n".join(str(a) for a in remaining))
+            else:
+                self._delete(self._path("delivered_ask_ids"))
+
     # --- events.jsonl ---
 
     @property

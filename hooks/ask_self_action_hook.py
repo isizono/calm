@@ -1,6 +1,6 @@
 """PostToolUse hook: セッション自身が処理したaskで、そのセッションを起こさない。
 
-処理とみなすのは、resolve_ask（回答・振り分け・取り下げ・通知解除）と、
+処理とみなすのは、resolve_ask（回答・振り分け・取り下げ・通知解除。reopenは下記）と、
 add_decisions / add_logs の resolves、add_decisions の answers_asks で答えを記録して閉じたもの。
 
 自分で回答・振り分け・取り下げ・通知解除したaskは、自分はもう知っている。そのまま
@@ -13,6 +13,12 @@ ask_waiter_hook.py）が自分を起こし、次の発話の一覧にも「新�
   いる作業を止めているaskなら、引き取りの印（hooks/ask_wake.py）も取る。同じ作業の
   別の窓を、自分が片付けた回答で起こさないため。それ以外のask（よその作業のaskに
   代わりに答えた等）は印を取らず、本来の窓が起きるのに任せる
+
+resolve_ask の reopen（取り下げたaskをopenに戻す）は逆向きに扱う。取り下げのときに
+このセッションや一覧が付けた知らせ済みの印と引き取りの印が残ると、開き直した後の回答で
+誰も起きず、一覧にも出ない。そこで、このセッションの知らせ済みの印を外して追跡に戻し、
+引き取りの印（誰が取ったものでも）を外す。ほかのセッションが付けた知らせ済みの印は
+そのセッションの状態なので、ここからは外せない。
 
 サブエージェントの呼び出し・リモート接続では何もしない。DBは読み取り専用で開く。想定外の例外はすべて握って exit 0 にする。
 """
@@ -179,6 +185,11 @@ def main() -> int:
                 return 0
             if is_remote_connection():
                 # askの番号はリモートのDBのもの。ローカルの印・状態と突き合わせない
+                return 0
+            if isinstance(tool_input, dict) and tool_input.get("action") == "reopen":
+                state.unmark_asks_delivered([ask_id])
+                state.add_tracked_ask_ids([ask_id])
+                ask_wake.release(ask_id)
                 return 0
             ask_ids = [ask_id]
             # 自分で直接処理したaskは、どこの作業のものでも自分は知っている

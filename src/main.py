@@ -2665,7 +2665,8 @@ def get_asks(
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
         notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
-        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。
+        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
+        open askにはobsolete_hint（見せる前に要否判断）。
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
@@ -2711,7 +2712,8 @@ _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
     "triage": frozenset(
         {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
     ),
-    "withdraw": frozenset({"reason"}),
+    "withdraw": frozenset({"reason", "obsolete"}),
+    "reopen": frozenset(),
     "unsubscribe": frozenset(),
 }
 
@@ -2723,7 +2725,7 @@ def _resolve_ask_error(message: str) -> dict:
 @mcp.tool()
 def resolve_ask(
     ask_id: int,
-    action: Literal["answer", "triage", "withdraw", "unsubscribe"],
+    action: Literal["answer", "triage", "withdraw", "reopen", "unsubscribe"],
     answer_body: str | None = None,
     verdict: Literal["promote", "dismiss"] | None = None,
     decision: str | None = None,
@@ -2734,19 +2736,19 @@ def resolve_ask(
     dismiss_reason: str | None = None,
     decision_id: int | None = None,
     decided_by: str | None = None,
+    obsolete: bool | None = None,
 ) -> dict:
-    """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
+    """askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。
 
-    actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
-    - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
-      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する。decision_idを渡すと記録済みの
-      その決定に振り分けて閉じる
+    他のactionの引数を渡すとVALIDATION_ERROR。
+    - answer: open askに回答する（1問1答。訂正はadd_askで新規post）。一覧回答は`ask-answer`
+      skill経由。decision_idを渡すと記録済みのその決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      一般化ルールの発効は
-      メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
+      一般化ルールはメタask（kind="meta"）への人間のpromote裁定で発効する（判例だけでは発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
-    - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
-      similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
+      （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
+    - reopen: 取り下げたaskをblockごとopenへ
     - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
       2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
@@ -2763,8 +2765,9 @@ def resolve_ask(
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
             （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
-        withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
+        withdraw: {id, status: "withdrawn"} / reopen: {id, status: "open", blocks_restored, goal_conditions_reopened}
+        unsubscribe: {id, notify_wanted: false}
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
     given = {name: value for name, value in locals().items() if name not in ("ask_id", "action")}
     if action not in _RESOLVE_ASK_ARGS:
@@ -2809,7 +2812,9 @@ def resolve_ask(
     if action == "withdraw":
         if reason is None:
             return _resolve_ask_error("reason is required for action='withdraw'")
-        return ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
+        return ask_service.withdraw_ask(ask_id, reason, session_id=session_id, obsolete=bool(obsolete))
+    if action == "reopen":
+        return ask_service.reopen_ask(ask_id, session_id=session_id)
     return ask_service.unsubscribe_ask(ask_id)
 
 

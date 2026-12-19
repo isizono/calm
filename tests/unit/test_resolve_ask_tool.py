@@ -65,6 +65,19 @@ def test_withdraw_delegates_reason(monkeypatch):
     stub = _stub(monkeypatch, "withdraw_ask")
     main_module.resolve_ask(3, "withdraw", reason="誤って積んだ")
     assert stub.call_args.args == (3, "誤って積んだ")
+    assert stub.call_args.kwargs["obsolete"] is False
+
+
+def test_withdraw_passes_obsolete(monkeypatch):
+    stub = _stub(monkeypatch, "withdraw_ask")
+    main_module.resolve_ask(3, "withdraw", reason="止めた作業が全部閉じた", obsolete=True)
+    assert stub.call_args.kwargs["obsolete"] is True
+
+
+def test_reopen_delegates(monkeypatch):
+    stub = _stub(monkeypatch, "reopen_ask", {"id": 3, "status": "open"})
+    assert main_module.resolve_ask(3, "reopen") == {"id": 3, "status": "open"}
+    stub.assert_called_once_with(3, session_id="sess-1")
 
 
 def test_unsubscribe_delegates(monkeypatch):
@@ -90,13 +103,15 @@ def test_missing_required_argument_is_rejected(monkeypatch, action, fragment):
         ("answer", {"answer_body": "a", "reason": "r"}, "reason"),
         ("withdraw", {"reason": "r", "dismiss_reason": "x"}, "dismiss_reason"),
         ("unsubscribe", {"answer_body": "a"}, "answer_body"),
+        ("answer", {"answer_body": "a", "obsolete": True}, "obsolete"),
+        ("reopen", {"reason": "r"}, "reason"),
         ("triage", {"verdict": "dismiss", "answer_body": "a"}, "answer_body"),
     ],
 )
 def test_argument_of_another_action_is_rejected(monkeypatch, action, kwargs, fragment):
     stubs = [
         _stub(monkeypatch, name)
-        for name in ("answer_ask", "triage_ask", "withdraw_ask", "unsubscribe_ask")
+        for name in ("answer_ask", "triage_ask", "withdraw_ask", "reopen_ask", "unsubscribe_ask")
     ]
     result = main_module.resolve_ask(3, action, **kwargs)
     _assert_validation_error(result, fragment)

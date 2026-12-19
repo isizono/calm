@@ -505,7 +505,7 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 
 ### 3.22 asks
 
-人間の判断を待つ問いの記録先。signal_events と同様「双方の合意」が要らない受け皿だが、状態遷移（open→answered→promoted/dismissed、open→withdrawn）を持つため専用テーブルとして独立している。answer 時点ではトリアージ（promote/dismiss）を行わず、次の check_in で配達されるまで遅延する。
+人間の判断を待つ問いの記録先。signal_events と同様「双方の合意」が要らない受け皿だが、状態遷移（open→answered→promoted/dismissed、open→withdrawn、withdrawn→open の開き直し）を持つため専用テーブルとして独立している。answer 時点ではトリアージ（promote/dismiss）を行わず、次の check_in で配達されるまで遅延する。
 
 補足:
 - `status='open'` の行に限り `fingerprint` を UNIQUE とする部分インデックスを張る。同一 fingerprint の open 行が既存なら INSERT は競合し、アプリ層は occurrence_count を加算する（signal_events と同じ dedup パターン、helperは `dedup_helpers` として共有）。トリアージ済み（answered/promoted/dismissed）・取り下げ済み（withdrawn）の同型問い再発は新規行になる
@@ -516,14 +516,15 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
 - 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
+- 取り下げの印と開き直しの跡の列（0105 追加、すべて NULL 可）: `withdraw_kind` は `'obsolete'`（人の答えがもう要らないと Claude が判断して閉じた）だけを CHECK制約で許し、印の無い取り下げは NULL のまま。`withdrawn_blocks` は取り下げた時点で `ask_blocks` にあった activity id の JSON 配列で、withdraw が `ask_blocks` の行を消しても、開き直すときにどの作業を止めていたかへ戻せるように残す。開き直し（`resolve_ask(action="reopen")`）は status を open に戻して withdrawn_* の列を空にし、打ち消した取り下げの理由を `reopened_from`（印があれば `[obsolete] 理由`）、日時を `reopened_at`、操作したセッションを `reopened_session_id` に残す。開き直すたびに上書きするので、残るのは直近の1回分だけ。0105 適用前に取り下げた行は `withdrawn_blocks` が NULL で、開き直しても作業との結びは戻らない
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）、0105_asks_withdraw_kind（withdraw_kind/withdrawn_blocks/reopened_at/reopened_session_id/reopened_from列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
 ### 3.23 ask_blocks / ask_requesters / ask_tags
 
-- `ask_blocks`: ask ↔ activity の junction（`PRIMARY KEY (ask_id, activity_id)`、両方 `ON DELETE CASCADE`）。このaskが答え待ちで止めているactivityを表す。withdrawでのみ該当askの行は削除される（blockの解除）。answer/triage（promote・dismiss）では残り、決着後も「どの作業を止めていたaskか」を辿れる。「待ち」の判定はaskのstatus（open）で行う
+- `ask_blocks`: ask ↔ activity の junction（`PRIMARY KEY (ask_id, activity_id)`、両方 `ON DELETE CASCADE`）。このaskが答え待ちで止めているactivityを表す。withdrawでのみ該当askの行は削除される（blockの解除。削除前の activity id は asks.withdrawn_blocks に控え、開き直しでまだ在る activity の分だけ戻す）。answer/triage（promote・dismiss）では残り、決着後も「どの作業を止めていたaskか」を辿れる。「待ち」の判定はaskのstatus（open）で行う
 - `ask_requesters`: ask ↔ 要求元 `session_id` の junction（`PRIMARY KEY (ask_id, requester_session_id)`）。同じaskへの複数セッションからの要求をUNIONで蓄積する。withdraw時も削除しない（参照ログとして残す）
 - `ask_tags`（0068 追加）: ask ↔ tag の junction。`decision_tags`/`material_tags`（§3.8）と全く同型（`PRIMARY KEY (ask_id, tag_id)`、両方 `ON DELETE CASCADE`）。`add_ask` はタグを必須（`domain:` タグを最低1つ含む）とし、`tag_service.resolve_tags` の完全一致・KNN統合を経て解決したタグIDをここに紐付ける。dedup時（同一fingerprintのopen ask再post）は今回渡されたタグを無視し、初回投入時の紐付けを保持する。既存31件（0068適用前のask）への遡及的タグ付与は行っていない
 

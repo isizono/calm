@@ -58,6 +58,12 @@ VALID_STATUSES = REAL_STATUSES | {"active"}
 # update_activityのclosed_by引数が受け付ける値（'goal_judge'と'auto'はサーバー専用で引数としては受けない）
 VALID_CLOSED_BY = {"user", "claude", "external"}
 
+# 完了の応答で、止めていた作業がもう残らないaskがあったときの一言（askを要るか判断するのはこの時点）
+PENDING_ASKS_OBSOLETE_HINT = (
+    "no_open_work_leftのaskは止める作業が残っていない。続きの作業があればmove_asks_toで付け替え、"
+    "要らなければresolve_ask(action=\"withdraw\", obsolete=True)で理由を書いて取り下げる"
+)
+
 # 止まっている理由（作業ボードのstop.reasonに出す一行）を書くときの、誰の手にあるか・誰が書いたか
 STOP_HOLDERS = ("human", "claude", "external")
 STOP_REASON_SOURCES = ("worker", "patrol")
@@ -1206,6 +1212,8 @@ def update_activity(
                 pending_asks = ask_handover_service.get_pending_asks_blocking(conn, activity_id)
                 if pending_asks:
                     result["pending_asks"] = pending_asks
+                    if any(a.get("no_open_work_left") for a in pending_asks):
+                        result["pending_asks_hint"] = PENDING_ASKS_OBSOLETE_HINT
             except Exception as e:
                 capture_signal_safe(
                     "machine_error",
