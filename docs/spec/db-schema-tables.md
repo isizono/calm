@@ -302,6 +302,9 @@ CREATE TABLE "ask_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 | decided_by | TEXT | YES | — | — |
 | withdraw_kind | TEXT | YES | — | — |
 | withdrawn_blocks | TEXT | YES | — | — |
+| reopened_at | TIMESTAMP | YES | — | — |
+| reopened_session_id | TEXT | YES | — | — |
+| reopened_from | TEXT | YES | — | — |
 
 インデックス:
 - `idx_asks_triage_pending` ON `asks`(last_seen_at)
@@ -342,7 +345,7 @@ CREATE TABLE asks (
     CHECK (kind IN ('ask', 'meta')), choices TEXT, notify_wanted INTEGER NOT NULL DEFAULT 1
   CHECK (notify_wanted IN (0, 1)), origin TEXT NOT NULL DEFAULT 'inbox'
   CHECK (origin IN ('inbox', 'inline')), recommended TEXT, chosen TEXT, decided_by TEXT
-  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')), withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete')), withdrawn_blocks TEXT,
+  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')), withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete')), withdrawn_blocks TEXT, reopened_at TIMESTAMP NULL, reopened_session_id TEXT, reopened_from TEXT,
 
     CHECK (
         (status IN ('open','withdrawn'))

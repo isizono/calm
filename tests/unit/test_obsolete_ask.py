@@ -86,6 +86,33 @@ class TestReopen:
             None, None, None, None,
         )
 
+    def test_keeps_a_trace_of_the_undone_withdraw(self, temp_db):
+        ask = ak.add_ask("Trace me?", tags=["domain:test"], blocks=[_activity()])
+        ak.withdraw_ask(ask["id"], "止めていた作業が全部閉じた", obsolete=True)
+
+        ak.reopen_ask(ask["id"], session_id="sess-r")
+
+        row = _row("SELECT reopened_at, reopened_session_id, reopened_from FROM asks WHERE id = ?", (ask["id"],))
+        assert row["reopened_at"] is not None
+        assert row["reopened_session_id"] == "sess-r"
+        assert row["reopened_from"] == "[obsolete] 止めていた作業が全部閉じた"
+        assert _listed(ask["id"])["reopened_from"] == "[obsolete] 止めていた作業が全部閉じた"
+
+    def test_hints_when_no_restored_work_is_open(self, temp_db):
+        a1 = _activity()
+        ask = ak.add_ask("All done?", tags=["domain:test"], blocks=[a1])
+        update_activity(a1, status="completed")
+        ak.withdraw_ask(ask["id"], "止めていた作業が全部閉じた", obsolete=True)
+
+        result = ak.reopen_ask(ask["id"])
+
+        assert result["hint"] == ak.REOPEN_NO_OPEN_WORK_HINT
+
+    def test_no_hint_when_open_work_is_restored(self, temp_db):
+        ask = ak.add_ask("Still working?", tags=["domain:test"], blocks=[_activity()])
+        ak.withdraw_ask(ask["id"], "重複", obsolete=True)
+        assert "hint" not in ak.reopen_ask(ask["id"])
+
     def test_reopens_the_auto_added_goal_condition(self, temp_db):
         a1 = _activity()
         goal_id = gs.set_goal(
@@ -105,6 +132,59 @@ class TestReopen:
         assert [c["condition_id_raw"] for c in result["goal_conditions_reopened"]] == [cond["id"]]
         after = _row("SELECT state, bound_type, bound_id FROM goal_conditions WHERE id = ?", (cond["id"],))
         assert (after["state"], after["bound_type"], after["bound_id"]) == ("open", "ask", ask["id"])
+
+    def test_leaves_conditions_of_a_judged_goal(self, temp_db):
+        a1 = _activity()
+        goal_id = gs.set_goal(
+            a1, {"new": {"handle": "g-judged", "statement": "終わり", "conditions": [{"statement": "作る", "actor": "claude"}]}}
+        )["goal_id_raw"]
+        ask = ak.add_ask("Judged goal?", tags=["domain:test"], blocks=[a1])
+        ak.withdraw_ask(ask["id"], "要らないと判断した", obsolete=True)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE goals SET closed = 1, verdict = 'achieved', judged_at = CURRENT_TIMESTAMP, "
+                "judged_by = 'session' WHERE id = ?",
+                (goal_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = ak.reopen_ask(ask["id"])
+
+        assert result["goal_conditions_reopened"] == []
+
+    def test_leaves_existing_conditions_that_were_only_unbound(self, temp_db):
+        a1 = _activity()
+        goal_id = gs.set_goal(
+            a1, {"new": {"handle": "g-bound", "statement": "終わり", "conditions": [{"statement": "決める", "actor": "human"}]}}
+        )["goal_id_raw"]
+        cond_id = _row("SELECT id FROM goal_conditions WHERE goal_id = ?", (goal_id,))["id"]
+        ask = ak.add_ask("Bound by id?", tags=["domain:test"], blocks=[a1], condition_ids=[cond_id])
+        ak.withdraw_ask(ask["id"], "要らないと判断した", obsolete=True)
+
+        result = ak.reopen_ask(ask["id"])
+
+        assert result["goal_conditions_reopened"] == []
+        cond = _row("SELECT state, bound_type FROM goal_conditions WHERE id = ?", (cond_id,))
+        assert (cond["state"], cond["bound_type"]) == ("open", None)
+
+    def test_reopens_an_ask_withdrawn_before_the_blocks_were_kept(self, temp_db):
+        ask = ak.add_ask("Old withdraw?", tags=["domain:test"], blocks=[_activity()])
+        ak.withdraw_ask(ask["id"], "誤って積んだ")
+        conn = get_connection()
+        try:
+            conn.execute("UPDATE asks SET withdrawn_blocks = NULL WHERE id = ?", (ask["id"],))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = ak.reopen_ask(ask["id"])
+
+        assert result["status"] == "open"
+        assert result["blocks_restored"] == []
+        assert result["hint"] == ak.REOPEN_NO_OPEN_WORK_HINT
 
     def test_skips_a_deleted_activity(self, temp_db):
         a1, a2 = _activity("a1"), _activity("a2")

@@ -317,6 +317,31 @@ class TestSelfAction:
         assert ask_id not in state.get_tracked_ask_ids()
         assert ask_wake.is_claimed(ask_id)
 
+    def test_reopen_clears_marks_left_by_the_withdraw(self):
+        act = _activity()
+        ask_id = _ask(act)
+        HookState(A).add_tracked_ask_ids([ask_id])
+        HookState(A).set_checked_in_activity(act)
+        ask_service.withdraw_ask(ask_id, "要らないと判断した", obsolete=True)
+        _run_self(A, ask_id)  # 取り下げで知らせ済み・引き取りの印が付く
+        assert ask_wake.is_claimed(ask_id)
+
+        ask_service.reopen_ask(ask_id)
+        payload = {
+            "session_id": A,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__plugin_calm_calm__resolve_ask",
+            "tool_input": {"ask_id": ask_id, "action": "reopen"},
+            "tool_response": [{"type": "text", "text": json.dumps({"id": ask_id, "status": "open"})}],
+        }
+        with patch.object(self_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            assert self_hook.main() == 0
+
+        state = HookState(A)
+        assert not ask_wake.is_claimed(ask_id)
+        assert ask_id not in state.get_delivered_ask_ids()
+        assert ask_id in state.get_tracked_ask_ids()
+
     def test_ask_on_my_activity_is_claimed(self):
         act = _activity()
         ask_id = _ask(act)

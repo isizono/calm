@@ -77,7 +77,7 @@ def test_withdraw_passes_obsolete(monkeypatch):
 def test_reopen_delegates(monkeypatch):
     stub = _stub(monkeypatch, "reopen_ask", {"id": 3, "status": "open"})
     assert main_module.resolve_ask(3, "reopen") == {"id": 3, "status": "open"}
-    stub.assert_called_once_with(3)
+    stub.assert_called_once_with(3, session_id="sess-1")
 
 
 def test_unsubscribe_delegates(monkeypatch):

@@ -38,9 +38,11 @@ def test_existing_asks_keep_empty_columns():
 
         with closing(sqlite3.connect(db_path)) as conn:
             row = conn.execute(
-                "SELECT withdraw_kind, withdrawn_blocks FROM asks WHERE id = ?", (ask_id,)
+                "SELECT withdraw_kind, withdrawn_blocks, reopened_at, reopened_session_id, reopened_from "
+                "FROM asks WHERE id = ?",
+                (ask_id,),
             ).fetchone()
-        assert row == (None, None)
+        assert row == (None, None, None, None, None)
 
 
 def test_withdraw_kind_accepts_only_obsolete():

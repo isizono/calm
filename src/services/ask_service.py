@@ -52,6 +52,12 @@ WITHDRAW_COOLDOWN_MINUTES = 5
 OBSOLETE_WITHDRAW_KIND = "obsolete"
 # 開いたaskの止めていた作業がすべて閉じたときに付ける目印（get_asksのobsolete_hint）
 OBSOLETE_HINT_ALL_BLOCKS_CLOSED = "止めていた作業がすべて閉じた"
+# reopenで戻した作業がどれも閉じていた（控えが無かった）とき。止める作業の無いopen askは人待ちとして宙に浮くため
+REOPEN_NO_OPEN_WORK_HINT = (
+    "このaskが止めている開いた作業が無い。続きの作業があれば update_activity(<止めていた作業>, "
+    "move_asks_to=<続きの作業>, move_ask_ids=[このask]) で付け替える。結びが戻らなかったときは、"
+    "同じ問いを add_ask(blocks=[続きの作業]) で積むとこのaskに結びが足される"
+)
 
 VALID_STATUSES = {"open", "answered", "promoted", "dismissed", "withdrawn"}
 VALID_KINDS = {"ask", "meta"}
@@ -1942,21 +1948,27 @@ def withdraw_ask(
 # ========================================
 
 
-def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> dict:
+def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int, session_id: str | None = None) -> dict:
     """取り下げたaskをopenに戻す。Claudeが要らないと判断して閉じたaskを、間違いだったときに戻す経路。
 
     - 取り下げた時点で止めていた作業（withdrawn_blocks）との結びを戻す。消えた作業は飛ばす
     - 取り下げでwaivedにした、add_askが自動で足した条件のうち、まだ判定していないgoalのものをopenに戻す
       （束縛だけ外した既存の条件は、どれだったか残っていないので戻さない）
-    - 取り下げの列（日時・セッション・理由・印・作業の控え）は空に戻す
+    - 取り下げの列（日時・セッション・理由・印・作業の控え）は空に戻し、打ち消した取り下げ
+      （印と理由）は reopened_from に、開き直した日時とセッションは reopened_at /
+      reopened_session_id に残す（要らないと閉じたのが間違いだったことを後から見返せるように）
     - 同じ問いが別のaskで開いていれば戻さない（開いている同じ問いは1件だけ）
+    - 戻した作業がどれも閉じている（または控えが無い）ときは、このaskが止める作業が無いので
+      付け替えを促す hint を付ける
 
     Returns:
-        成功時: {"id", "status": "open", "blocks_restored", "goal_conditions_reopened"}
+        成功時: {"id", "status": "open", "blocks_restored", "goal_conditions_reopened"(, "hint")}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
     row = conn.execute(
-        "SELECT status, fingerprint, withdrawn_blocks FROM asks WHERE id = ?", (ask_id,)
+        "SELECT status, fingerprint, withdrawn_blocks, withdrawn_at, withdraw_kind, withdraw_reason "
+        "FROM asks WHERE id = ?",
+        (ask_id,),
     ).fetchone()
     if row is None:
         return _validation_error(f"ask id={ask_id} not found")
@@ -1975,18 +1987,29 @@ def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> dict:
     except (TypeError, ValueError):
         saved_blocks = []
 
+    undone = f"[{row['withdraw_kind']}] " if row["withdraw_kind"] else ""
+    undone += row["withdraw_reason"] or ""
     conn.execute("SAVEPOINT reopen_ask")
     try:
-        cursor = conn.execute(
-            """
-            UPDATE asks
-            SET status = 'open', withdrawn_at = NULL, withdrawn_session_id = NULL,
-                withdraw_reason = NULL, withdraw_kind = NULL, withdrawn_blocks = NULL,
-                last_seen_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'withdrawn'
-            """,
-            (ask_id,),
-        )
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE asks
+                SET status = 'open', withdrawn_at = NULL, withdrawn_session_id = NULL,
+                    withdraw_reason = NULL, withdraw_kind = NULL, withdrawn_blocks = NULL,
+                    reopened_at = CURRENT_TIMESTAMP, reopened_session_id = ?, reopened_from = ?,
+                    last_seen_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'withdrawn'
+                """,
+                (session_id, undone or None, ask_id),
+            )
+        except sqlite3.IntegrityError:
+            # 確かめた後に同じ問いが別のaskで積まれた（開いている同じ問いは1件だけ）
+            conn.execute("ROLLBACK TO SAVEPOINT reopen_ask")
+            conn.execute("RELEASE SAVEPOINT reopen_ask")
+            return _validation_error(
+                "the same question is already open as another ask; answer that one instead"
+            )
         if cursor.rowcount == 0:
             conn.execute("RELEASE SAVEPOINT reopen_ask")
             return _validation_error(f"ask id={ask_id} is not in 'withdrawn' status")
@@ -2009,10 +2032,10 @@ def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> dict:
             """
             SELECT gc.id, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
             WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'waived'
-              AND g.closed = 0 AND gc.note LIKE ?
+              AND g.closed = 0 AND gc.note LIKE ? AND gc.checked_at >= ?
             ORDER BY gc.id
             """,
-            (ask_id, f"%{LINKED_CONDITION_NOTE}%"),
+            (ask_id, f"%{LINKED_CONDITION_NOTE}%", row["withdrawn_at"]),
         ).fetchall():
             conn.execute(
                 """
@@ -2031,18 +2054,21 @@ def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> dict:
         conn.execute("ROLLBACK TO SAVEPOINT reopen_ask")
         conn.execute("RELEASE SAVEPOINT reopen_ask")
         raise
-    return {
+    result: dict = {
         "id": ask_id,
         "status": "open",
         "blocks_restored": restored,
         "goal_conditions_reopened": reopened,
     }
+    if not any(b["status"] != "completed" for b in restored):
+        result["hint"] = REOPEN_NO_OPEN_WORK_HINT
+    return result
 
 
-def reopen_ask(ask_id: int) -> dict:
+def reopen_ask(ask_id: int, session_id: str | None = None) -> dict:
     conn = get_connection()
     try:
-        result = reopen_ask_with_conn(conn, ask_id)
+        result = reopen_ask_with_conn(conn, ask_id, session_id=session_id)
         if "error" in result:
             conn.rollback()
         else:

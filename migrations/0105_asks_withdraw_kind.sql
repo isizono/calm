@@ -11,7 +11,13 @@
 -- 変更内容:
 --   withdraw_kind: 'obsolete'（もう要らないと判断して取り下げた）。NULLはそれ以外の取り下げ
 --   withdrawn_blocks: 取り下げた時点で止めていた作業のidのJSON配列。開き直すときに結びを戻す
---   どちらもNULL許容の列追加だけで、既存の行は変えない。
+--   reopened_at / reopened_session_id: 最後に開き直した日時と、開き直したセッション
+--   reopened_from: 開き直したときに打ち消した取り下げ（印と理由）。開き直すと取り下げの列は
+--     空に戻るので、「Claudeが要らないと閉じたが間違いだった」ことを後から見返せるようにここへ移す
+--   どれもNULL許容の列追加だけで、既存の行は変えない。
 
 ALTER TABLE asks ADD COLUMN withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete'));
 ALTER TABLE asks ADD COLUMN withdrawn_blocks TEXT;
+ALTER TABLE asks ADD COLUMN reopened_at TIMESTAMP NULL;
+ALTER TABLE asks ADD COLUMN reopened_session_id TEXT;
+ALTER TABLE asks ADD COLUMN reopened_from TEXT;

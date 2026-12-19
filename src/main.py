@@ -2665,8 +2665,8 @@ def get_asks(
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
         notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
-        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。止めた作業が全部閉じた
-        open askにはobsolete_hint（人に見せる前に要否判断）。
+        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
+        open askにはobsolete_hint（見せる前に要否判断）。
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
@@ -2747,8 +2747,8 @@ def resolve_ask(
       一般化ルールはメタask（kind="meta"）への人間のpromote裁定で発効する（判例だけでは発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
     - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
-      （作業が全部閉じた・別の決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
-    - reopen: 取り下げたaskをblockごとopenに戻す
+      （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
+    - reopen: 取り下げたaskをblockごとopenへ
     - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
       2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
@@ -2765,7 +2765,7 @@ def resolve_ask(
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
             （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
-        withdraw: {id, status: "withdrawn"} / reopen: {id, status: "open", blocks_restored}
+        withdraw: {id, status: "withdrawn"} / reopen: {id, status: "open", blocks_restored, goal_conditions_reopened}
         unsubscribe: {id, notify_wanted: false}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
@@ -2814,7 +2814,7 @@ def resolve_ask(
             return _resolve_ask_error("reason is required for action='withdraw'")
         return ask_service.withdraw_ask(ask_id, reason, session_id=session_id, obsolete=bool(obsolete))
     if action == "reopen":
-        return ask_service.reopen_ask(ask_id)
+        return ask_service.reopen_ask(ask_id, session_id=session_id)
     return ask_service.unsubscribe_ask(ask_id)
 
 
