@@ -4,7 +4,7 @@ AIエージェントが人間の判断を待つ問いを1件積み、人間が�
 再開できるようにする受け皿。answer時点ではトリアージ（promote/dismiss）を
 実行せず、次のcheck_inで配達されるまで遅延する（判定はLLMの仕事のため）。
 
-状態遷移: open → answered → promoted/dismissed、open → withdrawn。
+状態遷移: open → answered → promoted/dismissed、open → withdrawn（reopenでopenに戻せる）。
 訂正（answered/promoted/dismissedの再答弁）は新規post（別ライフ、別行）で
 行い、supersedesのようなリンクは張らない。
 """
@@ -47,6 +47,11 @@ VALID_DECIDED_BY = ("human", "claude")
 
 # fingerprint単位でのwithdraw直後の再post拒否ウィンドウ（誤操作保護、session条件なし）。
 WITHDRAW_COOLDOWN_MINUTES = 5
+
+# 「もう要らないと判断して取り下げた」印（asks.withdraw_kind）。NULLはそれ以外（誤って積んだ等）の取り下げ
+OBSOLETE_WITHDRAW_KIND = "obsolete"
+# 開いたaskの止めていた作業がすべて閉じたときに付ける目印（get_asksのobsolete_hint）
+OBSOLETE_HINT_ALL_BLOCKS_CLOSED = "止めていた作業がすべて閉じた"
 
 VALID_STATUSES = {"open", "answered", "promoted", "dismissed", "withdrawn"}
 VALID_KINDS = {"ask", "meta"}
@@ -775,6 +780,19 @@ def _build_ask_item(
     ask["tags"] = tags
 
     ask["goal_conditions"] = conditions if conditions is not None else []
+
+    # 開いたaskの止めていた作業がすべて閉じていれば、要らなくなった候補として印を付ける。
+    # 閉じるかはClaudeが判断する（後続の作業へ付け替えるならupdate_activityのmove_asks_to）
+    if ask.get("status") == "open" and ask["blocks"] and all(
+        b.get("status") == "completed" for b in ask["blocks"]
+    ):
+        ask["obsolete_hint"] = OBSOLETE_HINT_ALL_BLOCKS_CLOSED
+
+    if ask.get("withdrawn_blocks"):
+        try:
+            ask["withdrawn_blocks"] = json.loads(ask["withdrawn_blocks"])
+        except (TypeError, ValueError):
+            pass
 
     # 選択肢があり、推奨と選ばれた答えの両方があるときだけ、推奨が覆されたかを出す（それ以外は
     # None）。選択肢の無い問いの推奨・答えは自由文で、句読点ひとつの違いでも「覆した」になるため比べない
@@ -1843,10 +1861,14 @@ def withdraw_ask_with_conn(
     ask_id: int,
     reason: str,
     session_id: str | None = None,
+    obsolete: bool = False,
 ) -> dict:
     """openのaskを取り下げる（状態確認とUPDATEを1段クエリに畳む、TOCTOU回避）。
 
     ask_blocksは削除するが、ask_requestersは参照ログとして残す（削除しない）。
+    消す前の止めていた作業のidはwithdrawn_blocksに控え、reopen_askで結びを戻せるようにする。
+    obsolete=Trueは「もう要らないと判断して取り下げた」印（withdraw_kind='obsolete'）を残す
+    （止めていた作業が全部閉じた・別の決定や新しいaskで用が済んだ・重複している、など）。
     このaskに束縛されたgoalの条件は、同じSAVEPOINTで閉じる（add_askが自動で足した条件は
     waived、condition_idsで結んだ既存の条件は束縛を外してopenに残す。
     close_ask_conditions_with_conn）。
@@ -1865,10 +1887,14 @@ def withdraw_ask_with_conn(
             """
             UPDATE asks
             SET status = 'withdrawn', withdrawn_at = CURRENT_TIMESTAMP,
-                withdrawn_session_id = ?, withdraw_reason = ?
+                withdrawn_session_id = ?, withdraw_reason = ?, withdraw_kind = ?,
+                withdrawn_blocks = (
+                    SELECT json_group_array(activity_id)
+                    FROM (SELECT activity_id FROM ask_blocks WHERE ask_id = ? ORDER BY activity_id)
+                )
             WHERE id = ? AND status = 'open'
             """,
-            (session_id, reason, ask_id),
+            (session_id, reason, OBSOLETE_WITHDRAW_KIND if obsolete else None, ask_id, ask_id),
         )
         if cursor.rowcount == 0:
             conn.execute("RELEASE SAVEPOINT withdraw_ask")
@@ -1886,15 +1912,137 @@ def withdraw_ask_with_conn(
         raise
 
     result: dict = {"id": ask_id, "status": "withdrawn"}
+    if obsolete:
+        result["withdraw_kind"] = OBSOLETE_WITHDRAW_KIND
     if closed:
         result["goal_conditions_closed"] = closed
     return result
 
 
-def withdraw_ask(ask_id: int, reason: str, session_id: str | None = None) -> dict:
+def withdraw_ask(
+    ask_id: int, reason: str, session_id: str | None = None, obsolete: bool = False
+) -> dict:
     conn = get_connection()
     try:
-        result = withdraw_ask_with_conn(conn, ask_id, reason, session_id=session_id)
+        result = withdraw_ask_with_conn(conn, ask_id, reason, session_id=session_id, obsolete=obsolete)
+        if "error" in result:
+            conn.rollback()
+        else:
+            conn.commit()
+        return result
+    except Exception as e:
+        conn.rollback()
+        return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
+    finally:
+        conn.close()
+
+
+# ========================================
+# reopen_ask（取り下げたaskを開き直す）
+# ========================================
+
+
+def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int) -> dict:
+    """取り下げたaskをopenに戻す。Claudeが要らないと判断して閉じたaskを、間違いだったときに戻す経路。
+
+    - 取り下げた時点で止めていた作業（withdrawn_blocks）との結びを戻す。消えた作業は飛ばす
+    - 取り下げでwaivedにした、add_askが自動で足した条件のうち、まだ判定していないgoalのものをopenに戻す
+      （束縛だけ外した既存の条件は、どれだったか残っていないので戻さない）
+    - 取り下げの列（日時・セッション・理由・印・作業の控え）は空に戻す
+    - 同じ問いが別のaskで開いていれば戻さない（開いている同じ問いは1件だけ）
+
+    Returns:
+        成功時: {"id", "status": "open", "blocks_restored", "goal_conditions_reopened"}
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
+    """
+    row = conn.execute(
+        "SELECT status, fingerprint, withdrawn_blocks FROM asks WHERE id = ?", (ask_id,)
+    ).fetchone()
+    if row is None:
+        return _validation_error(f"ask id={ask_id} not found")
+    if row["status"] != "withdrawn":
+        return _validation_error(f"ask id={ask_id} is not in 'withdrawn' status")
+    twin = conn.execute(
+        "SELECT id FROM asks WHERE fingerprint = ? AND status = 'open' AND id != ?",
+        (row["fingerprint"], ask_id),
+    ).fetchone()
+    if twin is not None:
+        return _validation_error(
+            f"the same question is already open as ask id={twin['id']}; answer that one instead"
+        )
+    try:
+        saved_blocks = [int(x) for x in json.loads(row["withdrawn_blocks"] or "[]")]
+    except (TypeError, ValueError):
+        saved_blocks = []
+
+    conn.execute("SAVEPOINT reopen_ask")
+    try:
+        cursor = conn.execute(
+            """
+            UPDATE asks
+            SET status = 'open', withdrawn_at = NULL, withdrawn_session_id = NULL,
+                withdraw_reason = NULL, withdraw_kind = NULL, withdrawn_blocks = NULL,
+                last_seen_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'withdrawn'
+            """,
+            (ask_id,),
+        )
+        if cursor.rowcount == 0:
+            conn.execute("RELEASE SAVEPOINT reopen_ask")
+            return _validation_error(f"ask id={ask_id} is not in 'withdrawn' status")
+        restored: list[dict] = []
+        for activity_id in saved_blocks:
+            act = conn.execute(
+                "SELECT id, title, status FROM activities WHERE id = ?", (activity_id,)
+            ).fetchone()
+            if act is None:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO ask_blocks (ask_id, activity_id) VALUES (?, ?)",
+                (ask_id, activity_id),
+            )
+            item = {"id": act["id"], "title": act["title"], "status": act["status"]}
+            strip_entity_id_inplace(item)
+            restored.append(item)
+        reopened: list[dict] = []
+        for cond in conn.execute(
+            """
+            SELECT gc.id, g.handle FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
+            WHERE gc.bound_type = 'ask' AND gc.bound_id = ? AND gc.state = 'waived'
+              AND g.closed = 0 AND gc.note LIKE ?
+            ORDER BY gc.id
+            """,
+            (ask_id, f"%{LINKED_CONDITION_NOTE}%"),
+        ).fetchall():
+            conn.execute(
+                """
+                UPDATE goal_conditions
+                SET state = 'open',
+                    note = :note || char(10) || note,
+                    checked_at = CURRENT_TIMESTAMP, checked_by = 'claude',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+                """,
+                {"note": _close_note("askを開き直したので、取り下げで見送った条件を戻した"), "id": cond["id"]},
+            )
+            reopened.append({"condition_id_raw": cond["id"], "goal_handle": cond["handle"], "state": "open"})
+        conn.execute("RELEASE SAVEPOINT reopen_ask")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT reopen_ask")
+        conn.execute("RELEASE SAVEPOINT reopen_ask")
+        raise
+    return {
+        "id": ask_id,
+        "status": "open",
+        "blocks_restored": restored,
+        "goal_conditions_reopened": reopened,
+    }
+
+
+def reopen_ask(ask_id: int) -> dict:
+    conn = get_connection()
+    try:
+        result = reopen_ask_with_conn(conn, ask_id)
         if "error" in result:
             conn.rollback()
         else:
