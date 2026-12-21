@@ -347,11 +347,18 @@ def _in_clause(ids: list[int]) -> str:
 def get_pending_asks_blocking(conn: sqlite3.Connection, activity_id: int) -> list[dict]:
     """activityを止めている未決着のask（openまたはanswered未triage）。
 
-    要素: {"id_raw", "question", "status"}。回答本文は含まない。
+    要素: {"id_raw", "question", "status"}。回答本文は含まない。openのaskで、ほかに止めている
+    作業がすべて閉じている（このactivityが最後の1件）ときは "no_open_work_left": True を付ける。
+    完了の応答でこれが付いたaskは、後続の作業へ付け替えるか、要らなければ取り下げる判断どき。
     """
     rows = conn.execute(
         """
-        SELECT a.id, a.question, a.status
+        SELECT a.id, a.question, a.status,
+               a.status = 'open' AND NOT EXISTS (
+                   SELECT 1 FROM ask_blocks ob JOIN activities oa ON oa.id = ob.activity_id
+                    WHERE ob.ask_id = a.id AND ob.activity_id != ab.activity_id
+                      AND oa.status != 'completed'
+               ) AS no_open_work_left
           FROM asks a JOIN ask_blocks ab ON ab.ask_id = a.id
          WHERE ab.activity_id = ?
            AND (a.status = 'open' OR (a.status = 'answered' AND a.triage IS NULL))
@@ -362,6 +369,8 @@ def get_pending_asks_blocking(conn: sqlite3.Connection, activity_id: int) -> lis
     items = []
     for r in rows:
         item = {"id": r["id"], "question": _preview(r["question"], QUESTION_PREVIEW_CHARS), "status": r["status"]}
+        if r["no_open_work_left"]:
+            item["no_open_work_left"] = True
         strip_entity_id_inplace(item)
         items.append(item)
     return items
@@ -541,6 +550,7 @@ def move_pending_asks_with_conn(
         pending = [a for a in pending if a["id_raw"] in wanted]
 
     for a in pending:
+        a.pop("no_open_work_left", None)  # 付け替え先が開いた作業なので、もう当たらない
         conn.execute(
             "INSERT OR IGNORE INTO ask_blocks (ask_id, activity_id) VALUES (?, ?)",
             (a["id_raw"], to_activity_id),

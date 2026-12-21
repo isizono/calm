@@ -1926,7 +1926,7 @@ paths:
     post:
       tags:
       - ask
-      summary: 'askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。'
+      summary: 'askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。'
       requestBody:
         required: true
         content:
@@ -1941,6 +1941,7 @@ paths:
                   - answer
                   - triage
                   - withdraw
+                  - reopen
                   - unsubscribe
                   type: string
                 answer_body:
@@ -1996,6 +1997,11 @@ paths:
                 decided_by:
                   anyOf:
                   - type: string
+                  - type: 'null'
+                  default: null
+                obsolete:
+                  anyOf:
+                  - type: boolean
                   - type: 'null'
                   default: null
               required:
