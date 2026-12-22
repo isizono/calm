@@ -7,7 +7,8 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, decision_candidates, dependencies
+    control: goal, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions,
+             decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
     env:     tag_notes, subjects, hints, coverage, session, flow_guide
@@ -32,6 +33,7 @@ from src.infra import session_identity
 from src.services import (
     activity_service,
     ask_handover_service,
+    board_service,
     goal_service,
     hint_service,
     response_budget,
@@ -398,6 +400,9 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     decision_candidates = _build_decision_candidates(
         *_get_unpromoted_decision_candidates(conn, activity_id, direct["topic"], DECISION_CANDIDATES_MAX)
     )
+    board_questions = board_service.open_questions_for_checkin(
+        conn, activity_id, direct["topic"], session_id
+    )
 
     materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
     recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
@@ -436,6 +441,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "dependencies": dependencies,
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
+        "board_questions": board_questions,
         "materials": materials,
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
@@ -745,6 +751,7 @@ def collect_and_assemble(
                 "neighbor_asks": neighbor_asks,
                 "recent_settled_asks": recent_settled_asks,
                 "orphan_asks": orphan_asks,
+                "board_questions": static["board_questions"],
                 "decision_candidates": static["decision_candidates"],
                 "dependencies": _cap_dependencies(static["dependencies"], activity_id),
             }
