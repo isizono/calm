@@ -56,6 +56,7 @@ from src.services import (
     retract_service,
     search_service,
     session_ledger_service,
+    session_message_service,
     session_registry_service,
     signal_service,
     skill_card_service,
@@ -2701,7 +2702,7 @@ def _drop_null_ask_fields(ask: dict) -> None:
     """get_asksの1件から値がnullのキーを落とす（in-place）。
 
     openのaskでは回答・振り分け・取り下げの列がすべてnullで、1件の半分近くを占める。
-    hookとaskボードはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
+    hookとTUIはask_serviceを直接呼ぶため、この省略はツールの応答にだけ効く。
     """
     for key in [k for k, v in ask.items() if v is None and k not in _ASK_NULL_KEPT_KEYS]:
         del ask[key]
@@ -2790,7 +2791,7 @@ def resolve_ask(
                 session_id=session_id,
             )
         if decided_by is not None:
-            # 決定に結ばない回答で誰が選んだかは分からないとして残す（askボードから答えたものだけhuman）
+            # 決定に結ばない回答で誰が選んだかは分からないとして残す（TUIから答えたものだけhuman）
             return _resolve_ask_error("decided_by is taken only with decision_id")
         if answer_body is None:
             return _resolve_ask_error("answer_body is required for action='answer'")
@@ -2843,6 +2844,8 @@ def _ask_error_status_code(error: dict) -> int:
     code = error.get("code")
     if code == "VALIDATION_ERROR":
         return 400
+    if code == "CONFLICT":
+        return 409
     return 500
 
 
@@ -2993,11 +2996,22 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     ask_id = _int_path_param(request, "ask_id")
     if isinstance(ask_id, JSONResponse):
         return ask_id
-    answer_body = await _read_string_field(request, "answer_body")
-    if isinstance(answer_body, JSONResponse):
-        return answer_body
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    answer_body = body.get("answer_body")
+    if not isinstance(answer_body, str):
+        return _validation_response("answer_body must be a string")
+    # 答える人が読んだ問いの文と版。渡されたときだけ、読んだ後に問いが書き換わっていないかを確かめる（409）
+    expected: dict[str, str] = {}
+    for field in ("expected_question", "expected_version"):
+        value = body.get(field)
+        if value is not None and not isinstance(value, str):
+            return _validation_response(f"{field} must be a string")
+        if value is not None:
+            expected[field] = value
     result = ask_service.answer_ask(
-        ask_id, answer_body, session_id="dashboard", decided_by="human"
+        ask_id, answer_body, session_id="dashboard", decided_by="human", **expected
     )
     return _ask_result_response(result, "http_answer_ask")
 
@@ -3038,7 +3052,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
 
 
 # ----------------------------
-# 作業ボード（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
+# TUIの作業まわり（/api/activities系。手元の端末から作業の止まり場所を見て片付ける）
 # ----------------------------
 
 # ボードから変えられるstatus。in_progressは、ボードで変えたものを元に戻す（U）ときに使う。
@@ -3071,7 +3085,7 @@ def _board_result_response(result: dict, context: str) -> JSONResponse:
 
 @mcp.custom_route("/api/activities/board", methods=["GET"])
 async def http_get_work_board(request: Request) -> JSONResponse:
-    """作業ボード向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
+    """TUI向け、開いているアクティビティと止まり方の一覧（読み取り専用）。認証なし（localhost限定運用前提）。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3090,9 +3104,33 @@ async def http_get_work_board(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+@mcp.custom_route("/api/board", methods=["GET"])
+async def http_get_board_snapshot(request: Request) -> JSONResponse:
+    """端末のTUI向け、作業（/api/activities/boardと同じ並び）と回答待ちのaskを同じ瞬間でまとめて返す。
+
+    askには答えると動く作業の数（unblocks）と、いちばん上の統合からの道（path）、問いの版（version）が付く。
+    全体の版（version）は中身が変わったときだけ変わる。読み取り専用。認証なし（localhost限定運用前提）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    include_resting = False
+    raw = request.query_params.get("resting")
+    if raw is not None:
+        parsed = _parse_bool_param(raw)
+        if parsed is None:
+            return _validation_response("resting must be true or false")
+        include_resting = parsed
+    try:
+        result = work_board_service.get_board_snapshot(include_resting=include_resting)
+    except sqlite3.Error as e:
+        logger.error("http_get_board_snapshot: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
+
+
 @mcp.custom_route("/api/activities/{activity_id}/progress", methods=["GET"])
 async def http_get_activity_progress(request: Request) -> JSONResponse:
-    """作業ボード向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
+    """TUI向け、1つの作業の「どこまでやったか」（新しい順のログ・関係する決定と資材・
     check-inしたセッション・記録に出てくるPRとブランチ）。読み取り専用。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
@@ -3110,7 +3148,7 @@ async def http_get_activity_progress(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/activities/{activity_id}/status", methods=["POST"])
 async def http_set_activity_status(request: Request) -> JSONResponse:
-    """作業ボードから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
+    """TUIから人がアクティビティのstatusを変える（update_activity相当。閉じた主体はuser）。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3132,9 +3170,50 @@ async def http_set_activity_status(request: Request) -> JSONResponse:
     kwargs: dict = {"status": status}
     if status == "completed":
         kwargs["closed_by"] = "user"
-        kwargs["closed_reason"] = (reason or "").strip() or "作業ボードから完了にした"
+        kwargs["closed_reason"] = (reason or "").strip() or "TUIから完了にした"
     result = activity_service.update_activity(activity_id, **kwargs)
     return _board_result_response(result, "http_set_activity_status")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/title", methods=["POST"])
+async def http_rename_activity(request: Request) -> JSONResponse:
+    """TUIから人が作業の題を付け直す（update_activityのtitleと同じ検証: 空でなく、長さの上限内）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    title = await _read_string_field(request, "title")
+    if isinstance(title, JSONResponse):
+        return title
+    result = activity_service.rename_activity(activity_id, title)
+    return _board_result_response(result, "http_rename_activity")
+
+
+@mcp.custom_route("/api/activities/{activity_id}/message", methods=["POST"])
+async def http_send_session_message(request: Request) -> JSONResponse:
+    """TUIから人が作業のセッションへ一言送る。メッセージは作業を止めるメタaskとして積み、
+    すぐに人の回答にする。その作業で待っているセッションのStop hookが回答として拾って起きる
+    （session_message_service）。session_idは宛てたセッション（その作業にcheck-inしたもの）。"""
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    activity_id = _int_path_param(request, "activity_id")
+    if isinstance(activity_id, JSONResponse):
+        return activity_id
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    text = body.get("text")
+    session_id = body.get("session_id")
+    alias = body.get("alias")
+    if not isinstance(text, str):
+        return _validation_response("text must be a string")
+    if any(v is not None and not isinstance(v, str) for v in (session_id, alias)):
+        return _validation_response("session_id and alias must be strings or null")
+    result = session_message_service.send_message(activity_id, text, session_id=session_id, alias=alias)
+    return _board_result_response(result, "http_send_session_message")
 
 
 @mcp.custom_route("/api/activities/{activity_id}/stop-reason", methods=["POST"])
@@ -3167,7 +3246,7 @@ async def http_set_stop_reason(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])
 async def http_resolve_goal_condition(request: Request) -> JSONResponse:
-    """作業ボードから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
+    """TUIから人がgoalの条件を済み（satisfied）か不要（waived）にする。noteは必須。"""
     origin_error = _check_origin(request)
     if origin_error is not None:
         return origin_error
@@ -3465,7 +3544,7 @@ async def health(_request: Request) -> JSONResponse:
 async def session_register(request: Request) -> JSONResponse:
     """セッション登録エンドポイント
 
-    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    launcher・TUIはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
     ページからの送信は、/api/* と同じく_check_originで拒否する。
     """
     origin_error = _check_origin(request)
@@ -3487,7 +3566,7 @@ async def session_register(request: Request) -> JSONResponse:
             )
         is_new = mgr.register(session_id)
         # ledger=false は、エージェントのセッションではないがサーバーを起こして
-        # おきたいクライアント（askボード等）の登録。サーバーの生存管理にだけ
+        # おきたいクライアント（TUI等）の登録。サーバーの生存管理にだけ
         # 数え、セッション台帳には行を作らない（エージェントの作業履歴に混ぜない）。
         if body.get("ledger", True) is False:
             return JSONResponse({
@@ -3525,7 +3604,7 @@ async def session_register(request: Request) -> JSONResponse:
 async def session_unregister(request: Request) -> JSONResponse:
     """セッション解除エンドポイント
 
-    launcher・askボードはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
+    launcher・TUIはOriginヘッダを付けずに送る。ブラウザで開いた別サイトの
     ページからの送信は、/api/* と同じく_check_originで拒否する。
     """
     origin_error = _check_origin(request)

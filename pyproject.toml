@@ -11,6 +11,7 @@ dependencies = [
     "pyyaml>=6.0",
     "sentence-transformers>=5,<6",
     "sqlite-vec>=0.1.6,<0.2",
+    "textual>=8.2.8",
     "yoyo-migrations>=9,<10",
 ]
 

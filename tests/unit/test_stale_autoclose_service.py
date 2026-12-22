@@ -147,7 +147,7 @@ def test_pinned_work_is_kept(conn):
     assert _ids(conn) == []
 
 
-def test_work_on_the_ask_board_is_kept(conn):
+def test_work_blocked_by_an_open_ask_is_kept(conn):
     _talkers()
     target = _activity(title="棚を組み立てる", tags=WORK)
     _ask(target)

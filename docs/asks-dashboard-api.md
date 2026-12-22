@@ -8,13 +8,13 @@ ask store（人間の判断待ちの問いのインボックス）に対して�
 - 認証: なし。calmはlocalhost（`127.0.0.1`）に他者がアクセスできる状況を脅威モデルに含めていないため、本APIも同じ前提を継承する。localhost以外からアクセス可能なネットワーク構成で運用する場合は、リバースプロキシ等で別途アクセス制御を行うこと
 - ベースURL: `http://localhost:52837`
 - 対象操作: askの一覧取得（`get_asks`相当）・回答（`resolve_ask(action="answer")`相当）・取り下げ（`resolve_ask(action="withdraw")`相当）・見送り（`resolve_ask(action="triage", verdict="dismiss")`相当）に限定される。decisionを書くpromoteや、他のMCPツール（`add_decisions`等）にあたる操作はこのAPIからは行えない
-- 手元の端末から使うクライアントとして、askボード（`python -m src.ask_board`、[ask-board.md](ask-board.md)）がある
+- 手元の端末から使うクライアントとして、TUI（`python -m src.cli`、[tui.md](tui.md)）がある
 
 ## Hostチェック / Originチェック / CORS
 
 サーバー全体のASGIアプリに、`Host`ヘッダを`localhost`または`127.0.0.1`（いずれもポート番号を含めない完全一致）に限定するチェックを適用している。それ以外の`Host`を送るリクエストは`/api/asks`系を含む全エンドポイントで`400`（プレーンテキストの`Invalid host header`）を返す。これはDNS rebinding（攻撃者が自ドメインをブラウザに一時的に`127.0.0.1`へ解決させ、same-origin扱いのリクエストを送らせる手法）対策で、ブラウザのsame-origin GETは次段の`Origin`チェックを素通りしうるため、`Host`側で別途塞いでいる。
 
-`/api/asks`系のエンドポイントはすべて、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。セッションの登録・解除（`POST /session/register`・`POST /session/unregister`）も同じ`Origin`チェックを行う（launcherやaskボードは`Origin`ヘッダを付けずに送るため影響しない）。
+`/api/asks`系のエンドポイントはすべて、上記に加えて共通の`Origin`ヘッダチェックを行う。`Origin`ヘッダが送られてきた場合、その値が`http://localhost`または`http://127.0.0.1`（いずれも任意ポート）と完全一致しなければ`403`（`{"error": {"code": "FORBIDDEN", "message": "origin not allowed"}}`）で拒否する。`http://localhost.example.com`のような、許可ホスト名を含むが完全一致しないホストは通らない。`Origin`ヘッダが無いリクエスト（curl・Postman・サーバーサイドスクリプト等）は許可する。CSRFはブラウザが自動付与する`Origin`ヘッダを悪用する攻撃であり、ヘッダの無いリクエストはそもそも攻撃の対象外のため。セッションの登録・解除（`POST /session/register`・`POST /session/unregister`）も同じ`Origin`チェックを行う（launcherやTUIは`Origin`ヘッダを付けずに送るため影響しない）。
 
 ダッシュボードが本APIと別オリジン（別ポート等）で動く構成を想定し、CORSも許可している。許可オリジンはOriginチェックと同じ`http://localhost:*`・`http://127.0.0.1:*`に限定しており、ワイルドカード（`*`）による全許可はしていない。許可メソッドは`GET`/`POST`/`OPTIONS`、許可ヘッダは`Content-Type`のみ、`Access-Control-Allow-Credentials`は付与しない（Cookie等の資格情報を伴うクロスオリジンリクエストは想定しない）。Host検証・CORS設定はいずれもfastmcpの`mcp.run(..., middleware=[...])`経由でStarletteのミドルウェアをサーバー全体のASGIアプリに適用する形で組み込まれており、`/api/asks`系以外のエンドポイントにも同じlocalhost限定の許可範囲が及ぶ。ミドルウェアの適用順はHost検証が外側（先）、CORSが内側（後）で、許可外Hostのリクエストはpreflightを含めCORS層に到達する前に拒否される。
 
@@ -85,8 +85,10 @@ open状態のaskに1回だけ回答する。
 **リクエストボディ**
 
 ```json
-{"answer_body": "案Aで進めてください"}
+{"answer_body": "案Aで進めてください", "expected_question": "案A・案Bどちらで進める？", "expected_version": "3f2a9c0d1e4b5a67"}
 ```
+
+`expected_question`・`expected_version`は省略できる。答える人が読んだ問いの文と版（`GET /api/board`のaskに付く`version`。問い・背景・選択肢から作る）を渡すと、読んだ後にどれかが書き換わっていれば書き込まずに409（`CONFLICT`）を返す。同じ問いが積み直されると背景が書き換わるので、古い背景を読んで書いた答えが届かないようにするためのもの。
 
 `answer_body`は空文字列不可・8000字以内の自由文字列。`choices`で選択肢が提示されていても、このエンドポイントが受け取るのは常にフリーテキストであり、選択肢の値をそのまま送るかどうかはクライアント側の判断に委ねられる。ここで答えたaskは、選んだのは人（`decided_by`=`human`）として記録され、`answer_body`が`choices`のどれかと完全に一致すればそれが`chosen`になる。MCPツールの`resolve_ask`で答えたaskは、選んだ人が分からない（`null`）まま残る。
 

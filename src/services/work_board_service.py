@@ -1,7 +1,7 @@
-"""作業ボード: 開いているアクティビティごとに「どこで、誰の手で止まっているか」を決めて返す。
+"""止まり方の一覧: 開いているアクティビティごとに「どこで、誰の手で止まっているか」を決めて返す。
 
 人が端末で作業の止まり場所を見るための読み取り専用サービス（HTTP の
-/api/activities/board、クライアントは src/work_board）。同じ判定をLLM向けに縮めたものを
+/api/activities/board と /api/board、クライアントは src/cli）。同じ判定をLLM向けに縮めたものを
 MCPツール get_work_board でも返す（リモートのコネクタからも読めるように）。DBには書かない。
 
 アクティビティ同士の関係は3種類だけを使う（作業グラフの決定と同じ）:
@@ -58,6 +58,8 @@ HEARTBEAT_TIMEOUT_MINUTES以内の触りは書いた時と同じとみなす。�
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 from datetime import UTC, datetime
@@ -612,6 +614,10 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             # 輪になった依存など、たどっても開いた根っこに着かない
             stop[i]["reason"] = "依存か親子が輪になっていて根っこが無い"
 
+    running = _load_running_sessions(conn, [i for i in ids if stop[i]["kind"] == "live"])
+    behind = _load_sessions(conn, [i for i in ids if acts[i]["status"] != "completed"])
+    downstream = {i: _downstream(i, blocks) for i in ids}
+
     counts: dict[str, int] = {}
     items = []
     for i in ids:
@@ -646,6 +652,10 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             "goal": goals.get(i),
             "last_log": last_logs.get(i),
             "log_days": log_days.get(i),
+            "is_orch": _is_orch(a, tag_list),
+            "unblocks": len([d for d in downstream[i] if _is_open(d)]),
+            "session": running.get(i),
+            "sessions": behind.get(i, []),
         }
         items.append(item)
         # 親・子・依存先として載っただけの寝かせた作業は、隠すときは数えない
@@ -657,6 +667,110 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
         "counts": counts,
         "kind_labels": KIND_LABELS,
     }
+
+
+def _downstream(start: int, blocks: dict[int, list[int]]) -> list[int]:
+    """startの完了を（依存をたどって）待っている作業。start自身は含めない。並びはたどった順。"""
+    found: list[int] = []
+    seen = {start}
+    stack = list(reversed(blocks.get(start, [])))
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        found.append(node)
+        stack.extend(reversed(blocks.get(node, [])))
+    return found
+
+
+def _load_running_sessions(conn: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    """作業中（live）の作業ごとに、いま触っているセッションの機械と動き始めた時刻。
+
+    sessionsには「その作業を始めた時刻」の列が無いので、そのセッションが最後にこの作業へ
+    check-inした時刻（last_checkin_at）を始めた時刻の目安にする。同じ作業に生きている
+    セッションが複数あれば、いちばん新しくcheck-inしたものを返す。見つからなければ載せない
+    （heartbeatだけがアクティビティに残っている等）。"""
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    result: dict[int, dict] = {}
+    for r in conn.execute(
+        f"""
+        SELECT last_checkin_activity_id AS activity_id, host, harness, cwd, last_checkin_at, last_heartbeat_at
+        FROM sessions
+        WHERE last_checkin_activity_id IN ({id_list}) AND ended_at IS NULL
+        ORDER BY last_checkin_at DESC
+        """
+    ):
+        result.setdefault(
+            r["activity_id"],
+            {
+                "host": r["host"],
+                "harness": r["harness"],
+                "cwd": r["cwd"],
+                "started_at": r["last_checkin_at"],
+                "last_heartbeat_at": r["last_heartbeat_at"],
+            },
+        )
+    return result
+
+
+# 作業の後ろにいるセッションとして返す数と、終わったセッションを載せる長さ
+_SESSIONS_PER_ACTIVITY = 3
+_ENDED_SESSION_HOURS = 24
+
+
+def _short_session_id(session_id: str | None) -> str:
+    return (session_id or "")[:8]
+
+
+def _session_aliases() -> dict[str, str]:
+    """会話識別子 → 人が読める別名（session_registry_serviceの対応表）。読めなければ空。"""
+    from src.services import session_registry_service
+
+    try:
+        return session_registry_service.aliases_by_cli_session()
+    except Exception:  # noqa: BLE001 別名は飾り。読めなくてもボードは返す
+        return {}
+
+
+def _load_sessions(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict]]:
+    """作業ごとに、その作業へ最後にcheck-inしたセッション（生きているものを先に、
+    終わったものは_ENDED_SESSION_HOURS時間以内のものだけ）。TUIが「この作業の後ろにいる
+    セッション」を見せ、そこへメッセージを送る先を選ぶため。"""
+    if not ids:
+        return {}
+    id_list = ",".join(str(i) for i in ids)
+    aliases = _session_aliases()
+    result: dict[int, list[dict]] = {}
+    for r in conn.execute(
+        f"""
+        SELECT last_checkin_activity_id AS activity_id, session_id, cli_session_id, harness, host,
+               last_checkin_at, last_heartbeat_at, ended_at
+        FROM sessions
+        WHERE last_checkin_activity_id IN ({id_list})
+          AND (ended_at IS NULL OR ended_at >= datetime('now', '-{_ENDED_SESSION_HOURS} hours'))
+        ORDER BY (ended_at IS NULL) DESC, last_checkin_at DESC
+        """
+    ):
+        found = result.setdefault(r["activity_id"], [])
+        if len(found) >= _SESSIONS_PER_ACTIVITY:
+            continue
+        key = r["cli_session_id"] or r["session_id"]
+        found.append(
+            {
+                "session_id": r["session_id"],
+                "short_id": _short_session_id(key),
+                "alias": aliases.get(r["cli_session_id"] or ""),
+                "harness": r["harness"],
+                "host": r["host"],
+                "alive": r["ended_at"] is None,
+                "last_checkin_at": r["last_checkin_at"],
+                "last_heartbeat_at": r["last_heartbeat_at"],
+            }
+        )
+    return result
 
 
 def _load_last_logs(conn: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
@@ -713,6 +827,82 @@ def get_work_board(include_resting: bool = False) -> dict:
     conn = get_connection()
     try:
         return build_board_with_conn(conn, include_resting=include_resting)
+    finally:
+        conn.close()
+
+
+_SNAPSHOT_ASK_LIMIT = 100
+
+
+def _ask_path(activity_id: int, by_id: dict[int, dict]) -> list[dict]:
+    """いちばん上の統合からその作業までの道（上から順）。親が複数あれば統合の親を先に選ぶ。"""
+    path = [activity_id]
+    seen = {activity_id}
+    node = activity_id
+    while True:
+        parents = [p for p in (by_id.get(node) or {}).get("parents") or [] if p in by_id and p not in seen]
+        if not parents:
+            break
+        parents.sort(key=lambda p: (not by_id[p]["is_orch"], p))
+        node = parents[0]
+        seen.add(node)
+        path.append(node)
+    return [
+        {"id": i, "title": by_id[i]["title"], "is_orch": by_id[i]["is_orch"]} for i in reversed(path) if i in by_id
+    ]
+
+
+def build_snapshot_with_conn(
+    conn: sqlite3.Connection, *, include_resting: bool = False, now: datetime | None = None
+) -> dict:
+    """作業と回答待ちのaskを同じ瞬間でまとめて返す（端末のTUIが1回の読み込みで全部のタブを描くため）。
+
+    askごとに次を足す:
+    - unblocks: 答えると動く作業の数（止めている作業の完了を依存でたどって待っている、開いた作業）。
+      止めている作業そのものは数えない
+    - unblocks_ids: その作業のid（たどった順）
+    - path: いちばん上の統合から、止めている作業（開いたものの先頭）までの道
+    - version: 問い・背景・選択肢の版（回答のexpected_versionに渡す）
+    versionはスナップショット全体の版で、中身が変わったときだけ変わる。
+    """
+    from src.services import ask_service
+
+    board = build_board_with_conn(conn, include_resting=include_resting, now=now)
+    by_id = {a["id"]: a for a in board["activities"]}
+    listed = ask_service.get_asks_with_conn(conn, status="open", limit=_SNAPSHOT_ASK_LIMIT, order="importance")
+    if "error" in listed:
+        raise sqlite3.Error(listed["error"].get("message"))
+    asks = listed["asks"]
+    blocks_map = {i: a["blocks"] for i, a in by_id.items()}
+    for ask in asks:
+        blocked = [b["id_raw"] for b in ask.get("blocks") or [] if b.get("status") != "completed"]
+        moved: list[int] = []
+        for b in blocked:
+            for d in _downstream(b, blocks_map):
+                if d not in moved and d not in blocked and by_id.get(d, {}).get("status") != "completed":
+                    moved.append(d)
+        ask["unblocks"] = len(moved)
+        ask["unblocks_ids"] = moved
+        ask["path"] = _ask_path(blocked[0], by_id) if blocked and blocked[0] in by_id else []
+        ask["version"] = ask_service.ask_version(ask.get("question"), ask.get("context"), ask.get("choices"))
+    triage = conn.execute("SELECT COUNT(*) FROM asks WHERE status = 'answered' AND triage IS NULL").fetchone()[0]
+    snapshot = {
+        "generated_at": board["generated_at"],
+        "activities": board["activities"],
+        "counts": board["counts"],
+        "kind_labels": board["kind_labels"],
+        "asks": asks,
+        "ask_counts": {"open": listed["total_count"], "triage": triage},
+    }
+    body = json.dumps({k: v for k, v in snapshot.items() if k != "generated_at"}, ensure_ascii=False, sort_keys=True, default=str)
+    snapshot["version"] = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    return snapshot
+
+
+def get_board_snapshot(include_resting: bool = False) -> dict:
+    conn = get_connection()
+    try:
+        return build_snapshot_with_conn(conn, include_resting=include_resting)
     finally:
         conn.close()
 

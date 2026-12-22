@@ -106,4 +106,4 @@ claude.ai → Settings → Integrations → Add Integration からリモート�
 
 ## 公開されるもの
 
-リモートサーバーが外に出すのは、MCPの口（`/mcp`、GitHub OAuth必須）とOAuthのやりとりに使うルートだけ。ローカルサーバーにある `/api/asks`（askボード用）・`/session/register`・`/health` などのHTTPルートは、localhostから認証なしで使う前提のものなので、リモートには載せない。askボードやセッション登録はローカルサーバーに向けて使う。
+リモートサーバーが外に出すのは、MCPの口（`/mcp`、GitHub OAuth必須）とOAuthのやりとりに使うルートだけ。ローカルサーバーにある `/api/asks`（TUI用）・`/session/register`・`/health` などのHTTPルートは、localhostから認証なしで使う前提のものなので、リモートには載せない。TUIやセッション登録はローカルサーバーに向けて使う。

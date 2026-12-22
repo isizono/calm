@@ -1,4 +1,4 @@
-"""作業ボード向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
+"""TUI向けHTTP API（/api/activities/board, /progress, /status, /stop-reason, /api/goal-conditions/{id}/resolve）の統合テスト。
 
 custom_route関数をルーティングを経由せずに直接呼ぶ（test_asks_http_api.py と同じパターン）。
 """
@@ -9,13 +9,15 @@ from starlette.requests import Request
 
 from src.db import get_connection
 from src.main import (
+    http_answer_ask,
     http_get_activity_progress,
+    http_get_board_snapshot,
     http_get_work_board,
     http_resolve_goal_condition,
     http_set_activity_status,
     http_set_stop_reason,
 )
-from src.services import goal_service, work_board_service
+from src.services import ask_service, goal_service, work_board_service
 from src.services.activity_service import add_activity, set_stop_reason, update_activity
 
 
@@ -241,7 +243,7 @@ def test_patrol_does_not_write_over_a_current_worker_reason_or_a_moved_activity(
 
 
 def test_patrol_picks_targets_from_the_real_board(temp_db):
-    from src.work_board import patrol
+    from src.cli import patrol
 
     stalled = _activity("止まった", status="in_progress")
     written = _activity("理由あり", status="in_progress")
@@ -266,3 +268,177 @@ def test_patrol_picks_targets_from_the_real_board(temp_db):
     assert written not in ids and backlog not in ids and orch not in ids
     assert all(t.get("last_touch_at") for t in targets)
     assert total == len(ids)
+
+
+def _sql(sql: str, params: tuple = ()) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _orch_with_children() -> dict[str, int]:
+    """統合1つ（子に入れ子の統合を1つ含む）と、依存でつながった子たち。"""
+    orch = _activity("[統合] 設計を見直す", status="in_progress")
+    criteria = _activity("試験範囲を決める", status="in_progress")
+    cores = _activity("タグの数")
+    after = _activity("タグの後片付け")
+    nested = _activity("[統合] CDNとのやりとり", status="in_progress")
+    inner = _activity("形を決める")
+    goal_service.set_goal(orch, {"new": {"handle": "rt", "statement": "s", "conditions": [
+        {"statement": "基準", "actor": "claude", "bound": {"type": "activity", "id": criteria}},
+        {"statement": "核", "actor": "claude", "bound": {"type": "activity", "id": cores}},
+        {"statement": "後片付け", "actor": "claude", "bound": {"type": "activity", "id": after}},
+        {"statement": "CDN", "actor": "claude", "bound": {"type": "activity", "id": nested}},
+    ]}})
+    goal_service.set_goal(nested, {"new": {"handle": "zn", "statement": "s", "conditions": [
+        {"statement": "形", "actor": "claude", "bound": {"type": "activity", "id": inner}},
+    ]}})
+    _sql("INSERT INTO activity_dependencies (dependent_id, dependency_id) VALUES (?, ?)", (cores, criteria))
+    _sql("INSERT INTO activity_dependencies (dependent_id, dependency_id) VALUES (?, ?)", (after, cores))
+    return {"orch": orch, "criteria": criteria, "cores": cores, "after": after, "nested": nested, "inner": inner}
+
+
+def test_snapshot_returns_activities_and_open_asks_at_the_same_moment(temp_db):
+    ids = _orch_with_children()
+    ask_id = ask_service.add_ask(
+        "E2Eの基準はどちらで進める？", blocks=[ids["criteria"]], tags=["domain:test"],
+        context="全経路は時間がかかる", choices=["全経路を通す", "主要3経路だけ"], recommended="全経路を通す",
+    )["id"]
+
+    status, body = _call(http_get_board_snapshot, _get("/api/board"))
+
+    assert status == 200
+    by_id = {a["id"]: a for a in body["activities"]}
+    assert by_id[ids["orch"]]["is_orch"] is True and by_id[ids["nested"]]["is_orch"] is True
+    assert by_id[ids["criteria"]]["is_orch"] is False
+    # 試験範囲を待っているのは タグの数 と、その後ろの タグの後片付け
+    assert by_id[ids["criteria"]]["unblocks"] == 2
+    ask = next(k for k in body["asks"] if k["id_raw"] == ask_id)
+    assert ask["unblocks"] == 2
+    assert ask["unblocks_ids"] == [ids["cores"], ids["after"]]
+    assert [p["id"] for p in ask["path"]] == [ids["orch"], ids["criteria"]]
+    assert ask["path"][0]["is_orch"] is True
+    assert ask["choices"] == ["全経路を通す", "主要3経路だけ"]
+    assert ask["recommended"] == "全経路を通す"
+    assert ask["context"] == "全経路は時間がかかる"
+    assert ask["version"] == ask_service.ask_version(ask["question"], ask["context"], ask["choices"])
+    assert body["ask_counts"] == {"open": 1, "triage": 0}
+
+
+def test_snapshot_path_climbs_through_nested_orch(temp_db):
+    ids = _orch_with_children()
+    ask_id = ask_service.add_ask("形はどちらにする？", blocks=[ids["inner"]], tags=["domain:test"])["id"]
+
+    _, body = _call(http_get_board_snapshot, _get("/api/board"))
+
+    ask = next(k for k in body["asks"] if k["id_raw"] == ask_id)
+    assert [p["id"] for p in ask["path"]] == [ids["orch"], ids["nested"], ids["inner"]]
+    assert ask["unblocks"] == 0
+
+
+def test_snapshot_version_changes_only_when_the_content_changes(temp_db):
+    ids = _orch_with_children()
+    _, first = _call(http_get_board_snapshot, _get("/api/board"))
+    _, again = _call(http_get_board_snapshot, _get("/api/board"))
+    assert first["version"] == again["version"]
+
+    ask_service.add_ask("止めている問い", blocks=[ids["cores"]], tags=["domain:test"])
+    _, changed = _call(http_get_board_snapshot, _get("/api/board"))
+
+    assert changed["version"] != first["version"]
+
+
+def test_snapshot_rejects_a_bad_resting_flag_and_foreign_origin(temp_db):
+    assert _call(http_get_board_snapshot, _get("/api/board", b"resting=maybe"))[0] == 400
+    assert _call(http_get_board_snapshot, _get("/api/board", origin="http://evil.example"))[0] == 403
+
+
+def test_live_item_carries_the_machine_and_start_of_its_session(temp_db):
+    aid = _activity("画像縮小の見直し", status="in_progress")
+    _sql("UPDATE activities SET last_heartbeat_at = datetime('now') WHERE id = ?", (aid,))
+    _sql(
+        "INSERT INTO sessions (session_id, id_kind, harness, host, cwd, last_heartbeat_at, "
+        "last_checkin_activity_id, last_checkin_at) VALUES ('s-old', 'bridge', 'claude-code', 'old-box', '/w', "
+        "datetime('now'), ?, datetime('now', '-3 hours'))",
+        (aid,),
+    )
+    _sql(
+        "INSERT INTO sessions (session_id, id_kind, harness, host, cwd, last_heartbeat_at, "
+        "last_checkin_activity_id, last_checkin_at) VALUES ('s-new', 'bridge', 'claude-code', 'build-box', '/w', "
+        "datetime('now'), ?, datetime('now', '-12 minutes'))",
+        (aid,),
+    )
+    # 終わったセッションは数えない
+    _sql(
+        "INSERT INTO sessions (session_id, id_kind, host, last_checkin_activity_id, last_checkin_at, ended_at, "
+        "ended_reason) VALUES ('s-gone', 'bridge', 'gone', ?, datetime('now'), datetime('now'), 'ttl')",
+        (aid,),
+    )
+
+    _, body = _call(http_get_board_snapshot, _get("/api/board"))
+
+    item = next(a for a in body["activities"] if a["id"] == aid)
+    assert item["stop"]["kind"] == "live"
+    assert item["session"]["host"] == "build-box"
+    assert item["session"]["started_at"] is not None
+
+
+def test_board_route_also_returns_is_orch_and_no_session_for_idle_work(temp_db):
+    orch = _activity("[統合] まとめ")
+    idle = _activity("待っている")
+
+    _, body = _call(http_get_work_board, _get("/api/activities/board"))
+
+    by_id = {a["id"]: a for a in body["activities"]}
+    assert by_id[orch]["is_orch"] is True and by_id[idle]["is_orch"] is False
+    assert by_id[idle]["session"] is None and by_id[idle]["unblocks"] == 0
+
+
+def _answer(ask_id: int, payload: dict) -> tuple[int, dict]:
+    return _call(http_answer_ask, _post(f"/api/asks/{ask_id}/answer", json.dumps(payload).encode(), {"ask_id": str(ask_id)}))
+
+
+def test_answer_with_the_question_as_read_is_accepted(temp_db):
+    aid = _activity("聞いている", status="in_progress")
+    ask = ask_service.add_ask("どっち？", blocks=[aid], tags=["domain:test"], context="背景")
+    version = ask_service.ask_version("どっち？", "背景", None)
+
+    status, body = _answer(ask["id"], {"answer_body": "A", "expected_question": "どっち？", "expected_version": version})
+
+    assert status == 200 and body["status"] == "answered"
+
+
+def test_answer_is_refused_with_409_when_the_question_was_rewritten(temp_db):
+    aid = _activity("聞いている", status="in_progress")
+    ask_id = ask_service.add_ask("どっち？", blocks=[aid], tags=["domain:test"], context="古い背景")["id"]
+    read_version = ask_service.ask_version("どっち？", "古い背景", None)
+    # 同じ問いが積み直されて背景が書き換わった
+    ask_service.add_ask("どっち？", blocks=[aid], tags=["domain:test"], context="新しい背景")
+
+    status, body = _answer(ask_id, {"answer_body": "A", "expected_version": read_version})
+    assert status == 409 and body["error"]["code"] == "CONFLICT"
+    status, _ = _answer(ask_id, {"answer_body": "A", "expected_question": "別の問い"})
+    assert status == 409
+    still = ask_service.get_asks(status="open")["asks"]
+    assert [k["id_raw"] for k in still] == [ask_id]
+
+
+def test_answer_without_expectations_keeps_working_for_old_clients(temp_db):
+    aid = _activity("聞いている", status="in_progress")
+    ask_id = ask_service.add_ask("どっち？", blocks=[aid], tags=["domain:test"])["id"]
+
+    status, body = _answer(ask_id, {"answer_body": "A"})
+
+    assert status == 200 and body["status"] == "answered"
+
+
+def test_answer_rejects_non_string_expectations(temp_db):
+    aid = _activity("聞いている", status="in_progress")
+    ask_id = ask_service.add_ask("どっち？", blocks=[aid], tags=["domain:test"])["id"]
+
+    status, _ = _answer(ask_id, {"answer_body": "A", "expected_question": 3})
+
+    assert status == 400

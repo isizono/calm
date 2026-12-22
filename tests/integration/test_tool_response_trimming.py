@@ -196,7 +196,7 @@ class TestGetAsks:
         assert "promoted_decision_id_raw" not in by_id[open_id]
 
     def test_service_result_keeps_null_fields(self, temp_db):
-        """hookとaskボードが読むask_serviceの結果は省略しない。"""
+        """hookとTUIが読むask_serviceの結果は省略しない。"""
         ask_service.add_ask("どちらにする？", blocks=[self._activity()], tags=DEFAULT_TAGS)
 
         (ask,) = ask_service.get_asks()["asks"]
