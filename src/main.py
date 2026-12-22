@@ -513,7 +513,7 @@ def add_logs(items: list[dict]) -> dict:
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
-        related_recordsは呼び出し全体で類似する既存記録（topic以外）上位3件。
+        related_recordsは類似する既存記録（topic以外）上位3件。superseded_by付きは置き換え済み。
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -550,7 +550,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
@@ -1484,20 +1484,20 @@ def add_material(
     related: list[dict] | None = None,
 ) -> dict:
     """
-    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。独立エンティティとしてタグ付きで保存される。
+    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。
 
     呼び出し前に recording skill の判断ガイドを通すこと。
 
     Args:
         title: 資材のタイトル（35字以内）
-        content: 資材の本文（マークダウン形式推奨）。先頭1-2文は内容の説明・要約を書くこと（check-in時にsnippetとして表示される）
+        content: 資材の本文（マークダウン推奨）。先頭1-2文に要約を書く（check-inのsnippetになる）
         tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
-        source: データの出自。典型的なソース種類: ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事、チーム議事録など
-        related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式
+        source: データの出自（ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事など）
+        related: [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
 
     Returns:
         作成された資材情報。related_records（類似する既存記録上位3件
-        [{type, id, title, snippet}]、topicを除く全種別が対象）を含む。
+        [{type, id, title, snippet}]、topic以外。superseded_by付きは置き換え済み）を含む。
     """
     if err := require_domain_tag(tags):
         return err
