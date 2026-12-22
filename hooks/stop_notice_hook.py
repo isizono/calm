@@ -4,9 +4,6 @@
 CALMを呼ばずに書き換えを続ける窓にも届くよう、書き換えの道具の前で見せる。見せ方は
 CALM_STOP_NOTICE_MODE で切り替える: deny（既定。その1回の道具を拒否して理由として見せる）／context
 （文脈を足すだけで道具は動く）。どちらも見せた行に届けた印を付け、2度目は出さない。
-宛先の作業が決まらない指示（stop_notices。まだ作業を作っていない窓に宛てたもの）は、当たるかを
-窓が確かめるので、文脈を足すだけにする。ただし拒否の形では、同じ人の言葉を置いた宛先の窓がちょうど1つ
-（同じ場所で動いている候補が1つ）のときだけ、作業に宛てた行と同じく1回拒否する。候補が複数なら拒否しない。
 拒否の形で拒否したときは、同じ応答に並んだ残りの呼び出しも拒否する。窓は1つの応答に書き換えを並べ、
 拒否の文はその応答の呼び出しが全部終わってから読むので、残りを通すと止める指示を読む前に書き換わる。
 同じ応答かは transcript の message.id で見分ける（入力に message.id は無く、tool_use_id から引く）。
@@ -53,12 +50,6 @@ _UNDELIVERED = (
       AND (w.session_id IS NULL OR w.session_id != s.session_id)
     LIMIT 1
     """,
-    # 宛先の作業が決まらず、窓に宛てた行
-    """
-    SELECT 1 FROM sessions s JOIN stop_notices n ON n.to_session_id = s.session_id
-    WHERE s.cli_session_id = ? AND s.ended_at IS NULL AND n.delivered_at IS NULL
-    LIMIT 1
-    """,
 )
 
 
@@ -78,21 +69,6 @@ def _has_undelivered(cli_session_id: str) -> bool:
     finally:
         conn.close()
     return False
-
-
-def _sole_candidate(words: str) -> bool:
-    """同じ人の言葉を置いた宛先の窓が、ちょうど1つか。"""
-    try:
-        conn = sqlite3.connect(f"file:{resolve_db_path()}?mode=ro", uri=True, timeout=2)
-    except sqlite3.Error:
-        return False
-    try:
-        row = conn.execute("SELECT COUNT(DISTINCT to_session_id) FROM stop_notices WHERE human_words = ?", (words,)).fetchone()
-    except sqlite3.Error:
-        return False
-    finally:
-        conn.close()
-    return row is not None and row[0] == 1
 
 
 def take_items(cli_session_id: str | None) -> list[dict]:
@@ -236,12 +212,8 @@ def main() -> None:
         from src.services import warning_service
 
         text = warning_service.render(items)
-        # 拒否するのは人の止める指示だけ。宛先の作業が決まらない指示は当たるかを窓が確かめるので、
-        # 候補の窓が1つのときだけ拒否する
-        deny = any(
-            not it.get("unaddressed") or _sole_candidate(it["human_words"])
-            for it in items if it.get("human_words") is not None
-        )
+        # 拒否するのは人の止める指示だけ（相手宛ての警告は文脈を足すだけ）
+        deny = any(it.get("human_words") is not None for it in items)
         if deny and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
             offset = _transcript_size(data.get("transcript_path"))
             if state and data.get("tool_use_id") and offset is not None:

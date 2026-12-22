@@ -231,13 +231,6 @@ def main() -> None:
                     record_human_prompt(session_id, data.get("prompt"))
                 except Exception as e:
                     print(f"user_prompt_submit_hook.py record_human_prompt error: {e!r}", file=sys.stderr)
-                # 人が止めた時点でまだ作業の無い別の窓へ、人の言葉を届ける（窓が決定を書かずに終えても残す）
-                try:
-                    from src.services.stop_notice_service import capture_from_prompt
-
-                    capture_from_prompt(session_id, data.get("prompt"), data.get("cwd"))
-                except Exception as e:
-                    print(f"user_prompt_submit_hook.py capture_from_prompt error: {e!r}", file=sys.stderr)
         elif not data.get("agent_type"):
             # 人でないターンでは、人の発話で始まったターンの印（本文）を降ろす
             try:

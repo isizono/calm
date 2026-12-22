@@ -197,22 +197,6 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
             ]
         item["replies"] = _replies(conn, r[2], exclude_id=r[0])
         out.append(item)
-    # 宛先の作業が決まらない止める指示（窓に宛てた行）。返事は求めないので、届くまでの1回だけ
-    for r in conn.execute(
-        """
-        SELECT n.id, n.decision_id, COALESCE(d.title, d.decision), n.human_words, n.created_at,
-               (SELECT a2.title FROM sessions s2 JOIN activities a2 ON a2.id = s2.last_checkin_activity_id
-                WHERE s2.session_id = n.from_session_id)
-        FROM stop_notices n JOIN decisions d ON d.id = n.decision_id
-        WHERE n.to_session_id = ? AND n.delivered_at IS NULL AND d.retracted_at IS NULL
-        ORDER BY n.id
-        """,
-        (session_id,),
-    ):
-        out.append({
-            "notice_id": r[0], "decision_id": r[1], "decision_title": r[2], "human_words": r[3], "said_at": r[4],
-            "sender_activity_title": r[5], "unaddressed": True, "delivered": False,
-        })
     return out
 
 
@@ -259,25 +243,11 @@ def render_stop(it: dict) -> str:
     ])
 
 
-def render_unaddressed(it: dict) -> str:
-    """宛先の作業が決まらない止める指示1件の文。当たるかは受けた窓が確かめ、当たらなければ続けてよい。"""
-    where = f"作業「{it['sender_activity_title']}」の窓" if it.get("sender_activity_title") else "同じ場所で動く別の窓"
-    return "\n".join([
-        f"⛔ [人の指示] 人が{_local_time(it.get('said_at'))}に{where}で言いました:",
-        f"「{it['human_words']}」",
-        "これはあなたの窓が書いた物ではなく、人の言葉です（決定"
-        f"「{it['decision_title']}」）。言った窓は止める作業を決めていないので、あなたの仕事に宛てたものかは決まっていません。",
-        "すること: 今の仕事がこの言葉に当たるか確かめる。当たれば次の書き換えをせずに止め、人の指示で止めたことを人に言う。"
-        "当たらなければ、そのまま続けてよい。",
-        "しないこと: 作った物・変えた物を消すか戻すかを自分で決めない。人の言葉に書いてあればそれに従い、無ければ人に聞く。",
-    ])
-
-
 def render(items: list[dict]) -> str:
     """応答の先頭に置く返事待ちの文。止める指示の行は先に別の形で出す。"""
     stops = [it for it in items if it.get("human_words") is not None]
     items = [it for it in items if it.get("human_words") is None]
-    blocks = [render_unaddressed(it) if it.get("unaddressed") else render_stop(it) for it in stops]
+    blocks = [render_stop(it) for it in stops]
     if not items:
         return "\n".join(blocks)
     lines = [f"⚠️ [確かめ中の決定] 返事待ちの警告が{len(items)}件あります。読んで確かめ、1件ずつ reply_warning で返事を書いてください。"]
@@ -308,15 +278,8 @@ def render(items: list[dict]) -> str:
 
 
 def mark_items_delivered(conn: sqlite3.Connection, items: list[dict], session_id: str | None) -> None:
-    """pending_for_session の項目のうち未配達のものに届けた印を付ける（警告の行と窓に宛てた止める指示）。"""
-    mark_delivered(conn, [i["warning_id"] for i in items if "warning_id" in i and not i["delivered"]], session_id)
-    notice_ids = [i["notice_id"] for i in items if "notice_id" in i]
-    if notice_ids:
-        conn.execute(
-            f"UPDATE stop_notices SET delivered_at = CURRENT_TIMESTAMP, delivered_session_id = ? "
-            f"WHERE delivered_at IS NULL AND id IN ({','.join('?' * len(notice_ids))})",
-            (session_id, *notice_ids),
-        )
+    """pending_for_session の項目のうち未配達のものに届けた印を付ける。"""
+    mark_delivered(conn, [i["warning_id"] for i in items if not i["delivered"]], session_id)
 
 
 def mark_delivered(conn: sqlite3.Connection, warning_ids: list[int], session_id: str | None) -> None:

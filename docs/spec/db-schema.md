@@ -776,24 +776,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
-### 3.42 stop_notices
-
-宛先の作業が決まらない、人の止める指示。人の声の決定1件 × 宛先の窓1つで1行。人の発話が止める語（`hooks/breach_cue.STOP_WORDS`）に当たったとき、言われた窓と同じ`cwd`で生きている別の窓に置く。置く時点は2つある:
-
-- 発話の時点（`stop_notice_service.capture_from_prompt`）: まだ作業にcheck_inしていない窓があれば、サーバーが人の言葉そのままを人の声の決定として書き、その窓ごとに置く。宛先が無ければ何も書かない
-- 窓が人の声の決定を書いた時点（`stop_notice_service.capture_unaddressed`）: まだ作業にcheck_inしていない窓と、入っている作業がその決定の相手（`warnings`の`role='partner'`）に挙がった窓ごとに置く
-
-補足:
-- 届けるのは hook（PreToolUse・Stop）だけで、道具の応答には載せない。hook の無い呼び出し元（launcher を通らない接続と、リモートサーバー）にだけは応答に載せる
-- 止めたい仕事をしている窓が、人が止めた時点でまだ作業を作っていないと、作業に宛てる`warnings`（`role='partner'`は`activity_id`必須）には置けない。そのため窓に宛てる
-- 当たるかは受けた窓が確かめ、当たらなければ続けてよい。返事は求めず、`delivered_*`を立てたら2度は見せない。返らない警告にも数えない
-- 同じ人の言葉が、その窓の入った作業への止める指示（`warnings`の`human_words`付きの行）にもなったら、届く前のこの行は消して1本にする
-
-関連 migration: 0110_stop_notices
-
-カラム一覧・インデックス: `db-schema-tables.md` の `stop_notices` 節参照。
-
-### 3.43 board_questions / board_replies
+### 3.42 board_questions / board_replies
 
 掲示板（素タグ`board`のトピック）の投稿に付ける印。投稿の実体は`discussion_logs`のログで、`board_questions`は問いとして投稿したログ1件につき1行、`board_replies`は返事として投稿したログと返事先の問いを持つ。印の無いログはふつうの投稿。
 

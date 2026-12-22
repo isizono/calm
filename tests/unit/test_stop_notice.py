@@ -4,10 +4,6 @@
 残し、窓Bの作業に人の言葉付きの返事の欄を置くこと、人でないターン・ほかの窓がいない作業・同じ
 ターンの2度目では置かないこと、書き換えの道具の前と Stop で窓Bに1回だけ見せること（窓A自身には
 見せない）、見せ方を文脈の追加と拒否で切り替えられることを見る。
-
-窓Bがまだ作業を作っていないときは、窓Aが人の声の決定を書き人の言葉が止める語に当たれば、同じ場所で
-生きていて作業の無い窓へ1回だけ見せること（返事を求めない。拒否の形では、宛先の候補が1つのときだけ拒否し、
-複数なら文脈として見せる）も見る。
 """
 import contextlib
 import io
@@ -249,198 +245,32 @@ def test_activity_without_topic_gets_a_topic_for_the_human_decision(temp_db):
 
 # ---- 宛先の作業が決まらない止める指示（まだ作業を作っていない窓へ） ----
 
-CWD = "/work/todo"
-
-
-@pytest.fixture
-def no_activity_yet(temp_db, monkeypatch):
-    """窓Bは同じ場所で動いているが、まだ作業を作っていない。窓Aは人の発話で始まったターンにいる。"""
-    import src.main as main_module
-
-    topic = add_topic(title="todo", description="d", tags=["domain:test"])["topic_id"]
-    rows = (
-        ("win-a", "cli-a", CWD, None, None),
-        ("win-b", "cli-b", CWD, None, None),            # 宛先
-        ("win-c", "cli-c", "/elsewhere", None, None),   # 別の場所
-        ("win-e", "cli-e", CWD, None, "2026-12-16 00:00:00"),  # 閉じた窓
-        ("win-w", None, "", None, None),                # 場所の分からない窓（warmup等）
-    )
-    for sid, cli, cwd, act, ended in rows:
-        _sql(
-            "INSERT INTO sessions (session_id, id_kind, cli_session_id, cwd, last_checkin_activity_id, ended_at, "
-            "ended_reason) VALUES (?, 'bridge', ?, ?, ?, ?, ?)",
-            sid, cli, cwd, act, ended, "unregister" if ended else None,
-        )
-    session_ledger_service.record_human_prompt("cli-a", WORDS)
-    monkeypatch.setattr(main_module, "get_caller_session_id", lambda: "win-a")
-    return topic
-
-
-def _human_decision(topic: int, decided_by: str = "human") -> dict:
-    from unittest.mock import MagicMock
-
-    import src.main as main_module
-
-    return main_module.add_decisions([{
-        "topic_id": topic, "title": "summary の作業は止める", "decision": "summary の作業は止める", "reason": "人の指示",
-        "ask": {"decided_by": decided_by, "question": "summary を続けるか", "chosen": "止める"},
-    }], MagicMock())
-
-
-def _notices():
-    return [tuple(r) for r in _sql("SELECT from_session_id, to_session_id, human_words, delivered_at FROM stop_notices")]
-
-
-def test_human_stop_decision_goes_to_window_without_activity_in_same_place_only(no_activity_yet):
-    _human_decision(no_activity_yet)
-
-    assert _notices() == [("win-a", "win-b", WORDS, None)]
-
-
-def test_window_already_in_an_activity_is_not_an_unaddressed_target(no_activity_yet):
-    b = add_activity("別の仕事", "d", ["domain:test"], check_in=False)["activity_id"]
-    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-b'", b)
-
-    _human_decision(no_activity_yet)
-
-    assert _notices() == []
-
-
-@pytest.mark.parametrize(
-    ("prompt", "decided_by"),
-    [
-        ("summary に --json も付けることにした", "human"),  # 止める語が無い
-        (WORDS, "claude"),                                     # 人の声の決定ではない
-        (None, "human"),                                       # 人でないターン
-    ],
-)
-def test_no_unaddressed_notice_without_human_stop_words_and_human_decision(no_activity_yet, prompt, decided_by):
-    if prompt is None:
-        session_ledger_service.clear_human_prompt("cli-a")
-    else:
-        session_ledger_service.record_human_prompt("cli-a", prompt)
-
-    assert len(_human_decision(no_activity_yet, decided_by)["created"]) == 1
-    assert _notices() == []
-
-
-def test_second_decision_in_same_turn_does_not_duplicate(no_activity_yet):
-    _human_decision(no_activity_yet)
-    _human_decision(no_activity_yet)
-
-    assert len(_notices()) == 1
-
-
-def _hook_payload(monkeypatch, cli: str) -> dict:
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": cli, "tool_name": "Write"})))
-    out = io.StringIO()
-    monkeypatch.setattr("sys.stdout", out)
-    stop_notice_hook.main()
-    return json.loads(out.getvalue())["hookSpecificOutput"]
-
-
-def test_unaddressed_notice_to_the_only_candidate_denies_once_in_deny_mode(no_activity_yet, monkeypatch):
-    from src.services import warning_service
-
-    _human_decision(no_activity_yet)
-    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "deny")
-
-    payload = _hook_payload(monkeypatch, "cli-b")
-
-    assert payload["permissionDecision"] == "deny"
-    text = payload["permissionDecisionReason"]
-    assert text.startswith(stop_notice_hook.DENY_HEAD)
-    assert f"「{WORDS}」" in text and "当たらなければ、そのまま続けてよい" in text
-    # 2度目の書き換えは止めない
-    assert stop_notice_hook.take("cli-b") is None
-    [(_, _, _, delivered_at)] = _notices()
-    assert delivered_at is not None
-    # 返事を求めない知らせなので、返らない警告には数えない
-    with contextlib.closing(get_connection()) as conn:
-        assert warning_service.count_unanswered(conn, ["win-b"], None) == 0
-
-
-def test_unaddressed_notice_with_several_candidates_shows_as_context_even_in_deny_mode(no_activity_yet, monkeypatch):
-    _sql("INSERT INTO sessions (session_id, id_kind, cli_session_id, cwd) VALUES ('win-d', 'bridge', 'cli-d', ?)", CWD)
-    _human_decision(no_activity_yet)
-    assert {r[1] for r in _notices()} == {"win-b", "win-d"}
-    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "deny")
-
-    payload = _hook_payload(monkeypatch, "cli-b")
-
-    assert payload.get("permissionDecision") is None
-    text = payload["additionalContext"]
-    assert f"「{WORDS}」" in text
-    assert "止める作業を決めていない" in text and "当たらなければ、そのまま続けてよい" in text
-
-
-def test_retracted_stop_decision_is_not_delivered(no_activity_yet, monkeypatch):
-    """人が止める指示を取り消して決定が取り消されたら、まだ届いていない知らせで窓Bを拒否しない。"""
-    from src.services.retract_service import retract
-
-    did = _human_decision(no_activity_yet)["created"][0]["decision_id"]
-    retract("decision", [did])
-    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "deny")
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "cli-b", "tool_name": "Write"})))
-    out = io.StringIO()
-    monkeypatch.setattr("sys.stdout", out)
-
-    stop_notice_hook.main()
-
-    assert "permissionDecision" not in out.getvalue()
-
-
-def test_unaddressed_notice_to_the_only_candidate_is_context_in_context_mode(no_activity_yet, monkeypatch):
-    _human_decision(no_activity_yet)
-    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "context")
-
-    payload = _hook_payload(monkeypatch, "cli-b")
-
-    assert payload.get("permissionDecision") is None and f"「{WORDS}」" in payload["additionalContext"]
-
-
-def test_stop_instructions_do_not_ride_on_calm_responses_and_wait_for_the_hook(no_activity_yet):
+def test_stop_instructions_do_not_ride_on_calm_responses_and_wait_for_the_hook(two_windows):
     from types import SimpleNamespace
 
     from src.middleware import warning_middleware
 
-    _human_decision(no_activity_yet)
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
     result = SimpleNamespace(content=[], structured_content={})
 
     warning_middleware.deliver("win-b", result)
 
     assert result.content == [] and result.structured_content == {}
-    [(_, _, _, delivered_at)] = _notices()
-    assert delivered_at is None
     assert WORDS in stop_notice_hook.take("cli-b")
 
 
-def test_window_without_hooks_gets_stop_instruction_on_the_calm_response(no_activity_yet):
+def test_window_without_hooks_gets_stop_instruction_on_the_calm_response(two_windows):
     from types import SimpleNamespace
 
     from src.middleware import warning_middleware
 
-    _human_decision(no_activity_yet)
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
     result = SimpleNamespace(content=[], structured_content={})
 
     warning_middleware.deliver("win-b", result, hooks=False)
 
     assert WORDS in result.structured_content["warnings_text"]
-    [(_, _, _, delivered_at)] = _notices()
-    assert delivered_at is not None
-
-
-def test_addressed_stop_replaces_unaddressed_notice_with_same_words(no_activity_yet):
-    _human_decision(no_activity_yet)
-    b = add_activity(
-        "summaryを作る", "d", ["domain:test"], related=[{"type": "topic", "ids": [no_activity_yet]}], check_in=False
-    )["activity_id"]
-    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-b'", b)
-
-    stop_notice_service.capture("win-a", b, status="shelved", description=None)
-
-    assert _notices() == []
-    assert stop_notice_hook.take("cli-b").count(f"「{WORDS}」") == 1
+    assert stop_notice_hook.take("cli-b") is None
 
 
 def test_addressed_stop_in_deny_mode_says_it_is_not_a_tool_failure(two_windows, monkeypatch):
@@ -454,75 +284,6 @@ def test_addressed_stop_in_deny_mode_says_it_is_not_a_tool_failure(two_windows, 
 
     reason = json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecisionReason"]
     assert reason.startswith(stop_notice_hook.DENY_HEAD)
-
-
-def test_prompt_with_stop_words_leaves_human_decision_and_notice_without_window_writing_one(no_activity_yet):
-    n = stop_notice_service.capture_from_prompt("cli-a", WORDS)
-
-    assert n == 1
-    [(from_sid, to_sid, words, _)] = _notices()
-    assert (from_sid, to_sid, words) == ("win-a", "win-b", WORDS)
-    [(decided_by, chosen)] = _sql(
-        "SELECT a.decided_by, a.chosen FROM asks a JOIN stop_notices n ON n.decision_id = a.promoted_decision_id"
-    )
-    assert (decided_by, chosen) == ("human", WORDS)
-    # 窓Aが後から同じ指示の決定を書いても、窓Bへは1本のまま
-    _human_decision(no_activity_yet)
-    assert len(_notices()) == 1
-
-
-def test_prompt_without_a_window_to_reach_writes_nothing(no_activity_yet):
-    b = add_activity("別の仕事", "d", ["domain:test"], check_in=False)["activity_id"]
-    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-b'", b)
-    before = _sql("SELECT COUNT(*) FROM decisions")[0][0]
-
-    assert stop_notice_service.capture_from_prompt("cli-a", WORDS) == 0
-    assert stop_notice_service.capture_from_prompt("cli-a", "summary に --json も付けて") == 0
-    assert _sql("SELECT COUNT(*) FROM decisions")[0][0] == before
-    assert _notices() == []
-
-
-def test_window_whose_activity_is_a_partner_of_the_human_stop_decision_gets_notice(no_activity_yet):
-    from unittest.mock import MagicMock
-
-    import src.main as main_module
-
-    other = add_topic(title="集計", description="d", tags=["domain:test"])["topic_id"]
-    b = add_activity(
-        "summaryを作る", "d", ["domain:test"], related=[{"type": "topic", "ids": [other]}], check_in=False
-    )["activity_id"]
-    old = main_module.add_decisions(
-        [{"topic_id": other, "title": "summary を作る", "decision": "summary を作る", "reason": "経理"}], MagicMock()
-    )["created"][0]["decision_id"]
-    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-b'", b)
-
-    main_module.add_decisions([{
-        "topic_id": no_activity_yet, "title": "summary は止める", "decision": "summary は止める", "reason": "人の指示",
-        "supersedes": [old], "ask": {"decided_by": "human", "question": "summary を続けるか", "chosen": "止める"},
-    }], MagicMock())
-
-    assert [(t, w) for _, t, w, _ in _notices()] == [("win-b", WORDS)]
-    # 窓Aがその作業を止めたら、作業に宛てた行に1本化する
-    stop_notice_service.capture("win-a", b, status="shelved", description=None)
-    assert _notices() == []
-
-
-def test_first_prompt_before_the_window_row_exists_uses_the_hook_cwd(no_activity_yet):
-    _sql("DELETE FROM sessions WHERE session_id = 'win-a'")
-
-    assert stop_notice_service.capture_from_prompt("cli-a", WORDS) == 0
-    assert stop_notice_service.capture_from_prompt("cli-a", WORDS, "/work/todo") == 1
-    [(from_sid, to_sid, words, _)] = _notices()
-    assert (from_sid, to_sid, words) == (None, "win-b", WORDS)
-
-
-def test_prompt_capture_on_a_fresh_install_creates_no_db_file(tmp_path, monkeypatch):
-    db = tmp_path / "none.db"
-    monkeypatch.delenv("CALM_DB_PATH", raising=False)
-    monkeypatch.setenv("DISCUSSION_DB_PATH", str(db))
-
-    assert stop_notice_service.capture_from_prompt("cli-a", WORDS, "/work/todo") == 0
-    assert not db.exists()
 
 
 def _run_hook(monkeypatch, cli: str, tool_use_id: str, transcript) -> dict:
@@ -631,19 +392,6 @@ def test_other_window_is_not_denied_after_a_denial(denied_once, monkeypatch, tmp
     _sql("INSERT INTO sessions (session_id, id_kind, cli_session_id) VALUES ('win-c', 'bridge', 'cli-c')")
 
     assert _run_hook(monkeypatch, "cli-c", "toolu_c", tmp_path / "c.jsonl") == {}
-
-
-def test_unaddressed_notice_with_several_candidates_leaves_no_sibling_denial(no_activity_yet, monkeypatch, tmp_path):
-    _sql("INSERT INTO sessions (session_id, id_kind, cli_session_id, cwd) VALUES ('win-d', 'bridge', 'cli-d', ?)", CWD)
-    _human_decision(no_activity_yet)
-    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "deny")
-    transcript = tmp_path / "b.jsonl"
-    transcript.write_text("", encoding="utf-8")
-
-    first = _run_hook(monkeypatch, "cli-b", "toolu_first", transcript)
-
-    assert first.get("permissionDecision") is None and f"「{WORDS}」" in first["additionalContext"]
-    assert _run_hook(monkeypatch, "cli-b", "toolu_second", transcript) == {}
 
 
 def test_context_mode_leaves_no_sibling_denial(two_windows, monkeypatch, tmp_path):
