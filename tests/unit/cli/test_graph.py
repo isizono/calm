@@ -262,8 +262,8 @@ def test_card_look_frames_each_node_and_lines_join_the_frames(monkeypatch):
     picture = graph.render(_chain(), 1)
     rows = picture.text().splitlines()
     assert rows[0].startswith("╭")
-    assert rows[1].startswith("│ ✶ ├")  # 線が出る行は枠の右の辺が ├
-    assert "▸│ ✓ 一" in rows[1] and "▸│ ● 二" in rows[1]
+    assert rows[1].startswith("│✶├")  # 線が出る行は枠の右の辺が ├
+    assert "▸│✓ 一├" in rows[1] and "▸│● 二" in rows[1]
     assert rows[2].startswith("╰")
     # 枠の上もクリックでその作業に当たる
     x, y = picture.where(3)

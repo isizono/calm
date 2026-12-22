@@ -104,8 +104,8 @@ def _look_from_env() -> str:
 
 
 LOOK = _look_from_env()
-# 枠の左右に足す幅（枠の字と、中の余白1桁ずつ）
-CARD_PAD = 4
+# 枠の左右に足す幅（枠の字1桁ずつ。題を削らないよう、中の余白は取らない）
+CARD_PAD = 2
 
 
 @dataclass
@@ -680,7 +680,7 @@ def draw(nodes: dict[str | int, Node], edges: list[Edge], plan: Plan | None = No
     for node in real:
         label_style = DONE if node.style == DONE else LABEL
         label_lines = node.label_lines
-        cx = node.x + (2 if node.card else 0)
+        cx = node.x + (1 if node.card else 0)
         x = put(cx, node.y, node.glyph, node.style, node.activity_id)
         if LOOK == METRO:
             for n, line in enumerate(label_lines, start=1):

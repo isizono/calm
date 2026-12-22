@@ -35,7 +35,7 @@ from src.cli.core.answer import (
     condition_target,
 )
 from src.cli.core.glyphs import STAR
-from src.cli.core.model import Snapshot
+from src.cli.core.model import Snapshot, display_title
 from src.cli.core.text import (
     ask_body_lines,
     plain_title,
@@ -493,7 +493,7 @@ class AnswerPane(Vertical):
             self._markdown("context", context)
         else:
             act = self.activity or {}
-            label.update(palette.text([(" Your task ", "pill_you"), (f"  for {truncate(str(act.get('title') or ''), 40)}", "faint")]))
+            label.update(palette.text([(" Your task ", "pill_you"), (f"  for {truncate(display_title(act, mark=True), 40)}", "faint")]))
             self._markdown("question", f"**{target.question}**")
             description = str(act.get("description") or "")
             context_label.display = bool(description.strip())

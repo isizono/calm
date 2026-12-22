@@ -295,7 +295,7 @@ class GraphTab(Horizontal):
             self.orch_list.select_key(orch_id, notify=False)
         orch = snapshot.activities.get(orch_id) if orch_id is not None else None
         main = self.query_one("#graph-main")
-        main.border_title = f"{glyphs.ORCH} {truncate(str(orch.get('title') or ''), 48)}" if orch else "Graph"
+        main.border_title = f"{glyphs.ORCH} {truncate(display_title(orch), 48)}" if orch else "Graph"
         main.border_subtitle = HINT + " · ✷ opens"
         self._info(snapshot)
 
@@ -382,7 +382,7 @@ class GraphTab(Horizontal):
                 # 前の版のサーバーには題の付け直しと一言のルートが無い
                 button.display = not snapshot.legacy
         drawer = self.query_one("#graph-drawer")
-        drawer.border_title = f"#{activity_id} {truncate(str(act.get('title') or ''), 30)}"
+        drawer.border_title = f"#{activity_id} {truncate(display_title(act, mark=True), 30)}"
         if self.view.mode == GOALS:
             self.overview.show_lines("goal", activity_id, activity_id, tooltip.goal_lines(snapshot, activity_id, 60))
         else:
