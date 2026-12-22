@@ -1641,6 +1641,7 @@ CREATE TABLE search_telemetry (
 | last_checkin_at | TIMESTAMP | YES | — | — |
 | ended_at | TIMESTAMP | YES | — | — |
 | ended_reason | TEXT | YES | — | — |
+| last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1661,7 +1662,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')),
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL,
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
@@ -2291,6 +2292,61 @@ CREATE TABLE "vec_index_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id,chunk
 
 ```sql
 CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
+```
+
+</details>
+
+### warnings
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| decision_id | INTEGER | NO | — | — |
+| role | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | — | — |
+| session_id | TEXT | YES | — | — |
+| human_voice | INTEGER | NO | `0` | — |
+| verdict | TEXT | YES | — | — |
+| reason | TEXT | YES | — | — |
+| replied_at | TIMESTAMP | YES | — | — |
+| replied_session_id | TEXT | YES | — | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| delivered_session_id | TEXT | YES | — | — |
+| missed_at | TIMESTAMP | YES | — | — |
+| missed_cause | TEXT | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| asked_human_at | TIMESTAMP | YES | `NULL` | — |
+| asked_human_text | TEXT | YES | `NULL` | — |
+
+インデックス:
+- `idx_warnings_decision` ON `warnings`(decision_id)
+- `idx_warnings_open_session` ON `warnings`(session_id)
+- `idx_warnings_open_activity` ON `warnings`(activity_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE warnings (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id          INTEGER NOT NULL REFERENCES decisions(id),
+    role                 TEXT NOT NULL CHECK (role IN ('writer', 'partner')),
+    activity_id          INTEGER REFERENCES activities(id),
+    session_id           TEXT,
+    human_voice          INTEGER NOT NULL DEFAULT 0 CHECK (human_voice IN (0, 1)),
+    verdict              TEXT CHECK (verdict IS NULL
+                           OR verdict IN ('conflict', 'compatible', 'unverifiable', 'supersede')),
+    reason               TEXT,
+    replied_at           TIMESTAMP,
+    replied_session_id   TEXT,
+    delivered_at         TIMESTAMP,
+    delivered_session_id TEXT,
+    missed_at            TIMESTAMP,
+    missed_cause         TEXT,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL,
+    CHECK (role = 'writer' OR activity_id IS NOT NULL),
+    CHECK ((verdict IS NULL) = (replied_at IS NULL)),
+    CHECK ((missed_at IS NULL) = (missed_cause IS NULL))
+)
 ```
 
 </details>
