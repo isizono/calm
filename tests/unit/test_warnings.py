@@ -273,17 +273,18 @@ def test_window_closing_counts_even_if_a_killed_window_row_on_the_same_work_is_l
     assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
 
 
-def test_window_closing_counts_even_if_a_killed_window_still_has_a_fresh_heartbeat(line):
+def test_window_closing_counts_even_if_a_killed_window_still_has_a_fresh_heartbeat(line, monkeypatch):
     # 殺された直後の窓は心拍の期限内に残る。同じマシンでCLIのプロセスが無ければ生きた窓に数えない
     import socket
-    import subprocess
 
-    proc = subprocess.Popen(["true"])
-    proc.wait()
+    from src.infra import lock_file
+
+    dead_pid = 4242
+    monkeypatch.setattr(lock_file, "is_process_alive", lambda pid: pid != dead_pid)
     _session("win-b-killed", line["b"])
     _sql(
         "UPDATE sessions SET last_heartbeat_at = CURRENT_TIMESTAMP, cli_pid = ?, host = ? WHERE session_id = 'win-b-killed'",
-        proc.pid, socket.gethostname(),
+        dead_pid, socket.gethostname(),
     )
     _decide(line["topic"], "tasks.json に priority を足す", "win-a")
 

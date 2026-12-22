@@ -98,7 +98,9 @@ def _mark_returned(conn: sqlite3.Connection, signal_id: int) -> None:
 
 
 def _same_dir(a: str | None, b: str | None) -> bool:
-    return bool(a and b) and os.path.realpath(a) == os.path.realpath(b)
+    if not a or not b:
+        return False
+    return os.path.realpath(a) == os.path.realpath(b)
 
 
 def recent_unreturned(
