@@ -14,9 +14,12 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.types import TextContent
 
 from src.db import get_connection
-from src.infra.session_identity import delivery_key, get_bridge_session_id, get_caller_session_id
+from src.infra.session_identity import (
+    delivery_key,
+    get_bridge_session_id,
+    get_caller_session_id,
+)
 from src.services import warning_service
-
 
 # リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
 # 止める指示を運ぶ hook が無い（hook は CALM_URL のとき止める指示を取りに行かない）

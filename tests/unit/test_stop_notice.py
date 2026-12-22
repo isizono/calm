@@ -255,9 +255,9 @@ def no_activity_yet(temp_db, monkeypatch):
 
 
 def _human_decision(topic: int, decided_by: str = "human") -> dict:
-    import src.main as main_module
-
     from unittest.mock import MagicMock
+
+    import src.main as main_module
 
     return main_module.add_decisions([{
         "topic_id": topic, "title": "summary の作業は止める", "decision": "summary の作業は止める", "reason": "人の指示",
