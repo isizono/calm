@@ -243,6 +243,17 @@ def test_replied_warning_is_not_counted(line):
     assert warning_service.count_unanswered_for_cli("cli-b", line["b"]) == 0
 
 
+def test_warning_of_retracted_decision_is_not_counted(line):
+    from src.services.retract_service import retract
+
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    assert "error" not in retract("decision", [did])
+
+    # 取り消した決定の警告は窓に出ないので、返せなかったものとして数えない
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"]) == 0
+    assert _unanswered() == []
+
+
 def test_window_closing_counts_its_unanswered_warnings(line):
     _decide(line["topic"], "tasks.json に priority を足す", "win-a")
 
