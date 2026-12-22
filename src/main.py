@@ -509,7 +509,7 @@ def add_topic(
     title: トピックのタイトル（35字以内）
     description: トピックの説明（必須）
     tags: タグ配列(必須、1個以上)。domain:タグに加えて内容を表すタグも付けること。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)。例: ["domain:calm", "intent:implement", "error-handling", "validation", "stdin"]
-    related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式。複数エンティティを配列で同時紐付け可能。例: [{"type": "topic", "ids": [1, 2]}, {"type": "decision", "ids": [10]}]
+    related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式
 
     レスポンスに類似トピック(similar_topics)が含まれる場合がある。重複トピックの防止やリレーション追加の参考にすること。"""
     if err := require_domain_tag(tags):
@@ -1768,6 +1768,8 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
 
         control = result.get("control") or {}
         _apply_flavor_to_goal_block(control.get("goal"), flavor, conn)
+        for item in (control.get("board_questions") or {}).get("items") or []:
+            _flavor_snippet(item, flavor, conn)
         new_logs = control.get("new_logs")
         for item in (new_logs.get("items") if isinstance(new_logs, dict) else None) or []:
             _flavor_snippet(item, flavor, conn)
