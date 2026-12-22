@@ -26,11 +26,11 @@ AUTOCLOSE_KEEP_DOMAINS: frozenset[str] = frozenset(
     for name in env_get("CALM_AUTOCLOSE_KEEP_DOMAINS", "").split(",")
     if name.strip()
 )
-# 同じ素タグを持つ作業を、check_inのたびに[統合]の作業へ自動で束ねる。0で無効
+# 同じ記録を共有する・依存でつながる作業を、check_inのたびに[統合]の作業へ自動で束ねる。0で無効
 AUTO_BUNDLE: bool = env_get("CALM_AUTO_BUNDLE", "1").strip().lower() not in ("0", "false", "no", "off", "")
-# 束ねるのに要る作業の数（同じdomain・同じ素タグ）。2未満は2として扱う
+# 束ねるのに要る作業の数（つながった群の、どの束にも入っていない頂点の数）。2未満は2として扱う
 AUTO_BUNDLE_MIN: int = max(int(env_get("CALM_AUTO_BUNDLE_MIN", "3")), 2)
-# この日数以内に動いた作業だけを束ねる
+# つながった群のどれかがこの日数以内に動いたときだけ、新しく束ねる
 AUTO_BUNDLE_RECENT_DAYS: int = int(env_get("CALM_AUTO_BUNDLE_RECENT_DAYS", "14"))
 
 # --- Goal ---

@@ -542,16 +542,21 @@ def _build_oneoff_autoclose_section(
 
 
 _AUTO_BUNDLE_NOTE = (
-    "同じタグの作業を[統合]に束ねた。違う子はgoalの条件をwaivedに、"
-    "束ごと要らなければ束を棚上げにする"
+    "同じ記録を使う・依存でつながる作業を[統合]に束ねた。理由は各条件のnoteにある。"
+    "違う子はgoalの条件をwaivedに、束ごと要らなければ束を棚上げにする"
 )
+_REASON_MAX_LEN = 40
 _STATUS_LABEL = {"completed": "完了", "shelved": "棚上げ"}
+
+
+def _short(reason: str) -> str:
+    return reason if len(reason) <= _REASON_MAX_LEN else reason[: _REASON_MAX_LEN - 1] + "…"
 
 
 def _build_auto_bundle_section(
     conn, session_id: str | None = None, *, exclude_id: int | None = None
 ) -> str:
-    """子が閉じた自動の束を片付け、同じテーマの作業を束ね、したことを返す。
+    """子が閉じた自動の束を片付け、つながった作業を束ね、したことを返す。
 
     片付けを先にする（子が全部閉じた束を閉じてから、残りを束ねる）。どちらかが落ちても
     もう片方とcheck_inは止めない。CALM_AUTO_BUNDLE=0なら何もしない。
@@ -579,7 +584,7 @@ def _build_auto_bundle_section(
         lines.append(_AUTO_BUNDLE_NOTE)
     entries = [
         f"- {dashboard_service.format_readable_id(b['id'], b['title'])}"
-        f"（{'作った' if b['created'] else '足した'}: {len(b['children'])}件）"
+        f"（{'作った' if b['created'] else '足した'}: {len(b['children'])}件。{_short(b['reason'])}）"
         for b in bundled
     ] + [
         f"- {dashboard_service.format_readable_id(s['id'], s['title'])}"

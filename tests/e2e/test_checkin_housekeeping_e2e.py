@@ -1,7 +1,7 @@
 """check_inのたびに裏で動く片付けを、実際のサーバープロセスにcheck_inを投げて確かめる。
 
 片付けは3つある。止まった作業の自動クローズ（一回きりの相談・止まった作業・止まった開発の
-作業）、同じテーマの作業の[統合]への自動の束ね、子が全部閉じた束の片付け。どれも
+作業）、同じ記録を使う・依存でつながる作業の[統合]への自動の束ね、子が全部閉じた束の片付け。どれも
 check_inの中で黙って動くので、既定の設定のまま起動したサーバーで、記録が0件に近い環境と
 古い作業が大量に溜まった環境の両方を回し、DBに残った結果と返ってきた知らせを見る。
 
@@ -23,6 +23,7 @@ from fastmcp.client.transports import StdioTransport
 import src.services.embedding_service as emb
 from src.db import get_connection
 from src.services.activity_service import add_activity, update_activity
+from src.services.material_service import add_material
 
 _ROOT = Path(__file__).resolve().parents[2]
 _DRIVER = Path(__file__).with_name("_stdio_server_without_embedding.py")
@@ -147,11 +148,25 @@ def _bound_ids(bundle_id: int) -> list[int]:
 
 
 def _shop_background(n: int = 6) -> list[int]:
-    """shopを作る仕事が続くdomainにし、束ねるタグが未完了の3分の1を超えないようにする。"""
+    """shopを作る仕事が続くdomainにする。"""
     return [
         _make(f"ほかの作業{i}", ["domain:shop", "intent:fix", f"other{i}"])
         for i in range(n)
     ]
+
+
+def _linked_auth() -> list[int]:
+    """ログインの設計の資材を2件ずつ共有する、束ねられるはずの作業を3つ作る。"""
+    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix"]) for i in range(3)]
+    for r in range(2):
+        add_material(
+            f"ログインの設計{r}",
+            "本文",
+            ["domain:shop"],
+            "test",
+            related=[{"type": "activity", "ids": auth}],
+        )
+    return auth
 
 
 def test_check_in_with_almost_no_records_changes_nothing(temp_db, tmp_path):
@@ -170,7 +185,7 @@ def test_check_in_with_almost_no_records_changes_nothing(temp_db, tmp_path):
     assert _rows("SELECT COUNT(*) AS n FROM goals") == [{"n": 0}]
 
 
-def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_db, tmp_path):
+def test_large_backlog_is_thinned_and_linked_works_are_bundled_in_one_check_in(temp_db, tmp_path):
     # 閉じるもの
     old_talks = [
         _make(f"昔の相談{i}", ["domain:chat", "intent:discuss"], status="in_progress", days_ago=20)
@@ -199,7 +214,7 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
     ]
     background = _shop_background()
     # 束ねるもの
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    auth = _linked_auth()
     target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path, CALM_AUTOCLOSE_KEEP_DOMAINS="calm")
 
@@ -212,7 +227,7 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
     assert _state([target]) == {target: ("in_progress", None)}
 
     [bundle] = _bundles()
-    assert bundle["title"] == "[統合] auth"
+    assert bundle["title"].startswith("[統合] ログインの設計")
     assert _bound_ids(bundle["id"]) == auth
 
     notices = _notices(first)
@@ -221,8 +236,8 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
     [rest] = re.findall(r"他(\d+)件", closed_part)
     assert len(listed) + int(rest) == len(closed)
     bundle_part = notices.split(_BUNDLE_HEADING, 1)[1]
-    assert "[統合] auth" in bundle_part
-    assert "（作った: 3件）" in bundle_part
+    assert "[統合] ログインの設計" in bundle_part
+    assert "（作った: 3件。資材「ログインの設計" in bundle_part
 
     # 2回目は閉じるものも束ねるものも残っていない
     assert _CLOSED_HEADING not in _notices(second)
@@ -232,7 +247,7 @@ def test_large_backlog_is_thinned_and_one_theme_is_bundled_in_one_check_in(temp_
 
 def test_bundle_is_completed_once_all_its_children_are_completed(temp_db, tmp_path):
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    auth = _linked_auth()
     target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path)
 
@@ -252,14 +267,14 @@ def test_bundle_is_completed_once_all_its_children_are_completed(temp_db, tmp_pa
         (bundle["id"],),
     ) == [{"state": "satisfied"}] * 3
     settled_notice = _notices(results[4])
-    assert "[統合] auth" in settled_notice.split(_BUNDLE_HEADING, 1)[1]
+    assert "[統合] ログインの設計" in settled_notice.split(_BUNDLE_HEADING, 1)[1]
     assert "（子が全部閉じたので完了にした）" in settled_notice
     assert _BUNDLE_HEADING not in _notices(results[5])
 
 
 def test_bundle_shelved_by_hand_lets_its_children_go_for_good(temp_db, tmp_path):
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    auth = _linked_auth()
     target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(temp_db, tmp_path)
 
@@ -279,14 +294,14 @@ def test_bundle_shelved_by_hand_lets_its_children_go_for_good(temp_db, tmp_path)
         assert _BUNDLE_HEADING not in _notices(result)
 
 
-def test_switches_leave_stale_work_and_themes_alone(temp_db, tmp_path):
+def test_switches_leave_stale_work_and_linked_works_alone(temp_db, tmp_path):
     old_talk = _make("昔の相談", ["domain:chat", "intent:discuss"], status="in_progress", days_ago=20)
     for i in range(4):
         _make(f"雑談{i}", ["domain:chat", "intent:discuss"])
     old_chore = _make("止まった直し", ["domain:chat", "intent:fix"], status="pending", days_ago=40)
     old_build = _make("止まった開発", ["domain:shop", "intent:fix"], status="pending", days_ago=70)
     _shop_background()
-    auth = [_make(f"ログイン{i}", ["domain:shop", "intent:fix", "auth"]) for i in range(3)]
+    auth = _linked_auth()
     target = _make("今の作業", ["domain:shop", "intent:fix"])
     env = _server_env(
         temp_db,
