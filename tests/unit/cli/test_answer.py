@@ -144,13 +144,13 @@ def test_the_pin_stays_on_the_same_ask_when_another_is_opened_and_back():
 
 def test_condition_targets_name_the_statement_on_success():
     flow = an.AnswerFlow()
-    flow.open(an.condition_target({"id": 901, "statement": "ルーターで固定IPを振る"}, an.SATISFY, 31))
-    flow.press_enter("振った", now=0.0)
-    flow.press_enter("振った", now=0.1)
+    flow.open(an.condition_target({"id": 901, "statement": "DNSにレコードを足す"}, an.SATISFY, 31))
+    flow.press_enter("足した", now=0.0)
+    flow.press_enter("足した", now=0.1)
     submit = flow.tick(3.0)
     assert submit.target.kind == an.SATISFY and submit.target.ref == 901 and not submit.target.is_ask
     flow.on_ok({})
-    assert flow.message == ('Marked "ルーターで固定IPを振る" done', an.INFO)
+    assert flow.message == ('Marked "DNSにレコードを足す" done', an.INFO)
 
 
 def test_drafts_are_kept_in_a_file_and_restored(tmp_path):

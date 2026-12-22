@@ -67,7 +67,7 @@ class World:
         host: str | None = None,
         started_min: float = 10,
         reason: str = "",
-        tags: tuple[str, ...] = ("domain:calm",),
+        tags: tuple[str, ...] = ("domain:web",),
         harness: str = "claude_code",
         alias: str | None = None,
     ) -> dict:
@@ -113,9 +113,9 @@ class World:
         }
         if kind == "live":
             item["session"] = {
-                "host": host or "Mac mini",
+                "host": host or "laptop",
                 "harness": harness,
-                "cwd": "/Users/me/calm",
+                "cwd": "/home/dev/recipes",
                 "started_at": utc(started_min),
                 "last_heartbeat_at": utc(1),
             }
@@ -128,7 +128,7 @@ class World:
                     "short_id": sid[:8],
                     "alias": alias,
                     "harness": harness,
-                    "host": host or "Mac mini",
+                    "host": host or "laptop",
                     "alive": kind != "stalled",
                     "last_checkin_at": utc(min(hours * 60, 600)),
                     "last_heartbeat_at": utc(1 if kind != "stalled" else hours * 60),
@@ -185,7 +185,7 @@ class World:
             "first_seen_at": utc(minutes),
             "last_seen_at": utc(minutes),
             "occurrence_count": 1,
-            "tags": ["domain:calm"],
+            "tags": ["domain:web"],
             "blocks": [],
             "requesters": [],
             "answer_body": None,
@@ -326,39 +326,39 @@ class World:
 def sample_world() -> World:
     """画面の見本とテストに使う、それらしい作業とask。"""
     w = World()
-    w.act(1, "CALMの設計思想を根から見直す", "children", orch=True, hours=1)
-    w.act(2, "拾い上げ", "done", parent=1)
-    w.act(3, "検証基準を決める", "ask", parent=1, after=(2,))
-    w.act(4, "円卓 設計限界の見直し", "live", parent=1, after=(2,), host="Mac mini", started_min=12)
-    w.act(5, "履歴の監査", "live", parent=1, after=(2,), host="Mac mini", started_min=60)
-    w.act(6, "核の数", "dep", parent=1, after=(3,), reason="検証基準を決める（人の回答待ち）")
-    w.act(7, "zoneとのやりとり", "children", parent=1, after=(3,), orch=True)
-    w.act(8, "zoneの型を書く", "ask", parent=7)
+    w.act(1, "レシピ投稿の仕組みを作り直す", "children", orch=True, hours=1)
+    w.act(2, "要望集め", "done", parent=1)
+    w.act(3, "試験範囲を決める", "ask", parent=1, after=(2,))
+    w.act(4, "画像 縮小処理の見直し", "live", parent=1, after=(2,), host="build-box", started_min=12)
+    w.act(5, "検索の計測", "live", parent=1, after=(2,), host="build-box", started_min=60)
+    w.act(6, "タグの数", "dep", parent=1, after=(3,), reason="試験範囲を決める（人の回答待ち）")
+    w.act(7, "CDNとのやりとり", "children", parent=1, after=(3,), orch=True)
+    w.act(8, "連携の型を書く", "ask", parent=7)
     w.act(9, "往復の試作", "dep", parent=7, after=(8,))
-    w.act(10, "zoneの受け入れテスト", "idle", parent=7, after=(9,))
+    w.act(10, "CDNの受け入れテスト", "idle", parent=7, after=(9,))
     w.act(12, "E2Eテストを書く", "dep", parent=1, after=(3,))
-    w.act(11, "設計思想のまとめ", "dep", parent=1, after=(6, 7, 4, 5, 12))
+    w.act(11, "投稿機能のまとめ", "dep", parent=1, after=(6, 7, 4, 5, 12))
     w.act(13, "リリース判定", "dep", parent=1, after=(11,))
 
-    w.act(20, "作業・グラフ・askを一つのTUIに", "children", orch=True, hours=0)
-    w.act(21, "画面の見本を作る", "done", parent=20)
-    w.act(22, "TUIを組む", "live", parent=20, after=(21,), host="MacBook Air", started_min=35)
-    w.act(23, "古い画面を消す", "dep", parent=20, after=(22,))
+    w.act(20, "検索画面を作り直す", "children", orch=True, hours=0)
+    w.act(21, "画面のラフを作る", "done", parent=20)
+    w.act(22, "検索UIを組む", "live", parent=20, after=(21,), host="laptop", started_min=35)
+    w.act(23, "旧検索ページを消す", "dep", parent=20, after=(22,))
 
-    w.act(30, "Duetの作業管理をCALMで保証する", "children", orch=True, hours=3)
-    w.act(31, "ルーターの設定", "human", parent=30)
-    w.act(32, "常時起動の確認", "dep", parent=30, after=(31,))
-    w.act(33, "LLMラッパー", "stalled", parent=30, hours=6, reason="6時間記録が無い")
-    w.act(34, "自動レビューの鍵", "external", parent=30, hours=20, reason="発行待ち")
-    w.act(35, "鍵の置き場", "done", parent=30)
+    w.act(30, "公開前の準備を整える", "children", orch=True, hours=3)
+    w.act(31, "ドメインの設定", "human", parent=30)
+    w.act(32, "死活監視の確認", "dep", parent=30, after=(31,))
+    w.act(33, "OGP画像の生成", "stalled", parent=30, hours=6, reason="6時間記録が無い")
+    w.act(34, "SSL証明書の更新", "external", parent=30, hours=20, reason="発行待ち")
+    w.act(35, "秘密情報の置き場", "done", parent=30)
     w.act(36, "通知の配線", "dep", parent=30, after=(32, 33))
-    w.human_task(31, "ルーターで固定IPを振る")
+    w.human_task(31, "DNSにレコードを足す")
 
-    w.act(40, "家計の見直し", "ask", hours=30, tags=("domain:life",))
+    w.act(40, "利用規約の見直し", "ask", hours=30, tags=("domain:docs",))
     # どの統合にも入っていない、最近触った作業（後ろにセッションがいる）
-    w.act(50, "検索のrecency boostを試す", "live", hours=0, host="Linux", harness="codex", alias="search-tune", started_min=18)
-    w.act(51, "README の誤字を直す", "working", hours=2, host="Mac mini", alias="readme-fix")
-    w.act(52, "古いログの掃除", "stalled", hours=9, host="Mac mini", reason="9時間記録が無い")
+    w.act(50, "人気順の並べ替えを試す", "live", hours=0, host="dev-linux", harness="codex", alias="sort-tune", started_min=18)
+    w.act(51, "README の誤字を直す", "working", hours=2, host="laptop", alias="readme-fix")
+    w.act(52, "古い画像の掃除", "stalled", hours=9, host="build-box", reason="9時間記録が無い")
 
     # ゴールどうしのつながり: 統合のゴールが、別の統合を条件に持つ
     w.goal_needs(30, 20)
@@ -366,28 +366,28 @@ def sample_world() -> World:
 
     w.ask(
         101,
-        "E2Eの約束を確かめるテスト、どちらの基準で進める？",
+        "E2Eテストの範囲、どちらで進める？",
         3,
         choices=["A 全経路を通す", "B 主要3経路だけ"],
         recommended="A 全経路を通す",
         context=(
-            "E2Eで「書いた記録が次のセッションで読める」約束を確かめたい。\n\n"
+            "E2Eで「投稿したレシピが検索に出る」までを確かめたい。\n\n"
             "- **全経路**: 時間はかかるが、漏れが無い\n"
             "- **主要3経路**: 今日中に回せる\n\n"
-            "どちらでも核の数とzoneの作業はこの基準を待っている。"
+            "どちらでもタグの数とCDNの作業はこの範囲を待っている。"
         ),
         minutes=200,
     )
     w.ask(
         102,
-        "zoneとのやりとり、どちらの形で進める？",
+        "CDNとのやりとり、どちらの形で進める？",
         8,
         choices=["A 型を先に決める", "B 試作で探る"],
         recommended="B 試作で探る",
-        context="zoneとCALMの往復を、型から決めるか、まず動かして探るか。",
+        context="画像CDNとの往復を、型から決めるか、まず動かして探るか。",
         minutes=50,
     )
-    w.ask(103, "10万円の使い道", 40, choices=["貯める", "機材を買う"], context="今月の余りの使い道。", minutes=2000)
+    w.ask(103, "利用規約の改定日", 40, choices=["今月末", "来月頭"], context="改定の告知をいつ出すか。", minutes=2000)
     return w
 
 
@@ -487,13 +487,13 @@ class FakeClient:
 
 REGULAR_TITLES = [
     # (id, 題, 止まり方, 最後に触ってからの時間, 機械, 担い手, ドメイン)
-    (201, "ログイン画面のバリデーションを直す", "live", 0, "MacBook Pro", "claude_code", "app"),
+    (201, "ログイン画面のバリデーションを直す", "live", 0, "laptop", "claude_code", "app"),
     (202, "決済APIのリトライを入れる", "live", 0, "dev-linux", "codex", "app"),
-    (203, "CIのキャッシュが効かない件", "working", 3, "MacBook Pro", "claude_code", "infra"),
-    (204, "READMEのセットアップ手順を更新", "stalled", 20, "MacBook Pro", "claude_code", "docs"),
+    (203, "CIのキャッシュが効かない件", "working", 3, "laptop", "claude_code", "infra"),
+    (204, "READMEのセットアップ手順を更新", "stalled", 20, "laptop", "claude_code", "docs"),
     (205, "通知メールの文面を見直す", "ask", 5, None, "claude_code", "app"),
     (206, "Terraformのstateを分割する", "ask", 26, None, "claude_code", "infra"),
-    (207, "Slack連携のトークン更新", "stalled", 40, "MacBook Pro", "claude_code", "infra"),
+    (207, "Slack連携のトークン更新", "stalled", 40, "laptop", "claude_code", "infra"),
     (208, "検索のインデックス再構築", "idle", 50, None, "claude_code", "app"),
     (209, "ダークモードの配色を詰める", "idle", 70, None, "claude_code", "app"),
     (210, "依存パッケージの更新", "stalled", 100, "dev-linux", "codex", "infra"),

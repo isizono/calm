@@ -6,7 +6,7 @@ LABELS = {"ask": "人の回答待ち", "human": "人の作業待ち", "dep": "�
 
 
 def _item(id_, kind, holder="claude", *, status="in_progress", hours=1, parents=(), children=(), roots=(),
-          title=None, goal=None, domains=("calm",), tags=()):
+          title=None, goal=None, domains=("app",), tags=()):
     return {
         "id": id_,
         "title": title or f"作業{id_}",
@@ -71,14 +71,14 @@ def test_all_view_hides_completed_until_x_shows_them():
 
 def test_filters_by_holder_kind_domain_and_text_and_esc_clears_them():
     board = _board(
-        _item(1, "ask", "human", domains=["calm"], title="配色を決める"),
+        _item(1, "ask", "human", domains=["app"], title="配色を決める"),
         _item(2, "stalled", domains=["infra"]),
         _item(3, "dep", "human", domains=["infra"]),
     )
     board.handle_key("@")
     assert _ids(board) == [1, 3]
     board.handle_key("d")
-    assert board.domain_filter == "calm"
+    assert board.domain_filter == "app"
     assert _ids(board) == [1]
     board.handle_key("ESC")
     assert _ids(board) == [1, 3, 2]

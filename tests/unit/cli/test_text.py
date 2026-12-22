@@ -21,7 +21,7 @@ def test_truncate_keeps_display_width_within_limit():
 def test_render_markdown_never_exceeds_width(width):
     text = (
         "# 見出し\n\n"
-        "- 問題：作業中のClaudeに割り込んで打った発話に、過去の教訓（hookの照合）が届いていないらしい。\n"
+        "- 問題：アップロードした画像に付けたタグが、検索の索引に届いていないらしい。\n"
         "1. とても長い番号付きの項目で、折り返しても行幅を超えないことを確かめる\n"
         "> 引用された一文がここに入る。引用でも幅は守る。\n"
         "```\nverylongcommandwithoutspaces_that_must_be_split_somewhere --flag\n```\n"
@@ -55,7 +55,7 @@ def test_inline_bold_and_code_are_styled_and_markers_removed():
 
 
 def test_summarize_skips_headings_and_list_markers():
-    assert render.summarize("## 概要\n- **問題**：電気の電話がまだ\n") == "問題：電気の電話がまだ"
+    assert render.summarize("## 概要\n- **問題**：画像の圧縮がまだ\n") == "問題：画像の圧縮がまだ"
 
 
 def test_ask_body_offers_number_keys_only_for_open_asks():
@@ -82,7 +82,7 @@ def test_summarize_prefers_the_decision_line_of_the_template():
 
 def test_summarize_finds_the_decision_line_in_an_auto_ask():
     question = (
-        "（請求書の送付｜calm・main）calmのmainで請求書の送付を止めています。\n"
+        "（請求書の送付｜recipes・main）recipesのmainで請求書の送付を止めています。\n"
         "決めてほしいこと: 今月分を送ってよいか\nA: 送る\nB: 待つ\nおすすめ: A"
     )
     assert render.summarize(question) == "今月分を送ってよいか"
@@ -129,7 +129,7 @@ def test_list_row_drops_the_auto_ask_head_when_the_work_is_shown():
     ask = {
         "id_raw": 3,
         "first_seen_at": "2026-12-07 00:00:00",
-        "question": "（請求書の送付｜calm・main）返事をください",
+        "question": "（請求書の送付｜recipes・main）返事をください",
         "blocks": [{"title": "請求書の送付", "status": "in_progress"}],
     }
     row = render.list_row(ask, 80)
@@ -160,7 +160,7 @@ def test_list_row_keeps_a_work_title_with_parentheses_intact():
     ask = {
         "id_raw": 4,
         "first_seen_at": "2026-12-07 00:00:00",
-        "question": "（請求書（12月分）の送付｜calm・main）- 返事をください",
+        "question": "（請求書（12月分）の送付｜recipes・main）- 返事をください",
         "blocks": [{"title": "請求書（12月分）の送付", "status": "in_progress"}],
     }
     assert render.list_row(ask, 100).endswith("【請求書（12月分）の送付】返事をください")

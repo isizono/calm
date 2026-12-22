@@ -7,9 +7,9 @@ LABELS = {"ask": "人の回答待ち", "children": "子待ち", "done": "完了"
 def _item(**overrides):
     item = {
         "id": 7,
-        "title": "TUIを書く",
+        "title": "検索画面を書く",
         "status": "in_progress",
-        "tags": ["domain:calm"],
+        "tags": ["domain:app"],
         "created_at": "2026-12-01 00:00:00",
         "last_touch_at": "2026-12-07 00:00:00",
         "hours_since_touch": 5,
@@ -38,7 +38,7 @@ def test_row_fits_the_width_and_shows_glyph_title_and_age():
     line = render.row_line(_item(), 100, labels=LABELS, selected=True)
     text = render.plain(line)
     assert render.text_width(text) == 100
-    assert text.startswith("◐ #7 TUIを書く")
+    assert text.startswith("◐ #7 検索画面を書く")
     assert text.rstrip().endswith("▃█   5h")
 
 
@@ -114,7 +114,7 @@ def test_detail_shows_last_work_branch_pr_and_logs_from_progress():
         "log_count": 5,
         "prs": [{"url": "https://github.com/o/r/pull/3", "owner": "o", "repo": "r", "number": 3}],
         "branches": ["feature/x"],
-        "sessions": [{"host": "mini", "cwd": "/w", "last_heartbeat_at": None, "last_checkin_at": None, "ended": True}],
+        "sessions": [{"host": "laptop", "cwd": "/w", "last_heartbeat_at": None, "last_checkin_at": None, "ended": True}],
         "decisions": [],
         "materials": [],
     }
@@ -125,7 +125,7 @@ def test_detail_shows_last_work_branch_pr_and_logs_from_progress():
     assert "    幅を直した" in lines
     assert "  PR  o/r#3  merged" in lines
     assert "  ⎇   feature/x" in lines
-    assert "mini:/w" in text and "ended" in text
+    assert "laptop:/w" in text and "ended" in text
     assert any(line.startswith("Logs, newest first 2/5") for line in lines)
 
 

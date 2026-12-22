@@ -56,9 +56,9 @@ def test_url_comes_from_the_new_variable_then_the_old_ones(monkeypatch):
     "tab, first_line, expected",
     [
         ("dashboard", "Asks: 3", "Your tasks: 1"),
-        ("asks", "Open asks: 3", "#101  E2Eの約束を確かめるテスト、どちらの基準で進める？\n"),
+        ("asks", "Open asks: 3", "#101  E2Eテストの範囲、どちらで進める？\n"),
         ("graph", "Orchestrations: 3", "✓◐●●◷✷◷◷◷─◎"),
-        ("list", "Stuck:", "自動レビューの鍵"),
+        ("list", "Stuck:", "SSL証明書の更新"),
     ],
 )
 def test_list_prints_each_tab_as_plain_text(capsys, tab, first_line, expected):
@@ -73,7 +73,7 @@ def test_list_prints_each_tab_as_plain_text(capsys, tab, first_line, expected):
 def test_dashboard_list_shows_standalone_recent_work(capsys):
     assert cli.print_list(FakeClient(), "dashboard") == 0
     out = capsys.readouterr().out
-    assert "Standalone: 3" in out and "検索のrecency boostを試す" in out
+    assert "Standalone: 3" in out and "人気順の並べ替えを試す" in out
 
 
 @pytest.mark.parametrize("given, opened", [("now", "dashboard"), ("ask", "asks"), ("graph", "graph"), ("list", "list")])

@@ -13,7 +13,7 @@ def test_root_is_left_goal_is_right_and_layers_follow_dependencies():
     graph.layout(nodes, edges)
     layer = {k: n.layer for k, n in nodes.items()}
     assert layer[graph.ROOT] == 0
-    assert layer[2] == 1  # 拾い上げ
+    assert layer[2] == 1  # 要望集め
     assert layer[3] == layer[4] == layer[5] == 2  # 並行して進むものは同じ段
     assert layer[6] == 3 and layer[11] == 4 and layer[13] == 5
     assert layer[graph.GOAL_KEY] == 6
@@ -43,9 +43,9 @@ def test_a_nested_orch_expands_in_place_and_its_children_lead_to_what_waited_on_
 def test_render_draws_box_lines_arrows_and_short_stop_labels():
     picture = graph.render(_snap(), 1)
     text = picture.text()
-    assert "◐ 検証基準を決める" in text
+    assert "◐ 試験範囲を決める" in text
     assert " your answer " in text  # あなたの番は塗った札
-    assert "Mac mini 12m" in text
+    assert "build-box 12m" in text
     assert "─" in text and graph.ARROW in text and "◎" in text
     assert "━" not in text  # 線は細い罫線
     assert any(ch in text for ch in "╭╮╰╯")  # 曲がり角は丸い
@@ -76,9 +76,9 @@ def test_wide_characters_use_two_cells_with_an_empty_right_half():
     x, y = picture.where(3)
     row = picture.rows[y]
     label_start = x + 2  # 記号と空白の後ろ
-    assert row[label_start] == ("検", graph.LABEL)
+    assert row[label_start] == ("試", graph.LABEL)
     assert row[label_start + 1] == ("", graph.LABEL)  # 幅2の字の右半分は空文字（空白を足さない）
-    assert row[label_start + 2] == ("証", graph.LABEL)
+    assert row[label_start + 2] == ("験", graph.LABEL)
 
 
 def test_edges_take_the_colour_of_their_source_state():
@@ -92,7 +92,7 @@ def test_edges_take_the_colour_of_their_source_state():
 def test_nested_orch_nodes_carry_a_done_over_total_badge():
     picture = graph.render(_snap(), 1)
     assert picture.nodes[7].badge == "0/3"
-    assert "zoneとのやりとり 0/3" in picture.text()
+    assert "CDNとのやりとり 0/3" in picture.text()
 
 
 def test_goal_groups_connect_sub_goals_and_show_open_counts_without_a_badge():
@@ -101,14 +101,14 @@ def test_goal_groups_connect_sub_goals_and_show_open_counts_without_a_badge():
     snap = _snap()
     groups = goals.groups(snap)
     first = groups[0]
-    assert first.title == "CALMの設計思想を根から見直す"
+    assert first.title == "レシピ投稿の仕組みを作り直す"
     assert set(first.goal_ids) == {1, 7, 20, 30, 31}
     edges = {(int(e.src), int(e.dst)) for e in goals.edges_of(snap, goals.goals_of(snap))}
     assert {(7, 1), (30, 1), (20, 30), (31, 30)} <= edges
     picture = goals.render(snap, first.goal_ids)
     text = picture.text()
     # 済んだ数の札は付けない（要らなくなった条件も済みに数えてしまうため）。まだの数とあなたの番の数だけ
-    assert "◎ zoneとのやりとり ─" in text and "0/3" not in text and "□" not in text
+    assert "◎ CDNとのやりとり ─" in text and "0/3" not in text and "□" not in text
     assert "3 open · 1 yours" in text
     # 点の鍵とクリックの当たりは、ゴールを持つ作業のid
     x, y = picture.where(30)
@@ -143,7 +143,7 @@ def test_edges_never_overwrite_node_text_in_crossing_prone_layouts():
     for _ in range(60):
         count = rng.randint(4, 14)
         nodes = {
-            k: graph.Node(k, "●", "作業" * rng.randint(1, 6), "label", "blocked" if k % 2 else "Mac mini 12m", activity_id=k)
+            k: graph.Node(k, "●", "作業" * rng.randint(1, 6), "label", "blocked" if k % 2 else "build-box 12m", activity_id=k)
             for k in range(1, count + 1)
         }
         edges = []
@@ -159,7 +159,7 @@ def test_edges_never_overwrite_node_text_in_crossing_prone_layouts():
 def test_a_long_edge_runs_through_its_own_row_past_the_middle_column():
     nodes, edges = graph.build(_snap(), 1)
     plan = graph.layout(nodes, edges)
-    # 円卓と履歴の監査（段2）から設計思想のまとめ（段4）への線は、段3に通り道を1つ共にして抜ける
+    # 画像の縮小処理と検索の計測（段2）から投稿機能のまとめ（段4）への線は、段3に通り道を1つ共にして抜ける
     vias = [v for v in plan.vias.values() if v.layer == 3]
     assert len(vias) == 1
     taken = {nodes[k].slot for k in (6, 7, 12)}
@@ -173,18 +173,18 @@ def test_a_long_edge_runs_through_its_own_row_past_the_middle_column():
 def test_layout_fits_the_width_by_tightening_gaps_then_folding_titles():
     snap = _snap()
     roomy = graph.render(snap, 1, width=200)
-    assert roomy.fits and roomy.nodes[3].lines == ("検証基準を決める",)
+    assert roomy.fits and roomy.nodes[3].lines == ("試験範囲を決める",)
     tight = graph.render(snap, 1, width=84)
     assert tight.fits and tight.width <= 84
-    assert "".join(tight.nodes[3].lines) == "検証基準を決める" and len(tight.nodes[3].lines) == 2
+    assert "".join(tight.nodes[3].lines) == "試験範囲を決める" and len(tight.nodes[3].lines) == 2
     too_narrow = graph.render(snap, 1, width=20)
     assert not too_narrow.fits  # 収まらなければいちばん詰めた形で、横にスクロールして見る
 
 
 def test_wrap_label_folds_at_a_space_or_the_middle_and_keeps_long_vowel_marks_attached():
-    assert graph.wrap_label("検証基準を決める", 10, 2) == ("検証基準", "を決める")
+    assert graph.wrap_label("試験範囲を決める", 10, 2) == ("試験範囲", "を決める")
     assert graph.wrap_label("Fix the README typo now", 12, 2) == ("Fix the", "README typo…")
-    assert graph.wrap_label("ルーターの設定", 12, 2) == ("ルーター", "の設定")
+    assert graph.wrap_label("サーバーの設定", 12, 2) == ("サーバー", "の設定")
     assert graph.wrap_label("短い", 12, 2) == ("短い",)
     assert graph.wrap_label("一行だけの長い題を切る", 8, 1) == ("一行だ…",)
 
@@ -229,20 +229,20 @@ def test_overview_and_goal_tooltip_list_conditions_with_marks_and_no_count():
     from src.cli.tui.widgets.overview import activity_body
 
     world = sample_world()
-    world.human_task(20, "見た目をスクショで確かめる")
-    world.human_task(20, "古い起動口の案内を書く")["state"] = "waived"
+    world.human_task(20, "スマホで表示を確かめる")
+    world.human_task(20, "旧URLの案内を書く")["state"] = "waived"
     snap = _snap(world)
     body = [plain(x) for x in activity_body(snap, snap.activities[20], 60)]
     start = body.index("Conditions")
     assert body[start + 1:start + 6] == [
-        "■ 画面の見本を作る",
-        "□ TUIを組む",
-        "□ 古い画面を消す",
-        "□ 見た目をスクショで確かめる",
-        "⊟ 古い起動口の案内を書く",
+        "■ 画面のラフを作る",
+        "□ 検索UIを組む",
+        "□ 旧検索ページを消す",
+        "□ スマホで表示を確かめる",
+        "⊟ 旧URLの案内を書く",
     ]
     tip = [plain(x) for x in goal_lines(snap, 20)]
-    assert "Goal  open" in tip and "■ 画面の見本を作る" in tip and "⊟ 古い起動口の案内を書く" in tip
+    assert "Goal  open" in tip and "■ 画面のラフを作る" in tip and "⊟ 旧URLの案内を書く" in tip
     assert not any("conditions met" in x or "/5" in x for x in tip)
     # 条件の無い作業には条件の欄を出さない
     plain_body = [plain(x) for x in activity_body(snap, snap.activities[50], 60)]

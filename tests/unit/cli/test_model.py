@@ -10,12 +10,12 @@ def _snap(world=None):
 def test_your_turn_lists_asks_and_human_tasks_by_how_much_they_unblock():
     queue = _snap().home_queue()
     assert [(q.kind, q.title, q.unblocks) for q in queue] == [
-        ("ask", "E2Eの約束を確かめるテスト、どちらの基準で進める？", 5),
-        ("human", "ルーターで固定IPを振る", 2),
-        ("ask", "zoneとのやりとり、どちらの形で進める？", 2),
-        ("ask", "10万円の使い道", 0),
+        ("ask", "E2Eテストの範囲、どちらで進める？", 5),
+        ("human", "DNSにレコードを足す", 2),
+        ("ask", "CDNとのやりとり、どちらの形で進める？", 2),
+        ("ask", "利用規約の改定日", 0),
     ]
-    assert queue[0].path[0]["title"] == "CALMの設計思想を根から見直す"
+    assert queue[0].path[0]["title"] == "レシピ投稿の仕組みを作り直す"
 
 
 def test_ties_in_unblocks_go_oldest_first():
@@ -29,13 +29,13 @@ def test_ties_in_unblocks_go_oldest_first():
 
 def test_stuck_elsewhere_leaves_out_your_turn_orchs_and_work_waiting_on_you():
     titles = [a["title"] for a in _snap().stuck_elsewhere()]
-    assert titles == ["自動レビューの鍵", "古い画面を消す", "古いログの掃除", "LLMラッパー"]
+    assert titles == ["SSL証明書の更新", "旧検索ページを消す", "古い画像の掃除", "OGP画像の生成"]
 
 
 def test_running_puts_live_work_first_newest_start_first_and_counts_match():
     snap = _snap()
     assert [a["title"] for a in snap.running()] == [
-        "円卓 設計限界の見直し", "検索のrecency boostを試す", "TUIを組む", "履歴の監査", "README の誤字を直す",
+        "画像 縮小処理の見直し", "人気順の並べ替えを試す", "検索UIを組む", "検索の計測", "README の誤字を直す",
     ]
     assert snap.counts() == {"yours": 4, "asks": 3, "tasks": 1, "running": 5, "stuck": 4}
 
@@ -50,23 +50,23 @@ def test_chain_orders_children_by_dependency_depth_and_marks_here():
 def test_orchs_put_the_one_with_your_turn_first_and_skip_nested_ones():
     snap = _snap()
     assert [o["title"] for o in snap.orchs()] == [
-        "CALMの設計思想を根から見直す", "Duetの作業管理をCALMで保証する", "作業・グラフ・askを一つのTUIに",
+        "レシピ投稿の仕組みを作り直す", "公開前の準備を整える", "検索画面を作り直す",
     ]
-    assert "zoneとのやりとり" in [o["title"] for o in snap.orchs(top_only=False)]
+    assert "CDNとのやりとり" in [o["title"] for o in snap.orchs(top_only=False)]
 
 
 def test_asks_are_grouped_under_their_top_orch_and_loose_ones_come_last():
     snap = _snap()
     groups = group_asks(snap, snap.asks)
     assert [(title, [a["id_raw"] for a in members]) for _, title, members in groups] == [
-        ("CALMの設計思想を根から見直す", [101, 102]),
+        ("レシピ投稿の仕組みを作り直す", [101, 102]),
         (NO_ORCH, [103]),
     ]
 
 
 def test_path_and_child_toward_climb_through_nested_orchs():
     snap = _snap()
-    assert [n["title"] for n in snap.path_of(8)] == ["CALMの設計思想を根から見直す", "zoneとのやりとり", "zoneの型を書く"]
+    assert [n["title"] for n in snap.path_of(8)] == ["レシピ投稿の仕組みを作り直す", "CDNとのやりとり", "連携の型を書く"]
     assert snap.child_toward(1, 8) == 7
     assert snap.nearest_orch(8) == 7
     assert snap.top_orch(8) == 1
@@ -90,9 +90,9 @@ def test_elapsed_text_is_short():
 def test_your_asks_and_tasks_split_the_queue():
     snap = _snap()
     assert [q.title for q in snap.your_asks()] == [
-        "E2Eの約束を確かめるテスト、どちらの基準で進める？", "zoneとのやりとり、どちらの形で進める？", "10万円の使い道",
+        "E2Eテストの範囲、どちらで進める？", "CDNとのやりとり、どちらの形で進める？", "利用規約の改定日",
     ]
-    assert [q.title for q in snap.your_tasks()] == ["ルーターで固定IPを振る"]
+    assert [q.title for q in snap.your_tasks()] == ["DNSにレコードを足す"]
 
 
 def test_standalone_recent_keeps_open_work_outside_orchs_touched_within_a_day_newest_first():
@@ -104,7 +104,7 @@ def test_standalone_recent_keeps_open_work_outside_orchs_touched_within_a_day_ne
     snap = _snap(w)
     shown, more = snap.standalone_recent()
     titles = [a["title"] for a in shown]
-    assert titles[:2] == ["検索のrecency boostを試す", "README の誤字を直す"]
+    assert titles[:2] == ["人気順の並べ替えを試す", "README の誤字を直す"]
     assert len(shown) == 10 and more == 5
     assert "閉じた単発" not in titles and "古い単発" not in titles
     assert all(snap.is_standalone(a["id"]) for a in shown)

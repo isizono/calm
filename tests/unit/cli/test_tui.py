@@ -173,13 +173,13 @@ async def test_dashboard_groups_asks_your_tasks_and_recent_standalone_work(tmp_p
         assert dash.rows("dash-asks").border_title == "Asks · 3"
         assert dash.rows("dash-tasks").border_title == "Your tasks · 1"
         asks = row_texts(dash.rows("dash-asks"))
-        assert asks[0].startswith("◐ E2Eの約束を確かめるテスト")
+        assert asks[0].startswith("◐ E2Eテストの範囲")
         assert not any("⇢" in t for t in asks)  # 答えると動く数は出さない
-        assert row_texts(dash.rows("dash-tasks"))[0].startswith("◐ ルーターで固定IPを振る")
+        assert row_texts(dash.rows("dash-tasks"))[0].startswith("◐ DNSにレコードを足す")
         standalone = row_texts(dash.rows("dash-standalone"))
-        assert [t.split()[1] for t in standalone] == ["検索のrecency", "README", "古いログの掃除"]
-        assert "Codex" in standalone[0] and "Linux" in standalone[0]
-        assert "Claude" in standalone[1] and "Mac mini" in standalone[1]
+        assert [t.split()[1] for t in standalone] == ["人気順の並べ替えを試す", "README", "古い画像の掃除"]
+        assert "Codex" in standalone[0] and "dev-linux" in standalone[0]
+        assert "Claude" in standalone[1] and "laptop" in standalone[1]
         # Claude・外部の番で止まっているものの欄は無い（Listで見る）
         assert not app.query("#stuck")
         # 最初は先頭のaskの概要を右に出す
@@ -229,7 +229,7 @@ async def test_enter_on_standalone_work_opens_its_list_detail(tmp_path):
         await click_row(pilot, standalone, 50)
         assert dash.overview.kind == "activity" and dash.overview.activity_id == 50
         body = str(dash.query_one("#ov-body").render())
-        assert "Codex" in body and "search-tune" in body and "Linux" in body
+        assert "Codex" in body and "sort-tune" in body and "dev-linux" in body
         await pilot.press("enter")
         await settle(app, pilot)
         assert app.active_tab == "list" and app.list_tab.selected_activity == 50
@@ -287,12 +287,12 @@ async def test_message_is_reviewed_with_session_machine_and_harness_before_send(
         await pilot.pause()
         dialog = app.screen
         assert isinstance(dialog, MessageDialog)
-        dialog.query_one("#text", TextArea).load_text("recencyの重みを半分にして試して")
+        dialog.query_one("#text", TextArea).load_text("人気の重みを半分にして試して")
         await pilot.click("#review-btn")
         await pilot.pause()
         review = str(dialog.query_one("#review-body").render())
-        assert "search-tune" in review and "Linux" in review and "Codex" in review
-        assert "recencyの重みを半分にして試して" in review
+        assert "sort-tune" in review and "dev-linux" in review and "Codex" in review
+        assert "人気の重みを半分にして試して" in review
         assert str(dialog.query_one("#note").render()) == "Codex reads it at its next check-in."
         assert client.sent == []  # 確かめる画面ではまだ送らない
         await pilot.click("#back")
@@ -302,8 +302,8 @@ async def test_message_is_reviewed_with_session_machine_and_harness_before_send(
         await pilot.pause()
         await pilot.click("#send")
         await settle(app, pilot)
-        assert client.sent == [("message", 50, "recencyの重みを半分にして試して", "s-50")]
-        assert "Sent to Codex search-tune on Linux" in app.message[0]
+        assert client.sent == [("message", 50, "人気の重みを半分にして試して", "s-50")]
+        assert "Sent to Codex sort-tune on dev-linux" in app.message[0]
 
 
 @pytest.mark.asyncio
@@ -330,14 +330,14 @@ async def test_asks_stay_grouped_and_render_question_and_context_as_markdown(tmp
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot, 0.3)
         texts = row_texts(app.ask_tab.rows)
-        assert texts[0].startswith("✶ CALMの設計思想を根から見直す")
+        assert texts[0].startswith("✶ レシピ投稿の仕組みを作り直す")
         assert any(t.startswith("Not in any orchestration") for t in texts)
         assert not any("⇢" in t for t in texts)
         pane = app.ask_tab.pane
         context = pane.query_one("#context", Markdown)
         assert context.display
         assert "**全経路**" in context.source
-        assert pane.query_one("#question", Markdown).source.startswith("E2Eの約束")
+        assert pane.query_one("#question", Markdown).source.startswith("E2Eテスト")
         assert "答えると動く" not in str(pane.query_one("#read").render())
 
 
@@ -470,19 +470,19 @@ async def test_node_tooltips_show_the_question_or_the_state_sessions_and_last_lo
         await settle(app, pilot)
         graph = app.graph_tab
         ask_tip = graph.describe(3).plain
-        assert "E2Eの約束を確かめるテスト" in ask_tip
+        assert "E2Eテストの範囲" in ask_tip
         assert "全経路" in ask_tip  # 背景の頭も出す
         live_tip = graph.describe(4).plain
-        assert "円卓 設計限界の見直し" in live_tip
+        assert "画像 縮小処理の見直し" in live_tip
         assert "Status  In progress" in live_tip
-        assert "Claude · Mac mini" in live_tip
-        assert "Last  円卓 設計限界の見直しを進めた" in live_tip
+        assert "Claude · build-box" in live_tip
+        assert "Last  画像 縮小処理の見直しを進めた" in live_tip
         # マウスを載せると、その点の説明が出る
         view = graph.view
         await pilot.hover(view, offset=_cell_of(view, 3))
         await pilot.pause()
         assert view.hovered == 3
-        assert view.tooltip is not None and "E2Eの約束" in view.tooltip.plain
+        assert view.tooltip is not None and "E2Eテスト" in view.tooltip.plain
 
 
 @pytest.mark.asyncio
@@ -628,11 +628,11 @@ async def test_v_switches_to_goal_dependencies_and_back(tmp_path):
         await pilot.pause()
         assert graph.mode == GOALS and graph.view.mode == GOALS
         picture = graph.view.picture
-        zone = next(n for n in picture.nodes.values() if n.label == "zoneとのやりとり")
-        assert "".join(zone.lines) == "zoneとのやりとり" and zone.badge == ""
+        cdn = next(n for n in picture.nodes.values() if n.label == "CDNとのやりとり")
+        assert "".join(cdn.lines) == "CDNとのやりとり" and cdn.badge == ""
         assert "1 yours" in picture.text()
         assert "badges" not in (graph.query_one("#graph-main").border_subtitle or "")
-        assert row_texts(graph.orch_list)[0].startswith("◎ CALMの設計思想")
+        assert row_texts(graph.orch_list)[0].startswith("◎ レシピ投稿の仕組み")
         assert graph.query_one("#graph-side").border_title == "Goal groups"
         assert "全経路" not in graph.describe(1).plain and "Goal  open" in graph.describe(1).plain
         await pilot.press("v")
