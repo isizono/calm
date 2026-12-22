@@ -19,7 +19,13 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Static
 
 from src.cli.core import glyphs, goals, tooltip
-from src.cli.core.model import Snapshot, node_glyph, node_style, stop_label
+from src.cli.core.model import (
+    Snapshot,
+    display_title,
+    node_glyph,
+    node_style,
+    stop_label,
+)
 from src.cli.core.text import text_width, truncate
 from src.cli.core.work import RESTING_STATUSES, STALE_DAYS
 from src.cli.tui import palette
@@ -224,7 +230,7 @@ class GraphTab(Horizontal):
             mark = glyphs.NESTED if nested else glyphs.ORCH
             yours = sum(1 for q in queue if any(n.get("id") == o["id"] for n in q.path))
             tail: tuple[str, str] = (f" {yours} ", "pill_you") if yours else ("", "")
-            title = truncate(str(o.get("title") or ""), 22 if not nested else 20)
+            title = truncate(display_title(o), 22 if not nested else 20)
             rows.append(Row([(("  " if nested else "") + mark + " ", "orch"), (title + " ", "normal"), tail], key=o["id"]))
         board_ids, old = self._board_ids(snapshot)
         if board_ids or old:
@@ -342,7 +348,7 @@ class GraphTab(Horizontal):
             info.display = False
             return
         reason = (act.get("stop") or {}).get("reason") or ""
-        line = [(node_glyph(act) + " ", node_style(act)), (str(act.get("title") or ""), "bold"), ("  " + stop_label(act), node_style(act))]
+        line = [(node_glyph(act) + " ", node_style(act)), (display_title(act), "bold"), ("  " + stop_label(act), node_style(act))]
         if reason:
             line.append(("  " + reason.splitlines()[0], "dim"))
         info.update(palette.text(line))

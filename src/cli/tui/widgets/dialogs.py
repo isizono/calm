@@ -20,6 +20,7 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
+from src.cli.core.model import display_title
 from src.cli.core.workview import harness_label, session_name
 from src.cli.tui import palette
 
@@ -148,7 +149,7 @@ class MessageDialog(ModalScreen[dict | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="frame") as frame:
             frame.border_title = "Message a session"
-            yield Static(palette.text([("Work  ", "dim"), (f"#{self.activity.get('id')} ", "dim"), (str(self.activity.get("title") or ""), "bold")]))
+            yield Static(palette.text([("Work  ", "dim"), (f"#{self.activity.get('id')} ", "dim"), (display_title(self.activity, mark=True), "bold")]))
             with Vertical(id="compose"):
                 if self.sessions:
                     yield Static(palette.text([("To", "dim")]), classes="row")
@@ -203,7 +204,7 @@ class MessageDialog(ModalScreen[dict | None]):
             rows.append([("Harness  ", "dim"), (f" {harness} ", "codex" if harness == "Codex" else "claude_badge"), ("  live" if target.get("alive") else "  ended", "run" if target.get("alive") else "dim")])
         else:
             rows.append([("Session  ", "dim"), ("whichever picks up this work next", "normal")])
-        rows.append([("Work     ", "dim"), (str(self.activity.get("title") or ""), "normal")])
+        rows.append([("Work     ", "dim"), (display_title(self.activity, mark=True), "normal")])
         rows.append([("", "")])
         for line in self.text.splitlines() or [""]:
             rows.append([(line, "normal")])
@@ -277,7 +278,7 @@ class StatusDialog(ModalScreen[tuple[str, str] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="frame") as frame:
             frame.border_title = "Change status"
-            yield Static(palette.text([(f"#{self.activity.get('id')} ", "dim"), (str(self.activity.get("title") or ""), "bold"), (f"  now {self.activity.get('status')}", "dim")]))
+            yield Static(palette.text([(f"#{self.activity.get('id')} ", "dim"), (display_title(self.activity, mark=True), "bold"), (f"  now {self.activity.get('status')}", "dim")]))
             yield Input(id="reason", placeholder="Reason (optional)", compact=True, classes="row")
             with Horizontal(classes="row"):
                 for status, label in STATUS_CHOICES:

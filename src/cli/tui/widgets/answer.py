@@ -38,6 +38,7 @@ from src.cli.core.glyphs import STAR
 from src.cli.core.model import Snapshot
 from src.cli.core.text import (
     ask_body_lines,
+    plain_title,
     status_text,
     text_width,
     truncate,
@@ -154,6 +155,20 @@ class AnswerPane(Vertical):
     }
     AnswerPane #choices Button {
         margin: 0 1 0 0;
+    }
+    /* 答えの選択肢は押せると分かる見た目にする（押すと下書きに入るだけで、送らない） */
+    AnswerPane #choices Button.choice {
+        background: $primary 30%;
+        color: $text;
+        text-style: bold;
+        padding: 0 1;
+    }
+    AnswerPane #choices Button.choice:hover {
+        background: $primary 60%;
+    }
+    AnswerPane #choices Button.choice:focus {
+        background: $primary 60%;
+        text-style: bold reverse;
     }
     AnswerPane #box {
         height: 6;
@@ -441,7 +456,8 @@ class AnswerPane(Vertical):
             self._choice_buttons = wanted
             choices.remove_children()
             for name, text, variant in wanted:
-                choices.mount(Button(text, name=name, compact=True, variant=variant))  # type: ignore[arg-type]
+                classes = "choice" if name.startswith("choice-") else ""
+                choices.mount(Button(text, name=name, compact=True, variant=variant, classes=classes))  # type: ignore[arg-type]
         choices.display = bool(wanted)
         if target is None and self.ask is not None:
             self._render_read(self.ask, width)
@@ -511,7 +527,7 @@ class AnswerPane(Vertical):
             if n:
                 parts.append((" › ", "faint"))
             last = n == len(path) - 1
-            title = truncate(str(node.get("title") or ""), 28)
+            title = truncate(plain_title(node.get("title")), 28)
             parts.append((title, "bold" if last else ("orch" if node.get("is_orch") else "dim")))
         return palette.text(parts)
 

@@ -10,8 +10,22 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Button, Markdown, Static
 
-from src.cli.core.model import QueueItem, Snapshot, node_glyph, node_style, stop_label
-from src.cli.core.text import Line, age_text, local_time, truncate, wrap_segments
+from src.cli.core.model import (
+    QueueItem,
+    Snapshot,
+    display_title,
+    node_glyph,
+    node_style,
+    stop_label,
+)
+from src.cli.core.text import (
+    Line,
+    age_text,
+    local_time,
+    plain_title,
+    truncate,
+    wrap_segments,
+)
 from src.cli.core.work import STATUS_LABELS
 from src.cli.core.workview import checklist_lines, session_line
 from src.cli.tui import palette
@@ -43,9 +57,9 @@ def crumb_line(snapshot: Snapshot, activity_id: int | None) -> Line:
     for n, node in enumerate(path[:-1]):
         if n:
             parts.append((" › ", "faint"))
-        parts.append((truncate(str(node.get("title") or ""), 24), "orch" if node.get("is_orch") else "dim"))
+        parts.append((truncate(plain_title(node.get("title")), 24), "orch" if node.get("is_orch") else "dim"))
     if not parts:
-        return [("Standalone", "dim")]
+        return [("Other work", "dim")]
     return parts
 
 
@@ -54,7 +68,7 @@ def activity_body(snapshot: Snapshot, act: dict, width: int) -> list[Line]:
     crumb = crumb_line(snapshot, act["id"])
     if crumb:
         out.append(crumb)
-    out.extend(wrap_segments([(str(act.get("title") or ""), "heading")], width, (node_glyph(act) + " ", node_style(act))))
+    out.extend(wrap_segments([(display_title(act), "heading")], width, (node_glyph(act) + " ", node_style(act))))
     status = STATUS_LABELS.get(str(act.get("status") or ""), str(act.get("status") or ""))
     touched = age_text(act.get("last_touch_at"))
     out.append([(f" {stop_label(act)} ", f"pill_{node_style(act)}" if node_style(act) in ("you", "run", "bad") else "pill_dim"), (f"  {status}", "dim"), (f" · touched {touched}" if touched else "", "dim")])
@@ -192,7 +206,7 @@ class Overview(Vertical):
         body: list[Line] = []
         if self.activity_id is not None:
             act = snapshot.activities.get(self.activity_id) or {}
-            body.append([("Blocks  ", "dim"), (str(act.get("title") or ""), "normal")])
+            body.append([("Blocks  ", "dim"), (display_title(act, mark=True), "normal")])
         buttons = [ACT_ANSWER] + ([ACT_OPEN, ACT_MESSAGE] if self.activity_id is not None else [])
         self._set(head, markdown, body, buttons)
 
@@ -205,7 +219,7 @@ class Overview(Vertical):
         head.append([(" Your task ", "pill_you"), (f"  since {age_text(q.age)}" if q.age else "", "dim")])
         head.append([("", "")])
         head.extend(wrap_segments([(q.title, "heading")], self.width))
-        body: list[Line] = [[("", "")], [("For  ", "dim"), (str(act.get("title") or ""), "normal")]]
+        body: list[Line] = [[("", "")], [("For  ", "dim"), (display_title(act, mark=True), "normal")]]
         description = str(act.get("description") or "").strip()
         if description:
             body.append([("", "")])

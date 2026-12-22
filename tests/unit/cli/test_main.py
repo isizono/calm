@@ -73,7 +73,7 @@ def test_list_prints_each_tab_as_plain_text(capsys, tab, first_line, expected):
 def test_dashboard_list_shows_standalone_recent_work(capsys):
     assert cli.print_list(FakeClient(), "dashboard") == 0
     out = capsys.readouterr().out
-    assert "Standalone: 3" in out and "人気順の並べ替えを試す" in out
+    assert "Other work: 3" in out and "人気順の並べ替えを試す" in out
 
 
 @pytest.mark.parametrize("given, opened", [("now", "dashboard"), ("ask", "asks"), ("graph", "graph"), ("list", "list")])
@@ -108,7 +108,7 @@ def test_list_for_a_regular_user_shows_recent_work_and_counts_the_old(capsys):
     client = FakeClient(regular_world(old=300))
     assert cli.print_list(client, "dashboard") == 0
     out = capsys.readouterr().out
-    assert "Work: 15" in out and "Your tasks" not in out and "Standalone" not in out
+    assert "Work: 15" in out and "Your tasks" not in out and "Other work" not in out
     assert "300 more untouched for 14+ days" in out
     assert cli.print_list(client, "graph") == 0
     out = capsys.readouterr().out

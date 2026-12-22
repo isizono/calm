@@ -8,7 +8,13 @@ from __future__ import annotations
 
 import re
 
-from src.cli.core.model import Snapshot, node_kind, node_style, stop_label
+from src.cli.core.model import (
+    Snapshot,
+    display_title,
+    node_kind,
+    node_style,
+    stop_label,
+)
 from src.cli.core.text import Line, summarize, truncate, wrap_segments
 from src.cli.core.work import STATUS_LABELS
 from src.cli.core.workview import checklist_lines, harness_label, session_name
@@ -61,11 +67,11 @@ def activity_lines(snapshot: Snapshot, activity_id: int, width: int = TOOLTIP_WI
         context = str(ask.get("context") or "")
         if context.strip():
             out.extend(_wrapped(plain_markdown(context), "dim", width, CONTEXT_LINES))
-        out.append([(f"#{activity_id} ", "dim"), (truncate(str(act.get("title") or ""), width - 8), "normal")])
+        out.append([(f"#{activity_id} ", "dim"), (truncate(display_title(act, mark=True), width - 8), "normal")])
         if len(asks) > 1:
             out.append([(f"+{len(asks) - 1} more asks", "dim")])
         return out
-    out.append([(truncate(str(act.get("title") or ""), width), "bold")])
+    out.append([(truncate(display_title(act, mark=True), width), "bold")])
     status = STATUS_LABELS.get(str(act.get("status") or ""), str(act.get("status") or ""))
     out.append([("Status  ", "dim"), (status, "normal"), ("  ·  ", "dim"), (stop_label(act), node_style(act))])
     reason = str((act.get("stop") or {}).get("reason") or "")
@@ -86,7 +92,7 @@ def activity_lines(snapshot: Snapshot, activity_id: int, width: int = TOOLTIP_WI
 def goal_lines(snapshot: Snapshot, owner_id: int, width: int = TOOLTIP_WIDTH) -> list[Line]:
     act = snapshot.activities.get(owner_id) or {}
     goal = act.get("goal") or {}
-    out: list[Line] = [[(truncate(str(act.get("title") or ""), width), "bold")]]
+    out: list[Line] = [[(truncate(display_title(act, mark=True), width), "bold")]]
     if goal.get("statement"):
         out.extend(_wrapped(str(goal["statement"]), "normal", width, 2))
     state = "closed" if goal.get("closed") else "open"

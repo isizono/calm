@@ -82,6 +82,16 @@ _STYLES: dict[str, Style] = {
     "pill_bad": Style(color=BG, bgcolor=RED, bold=True),
     "pill_dim": Style(color=FG, bgcolor=PANEL),
     "pill_accent": Style(color=BG, bgcolor=PRIMARY, bold=True),
+    # グラフの点を囲む枠（枠の見た目のとき）。止まり方の色を薄めにのせる
+    "card_you": Style(color=GOLD),
+    "card_run": Style(color=SKY),
+    "card_bad": Style(color=RED),
+    "card_external": Style(color=PURPLE),
+    "card_orch": Style(color=PURPLE),
+    "card_goal": Style(color=GREEN),
+    "card_claude": Style(color="#4c5372"),
+    "card_quiet": Style(color="#3a4058"),
+    "card_done": Style(color="#2f3447"),
     # セッションの担い手
     "codex": Style(color=BG, bgcolor=GREEN, bold=True),
     "claude_badge": Style(color=BG, bgcolor=ORANGE, bold=True),

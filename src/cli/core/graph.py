@@ -13,6 +13,8 @@
   （済み・動いている・あなたの番・異常）に合わせる
 - 作業の点の下に、短い止まり方を1行出す（あなたの番・異常・動いているものは塗った札にする）
 - 幅を渡されたら、その幅に収まるまで、段の間を詰め、題を2行に折り、題を短くする
+- 見た目は CALM_TUI_GRAPH_STYLE で選べる（card: 点を角の丸い枠で囲む・既定 / dots: 枠なし /
+  bold: 枠なしで太い線 / metro: 路線図のように駅の下に題を置く）。並べ方はどれも同じ
 
 結果は升目（1行ずつ、1桁ずつの字と様式の名前）と、どの桁がどの作業かの対応。
 点と線を決める部分（build）と、升目に置く部分（layout・draw）を分けてあるので、
@@ -20,6 +22,7 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from itertools import permutations
 
@@ -34,6 +37,7 @@ from src.cli.core.model import (
     RUN,
     YOU,
     Snapshot,
+    display_title,
     elapsed_text,
     layers,
     node_glyph,
@@ -77,6 +81,32 @@ ARROW = "▸"
 # 札（塗った背景）にする止まり方の様式
 PILL_STYLES = frozenset({YOU, BAD, RUN})
 
+_HEAVY = {
+    _E | _W: "━", _E: "━", _W: "━",
+    _N | _S: "┃", _N: "┃", _S: "┃",
+    _E | _S: "┏", _W | _S: "┓", _E | _N: "┗", _W | _N: "┛",
+    _N | _S | _E: "┣", _N | _S | _W: "┫", _E | _W | _S: "┳", _E | _W | _N: "┻",
+    _N | _E | _S | _W: "╋",
+}
+_HEAVY_DOTTED = {_E | _W: "┅", _E: "┅", _W: "┅", _N | _S: "┇", _N: "┇", _S: "┇"}
+
+# 見た目（並べ方は同じで、点の描き方と線の太さが変わる）
+CARD = "card"
+DOTS = "dots"
+BOLD = "bold"
+METRO = "metro"
+LOOKS = (CARD, DOTS, BOLD, METRO)
+
+
+def _look_from_env() -> str:
+    look = os.environ.get("CALM_TUI_GRAPH_STYLE", CARD).strip().lower()
+    return look if look in LOOKS else CARD
+
+
+LOOK = _look_from_env()
+# 枠の左右に足す幅（枠の字と、中の余白1桁ずつ）
+CARD_PAD = 4
+
 
 @dataclass
 class Node:
@@ -106,15 +136,27 @@ class Node:
         return (truncate(self.label, LABEL_WIDTH),) if self.label else ()
 
     @property
+    def card(self) -> bool:
+        return LOOK == CARD and not self.via
+
+    @property
     def first_width(self) -> int:
         """1行目（記号・題の1行目・札）の幅。線はこの右から出る。"""
         if self.via:
             return 0
+        if LOOK == METRO:
+            return 1
         lines = self.label_lines
         return 1 + (1 + _width(lines[0]) if lines else 0) + (1 + _width(self.badge) if self.badge else 0)
 
     @property
     def width(self) -> int:
+        """中身の幅（枠は含まない）。"""
+        if LOOK == METRO and not self.via:
+            lines = list(self.label_lines)
+            if lines and self.badge:
+                lines[0] = f"{lines[0]} {self.badge}"
+            return max([1] + [_width(line) for line in lines])
         return max([self.first_width] + [2 + _width(line) for line in self.label_lines[1:]])
 
     @property
@@ -128,15 +170,24 @@ class Node:
 
     @property
     def footprint(self) -> int:
-        return max(self.width, _width(self.stop_text))
+        inner = max(self.width, _width(self.stop_text))
+        return inner + CARD_PAD if self.card else inner
 
     @property
     def y(self) -> int:
-        return self.top + self.slot * self.pitch
+        """線がつながる行（枠のときは枠の内側の1行目）。"""
+        return self.top + (1 if LOOK == CARD else 0) + self.slot * self.pitch
 
     @property
     def stop_y(self) -> int:
-        return self.y + max(len(self.label_lines), 1)
+        below = 1 if LOOK == METRO and self.label_lines and not self.via else 0
+        return self.y + below + max(len(self.label_lines), 1)
+
+    @property
+    def bottom(self) -> int:
+        """この点が使ういちばん下の行（枠の下の辺を含む）。"""
+        last = self.stop_y if self.stop_text else self.stop_y - 1
+        return last + 1 if self.card else last
 
 
 @dataclass
@@ -203,7 +254,7 @@ def build(snapshot: Snapshot, orch_id: int, expanded: set[int] | None = None) ->
         for kid in kids:
             act = snapshot.activities[kid]
             nodes[kid] = Node(
-                kid, node_glyph(act), str(act.get("title") or ""),
+                kid, node_glyph(act), display_title(act),
                 node_style(act), stop_label(act), activity_id=kid, badge=progress_badge(act),
             )
         outgoing: dict[int, list[int]] = {k: [] for k in kids}
@@ -483,7 +534,7 @@ def layout(nodes: dict[str | int, Node], edges: list[Edge], width: int | None = 
 
 
 def _place(nodes: dict, vias: dict, gaps: dict[int, list[Net]], orders: dict[int, list[Net]], fit: Fit) -> Plan:
-    pitch = fit.lines + 2
+    pitch = fit.lines + 2 + (1 if LOOK in (CARD, METRO) else 0)
     for node in nodes.values():
         node.lines = wrap_label(node.label, fit.label, fit.lines)
         node.pitch = pitch
@@ -562,7 +613,11 @@ def draw(nodes: dict[str | int, Node], edges: list[Edge], plan: Plan | None = No
             mark(x, y, bits, kind, style)
 
     def out_x(node: Node) -> int:
-        return node.x + plan.columns.get(node.layer, 0) if node.via else node.x + node.first_width + 1
+        if node.via:
+            return node.x + plan.columns.get(node.layer, 0)
+        if node.card:
+            return node.x + node.footprint
+        return node.x + node.first_width + 1
 
     def in_x(node: Node) -> int:
         return node.x - 1
@@ -589,12 +644,14 @@ def draw(nodes: dict[str | int, Node], edges: list[Edge], plan: Plan | None = No
 
     real = list(nodes.values())
     width = max([n.x + n.footprint for n in real] + [x + 1 for x, _ in lines]) + 1
-    height = max([n.stop_y + (1 if n.stop_text else 0) for n in real] + [y + 1 for _, y in lines])
+    height = max([n.bottom + 1 for n in real] + [y + 1 for _, y in lines])
+    heavy = LOOK in (BOLD, METRO)
     grid: list[list[tuple[str, str]]] = [[(" ", "")] * width for _ in range(height)]
     for (x, y), (bits, kind, style) in lines.items():
         if not (0 <= y < height and 0 <= x < width) or not bits:
             continue
-        table = _DOTTED if kind == TO_GOAL and bits in _DOTTED else _ROUND
+        dotted, solid = (_HEAVY_DOTTED, _HEAVY) if heavy else (_DOTTED, _ROUND)
+        table = dotted if kind == TO_GOAL and bits in dotted else solid
         grid[y][x] = (table.get(bits, "┼"), style)
     for x, y, style in arrows:
         if 0 <= x < width:
@@ -623,23 +680,61 @@ def draw(nodes: dict[str | int, Node], edges: list[Edge], plan: Plan | None = No
     for node in real:
         label_style = DONE if node.style == DONE else LABEL
         label_lines = node.label_lines
-        x = put(node.x, node.y, node.glyph, node.style, node.activity_id)
-        if label_lines:
-            x = put(x, node.y, " ", node.style, node.activity_id)
-            x = put(x, node.y, label_lines[0], label_style, node.activity_id)
-        if node.badge:
-            x = put(x, node.y, " ", "", node.activity_id)
-            put(x, node.y, node.badge, BADGE, node.activity_id)
-        for n, line in enumerate(label_lines[1:], start=1):
-            put(node.x + 2, node.y + n, line, label_style, node.activity_id)
+        cx = node.x + (2 if node.card else 0)
+        x = put(cx, node.y, node.glyph, node.style, node.activity_id)
+        if LOOK == METRO:
+            for n, line in enumerate(label_lines, start=1):
+                x = put(cx, node.y + n, line, label_style, node.activity_id)
+                if n == 1 and node.badge:
+                    put(x + 1, node.y + n, node.badge, BADGE, node.activity_id)
+        else:
+            if label_lines:
+                x = put(x, node.y, " ", node.style, node.activity_id)
+                x = put(x, node.y, label_lines[0], label_style, node.activity_id)
+            if node.badge:
+                x = put(x, node.y, " ", "", node.activity_id)
+                put(x, node.y, node.badge, BADGE, node.activity_id)
+            for n, line in enumerate(label_lines[1:], start=1):
+                put(cx + 2, node.y + n, line, label_style, node.activity_id)
         if node.stop_text:
             style = f"pill_{node.style}" if node.style in PILL_STYLES else _stop_style(node.style)
-            put(node.x, node.stop_y, node.stop_text, style, node.activity_id)
+            put(cx, node.stop_y, node.stop_text, style, node.activity_id)
+        if node.card:
+            _frame(grid, node, hits, lines)
     line_cells = {xy for xy, (bits, _k, _s) in lines.items() if bits} | {(x, y) for x, y, _ in arrows}
     return Picture(
         rows=grid, hits=hits, nodes=nodes, edges=edges,
         line_cells=line_cells, text_cells=text_cells, fits=plan.fits,
     )
+
+
+def _frame(
+    grid: list[list[tuple[str, str]]], node: Node, hits: dict[tuple[int, int], int],
+    lines: dict[tuple[int, int], tuple[int, str, str]],
+) -> None:
+    """枠の見た目のとき、点を角の丸い枠で囲む。線が出ていく行は右の辺を ├ にする。"""
+    x0, x1 = node.x, node.x + node.footprint - 1
+    y0, y1 = node.y - 1, node.bottom
+    style = f"card_{node.style}"
+    height, width = len(grid), len(grid[0]) if grid else 0
+
+    def cell(x: int, y: int, ch: str) -> None:
+        if 0 <= y < height and 0 <= x < width:
+            grid[y][x] = (ch, style)
+            if node.activity_id is not None:
+                hits[(x, y)] = node.activity_id
+
+    for x in range(x0 + 1, x1):
+        cell(x, y0, "─")
+        cell(x, y1, "─")
+    for y in range(y0 + 1, y1):
+        cell(x0, y, "│")
+        leaving = lines.get((x1 + 1, y), (0, "", ""))[0] & _E
+        cell(x1, y, "├" if leaving else "│")
+    cell(x0, y0, "╭")
+    cell(x1, y0, "╮")
+    cell(x0, y1, "╰")
+    cell(x1, y1, "╯")
 
 
 def _stop_style(style: str) -> str:
@@ -702,7 +797,7 @@ def board(snapshot: Snapshot, activity_ids: list[int], width: int | None = None)
     for layer, (_title, _style, acts) in enumerate(columns):
         for slot, act in enumerate(acts[:BOARD_COLUMN_CAP]):
             nodes[act["id"]] = Node(
-                act["id"], node_glyph(act), str(act.get("title") or ""), node_style(act), board_stop(act),
+                act["id"], node_glyph(act), display_title(act), node_style(act), board_stop(act),
                 layer=layer, slot=slot, activity_id=act["id"], top=BOARD_TOP,
             )
         overflow[layer] = max(len(acts) - BOARD_COLUMN_CAP, 0)
@@ -721,7 +816,7 @@ def board(snapshot: Snapshot, activity_ids: list[int], width: int | None = None)
     for layer in overflow:
         if overflow[layer]:
             column = [n for n in nodes.values() if n.layer == layer]
-            extra = max(extra, max(n.stop_y for n in column) + 2 - picture.height)
+            extra = max(extra, max(n.bottom for n in column) + 2 - picture.height)
     for _ in range(max(extra, 0)):
         picture.rows.append([(" ", "")] * picture.width)
     for layer, (title, style, acts) in enumerate(columns):
@@ -730,7 +825,7 @@ def board(snapshot: Snapshot, activity_ids: list[int], width: int | None = None)
         _write(picture, x, 0, truncate(title, room - 3), style)
         _write(picture, x + _width(truncate(title, room - 3)) + 1, 0, str(len(acts)), "faint")
         if overflow[layer]:
-            bottom = max(n.stop_y for n in nodes.values() if n.layer == layer) + 1
+            bottom = max(n.bottom for n in nodes.values() if n.layer == layer) + 1
             _write(picture, x, bottom, f"+{overflow[layer]} more", "faint")
     return picture
 

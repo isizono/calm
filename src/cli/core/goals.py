@@ -22,7 +22,16 @@ from src.cli.core.graph import (
     draw,
     layout,
 )
-from src.cli.core.model import BAD, DONE, GOAL, RUN, YOU, Snapshot, node_kind
+from src.cli.core.model import (
+    BAD,
+    DONE,
+    GOAL,
+    RUN,
+    YOU,
+    Snapshot,
+    display_title,
+    node_kind,
+)
 
 
 @dataclass
@@ -177,7 +186,7 @@ def groups(snapshot: Snapshot) -> list[Group]:
             continue
         sinks = [g for g in members if g not in has_out] or members
         sink = min(sinks, key=lambda g: (goals[g].closed, g))
-        title = str(snapshot.activities.get(goals[sink].owner, {}).get("title") or goals[sink].statement)
+        title = display_title(snapshot.activities.get(goals[sink].owner)) or goals[sink].statement
         yours = sum(len([k for k in goals[g].open_kinds if k in ("ask", "human")]) for g in members)
         open_goals = len([g for g in members if not goals[g].closed])
         result.append(Group(title=title, goal_ids=sorted(members), yours=yours, open=open_goals))
@@ -198,7 +207,7 @@ def render(snapshot: Snapshot, goal_ids: list[int], width: int | None = None) ->
         nodes[info.owner] = Node(
             info.owner,
             glyph_of(info),
-            str(owner.get("title") or info.statement),
+            display_title(owner) or info.statement,
             style_of(info),
             stop_of(info),
             activity_id=info.owner,

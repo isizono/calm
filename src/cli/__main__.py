@@ -16,7 +16,7 @@ from pathlib import Path
 
 from src.cli.core.client import DEFAULT_URL, CalmClient, CalmError
 from src.cli.core.graph import board_columns, board_stop
-from src.cli.core.model import Snapshot
+from src.cli.core.model import Snapshot, display_title
 from src.cli.core.server_keeper import REPO_ROOT, ServerKeeper, installed_plugin_root
 from src.cli.core.text import plain, summarize, truncate
 from src.cli.core.work import FOLD_ROW, STALE_DAYS, VIEW_LABELS, ListState
@@ -102,7 +102,7 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
         for title, _style, acts in board_columns(snapshot, [a["id"] for a in recent]):
             print(f"{title}: {len(acts)}")
             for act in acts:
-                print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {board_stop(act)}")
+                print(f"  #{act['id']}  {truncate(display_title(act, mark=True), 40)}  {board_stop(act)}")
         if old:
             print(f"{len(old)} more untouched for {STALE_DAYS}+ days")
         return 0
@@ -111,7 +111,7 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
         print(f"Orchestrations: {len(orchs)}")
         for orch in orchs:
             chain = "".join(c.text for c in snapshot.chain(orch["id"]))
-            print(f"#{orch['id']}  {truncate(str(orch.get('title') or ''), 40)}  {chain}")
+            print(f"#{orch['id']}  {truncate(display_title(orch), 40)}  {chain}")
         return 0
     asks = snapshot.your_asks()
     print(f"Asks: {len(asks)}")
@@ -121,7 +121,7 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
         recent, old = snapshot.open_work()
         print(f"Work: {len(recent)}")
         for act in recent:
-            print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {act.get('last_touch_at') or ''}")
+            print(f"  #{act['id']}  {truncate(display_title(act, mark=True), 40)}  {act.get('last_touch_at') or ''}")
         if old:
             print(f"  {len(old)} more untouched for {STALE_DAYS}+ days")
         return 0
@@ -130,9 +130,9 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
     for q in tasks:
         print(f"  {truncate(q.title, width - 20)}")
     recent, more = snapshot.standalone_recent()
-    print(f"Standalone: {len(recent) + more}")
+    print(f"Other work: {len(recent) + more}")
     for act in recent:
-        print(f"  #{act['id']}  {truncate(str(act.get('title') or ''), 40)}  {act.get('last_touch_at') or ''}")
+        print(f"  #{act['id']}  {truncate(display_title(act, mark=True), 40)}  {act.get('last_touch_at') or ''}")
     return 0
 
 

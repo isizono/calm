@@ -35,7 +35,14 @@ from src.cli.core.answer import (
     Submit,
 )
 from src.cli.core.client import NEEDS_NEWER_SERVER, CalmError, pr_state
-from src.cli.core.model import RUN, Snapshot, elapsed_text, node_glyph, node_kind
+from src.cli.core.model import (
+    RUN,
+    Snapshot,
+    display_title,
+    elapsed_text,
+    node_glyph,
+    node_kind,
+)
 from src.cli.core.text import local_time, text_width, truncate
 from src.cli.core.work import STATUS_LABELS, Effect
 from src.cli.core.workview import harness_label, session_name
@@ -626,9 +633,7 @@ class CalmApp(App):
     def action_older(self) -> None:
         """しばらく触られていない作業を開く・畳む（Listはタブの中で受ける）。"""
         tab = self.active_tab
-        if tab == "dashboard":
-            self.dashboard_tab.toggle_stale()
-        elif tab == "graph":
+        if tab in ("dashboard", "graph"):
             self.open_older_in_list()
         elif tab == "list":
             self.list_tab.toggle_stale()
@@ -690,7 +695,7 @@ class CalmApp(App):
                 x += 5
             session = act.get("session") or {}
             where = " ".join(p for p in (session.get("host"), elapsed_text(session.get("started_at"))) if p)
-            title = truncate(str(act.get("title") or ""), 20)
+            title = truncate(display_title(act), 20)
             chunk = [(node_glyph(act) + " ", RUN), (title, "normal" if node_kind(act) == "live" else "dim")]
             if where:
                 chunk.append((" " + where, "dim"))

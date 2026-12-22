@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from src.cli.core import glyphs
-from src.cli.core.text import _parse_utc, summarize
+from src.cli.core.text import _parse_utc, plain_title, summarize
 from src.cli.core.work import (
     KIND_LABELS,
     RESTING_STATUSES,
@@ -64,6 +64,15 @@ def node_kind(activity: dict) -> str:
 
 def node_style(activity: dict) -> str:
     return KIND_STYLES.get(node_kind(activity), CLAUDE)
+
+
+def display_title(activity: dict | None, *, mark: bool = False) -> str:
+    """表示用の題。頭の「[統合]」は外す。markなら、ほかの作業と混ざって並ぶ場所用に、統合の頭へ ✷ を付ける。"""
+    activity = activity or {}
+    title = plain_title(activity.get("title"))
+    if mark and activity.get("is_orch"):
+        return f"{glyphs.NESTED} {title}"
+    return title
 
 
 def node_glyph(activity: dict) -> str:
@@ -236,7 +245,7 @@ class Snapshot:
                 items.append(
                     QueueItem(
                         kind="human",
-                        title=str(cond.get("statement") or act.get("title") or ""),
+                        title=str(cond.get("statement") or display_title(act, mark=True)),
                         unblocks=int(act.get("unblocks") or 0),
                         age=str(cond.get("created_at") or act.get("last_touch_at") or ""),
                         activity=act,

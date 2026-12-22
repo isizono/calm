@@ -247,3 +247,52 @@ def test_overview_and_goal_tooltip_list_conditions_with_marks_and_no_count():
     # 条件の無い作業には条件の欄を出さない
     plain_body = [plain(x) for x in activity_body(snap, snap.activities[50], 60)]
     assert "Conditions" not in plain_body
+
+
+def _chain():
+    w = World()
+    w.act(1, "まとめ役", "children", orch=True)
+    w.act(2, "一", "done", parent=1)
+    w.act(3, "二", "live", parent=1, after=(2,))
+    return _snap(w)
+
+
+def test_card_look_frames_each_node_and_lines_join_the_frames(monkeypatch):
+    monkeypatch.setattr(graph, "LOOK", graph.CARD)
+    picture = graph.render(_chain(), 1)
+    rows = picture.text().splitlines()
+    assert rows[0].startswith("╭")
+    assert rows[1].startswith("│ ✶ ├")  # 線が出る行は枠の右の辺が ├
+    assert "▸│ ✓ 一" in rows[1] and "▸│ ● 二" in rows[1]
+    assert rows[2].startswith("╰")
+    # 枠の上もクリックでその作業に当たる
+    x, y = picture.where(3)
+    assert picture.hits[(x, y - 1)] == 3
+
+
+def test_card_look_keeps_board_overflow_below_the_frames(monkeypatch):
+    monkeypatch.setattr(graph, "LOOK", graph.CARD)
+    w = World()
+    for i in range(1, 16):
+        w.act(i, f"作業{i}", "idle")
+    picture = graph.board(_snap(w), list(range(1, 16)))
+    text = picture.text()
+    assert "+3 more" in text
+    more_row = next(n for n, row in enumerate(text.splitlines()) if "+3 more" in row)
+    last_frame = max(n.bottom for n in picture.nodes.values())
+    assert more_row > last_frame
+
+
+def test_bold_look_uses_heavy_lines(monkeypatch):
+    monkeypatch.setattr(graph, "LOOK", graph.BOLD)
+    first = graph.render(_chain(), 1).text().splitlines()[0]
+    assert first.startswith("✶ ━━━━▸✓ 一 ━━━━▸● 二")
+    assert "┅▸◎" in first
+
+
+def test_metro_look_puts_titles_under_the_stations(monkeypatch):
+    monkeypatch.setattr(graph, "LOOK", graph.METRO)
+    rows = graph.render(_chain(), 1).text().splitlines()
+    assert rows[0].startswith("✶ ━") and "▸✓ ━" in rows[0] and "▸●" in rows[0]
+    assert "一" in rows[1] and "二" in rows[1]
+    assert "一" not in rows[0]

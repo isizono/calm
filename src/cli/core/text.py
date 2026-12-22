@@ -39,6 +39,17 @@ _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _INLINE_RE = re.compile(r"(\*\*(.+?)\*\*|`([^`]+)`)")
 
 
+ORCH_TITLE_PREFIX = "[統合]"
+_ORCH_PREFIX_RE = re.compile(r"^\s*\[統合\]\s*")
+
+
+def plain_title(title: object) -> str:
+    """題の頭の「[統合]」を表示のときだけ外す（記録の題はそのまま）。統合の印は記号（✷）が受け持つ。"""
+    text = str(title or "")
+    stripped = _ORCH_PREFIX_RE.sub("", text)
+    return stripped or text
+
+
 def char_width(ch: str) -> int:
     """1文字の表示幅。全角・広い文字は2、結合文字・制御文字は0、それ以外は1。"""
     if unicodedata.combining(ch):

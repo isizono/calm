@@ -422,6 +422,9 @@ async def test_a_choice_button_fills_the_draft_without_sending(tmp_path):
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
         button = next(b for b in app.ask_tab.pane.query(Button) if b.name == "choice-0")
+        # 押せると分かる見た目（塗った背景）で並ぶ
+        assert button.has_class("choice")
+        assert button.styles.background.a > 0
         await pilot.click(button)
         await pilot.pause()
         assert app.ask_tab.pane.box.text == "A 全経路を通す"
@@ -680,30 +683,27 @@ async def test_without_integration_the_dashboard_shows_work_and_hides_orch_only_
         assert work.size.height > 15
         header = str(app.query_one("#header").render())
         assert "Your tasks" not in header and "Stuck 4" in header
-        # 概要に統合の道筋（Standalone等）を出さない
+        # 概要に統合の道筋（Other work等）を出さない
         await click_row(pilot, work, 208)
-        assert "Standalone" not in str(dash.query_one("#ov-body").render())
+        assert "Other work" not in str(dash.query_one("#ov-body").render())
         assert "orchestration" not in str(dash.query_one("#ov-body").render())
 
 
 @pytest.mark.asyncio
-async def test_old_work_folds_into_one_row_that_o_or_enter_opens(tmp_path):
+async def test_dashboard_leaves_out_old_work_and_o_opens_it_in_the_list(tmp_path):
     _, app = regular_app(tmp_path, old=300)
     async with app.run_test(size=SIZE) as pilot:
         await settle(app, pilot)
-        dash = app.dashboard_tab
-        work = dash.rows("dash-standalone")
+        work = app.dashboard_tab.rows("dash-standalone")
         texts = row_texts(work)
-        assert len(texts) == 16 and texts[-1].strip().startswith("▸ 300 untouched for 14+ days")
-        await click_row(pilot, work, "fold")
-        assert "300 open work untouched" in str(dash.query_one("#ov-body").render())
-        await pilot.press("enter")
-        await pilot.pause()
-        texts = row_texts(work)
-        assert len(texts) == 316 and texts[15].strip().startswith("▾ 300")
+        assert len(texts) == 15
+        assert not any("untouched" in t for t in texts)
+        assert work.border_title == "Work · 15 touched in 14d"
         await pilot.press("O")
-        await pilot.pause()
-        assert len(row_texts(work)) == 16 and work.selected_key == "fold"
+        await settle(app, pilot)
+        assert app.active_tab == "list"
+        state = app.list_tab.state
+        assert state.show_stale and state.on_fold_row
 
 
 @pytest.mark.asyncio

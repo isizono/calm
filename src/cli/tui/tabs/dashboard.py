@@ -1,11 +1,11 @@
 """Dashboard: ひと目で見る画面。
 
-左: Asks（あなたの答え待ち）・Your tasks（あなたの作業待ちの条件）・Standalone（どの統合にも
+左: Asks（あなたの答え待ち）・Your tasks（あなたの作業待ちの条件）・Other work（どの統合にも
 入っていない、最近触った作業と、その後ろのセッション）。右: 選んだものの概要。下: 統合ごとの鎖。
 
 統合を使っていないとき（統合も条件の付いたgoalも無い）は、Your tasks と統合の鎖を出さず、
-Standalone の代わりに Work（閉じていない作業を、作業中を先に最後に触ったのが新しい順）を広く出す。
-しばらく（14日）触られていない作業は最後の1行に畳み、O かその行のEnter・ダブルクリックで開く。
+Other work の代わりに Work（閉じていない作業を、作業中を先に最後に触ったのが新しい順）を広く出す。
+しばらく（14日）触られていない作業はここには出さない（Listタブで畳んで残し、O でそこを開く）。
 
 選ぶと右に概要、Enterかダブルクリックでその場所へ（askはAsksタブで答える欄を開く、
 人の作業と単発の作業はListタブの詳しい欄）。
@@ -24,11 +24,12 @@ from src.cli.core.model import (
     YOU,
     QueueItem,
     Snapshot,
+    display_title,
     node_glyph,
     node_style,
 )
-from src.cli.core.text import age_text, text_width, truncate
-from src.cli.core.work import STALE_DAYS, fold_text
+from src.cli.core.text import age_text, plain_title, text_width, truncate
+from src.cli.core.work import STALE_DAYS
 from src.cli.core.workview import harness_label
 from src.cli.tui import palette
 from src.cli.tui.widgets.overview import Overview
@@ -40,7 +41,6 @@ if TYPE_CHECKING:
 ORCH_TITLE_WIDTH = 24
 LISTS = ("dash-asks", "dash-tasks", "dash-standalone")
 # 畳んだ行の鍵（作業のidは数）
-FOLD = "fold"
 # 統合を使っていないときの Asks の欄の高さ（枠を含む）の上限
 PLAIN_ASKS_MAX = 12
 
@@ -48,13 +48,13 @@ PLAIN_ASKS_MAX = 12
 def _where(q: QueueItem) -> str:
     for node in q.path:
         if node.get("is_orch"):
-            return str(node.get("title") or "")
+            return plain_title(node.get("title"))
     return ""
 
 
 def queue_row(q: QueueItem, width: int) -> Row:
     age = age_text(q.age).replace(" ago", "")
-    where = truncate(_where(q) if q.kind == "ask" else str((q.activity or {}).get("title") or ""), 18)
+    where = truncate(_where(q) if q.kind == "ask" else display_title(q.activity, mark=True), 18)
     room = max(width - 3 - text_width(age) - (20 if where else 0) - 2, 8)
     title = truncate(q.title, room)
     segments = [(glyphs.KIND_GLYPHS["ask"] + " ", YOU), (title + " " * max(room - text_width(title), 0), "normal")]
@@ -75,7 +75,7 @@ def standalone_row(act: dict, width: int, *, faded: bool = False) -> Row:
     age = age_text(act.get("last_touch_at")).replace(" ago", "")
     tail_width = sum(text_width(t) for t, _ in badges) + text_width(age) + 2
     room = max(width - 3 - tail_width, 8)
-    title = truncate(str(act.get("title") or ""), room)
+    title = truncate(display_title(act), room)
     segments = [(node_glyph(act) + " ", node_style(act)), (title + " " * max(room - text_width(title), 0), "faint" if faded else "normal")]
     segments.extend(badges)
     segments.append(("  " + age, "faint" if faded else "dim"))
@@ -83,7 +83,7 @@ def standalone_row(act: dict, width: int, *, faded: bool = False) -> Row:
 
 
 def orch_row(snapshot: Snapshot, orch: dict) -> Row:
-    title = truncate(str(orch.get("title") or ""), ORCH_TITLE_WIDTH)
+    title = truncate(display_title(orch), ORCH_TITLE_WIDTH)
     pad = " " * max(ORCH_TITLE_WIDTH - text_width(title), 0)
     segments: list[tuple[str, str]] = [(glyphs.ORCH + " ", "orch"), (title + pad + "  ", "normal")]
     x = sum(text_width(palette.glyph(s)) for s, _ in segments)
@@ -136,23 +136,20 @@ class DashboardTab(Vertical):
         self.current: tuple[str, object] | None = None
         # 統合を使っていない形で出しているか（update_fromで決まる）
         self.plain = False
-        # しばらく触られていない作業を畳んだ行の下に開いているか
-        self.show_stale = False
-        self._folded = 0
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="dash-main"):
             with Vertical(id="dash-left"):
                 yield RowList(id="dash-asks", classes="panel -you", empty="Nothing waits for your answer")
                 yield RowList(id="dash-tasks", classes="panel -you", empty="No task waits for you")
-                yield RowList(id="dash-standalone", classes="panel", empty=f"No standalone work touched in the last {STANDALONE_HOURS}h")
+                yield RowList(id="dash-standalone", classes="panel", empty=f"No other work touched in the last {STANDALONE_HOURS}h")
             yield Overview(id="dash-overview", classes="panel", empty="Select an ask, a task or a work on the left")
         yield RowList(id="dash-orchs", classes="panel", empty="No open orchestration")
 
     def on_mount(self) -> None:
         self.query_one("#dash-asks").border_title = "Asks"
         self.query_one("#dash-tasks").border_title = "Your tasks"
-        self.query_one("#dash-standalone").border_title = "Standalone"
+        self.query_one("#dash-standalone").border_title = "Other work"
         self.query_one("#dash-overview").border_title = "Overview"
         self.query_one("#dash-orchs").border_title = "Orchestrations"
 
@@ -210,8 +207,8 @@ class DashboardTab(Vertical):
     def _fill_standalone(self, snapshot: Snapshot, width: int) -> object | None:
         recent, more = snapshot.standalone_recent()
         standalone = self.rows("dash-standalone")
-        standalone.border_title = f"Standalone · {len(recent) + more} in {STANDALONE_HOURS}h"
-        standalone.empty = f"No standalone work touched in the last {STANDALONE_HOURS}h"
+        standalone.border_title = f"Other work · {len(recent) + more} in {STANDALONE_HOURS}h"
+        standalone.empty = f"No other work touched in the last {STANDALONE_HOURS}h"
         rows = [standalone_row(a, width) for a in recent]
         if more:
             rows.append(Row([(f"  +{more} more in the List tab", "faint")]))
@@ -219,44 +216,15 @@ class DashboardTab(Vertical):
         return recent[0]["id"] if recent else None
 
     def _fill_work(self, snapshot: Snapshot, width: int) -> object | None:
-        """統合を使っていないときの作業の欄: 最近の作業と、その下に畳んだ古い作業。"""
-        recent, old = snapshot.open_work()
-        self._folded = len(old)
-        if not old:
-            self.show_stale = False
+        """統合を使っていないときの作業の欄: 最近触った作業だけ。しばらく触られていない作業は出さない。"""
+        recent, _old = snapshot.open_work()
         work = self.rows("dash-standalone")
         work.border_title = f"Work · {len(recent)} touched in {STALE_DAYS}d"
-        work.empty = "No open work"
-        count = len(recent) + (1 + (len(old) if self.show_stale else 0) if old else 0)
-        if work.size.height and count > work.size.height:
+        work.empty = f"No work touched in the last {STALE_DAYS} days"
+        if work.size.height and len(recent) > work.size.height:
             width -= work.scrollbar_size_vertical or 1  # 縦のスクロールバーの分だけ詰める
-        rows = [standalone_row(a, width) for a in recent]
-        if old:
-            rows.append(Row([(" " + fold_text(len(old), self.show_stale), "dim")], key=FOLD))
-            if self.show_stale:
-                rows.extend(standalone_row(a, width, faded=True) for a in old)
-        work.set_rows(rows)
-        if recent:
-            return recent[0]["id"]
-        return FOLD if old else None
-
-    def toggle_stale(self) -> None:
-        """畳んだ古い作業を開く・畳む（O、畳んだ行のEnter・ダブルクリック）。"""
-        if not self.plain or not self._folded:
-            self.calm.notify_message(
-                f"Nothing here is untouched for {STALE_DAYS}+ days" if self.plain else "Older work is folded in the List tab (O there)"
-            )
-            return
-        self.show_stale = not self.show_stale
-        work = self.rows("dash-standalone")
-        if not self.show_stale and self.current is not None and self.current[0] == "dash-standalone":
-            act = self.calm.snapshot.activities.get(self.current[1]) if isinstance(self.current[1], int) else None
-            if act is not None and self.calm.snapshot.stale(act):
-                self.current = ("dash-standalone", FOLD)
-        self.update_from(self.calm.snapshot)
-        work.focus()
-        if self.show_stale:
-            self.show_key("dash-standalone", FOLD)
+        work.set_rows([standalone_row(a, width) for a in recent])
+        return recent[0]["id"] if recent else None
 
     def on_resize(self, event: events.Resize) -> None:
         if self.calm.loaded and event.size.width:
@@ -275,8 +243,6 @@ class DashboardTab(Vertical):
                 self.overview.show_ask(snapshot, q.ask)
             else:
                 self.overview.show_task(snapshot, q)
-        elif key == FOLD:
-            self.overview.show_lines("fold", FOLD, None, self._fold_lines())
         else:
             act = snapshot.activities.get(key) if isinstance(key, int) else None
             if act is None:
@@ -290,17 +256,6 @@ class DashboardTab(Vertical):
                 self.rows(name).select_key(key, notify=False)
         return True
 
-    def _fold_lines(self) -> list[list[tuple[str, str]]]:
-        n = self._folded
-        return [
-            [(f"{n} open work untouched for {STALE_DAYS}+ days", "heading")],
-            [("", "")],
-            [("Nobody has touched them for a while. They stay open, folded here so the recent work comes first.", "normal")],
-            [("", "")],
-            [("Enter or O", "key"), (" hide them" if self.show_stale else " list them here", "dim")],
-            [("4 List", "key"), (" folds them the same way", "dim")],
-        ]
-
     def jump(self, list_name: str, key: object) -> None:
         """Enter・ダブルクリック: askはAsksタブで答える欄を、それ以外はListタブの詳しい欄を開く。"""
         if list_name in ("dash-asks", "dash-tasks"):
@@ -311,8 +266,6 @@ class DashboardTab(Vertical):
                 self.calm.open_ask(int(q.ask["id_raw"]))
             elif q.activity is not None:
                 self.calm.open_in_list(q.activity["id"])
-        elif key == FOLD:
-            self.toggle_stale()
         elif isinstance(key, int):
             self.calm.open_in_list(key)
 

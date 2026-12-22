@@ -24,6 +24,7 @@ from src.cli.core.text import (  # noqa: F401  # 描画側がこのモジュー�
     local_time,
     parse_inline,
     plain,
+    plain_title,
     render_markdown,
     text_width,
     truncate,
@@ -68,6 +69,14 @@ _CHECK_MARKS = {MET: CHECK_MET, NOT_MET: CHECK_OPEN, WAIVED: CHECK_WAIVED}
 _SPARK = "▁▂▃▄▅▆▇█"
 SPARK_DAYS = 7
 
+
+
+def work_title(item: dict) -> str:
+    """一覧の題。頭の「[統合]」は外し、ほかの作業と混ざって並ぶので統合には ✷ を付ける。"""
+    raw = str(item.get("title") or "")
+    title = plain_title(raw)
+    orch = "orch" in (item.get("tags") or []) or raw.lstrip().startswith("[統合]") or bool(item.get("is_orch"))
+    return f"✷ {title}" if orch else title
 
 def age_text(hours: int | None) -> str:
     """最後に触れてからの時間を短く。"""
@@ -128,7 +137,7 @@ def row_line(item: dict, width: int, *, labels: dict[str, str], selected: bool =
     if show_spark:
         fixed += 1 + text_width(tail_spark)
     room = width - fixed
-    title = item.get("title") or ""
+    title = work_title(item)
     title_style = BOLD if selected else (DONE if stop.get("kind") == "done" else NORMAL)
     shown = truncate(title, max(room, 1))
     line: Line = [(glyph + " ", style), (ident, DIM), (shown, title_style)]
@@ -155,7 +164,7 @@ def _ref(items: dict[int, dict], activity_id: int) -> Line:
     return [
         (KIND_GLYPHS.get(stop.get("kind", ""), "?") + " ", stop_style(item)),
         (f"#{activity_id} ", DIM),
-        (item.get("title") or "", NORMAL),
+        (work_title(item), NORMAL),
         (f"  {_KIND_LABELS.get(stop.get('kind', ''), stop.get('label') or '')}", stop_style(item)),
     ]
 
@@ -285,7 +294,7 @@ def detail_lines(
     out: list[Line] = []
     stop = item.get("stop") or {}
     style = stop_style(item)
-    out.extend(wrap_segments([(item.get("title") or "", HEADING)], width, (f"#{item['id']} ", DIM)))
+    out.extend(wrap_segments([(work_title(item), HEADING)], width, (f"#{item['id']} ", DIM)))
     meta = (
         f"{STATUS_LABELS.get(item.get('status') or '', item.get('status'))} · "
         f"last touched {local_time(item.get('last_touch_at'))} ({age_text(item.get('hours_since_touch'))} ago) · "
