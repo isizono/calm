@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service, wait_evidence_service
+from src.services import board_service, subject_service, wait_evidence_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -139,6 +139,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               開いたまま残さないため。askが無い・openでも振り分け待ちでもない・メタaskのときは
               itemエラー。askを渡せばそのaskにdecided_by・chosenを書く（resolvesと同じ）。
               created要素に answered_asks [ask_id] が付く
+            - closes_questions (list[int], optional): この決定で答えを受け入れて閉じる、掲示板の
+              問い（add_logsのquestion_to）のログid。問いでない・閉じているときはitemエラー
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -209,6 +211,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
                 supersedes = _parse_supersedes(item.get("supersedes"))
+                closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
 
@@ -336,6 +339,10 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     if judgment else []
                 )
 
+                closed_questions = board_service.close_questions_with_conn(
+                    conn, closes_questions, "decision", decision_id, caller_session_id
+                )
+
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")
                 propagation_result = None
@@ -402,6 +409,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     created_item["propagation"] = propagation_result
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if closed_questions:
+                    created_item["closed_questions"] = closed_questions
                 if judged_asks:
                     created_item["judged_asks"] = judged_asks
                 if answered_asks:

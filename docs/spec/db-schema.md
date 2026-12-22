@@ -759,6 +759,20 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
 
+### 3.41 board_questions / board_replies
+
+掲示板（素タグ`board`のトピック）の投稿に付ける印。投稿の実体は`discussion_logs`のログで、`board_questions`は問いとして投稿したログ1件につき1行、`board_replies`は返事として投稿したログと返事先の問いを持つ。印の無いログはふつうの投稿。
+
+補足:
+- `asked_to`は問いを出したときに呼んだ相手の名前で、誰も呼んでいなければ`なし`。誰も呼べなかった問いの数は`asked_to = 'なし'`で数える
+- `session_id`は問いを出したセッション、`activity_id`はそのとき最後にcheck_inしていた作業（どちらも分からなければNULL）
+- 閉じた記録は`closed_by_type`（`log` / `decision`）と`closed_by_id`。その記録が取り下げられている間、問いは開いているものとして扱う（もう一度閉じられる）。取り下げられた問いは、返事先にも閉じる対象にもできない
+- 誰が閉じてよいかはDBでもツールでも縛らない（問いを出した側か作業を引き継いだ側が閉じるという決まりは`skills/board`）。閉じたセッションは`closed_session_id`に残る
+
+関連 migration: 0111_add_board_questions
+
+カラム一覧・インデックス: `db-schema-tables.md` の `board_questions`・`board_replies` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。

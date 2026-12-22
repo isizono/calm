@@ -25,7 +25,7 @@ last-synced-migration: 0077
 
 | 名前 | 型 | 必須 | デフォルト | 説明 |
 | --- | --- | --- | --- | --- |
-| items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?, supersedes?, ask?}` |
+| items | list[object] | yes | - | 最大10件。各要素は `{topic_id, decision, reason, title?, tags?, propagate_to?, resolves?, supersedes?, ask?, closes_questions?}` |
 
 **items詳細**:
 - `decision`: 決定内容。題か本文が`[議論中]`で始まる要素（頭の空白は見ない）は`ITEM_ERROR`になり作られない。未決の論点はdecisionにせず、作業のgoalに人の条件（`actor='human'`）として置き、合意してからdecisionにする（`resolves`でその条件を閉じられる）。この印を持つ既存のdecisionは`pull_precedents`の判例から外れる（2.32）。
@@ -48,6 +48,14 @@ last-synced-migration: 0077
 - `related_decisions`（応答トップレベル、呼び出し全体で同topic内の類似decision上位3件、各`{type, id, title, snippet}`。similarity降順、閾値未満・embeddingサーバー未起動・セッション内で提示済みのdecisionは含まれない）は既存decisionとの矛盾・重複に気づくための導線。置き換え済みのdecisionは外さずに`superseded_by: {id, title}`を足す（置き換えを辿った先の現行のdecision。取り下げた後継は数えない）。`add_logs` / `add_material`の`related_records`に混ざるdecisionも同じ。
 - タグに`layer:direction`を含む要素には`existing_direction_decisions`（同domainの有効な方向性decision全件、自身除外・非ランク。旧運用の`[議論中]`のものは合意ではないので含めない）と`direction_note`（supersede/併存の判断を促す文言）も付く。
 - `reason`に定型節があれば`precedent`（`{rejected_alternatives: 件数, scope: bool, verification_anchors: [文字列, ...], adjacent_check: [文字列, ...], warnings?: [文字列, ...]}`）をecho。書式ゆれ・空節・アンカー日付欠落等、または`intent:design`タグ付き要素で「隣接確認:」節が無い場合は`precedent_warnings`（文字列のリスト）も付く。いずれもsoft validationであり、decision作成自体は拒否しない。
+
+**closes_questions**: この決定で答えを受け入れて閉じる、掲示板の問い（`question_to`を付けて投稿したログ。下の「掲示板の問いと返事」）のログidの配列。閉じた要素には`closed_questions`が付く。問いでない・取り下げ済み・すでに閉じているidを含むとそのitemは`ITEM_ERROR`になり、decisionも作られない。
+
+**掲示板の問いと返事**（`add_logs`の各item）:
+- `question_to`（str）: 素タグ`board`のトピックに問いとして投稿する。値は呼んだ相手の名前で、誰も呼んでいなければ`"なし"`。`board`以外のトピックでは`ITEM_ERROR`。
+- `reply_to`（int）: 返事先の問いのログid。返事をしても問いは閉じない。
+- `closes_questions`（list[int]）: このログで答えを受け入れて閉じる問いのログid。作られた要素に`closed_questions`が付く。
+- いずれもエラーの場合はそのitemのログを作らない。閉じた記録を取り下げると、問いは開いた状態に戻る。
 
 **supersedes / pins_transferred**: `supersedes`を指定して作られた要素には、指定したid（重複を除いたもの）が`supersedes`として返り、pinが移ったときだけ移った件数が`pins_transferred`として付く。
 
