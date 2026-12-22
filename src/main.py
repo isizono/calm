@@ -588,7 +588,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         failed = {e.get("index") for e in result.get("errors", [])}
         human_ids = [
             c["decision_id"]
-            for item, c in zip([it for i, it in enumerate(items) if i not in failed], result.get("created", []))
+            for item, c in zip([it for i, it in enumerate(items) if i not in failed], result.get("created", []), strict=False)
             if isinstance(item.get("ask"), dict) and item["ask"].get("decided_by") == "human" and "decision_id" in c
         ]
         if human_ids:
