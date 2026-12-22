@@ -1753,8 +1753,7 @@ def demote_tag_notes(
     over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
     件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
 
-    失敗時: {"error": {"code": str, "message": str}}(NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION /
-    VALIDATION_ERROR / CONSTRAINT_VIOLATION / DATABASE_ERROR)
+    失敗時: {"error": {"code": str, "message": str}}
     """
     # NOTE: 上記docstringは main.py の demote_tag_notes ツールdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。
