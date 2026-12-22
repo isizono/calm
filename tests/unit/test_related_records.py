@@ -14,6 +14,7 @@
    正しく書かれる
 """
 import math
+import sqlite3
 
 import numpy as np
 import pytest
@@ -483,3 +484,19 @@ class TestBuildRelatedRecordsManifestSupersededMark:
 
         assert new not in entries
         assert "superseded_by" not in entries[old]
+
+    def test_lookup_failure_keeps_the_write_successful(self, topic, controlled_embeddings, monkeypatch):
+        """印を引くクエリが失敗しても、add_logsはエラーを返さず、印の無い添え物を返す"""
+        controlled_embeddings["OLD-RETRY"] = _mix(0.9)
+        controlled_embeddings["NEW-LOG"] = ANCHOR_VEC
+        old = self._decision(topic, "OLD-RETRY", "再試行は5回まで")
+
+        def fail(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(search_service, "get_superseded_by_batch", fail)
+        result = add_logs([{"topic_id": topic["topic_id"], "title": "t", "content": "NEW-LOG"}])
+
+        assert "error" not in result
+        assert [e["id"] for e in result["related_records"]] == [old]
+        assert "superseded_by" not in result["related_records"][0]

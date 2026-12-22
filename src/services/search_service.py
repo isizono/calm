@@ -2748,9 +2748,14 @@ def build_related_records_manifest(
     )[:config.RELATED_RECORDS_TOP_N]
 
     snippets = _fetch_related_records_snippets([key for key, _ in top])
-    superseded_by = _fetch_superseding_decisions(
-        [id_ for (type_, id_), _ in top if type_ == "decision"]
-    )
+    # 呼び出し元は書き込みのcommit後にここへ来る。印が引けないだけで書き込みを失敗扱いにしない
+    try:
+        superseded_by = _fetch_superseding_decisions(
+            [id_ for (type_, id_), _ in top if type_ == "decision"]
+        )
+    except sqlite3.Error:
+        logger.warning("superseded mark lookup failed", exc_info=True)
+        superseded_by = {}
 
     manifest: list[dict] = []
     by_source: dict[int, list[dict]] = {}
