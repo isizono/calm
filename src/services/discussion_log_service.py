@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service
+from src.services import board_service, subject_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -58,6 +58,11 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
               state='satisfied'・bound=(log, 新id)・checked_at=now にする。束縛先がaskなら
               そのaskを振り分け済み（dismissed）まで進める。条件が無い・openでない・activity/decision/log/materialに
               束縛済みのときはitemエラー（ログも作られない）
+            - question_to (str, optional): boardタグのtopicに問いとして投稿する。呼んだ相手の名前、
+              誰も呼んでいなければ"なし"
+            - reply_to (int, optional): 返事先の問いのログid
+            - closes_questions (list[int], optional): このログで答えを受け入れて閉じる問いのログid。
+              問いでない・閉じているときはitemエラー
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -100,6 +105,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 title = item.get("title")
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
+                asked_to, reply_to = board_service.parse_post_marks(item)
+                closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
 
                 # title自動生成
                 title_is_auto = not title or not title.strip()
@@ -174,6 +181,12 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 resolved = resolve_conditions_with_conn(
                     conn, resolves, "log", log_id, item_notify, session_id=caller_session_id
                 )
+                board_service.mark_post_with_conn(
+                    conn, log_id, topic_id, asked_to, reply_to, caller_session_id
+                )
+                closed_questions = board_service.close_questions_with_conn(
+                    conn, closes_questions, "log", log_id, caller_session_id
+                )
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
                 notify_asks.extend(item_notify)
@@ -187,6 +200,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 }
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if closed_questions:
+                    created_item["closed_questions"] = closed_questions
                 created.append(created_item)
 
             except Exception as e:
@@ -353,6 +368,7 @@ def get_logs(
 
             # バッチでタグ取得
             tags_map = get_effective_tags_batch(conn, "log", topic_id)
+            marks = board_service.marks_for_logs_with_conn(conn, [row["id"] for row in rows])
 
             logs = []
             for row in rows:
@@ -369,6 +385,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 
@@ -431,6 +448,7 @@ def get_logs(
             # 全topic_idを横断してバッチでタグ取得
             log_ids = [row_to_dict(row)["id"] for row in rows]
             tags_map = get_effective_tags_batch_by_ids(conn, "log", log_ids) if log_ids else {}
+            marks = board_service.marks_for_logs_with_conn(conn, log_ids)
 
             logs = []
             for row in rows:
@@ -446,6 +464,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 

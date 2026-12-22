@@ -6,6 +6,8 @@ askにすると、人の受け箱が業務報告で埋まるため）。
 - 依頼欄: `## 依頼` 等の見出し、または `依頼:` で始まる行から、次の見出しの手前まで
 - 依頼欄が無いときは、最後の段落が問いかけ・お願いの形のもの（最後の見出しが
   まとめ・結果・報告のときは拾わない）
+応答の末尾が `宛先: Claude…` の行で始まるひとかたまりのClaude宛ての頼みは、人の受け箱に積まない。
+宛先の無いもの・人への頼みが混ざりうるものは人宛てとして扱う。
 
 CALM_ABSENT_ASK_MINUTES（既定10分）の間このセッションに人の発話が来なければ、拾った
 文をcheck_in中の作業（完了していないもの）を止めるaskとして積み、回答が来たら
@@ -106,6 +108,15 @@ _ASKY_END_RE = re.compile(
     r"|ますか|ですか|でしょうか|かな|どっち|どうする))[。！!）)」]*\s*$"
 )
 _REPORT_HEADING_RE = re.compile(r"^\s*#{1,6}\s.*(?:ふりかえり|振り返り|まとめ|結果|報告)")
+# 頼む相手を示す行: `宛先: 別の窓のClaude` / `**宛先**：…` / `- 宛先: …`
+_ADDRESSEE_RE = re.compile(r"^\s*(?:[-・]\s*)?宛先\s*[:：](.*)$")
+# 宛先を複数並べたときの区切り。すべてがClaudeを指すときだけClaude宛てとみなす
+_ADDRESSEE_SPLIT_RE = re.compile(r"[、,・/&＆+＋]|と")
+# Claude（Codex・別の窓を含む）を指す名前の末尾。`Claude担当の田中` のような人は当たらない
+_CLAUDE_NAME_RE = re.compile(r"(?:claude(?:\s*code)?|クロード|codex|窓|セッション)$", re.I)
+# 宛先や本文に人が出てくる目印
+_HUMAN_WORD_RE = re.compile(r"ユーザー|あなた|さん|様|本人")
+_HUMAN_REQUEST_LINE_RE = re.compile(r"(?:決め|判断し)て(?:ほしい|もらいたい|ください)")
 # 依頼欄の選択肢の行: `- A: …` / `**B**：…` / `C) …`
 _CHOICE_RE = re.compile(
     r"^\s*(?:[-・*]\s*)?(?:\*\*)?(?:案\s*)?([A-Z])(?:\*\*)?\s*[:：)）]\s*(?:\*\*\s*)?(\S.*)$"
@@ -156,6 +167,45 @@ def _section_body(lines: list[str], *, inline: bool = False, level: int = 0) -> 
     return body
 
 
+def _plain(line: str) -> str:
+    """太字とコードの記号を外す（`**宛先:** Claude` などをそのまま読むため）。"""
+    return line.replace("**", "").replace("`", "")
+
+
+def _names_only_claude(addressee: str) -> bool:
+    if _HUMAN_WORD_RE.search(addressee):
+        return False
+    bare = re.sub(r"（[^（）]*）|\([^()]*\)", "", addressee)
+    names = [n.strip(" 　。「」へ宛") for n in _ADDRESSEE_SPLIT_RE.split(bare)]
+    return all(_CLAUDE_NAME_RE.search(n) for n in names)
+
+
+def _is_for_claude_only(tail: str) -> bool:
+    """応答の末尾が、Claudeだけに宛てたひとかたまりの頼みか。迷うものはFalse（人宛てに積む）。
+
+    tailは依頼の目印より後ろから応答の終わりまで。先頭の行が `宛先:` でClaudeを指し、
+    空行・小見出し・別の項目・人が出てくる行が無いときだけTrue。
+    """
+    lines = [_plain(line) for line in tail.strip().splitlines()]
+    if not lines or not _ADDRESSEE_RE.match(lines[0]):
+        return False
+    for line in lines:
+        if not line.strip() or _MD_HEADING_RE.match(line):
+            return False
+        m = _ADDRESSEE_RE.match(line)
+        if m:
+            if not _names_only_claude(m.group(1).strip()):
+                return False
+        elif (
+            _HEADING_RE.match(line)
+            or _INLINE_RE.match(line)
+            or _HUMAN_WORD_RE.search(line)
+            or _HUMAN_REQUEST_LINE_RE.search(line)
+        ):
+            return False
+    return True
+
+
 def _strip_noise(text: str) -> str:
     """引用・コード・URLを除く（その中の「？」を問いかけと数えないため）。"""
     text = re.sub(r"```.*?```", "", text, flags=re.S)
@@ -190,30 +240,65 @@ def threshold_minutes() -> int:
         return DEFAULT_MINUTES
 
 
+def _inline_request_body(lines: list[str], idx: int, first: str) -> str | None:
+    """1行形式（`依頼: …`）の行が属する依頼の本文。firstはその行の見出し語より後ろ。"""
+    # `## 依頼` の欄の中に `決めてほしいこと: …` のような行があるときは、その行からでなく
+    # 欄の頭から拾う（欄に書いた「何の作業か」等を落とさないため）。遡るのは直近の `#` 見出しまでで、
+    # それが依頼欄の見出しのときだけ。`確認事項:` のような飾りの無い行や別の見出しまでは届かせない
+    for above in range(idx - 1, -1, -1):
+        if _MD_HEADING_RE.match(lines[above]):
+            if _HEADING_RE.match(lines[above]):
+                return _section_body(lines[above + 1:], level=_heading_level(lines[above]))
+            break
+    return _section_body([first, *lines[idx + 1:]], inline=True)
+
+
+def _claude_tail_of_inline(lines: list[str], idx: int, first: str) -> str | None:
+    """`宛先:` の行の直後に `依頼: …` を書いた形の、宛先の行から応答の終わりまで。
+
+    宛先の行がひとかたまりの先頭でないとき（送った内容の控えの中など）と、
+    人に決めてもらう見出し語の行はNone。
+    """
+    if idx == 0 or not _ADDRESSEE_RE.match(_plain(lines[idx - 1])):
+        return None
+    if idx >= 2 and lines[idx - 2].strip() and not _MD_HEADING_RE.match(lines[idx - 2]):
+        return None
+    if re.search(r"(?:決め|判断)", lines[idx][: len(lines[idx]) - len(first)]):
+        return None
+    return "\n".join([lines[idx - 1], first, *lines[idx + 1:]])
+
+
 def extract_request(message: str | None) -> str | None:
     """応答の最後で人に頼んだことを返す。無ければNone。
 
     最後に現れた依頼欄があればその本文、無ければ最後の段落が問いかけ・お願いで
-    終わっているときだけその段落を返す。
+    終わっているときだけその段落を返す。末尾がClaudeだけに宛てた欄なら飛ばし、
+    その手前に依頼欄があればそちらを返す。
     """
     if not message:
         return None
-    lines = message.splitlines()
+    lines = message.rstrip().splitlines()
+    end = len(lines)
+    skipped_for_claude = False
     for idx in range(len(lines) - 1, -1, -1):
+        if idx >= end:
+            continue
         line = lines[idx]
         if _HEADING_RE.match(line):
-            return _section_body(lines[idx + 1:], level=_heading_level(line))
-        m = _INLINE_RE.match(line)
-        if m:
-            # `## 依頼` の欄の中に `決めてほしいこと: …` のような行があるときは、その行からでなく
-            # 欄の頭から拾う（欄に書いた「何の作業か」等を落とさないため）。遡るのは直近の `#` 見出しまでで、
-            # それが依頼欄の見出しのときだけ。`確認事項:` のような飾りの無い行や別の見出しまでは届かせない
-            for above in range(idx - 1, -1, -1):
-                if _MD_HEADING_RE.match(lines[above]):
-                    if _HEADING_RE.match(lines[above]):
-                        return _section_body(lines[above + 1:], level=_heading_level(lines[above]))
-                    break
-            return _section_body([m.group(1), *lines[idx + 1:]], inline=True)
+            body = _section_body(lines[idx + 1:end], level=_heading_level(line))
+            tail = "\n".join(lines[idx + 1:end])
+        elif m := _INLINE_RE.match(line):
+            body = _inline_request_body(lines[:end], idx, m.group(1))
+            tail = _claude_tail_of_inline(lines[:end], idx, m.group(1)) or "\n".join(lines[idx + 1:end])
+        else:
+            continue
+        if body and _is_for_claude_only(tail):
+            skipped_for_claude = True
+            end = idx
+            continue
+        return body
+    if skipped_for_claude:
+        return None
     for line in reversed(lines):
         if _MD_HEADING_RE.match(line):
             if _REPORT_HEADING_RE.match(line):
@@ -221,7 +306,8 @@ def extract_request(message: str | None) -> str | None:
             break
     paras = [p for p in re.split(r"\n\s*\n", message.strip()) if p.strip()]
     if paras and _ASKY_END_RE.search(_strip_noise(paras[-1]).rstrip()):
-        return paras[-1].strip()
+        last = paras[-1].strip()
+        return None if _is_for_claude_only(last) else last
     return None
 
 
@@ -374,14 +460,26 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
 
 
 def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
-    """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。"""
+    """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。
+
+    受け箱から下げるだけで答えは確かめていないので、goalの条件は待ちとして残し、
+    次に人が話したときに知らせられるように控える（hooks/ask_notify_section.py）。
+    """
     from src.services import ask_service
 
     done = []
+    kept = []
     for ask_id in ask_ids:
-        result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
+        result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id, keep_wait=True)
         if "error" not in result:
             done.append(ask_id)
+            kept += [
+                c["condition_id_raw"]
+                for c in result.get("goal_conditions_closed", [])
+                if c["state"] == "open"
+            ]
+    if kept:
+        HookState(session_id).add_absent_ask_kept_waits(kept)
     return done
 
 

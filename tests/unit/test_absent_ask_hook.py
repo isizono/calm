@@ -11,6 +11,7 @@ import pytest
 
 from hooks import absent_ask_hook as hook
 from hooks import absent_ask_session_end_hook as end_hook
+from hooks import ask_notify_section
 from hooks.hook_state import HookState
 from src.services import ask_service
 from src.services.activity_service import add_activity, update_activity
@@ -199,6 +200,63 @@ class TestExtractRequest:
     def test_empty_section_is_none(self):
         assert hook.extract_request("本文\n## 依頼\n") is None
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "本文\n\n## 依頼\n宛先: 別の窓のClaude\n移行の手順を確かめてほしい",
+            "本文\n\n## 依頼\n\n**宛先**：Codex\nA: 読む\nB: 読まない",
+            "本文\n\n## 依頼\n**宛先:** Claude\n手順を見て",
+            "本文\n\n## 依頼\n`宛先: Claude`\n手順を見て",
+            "本文\n\n## 依頼\n- 宛先: 移行担当の窓\n手順を見て",
+            "本文\n\n## 依頼\n宛先: Claude、Codex\n手順を見て",
+            "本文\n\n依頼:\n宛先: Claude\n手順を確かめてください",
+            "本文\n\n宛先: Claude\n依頼: 手順を確かめてください",
+            "直しました。\n\n宛先: Claude\n手順を確かめてもらえますか？",
+        ],
+    )
+    def test_request_only_to_claude_is_not_picked(self, message):
+        assert hook.extract_request(message) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "移行の手順を確かめてほしい",
+            "宛先: 窓口の担当\n確かめて",
+            "宛先: 同窓会の幹事\n確かめて",
+            "宛先: Claudeとユーザー\n確かめて",
+            "宛先: Claudeと運営\n確かめて",
+            "宛先: いしぞのさん、Claude\n確かめて",
+            "宛先: Claude Code担当の田中\n確かめて",
+            "宛先: このセッションを開いている方\n確かめて",
+            "公開してよいか\n宛先: Claude\n手順を確かめて",
+            "宛先: Claude\n手順を確かめて\n\n公開してもいいですか？",
+            "宛先: Claude\n手順を確かめて\nユーザーへ: 公開してよいか教えて",
+            "宛先: Claude\n手順を確かめて\n確認事項: 公開してよいか",
+            "宛先: Claude\n手順を確かめて\n決めてもらいたいこと: 公開してよいか",
+            "宛先: Claude\n手順を確かめて\n### いしぞのさんへ\n公開してよいか",
+            "宛先: Claude\n手順を確かめて\n宛先: あなた\n公開してよいか",
+        ],
+    )
+    def test_request_that_may_be_for_a_human_is_picked(self, body):
+        assert hook.extract_request(f"本文\n\n## 依頼\n{body}") == body
+
+    @pytest.mark.parametrize(
+        "message, expected",
+        [
+            ("宛先: Claude\n\n決めてほしいこと: 公開してよいか", "公開してよいか"),
+            ("宛先: Claude\n決めてほしいこと: 公開してよいか", "公開してよいか"),
+            ("送信しました。\n- 件名: x\n- 宛先: Claude Code\n依頼: 公開してよいか", "公開してよいか"),
+            ("## 送ったもの\n宛先: 別の窓のClaude\n\n依頼: 公開してよいか", "公開してよいか"),
+            ("宛先: Claude\n依頼: 手順を見て\n\n公開してもいいですか？", "手順を見て"),
+        ],
+    )
+    def test_human_request_near_an_addressee_line_is_picked(self, message, expected):
+        assert hook.extract_request(message) == expected
+
+    def test_claude_only_section_keeps_an_earlier_human_section(self):
+        message = "## 依頼\n公開してよいか\n\n## お願い\n宛先: Claude\n手順を確かめて"
+        assert hook.extract_request(message) == "公開してよいか"
+
     def test_last_section_wins(self):
         msg = "## 依頼\n古い\n\n本文\n## 依頼\n新しい"
         assert hook.extract_request(msg) == "新しい"
@@ -268,6 +326,14 @@ class TestCreatesAskWhenUserStaysAway:
         code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
         assert code == 0
         assert stderr == ""
+
+    def test_request_only_to_claude_does_nothing(self, temp_db):
+        _checked_in_activity()
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload("## 依頼\n宛先: 別の窓のClaude\n手順を確かめて"), sleep=sleep, now=now)
+        assert code == 0
+        assert sleep.calls == []
+        assert _asks(temp_db) == []
 
     def test_no_request_section_does_nothing(self, temp_db):
         _checked_in_activity()
@@ -402,6 +468,22 @@ class TestNonHumanTurn:
         rows = _asks(temp_db)
         assert [(r[1], r[2]) for r in rows] == [(QUESTION, "open")]
         # 2回目は残り10分（60秒×10回）だけ待って作る
+        assert holder["sleeps"] == 10
+
+    def test_claude_only_request_keeps_the_earlier_human_one(self, temp_db):
+        """Claude宛てだけの依頼で終わるターンをはさんでも、人への依頼は待ち続ける。"""
+        _checked_in_activity()
+        holder = {}
+
+        def _next_stop():
+            sleep2, now2 = _clock(*([None] * 9), None, start=1000.0 + 5 * 60)
+            with patch.object(hook, "_ask_status", return_value="withdrawn"):
+                _run_stop(_stop_payload("## 依頼\n宛先: Claude\n手順を確かめて"), sleep=sleep2, now=now2)
+            holder["sleeps"] = len(sleep2.calls)
+
+        sleep, now = _clock(*([None] * 4), _next_stop, start=1000.0)
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert [(r[1], r[2]) for r in _asks(temp_db)] == [(QUESTION, "open")]
         assert holder["sleeps"] == 10
 
 
@@ -763,3 +845,225 @@ class TestBetaSwitch:
         assert HookState(SESSION).get_absent_ask_gen() != "g1"
         assert hook.create_auto_ask(SESSION, "g1") is None
         assert _asks(temp_db) == []
+
+
+class TestWithdrawKeepsTheWait:
+    """自動askを下げても答えは確かめていないので、goalの待ちは残す。"""
+
+    def _checked_in_with_goal(self) -> tuple[int, int]:
+        from src.services import goal_service
+
+        act = _checked_in_activity()
+        result = goal_service.set_goal(
+            act,
+            {"new": {"handle": "keep-wait", "statement": "s",
+                     "conditions": [{"statement": "c", "actor": "claude"}]}},
+        )
+        return act, result["goal"]["goal_id_raw"]
+
+    def _human_conditions(self, goal_id: int) -> list[tuple]:
+        from src.db import get_connection
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT state, bound_type, bound_id FROM goal_conditions "
+                "WHERE goal_id = ? AND actor = 'human' ORDER BY id",
+                (goal_id,),
+            ).fetchall()
+            return [tuple(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _ask_and_return(self, message: str | None = None) -> None:
+        payload = _stop_payload(message) if message else _stop_payload()
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        _run_stop(payload, sleep=sleep, now=now)
+
+    def test_user_return_leaves_the_wait_open_and_tells_once(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+        assert self._human_conditions(goal_id) == [("open", None, None)]
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert "resolves" in lines[0]
+        assert lines[1].startswith("- 条件")
+        assert "（goal keep-wait）" in lines[1]
+        assert "本番の設定を変えてよいか" in lines[1]
+        # 出力される前に落ちても次に知らせられるように、出力の後の印付けで消える
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION)[0] == lines
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION) == ([], [])
+
+    def test_asking_again_rebinds_the_same_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        # 同じ問いの積み直しを止める取り下げ直後の猶予を過ぎたことにする
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE asks SET withdrawn_at = datetime('now', '-1 hour')")
+        conn.commit()
+        conn.close()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+
+        ask_id = _auto_ids()[0]
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
+        # 結び直した待ちは知らせない
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert not [line for line in lines if line.startswith("- 条件")]
+
+    def test_replaced_by_a_newer_request_keeps_both_waits(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        sleep, now = _clock()
+        _run_stop(_stop_payload("## 依頼\n公開してよいか"), sleep=sleep, now=now)
+
+        new_id = _auto_ids()[0]
+        assert self._human_conditions(goal_id) == [("open", None, None), ("open", "ask", new_id)]
+
+    def test_withdrawn_as_unneeded_is_still_waived(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        ask_service.withdraw_ask(_auto_ids()[0], "用が済んだ", obsolete=True)
+
+        assert [r[0] for r in self._human_conditions(goal_id)] == ["waived"]
+
+    @pytest.mark.parametrize("source", ["compact", "resume"])
+    def test_notice_survives_compact_and_resume(self, temp_db, source):
+        self._checked_in_with_goal()
+        self._ask_and_return()
+        HookState.clear_for_source(SESSION, source)
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION)[0]
+
+    def test_long_question_stays_visible_in_check_in(self, temp_db):
+        from src.db import get_connection
+        from src.services import goal_service
+
+        act, _ = self._checked_in_with_goal()
+        self._ask_and_return("## 依頼\n公開してよいか" + "。背景の説明が続く" * 60)
+
+        conn = get_connection()
+        try:
+            block = goal_service.build_goal_block_for_activity(conn, act)
+        finally:
+            conn.close()
+        assert isinstance(block["remaining"], str)  # 畳まれても
+        assert "公開してよいか" in block["unanswered"][0]["statement"]
+
+    def test_reopen_rebinds_the_kept_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        ask_id = _asks(temp_db)[0][0]
+        ask_service.reopen_ask(ask_id)
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
+
+    def test_wait_survives_reopening_a_judged_goal(self, temp_db):
+        from src.services import goal_service
+
+        act, goal_id = self._checked_in_with_goal()
+
+        def _judge_then_return():
+            assert "error" not in goal_service.judge_goal(goal_id, "failed", "やめた", judged_by="human")
+            hook.on_user_returned(SESSION)
+
+        sleep, now = _clock(*([None] * 15), _judge_then_return)
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
+
+        assert self._human_conditions(goal_id) == [("open", None, None)]
+
+    def test_long_head_does_not_hide_the_question_in_the_notice(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE activities SET title = ?", ("とても長い作業名（括弧つき）" * 8,))
+        conn.commit()
+        conn.close()
+        self._ask_and_return()
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert "本番の設定を変えてよいか" in lines[1]
+
+    def test_rephrased_note_and_spacing_still_rebind_the_same_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE goal_conditions SET note = 'まだ未決着' WHERE actor = 'human'")
+        conn.execute("UPDATE goal_conditions SET statement = statement || '  ' WHERE actor = 'human'")
+        conn.execute("UPDATE asks SET withdrawn_at = datetime('now', '-1 hour')")
+        conn.commit()
+        conn.close()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+
+        assert self._human_conditions(goal_id) == [("open", "ask", _auto_ids()[0])]
+
+    def test_notice_is_capped_and_later_waits_are_told_next_time(self, temp_db):
+        from hooks.hook_state import HookState
+        from src.db import get_connection
+
+        _, goal_id = self._checked_in_with_goal()
+        conn = get_connection()
+        try:
+            for i in range(8):
+                conn.execute(
+                    "INSERT INTO goal_conditions (goal_id, statement, actor, state) VALUES (?, ?, 'human', 'open')",
+                    (goal_id, f"問い{i}"),
+                )
+            conn.commit()
+            ids = [r[0] for r in conn.execute("SELECT id FROM goal_conditions WHERE actor = 'human' ORDER BY id")]
+        finally:
+            conn.close()
+        state = HookState(SESSION)
+        state.add_absent_ask_kept_waits(ids[:7])
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert len([line for line in lines if line.startswith("- 条件")]) == 5
+        assert lines[-1].startswith("- ほか2件")
+        # 知らせを組んだ後に増えた分は、印付けで消えずに次の発話で知らせる
+        state.add_absent_ask_kept_waits(ids[7:])
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
+        later, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert [line.startswith("- 条件") for line in later[1:]] == [True]
+
+    @pytest.mark.parametrize("also_open", [False, True])
+    def test_waits_that_no_longer_need_telling_are_dropped(self, temp_db, also_open):
+        from hooks.hook_state import HookState
+        from src.db import get_connection
+
+        _, goal_id = self._checked_in_with_goal()
+        conn = get_connection()
+        try:
+            ids = [
+                conn.execute(
+                    "INSERT INTO goal_conditions (goal_id, statement, actor, state, note) "
+                    "VALUES (?, ?, 'human', ?, '要らなくなった')",
+                    (goal_id, f"問い{i}", state),
+                ).lastrowid
+                for i, state in enumerate(["waived", "open" if also_open else "waived"])
+            ]
+            conn.commit()
+        finally:
+            conn.close()
+        HookState(SESSION).add_absent_ask_kept_waits(ids)
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
+
+        assert bool(lines) is also_open
+        assert HookState(SESSION).get_absent_ask_kept_waits() == []
+
+    def test_ask_reopened_while_judged_is_rebound_when_the_goal_reopens(self, temp_db):
+        from src.services import ask_service, goal_service
+
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        ask_id = _auto_ids()[0] if _auto_ids() else _asks(temp_db)[0][0]
+        assert "error" not in goal_service.judge_goal(goal_id, "failed", "やめた", judged_by="human")
+        assert "error" not in ask_service.reopen_ask(ask_id)
+        assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
+
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]

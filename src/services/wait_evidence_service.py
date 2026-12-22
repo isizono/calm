@@ -49,6 +49,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from src.services.title_history import strip_previous_titles
+
 MAX_RECORDS = 5
 
 # 応答に1回だけ添える読み方。ツールのdocstringに書くと全ツール定義の字数が増えるため、
@@ -577,7 +579,9 @@ UNRECORDED_WAIT_HINT = (
 
 def is_waiting_activity(title: str, description: str) -> bool:
     """人の返事で止まっている活動か（題名の印か、説明の言い回しで判断する）。"""
-    return bool(_WAITING_TITLE.match(title) or _WAITING_DESCRIPTION.search(description or ""))
+    return bool(
+        _WAITING_TITLE.match(title) or _WAITING_DESCRIPTION.search(strip_previous_titles(description or ""))
+    )
 
 
 def _activities_with_recorded_wait(conn: sqlite3.Connection, activity_ids: list[int]) -> set[int]:
@@ -654,7 +658,7 @@ def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[Wa
     return [
         WaitItem(
             key=("activity", row["id"]),
-            text=row["title"] + "\n" + (row["description"] or "")[:_ACTIVITY_TEXT_MAX],
+            text=row["title"] + "\n" + strip_previous_titles(row["description"] or "")[:_ACTIVITY_TEXT_MAX],
             context="",
             since=row["created_at"],
             thread_activity_ids=(row["id"],),
