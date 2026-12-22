@@ -14,8 +14,16 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.types import TextContent
 
 from src.db import get_connection
-from src.infra.session_identity import delivery_key, get_caller_session_id
+from src.infra.session_identity import (
+    delivery_key,
+    get_bridge_session_id,
+    get_caller_session_id,
+)
 from src.services import warning_service
+
+# リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
+# 止める指示を運ぶ hook が無い（hook は CALM_URL のとき止める指示を取りに行かない）
+HOOKS_CARRY_STOPS = True
 
 
 class WarningDeliveryMiddleware(Middleware):
@@ -26,20 +34,25 @@ class WarningDeliveryMiddleware(Middleware):
     ) -> Any:
         result = await call_next(context)
         try:
-            deliver(get_caller_session_id(), result)
+            deliver(get_caller_session_id(), result, hooks=HOOKS_CARRY_STOPS and get_bridge_session_id() is not None)
         except Exception as e:
             print(f"warning_middleware.on_call_tool error: {e}", file=sys.stderr)
         return result
 
 
-def deliver(session_id: str | None, result: Any) -> None:
+def deliver(session_id: str | None, result: Any, hooks: bool = True) -> None:
+    """hooks: 呼び出し元の窓に、止める指示を運ぶ hook（PreToolUse・Stop）があるか。"""
     if session_id is None or delivery_key(session_id) != session_id:
         return
     with contextlib.closing(get_connection(load_vec=False)) as conn:
-        items = warning_service.pending_for_session(conn, session_id)
+        # 人の止める指示は hook（PreToolUse・Stop）だけで届ける。道具の結果に混ぜると、窓は
+        # 道具の結果の中の指示として扱い、従わないことがある
+        items = [
+            i for i in warning_service.pending_for_session(conn, session_id) if not hooks or i.get("human_words") is None
+        ]
         if not items:
             return
-        warning_service.mark_delivered(conn, [i["warning_id"] for i in items if not i["delivered"]], session_id)
+        warning_service.mark_items_delivered(conn, items, session_id)
         conn.commit()
     text = warning_service.render(items)
     result.content.insert(0, TextContent(type="text", text=text))
@@ -49,4 +62,4 @@ def deliver(session_id: str | None, result: Any) -> None:
         rest = {k: v for k, v in result.structured_content.items() if k != "warnings_text"}
         result.structured_content.clear()
         result.structured_content.update({"warnings_text": text, **rest})
-        result.structured_content["pending_warnings"] = [i["warning_id"] for i in items]
+        result.structured_content["pending_warnings"] = [i["warning_id"] for i in items if "warning_id" in i]

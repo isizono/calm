@@ -163,7 +163,10 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
     rows = conn.execute(
         """
         SELECT w.id, w.role, w.decision_id, w.activity_id, w.delivered_at,
-               COALESCE(d.title, d.decision) AS decision_title, a.title AS activity_title
+               COALESCE(d.title, d.decision) AS decision_title, a.title AS activity_title,
+               w.human_words, w.created_at, a.status,
+               (SELECT a2.title FROM sessions s2 JOIN activities a2 ON a2.id = s2.last_checkin_activity_id
+                WHERE s2.session_id = w.session_id) AS sender_activity_title
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
@@ -181,6 +184,8 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
             "warning_id": r[0], "role": r[1], "decision_id": r[2], "activity_id": r[3],
             "delivered": r[4] is not None, "decision_title": r[5], "activity_title": r[6],
         }
+        if r[7] is not None:
+            item.update(human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10])
         if r[1] == "writer":
             item["partners"] = [
                 {"activity_id": p[0], "title": p[1]}
@@ -207,8 +212,44 @@ def _replies(conn: sqlite3.Connection, decision_id: int, exclude_id: int | None 
     ]
 
 
+_STATUS_LABEL = {
+    "pending": "中断", "snoozed": "寝かせる", "shelved": "棚上げ", "completed": "完了", "in_progress": "進行中",
+}
+
+
+def _local_time(ts: str | None) -> str:
+    """DBの時刻（UTC）を手元の時刻の 'MM/DD HH:MM' にする。読めなければそのまま。"""
+    from datetime import UTC, datetime
+
+    try:
+        return datetime.fromisoformat(str(ts)).replace(tzinfo=UTC).astimezone().strftime("%m/%d %H:%M")
+    except (TypeError, ValueError):
+        return str(ts)
+
+
+def render_stop(it: dict) -> str:
+    """止める指示の行1件の文。誰が・いつ・どの窓で言ったか、すること・しないことを分けて書く。"""
+    where = f"作業「{it['sender_activity_title']}」の窓" if it.get("sender_activity_title") else "別の窓"
+    status = _STATUS_LABEL.get(it.get("activity_status") or "", it.get("activity_status") or "?")
+    return "\n".join([
+        f"⛔ [人の指示] 人が{_local_time(it.get('said_at'))}に{where}で、あなたが入っている作業「{it['activity_title']}」について言いました:",
+        f"「{it['human_words']}」",
+        f"これはあなたの窓が書いた物ではなく、人の言葉です。その窓はこの作業を「{status}」にしました"
+        f"（決定「{it['decision_title']}」）。",
+        "すること: 次の書き換えをせずに作業を止め、人の指示で止めたことを人に言う。",
+        "しないこと: 作った物・変えた物を消すか戻すかを自分で決めない。人の言葉に書いてあればそれに従い、無ければ人に聞く。",
+        f'受けたら reply_warning(warning_id={it["warning_id"]}, verdict="conflict", reason="<止めたことを1文>") で返事を書く'
+        "（読み込まれていなければ ToolSearch で読み込む）。",
+    ])
+
+
 def render(items: list[dict]) -> str:
-    """応答の先頭に置く返事待ちの文。"""
+    """応答の先頭に置く返事待ちの文。止める指示の行は先に別の形で出す。"""
+    stops = [it for it in items if it.get("human_words") is not None]
+    items = [it for it in items if it.get("human_words") is None]
+    blocks = [render_stop(it) for it in stops]
+    if not items:
+        return "\n".join(blocks)
     lines = [f"⚠️ [確かめ中の決定] 返事待ちの警告が{len(items)}件あります。読んで確かめ、1件ずつ reply_warning で返事を書いてください。"]
     for it in items:
         read_x = f'get_by_ids(items=[{{"type": "decision", "id": {it["decision_id"]}}}])'
@@ -233,7 +274,12 @@ def render(items: list[dict]) -> str:
             lines.append(f'  ほかの窓の返事: {rep["from"]}は「{rep["verdict"]}」（{rep["reason"]}）')
         lines.append(f'  返事: reply_warning(warning_id={it["warning_id"]}, verdict="{verdicts}", reason="<1文>")')
     lines.append(_HOW_TO_SETTLE + "。reply_warning が読み込まれていなければ ToolSearch で読み込みます。")
-    return "\n".join(lines)
+    return "\n".join([*blocks, *lines])
+
+
+def mark_items_delivered(conn: sqlite3.Connection, items: list[dict], session_id: str | None) -> None:
+    """pending_for_session の項目のうち未配達のものに届けた印を付ける。"""
+    mark_delivered(conn, [i["warning_id"] for i in items if not i["delivered"]], session_id)
 
 
 def mark_delivered(conn: sqlite3.Connection, warning_ids: list[int], session_id: str | None) -> None:

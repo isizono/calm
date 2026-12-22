@@ -69,6 +69,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     # --- internal: 検索・表示・予算の調整 ---
     EnvVar("CALM_SNOOZE_DURATION_DAYS", "3", "snoozeの既定期間（日）", "internal"),
+    EnvVar("CALM_STOP_NOTICE_MODE", "deny", "人が別の窓で止めた作業に入っている窓へ、書き換えの道具の前で指示を見せる形。deny=最初の1回だけ道具を拒否して見せる、context=文脈を足すだけ", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR", "0.15", "検索のrecency boost下限", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7", "現役decisionのrecency boost下限", "internal"),
     EnvVar("CALM_ARCHIVED_DEMOTION_FACTOR", "0.3", "全タグがarchivedのアイテムのfinal_score降格係数", "internal"),

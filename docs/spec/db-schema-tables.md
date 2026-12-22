@@ -1642,6 +1642,7 @@ CREATE TABLE search_telemetry (
 | ended_at | TIMESTAMP | YES | — | — |
 | ended_reason | TEXT | YES | — | — |
 | last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
+| last_human_prompt | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1662,7 +1663,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL,
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL, last_human_prompt TEXT DEFAULT NULL,
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
@@ -2317,6 +2318,7 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | asked_human_at | TIMESTAMP | YES | `NULL` | — |
 | asked_human_text | TEXT | YES | `NULL` | — |
+| human_words | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_warnings_decision` ON `warnings`(decision_id)
@@ -2342,7 +2344,7 @@ CREATE TABLE warnings (
     delivered_session_id TEXT,
     missed_at            TIMESTAMP,
     missed_cause         TEXT,
-    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL,
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

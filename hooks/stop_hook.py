@@ -81,12 +81,27 @@ def main() -> None:
 
         # 2. ブロック上限チェック。上限に達した回は止めないが、transcriptの読み・askの追跡・
         # heartbeat・返らない警告の数えは止められる回と同じに行う（飛ばすと、止めた直後のターンが
-        # 数えから漏れる）
+        # 数えから漏れる）。止める知らせは取り出さない（取り出すと届けた印だけ付いて窓に見えない）
         may_block = state.get_block_count() < _BLOCK_LIMIT
         approve_message = ""
         if not may_block:
             state.reset_block_count()
             approve_message = f"ブロック上限（{_BLOCK_LIMIT}回）に達しました。強制的に通します。"
+
+        # 2.5 この窓の作業に届いた人の止める指示と相手宛ての警告が、まだ届いていなければ1回だけ見せる
+        # （書き換えの道具を呼ばずにターンを終えようとした窓のため。hooks/stop_notice_hook.py）
+        stop_notice = None
+        if may_block:
+            try:
+                from hooks.stop_notice_hook import take as take_stop_notice
+
+                stop_notice = take_stop_notice(session_id)
+            except Exception as e:
+                print(f"stop_hook.py stop notice error: {e!r}", file=sys.stderr)
+        if stop_notice:
+            state.increment_block_count()
+            harness.emit_block(stop_notice)
+            return
 
         # 3. transcript差分読み → イベント抽出 → events.jsonl追記
         offset = state.get_transcript_offset()

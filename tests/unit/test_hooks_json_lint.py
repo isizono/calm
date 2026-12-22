@@ -45,6 +45,9 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # 固有のサブコマンドで、Codexには対応するbg起動・一覧機構が無い。
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
+# stop_notice_hook.py: 書き換えの道具の名前（Edit・Write等）で絞るClaude Code向けの
+# matcherで登録している。Codexの書き換えの道具の名前と、PreToolUseで文脈の追加・拒否が
+# 窓に見えるかは確かめていない。
 # deferred_context_hook.py: Codexでは預けずに発話の時点で渡す（user_prompt_submit_hook）。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
@@ -56,6 +59,7 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "recorder_session_hook.py",
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
+    "stop_notice_hook.py",
     "deferred_context_hook.py",
 }
 

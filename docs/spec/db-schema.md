@@ -772,7 +772,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `asked_human_*`は、返事の無いままターンを終えた窓が最後の出力で人に頼みを出していた時刻と頼みの本文（届いていた警告だけ）。頼みが警告の中身に触れていれば（文字の並びの重なりで見る）`missed_*`を付けず台帳にも積まない。触れていなければ`missed_cause='asked_unrelated'`で数える。台帳の行の`context.fault`は、届いていた警告なら`silent`、届く前なら`undelivered`
 - 人が前の決定を置き換えると書いた決定（人の声＋`supersedes`）では、書いた窓の欄を最初から`verdict='supersede'`で置く
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 

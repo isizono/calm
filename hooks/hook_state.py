@@ -251,6 +251,25 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # --- stop_notice_denied（hooks/stop_notice_hook.py） ---
+    #
+    # 止める指示で拒否した呼び出しの tool_use_id と、拒否した時点の transcript の長さ。
+    # 同じ応答の残りの呼び出しも拒否するために、窓が次の応答を始めるまで持つ
+
+    def get_stop_notice_denied(self) -> dict | None:
+        raw = self._read_str(self._path("stop_notice_denied"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def set_stop_notice_denied(self, denied: dict) -> None:
+        self._write(self._path("stop_notice_denied"), json.dumps(denied, ensure_ascii=False))
+
+    def clear_stop_notice_denied(self) -> None:
+        self._delete(self._path("stop_notice_denied"))
+
     # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
     # （知らせが出力されてから消す。compact・resumeでも残す）
 
