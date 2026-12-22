@@ -1735,6 +1735,8 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
 
         control = result.get("control") or {}
         _apply_flavor_to_goal_block(control.get("goal"), flavor, conn)
+        for item in (control.get("board_questions") or {}).get("items") or []:
+            _flavor_snippet(item, flavor, conn)
         new_logs = control.get("new_logs")
         for item in (new_logs.get("items") if isinstance(new_logs, dict) else None) or []:
             _flavor_snippet(item, flavor, conn)

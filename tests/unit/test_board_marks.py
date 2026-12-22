@@ -2,9 +2,13 @@
 import pytest
 
 from src.db import get_connection
+from src.main import check_in
 from src.services import board_service
+from src.services.activity_service import add_activity
+from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs, get_logs
+from src.services.relation_service import add_relation
 from src.services.retract_service import retract
 from src.services.topic_service import add_topic
 
@@ -220,3 +224,118 @@ def test_question_remembers_the_asking_session_and_its_activity(board):
 
     row = _question(question)
     assert (row["session_id"], row["activity_id"]) == ("s1", activity_id)
+
+
+def _activity(*topic_ids: int) -> int:
+    activity_id = add_activity("作業", "説明", ["domain:calm", "intent:discuss"], check_in=False)[
+        "activity_id"
+    ]
+    for topic_id in topic_ids:
+        add_relation("activity", activity_id, [{"type": "topic", "ids": [topic_id]}])
+    return activity_id
+
+
+def _checkin_questions(activity_id: int, session_id: str | None = None) -> dict | None:
+    result = collect_and_assemble(activity_id, session_id=session_id)
+    assert "error" not in result, result
+    return result["control"].get("board_questions")
+
+
+def test_checkin_shows_questions_on_a_board_next_to_the_topic(board):
+    origin = _topic()
+    add_relation("topic", origin, [{"type": "topic", "ids": [board]}])
+    question = _ids(_post(board, question_to="なし"))
+
+    block = _checkin_questions(_activity(origin))
+
+    assert block["items"] == [{"title": "[a] 投稿", "id_raw": question}]
+    assert "返事を書いてください" in block["guide"]
+
+
+def test_checkin_leaves_out_unrelated_boards_and_closed_questions(board):
+    closed = _ids(_post(board, question_to="なし"))
+    _ids(_post(board, closes_questions=[closed]))
+    linked = _activity(board)
+    other_board = _topic("board")
+    _ids(_post(other_board, question_to="なし"))
+
+    assert _checkin_questions(linked) is None
+
+
+def test_checkin_counts_the_questions_it_does_not_name(board):
+    ids = [_ids(_post(board, question_to="なし")) for _ in range(5)]
+
+    block = _checkin_questions(_activity(board))
+
+    assert [item["id_raw"] for item in block["items"]] == ids[:1:-1]
+    assert block["more"] == 2
+
+
+def test_checkin_marks_own_questions_and_whether_they_got_a_reply(board):
+    mine = _ids(_post(board, question_to="b"))
+    other = _ids(_post(board, question_to="c"))
+    activity_id = _activity(board)
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE board_questions SET activity_id = ? WHERE log_id = ?", (activity_id, mine))
+        conn.commit()
+    finally:
+        conn.close()
+
+    before = _checkin_questions(activity_id)
+    assert before["items"][0] == {"title": "[a] 投稿", "mine": True, "replied": False, "id_raw": mine}
+    assert "closes_questions" not in before["guide"]
+
+    _ids(_post(board, reply_to=mine))
+
+    after = _checkin_questions(activity_id)
+    assert after["items"][0]["replied"] is True
+    assert after["items"][1] == {"title": "[a] 投稿", "id_raw": other}
+    assert "closes_questions" in after["guide"]
+
+
+def test_checkin_shows_the_activitys_own_question_on_an_unlinked_board(board):
+    activity_id = _activity()
+    question = _ids(_post(board, question_to="b"))
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE board_questions SET activity_id = ? WHERE log_id = ?", (activity_id, question))
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert [item["id_raw"] for item in _checkin_questions(activity_id)["items"]] == [question]
+
+
+def test_checkin_keeps_one_slot_for_a_question_from_others(board):
+    other = _ids(_post(board, question_to="c"))
+    mine = [_ids(_post(board, question_to="b")) for _ in range(3)]
+    activity_id = _activity(board)
+    conn = get_connection()
+    try:
+        conn.executemany(
+            "UPDATE board_questions SET activity_id = ? WHERE log_id = ?",
+            [(activity_id, log_id) for log_id in mine],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    block = _checkin_questions(activity_id)
+
+    assert [item["id_raw"] for item in block["items"]] == [mine[2], mine[1], other]
+    assert block["more"] == 1
+    assert "返事を書いてください" in block["guide"]
+
+
+def test_checkin_tool_expands_citations_in_question_titles(board):
+    origin = add_decisions([{"topic_id": board, "decision": "前提", "reason": "理由"}])
+    decision_id = origin["created"][0]["decision_id"]
+    _ids(add_logs([
+        {"topic_id": board, "content": f"D#{decision_id} は今も有効？", "question_to": "なし"}
+    ]))
+
+    result = check_in(_activity(board), flavor="internal")
+
+    title = result["control"]["board_questions"]["items"][0]["title"]
+    assert "{{cite" not in title
