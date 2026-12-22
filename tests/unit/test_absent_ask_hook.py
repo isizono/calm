@@ -1029,6 +1029,33 @@ class TestWithdrawKeepsTheWait:
         later, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
         assert [line.startswith("- 条件") for line in later[1:]] == [True]
 
+    @pytest.mark.parametrize("also_open", [False, True])
+    def test_waits_that_no_longer_need_telling_are_dropped(self, temp_db, also_open):
+        from hooks.hook_state import HookState
+        from src.db import get_connection
+
+        _, goal_id = self._checked_in_with_goal()
+        conn = get_connection()
+        try:
+            ids = [
+                conn.execute(
+                    "INSERT INTO goal_conditions (goal_id, statement, actor, state, note) "
+                    "VALUES (?, ?, 'human', ?, '要らなくなった')",
+                    (goal_id, f"問い{i}", state),
+                ).lastrowid
+                for i, state in enumerate(["waived", "open" if also_open else "waived"])
+            ]
+            conn.commit()
+        finally:
+            conn.close()
+        HookState(SESSION).add_absent_ask_kept_waits(ids)
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
+
+        assert bool(lines) is also_open
+        assert HookState(SESSION).get_absent_ask_kept_waits() == []
+
     def test_ask_reopened_while_judged_is_rebound_when_the_goal_reopens(self, temp_db):
         from src.services import ask_service, goal_service
 

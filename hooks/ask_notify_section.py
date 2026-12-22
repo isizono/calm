@@ -143,6 +143,9 @@ def _build_kept_wait_lines(session_id: str) -> list[str]:
     except Exception:
         return []
     if not rows:
+        # どれも結ばれた・見送られた・goalが閉じたので、知らせる行が無い。出力を待たずに控えを片付ける
+        state.set_absent_ask_kept_shown(condition_ids)
+        state.consume_absent_ask_kept_shown()
         return []
     lines = [
         "返事を待って受け箱に積んでいた問いを下げました。答えは確かめていないので、goalの待ちとして"
@@ -156,7 +159,8 @@ def _build_kept_wait_lines(session_id: str) -> list[str]:
     ]
     if len(rows) > KEPT_WAIT_LINES_MAX:
         lines.append(f"- ほか{len(rows) - KEPT_WAIT_LINES_MAX}件（get_goalで確かめてください）")
-    state.set_absent_ask_kept_shown([r["id"] for r in rows])
+    # 行に出さなかったidも知らせが要らなくなったものなので、まとめて片付ける
+    state.set_absent_ask_kept_shown(condition_ids)
     return lines
 
 

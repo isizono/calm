@@ -140,8 +140,8 @@ def _link_goal_conditions_with_conn(
       未判定の goal で、まだ何にも束縛されていない（かこの ask に束縛済みの）条件に限る
     - 渡さなければ、blocks の作業が紐づく未判定の goal ごとに、この ask に束縛した条件が
       まだ無ければ、問いを文にした open の人の条件を足して束縛する（同じ問いの再投稿では
-      足さない。同じ問いを下げたときに残した待ちがあれば、それに結び直す）。足した条件の note には LINKED_CONDITION_NOTE の印を入れる。戻すときは
-      update_goal でその条件を waived にする
+      足さない。同じ問いを下げたときに残した待ちがあれば、それに結び直す）。足した条件の note には
+      LINKED_CONDITION_NOTE の印を入れる。戻すときは update_goal でその条件を waived にする
     ask が閉じるとき、結んだ条件は close_ask_conditions_with_conn で一緒に閉じる。
     goal の無い（未定義・不要印の）か goal が判定済みの、completed でない作業は goal_unlinked
     として返す（判定済みの goal には条件を足さないため）。
