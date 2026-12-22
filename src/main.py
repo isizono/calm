@@ -446,7 +446,9 @@ from src.middleware.destination_middleware import (  # noqa: E402
 mcp.add_middleware(DestinationCandidateMiddleware())
 
 # hookの無い接続にだけ、初期化の応答の利用ガイドに人の教えたことを残す1行を足す
-from src.middleware.hookless_instructions_middleware import HooklessInstructionsMiddleware  # noqa: E402
+from src.middleware.hookless_instructions_middleware import (  # noqa: E402
+    HooklessInstructionsMiddleware,
+)
 
 mcp.add_middleware(HooklessInstructionsMiddleware(lambda: build_instructions_with_habits(_always_habits, hookless=True)))
 
