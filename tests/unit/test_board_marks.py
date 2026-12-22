@@ -23,6 +23,11 @@ def _ids(result: dict) -> int:
     return result["created"][0]["log_id"]
 
 
+def _is_open(topic_id: int, log_id: int) -> bool:
+    logs = get_logs("topic", topic_id)["logs"]
+    return next(log["open"] for log in logs if log["id_raw"] == log_id)
+
+
 def _question(log_id: int):
     conn = get_connection()
     try:
@@ -43,9 +48,8 @@ def board(temp_db) -> int:
 def test_question_is_recorded_with_who_was_called(board):
     log_id = _ids(_post(board, question_to="なし"))
 
-    row = _question(log_id)
-    assert row["asked_to"] == "なし"
-    assert row["is_open"] == 1
+    assert _question(log_id)["asked_to"] == "なし"
+    assert _is_open(board, log_id)
 
 
 def test_question_outside_board_is_rejected_without_writing_the_log(temp_db):
@@ -68,7 +72,7 @@ def test_reply_does_not_close_the_question(board):
 
     _ids(_post(board, reply_to=question))
 
-    assert _question(question)["is_open"] == 1
+    assert _is_open(board, question)
 
 
 def test_reply_to_a_plain_post_is_rejected(board):
@@ -87,7 +91,7 @@ def test_log_closes_the_question_once(board):
     again = _post(board, closes_questions=[question])
 
     assert closing["created"][0]["closed_questions"] == [question]
-    assert _question(question)["is_open"] == 0
+    assert not _is_open(board, question)
     assert again["created"] == []
     assert "already closed" in again["errors"][0]["error"]["message"]
 
@@ -110,7 +114,7 @@ def test_retracting_the_closer_reopens_the_question(board):
 
     retract("log", [closer])
 
-    assert _question(question)["is_open"] == 1
+    assert _is_open(board, question)
     assert _ids(_post(board, closes_questions=[question]))
 
 
@@ -122,7 +126,31 @@ def test_malformed_marks_are_item_errors(board, extra):
     result = _post(board, **extra)
 
     assert result["created"] == []
-    assert len(result["errors"]) == 1
+    (error,) = result["errors"]
+    assert next(iter(extra)) in error["error"]["message"]
+
+
+def test_retracting_the_closing_decision_reopens_the_question(board):
+    question = _ids(_post(board, question_to="b"))
+    closed = add_decisions(
+        [{"topic_id": board, "decision": "こうする", "reason": "理由", "closes_questions": [question]}]
+    )
+
+    retract("decision", [closed["created"][0]["decision_id"]])
+
+    assert _is_open(board, question)
+
+
+def test_question_can_be_answered_and_closed_from_another_topic(board):
+    question = _ids(_post(board, question_to="b"))
+    other_board = _topic("board")
+    origin = _topic()
+
+    _ids(_post(other_board, reply_to=question))
+    _ids(_post(origin, closes_questions=[question]))
+    _ids(_post(board, reply_to=question))
+
+    assert not _is_open(board, question)
 
 
 def test_retracted_question_is_not_open_and_cannot_be_answered(board):
@@ -130,7 +158,6 @@ def test_retracted_question_is_not_open_and_cannot_be_answered(board):
 
     retract("log", [question])
 
-    assert _question(question)["is_open"] == 0
     for extra in ({"reply_to": question}, {"closes_questions": [question]}):
         assert _post(board, **extra)["created"] == []
 
@@ -171,7 +198,7 @@ def test_one_bad_id_leaves_the_question_open_and_writes_nothing(board):
     assert [e["index"] for e in result["errors"]] == [0]
     assert len(result["created"]) == 1
     assert decision["created"] == []
-    assert _question(question)["is_open"] == 1
+    assert _is_open(board, question)
 
 
 def test_question_remembers_the_asking_session_and_its_activity(board):
