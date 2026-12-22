@@ -136,4 +136,3 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
         )
         conn.commit()
     return {"decision_id": decision_id, "activity_title": activity_title}
-
