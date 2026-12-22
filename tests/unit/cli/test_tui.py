@@ -860,3 +860,26 @@ async def test_hint_bar_takes_clicks(tmp_path):
 def plain_text(widget) -> str:
     visual = widget.visual
     return getattr(visual, "plain", str(visual))
+
+
+@pytest.mark.asyncio
+async def test_the_drawer_under_the_graph_wraps_text_to_its_own_width(tmp_path, monkeypatch):
+    """隠れていた下の欄を開いても、説明を欄の幅で折り返す（開いた直後の幅0で細く折らない）。"""
+    import src.cli.tui.widgets.overview as overview_module
+
+    widths: list[int] = []
+    original = overview_module.activity_body
+
+    def spy(snapshot, act, width):
+        widths.append(width)
+        return original(snapshot, act, width)
+
+    monkeypatch.setattr(overview_module, "activity_body", spy)
+    client, app = make_app(tmp_path, tab="graph")
+    client.world.acts[12]["description"] = "長い説明の文。" * 40
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        graph = app.graph_tab
+        await pilot.click(graph.view, offset=_cell_of(graph.view, 12))
+        await settle(app, pilot)
+        assert widths and widths[-1] == graph.overview.size.width - 2 > 60

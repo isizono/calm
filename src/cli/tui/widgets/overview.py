@@ -5,6 +5,9 @@ askなら問いと背景をMarkdownで、人の作業ならその条件を、作
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
@@ -153,6 +156,9 @@ class Overview(Vertical):
         self._markdown = ""
         # つないだサーバーに無い操作（前の版のサーバーでの題の付け直し・一言）はボタンを出さない
         self.hidden_actions: frozenset[str] = frozenset()
+        # 幅で折り返しの変わる中身を、幅が決まった・変わったときに描き直すための最後の呼び出し
+        self._redraw: Callable[[], None] | None = None
+        self._drawn_width = 0
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="ov-scroll"):
@@ -167,6 +173,11 @@ class Overview(Vertical):
     @property
     def width(self) -> int:
         return max(self.size.width - 2, 30)
+
+    def on_resize(self, event: events.Resize) -> None:
+        # 隠れていた欄を開いた直後は幅0で描いてしまうので、幅が決まったら描き直す
+        if self._redraw is not None and self.width != self._drawn_width:
+            self._redraw()
 
     def _set(self, head: list[Line], markdown: str, body: list[Line], buttons: list[str]) -> None:
         self.query_one("#ov-head", Static).update(palette.lines(head) if head else "")
@@ -186,10 +197,12 @@ class Overview(Vertical):
         self.query_one("#ov-actions").display = bool(buttons)
 
     def show_nothing(self) -> None:
+        self._redraw = None
         self.kind = self.ref = self.activity_id = None
         self._set([[(self.empty, "dim")]], "", [], [])
 
     def show_ask(self, snapshot: Snapshot, ask: dict) -> None:
+        self._redraw = None
         self.kind, self.ref = "ask", int(ask["id_raw"])
         self.activity_id = snapshot.ask_activity(ask)
         crumb = crumb_line(snapshot, self.activity_id) if self.activity_id is not None else [("Not tied to any work", "dim")]
@@ -211,6 +224,7 @@ class Overview(Vertical):
         self._set(head, markdown, body, buttons)
 
     def show_task(self, snapshot: Snapshot, q: QueueItem) -> None:
+        self._redraw, self._drawn_width = (lambda: self.show_task(snapshot, q)), self.width
         act = q.activity or {}
         self.kind, self.ref = "task", q.key
         self.activity_id = act.get("id")
@@ -228,11 +242,14 @@ class Overview(Vertical):
         self._set(head, "", body, [ACT_OPEN, ACT_RENAME, ACT_MESSAGE])
 
     def show_activity(self, snapshot: Snapshot, act: dict, *, buttons: list[str] | None = None) -> None:
+        self._redraw = lambda: self.show_activity(snapshot, act, buttons=buttons)
+        self._drawn_width = self.width
         self.kind, self.ref = "activity", act["id"]
         self.activity_id = act["id"]
         self._set([], "", activity_body(snapshot, act, self.width), buttons if buttons is not None else [ACT_OPEN, ACT_RENAME, ACT_MESSAGE])
 
     def show_lines(self, kind: str, ref: object, activity_id: int | None, lines: list[Line], buttons: list[str] | None = None) -> None:
+        self._redraw = None
         self.kind, self.ref, self.activity_id = kind, ref, activity_id
         self._set([], "", lines, buttons or [])
 
