@@ -25,6 +25,7 @@ from src.services import search_service
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
 from src.services.material_service import add_material
+from src.services.retract_service import retract
 from src.services.topic_service import add_topic
 
 EMBEDDING_DIM = 384
@@ -439,3 +440,46 @@ class TestAddMaterialRelatedRecordsWiring:
         )
 
         assert captured["caller_session_id"] == "sess-material-1"
+
+
+class TestBuildRelatedRecordsManifestSupersededMark:
+    def _manifest(self, caller_session_id=None):
+        return search_service.build_related_records_manifest(
+            trigger_tool="add_logs",
+            created_items=[{"source_type": "log", "source_id": -1, "embedding": ANCHOR_VEC}],
+            entity_types=["decision"],
+            caller_session_id=caller_session_id,
+        )
+
+    def _decision(self, topic, marker, title, **extra):
+        result = add_decisions([{
+            "topic_id": topic["topic_id"], "decision": marker, "reason": "r", "title": title, **extra,
+        }])
+        return result["created"][0]["decision_id"]
+
+    def test_superseded_decision_points_to_current_head(self, topic, controlled_embeddings):
+        """置き換えが2段続くと、古い決定には最後の決定の id と題が付き、現行の決定には何も付かない"""
+        controlled_embeddings["OLD-RETRY"] = _mix(0.9)
+        controlled_embeddings["MID-RETRY"] = _mix(0.1, secondary=2)
+        controlled_embeddings["NEW-RETRY"] = _mix(0.8, secondary=3)
+        old = self._decision(topic, "OLD-RETRY", "再試行は5回まで")
+        mid = self._decision(topic, "MID-RETRY", "再試行は4回まで", supersedes=[old])
+        new = self._decision(topic, "NEW-RETRY", "再試行は3回まで", supersedes=[mid])
+
+        entries = {e["id"]: e for e in self._manifest()}
+
+        assert entries[old]["superseded_by"] == {"id": new, "title": "再試行は3回まで"}
+        assert "superseded_by" not in entries[new]
+
+    def test_retracted_successor_does_not_mark_old_decision(self, topic, controlled_embeddings):
+        """後継を取り下げると、古い決定には置き換え済みの印が付かない"""
+        controlled_embeddings["OLD-RETRY"] = _mix(0.9)
+        controlled_embeddings["NEW-RETRY"] = _mix(0.8, secondary=3)
+        old = self._decision(topic, "OLD-RETRY", "再試行は5回まで")
+        new = self._decision(topic, "NEW-RETRY", "再試行は3回まで", supersedes=[old])
+        retract("decision", [new])
+
+        entries = {e["id"]: e for e in self._manifest()}
+
+        assert new not in entries
+        assert "superseded_by" not in entries[old]
