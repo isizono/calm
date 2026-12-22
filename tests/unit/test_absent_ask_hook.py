@@ -470,7 +470,6 @@ class TestNonHumanTurn:
         # 2回目は残り10分（60秒×10回）だけ待って作る
         assert holder["sleeps"] == 10
 
-
     def test_claude_only_request_keeps_the_earlier_human_one(self, temp_db):
         """Claude宛てだけの依頼で終わるターンをはさんでも、人への依頼は待ち続ける。"""
         _checked_in_activity()
