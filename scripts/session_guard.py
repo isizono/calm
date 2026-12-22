@@ -151,6 +151,31 @@ def _candidate_rows(live: LiveSession, rows: list[dict]) -> list[dict]:
     return out
 
 
+# 終了理由ごとの見立て。stale_on_startup・ttlは心拍が届けばサーバーが行を戻すので、
+# 戻らずに残っているなら、その窓からCALMへの心拍が止まっている。
+_ENDED_CAUSE = {
+    "unregister": "CALMとのつなぎが閉じた",
+    "superseded": "同じ会話を別の窓で開き直した",
+    "ttl": "心拍が途切れて期限切れ",
+    "stale_on_startup": "サーバーの起動し直しで閉じ、その後の心拍が来ていない",
+}
+
+
+def _ended_cause(rows: list[dict], now: float) -> str:
+    """いちばん新しい行の終了理由と最後の心拍から、直し方の見立てを一文にする。"""
+    last = max(rows, key=lambda r: _parse_ts(r.get("ended_at")) or 0)
+    reason = last.get("ended_reason") or "不明"
+    beat = max((_parse_ts(r.get("last_heartbeat_at")) or 0) for r in rows)
+    beat_txt = f"、最後の心拍は{int((now - beat) / 3600)}時間前" if beat else "、心拍の記録なし"
+    cause = _ENDED_CAUSE.get(reason, reason)
+    fix = (
+        "その窓のCALMは切れているので、/mcp からcalmをつなぎ直せば戻る"
+        if reason != "superseded"
+        else "古い窓を閉じれば消える"
+    )
+    return f"終了理由: {cause}（{reason}{beat_txt}）。{fix}"
+
+
 def _bound_row(rows: list[dict]) -> dict | None:
     """check_inの済んだ行のうち、いちばん新しくcheck_inしたもの。"""
     bound = [r for r in rows if r.get("last_checkin_activity_id") is not None]
@@ -207,7 +232,7 @@ def assess(
                     session_id=s.session_id,
                     detail=(
                         f"cwd={s.cwd} pid={s.pid}: プロセスは生きているのに、CALMの行{len(rows)}本が全部終了扱い"
-                        "（get_sessionsに出ない）"
+                        f"（get_sessionsに出ない）。{_ended_cause(rows, now)}"
                     ),
                 )
             )
