@@ -186,3 +186,77 @@ def test_a_broken_reply_to_a_write_says_it_may_have_gone_through(payload):
     finally:
         thread.join(5)
     assert received[0].startswith(b"POST /api/asks/5/answer")
+
+
+_OLD_BOARD = {
+    "generated_at": "2026-12-22 00:00:00",
+    "activities": [
+        {"id": 1, "title": "[統合] 束ねた作業", "status": "in_progress", "tags": ["domain:x"], "parents": [], "children": [2, 3], "blocks": []},
+        {"id": 2, "title": "先にやる", "status": "in_progress", "tags": ["domain:x"], "parents": [1], "children": [], "blocks": [3]},
+        {"id": 3, "title": "後でやる", "status": "pending", "tags": ["domain:x"], "parents": [1], "children": [], "blocks": []},
+    ],
+    "counts": {"ask": 1},
+    "kind_labels": {"ask": "人の回答待ち"},
+}
+_OLD_ASKS = {"asks": [{"id_raw": 9, "question": "どちらにする？", "context": "", "choices": None, "status": "open",
+                       "blocks": [{"id_raw": 2, "title": "先にやる", "status": "in_progress"}]}], "total_count": 1}
+
+
+def _old_server() -> _Stub:
+    """/api/board も題・一言のルートも無い、前の版のサーバー（無いルートはStarletteと同じ素の404）。"""
+    return _Stub(routes={
+        ("GET", "/api/board"): (404, {"detail": "Not Found"}),
+        ("GET", "/api/activities/board"): (200, _OLD_BOARD),
+        ("GET", "/api/asks"): (200, _OLD_ASKS),
+        ("POST", "/api/activities/2/title"): (404, {"detail": "Not Found"}),
+        ("POST", "/api/activities/2/message"): (405, {"detail": "Method Not Allowed"}),
+        ("POST", "/api/activities/5/title"): (404, {"error": {"code": "NOT_FOUND", "message": "Activity with id 5 not found"}}),
+    })
+
+
+def test_old_server_without_the_board_route_is_read_from_its_two_lists():
+    s = _old_server()
+    try:
+        client = CalmClient(s.url)
+        data = client.snapshot()
+        again = client.snapshot()
+    finally:
+        s.close()
+    assert data["legacy_server"] is True and again["legacy_server"] is True
+    acts = {a["id"]: a for a in data["activities"]}
+    assert acts[1]["is_orch"] and not acts[2]["is_orch"]
+    assert acts[2]["unblocks"] == 1 and acts[2]["sessions"] == [] and acts[2]["session"] is None
+    ask = data["asks"][0]
+    assert ask["unblocks_ids"] == [3]
+    assert [p["id"] for p in ask["path"]] == [1, 2]
+    assert ask["version"]
+    assert data["ask_counts"]["open"] == 1
+    # 前の版だと分かったら /api/board は聞き直さない
+    assert [path for _, path, _ in s.requests].count("/api/board?resting=false") == 1
+
+
+def test_rename_and_message_on_an_old_server_say_a_newer_server_is_needed():
+    s = _old_server()
+    try:
+        client = CalmClient(s.url)
+        with pytest.raises(CalmError, match="Needs a newer CALM server") as renamed:
+            client.rename(2, "新しい題")
+        with pytest.raises(CalmError, match="Needs a newer CALM server"):
+            client.send_message(2, "進んでる？")
+        # 作業が無い（APIの形の404）はそのまま伝える
+        with pytest.raises(CalmError, match="not found") as missing:
+            client.rename(5, "x")
+    finally:
+        s.close()
+    assert renamed.value.route_missing and not missing.value.route_missing
+
+
+def test_a_board_route_refusal_that_is_not_a_missing_route_is_not_read_as_an_old_server():
+    s = _Stub(routes={("GET", "/api/board"): (500, {"error": {"code": "DATABASE_ERROR", "message": "internal error"}})})
+    try:
+        client = CalmClient(s.url)
+        with pytest.raises(CalmError, match="500"):
+            client.snapshot()
+    finally:
+        s.close()
+    assert client.legacy is False

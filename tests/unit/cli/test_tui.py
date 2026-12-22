@@ -798,3 +798,39 @@ async def test_f_opens_a_filter_picker_and_enter_applies_the_choice(tmp_path):
         await pilot.press("enter")
         await pilot.pause()
         assert not state.filters_active()
+
+
+# ---- 前の版のサーバー ----
+
+
+class _OldServerClient(FakeClient):
+    """/api/board の無い前の版のサーバーから読んだのと同じ形（legacy_server付き、セッション欄なし）。"""
+
+    def snapshot(self, include_resting: bool = False) -> dict:
+        data = super().snapshot(include_resting)
+        for act in data["activities"]:
+            act["session"] = None
+            act["sessions"] = []
+        data["legacy_server"] = True
+        return data
+
+
+@pytest.mark.asyncio
+async def test_on_an_old_server_rename_and_message_are_hidden_and_say_why(tmp_path):
+    from src.cli.tui.widgets.overview import Overview
+
+    client, app = make_app(tmp_path, client=_OldServerClient())
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        assert "Needs a newer CALM server" in app.message[0]
+        await click_row(pilot, app.dashboard_tab.rows("dash-standalone"), 51)
+        labels = [str(b.label) for b in app.dashboard_tab.query_one(Overview).query(Button)]
+        assert "Open" in labels and "Rename" not in labels and "Message" not in labels
+        await pilot.press("R")
+        await pilot.pause()
+        assert not isinstance(app.screen, RenameDialog)
+        await pilot.press("m")
+        await pilot.pause()
+        assert not isinstance(app.screen, MessageDialog)
+        assert "Needs a newer CALM server" in app.message[0]
+        assert client.sent == []

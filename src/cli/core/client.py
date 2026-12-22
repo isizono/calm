@@ -14,11 +14,15 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 
+from src.cli.core import compat
 from src.http_config import HTTP_HOST, HTTP_PORT
 
 DEFAULT_URL = f"http://{HTTP_HOST}:{HTTP_PORT}"
 _TIMEOUT_SECONDS = 10.0
 _MAX_LIMIT = 100
+# 前の版のサーバーに無いルートを叩いたときの状態コード
+_MISSING_ROUTE = (404, 405)
+NEEDS_NEWER_SERVER = "Needs a newer CALM server"
 
 # 表示の切り替え先。名前は画面に出す。
 VIEW_OPEN = "open"
@@ -39,6 +43,8 @@ class CalmError(Exception):
     """
 
     status: int | None = None
+    # サーバーにそのルートが無かった（404・405で、APIのエラーの形でない）。前の版のサーバー
+    route_missing: bool = False
 
 
 class CalmClient:
@@ -54,6 +60,8 @@ class CalmClient:
         self.timeout = timeout
         self.recover = recover
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # /api/board を持たない前の版のサーバーだと分かったか（snapshotが読み替えに切り替える）
+        self.legacy = False
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
         try:
@@ -88,8 +96,10 @@ class CalmClient:
             with self._opener.open(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            refused = CalmError(_describe_http_error(e))
+            message, from_api = _describe_http_error(e)
+            refused = CalmError(message)
             refused.status = e.code
+            refused.route_missing = e.code in _MISSING_ROUTE and not from_api
             raise refused from e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             # 届いたかどうか分からない書き込み（タイムアウト）は再送しない
@@ -144,12 +154,32 @@ class CalmClient:
         return int(result.get("total_count", 0))
 
     def snapshot(self, include_resting: bool = False) -> dict:
-        """作業と回答待ちのaskを同じ瞬間でまとめて読む（/api/board）。"""
-        query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
-        result = self._request("GET", "/api/board?" + query)
-        if not isinstance(result.get("activities"), list) or not isinstance(result.get("asks"), list):
-            raise CalmError("The server reply has no activities or asks (update the plugin to read it)")
-        return result
+        """作業と回答待ちのaskを同じ瞬間でまとめて読む（/api/board）。
+
+        /api/board を持たない前の版のサーバーなら、作業の一覧とaskの一覧から手元で組み立てる
+        （compat.build_snapshot。``legacy_server`` が付く）。一度そうと分かったら、この
+        クライアントの間は /api/board を問い合わせ直さない。"""
+        if not self.legacy:
+            query = urllib.parse.urlencode({"resting": "true" if include_resting else "false"})
+            try:
+                result = self._request("GET", "/api/board?" + query)
+            except CalmError as e:
+                if not e.route_missing:
+                    raise
+                self.legacy = True
+            else:
+                if not isinstance(result.get("activities"), list) or not isinstance(result.get("asks"), list):
+                    raise CalmError("The server reply has no activities or asks (update the plugin to read it)")
+                return result
+        board = self.board(include_resting)
+        asks = self._request("GET", "/api/asks?" + urllib.parse.urlencode({"status": "open", "limit": _MAX_LIMIT}))
+        if not isinstance(asks.get("asks"), list):
+            raise CalmError("The server reply has no asks")
+        try:
+            triage = self.count(VIEW_TRIAGE)
+        except CalmError:
+            triage = 0
+        return compat.build_snapshot(board, asks, triage)
 
     def answer(
         self,
@@ -191,14 +221,27 @@ class CalmClient:
 
     def rename(self, activity_id: int, title: str) -> dict:
         """作業の題を付け直す（サーバーがupdate_activityと同じ検証をする）。"""
-        return self._request("POST", f"/api/activities/{int(activity_id)}/title", {"title": title})
+        return self._newer_only(lambda: self._request("POST", f"/api/activities/{int(activity_id)}/title", {"title": title}))
 
     def send_message(self, activity_id: int, text: str, session_id: str | None = None, alias: str | None = None) -> dict:
         """作業のセッションへ一言送る。サーバーはaskとして積んで人の回答にし、待っているセッションが拾う。"""
         body: dict = {"text": text, "session_id": session_id}
         if alias:
             body["alias"] = alias
-        return self._request("POST", f"/api/activities/{int(activity_id)}/message", body)
+        return self._newer_only(lambda: self._request("POST", f"/api/activities/{int(activity_id)}/message", body))
+
+    @staticmethod
+    def _newer_only(call: Callable[[], dict]) -> dict:
+        """前の版のサーバーに無いルート。無ければ（404・405）その旨の一行にして返す。"""
+        try:
+            return call()
+        except CalmError as e:
+            if e.route_missing:
+                missing = CalmError(NEEDS_NEWER_SERVER)
+                missing.status = e.status
+                missing.route_missing = True
+                raise missing from e
+            raise
 
     def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
         return self._request(
@@ -242,7 +285,8 @@ def _check_triage_supported(result: dict) -> None:
             raise CalmError("The server does not support the triage filter yet (update the plugin to use it)")
 
 
-def _describe_http_error(error: urllib.error.HTTPError) -> str:
+def _describe_http_error(error: urllib.error.HTTPError) -> tuple[str, bool]:
+    """画面に出す一行と、サーバーのAPIが返したエラーの形だったか。"""
     raw = b""
     try:
         raw = error.read()
@@ -260,10 +304,10 @@ def _describe_http_error(error: urllib.error.HTTPError) -> str:
         message = raw.decode("utf-8", errors="replace").strip()
     if error.code == 404 and not from_api:
         # 取り下げ・見送りのルートが無い古いサーバー
-        return "The server does not support this action yet (update the plugin to use it)"
+        return "The server does not support this action yet (update the plugin to use it)", False
     if error.code == 400 and message == "Invalid host header":
-        return "The server refused the Host header. Connect to localhost or 127.0.0.1"
-    return f"The server refused ({error.code}): {message or error.reason}"
+        return "The server refused the Host header. Connect to localhost or 127.0.0.1", from_api
+    return f"The server refused ({error.code}): {message or error.reason}", from_api
 
 
 _PR_STATE_LABELS = {"MERGED": "merged", "CLOSED": "closed"}

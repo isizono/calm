@@ -152,6 +152,8 @@ class Snapshot:
         self.ask_counts: dict = dict(data.get("ask_counts") or {})
         self.kind_labels: dict = dict(data.get("kind_labels") or {})
         self.version: str | None = data.get("version")
+        # /api/board を持たない前の版のサーバーから組み立てたもの（題の付け直し・一言は使えない）
+        self.legacy: bool = bool(data.get("legacy_server"))
         self.generated_at: str | None = data.get("generated_at")
         self._queue: list[QueueItem] | None = None
         self._integrated: bool | None = None

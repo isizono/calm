@@ -137,6 +137,8 @@ class Overview(Vertical):
         self.activity_id: int | None = None
         self._buttons: list[str] = []
         self._markdown = ""
+        # つないだサーバーに無い操作（前の版のサーバーでの題の付け直し・一言）はボタンを出さない
+        self.hidden_actions: frozenset[str] = frozenset()
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="ov-scroll"):
@@ -160,6 +162,7 @@ class Overview(Vertical):
             self._markdown = markdown
             md.update(markdown).call_next(md)
         self.query_one("#ov-body", Static).update(palette.lines(body) if body else "")
+        buttons = [b for b in buttons if b not in self.hidden_actions]
         if buttons != self._buttons:
             self._buttons = buttons
             bar = self.query_one("#ov-actions", Horizontal)

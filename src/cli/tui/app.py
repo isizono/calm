@@ -34,7 +34,7 @@ from src.cli.core.answer import (
     DraftStore,
     Submit,
 )
-from src.cli.core.client import CalmError, pr_state
+from src.cli.core.client import NEEDS_NEWER_SERVER, CalmError, pr_state
 from src.cli.core.model import RUN, Snapshot, elapsed_text, node_glyph, node_kind
 from src.cli.core.text import local_time, text_width, truncate
 from src.cli.core.work import STATUS_LABELS, Effect
@@ -74,6 +74,9 @@ TAB_HINTS: dict[str, list[tuple[str, str]]] = {
     "asks": [("a", "answer")],
     "list": [("/", "search"), ("f", "filter")],
 }
+# 前の版のサーバー（/api/board が無い）では使えない操作
+NEWER_SERVER_ACTIONS = frozenset({ACT_RENAME, ACT_MESSAGE})
+LEGACY_NOTE = f"{NEEDS_NEWER_SERVER} to rename work or message its session"
 NARROW_WIDTH = 100
 QUIT_WINDOW_SECONDS = 3.0
 MESSAGE_SECONDS = 8.0
@@ -220,8 +223,13 @@ class CalmApp(App):
         self.call_from_thread(self.apply_snapshot, data)
 
     def apply_snapshot(self, data: dict) -> None:
+        # 前の版のサーバーだと分かった最初の読み込みで一度だけ、使えない操作を知らせる
+        first_legacy = bool(data.get("legacy_server")) and not (self.loaded and self.snapshot.legacy)
         self.snapshot = Snapshot(data)
         self.loaded = True
+        hidden = NEWER_SERVER_ACTIONS if self.snapshot.legacy else frozenset()
+        for overview in self.query(Overview):
+            overview.hidden_actions = hidden
         self.dashboard_tab.update_from(self.snapshot)
         self.graph_tab.update_from(self.snapshot)
         self.ask_tab.update_from(self.snapshot)
@@ -230,6 +238,8 @@ class CalmApp(App):
         self._render_running()
         self._render_hints()
         self._prune_drafts()
+        if first_legacy:
+            self.notify_message(LEGACY_NOTE, "warn")
 
     def _prune_drafts(self) -> None:
         snapshot = self.snapshot
@@ -438,7 +448,15 @@ class CalmApp(App):
             self.notify_message("Select a work first", "warn")
         return act
 
+    def _newer_server_or_warn(self) -> bool:
+        if self.snapshot.legacy:
+            self.notify_message(LEGACY_NOTE, "warn")
+            return False
+        return True
+
     def rename_activity(self, activity_id: int | None) -> None:
+        if not self._newer_server_or_warn():
+            return
         act = self._activity_or_warn(activity_id)
         if act is None:
             return
@@ -451,6 +469,8 @@ class CalmApp(App):
         self.push_screen(RenameDialog(aid, str(act.get("title") or "")), done)
 
     def message_activity(self, activity_id: int | None) -> None:
+        if not self._newer_server_or_warn():
+            return
         act = self._activity_or_warn(activity_id)
         if act is None:
             return
