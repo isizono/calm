@@ -8,7 +8,16 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from src.services.citations_pure import truncate_keeping_cites
+from src.services.readable_id import strip_entity_id_inplace
+
 BOARD_TAG = "board"
+# check_inで題を出す問いの件数と、1件の題の上限文字数
+CHECKIN_QUESTIONS_MAX = 3
+CHECKIN_QUESTION_TITLE_MAX_CHARS = 60
+
+_ANSWER_GUIDE = "答えを知っていれば返事を書いてください（add_logsのreply_toに問いのid）。"
+_OWN_REPLIED_GUIDE = "自分の問いの返事はget_logsで読み、答えを受け入れる記録のcloses_questionsで閉じる。"
 # 誰も呼ばずに置いた問いの「呼んだ相手」
 ASKED_NOBODY = "なし"
 
@@ -149,3 +158,76 @@ def marks_for_logs_with_conn(conn: sqlite3.Connection, log_ids: list[int]) -> di
     ):
         marks.setdefault(row["log_id"], {})["reply_to"] = row["question_log_id"]
     return marks
+
+
+def open_questions_for_checkin(
+    conn: sqlite3.Connection, activity_id: int, topic_ids: list[int], session_id: str | None
+) -> dict | None:
+    """check_inに出す開いた問い。該当が無ければNone。
+
+    対象は、作業の関連topic(topic_ids)とその隣のtopicのうち素タグboardのものに置かれた問いと、
+    この作業から出した問い。自分の問い（この作業かこのセッションから出したもの）にはmineと
+    返事の有無を付け、返事のある自分の問い・自分の問い・新しい順に並べる。自分の問いで枠が
+    埋まっても、他の問いがあれば最後の1枠はそれに回す（拾える問いを隠し続けないため）。
+    """
+    nearby = set(topic_ids)
+    if topic_ids:
+        placeholders = ",".join("?" * len(topic_ids))
+        nearby.update(
+            row["target_id"]
+            for row in conn.execute(
+                "SELECT target_id FROM relations_view WHERE source_type = 'topic' "
+                f"AND target_type = 'topic' AND source_id IN ({placeholders})",
+                topic_ids,
+            )
+        )
+    placeholders = ",".join("?" * len(nearby))
+    in_scope = "q.activity_id = ?"
+    if nearby:
+        # 投稿の親topicはrelationsのbelongs_toが持つ
+        in_scope += (
+            " OR EXISTS (SELECT 1 FROM relations r"
+            " JOIN topic_tags tt ON tt.topic_id = r.target_id JOIN tags t ON t.id = tt.tag_id"
+            " WHERE r.source_type = 'log' AND r.source_id = q.log_id AND r.target_type = 'topic'"
+            f" AND r.relation_type = 'belongs_to' AND r.target_id IN ({placeholders})"
+            " AND t.namespace = '' AND t.name = ?)"
+        )
+    params: list[Any] = [session_id, activity_id, activity_id, *([*nearby, BOARD_TAG] if nearby else [])]
+    rows = conn.execute(
+        f"""SELECT q.log_id, l.title,
+                   COALESCE(q.session_id = ?, 0) OR COALESCE(q.activity_id = ?, 0) AS mine,
+                   EXISTS (SELECT 1 FROM board_replies r JOIN discussion_logs rl ON rl.id = r.log_id
+                           WHERE r.question_log_id = q.log_id AND rl.retracted_at IS NULL) AS replied
+            FROM board_questions q JOIN discussion_logs l ON l.id = q.log_id
+            WHERE {OPEN_QUESTION_SQL} AND ({in_scope})
+            ORDER BY (mine AND replied) DESC, mine DESC, q.log_id DESC""",
+        params,
+    ).fetchall()
+    if not rows:
+        return None
+    shown = rows[:CHECKIN_QUESTIONS_MAX]
+    if all(row["mine"] for row in shown):
+        other = next((row for row in rows[CHECKIN_QUESTIONS_MAX:] if not row["mine"]), None)
+        if other is not None:
+            shown = [*shown[:-1], other]
+    items = []
+    for row in shown:
+        title = row["title"]
+        if len(title) > CHECKIN_QUESTION_TITLE_MAX_CHARS:
+            title = truncate_keeping_cites(title, CHECKIN_QUESTION_TITLE_MAX_CHARS) + "…"
+        item = {"id": row["log_id"], "title": title}
+        if row["mine"]:
+            item.update(mine=True, replied=bool(row["replied"]))
+        strip_entity_id_inplace(item)
+        items.append(item)
+    guide = []
+    if any(not row["mine"] for row in shown):
+        guide.append(_ANSWER_GUIDE)
+    if any(row["mine"] and row["replied"] for row in shown):
+        guide.append(_OWN_REPLIED_GUIDE)
+    result: dict = {"items": items}
+    if len(rows) > len(shown):
+        result["more"] = len(rows) - len(shown)
+    if guide:
+        result["guide"] = "".join(guide)
+    return result
