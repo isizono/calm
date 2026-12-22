@@ -4,7 +4,12 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import human_voice, subject_service, wait_evidence_service, warning_service
+from src.services import (
+    human_voice,
+    subject_service,
+    wait_evidence_service,
+    warning_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
