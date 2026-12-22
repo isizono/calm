@@ -208,6 +208,7 @@ name = "calm"
 version = "1.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "canon-protocol" },
     { name = "fastmcp" },
     { name = "filelock" },
     { name = "httpx2" },
@@ -216,7 +217,6 @@ dependencies = [
     { name = "sentence-transformers" },
     { name = "sqlite-vec" },
     { name = "yoyo-migrations" },
-    { name = "zone-protocol" },
 ]
 
 [package.dev-dependencies]
@@ -231,6 +231,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "canon-protocol", git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=9ab2820" },
     { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "filelock", specifier = ">=3.24.3" },
     { name = "httpx2", specifier = ">=2.10.0" },
@@ -239,7 +240,6 @@ requires-dist = [
     { name = "sentence-transformers", specifier = ">=5,<6" },
     { name = "sqlite-vec", specifier = ">=0.1.6,<0.2" },
     { name = "yoyo-migrations", specifier = ">=9,<10" },
-    { name = "zone-protocol", git = "https://github.com/isizono/docvec?subdirectory=packages%2Fzone-protocol&rev=47aa318" },
 ]
 
 [package.metadata.requires-dev]
@@ -251,6 +251,11 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.5.0" },
     { name = "ruff", specifier = ">=0.16.10" },
 ]
+
+[[package]]
+name = "canon-protocol"
+version = "1.0.0"
+source = { git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=9ab2820#9ab2820b91b06ecea9601e625c026c4d7cd07a5f" }
 
 [[package]]
 name = "certifi"
@@ -2649,8 +2654,3 @@ sdist = { url = "https://files.pythonhosted.org/packages/e3/02/0f2892c661036d50e
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2e/54/647ade08bf0db230bfea292f893923872fd20be6ac6f53b2b936ba839d75/zipp-3.23.0-py3-none-any.whl", hash = "sha256:071652d6115ed432f5ce1d34c336c0adfd6a884660d1e9712a256d3d3bd4b14e", size = 10276, upload-time = "2025-06-08T17:06:38.034Z" },
 ]
-
-[[package]]
-name = "zone-protocol"
-version = "1.0.0"
-source = { git = "https://github.com/isizono/docvec?subdirectory=packages%2Fzone-protocol&rev=47aa318#47aa31889bea942a504f7170c6fc2041a0dd76e1" }

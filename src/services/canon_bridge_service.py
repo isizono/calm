@@ -1,17 +1,17 @@
-"""CALMとzone（チームの公式文書置き場）をつなぐ。
+"""CALMとcanon（チームの公式文書置き場）をつなぐ。
 
-zoneとのやりとりの形（記録の書き方・HTTPの道筋）はCALMの中には持たず、部品
-``zone_protocol`` に任せる。ここでやるのは、CALMの記録を ``zone_protocol`` の
+canonとのやりとりの形（記録の書き方・HTTPの道筋）はCALMの中には持たず、部品
+``canon_protocol`` に任せる。ここでやるのは、CALMの記録を ``canon_protocol`` の
 Document に直すことと、手元の一覧ファイル（載せていいもの）に従って上げ直すことだけ。
 
 設定（環境変数）:
 
-- ``CALM_ZONE_URL``: zoneサーバーのURL。未設定ならzoneまわりは一切動かない
-- ``CALM_ZONE_TOKEN``: zoneで発行したトークン
-- ``CALM_ZONE_PUBLISH_LIST``: 一覧ファイルのパス（既定はDBと同じフォルダの ``zone-publish.txt``）
-- ``CALM_ZONE_SYNC_INTERVAL``: 自動の上げ直しの間隔（秒、既定300。0で止める）
+- ``CALM_CANON_URL``: canonサーバーのURL。未設定ならcanonまわりは一切動かない
+- ``CALM_CANON_TOKEN``: canonで発行したトークン
+- ``CALM_CANON_PUBLISH_LIST``: 一覧ファイルのパス（既定はDBと同じフォルダの ``canon-publish.txt``）
+- ``CALM_CANON_SYNC_INTERVAL``: 自動の上げ直しの間隔（秒、既定300。0で止める）
 
-最後に上げた版は、DBと同じフォルダの ``zone-state.json`` に持つ（DBの形は変えない）。
+最後に上げた版は、DBと同じフォルダの ``canon-state.json`` に持つ（DBの形は変えない）。
 """
 
 from __future__ import annotations
@@ -24,22 +24,22 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from zone_protocol import (
+from canon_protocol import (
     DEFAULT_FILENAME,
     STATUS_MERGED,
     STATUS_REJECTED,
     Answer,
+    CanonClient,
+    CanonError,
     Conflict,
     Document,
     EditRequest,
     ProtocolError,
     Question,
-    ZoneClient,
-    ZoneError,
     compute_version,
     parse_publish_list,
 )
-from zone_protocol.publish_list import Entry
+from canon_protocol.publish_list import Entry
 
 from src.db import get_connection, get_db_path, row_to_dict
 from src.env_compat import env_get
@@ -50,26 +50,26 @@ from src.services.export_candidate_service import _fetch_rows_for_type_with_conn
 
 logger = logging.getLogger(__name__)
 
-STATE_FILENAME = "zone-state.json"
+STATE_FILENAME = "canon-state.json"
 DEFAULT_SYNC_INTERVAL = 300
-PULLED_TAGS = ["domain:zone"]
+PULLED_TAGS = ["domain:canon"]
 
 _lock = threading.Lock()
 
 
-class ZoneNotConfigured(RuntimeError):
+class CanonNotConfigured(RuntimeError):
     pass
 
 
 def is_configured() -> bool:
-    return bool(env_get("CALM_ZONE_URL"))
+    return bool(env_get("CALM_CANON_URL"))
 
 
-def make_client() -> ZoneClient:
-    url = env_get("CALM_ZONE_URL")
+def make_client() -> CanonClient:
+    url = env_get("CALM_CANON_URL")
     if not url:
-        raise ZoneNotConfigured("CALM_ZONE_URL が設定されていない")
-    return ZoneClient(url, env_get("CALM_ZONE_TOKEN"))
+        raise CanonNotConfigured("CALM_CANON_URL が設定されていない")
+    return CanonClient(url, env_get("CALM_CANON_TOKEN"))
 
 
 def _data_dir() -> Path:
@@ -77,7 +77,7 @@ def _data_dir() -> Path:
 
 
 def publish_list_path() -> Path:
-    configured = env_get("CALM_ZONE_PUBLISH_LIST")
+    configured = env_get("CALM_CANON_PUBLISH_LIST")
     return Path(configured).expanduser() if configured else _data_dir() / DEFAULT_FILENAME
 
 
@@ -86,7 +86,7 @@ def state_path() -> Path:
 
 
 def sync_interval() -> int:
-    raw = env_get("CALM_ZONE_SYNC_INTERVAL", str(DEFAULT_SYNC_INTERVAL))
+    raw = env_get("CALM_CANON_SYNC_INTERVAL", str(DEFAULT_SYNC_INTERVAL))
     try:
         return max(0, int(raw))
     except ValueError:
@@ -103,7 +103,7 @@ def _load_state() -> dict[str, dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        logger.warning("zone-state.json を読めないので空として扱う", exc_info=True)
+        logger.warning("canon-state.json を読めないので空として扱う", exc_info=True)
         return {}
     pushed = data.get("pushed") if isinstance(data, dict) else None
     return pushed if isinstance(pushed, dict) else {}
@@ -122,7 +122,7 @@ _TYPES = ("material", "decision", "topic", "log")
 
 
 def _readable(conn, text: str | None) -> str:
-    """本文の内部参照を、zoneの読み手に通じる形（題名だけ）にする。"""
+    """本文の内部参照を、canonの読み手に通じる形（題名だけ）にする。"""
     if not text:
         return ""
     step1, _ = convert_raw_to_cite(text, target_validator=lambda t, i: check_target_exists(conn, t, i))
@@ -134,7 +134,7 @@ def _readable(conn, text: str | None) -> str:
 def render_calm_record(conn, etype: str, entity_id: int) -> tuple[str, str] | None:
     """CALMの記録を (題, 本文) にする。無い・取り消し済みなら None。"""
     if etype not in _TYPES:
-        raise ValueError(f"zoneに載せられない種類: {etype}")
+        raise ValueError(f"canonに載せられない種類: {etype}")
     rows = _fetch_rows_for_type_with_conn(conn, etype, [entity_id])
     if not rows:
         return None
@@ -206,12 +206,12 @@ class PublishReport:
         return {k: v for k, v in self.__dict__.items() if v or k in ("unchanged", "dry_run")}
 
 
-def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
+def publish(dry_run: bool = False, client: CanonClient | None = None) -> dict:
     """一覧に従って、変わったものを上げ、一覧から外れたものを下ろす。
 
-    上げるときは、前回上げた版を Base-Version に付ける。zone側で先に変わっていれば
-    409が返るので、上書きせず conflicts に積む（zoneの今の版が上げようとした版と同じなら、
-    前回の上げが届いていたとみなして済みにする）。zone側で担当が別の人に替わっていると
+    上げるときは、前回上げた版を Base-Version に付ける。canon側で先に変わっていれば
+    409が返るので、上書きせず conflicts に積む（canonの今の版が上げようとした版と同じなら、
+    前回の上げが届いていたとみなして済みにする）。canon側で担当が別の人に替わっていると
     403が返り、errors に積む。
     状態ファイルは1件上げるたび・下ろすたびに書き、途中で止まっても上げた分は覚えておく。
     """
@@ -276,7 +276,7 @@ def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
             space, path = target.split(":", 1)
             try:
                 client.delete_document(space, path)  # type: ignore[union-attr]
-            except ZoneError as e:
+            except CanonError as e:
                 if e.status != 404:
                     report.errors.append({"target": target, "message": str(e)})
                     continue
@@ -290,7 +290,7 @@ def publish(dry_run: bool = False, client: ZoneClient | None = None) -> dict:
 
 
 def _already_there(client, doc: Document) -> bool:
-    """409のとき、zoneの今の版が上げようとした版と同じか（前回の上げが届いていたか）。"""
+    """409のとき、canonの今の版が上げようとした版と同じか（前回の上げが届いていたか）。"""
     try:
         return client.get_document(doc.space, doc.path).version == doc.version
     except Exception:  # noqa: BLE001
@@ -325,23 +325,23 @@ def my_questions() -> list[dict]:
 
 
 def pull(space: str, path: str) -> dict:
-    """zoneの文書を取り寄せ、そのときの写しをCALMの資材として残す（読むだけの写し）。
+    """canonの文書を取り寄せ、そのときの写しをCALMの資材として残す（読むだけの写し）。
 
-    出どころ（source）には、どの文書のどの版かを書く。zone側が後で変わっても、
+    出どころ（source）には、どの文書のどの版かを書く。canon側が後で変わっても、
     この写しは書き換えない（使ったときの中身を残すため）。
     """
     from src.services.material_service import add_material
 
     doc = make_client().get_document(space, path)
-    source = f"zone:{doc.space}:{doc.path}@{doc.version}"
+    source = f"canon:{doc.space}:{doc.path}@{doc.version}"
     title = (doc.title or doc.path)[:28]
     content = (
-        f"zoneの文書 {doc.space}:{doc.path} の写し（版 {doc.version}"
+        f"canonの文書 {doc.space}:{doc.path} の写し（版 {doc.version}"
         + (f"、更新 {doc.updated}" if doc.updated else "")
-        + "）。読むだけの写しで、直すときはzoneに修正依頼を出す。\n\n"
+        + "）。読むだけの写しで、直すときはcanonに修正依頼を出す。\n\n"
         + doc.body
     )
-    result = add_material(title=f"[zone] {title}", content=content, tags=PULLED_TAGS, source=source)
+    result = add_material(title=f"[canon] {title}", content=content, tags=PULLED_TAGS, source=source)
     return {"material": result, "space": doc.space, "path": doc.path, "version": doc.version, "editor": doc.editor}
 
 
@@ -380,12 +380,12 @@ def _source_of_target(target: str) -> str | None:
 
 
 def merge_edit_request(request_id: str) -> dict:
-    """修正依頼を手元に取り込み、zoneでは取り込み済みにする。
+    """修正依頼を手元に取り込み、canonでは取り込み済みにする。
 
     取り込めるのは、出どころがCALMの資材か一覧のフォルダのmdファイルのものだけ。
     決定・トピック・ログは書き換えない（決定は新しい決定で置き換えるもの）。
     手元の今の版が依頼の Base-Version と違えば、先に手元が変わっているので止める。
-    取り込んだ中身は、次の上げ直しでzoneに載る。
+    取り込んだ中身は、次の上げ直しでcanonに載る。
     """
     client = make_client()
     req = client.get_edit_request(request_id)
@@ -406,7 +406,7 @@ def merge_edit_request(request_id: str) -> dict:
         if compute_version(*current) != req.base_version:
             return {"error": {"code": "CONFLICT", "message": "手元が依頼のもとにした版から変わっている"}}
         if _has_internal_references(material_id):
-            # zoneには参照を題名だけにした形で載っている。依頼の本文で上書きすると参照が消える。
+            # canonには参照を題名だけにした形で載っている。依頼の本文で上書きすると参照が消える。
             return {"error": {"code": "HAS_REFERENCES",
                               "message": "この資材は他の記録への参照を含むので、依頼の中身を見て手で直す"}}
         from src.services.material_service import update_material
@@ -457,9 +457,9 @@ def _sync_loop(interval: int, stop: threading.Event) -> None:
         try:
             report = publish()
             if report.get("pushed") or report.get("removed") or report.get("errors") or report.get("conflicts"):
-                logger.info("zone sync: %s", report)
+                logger.info("canon sync: %s", report)
         except Exception:  # noqa: BLE001 — 見張りは落とさない
-            logger.warning("zone sync failed", exc_info=True)
+            logger.warning("canon sync failed", exc_info=True)
 
 
 def start_sync_thread(stop: threading.Event | None = None) -> threading.Thread | None:
@@ -471,6 +471,6 @@ def start_sync_thread(stop: threading.Event | None = None) -> threading.Thread |
     if _sync_thread is not None and _sync_thread.is_alive():
         return _sync_thread
     _sync_thread = threading.Thread(target=_sync_loop, args=(interval, stop or threading.Event()),
-                                    name="zone-sync", daemon=True)
+                                    name="canon-sync", daemon=True)
     _sync_thread.start()
     return _sync_thread
