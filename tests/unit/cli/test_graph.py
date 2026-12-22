@@ -159,7 +159,7 @@ def test_edges_never_overwrite_node_text_in_crossing_prone_layouts():
 def test_a_long_edge_runs_through_its_own_row_past_the_middle_column():
     nodes, edges = graph.build(_snap(), 1)
     plan = graph.layout(nodes, edges)
-    # 画像の縮小処理と検索の計測（段2）から投稿機能のまとめ（段4）への線は、段3に通り道を1つ共にして抜ける
+    # 画像縮小の見直しと検索の計測（段2）から投稿機能のまとめ（段4）への線は、段3に通り道を1つ共にして抜ける
     vias = [v for v in plan.vias.values() if v.layer == 3]
     assert len(vias) == 1
     taken = {nodes[k].slot for k in (6, 7, 12)}
@@ -237,7 +237,7 @@ def test_overview_and_goal_tooltip_list_conditions_with_marks_and_no_count():
     assert body[start + 1:start + 6] == [
         "■ 画面のラフを作る",
         "□ 検索UIを組む",
-        "□ 旧検索ページを消す",
+        "□ 旧ページを消す",
         "□ スマホで表示を確かめる",
         "⊟ 旧URLの案内を書く",
     ]

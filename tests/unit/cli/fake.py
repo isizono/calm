@@ -329,7 +329,7 @@ def sample_world() -> World:
     w.act(1, "レシピ投稿の仕組みを作り直す", "children", orch=True, hours=1)
     w.act(2, "要望集め", "done", parent=1)
     w.act(3, "試験範囲を決める", "ask", parent=1, after=(2,))
-    w.act(4, "画像 縮小処理の見直し", "live", parent=1, after=(2,), host="build-box", started_min=12)
+    w.act(4, "画像縮小の見直し", "live", parent=1, after=(2,), host="build-box", started_min=12)
     w.act(5, "検索の計測", "live", parent=1, after=(2,), host="build-box", started_min=60)
     w.act(6, "タグの数", "dep", parent=1, after=(3,), reason="試験範囲を決める（人の回答待ち）")
     w.act(7, "CDNとのやりとり", "children", parent=1, after=(3,), orch=True)
@@ -343,7 +343,7 @@ def sample_world() -> World:
     w.act(20, "検索画面を作り直す", "children", orch=True, hours=0)
     w.act(21, "画面のラフを作る", "done", parent=20)
     w.act(22, "検索UIを組む", "live", parent=20, after=(21,), host="laptop", started_min=35)
-    w.act(23, "旧検索ページを消す", "dep", parent=20, after=(22,))
+    w.act(23, "旧ページを消す", "dep", parent=20, after=(22,))
 
     w.act(30, "公開前の準備を整える", "children", orch=True, hours=3)
     w.act(31, "ドメインの設定", "human", parent=30)

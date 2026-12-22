@@ -29,13 +29,13 @@ def test_ties_in_unblocks_go_oldest_first():
 
 def test_stuck_elsewhere_leaves_out_your_turn_orchs_and_work_waiting_on_you():
     titles = [a["title"] for a in _snap().stuck_elsewhere()]
-    assert titles == ["SSL証明書の更新", "旧検索ページを消す", "古い画像の掃除", "OGP画像の生成"]
+    assert titles == ["SSL証明書の更新", "旧ページを消す", "古い画像の掃除", "OGP画像の生成"]
 
 
 def test_running_puts_live_work_first_newest_start_first_and_counts_match():
     snap = _snap()
     assert [a["title"] for a in snap.running()] == [
-        "画像 縮小処理の見直し", "人気順の並べ替えを試す", "検索UIを組む", "検索の計測", "README の誤字を直す",
+        "画像縮小の見直し", "人気順の並べ替えを試す", "検索UIを組む", "検索の計測", "README の誤字を直す",
     ]
     assert snap.counts() == {"yours": 4, "asks": 3, "tasks": 1, "running": 5, "stuck": 4}
 

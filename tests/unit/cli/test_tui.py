@@ -473,10 +473,10 @@ async def test_node_tooltips_show_the_question_or_the_state_sessions_and_last_lo
         assert "E2Eテストの範囲" in ask_tip
         assert "全経路" in ask_tip  # 背景の頭も出す
         live_tip = graph.describe(4).plain
-        assert "画像 縮小処理の見直し" in live_tip
+        assert "画像縮小の見直し" in live_tip
         assert "Status  In progress" in live_tip
         assert "Claude · build-box" in live_tip
-        assert "Last  画像 縮小処理の見直しを進めた" in live_tip
+        assert "Last  画像縮小の見直しを進めた" in live_tip
         # マウスを載せると、その点の説明が出る
         view = graph.view
         await pilot.hover(view, offset=_cell_of(view, 3))
