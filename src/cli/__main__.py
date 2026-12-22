@@ -1,6 +1,6 @@
 """TUIの起動口。
 
-``python -m src.cli [--tab dashboard|graph|asks|list] [--url URL] [--list] [--here] [--ascii]``
+``python -m src.cli [--tab dashboard|graph|asks|list] [--url URL] [--list] [--here] [--ascii] [--check-mouse]``
 
 前の名前（now・ask）も受け付けて、dashboard・asks として開く。
 """
@@ -75,6 +75,11 @@ def build_parser(prog: str = "python -m src.cli") -> argparse.ArgumentParser:
         action="store_true",
         help="プラグインのインストール先に切り替えず、このチェックアウトのまま動かす（開発用）",
     )
+    parser.add_argument(
+        "--check-mouse",
+        action="store_true",
+        help="画面を開かず、この端末からマウスのクリックが届くかを確かめる（クリックが効かないとき用）",
+    )
     return parser
 
 
@@ -143,6 +148,11 @@ def _exit_on_signal(signum: int, frame: object) -> None:
 def main(argv: list[str] | None = None, *, prog: str = "python -m src.cli") -> int:
     raw_args = sys.argv[1:] if argv is None else argv
     args = build_parser(prog).parse_args(raw_args)
+    if args.check_mouse:
+        # サーバーにもインストール先の版にも用が無いので、ここで確かめて終わる
+        from src.cli.core import mouse_check
+
+        return mouse_check.run()
     if not args.here:
         installed = installed_cli_root(REPO_ROOT)
         if installed is not None:

@@ -841,3 +841,22 @@ async def test_on_an_old_server_rename_and_message_are_hidden_and_say_why(tmp_pa
         shown = [b.name for b in app.graph_tab.query("#node-actions Button").results(Button) if b.display]
         assert "rename" not in shown and "message" not in shown and "status" in shown
         assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_hint_bar_takes_clicks(tmp_path):
+    """下の案内の ? help をクリックするとヘルプが開く（キーを知らなくても動かせる）。"""
+    _, app = make_app(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        hints = app.query_one("#hints")
+        text = plain_text(hints)
+        x = text.index("? ") + 1
+        await pilot.click(hints, offset=(x, 0))
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+
+
+def plain_text(widget) -> str:
+    visual = widget.visual
+    return getattr(visual, "plain", str(visual))

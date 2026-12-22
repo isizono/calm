@@ -20,6 +20,7 @@ PANEL = "#232733"
 BORDER = "#343a4a"
 FG = "#c8cfe8"
 MUTED = "#7f87a6"
+KEY_BG = "#3b4261"
 DIM = "#5a6182"
 PRIMARY = "#7aa2f7"
 GOLD = "#e0af68"
@@ -104,7 +105,7 @@ _STYLES: dict[str, Style] = {
     "stalled": Style(color=RED),
     "focus": Style(color=BG, bgcolor=PRIMARY, bold=True),
     # 下の帯のキー
-    "key": Style(color=BG, bgcolor="#3b4261", bold=True),
+    "key": Style(color=BG, bgcolor=KEY_BG, bold=True),
     "keydesc": Style(color=MUTED),
     # メッセージ
     "info": Style(color=FG),

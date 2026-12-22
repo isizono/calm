@@ -21,6 +21,7 @@ from pathlib import Path
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.markup import escape
 from textual.widgets import Static, TabbedContent, TabPane
 
 from src.cli.core import glyphs
@@ -84,6 +85,16 @@ TAB_HINTS: dict[str, list[tuple[str, str]]] = {
 # 前の版のサーバー（/api/board が無い）では使えない操作
 NEWER_SERVER_ACTIONS = frozenset({ACT_RENAME, ACT_MESSAGE})
 LEGACY_NOTE = f"{NEEDS_NEWER_SERVER} to rename work or message its session"
+# 下の案内のうち、クリックでも動かせるもの（(キー, 説明) → 操作）
+HINT_ACTIONS: dict[tuple[str, str], str] = {
+    ("Enter", "jump"): "app.answer",
+    ("Enter", "answer"): "app.answer",
+    ("a", "answer"): "app.answer",
+    ("/", "search"): "app.search",
+    ("f", "filter"): "app.filter",
+    ("?", "help"): "app.help",
+    ("q", "quit"): "app.quit_guarded",
+}
 NARROW_WIDTH = 100
 QUIT_WINDOW_SECONDS = 3.0
 MESSAGE_SECONDS = 8.0
@@ -602,6 +613,10 @@ class CalmApp(App):
         tab = self.list_tab
         tab._run(tab.state.handle_key("/"))
 
+    def action_filter(self) -> None:
+        self.action_tab("list")
+        self.pick_filter()
+
     def pick_filter(self) -> None:
         """一覧の絞り込みを、上下で選ぶ窓から選ぶ。"""
         state = self.list_tab.state
@@ -681,7 +696,7 @@ class CalmApp(App):
             f"[@click=app.goto_stuck][{palette.MUTED}] {g(glyphs.KIND_GLYPHS['stalled'])} Stuck [bold]{n('stuck')}[/] [/][/]"
         )
         if loaded and self.snapshot.generated_at:
-            text += f"[{palette.DIM}]   loaded {local_time(self.snapshot.generated_at)[6:]} · r reload[/]"
+            text += f"[{palette.DIM}]   loaded {local_time(self.snapshot.generated_at)[6:]} · [@click=app.reload]r reload[/][/]"
         self.query_one("#header", Static).update(text)
 
     def _render_running(self) -> None:
@@ -720,11 +735,13 @@ class CalmApp(App):
             text, level, _ = self.message
             hints.update(palette.text([(" " + text, level)]))
             return
-        segments: list[tuple[str, str]] = [(" ", "")]
+        # 押せる案内（? help など）はクリックでも同じ操作になる
+        parts = [" "]
         for key, label in [("1-4", "tabs"), *TAB_HINTS.get(self.active_tab, []), ("?", "help"), ("q", "quit")]:
-            segments.append((f" {key} ", "key"))
-            segments.append((f" {label}  ", "keydesc"))
-        hints.update(palette.text(segments))
+            chunk = f"[bold {palette.BG} on {palette.KEY_BG}] {escape(key)} [/][{palette.MUTED}] {escape(label)}  [/]"
+            action = HINT_ACTIONS.get((key, label))
+            parts.append(f"[@click={action}]{chunk}[/]" if action else chunk)
+        hints.update("".join(parts))
 
 
 def run(client, *, tab: str = "dashboard", ascii: bool = False, drafts_path: Path | None = None) -> None:
