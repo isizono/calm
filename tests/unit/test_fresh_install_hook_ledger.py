@@ -24,3 +24,9 @@ def test_no_db_file_is_left_untouched(db_path):
 def test_db_without_sessions_table_passes_silently(db_path):
     sqlite3.connect(db_path).close()
     session_ledger_service.record_human_prompt("cli-a")
+
+
+def test_db_before_the_column_is_added_passes_silently(db_path):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE sessions (session_id TEXT, cli_session_id TEXT, ended_at TIMESTAMP)")
+    session_ledger_service.record_human_prompt("cli-a")
