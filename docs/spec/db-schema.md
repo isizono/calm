@@ -760,7 +760,23 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 カラム一覧・インデックス: `db-schema-tables.md` の `skill_cards`・`skill_card_deliveries`・`skill_card_sessions` 節参照。
 
-### 3.41 board_questions / board_replies
+### 3.41 warnings
+
+食い違いの警告と返事の欄。決定1件 × 宛先1件で1行。`decision_service.add_decisions`が決定を書いたとき、食い違うかもしれない作業（同じ線の終わっていない作業、置き換える決定のトピックの作業、線の外で記録が近い作業3件まで）が見つかれば、書いた窓への欄（`role='writer'`、`session_id`は書いた窓）と相手の作業ごとの欄（`role='partner'`）を置く。
+
+補足:
+- 宛先は窓ではなく作業にする。窓が死んでも警告は作業に残り、その作業に次にcheck_inした窓が受け取る
+- 相手の欄を相手の窓へ届けて数えるのは、人の声の印（`ask.decided_by="human"`）のある決定（`human_voice=1`）だけ。印の無い決定の相手の欄は、書いた窓に相手を見せるためだけに置く
+- 「確かめ中」は列に持たず、返事の無い行があることから導く
+- `delivered_*`は返事待ちを応答の先頭に初めて置いた時刻と窓。`missed_*`は返らなかったと数えた時刻と原因（`received_no_reply`・`ended_before_delivery`・`writer_no_reply`・`window_closed`。数えたときは`signal_events`に`custom:unanswered_warning`を1件積む）と、置いた時点で宛先の作業に生きた窓がいなかった印（`no_live_window`。台帳には積まない）。数えたあとに返事が来ても`missed_*`は残す
+- `asked_human_*`は、返事の無いままターンを終えた窓が最後の出力で人に頼みを出していた時刻と頼みの本文（届いていた警告だけ）。頼みが警告の中身に触れていれば（文字の並びの重なりで見る）`missed_*`を付けず台帳にも積まない。触れていなければ`missed_cause='asked_unrelated'`で数える。台帳の行の`context.fault`は、届いていた警告なら`silent`、届く前なら`undelivered`
+- 人が前の決定を置き換えると書いた決定（人の声＋`supersedes`）では、書いた窓の欄を最初から`verdict='supersede'`で置く
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human
+
+カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
+
+### 3.42 board_questions / board_replies
 
 掲示板（素タグ`board`のトピック）の投稿に付ける印。投稿の実体は`discussion_logs`のログで、`board_questions`は問いとして投稿したログ1件につき1行、`board_replies`は返事として投稿したログと返事先の問いを持つ。印の無いログはふつうの投稿。
 

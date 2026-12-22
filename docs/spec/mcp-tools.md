@@ -42,6 +42,7 @@ last-synced-migration: 0077
   - 結ばれたaskが無いとき: その場で聞いて決めた判断として、askを1件作る。`question`必須。作るaskは`origin='inline'`、振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id`にこのdecision、回答・振り分けの時刻は今）、`notify_wanted=0`。同じ問い（fingerprint一致）が受け箱で答えを待っている（openか、回答済みで振り分け前）なら、別の行を作らず`ITEM_ERROR`にして、そのaskのidを示して`answers_asks`に渡させる。回答本文は`chosen`、無ければdecisionの題（無ければ本文）。タグはdecisionの有効タグ（topicの継承込み）を`ask_tags`に写し、問いのembeddingはcommit後に足す。振り分け済みなので、同じ問いを後から`add_ask`で受け箱に積むと別の行になる
   - どちらも同じitemのSAVEPOINTの中で書くので、itemがエラーならaskも書かれない。created要素に`judged_asks`（`[{ask_id, created}]`。`created`は新しく作ったか）が付く
   - 人に選んでもらった決定・人に委ねられて選んだ決定に付ける。似た問いの過去の判断（誰が選んだか、推奨を覆したか）を後から引くための記録になる
+  - 食い違うかもしれない作業（同じ線の終わっていない作業、`supersedes`の決定のトピックの作業、線の外で記録が近い作業3件まで。書いた窓の作業は除く）が見つかれば、created要素に`conflict_check`（`{state: "確かめ中", partners: [作業の題], note}`。`note`は書いた窓の返事が残っているときだけ付き、人が前の決定を置き換えた決定では付かない）が付き、返事の欄（warnings）を置く。返事待ちはその応答から先頭に出続け、`reply_warning`で返す。人の声の決定なら相手の作業にも欄を置き、相手の窓の次の呼び出しの先頭に出す
   - `ask`の無いitemのcreated要素には`decided_by_missing`（誰が決めたかの印を求め、人の言葉なら印を付けて書き直し`supersedes`に入れるよう促す文）が付く。断らずに記録する
 
 **返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...], open_asks_this_may_answer?: [...], open_asks_this_may_answer_hint?}`。
@@ -303,6 +304,12 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `hint`は最後のnoteより後のstumbleが1件以上あるとき付く。
 
 ---
+
+### 2.40 reply_warning
+
+食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `unverifiable` | `supersede`。`supersede`は決定を書いた窓の欄だけ）・`reason`（1文、空不可）。書き直しもできる。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
+
+返事待ちは、どのツールの応答でも先頭に置く（`pending_warnings`に警告の番号）。構造化された値のある応答では、Claude Codeが値だけを窓に見せるので、同じ文を値の先頭の`warnings_text`にも置く。窓が返事を書くべき警告は、check_in先の作業に宛てた人の声の決定の欄と、自分が書いた決定の欄。返事を書かないままターンを終えるとStop hookが、返事を書かないまま窓が閉じると台帳の閉じる処理が、`signal_events`に`custom:unanswered_warning`を積む（原因つき、1件につき1回）。
 
 ## 3. 共通エンティティ型
 

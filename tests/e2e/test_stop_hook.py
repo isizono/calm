@@ -184,6 +184,33 @@ class TestBlockLimitForceApprove:
 
         assert not block_file.exists()
 
+    def test_block_limit_still_reads_transcript_and_does_not_block_again(self, env_setup):
+        """上限で通す回も、transcriptを読んでターン数と読んだ位置を進める（返らない警告の数え・heartbeatと同じ道を通る）。
+        check-inが無く猶予ターンを過ぎていても、その回は止めない。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "block_count_test-session").write_text("1")
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(text="response 1"),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("continue2"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result, stderr = _run_stop_hook(
+            str(transcript), "test-session", env_setup["env_override"],
+            return_stderr=True,
+        )
+        assert result == {}
+        assert "ブロック上限" in stderr
+        assert int((state_dir / "current_turn_test-session").read_text()) == 3
+        assert int((state_dir / "transcript_offset_test-session").read_text()) > 0
+
 
 class TestExceptionFailOpen:
     """例外発生時 → approve（フェイルオープン）"""
@@ -1091,6 +1118,58 @@ def _make_tool_result_entry(tool_use_id: str, content) -> dict:
         "type": "user",
         "message": {"content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": content}]},
     }
+
+
+class TestUnansweredWarningCountedAtTurnEnd:
+    """返事の無い警告を、Stop hook がターンの終わりに返らない警告として数える（上限で通す回も）"""
+
+    def _open_writer_warning(self) -> None:
+        from src.db import get_connection
+        from src.services.decision_service import add_decisions
+        from src.services.topic_service import add_topic
+
+        topic = add_topic("t", "d", tags=["domain:test"])["topic_id"]
+        did = add_decisions([{"topic_id": topic, "decision": "d", "reason": "r"}])["created"][0]["decision_id"]
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO sessions (session_id, id_kind, cli_session_id) VALUES ('win-x', 'bridge', 'test-session')"
+            )
+            conn.execute(
+                "INSERT INTO warnings (decision_id, role, session_id, delivered_at) "
+                "VALUES (?, 'writer', 'win-x', CURRENT_TIMESTAMP)",
+                (did,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _causes(self) -> list[str]:
+        from src.db import get_connection
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT context FROM signal_events WHERE kind = 'custom:unanswered_warning'"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [json.loads(r[0])["cause"] for r in rows]
+
+    @pytest.mark.parametrize("at_block_limit", [False, True])
+    def test_turn_end_counts_unanswered_warning(self, env_setup, temp_db, at_block_limit):
+        from src.env_compat import env_names
+
+        self._open_writer_warning()
+        if at_block_limit:
+            (Path(env_setup["state_dir"]) / "block_count_test-session").write_text("1")
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript([_make_user_entry("hi"), _make_assistant_entry(text="response")], transcript)
+        env = {**env_setup["env_override"], **{name: temp_db for name in env_names("CALM_DB_PATH")},
+               "DISCUSSION_DB_PATH": temp_db}
+
+        assert _run_stop_hook(str(transcript), "test-session", env) == {}
+        assert self._causes() == ["writer_no_reply"]
 
 
 class TestAskRegistrationTracking:

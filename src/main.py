@@ -441,6 +441,11 @@ from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa:
 
 mcp.add_middleware(DeltaNotificationMiddleware())
 
+# 食い違いの警告の返事待ちを、応答の先頭に置く middleware を登録する
+from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa: E402
+
+mcp.add_middleware(WarningDeliveryMiddleware())
+
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
     DestinationCandidateMiddleware,
@@ -1118,8 +1123,7 @@ def demote_tag_notes(
     over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
     件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
 
-    失敗時: {"error": {"code": str, "message": str}}(NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION /
-    VALIDATION_ERROR / CONSTRAINT_VIOLATION / DATABASE_ERROR)
+    失敗時: {"error": {"code": str, "message": str}}
     """
     # NOTE: 上記docstringは tag_service.demote_tag_notes のdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。
@@ -2447,6 +2451,22 @@ def get_config(env_kind: str | None = "user") -> dict:
 def roll_dice(sides: int = 10) -> dict:
     """指定面数のダイスを振る（roll a dice）。デフォルト1d10。"""
     return {"result": random.randint(1, sides)}
+
+
+@mcp.tool()
+def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
+    """食い違いの警告に返事を書く。書き方は返事待ちの文にある。"""
+    from src.services import warning_service
+
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        try:
+            result = warning_service.reply(conn, warning_id, verdict, reason, get_caller_session_id())
+        except ValueError as e:
+            return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
+        except LookupError as e:
+            return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+        conn.commit()
+    return result
 
 
 # ----------------------------

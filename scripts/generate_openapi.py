@@ -37,6 +37,7 @@ TOOL_TAGS: dict[str, str] = {
     "add_logs": "log",
     "get_logs": "log",
     "add_decisions": "decision",
+    "reply_warning": "decision",
     "get_decisions": "decision",
     "add_activity": "activity",
     "get_activities": "activity",
