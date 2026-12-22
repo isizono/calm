@@ -1641,6 +1641,7 @@ CREATE TABLE search_telemetry (
 | last_checkin_at | TIMESTAMP | YES | — | — |
 | ended_at | TIMESTAMP | YES | — | — |
 | ended_reason | TEXT | YES | — | — |
+| last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1661,7 +1662,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')),
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL,
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
