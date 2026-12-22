@@ -16,7 +16,11 @@ import sqlite3
 
 from src.db import get_connection, row_to_dict
 from src.services import ask_notify, search_service
-from src.services.ask_constants import RESOLVES_CLOSED_MARK
+from src.services.ask_constants import (
+    RESOLVES_CLOSED_MARK,
+    SUPERSEDED_REASON,
+    USER_RETURNED_REASON,
+)
 from src.services.decision_service import add_decisions
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 from src.services.embedding_service import (
@@ -218,18 +222,9 @@ def _link_goal_conditions_with_conn(
             linked.append({"condition_id_raw": existing["id"], "goal_handle": row["handle"], "created": False})
             continue
         # 同じ問いを下げたときに残した待ちがあれば、足さずに結び直す
-        kept = conn.execute(
-            "SELECT id FROM goal_conditions WHERE goal_id = ? AND actor = 'human' AND state = 'open' "
-            "AND bound_type IS NULL AND statement = ? AND note LIKE ? ORDER BY id LIMIT 1",
-            (goal_id, question, f"%{LINKED_CONDITION_NOTE}%"),
-        ).fetchone()
-        if kept is not None:
-            conn.execute(
-                "UPDATE goal_conditions SET bound_type = 'ask', bound_id = ?, "
-                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (ask_id, kept["id"]),
-            )
-            linked.append({"condition_id_raw": kept["id"], "goal_handle": row["handle"], "created": False})
+        kept_id = _rebind_kept_wait(conn, goal_id, ask_id, question)
+        if kept_id is not None:
+            linked.append({"condition_id_raw": kept_id, "goal_handle": row["handle"], "created": False})
             continue
         cursor = conn.execute(
             "INSERT INTO goal_conditions (goal_id, statement, actor, state, note, bound_type, bound_id) "
@@ -317,6 +312,25 @@ def close_ask_conditions_with_conn(
     return closed
 
 
+def _rebind_kept_wait(conn: sqlite3.Connection, goal_id: int, ask_id: int, question: str) -> int | None:
+    """問いを下げて残した待ち（add_askが足した条件で、openのまま何にも束縛されていないもの）のうち、
+    文が同じ問いのものをこのaskに束縛し直す。束縛した条件のidを返す（無ければNone）。
+    """
+    row = conn.execute(
+        "SELECT id FROM goal_conditions WHERE goal_id = ? AND actor = 'human' AND state = 'open' "
+        "AND bound_type IS NULL AND statement = ? AND note LIKE ? ORDER BY id LIMIT 1",
+        (goal_id, question, f"%{LINKED_CONDITION_NOTE}%"),
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute(
+        "UPDATE goal_conditions SET bound_type = 'ask', bound_id = ?, "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (ask_id, row["id"]),
+    )
+    return row["id"]
+
+
 def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:
     """goal の open の条件のうち、束縛先の ask がもう閉じているものを、ask の今の状態に合わせて閉じる。
 
@@ -333,7 +347,7 @@ def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id:
     """
     rows = conn.execute(
         """
-        SELECT DISTINCT k.id, k.status, k.promoted_decision_id
+        SELECT DISTINCT k.id, k.status, k.promoted_decision_id, k.withdraw_reason
         FROM goal_conditions gc JOIN asks k ON k.id = gc.bound_id JOIN goals g ON g.id = gc.goal_id
         WHERE gc.goal_id = ? AND gc.bound_type = 'ask' AND gc.state = 'open'
           AND k.status IN ('promoted', 'dismissed', 'withdrawn')
@@ -349,9 +363,11 @@ def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id:
                 conn, row["id"], state="waived",
                 note=_close_note("goalの差し戻しで、askが取り下げ済みのため自動で見送った"),
                 unbind_note=_close_note(
-                    "goalの差し戻しで、askが取り下げ済みのため束縛を外した（待ちはaskより前からあるためopenのまま）"
+                    "goalの差し戻しで、askが取り下げ済みのため束縛を外した（待ちが残るためopenのまま）"
                 ),
                 goal_id=goal_id,
+                # 答えを確かめずに下げた取り下げなら、差し戻しでも待ちを残す
+                keep_wait=row["withdraw_reason"] in (USER_RETURNED_REASON, SUPERSEDED_REASON),
             )
             continue
         rebind = (
@@ -1996,8 +2012,8 @@ def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int, session_id: str 
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
     row = conn.execute(
-        "SELECT status, fingerprint, withdrawn_blocks, withdrawn_at, withdraw_kind, withdraw_reason "
-        "FROM asks WHERE id = ?",
+        "SELECT status, question, fingerprint, withdrawn_blocks, withdrawn_at, withdraw_kind, "
+        "withdraw_reason FROM asks WHERE id = ?",
         (ask_id,),
     ).fetchone()
     if row is None:
@@ -2079,6 +2095,17 @@ def reopen_ask_with_conn(conn: sqlite3.Connection, ask_id: int, session_id: str 
                 {"note": _close_note("askを開き直したので、取り下げで見送った条件を戻した"), "id": cond["id"]},
             )
             reopened.append({"condition_id_raw": cond["id"], "goal_handle": cond["handle"], "state": "open"})
+        # 下げるときに束縛を外して残した待ちは、結び直す（同じ待ちがaskと条件の二つに分かれないように）
+        placeholders = ",".join("?" * len(saved_blocks))
+        goals = conn.execute(
+            f"SELECT DISTINCT g.id, g.handle FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id "
+            f"WHERE g.closed = 0 AND ga.activity_id IN ({placeholders}) ORDER BY g.id",
+            saved_blocks,
+        ).fetchall() if saved_blocks else []
+        for goal in goals:
+            kept_id = _rebind_kept_wait(conn, goal["id"], ask_id, row["question"])
+            if kept_id is not None:
+                reopened.append({"condition_id_raw": kept_id, "goal_handle": goal["handle"], "state": "open"})
         conn.execute("RELEASE SAVEPOINT reopen_ask")
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT reopen_ask")

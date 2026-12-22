@@ -891,7 +891,11 @@ class TestWithdrawKeepsTheWait:
         lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
         assert "resolves" in lines[0]
         assert lines[1].startswith("- 条件")
+        assert "（goal keep-wait）" in lines[1]
         assert "本番の設定を変えてよいか" in lines[1]
+        # 出力される前に落ちても次に知らせられるように、出力の後の印付けで消える
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION)[0] == lines
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
         assert ask_notify_section.build_open_ask_reminder_lines(SESSION) == ([], [])
 
     def test_asking_again_rebinds_the_same_wait(self, temp_db):
@@ -928,3 +932,47 @@ class TestWithdrawKeepsTheWait:
         ask_service.withdraw_ask(_auto_ids()[0], "用が済んだ", obsolete=True)
 
         assert [r[0] for r in self._human_conditions(goal_id)] == ["waived"]
+
+    @pytest.mark.parametrize("source", ["compact", "resume"])
+    def test_notice_survives_compact_and_resume(self, temp_db, source):
+        self._checked_in_with_goal()
+        self._ask_and_return()
+        HookState.clear_for_source(SESSION, source)
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION)[0]
+
+    def test_long_question_stays_visible_in_check_in(self, temp_db):
+        from src.db import get_connection
+        from src.services import goal_service
+
+        act, _ = self._checked_in_with_goal()
+        self._ask_and_return("## 依頼\n公開してよいか" + "。背景の説明が続く" * 60)
+
+        conn = get_connection()
+        try:
+            block = goal_service.build_goal_block_for_activity(conn, act)
+        finally:
+            conn.close()
+        assert isinstance(block["remaining"], str)  # 畳まれても
+        assert "公開してよいか" in block["unanswered"][0]["statement"]
+
+    def test_reopen_rebinds_the_kept_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        ask_id = _asks(temp_db)[0][0]
+        ask_service.reopen_ask(ask_id)
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
+
+    def test_wait_survives_reopening_a_judged_goal(self, temp_db):
+        from src.services import goal_service
+
+        act, goal_id = self._checked_in_with_goal()
+
+        def _judge_then_return():
+            assert "error" not in goal_service.judge_goal(goal_id, "failed", "やめた", judged_by="human")
+            hook.on_user_returned(SESSION)
+
+        sleep, now = _clock(*([None] * 15), _judge_then_return)
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
+
+        assert self._human_conditions(goal_id) == [("open", None, None)]

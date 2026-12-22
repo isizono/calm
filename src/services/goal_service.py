@@ -1307,6 +1307,9 @@ _OTHER_ACTIVITIES_MAX = 3
 _OPEN_QUESTIONS_MAX = 3
 _ATTENTION_MAX = 3
 _GOAL_BLOCK_BUDGET_CHARS = 800
+# 受け箱から下げた問いの待ち（unanswered）に出す件数と、1件の文の長さ
+_UNANSWERED_MAX = 3
+_UNANSWERED_STATEMENT_LEN = 120
 
 _CHILD_CATEGORY_LABELS = [
     ("achieved", "達成"),
@@ -1860,7 +1863,31 @@ def _assemble_goal_block(
     # （決定事項「orchのcheck-inに要対応の子を畳まず出す」）。_fold_to_budgetの
     # 畳み対象（other_activities・remaining・terminal）には含めない。
     _fold_to_budget(block)
+    _attach_unanswered(block, conditions)
     return block
+
+
+def _attach_unanswered(block: dict, conditions: list[dict]) -> None:
+    """問いを受け箱から下げて残った待ちのうち、条件の一覧に出ていないものを足す（in-place）。
+
+    文が長いと畳み（_fold_to_budget）で件数表示になり、答えていない問いが次の作業開始で
+    目に入らなくなるため、畳んだ後に短くした文で出す。
+    """
+    shown = block.get("remaining")
+    shown_ids = {e.get("id_raw") for e in shown} if isinstance(shown, list) else set()
+    hidden = [
+        c for c in conditions
+        if c["actor"] == "human" and c["state"] == "open" and c["bound_type"] is None
+        and ask_service.LINKED_CONDITION_NOTE in (c["note"] or "") and c["id"] not in shown_ids
+    ]
+    if not hidden:
+        return
+    block["unanswered"] = [
+        {"id_raw": c["id"], "statement": _truncate_note(c["statement"], _UNANSWERED_STATEMENT_LEN)}
+        for c in hidden[:_UNANSWERED_MAX]
+    ]
+    if len(hidden) > _UNANSWERED_MAX:
+        block["unanswered_more"] = len(hidden) - _UNANSWERED_MAX
 
 
 def build_goal_block_for_activity(conn: sqlite3.Connection, activity_id: int) -> dict:

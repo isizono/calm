@@ -234,6 +234,7 @@ class HookState:
         self._delete(self._path("absent_ask_pending"))
 
     # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
+    # （知らせが出力されてから消す。compact・resumeでも残す）
 
     def add_absent_ask_kept_waits(self, condition_ids: list[int]) -> None:
         path = self._path("absent_ask_kept_waits")
@@ -241,14 +242,11 @@ class HookState:
             merged = sorted(set(self._read_kept_waits(path)) | set(condition_ids))
             self._write(path, "\n".join(str(c) for c in merged))
 
-    def pop_absent_ask_kept_waits(self) -> list[int]:
-        path = self._path("absent_ask_kept_waits")
-        if not path.exists():
-            return []
-        with self._ask_ids_lock():
-            ids = self._read_kept_waits(path)
-            self._delete(path)
-        return ids
+    def get_absent_ask_kept_waits(self) -> list[int]:
+        return self._read_kept_waits(self._path("absent_ask_kept_waits"))
+
+    def clear_absent_ask_kept_waits(self) -> None:
+        self._delete(self._path("absent_ask_kept_waits"))
 
     def _read_kept_waits(self, path: Path) -> list[int]:
         return [int(x) for x in (self._read_str(path) or "").split() if x.isdigit()]
@@ -534,7 +532,7 @@ class HookState:
         "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
-        "ask_waiter_gen", "reminded_open_ask_ids",
+        "ask_waiter_gen", "reminded_open_ask_ids", "absent_ask_kept_waits",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -543,7 +541,10 @@ class HookState:
     # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
     # recording_obligation_fired（記録義務の注意は1セッションに1回）も残す。消すと
     # resumeのたびに同じ注意がもう一度出る。
-    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired"})
+    RESUME_PRESERVE = frozenset({
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
+        "absent_ask_kept_waits",
+    })
 
     @classmethod
     def clear_session(cls, session_id: str, *, preserve: set[str] | None = None) -> None:

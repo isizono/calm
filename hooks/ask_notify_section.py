@@ -113,9 +113,10 @@ _OPEN_REMINDER_QUESTION_LEN = 80
 def _build_kept_wait_lines(session_id: str) -> list[str]:
     """自動askを受け箱から下げて残した待ちのうち、まだ何にも結ばれていないものの知らせ。
 
-    控えはここで消す（知らせは一度だけ。残った条件はcheck_inのgoalに出続ける）。
+    控えは知らせが出力された後にmark_open_asks_remindedが消す（知らせは一度だけ。
+    残った条件はcheck_inのgoalに出続ける）。
     """
-    condition_ids = HookState(session_id).pop_absent_ask_kept_waits()
+    condition_ids = HookState(session_id).get_absent_ask_kept_waits()
     if not condition_ids:
         return []
     from src.db import get_connection
@@ -125,7 +126,8 @@ def _build_kept_wait_lines(session_id: str) -> list[str]:
         conn = get_connection()
         try:
             rows = conn.execute(
-                f"SELECT gc.id, gc.statement FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id "
+                f"SELECT gc.id, gc.statement, g.handle FROM goal_conditions gc "
+                f"JOIN goals g ON g.id = gc.goal_id "
                 f"WHERE gc.id IN ({placeholders}) AND gc.state = 'open' AND gc.bound_type IS NULL "
                 f"AND g.closed = 0 ORDER BY gc.id",
                 condition_ids,
@@ -142,7 +144,7 @@ def _build_kept_wait_lines(session_id: str) -> list[str]:
         "渡して結んでください。出ていないものは残し、要らないものや聞き方が変わるものは"
         "update_goal で見送って（必要なら足して）ください:"
     ]
-    lines += [f"- 条件{r['id']}: {_question_head(r['statement'])}" for r in rows]
+    lines += [f"- 条件{r['id']}（goal {r['handle']}）: {_question_head(r['statement'])}" for r in rows]
     return lines
 
 
@@ -213,8 +215,13 @@ def _build_open_lines(session_id: str) -> tuple[list[str], list[int]]:
 
 
 def mark_open_asks_reminded(session_id: str | None, ask_ids: list[int]) -> None:
-    if session_id and ask_ids:
-        HookState(session_id).add_reminded_open_ask_ids(ask_ids)
+    """build_open_ask_reminder_linesの行を出力した後に呼ぶ。"""
+    if not session_id:
+        return
+    state = HookState(session_id)
+    state.clear_absent_ask_kept_waits()
+    if ask_ids:
+        state.add_reminded_open_ask_ids(ask_ids)
 
 
 def _question_head(question: str) -> str:
