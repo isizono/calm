@@ -4,7 +4,7 @@ import pytest
 from src.db import get_connection
 from src.services import board_service
 from src.services.decision_service import add_decisions
-from src.services.discussion_log_service import add_logs
+from src.services.discussion_log_service import add_logs, get_logs
 from src.services.retract_service import retract
 from src.services.topic_service import add_topic
 
@@ -123,3 +123,73 @@ def test_malformed_marks_are_item_errors(board, extra):
 
     assert result["created"] == []
     assert len(result["errors"]) == 1
+
+
+def test_retracted_question_is_not_open_and_cannot_be_answered(board):
+    question = _ids(_post(board, question_to="b"))
+
+    retract("log", [question])
+
+    assert _question(question)["is_open"] == 0
+    for extra in ({"reply_to": question}, {"closes_questions": [question]}):
+        assert _post(board, **extra)["created"] == []
+
+
+def test_get_logs_shows_the_marks(board):
+    question = _ids(_post(board, question_to="b"))
+    reply = _ids(_post(board, reply_to=question))
+    plain = _ids(_post(board))
+
+    by_id = {item["id_raw"]: item for item in get_logs("topic", board)["logs"]}
+
+    assert (by_id[question]["question_to"], by_id[question]["open"]) == ("b", True)
+    assert by_id[reply]["reply_to"] == question
+    assert not {"question_to", "open", "reply_to"} & by_id[plain].keys()
+
+
+def test_reply_outside_board_is_rejected(board):
+    question = _ids(_post(board, question_to="b"))
+
+    result = _post(_topic(), reply_to=question)
+
+    assert result["created"] == []
+    assert "board" in result["errors"][0]["error"]["message"]
+
+
+def test_one_bad_id_leaves_the_question_open_and_writes_nothing(board):
+    question = _ids(_post(board, question_to="b"))
+    plain = _ids(_post(board))
+
+    result = add_logs([
+        {"topic_id": board, "content": "閉じる", "closes_questions": [question, plain]},
+        {"topic_id": board, "content": "別の投稿"},
+    ])
+    decision = add_decisions(
+        [{"topic_id": board, "decision": "d", "reason": "r", "closes_questions": [plain]}]
+    )
+
+    assert [e["index"] for e in result["errors"]] == [0]
+    assert len(result["created"]) == 1
+    assert decision["created"] == []
+    assert _question(question)["is_open"] == 1
+
+
+def test_question_remembers_the_asking_session_and_its_activity(board):
+    conn = get_connection()
+    try:
+        activity_id = conn.execute(
+            "INSERT INTO activities (title, description, status) VALUES ('作業', '', 'in_progress')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, last_checkin_activity_id) VALUES ('s1', 'bridge', ?)", (activity_id,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    question = _ids(add_logs(
+        [{"topic_id": board, "content": "問い", "question_to": "なし"}], caller_session_id="s1"
+    ))
+
+    row = _question(question)
+    assert (row["session_id"], row["activity_id"]) == ("s1", activity_id)

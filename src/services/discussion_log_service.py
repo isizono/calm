@@ -368,6 +368,7 @@ def get_logs(
 
             # バッチでタグ取得
             tags_map = get_effective_tags_batch(conn, "log", topic_id)
+            marks = board_service.marks_for_logs_with_conn(conn, [row["id"] for row in rows])
 
             logs = []
             for row in rows:
@@ -384,6 +385,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 
@@ -446,6 +448,7 @@ def get_logs(
             # 全topic_idを横断してバッチでタグ取得
             log_ids = [row_to_dict(row)["id"] for row in rows]
             tags_map = get_effective_tags_batch_by_ids(conn, "log", log_ids) if log_ids else {}
+            marks = board_service.marks_for_logs_with_conn(conn, log_ids)
 
             logs = []
             for row in rows:
@@ -461,6 +464,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 

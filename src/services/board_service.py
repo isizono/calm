@@ -12,10 +12,11 @@ BOARD_TAG = "board"
 # 誰も呼ばずに置いた問いの「呼んだ相手」
 ASKED_NOBODY = "なし"
 
-# 問いが開いている条件（board_questionsをqと呼ぶクエリで使う）。閉じた記録が取り消されたら、
-# 答えを受け入れたことも取り消しになるので開いているとみなす
+# 問いが開いている条件（board_questionsをqと呼ぶクエリで使う）。取り消された問いは開いていない。
+# 閉じた記録が取り消されたら、答えを受け入れたことも取り消しになるので開いているとみなす
 OPEN_QUESTION_SQL = (
-    "(q.closed_at IS NULL"
+    "EXISTS (SELECT 1 FROM discussion_logs ql WHERE ql.id = q.log_id AND ql.retracted_at IS NULL)"
+    " AND (q.closed_at IS NULL"
     " OR (q.closed_by_type = 'log' AND EXISTS (SELECT 1 FROM discussion_logs c"
     "     WHERE c.id = q.closed_by_id AND c.retracted_at IS NOT NULL))"
     " OR (q.closed_by_type = 'decision' AND EXISTS (SELECT 1 FROM decisions c"
@@ -59,7 +60,9 @@ def _require_question(conn: sqlite3.Connection, log_id: int) -> sqlite3.Row:
         (log_id,),
     ).fetchone()
     if row is None:
-        raise ValueError(f"log {log_id} is not a board question")
+        raise ValueError(
+            f"log {log_id} is not a board question (post without reply_to / closes_questions for it)"
+        )
     return row
 
 
@@ -72,12 +75,7 @@ def mark_post_with_conn(
     session_id: str | None,
 ) -> None:
     """書いたばかりのログに、問い・返事の印を付ける。呼び出し元のSAVEPOINTの中で使う。"""
-    if reply_to is not None:
-        _require_question(conn, reply_to)
-        conn.execute(
-            "INSERT INTO board_replies (log_id, question_log_id) VALUES (?, ?)", (log_id, reply_to)
-        )
-    if asked_to is None:
+    if asked_to is None and reply_to is None:
         return
     on_board = conn.execute(
         "SELECT 1 FROM topic_tags tt JOIN tags t ON t.id = tt.tag_id "
@@ -85,7 +83,14 @@ def mark_post_with_conn(
         (topic_id, BOARD_TAG),
     ).fetchone()
     if on_board is None:
-        raise ValueError(f"question_to is only for topics tagged '{BOARD_TAG}'")
+        raise ValueError(f"question_to / reply_to are only for topics tagged '{BOARD_TAG}'")
+    if reply_to is not None:
+        _require_question(conn, reply_to)
+        conn.execute(
+            "INSERT INTO board_replies (log_id, question_log_id) VALUES (?, ?)", (log_id, reply_to)
+        )
+    if asked_to is None:
+        return
     session = (
         conn.execute(
             "SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
@@ -124,3 +129,23 @@ def close_questions_with_conn(
             (by_type, by_id, session_id, log_id),
         )
     return list(question_log_ids)
+
+
+def marks_for_logs_with_conn(conn: sqlite3.Connection, log_ids: list[int]) -> dict[int, dict]:
+    """ログごとの印。問いは {question_to, open}、返事は {reply_to}。印の無いログは含まない。"""
+    if not log_ids:
+        return {}
+    placeholders = ",".join("?" * len(log_ids))
+    marks: dict[int, dict] = {}
+    for row in conn.execute(
+        f"SELECT q.log_id, q.asked_to, {OPEN_QUESTION_SQL} AS is_open FROM board_questions q "
+        f"WHERE q.log_id IN ({placeholders})",
+        log_ids,
+    ):
+        marks[row["log_id"]] = {"question_to": row["asked_to"], "open": bool(row["is_open"])}
+    for row in conn.execute(
+        f"SELECT log_id, question_log_id FROM board_replies WHERE log_id IN ({placeholders})",
+        log_ids,
+    ):
+        marks.setdefault(row["log_id"], {})["reply_to"] = row["question_log_id"]
+    return marks
