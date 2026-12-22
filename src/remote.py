@@ -110,7 +110,9 @@ def create_remote_server() -> FastMCP:
     remote.mount(internal_mcp)
     serve_instructions_to(remote)
     import src.main as calm_main
-    from src.middleware.hookless_instructions_middleware import HooklessInstructionsMiddleware
+    from src.middleware.hookless_instructions_middleware import (
+        HooklessInstructionsMiddleware,
+    )
 
     remote.add_middleware(
         HooklessInstructionsMiddleware(

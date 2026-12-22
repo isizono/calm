@@ -11,7 +11,11 @@ from fastmcp.tools import ToolResult
 
 import src.middleware.delta_middleware as delta_middleware
 from src.db import get_connection
-from src.middleware.delta_middleware import LOST_WATERMARK_NOTICE, DeltaNotificationMiddleware, _watermarks
+from src.middleware.delta_middleware import (
+    LOST_WATERMARK_NOTICE,
+    DeltaNotificationMiddleware,
+    _watermarks,
+)
 from src.services import session_ledger_service
 from src.services.activity_service import add_activity
 from src.services.ask_handover_service import get_line_activity_ids
