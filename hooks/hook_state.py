@@ -251,6 +251,44 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
+    # （知らせが出力されてから消す。compact・resumeでも残す）
+
+    def add_absent_ask_kept_waits(self, condition_ids: list[int]) -> None:
+        path = self._path("absent_ask_kept_waits")
+        with self._ask_ids_lock():
+            merged = sorted(set(self._read_kept_waits(path)) | set(condition_ids))
+            self._write(path, "\n".join(str(c) for c in merged))
+
+    def get_absent_ask_kept_waits(self) -> list[int]:
+        return self._read_kept_waits(self._path("absent_ask_kept_waits"))
+
+    def set_absent_ask_kept_shown(self, condition_ids: list[int]) -> None:
+        """今回の知らせの行に含めた（件数表示も含む）条件id。出力できたら下で消す。"""
+        path = self._path("absent_ask_kept_shown")
+        if condition_ids:
+            self._write(path, "\n".join(str(c) for c in condition_ids))
+        else:
+            self._delete(path)
+
+    def consume_absent_ask_kept_shown(self) -> None:
+        """知らせた条件idだけを消す。知らせを組んだ後に増えた分は次の発話に残る。"""
+        shown_path = self._path("absent_ask_kept_shown")
+        path = self._path("absent_ask_kept_waits")
+        with self._ask_ids_lock():
+            shown = set(self._read_kept_waits(shown_path))
+            if not shown:
+                return
+            remaining = [c for c in self._read_kept_waits(path) if c not in shown]
+            if remaining:
+                self._write(path, "\n".join(str(c) for c in remaining))
+            else:
+                self._delete(path)
+            self._delete(shown_path)
+
+    def _read_kept_waits(self, path: Path) -> list[int]:
+        return [int(x) for x in (self._read_str(path) or "").split() if x.isdigit()]
+
     # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
     #
     # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、
@@ -532,7 +570,7 @@ class HookState:
         "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
-        "ask_waiter_gen", "reminded_open_ask_ids",
+        "ask_waiter_gen", "reminded_open_ask_ids", "absent_ask_kept_waits",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -541,7 +579,10 @@ class HookState:
     # transcriptを先頭から読み直して古い回答をもう一度知らせてしまう。
     # recording_obligation_fired（記録義務の注意は1セッションに1回）も残す。消すと
     # resumeのたびに同じ注意がもう一度出る。
-    RESUME_PRESERVE = frozenset({"tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired"})
+    RESUME_PRESERVE = frozenset({
+        "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
+        "absent_ask_kept_waits",
+    })
 
     @classmethod
     def clear_session(cls, session_id: str, *, preserve: set[str] | None = None) -> None:

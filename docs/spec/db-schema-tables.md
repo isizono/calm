@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0106）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0111）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -379,6 +379,61 @@ SELECT *
 FROM citation_event_log
 WHERE source IN ('write_auto_convert', 'bulk_migration')
 ```
+
+### board_questions
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| log_id | INTEGER | NO | — | PK |
+| asked_to | TEXT | NO | — | — |
+| session_id | TEXT | YES | — | — |
+| activity_id | INTEGER | YES | — | — |
+| closed_at | TIMESTAMP | YES | — | — |
+| closed_by_type | TEXT | YES | — | — |
+| closed_by_id | INTEGER | YES | — | — |
+| closed_session_id | TEXT | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE board_questions (
+    log_id INTEGER PRIMARY KEY REFERENCES discussion_logs(id) ON DELETE CASCADE,
+    asked_to TEXT NOT NULL,
+    session_id TEXT,
+    activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    closed_at TIMESTAMP,
+    closed_by_type TEXT CHECK (closed_by_type IN ('log', 'decision')),
+    closed_by_id INTEGER,
+    closed_session_id TEXT,
+    CHECK ((closed_at IS NULL) = (closed_by_type IS NULL)),
+    CHECK ((closed_at IS NULL) = (closed_by_id IS NULL))
+)
+```
+
+</details>
+
+### board_replies
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| log_id | INTEGER | NO | — | PK |
+| question_log_id | INTEGER | NO | — | — |
+
+インデックス:
+- `idx_board_replies_question` ON `board_replies`(question_log_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE board_replies (
+    log_id INTEGER PRIMARY KEY REFERENCES discussion_logs(id) ON DELETE CASCADE,
+    question_log_id INTEGER NOT NULL REFERENCES board_questions(log_id) ON DELETE CASCADE
+)
+```
+
+</details>
 
 ### citation_event_log
 
@@ -1586,7 +1641,6 @@ CREATE TABLE search_telemetry (
 | last_checkin_at | TIMESTAMP | YES | — | — |
 | ended_at | TIMESTAMP | YES | — | — |
 | ended_reason | TEXT | YES | — | — |
-| last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1607,7 +1661,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL,
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')),
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
