@@ -2598,6 +2598,46 @@ def _fetch_related_records_snippets(keys: list[tuple[str, int]]) -> dict[tuple[s
     return snippets
 
 
+def _fetch_superseding_decisions(decision_ids: list[int]) -> dict[int, dict]:
+    """置き換え済みの decision について、置き換えを辿った先の現行の decision を返す。
+
+    置き換えの判定は supersede_service.get_superseded_by_batch（生きた置き換えのみ）に
+    合わせる。置き換えた側がさらに置き換えられていれば最後まで辿る。置き換えられて
+    いない id は返り値に含めない。
+    """
+    if not decision_ids:
+        return {}
+    conn = get_connection(load_vec=False)
+    try:
+        heads: dict[int, int] = {}
+        visited = {did: {did} for did in decision_ids}
+        pending = {did: did for did in decision_ids}
+        while pending:
+            newer = get_superseded_by_batch(conn, list(set(pending.values())))
+            following: dict[int, int] = {}
+            for origin, current in pending.items():
+                next_id = newer[current]
+                if next_id is None or next_id in visited[origin]:
+                    continue
+                visited[origin].add(next_id)
+                heads[origin] = following[origin] = next_id
+            pending = following
+        if not heads:
+            return {}
+        head_ids = list(set(heads.values()))
+        placeholders = ",".join("?" * len(head_ids))
+        titles = {
+            r["id"]: (r["title"] or "")[:config.RELATED_RECORDS_TITLE_MAX_LEN]
+            for r in conn.execute(
+                f"SELECT id, COALESCE(title, decision) AS title FROM decisions WHERE id IN ({placeholders})",
+                tuple(head_ids),
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    return {origin: {"id": head, "title": titles[head]} for origin, head in heads.items()}
+
+
 # 記録=クエリ添付: セッション内で既に提示済みの (type, id) を追跡し、同一セッション内での
 # 再提示を防ぐ（重複排除はDB同期読みではなくメモリ内集合で行う設計判断による）。
 # tag_service._injected_tagsと同じ形（lock + 上限超過時の最古セッション追い出し）。
@@ -2660,7 +2700,9 @@ def build_related_records_manifest(
 
     Returns:
         [{"type": str, "id": int, "title": str, "snippet": str}, ...]（最大
-        RELATED_RECORDS_TOP_N件、similarity降順）。候補が無ければ空リスト。
+        RELATED_RECORDS_TOP_N件、similarity降順）。候補が無ければ空リスト。置き換え済みの
+        decisionは外さずに、superseded_by {"id", "title"}（置き換えを辿った先の現行の
+        decision）を足す。
     """
     if not created_items:
         return []
@@ -2706,6 +2748,14 @@ def build_related_records_manifest(
     )[:config.RELATED_RECORDS_TOP_N]
 
     snippets = _fetch_related_records_snippets([key for key, _ in top])
+    # 呼び出し元は書き込みのcommit後にここへ来る。印が引けないだけで書き込みを失敗扱いにしない
+    try:
+        superseded_by = _fetch_superseding_decisions(
+            [id_ for (type_, id_), _ in top if type_ == "decision"]
+        )
+    except sqlite3.Error:
+        logger.warning("superseded mark lookup failed", exc_info=True)
+        superseded_by = {}
 
     manifest: list[dict] = []
     by_source: dict[int, list[dict]] = {}
@@ -2713,7 +2763,10 @@ def build_related_records_manifest(
         type_, id_ = key
         title = (info["title"] or "")[:config.RELATED_RECORDS_TITLE_MAX_LEN]
         snippet = snippets.get(key, "")
-        manifest.append({"type": type_, "id": id_, "title": title, "snippet": snippet})
+        entry = {"type": type_, "id": id_, "title": title, "snippet": snippet}
+        if type_ == "decision" and id_ in superseded_by:
+            entry["superseded_by"] = superseded_by[id_]
+        manifest.append(entry)
         by_source.setdefault(info["source_id"], []).append({
             "type": type_,
             "id": id_,

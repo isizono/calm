@@ -122,6 +122,7 @@ CALMは、会話が終わると消えてしまう「何をしたか」「なぜ�
 - 躓いたら`get_feedback_entries`で既存を引き、`write_feedback_entry`か`add_feedback_note`で残します。人に直されたときは`calm:remember`を通します
 
 ## 人に返事や作業を頼むとき
+`## 依頼`欄は人への頼み専用です。Claudeへの頼みは直接送ります（欄に残すなら頭に`宛先: Claude`）。
 
 応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。記録から引いた人の答え・値は確定として使い、決めてほしいことにも選択肢にも「変えたければ言ってください」の一言にも入れず、本文で前に聞いたとおりにしたと1行だけ伝えます。今の頼みがその答えと食い違うときだけ聞きます。記録にも無く人にしか分からない値（実在するコード・宛先など）は作らず決めてほしいことで聞き、数字の向きのように自分で決めた細部は決めたと書くだけで進め、「逆にしたければ言ってください」の一言も変え方も添えず、確かめ直しません。報告だけで頼むことが無ければ欄は書きません。"""
 _RULES_TAIL = """
@@ -145,6 +146,8 @@ _REMOTE_ASK_NOTE = (
     "このつなぎ方（リモート接続）ではCALMのhookが動かないので、依頼欄がaskになって受け箱へ回ることも、"
     "回答でセッションが起こされることもありません。離席中の人の判断や作業を待つなら`add_ask`で積み"
     "（止める作業を`blocks`に）、回答は自動では届かないので`check_in`か`get_asks`で確かめます。"
+    "ここではClaudeへ直接送れないので、送りたい頼みや、相手のClaudeが分からない・いない問いは"
+    "「board」タグの話題に置きます（説明を読んでから。無ければ元の話題につないで作る）。"
 )
 
 
@@ -511,7 +514,7 @@ def add_topic(
     title: トピックのタイトル（35字以内）
     description: トピックの説明（必須）
     tags: タグ配列(必須、1個以上)。domain:タグに加えて内容を表すタグも付けること。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)。例: ["domain:calm", "intent:implement", "error-handling", "validation", "stdin"]
-    related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式。複数エンティティを配列で同時紐付け可能。例: [{"type": "topic", "ids": [1, 2]}, {"type": "decision", "ids": [10]}]。作成と同時にリレーションを張る
+    related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式。複数エンティティを配列で同時紐付け可能。例: [{"type": "topic", "ids": [1, 2]}, {"type": "decision", "ids": [10]}]
 
     レスポンスに類似トピック(similar_topics)が含まれる場合がある。重複トピックの防止やリレーション追加の参考にすること。"""
     if err := require_domain_tag(tags):
@@ -536,10 +539,13 @@ def add_logs(items: list[dict]) -> dict:
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
           activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
+        - question_to (str): 掲示板(boardタグ)の問いにする。呼んだ相手の名前、呼んでいなければ"なし"
+        - reply_to (int): 返事先の問いのログid
+        - closes_questions (list[int]): 答えを受け入れて閉じる問いのログid
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
-        related_recordsは呼び出し全体で類似する既存記録（topic以外）上位3件。
+        related_recordsは類似する既存記録（topic以外）上位3件。superseded_by付きは置き換え済み。
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -574,12 +580,13 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
+        - closes_questions (list[int]): add_logsと同じ
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
-        propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
+        propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
     result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -654,11 +661,10 @@ def get_logs(
         議論ログ一覧（各logにtags付き）
         entity_type == "activity" の場合はrelated topics（上限10件）経由でlogs集約。
             related topics が10件を超える場合、古い側の topic に属する log は
-            total_count / truncated の対象外（この上限による切り捨ては可視化されない）。
+            total_count / truncated の対象外。
             activityに直接つないだlogは含まれない
         total_count: 対象 topic 全体の log 総件数（retractフィルタ適用後、limit/start_idの影響を受けない）
         truncated: この応答が limit/start_id により後続の log を打ち切ったとき true
-            （＝続きのページが存在する）
         archived_tags: 応答に含まれるlogのタグのうちarchivedなものの集約
             （{tag, archived_reason}の配列。該当なしでも空配列で常に付く）
     """
@@ -1296,7 +1302,7 @@ def update_activity(
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
-        title: 新しいタイトル（35字以内）
+        title: 新しいタイトル（35字以内）。前の題は説明の末尾に残る
         description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
             書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
@@ -1522,20 +1528,20 @@ def add_material(
     related: list[dict] | None = None,
 ) -> dict:
     """
-    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。独立エンティティとしてタグ付きで保存される。
+    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。
 
     呼び出し前に recording skill の判断ガイドを通すこと。
 
     Args:
         title: 資材のタイトル（35字以内）
-        content: 資材の本文（マークダウン形式推奨）。先頭1-2文は内容の説明・要約を書くこと（check-in時にsnippetとして表示される）
+        content: 資材の本文（マークダウン推奨）。先頭1-2文に要約を書く（check-inのsnippetになる）
         tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
-        source: データの出自。典型的なソース種類: ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事、チーム議事録など
-        related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式
+        source: データの出自（ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事など）
+        related: [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
 
     Returns:
         作成された資材情報。related_records（類似する既存記録上位3件
-        [{type, id, title, snippet}]、topicを除く全種別が対象）を含む。
+        [{type, id, title, snippet}]、topic以外。superseded_by付きは置き換え済み）を含む。
     """
     if err := require_domain_tag(tags):
         return err
@@ -1670,13 +1676,14 @@ def check_in(
         flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        anchor: {activity, pinned} / control: {goal, asks, decision_candidates, dependencies} /
+        anchor: {activity, pinned} / control: {goal, title_check, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
         env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
+        control.title_checkは題を中身に合わせて付け直す案内。
         env.session.alias_collisionがtrueならユーザーに伝える。
     """
     flavor = _normalize_flavor(flavor)

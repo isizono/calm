@@ -1,0 +1,151 @@
+"""掲示板（素タグboardのトピック）の投稿に付ける、問い・返事・閉じた印。
+
+投稿の実体はふつうのログ（add_logs）で、ここが持つのは印だけ。閉じるのは問いを出した側か
+作業を引き継いだ側という決まりは掲示板の使い方（skills/board）の側にあり、ここでは縛らない。
+"""
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+BOARD_TAG = "board"
+# 誰も呼ばずに置いた問いの「呼んだ相手」
+ASKED_NOBODY = "なし"
+
+# 問いが開いている条件（board_questionsをqと呼ぶクエリで使う）。取り消された問いは開いていない。
+# 閉じた記録が取り消されたら、答えを受け入れたことも取り消しになるので開いているとみなす
+OPEN_QUESTION_SQL = (
+    "EXISTS (SELECT 1 FROM discussion_logs ql WHERE ql.id = q.log_id AND ql.retracted_at IS NULL)"
+    " AND (q.closed_at IS NULL"
+    " OR (q.closed_by_type = 'log' AND EXISTS (SELECT 1 FROM discussion_logs c"
+    "     WHERE c.id = q.closed_by_id AND c.retracted_at IS NOT NULL))"
+    " OR (q.closed_by_type = 'decision' AND EXISTS (SELECT 1 FROM decisions c"
+    "     WHERE c.id = q.closed_by_id AND c.retracted_at IS NOT NULL)))"
+)
+
+
+def _as_log_id(value: Any, key: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{key} must be a log id (int)")
+    return value
+
+
+def parse_closes_questions(value: Any) -> list[int]:
+    """closes_questions引数を検証して、重複を除いたidの列を返す。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("closes_questions must be a list of log ids")
+    return list(dict.fromkeys(_as_log_id(v, "closes_questions") for v in value))
+
+
+def parse_post_marks(item: dict) -> tuple[str | None, int | None]:
+    """add_logsの1件から (呼んだ相手, 返事先の問いのログid) を取り出す。"""
+    asked_to = item.get("question_to")
+    if asked_to is not None:
+        if not isinstance(asked_to, str) or not asked_to.strip():
+            raise ValueError(f'question_to must be a name, or "{ASKED_NOBODY}" when nobody was called')
+        asked_to = asked_to.strip()
+    reply_to = item.get("reply_to")
+    if reply_to is not None:
+        reply_to = _as_log_id(reply_to, "reply_to")
+    return asked_to, reply_to
+
+
+def _require_question(conn: sqlite3.Connection, log_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        f"SELECT {OPEN_QUESTION_SQL} AS is_open FROM board_questions q "
+        "JOIN discussion_logs l ON l.id = q.log_id "
+        "WHERE q.log_id = ? AND l.retracted_at IS NULL",
+        (log_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(
+            f"log {log_id} is not a board question (post without reply_to / closes_questions for it)"
+        )
+    return row
+
+
+def mark_post_with_conn(
+    conn: sqlite3.Connection,
+    log_id: int,
+    topic_id: int,
+    asked_to: str | None,
+    reply_to: int | None,
+    session_id: str | None,
+) -> None:
+    """書いたばかりのログに、問い・返事の印を付ける。呼び出し元のSAVEPOINTの中で使う。"""
+    if asked_to is None and reply_to is None:
+        return
+    on_board = conn.execute(
+        "SELECT 1 FROM topic_tags tt JOIN tags t ON t.id = tt.tag_id "
+        "WHERE tt.topic_id = ? AND t.namespace = '' AND t.name = ?",
+        (topic_id, BOARD_TAG),
+    ).fetchone()
+    if on_board is None:
+        raise ValueError(f"question_to / reply_to are only for topics tagged '{BOARD_TAG}'")
+    if reply_to is not None:
+        _require_question(conn, reply_to)
+        conn.execute(
+            "INSERT INTO board_replies (log_id, question_log_id) VALUES (?, ?)", (log_id, reply_to)
+        )
+    if asked_to is None:
+        return
+    session = (
+        conn.execute(
+            "SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if session_id
+        else None
+    )
+    activity_id = session["last_checkin_activity_id"] if session else None
+    if activity_id is not None and conn.execute(
+        "SELECT 1 FROM activities WHERE id = ?", (activity_id,)
+    ).fetchone() is None:
+        activity_id = None
+    conn.execute(
+        "INSERT INTO board_questions (log_id, asked_to, session_id, activity_id) VALUES (?, ?, ?, ?)",
+        (log_id, asked_to, session_id, activity_id),
+    )
+
+
+def close_questions_with_conn(
+    conn: sqlite3.Connection,
+    question_log_ids: list[int],
+    by_type: str,
+    by_id: int,
+    session_id: str | None,
+) -> list[int]:
+    """開いている問いを、答えを受け入れた記録(by_type, by_id)で閉じる。閉じたidを返す。
+
+    問いでないid・すでに閉じている問いはValueError（呼び出し元はその1件を丸ごと取り消す）。
+    """
+    for log_id in question_log_ids:
+        if not _require_question(conn, log_id)["is_open"]:
+            raise ValueError(f"board question {log_id} is already closed")
+        conn.execute(
+            "UPDATE board_questions SET closed_at = CURRENT_TIMESTAMP, closed_by_type = ?, "
+            "closed_by_id = ?, closed_session_id = ? WHERE log_id = ?",
+            (by_type, by_id, session_id, log_id),
+        )
+    return list(question_log_ids)
+
+
+def marks_for_logs_with_conn(conn: sqlite3.Connection, log_ids: list[int]) -> dict[int, dict]:
+    """ログごとの印。問いは {question_to, open}、返事は {reply_to}。印の無いログは含まない。"""
+    if not log_ids:
+        return {}
+    placeholders = ",".join("?" * len(log_ids))
+    marks: dict[int, dict] = {}
+    for row in conn.execute(
+        f"SELECT q.log_id, q.asked_to, {OPEN_QUESTION_SQL} AS is_open FROM board_questions q "
+        f"WHERE q.log_id IN ({placeholders})",
+        log_ids,
+    ):
+        marks[row["log_id"]] = {"question_to": row["asked_to"], "open": bool(row["is_open"])}
+    for row in conn.execute(
+        f"SELECT log_id, question_log_id FROM board_replies WHERE log_id IN ({placeholders})",
+        log_ids,
+    ):
+        marks.setdefault(row["log_id"], {})["reply_to"] = row["question_log_id"]
+    return marks
