@@ -19,3 +19,31 @@ AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (USER_RETURNED_REASON, SUPERSEDED_REASON)
 # 記録のidを持たないlogの経路では、hooks/ask_self_action_hook.py がこの目印で
 # 自分の書き込みで閉じたaskを引く。
 RESOLVES_CLOSED_MARK = "resolvesで閉じた"
+
+
+def strip_auto_head(question: str) -> str:
+    """不在時の自動askの問いの頭「（作業名｜場所）」を外して、依頼の本文を返す。
+
+    短く切って見せるとき、頭だけで字数が埋まって何を聞いたのかが読めなくならないようにする。
+    頭が無い・区切れない文はそのまま返す。
+    """
+    if not question.startswith("（"):
+        return question
+    end = -1
+    depth = 0
+    for i, ch in enumerate(question):
+        if ch == "（":
+            depth += 1
+        elif ch == "）":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end < 0:
+        # 作業名が括弧の途中で切られていると対が取れないので、区切りの後ろの閉じ括弧で切る。
+        # 区切りが無ければ、作業名の長さの上限（80字）の位置までで最後の閉じ括弧を頭の終わりにする
+        bar = question.find("｜")
+        end = question.find("）", bar) if bar >= 0 else question.rfind("）", 0, 82)
+    if end < 0:
+        return question
+    return question[end + 1 :].strip() or question

@@ -245,8 +245,28 @@ class HookState:
     def get_absent_ask_kept_waits(self) -> list[int]:
         return self._read_kept_waits(self._path("absent_ask_kept_waits"))
 
-    def clear_absent_ask_kept_waits(self) -> None:
-        self._delete(self._path("absent_ask_kept_waits"))
+    def set_absent_ask_kept_shown(self, condition_ids: list[int]) -> None:
+        """今回の知らせの行に含めた（件数表示も含む）条件id。出力できたら下で消す。"""
+        path = self._path("absent_ask_kept_shown")
+        if condition_ids:
+            self._write(path, "\n".join(str(c) for c in condition_ids))
+        else:
+            self._delete(path)
+
+    def consume_absent_ask_kept_shown(self) -> None:
+        """知らせた条件idだけを消す。知らせを組んだ後に増えた分は次の発話に残る。"""
+        shown_path = self._path("absent_ask_kept_shown")
+        path = self._path("absent_ask_kept_waits")
+        with self._ask_ids_lock():
+            shown = set(self._read_kept_waits(shown_path))
+            if not shown:
+                return
+            remaining = [c for c in self._read_kept_waits(path) if c not in shown]
+            if remaining:
+                self._write(path, "\n".join(str(c) for c in remaining))
+            else:
+                self._delete(path)
+            self._delete(shown_path)
 
     def _read_kept_waits(self, path: Path) -> list[int]:
         return [int(x) for x in (self._read_str(path) or "").split() if x.isdigit()]

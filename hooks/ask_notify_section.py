@@ -14,6 +14,7 @@ import sqlite3
 
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
+from src.services.ask_constants import strip_auto_head
 
 
 def build_ask_notify_lines(session_id: str | None) -> list[str]:
@@ -110,13 +111,18 @@ OPEN_REMINDER_MAX = 5
 _OPEN_REMINDER_QUESTION_LEN = 80
 
 
+KEPT_WAIT_LINES_MAX = 5
+
+
 def _build_kept_wait_lines(session_id: str) -> list[str]:
     """自動askを受け箱から下げて残した待ちのうち、まだ何にも結ばれていないものの知らせ。
 
     控えは知らせが出力された後にmark_open_asks_remindedが消す（知らせは一度だけ。
     残った条件はcheck_inのgoalに出続ける）。
     """
-    condition_ids = HookState(session_id).get_absent_ask_kept_waits()
+    state = HookState(session_id)
+    condition_ids = state.get_absent_ask_kept_waits()
+    state.set_absent_ask_kept_shown([])
     if not condition_ids:
         return []
     from src.db import get_connection
@@ -144,7 +150,13 @@ def _build_kept_wait_lines(session_id: str) -> list[str]:
         "渡して結んでください。出ていないものは残し、要らないものや聞き方が変わるものは"
         "update_goal で見送って（必要なら足して）ください:"
     ]
-    lines += [f"- 条件{r['id']}（goal {r['handle']}）: {_question_head(r['statement'])}" for r in rows]
+    lines += [
+        f"- 条件{r['id']}（goal {r['handle']}）: {_question_head(strip_auto_head(r['statement']))}"
+        for r in rows[:KEPT_WAIT_LINES_MAX]
+    ]
+    if len(rows) > KEPT_WAIT_LINES_MAX:
+        lines.append(f"- ほか{len(rows) - KEPT_WAIT_LINES_MAX}件（get_goalで確かめてください）")
+    state.set_absent_ask_kept_shown([r["id"] for r in rows])
     return lines
 
 
@@ -219,7 +231,7 @@ def mark_open_asks_reminded(session_id: str | None, ask_ids: list[int]) -> None:
     if not session_id:
         return
     state = HookState(session_id)
-    state.clear_absent_ask_kept_waits()
+    state.consume_absent_ask_kept_shown()
     if ask_ids:
         state.add_reminded_open_ask_ids(ask_ids)
 

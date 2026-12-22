@@ -313,14 +313,19 @@ def close_ask_conditions_with_conn(
 
 
 def _rebind_kept_wait(conn: sqlite3.Connection, goal_id: int, ask_id: int, question: str) -> int | None:
-    """問いを下げて残した待ち（add_askが足した条件で、openのまま何にも束縛されていないもの）のうち、
-    文が同じ問いのものをこのaskに束縛し直す。束縛した条件のidを返す（無ければNone）。
+    """問いを下げて残した待ち（openのまま何にも束縛されていない人の条件）のうち、文が同じ問いの
+    ものをこのaskに束縛し直す。束縛した条件のidを返す（無ければNone）。
+
+    文の比べ方はaskの重複判定と同じ（空白と大文字小文字の違いは同じ扱い）。noteは
+    update_goalで書き換わるので、目印には使わない。
     """
-    row = conn.execute(
-        "SELECT id FROM goal_conditions WHERE goal_id = ? AND actor = 'human' AND state = 'open' "
-        "AND bound_type IS NULL AND statement = ? AND note LIKE ? ORDER BY id LIMIT 1",
-        (goal_id, question, f"%{LINKED_CONDITION_NOTE}%"),
-    ).fetchone()
+    wanted = normalize_text(question)
+    rows = conn.execute(
+        "SELECT id, statement FROM goal_conditions WHERE goal_id = ? AND actor = 'human' AND state = 'open' "
+        "AND bound_type IS NULL ORDER BY id",
+        (goal_id,),
+    ).fetchall()
+    row = next((r for r in rows if normalize_text(r["statement"]) == wanted), None)
     if row is None:
         return None
     conn.execute(
@@ -329,6 +334,28 @@ def _rebind_kept_wait(conn: sqlite3.Connection, goal_id: int, ask_id: int, quest
         (ask_id, row["id"]),
     )
     return row["id"]
+
+
+def rebind_kept_waits_to_open_asks_with_conn(conn: sqlite3.Connection, goal_id: int) -> None:
+    """goalの作業を止めている開いたaskのうち、残した待ちと同じ問いのものに束縛し直す。
+
+    goalが判定済みの間に開き直されたaskは、条件に結ばれないまま残る。差し戻しで
+    goalを開いた後にこれを呼び、答えたら待ちも閉じる状態にする。
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT a.id, a.question FROM goal_activities ga "
+        "JOIN ask_blocks b ON b.activity_id = ga.activity_id "
+        "JOIN asks a ON a.id = b.ask_id "
+        "WHERE ga.goal_id = ? AND a.status = 'open' ORDER BY a.id",
+        (goal_id,),
+    ).fetchall()
+    for row in rows:
+        bound = conn.execute(
+            "SELECT 1 FROM goal_conditions WHERE goal_id = ? AND bound_type = 'ask' AND bound_id = ?",
+            (goal_id, row["id"]),
+        ).fetchone()
+        if bound is None:
+            _rebind_kept_wait(conn, goal_id, row["id"], row["question"])
 
 
 def close_conditions_of_closed_asks_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:

@@ -28,6 +28,7 @@ from typing import TypeGuard, cast
 from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
 from src.services import ask_service, wait_evidence_service
+from src.services.ask_constants import strip_auto_head
 from src.services.condition_resolution import VALID_CHECKED_BY
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
@@ -661,6 +662,8 @@ def update_goal_with_conn(
             )
         # 判定済みの間に閉じた ask（振り分け・取り下げ）の条件は、ask の今の状態に合わせて閉じる
         ask_service.close_conditions_of_closed_asks_with_conn(conn, goal_id)
+        # 判定済みの間に開き直したaskは条件に結ばれていないので、残した待ちと結び直す
+        ask_service.rebind_kept_waits_to_open_asks_with_conn(conn, goal_id)
         linked_activity_rows = conn.execute(
             "SELECT activity_id FROM goal_activities WHERE goal_id = ?", (goal_id,)
         ).fetchall()
@@ -1883,7 +1886,7 @@ def _attach_unanswered(block: dict, conditions: list[dict]) -> None:
     if not hidden:
         return
     block["unanswered"] = [
-        {"id_raw": c["id"], "statement": _truncate_note(c["statement"], _UNANSWERED_STATEMENT_LEN)}
+        {"id_raw": c["id"], "statement": _truncate_note(strip_auto_head(c["statement"]), _UNANSWERED_STATEMENT_LEN)}
         for c in hidden[:_UNANSWERED_MAX]
     ]
     if len(hidden) > _UNANSWERED_MAX:

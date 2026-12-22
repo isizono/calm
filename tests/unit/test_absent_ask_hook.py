@@ -975,3 +975,68 @@ class TestWithdrawKeepsTheWait:
         assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
 
         assert self._human_conditions(goal_id) == [("open", None, None)]
+
+    def test_long_head_does_not_hide_the_question_in_the_notice(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE activities SET title = ?", ("とても長い作業名（括弧つき）" * 8,))
+        conn.commit()
+        conn.close()
+        self._ask_and_return()
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert "本番の設定を変えてよいか" in lines[1]
+
+    def test_rephrased_note_and_spacing_still_rebind_the_same_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE goal_conditions SET note = 'まだ未決着' WHERE actor = 'human'")
+        conn.execute("UPDATE goal_conditions SET statement = statement || '  ' WHERE actor = 'human'")
+        conn.execute("UPDATE asks SET withdrawn_at = datetime('now', '-1 hour')")
+        conn.commit()
+        conn.close()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+
+        assert self._human_conditions(goal_id) == [("open", "ask", _auto_ids()[0])]
+
+    def test_notice_is_capped_and_later_waits_are_told_next_time(self, temp_db):
+        from hooks.hook_state import HookState
+        from src.db import get_connection
+
+        _, goal_id = self._checked_in_with_goal()
+        conn = get_connection()
+        try:
+            for i in range(8):
+                conn.execute(
+                    "INSERT INTO goal_conditions (goal_id, statement, actor, state) VALUES (?, ?, 'human', 'open')",
+                    (goal_id, f"問い{i}"),
+                )
+            conn.commit()
+            ids = [r[0] for r in conn.execute("SELECT id FROM goal_conditions WHERE actor = 'human' ORDER BY id")]
+        finally:
+            conn.close()
+        state = HookState(SESSION)
+        state.add_absent_ask_kept_waits(ids[:7])
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert len([line for line in lines if line.startswith("- 条件")]) == 5
+        assert lines[-1].startswith("- ほか2件")
+        # 知らせを組んだ後に増えた分は、印付けで消えずに次の発話で知らせる
+        state.add_absent_ask_kept_waits(ids[7:])
+        ask_notify_section.mark_open_asks_reminded(SESSION, [])
+        later, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert [line.startswith("- 条件") for line in later[1:]] == [True]
+
+    def test_ask_reopened_while_judged_is_rebound_when_the_goal_reopens(self, temp_db):
+        from src.services import ask_service, goal_service
+
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        ask_id = _auto_ids()[0] if _auto_ids() else _asks(temp_db)[0][0]
+        assert "error" not in goal_service.judge_goal(goal_id, "failed", "やめた", judged_by="human")
+        assert "error" not in ask_service.reopen_ask(ask_id)
+        assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
+
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
