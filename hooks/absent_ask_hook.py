@@ -460,14 +460,26 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
 
 
 def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
-    """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。"""
+    """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。
+
+    受け箱から下げるだけで答えは確かめていないので、goalの条件は待ちとして残し、
+    次に人が話したときに知らせられるように控える（hooks/ask_notify_section.py）。
+    """
     from src.services import ask_service
 
     done = []
+    kept = []
     for ask_id in ask_ids:
-        result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
+        result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id, keep_wait=True)
         if "error" not in result:
             done.append(ask_id)
+            kept += [
+                c["condition_id_raw"]
+                for c in result.get("goal_conditions_closed", [])
+                if c["state"] == "open"
+            ]
+    if kept:
+        HookState(session_id).add_absent_ask_kept_waits(kept)
     return done
 
 
