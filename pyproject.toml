@@ -25,11 +25,9 @@ dev = [
     "mypy>=2.4.0",
 ]
 
-[tool.uv.workspace]
-members = ["packages/zone-protocol"]
-
 [tool.uv.sources]
-zone-protocol = { workspace = true }
+# やりとりの形の部品は文書置き場のリポジトリ（非公開）から取り込む。手元のブランチだけで使う
+zone-protocol = { git = "https://github.com/isizono/docvec", subdirectory = "packages/zone-protocol", rev = "47aa318" }
 
 [build-system]
 requires = ["setuptools>=61.0"]

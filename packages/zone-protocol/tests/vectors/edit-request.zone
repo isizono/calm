@@ -1,9 +1,0 @@
-ZONE/1
-Kind: edit-request
-Space: team
-Path: designs/zone.md
-Base-Version: sha256:0000000000000000000000000000000000000000000000000000000000000000
-
-# zoneの設計
-
-直した本文。
