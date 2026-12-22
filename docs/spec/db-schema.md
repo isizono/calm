@@ -635,9 +635,10 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(60秒スロットル)をそれぞれ別経路で更新する
+- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
 
-関連 migration: 0078_add_sessions, 0086_sessions_add_stale_on_startup_reason
+関連 migration: 0078_add_sessions, 0086_sessions_add_stale_on_startup_reason, 0106_sessions_last_human_prompt_at
 
 カラム一覧・インデックス: `db-schema-tables.md` の `sessions` 節参照。
 

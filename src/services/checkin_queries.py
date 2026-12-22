@@ -149,6 +149,9 @@ def _get_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int]) -
         item = {"id": row["id"], "title": row["title"] or row["decision"]}
         strip_entity_id_inplace(item)
         decisions.append(item)
+    from src.services.wait_evidence_service import attach_human_answers
+
+    attach_human_answers(conn, decisions, all_decisions=True)
     return decisions
 
 

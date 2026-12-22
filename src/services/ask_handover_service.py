@@ -142,6 +142,23 @@ def get_descendant_activity_ids(
     return sorted({int(r[0]) for r in rows if int(r[0]) != int(activity_id)})
 
 
+def get_line_activity_ids(conn: sqlite3.Connection, activity_id: int) -> list[int]:
+    """activityと同じ線（goalの親子でつながる木）にある、終わっていない作業のid一覧（自身は含まない）。
+
+    いちばん上の統合の作業から下をたどる。木の外の作業（依存関係だけでつながる作業）は含めない。
+    """
+    levels = get_ancestor_levels(conn, [activity_id])
+    root = levels[-1][0] if levels else activity_id
+    ids = {root, *get_descendant_activity_ids(conn, root)} - {activity_id}
+    if not ids:
+        return []
+    rows = conn.execute(
+        f"SELECT id FROM activities WHERE id IN ({_in_clause(sorted(ids))}) AND status IN ('pending', 'in_progress')",
+        sorted(ids),
+    ).fetchall()
+    return sorted(int(r[0]) for r in rows)
+
+
 def _live_session_rows(conn: sqlite3.Connection) -> list:
     """生きているセッションの (session_id, last_checkin_activity_id, mode)。
 

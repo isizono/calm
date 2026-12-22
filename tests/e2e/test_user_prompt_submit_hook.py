@@ -756,3 +756,175 @@ class TestFirstUseReminder:
         )
         assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
         assert "ToolSearch" not in ctx
+
+
+class TestBreachCue:
+    """人の発話が破れの言い回しに当たったら、台帳に積むよう窓に頼む。まだ返していない破れは最初の一言に添える"""
+
+    @staticmethod
+    def _ctx(result) -> str:
+        return json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def test_reask_phrase_asks_checked_in_window_to_record(self, state_dir, temp_db):
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": "それ前にも言ったよ。区切りはセミコロン"},
+                state_dir,
+                extra_env={"DISCUSSION_DB_PATH": temp_db},
+            )
+        )
+        assert 'report_signal(kind="precedent_miss"' in ctx
+
+    def test_reask_phrase_is_held_on_nonhuman_turn(self, state_dir, temp_db):
+        prompt = "<task-notification>前にも言った</task-notification>"
+        result = _run_hook({"session_id": _SESSION_ID, "prompt": prompt}, state_dir, extra_env={"DISCUSSION_DB_PATH": temp_db})
+        assert "report_signal" not in result.stdout
+
+    def test_reask_cue_survives_own_ask_notification(self, state_dir, temp_db):
+        from src.services import ask_service as ak
+        from src.services.activity_service import add_activity
+
+        act = add_activity(title="a1", description="d", tags=["domain:test"], check_in=False)["activity_id"]
+        ask_id = ak.add_ask("区切りは何にする", tags=["domain:test"], blocks=[act])["id"]
+        ak.answer_ask(ask_id, "セミコロン")
+        HookState(_SESSION_ID).add_tracked_ask_ids([ask_id])
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": "前に答えたよね"},
+                state_dir,
+                extra_env={"DISCUSSION_DB_PATH": temp_db},
+            )
+        )
+        assert "askの回答が届いています" in ctx
+        assert 'report_signal(kind="precedent_miss"' in ctx
+
+    def test_first_use_reminder_names_activity_with_unreturned_breach(self, state_dir, temp_db):
+        from src.services import signal_service as ss
+        from src.services.activity_service import add_activity
+
+        act = add_activity(title="CSVの書き出しを足す", description="d", tags=["domain:test"], check_in=False)["activity_id"]
+        import contextlib
+
+        from src.db import get_connection
+
+        cwd = "/tmp/breach-cue-project"
+        with contextlib.closing(get_connection()) as conn:
+            conn.execute(
+                "INSERT INTO sessions (session_id, id_kind, cwd) VALUES ('other', 'bridge', ?)",
+                (cwd,),
+            )
+            conn.commit()
+        ss.record_signal("precedent_miss", "二度聞き: 区切り", context={"activity_id": act}, session_id="other")
+        state = HookState(_SESSION_ID)
+        state._path("checked_in_activity").unlink()
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": "ヘッダー行も付けて", "cwd": cwd},
+                state_dir,
+                extra_env={"DISCUSSION_DB_PATH": temp_db},
+            )
+        )
+        assert user_prompt_submit_hook._FIRST_USE_REMINDER_LEAD in ctx
+        assert "「CSVの書き出しを足す」" in ctx
+
+    def test_human_voice_phrase_asks_to_keep_words_as_decision(self, state_dir, temp_db):
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": "tasks.json の形は変えないことにした。README に書いて"},
+                state_dir,
+                extra_env={"DISCUSSION_DB_PATH": temp_db},
+            )
+        )
+        assert '"decided_by": "human"' in ctx
+        assert "report_signal" not in ctx
+
+
+class TestFirstUseDefersFollowup:
+    """check-in前の発話では、はじめの一言だけを出し、続く頼みと発話への一言は最初のCALMの道具の直前に出す"""
+
+    _SHAPE_PROMPT = "todo.py に、完了済みのタスクを一覧から隠す --pending オプションを足して。"
+
+    @staticmethod
+    def _unchecked() -> None:
+        state = HookState(_SESSION_ID)
+        state._path("checked_in_activity").unlink()
+        state.set_current_turn(0)
+
+    @staticmethod
+    def _ctx(result) -> str:
+        return json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    @staticmethod
+    def _pre_calm_tool(state_dir: Path, **extra) -> dict:
+        data = {"session_id": _SESSION_ID, "tool_name": "mcp__plugin_calm_calm__search", "tool_input": {}, **extra}
+        result = run_hook_subprocess(
+            "hooks/deferred_context_hook.py", json.dumps(data), extra_env={"HOOK_STATE_DIR": str(state_dir)}
+        )
+        return json.loads(result.stdout)
+
+    def test_first_prompt_carries_only_the_first_use_reminder(self, state_dir):
+        from hooks.breach_cue import _REQUEST_BODY
+
+        self._unchecked()
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT}, state_dir))
+
+        h = user_prompt_submit_hook
+        assert ctx == h._wrap_system_reminder(h._FIRST_USE_REMINDER_LEAD + h._FIRST_USE_REMINDER_LOAD + h._FIRST_USE_REMINDER_BODY)
+        assert HookState(_SESSION_ID).get_deferred_context() == h._wrap_system_reminder(h._FIRST_USE_FOLLOWUP + _REQUEST_BODY)
+
+    def test_human_voice_cue_stays_on_the_first_prompt(self, state_dir):
+        from hooks.breach_cue import _VOICE_BODY
+
+        self._unchecked()
+        prompt = "tasks.json の形は変えないことにした。README に書いて"
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": prompt}, state_dir))
+
+        h = user_prompt_submit_hook
+        first_use = h._wrap_system_reminder(h._FIRST_USE_REMINDER_LEAD + h._FIRST_USE_REMINDER_LOAD + h._FIRST_USE_REMINDER_BODY)
+        assert ctx == first_use + "\n" + h._wrap_system_reminder(_VOICE_BODY)
+        assert HookState(_SESSION_ID).get_deferred_context() == h._wrap_system_reminder(h._FIRST_USE_FOLLOWUP)
+
+    def test_deferred_text_is_added_once_before_the_first_calm_tool(self, state_dir):
+        from hooks.breach_cue import _REQUEST_BODY
+
+        self._unchecked()
+        _run_hook({"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT}, state_dir)
+
+        first = self._pre_calm_tool(state_dir)["hookSpecificOutput"]["additionalContext"]
+        assert user_prompt_submit_hook._FIRST_USE_FOLLOWUP in first
+        assert _REQUEST_BODY in first
+        assert self._pre_calm_tool(state_dir) == {}
+
+    def test_subagent_calm_call_leaves_the_deferred_text_for_the_window(self, state_dir):
+        self._unchecked()
+        _run_hook({"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT}, state_dir)
+
+        assert self._pre_calm_tool(state_dir, agent_type="general-purpose", agent_id="a1") == {}
+        assert "additionalContext" in self._pre_calm_tool(state_dir)["hookSpecificOutput"]
+
+    def test_next_human_prompt_after_check_in_drops_the_deferred_text_and_cues_inline(self, state_dir):
+        from hooks.breach_cue import _REQUEST_BODY
+
+        self._unchecked()
+        _run_hook({"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT}, state_dir)
+        HookState(_SESSION_ID).set_checked_in_activity(1)
+
+        ctx = self._ctx(_run_hook({"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT}, state_dir))
+        assert _REQUEST_BODY in ctx
+        assert HookState(_SESSION_ID).get_deferred_context() is None
+        assert self._pre_calm_tool(state_dir) == {}
+
+    def test_codex_keeps_followup_in_the_first_use_reminder_and_defers_nothing(self, state_dir):
+        from hooks.breach_cue import _REQUEST_BODY
+
+        self._unchecked()
+        ctx = self._ctx(
+            _run_hook(
+                {"session_id": _SESSION_ID, "prompt": self._SHAPE_PROMPT},
+                state_dir,
+                extra_env={"CALM_HARNESS": "codex"},
+            )
+        )
+        assert user_prompt_submit_hook._FIRST_USE_FOLLOWUP in ctx
+        assert _REQUEST_BODY in ctx
+        assert HookState(_SESSION_ID).get_deferred_context() is None

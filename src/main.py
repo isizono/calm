@@ -31,6 +31,7 @@ from src.services import (
     activity_service,
     ask_service,
     backup_service,
+    breach_service,
     budget_service,
     checkin_notices_service,
     citation_renderer,
@@ -44,6 +45,7 @@ from src.services import (
     goal_service,
     habit_projection,
     habit_service,
+    human_voice,
     import_bundle_service,
     instance_service,
     material_service,
@@ -115,13 +117,14 @@ CALMは、会話が終わると消えてしまう「何をしたか」「なぜ�
 
 - 記録はトピックに付けます。合うものが無ければ`add_topic`で作ります
 - タグは`domain:`必須、アクティビティは`intent:`も必須。関連する記録は`related`で紐づけます
+- 人が決めた・指示した・教えたことは、誰が決めたかの印（`ask.decided_by`）と問いを付けて決定に残します。食い違いを人に聞き返すときも先に残し、アクティビティの説明だけに書きません
 - ユーザーに質問する前は、質問の文を`find_answers`に渡し、記録で答えが分からないか確かめます
 - 躓いたら`get_feedback_entries`で既存を引き、`write_feedback_entry`か`add_feedback_note`で残します。人に直されたときは`calm:remember`を通します
 
 ## 人に返事や作業を頼むとき
 `## 依頼`欄は人への頼み専用です。Claudeへの頼みは直接送ります（欄に残すなら頭に`宛先: Claude`）。
 
-応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。報告だけで頼むことが無ければ欄は書きません。"""
+応答の最後に`## 依頼`の見出しを置き、頼むことを書いてください。人はこの欄だけを読んで答えることがあるので、何の作業か（リポジトリ・ブランチ・対象）、決めてほしいこと、選択肢とおすすめを欄の中に書きます。欄の中は見出しを使わず、`決めてほしいこと:`・`A:`・`B:`・`おすすめ:`の行で書きます。読むのはこの作業の流れを知らない人なので、内輪の呼び名（担い手・子・bg等）や内部の番号・ファイルパスは使わず、普通の言葉に言い換えます。返事が要るものは本文の途中に埋めず、必ずこの欄に入れます。記録から引いた人の答え・値は確定として使い、決めてほしいことにも選択肢にも「変えたければ言ってください」の一言にも入れず、本文で前に聞いたとおりにしたと1行だけ伝えます。今の頼みがその答えと食い違うときだけ聞きます。記録にも無く人にしか分からない値（実在するコード・宛先など）は作らず決めてほしいことで聞き、数字の向きのように自分で決めた細部は決めたと書くだけで進め、「逆にしたければ言ってください」の一言も変え方も添えず、確かめ直しません。報告だけで頼むことが無ければ欄は書きません。"""
 _RULES_TAIL = """
 
 ## 内部識別子を外に出さない
@@ -148,24 +151,35 @@ _REMOTE_ASK_NOTE = (
 )
 
 
-def build_instructions(remote: bool = False) -> str:
-    """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す"""
-    if remote:
-        return f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}"
-    return RULES
+# hookの無い接続（launcherを通らないHTTPの接続）には、残すよう促すhookの知らせが届かない。
+# 人が教えたことをその場で残す1行を、記録の決まりの「質問する前は」の行の前に足す
+_HOOKLESS_BEFORE = "- ユーザーに質問する前は"
+_HOOKLESS_LINE = (
+    "- このつなぎ方ではCALMのhookが動かず、残すよう促す知らせも届きません。人が教えた事実・値・形式"
+    "（区切り文字・宛先・書式など）は、今の作業で使わなくても、返事を書く前に`add_decisions`で残します\n"
+)
+
+
+def build_instructions(remote: bool = False, hookless: bool = False) -> str:
+    """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す。
+    hookless=Trueは、hookの無い接続へ初期化の応答で渡す版"""
+    text = f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}" if remote else RULES
+    if hookless:
+        text = text.replace(_HOOKLESS_BEFORE, _HOOKLESS_LINE + _HOOKLESS_BEFORE, 1)
+    return text
 
 
 INSTRUCTIONS_MAX_CHARS = 2048
 
 
-def build_instructions_with_habits(always_contents: list[str], remote: bool = False) -> str:
+def build_instructions_with_habits(always_contents: list[str], remote: bool = False, hookless: bool = False) -> str:
     """利用ガイドの後ろに、always層のhabitを1件1行で足す。全体はINSTRUCTIONS_MAX_CHARS以内。
 
     利用ガイドを先に置く（クライアントが途中で切っても利用ガイドが残るように）。
     利用ガイドだけで上限を超えるときは、上限で切ってhabitは足さない。habitが
     入り切らない分は行の途中で切らず、残り件数の1行に置き換える。
     """
-    rules = build_instructions(remote)
+    rules = build_instructions(remote, hookless)
     if len(rules) >= INSTRUCTIONS_MAX_CHARS:
         return rules[:INSTRUCTIONS_MAX_CHARS]
     if not always_contents:
@@ -433,6 +447,13 @@ from src.middleware.destination_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(DestinationCandidateMiddleware())
+
+# hookの無い接続にだけ、初期化の応答の利用ガイドに人の教えたことを残す1行を足す
+from src.middleware.hookless_instructions_middleware import (  # noqa: E402
+    HooklessInstructionsMiddleware,
+)
+
+mcp.add_middleware(HooklessInstructionsMiddleware(lambda: build_instructions_with_habits(_always_habits, hookless=True)))
 
 # MCPサーバーに直接つないだクライアントへskillを配る
 mcp.add_provider(build_skill_provider())
@@ -853,6 +874,20 @@ def search(
         # 付与済みの場合はここでの再クエリを行わない（早期return等で未付与の場合のみ補う）
         all_tags = _collect_result_tags(result.get("results", []))
         _attach_archived_tags_summary(result, all_tags)
+    if (
+        "error" not in result
+        and any(r.get("type") == "decision" for r in result.get("results", []))
+        and human_voice.first_time(get_caller_session_id(), "search")
+    ):
+        result["human_voice_hint"] = human_voice.SEARCH_HINT
+    if "error" not in result:
+        conn = get_connection()
+        try:
+            answered = wait_evidence_service.attach_human_answers(conn, result.get("results", []))
+        finally:
+            conn.close()
+        if answered and human_voice.first_time(get_caller_session_id(), "human_answer"):
+            result["human_answer_hint"] = human_voice.HUMAN_ANSWER_HINT
     return result
 
 
@@ -881,10 +916,7 @@ def detect_reask_candidates(
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
     transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
     除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはコンテキストにある
-    「このセッションのtranscript path」の値をそのまま渡す。
-
-    「この既存記録があれば聞き返しは不要だったか」の主観判定とreport_signalの呼び出しは
-    このtoolの範囲外（呼び出し側であるskills/sync-memory/SKILL.mdのステップ5が担う）。
+    「このセッションのtranscript path」の値をそのまま渡す。要否の判定はsync-memoryのステップ5が行う。
 
     Args:
         transcript_path: transcript JSONLのパス
@@ -898,10 +930,7 @@ def detect_reask_candidates(
             （search対象に残ったものには付かない）, "degraded", "top_hits": [{"type","id","score","title"}],
             "search_error"?（search呼び出しがエラーを返した場合のみ付与。{"code","message"}）}, ...]
             excluded_reason付き候補、search_top_nを超えた候補は含まない
-        total_extracted: 抽出段階の全候補数（除外分含む）
-        excluded_count: excluded_reason付きで除外した件数
-        searched_count: 実際にsearchした件数
-        truncated_count: search_top_nを超えてsearch対象外になった件数
+        total_extracted / excluded_count / searched_count / truncated_count: 抽出・除外・search・上限超過の件数
         degraded: いずれかのsearch呼び出しでdegraded=Trueだったか（Trueの候補は判定を保守側に倒す）
         score_threshold: 実際に使われた閾値
 
@@ -1166,12 +1195,16 @@ def add_activity(
     """
     if err := require_domain_tag(tags):
         return err
+    # 人の言葉を残す一言は外側のキーなので、check_inの全体予算に入れて測る
+    hint = {"human_voice_hint": human_voice.ADD_ACTIVITY_HINT}
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
-        check_in_finalize=_finalize_nested_checkin_result,
+        check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **hint}),
     )
     if "check_in_result" in result:
         _attach_checkin_extras_on_success(result["check_in_result"])
+    if "error" not in result and human_voice.first_time(get_caller_session_id(), "add_activity"):
+        result.update(hint)
     if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
         # _maybe_inject_tag_notesは不要（二重注入防止）
@@ -2456,14 +2489,18 @@ def report_signal(
         成功時: {"id": int, "deduped": bool, "occurrence_count": int}
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
+    session_id = get_caller_session_id()
     try:
+        if kind in breach_service.BREACH_KINDS:
+            with contextlib.closing(get_connection()) as conn:
+                context = breach_service.fill_activity_id(conn, kind, context, session_id)
         return signal_service.record_signal(
             kind,
             summary,
             detail=detail,
             refs=refs,
             context=context,
-            session_id=get_caller_session_id(),
+            session_id=session_id,
         )
     except ValueError as e:
         return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}

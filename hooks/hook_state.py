@@ -72,6 +72,24 @@ class HookState:
     def _delete(self, path: Path) -> None:
         path.unlink(missing_ok=True)
 
+    # --- deferred_context ---
+
+    def get_deferred_context(self) -> str | None:
+        """窓が最初にCALMの道具を呼ぶ直前に出す一言（user_prompt_submit_hookがしまう）。"""
+        return self._read_str(self._path("deferred_context"))
+
+    def set_deferred_context(self, text: str | None) -> None:
+        if text:
+            self._write(self._path("deferred_context"), text)
+        else:
+            self._delete(self._path("deferred_context"))
+
+    def pop_deferred_context(self) -> str | None:
+        text = self.get_deferred_context()
+        if text:
+            self._delete(self._path("deferred_context"))
+        return text
+
     # --- block_count ---
 
     def get_block_count(self) -> int:

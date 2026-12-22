@@ -4,7 +4,12 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import board_service, subject_service, wait_evidence_service
+from src.services import (
+    board_service,
+    human_voice,
+    subject_service,
+    wait_evidence_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -415,6 +420,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     created_item["judged_asks"] = judged_asks
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
+                if item.get("ask") is None:
+                    created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)
 
             except Exception as e:

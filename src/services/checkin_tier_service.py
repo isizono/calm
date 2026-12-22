@@ -34,6 +34,7 @@ from src.services import (
     activity_service,
     ask_handover_service,
     board_service,
+    breach_service,
     goal_service,
     hint_service,
     response_budget,
@@ -729,7 +730,14 @@ def collect_and_assemble(
         # activity・goal・coverage・sessionは値が常に非空dictのため、_drop_emptyで
         # 削られることはない（anchor.activity・control.goal・env.coverage・
         # env.sessionを常に置くという契約は、この非空性がそのまま満たす）。
-        anchor = _drop_empty({"activity": activity_block, "pinned": static["pinned_targets"]})
+        breaches = breach_service.breaches_for_activity(conn, activity_id, viewer_session_id=session_id)
+        anchor = _drop_empty(
+            {
+                "activity": activity_block,
+                "breaches": {"note": breach_service.BREACH_NOTE, "items": breaches} if breaches else None,
+                "pinned": static["pinned_targets"],
+            }
+        )
 
         from src.services import wait_evidence_service
 

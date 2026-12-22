@@ -42,6 +42,7 @@ last-synced-migration: 0077
   - 結ばれたaskが無いとき: その場で聞いて決めた判断として、askを1件作る。`question`必須。作るaskは`origin='inline'`、振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id`にこのdecision、回答・振り分けの時刻は今）、`notify_wanted=0`。同じ問い（fingerprint一致）が受け箱で答えを待っている（openか、回答済みで振り分け前）なら、別の行を作らず`ITEM_ERROR`にして、そのaskのidを示して`answers_asks`に渡させる。回答本文は`chosen`、無ければdecisionの題（無ければ本文）。タグはdecisionの有効タグ（topicの継承込み）を`ask_tags`に写し、問いのembeddingはcommit後に足す。振り分け済みなので、同じ問いを後から`add_ask`で受け箱に積むと別の行になる
   - どちらも同じitemのSAVEPOINTの中で書くので、itemがエラーならaskも書かれない。created要素に`judged_asks`（`[{ask_id, created}]`。`created`は新しく作ったか）が付く
   - 人に選んでもらった決定・人に委ねられて選んだ決定に付ける。似た問いの過去の判断（誰が選んだか、推奨を覆したか）を後から引くための記録になる
+  - `ask`の無いitemのcreated要素には`decided_by_missing`（誰が決めたかの印を求め、人の言葉なら印を付けて書き直し`supersedes`に入れるよう促す文）が付く。断らずに記録する
 
 **返り値**: `{created: [...], errors: [...], related_decisions: [...], propagation_failed?: [...], open_asks_this_may_answer?: [...], open_asks_this_may_answer_hint?}`。
 - `open_asks_this_may_answer`（作ったdecisionが答えになっていそうな、まだ開いているask。各`{decision_id, asks: [{id_raw, question, matched}]}`、decisionごとに最大3件）は、別の場で決まったことが人の受け箱に残ったaskの答えになっている場合に気づくための導線。突き合わせるのは新しい順に300件までの開いたaskで、askの問いの1行（自動askの頭の作業名を除く）の語のうち、ありふれていない語が記録と2つ以上重なるもの（大文字・小文字は区別しない、待ちを言い直しただけの記録は除く）。同じ呼び出しの`resolves`で閉じたaskはもうopenでないので出ない。該当が無ければキー自体を省く。同じ呼び出しの`answers_asks`で閉じたaskも出ない。中身を確かめて答えになっていれば`resolve_ask(action="answer", decision_id=そのdecision)`でそのaskをそのdecisionに振り分けて閉じ（新しいdecisionは作らない。積んだセッションが回答で起きる）、次からは記録の前に探して`answers_asks`に渡す、という案内を`open_asks_this_may_answer_hint`に添える。
@@ -94,7 +95,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
-- `anchor`: `{activity, pinned}`
+- `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
 - `control`: `{goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
@@ -358,6 +359,14 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `add_relation(relation_type="supersedes")`と`resolve_destabilization(resolution="revised")`の改訂先は、取り下げ済みのdecisionを置き換えの新しい側にできず、何も書かずに`VALIDATION_ERROR`を返す（取り下げた後継は置き換えに数えないのに、古いdecisionのpinだけが移ってしまうため）。インポートは出どころの辺をそのまま写すので対象外。
 - `resolve_destabilization`は、(source, target)の間にdestabilizesの辺が無ければ何も書かず（`retracted`でもtargetを取り下げず）に`NOT_FOUND`を返す。`revised`の改訂先がtarget自身なら`VALIDATION_ERROR`。
 - `add_relation`（すべてのrelation_type）と、作成時の`related`は、両端のどちらかが存在しなければ何も書かずに`NOT_FOUND`を返す。インポートでは張らずに`dropped_edges`に数え、所属topicを1つも張れなかったdecision/logは作ったうえで`warnings`に`no_topic_membership`を返す。`set_subject`の`link`は以前から相手の実在を確かめる。
+
+### 4.1e 人の言葉を残す一言（human_voice_hint）
+
+`add_activity`の応答と、結果に決定を含む`search`の応答に、人が決めた前提・指示・教えた事実を`add_decisions`に誰が決めたかの印（`ask.decided_by`）と問いを付けて残すよう促す1文`human_voice_hint`を付ける。それぞれ同じ呼び出し元セッションで最初の1回だけ付け（サーバーのメモリに持つので、サーバーを起動し直すと出し直す）、呼び出し元を特定できないときは毎回付ける。`add_activity`の文は前提を説明にだけ書くのを、`search`の文は食い違いに気づいて問いだけ返して止まり人の指示が残らないのを防ぐ。
+
+### 4.1f 人が答えた決定の印（human_answer）
+
+`search`の結果・`check_in`の`context.decisions`・`find_answers`の`records`のうち決定の行に、その決定に結ばれた誰が選んだかが人（`decided_by="human"`）のask（振り分け済み・回答済み）があれば、`human_answer`に「人が答えた: <問いの1行> → <選ばれた答え>」を付ける。`search`では、付いた行があれば`human_answer_hint`（その値は確定として扱い、依頼の欄の決めてほしいことや選択肢にも「変えたければ言ってください」の一言にも入れず、そのとおりに進める。今の頼みが食い違うときだけ聞く）を同じ呼び出し元セッションで最初の1回だけ付ける。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

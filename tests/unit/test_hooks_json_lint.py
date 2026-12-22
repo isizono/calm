@@ -45,6 +45,7 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # 固有のサブコマンドで、Codexには対応するbg起動・一覧機構が無い。
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
+# deferred_context_hook.py: Codexでは預けずに発話の時点で渡す（user_prompt_submit_hook）。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
     "absent_ask_hook.py",
@@ -55,6 +56,7 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "recorder_session_hook.py",
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
+    "deferred_context_hook.py",
 }
 
 # hooks/ 配下のスクリプトが自身の担当イベントを宣言する規約:
@@ -225,7 +227,7 @@ def _calm_tool_names() -> list[str]:
     return [f"{prefix}search" for prefix in prefixes]
 
 
-@pytest.mark.parametrize("script", ["sanitize_tool_result_hook.py", "agent_identity_hook.py"])
+@pytest.mark.parametrize("script", ["sanitize_tool_result_hook.py", "agent_identity_hook.py", "deferred_context_hook.py"])
 def test_calm_only_hook_matcher_covers_calm_tools_only(script):
     """CALM のツール呼び出しにしか作用しない hook は、matcher も CALM のツールに絞る。
 
