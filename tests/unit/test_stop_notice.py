@@ -139,6 +139,27 @@ def test_second_update_in_same_turn_leaves_one_row(two_windows):
     assert len(_stop_rows(two_windows)) == 1
 
 
+def test_description_only_update_without_stop_words_is_not_a_stop(two_windows):
+    session_ledger_service.record_human_prompt("cli-a", "summary の見出しを日本語にして")
+
+    assert stop_notice_service.capture("win-a", two_windows, status=None, description="見出しを日本語に") is None
+    assert _stop_rows(two_windows) == []
+
+
+def test_description_only_update_with_stop_words_is_delivered(two_windows):
+    assert stop_notice_service.capture("win-a", two_windows, status=None, description="中断メモ") is not None
+    assert len(_stop_rows(two_windows)) == 1
+
+
+def test_same_words_said_again_after_delivery_are_delivered_again(two_windows):
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    assert stop_notice_hook.take("cli-b") is not None
+
+    # 後のターンで人が同じ言葉をもう一度言った
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    assert stop_notice_hook.take("cli-b") is not None
+
+
 def test_take_shows_once_to_live_window_and_never_to_sender(two_windows):
     update_activity(two_windows, status="shelved")
     stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)

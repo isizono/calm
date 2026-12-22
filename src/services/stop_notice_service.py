@@ -63,14 +63,19 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
         words = row[0] if row else None
         if not words:
             return None
+        # 状態を変えずに説明だけ書き換えたときは、人の言葉が止める語に当たるときだけ届ける
+        if not stopped and not any(w in words for w in STOP_WORDS):
+            return None
         if not conn.execute(
             "SELECT 1 FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL AND session_id != ?",
             (activity_id, session_id),
         ).fetchone():
             return None
-        # 同じターンで同じ作業を2度書き換えても（状態と説明を分けて呼ぶ等）、届ける行は1つにする
+        # 同じターンで同じ作業を2度書き換えても（状態と説明を分けて呼ぶ等）、届ける行は1つにする。
+        # 届いた後に人が同じ言葉をもう一度言ったら、新しい指示として届ける
         if conn.execute(
-            "SELECT 1 FROM warnings WHERE activity_id = ? AND session_id = ? AND human_words = ? AND replied_at IS NULL",
+            "SELECT 1 FROM warnings WHERE activity_id = ? AND session_id = ? AND human_words = ? "
+            "AND delivered_at IS NULL AND replied_at IS NULL",
             (activity_id, session_id, words),
         ).fetchone():
             return None
@@ -171,12 +176,14 @@ def _place(conn, decision_id: int, session_id: str, words: str, targets: list[st
     made = 0
     for to in targets:
         # 同じ人の言葉を同じ窓へ2度置かない（発話の時点と決定の時点の両方で拾った、決定を2件書いた等）
-        if conn.execute("SELECT 1 FROM stop_notices WHERE to_session_id = ? AND human_words = ?", (to, words)).fetchone():
+        if conn.execute(
+            "SELECT 1 FROM stop_notices WHERE to_session_id = ? AND human_words = ? AND delivered_at IS NULL", (to, words)
+        ).fetchone():
             continue
         # 窓の作業に宛てた止める指示が同じ言葉で既にあれば、そちらで届く
         if conn.execute(
             "SELECT 1 FROM warnings w JOIN sessions s ON s.last_checkin_activity_id = w.activity_id "
-            "WHERE s.session_id = ? AND w.human_words = ? AND w.replied_at IS NULL",
+            "WHERE s.session_id = ? AND w.human_words = ? AND w.delivered_at IS NULL AND w.replied_at IS NULL",
             (to, words),
         ).fetchone():
             continue

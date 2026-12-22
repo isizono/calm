@@ -82,7 +82,10 @@ def _has_undelivered(cli_session_id: str) -> bool:
 
 def _sole_candidate(words: str) -> bool:
     """同じ人の言葉を置いた宛先の窓が、ちょうど1つか。"""
-    conn = sqlite3.connect(f"file:{resolve_db_path()}?mode=ro", uri=True, timeout=2)
+    try:
+        conn = sqlite3.connect(f"file:{resolve_db_path()}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return False
     try:
         row = conn.execute("SELECT COUNT(DISTINCT to_session_id) FROM stop_notices WHERE human_words = ?", (words,)).fetchone()
     except sqlite3.Error:
