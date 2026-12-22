@@ -231,7 +231,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "canon-protocol", git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=9ab2820" },
+    { name = "canon-protocol", git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=302f9a1" },
     { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "filelock", specifier = ">=3.24.3" },
     { name = "httpx2", specifier = ">=2.10.0" },
@@ -255,7 +255,7 @@ dev = [
 [[package]]
 name = "canon-protocol"
 version = "1.0.0"
-source = { git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=9ab2820#9ab2820b91b06ecea9601e625c026c4d7cd07a5f" }
+source = { git = "https://github.com/isizono/docvec?subdirectory=packages%2Fcanon-protocol&rev=302f9a1#302f9a1a8e0c9dc4d5811b7521ebb6b3790dba83" }
 
 [[package]]
 name = "certifi"

@@ -27,7 +27,7 @@ dev = [
 
 [tool.uv.sources]
 # やりとりの形の部品は文書置き場のリポジトリ（非公開）から取り込む。手元のブランチだけで使う
-canon-protocol = { git = "https://github.com/isizono/docvec", subdirectory = "packages/canon-protocol", rev = "9ab2820" }
+canon-protocol = { git = "https://github.com/isizono/docvec", subdirectory = "packages/canon-protocol", rev = "302f9a1" }
 
 [build-system]
 requires = ["setuptools>=61.0"]
