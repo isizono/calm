@@ -151,7 +151,7 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
 _NOTICE_TOPIC = "人の止める指示（宛先の作業が決まらないもの）"
 
 
-def _targets(conn, session_id: str, cwd: str, cli: str | None, decision_ids: list[int]) -> list[str]:
+def _targets(conn, session_id: str | None, cwd: str | None, cli: str | None, decision_ids: list[int]) -> list[str]:
     """同じ cwd で生きている、指示を出した窓以外の窓のうち、まだ作業の無い窓と、作業が決定の相手（warnings の
     partner 行）に挙がった窓。意味の近さで新しく探すことはしない。"""
     marks = ",".join("?" * len(decision_ids)) or "NULL"
@@ -172,7 +172,7 @@ def _targets(conn, session_id: str, cwd: str, cli: str | None, decision_ids: lis
     ]
 
 
-def _place(conn, decision_id: int, session_id: str, words: str, targets: list[str]) -> int:
+def _place(conn, decision_id: int, session_id: str | None, words: str, targets: list[str]) -> int:
     made = 0
     for to in targets:
         # 同じ人の言葉を同じ窓へ2度置かない（発話の時点と決定の時点の両方で拾った、決定を2件書いた等）
@@ -263,14 +263,14 @@ def capture_from_prompt(cli_session_id: str | None, prompt: str | None, cwd: str
     else:
         from src.services.topic_service import add_topic
 
-        made = add_topic(
+        new_topic = add_topic(
             title=_NOTICE_TOPIC,
             description="人が止めた時点で、止めたい仕事の窓がまだ作業を作っていなかった指示を残す",
             tags=["domain:default"],
         )
-        if "topic_id" not in made:
+        if "topic_id" not in new_topic:
             return 0
-        topic_id = made["topic_id"]
+        topic_id = new_topic["topic_id"]
 
     from src.services import decision_service
 

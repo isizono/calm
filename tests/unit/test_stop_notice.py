@@ -52,6 +52,22 @@ def two_windows(temp_db):
     return b
 
 
+def _run_stop_hook(monkeypatch, tmp_path, cli: str) -> dict:
+    from hooks import stop_hook
+    from hooks.hook_state import HookState
+
+    transcript = tmp_path / "t.jsonl"
+    if not transcript.exists():
+        transcript.write_text("")
+    monkeypatch.setattr(HookState, "BASE_DIR", tmp_path / "state")
+    monkeypatch.delenv("HOOK_STATE_DIR", raising=False)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": cli, "transcript_path": str(transcript)})))
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    stop_hook.main()
+    return json.loads(out.getvalue().strip())
+
+
 def _stop_rows(activity_id: int):
     return _sql(
         "SELECT w.role, w.session_id, w.human_voice, w.human_words, d.decision FROM warnings w "
@@ -199,25 +215,10 @@ def test_pretooluse_hook_shows_by_mode(two_windows, monkeypatch, mode, expected_
     assert payload.get("permissionDecision") == (None if mode == "context" else "deny")
 
 
-def test_stop_hook_blocks_once_with_notice_before_turn_ends(two_windows, tmp_path):
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
+def test_stop_hook_blocks_once_with_notice_before_turn_ends(two_windows, tmp_path, monkeypatch):
     stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
-    transcript = tmp_path / "t.jsonl"
-    transcript.write_text("")
-    env = {**os.environ, "HOOK_STATE_DIR": str(tmp_path / "state")}
-    root = Path(__file__).resolve().parents[2]
-
     def run() -> dict:
-        p = subprocess.run(
-            [sys.executable, "hooks/stop_hook.py"],
-            input=json.dumps({"session_id": "cli-b", "transcript_path": str(transcript)}),
-            capture_output=True, text=True, cwd=root, env=env,
-        )
-        return json.loads(p.stdout.strip())
+        return _run_stop_hook(monkeypatch, tmp_path, "cli-b")
 
     first = run()
     assert first["decision"] == "block" and WORDS in first["reason"]
@@ -738,28 +739,13 @@ def test_partner_row_of_a_decision_without_human_voice_is_not_shown(partner_line
     assert _partner_row(did, partner_line["b"])[2] is None
 
 
-def test_stop_hook_shows_partner_warning_once_and_it_counts_as_received(partner_line, tmp_path):
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
+def test_stop_hook_shows_partner_warning_once_and_it_counts_as_received(partner_line, tmp_path, monkeypatch):
     from src.services import warning_service
 
     did = _decide_in_a(partner_line["topic"], "human")
     wid = _partner_row(did, partner_line["b"])[0]
-    transcript = tmp_path / "t.jsonl"
-    transcript.write_text("")
-    env = {**os.environ, "HOOK_STATE_DIR": str(tmp_path / "state")}
-    root = Path(__file__).resolve().parents[2]
-
     def run() -> dict:
-        p = subprocess.run(
-            [sys.executable, "hooks/stop_hook.py"],
-            input=json.dumps({"session_id": "cli-b", "transcript_path": str(transcript)}),
-            capture_output=True, text=True, cwd=root, env=env,
-        )
-        return json.loads(p.stdout.strip())
+        return _run_stop_hook(monkeypatch, tmp_path, "cli-b")
 
     first = run()
     assert first["decision"] == "block" and f"reply_warning(warning_id={wid}," in first["reason"]
