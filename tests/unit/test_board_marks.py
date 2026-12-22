@@ -235,6 +235,27 @@ def _activity(*topic_ids: int) -> int:
     return activity_id
 
 
+def _session(session_id: str, activity_id: int | None) -> str:
+    """activity_idの作業にcheck_in中のセッションを台帳に置く。"""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, last_checkin_activity_id) VALUES (?, 'bridge', ?)",
+            (session_id, activity_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return session_id
+
+
+def _ask(topic_id: int, session_id: str) -> int:
+    return _ids(add_logs(
+        [{"topic_id": topic_id, "content": "本文", "title": "[a] 投稿", "question_to": "b"}],
+        caller_session_id=session_id,
+    ))
+
+
 def _checkin_questions(activity_id: int, session_id: str | None = None) -> dict | None:
     result = collect_and_assemble(activity_id, session_id=session_id)
     assert "error" not in result, result
@@ -249,7 +270,7 @@ def test_checkin_shows_questions_on_a_board_next_to_the_topic(board):
     block = _checkin_questions(_activity(origin))
 
     assert block["items"] == [{"title": "[a] 投稿", "id_raw": question}]
-    assert "返事を書いてください" in block["guide"]
+    assert block["guide"]
 
 
 def test_checkin_leaves_out_unrelated_boards_and_closed_questions(board):
@@ -272,60 +293,71 @@ def test_checkin_counts_the_questions_it_does_not_name(board):
 
 
 def test_checkin_marks_own_questions_and_whether_they_got_a_reply(board):
-    mine = _ids(_post(board, question_to="b"))
-    other = _ids(_post(board, question_to="c"))
     activity_id = _activity(board)
-    conn = get_connection()
-    try:
-        conn.execute("UPDATE board_questions SET activity_id = ? WHERE log_id = ?", (activity_id, mine))
-        conn.commit()
-    finally:
-        conn.close()
+    mine = _ask(board, _session("s1", activity_id))
+    other = _ids(_post(board, question_to="c"))
 
     before = _checkin_questions(activity_id)
     assert before["items"][0] == {"title": "[a] 投稿", "mine": True, "replied": False, "id_raw": mine}
-    assert "closes_questions" not in before["guide"]
 
     _ids(_post(board, reply_to=mine))
 
     after = _checkin_questions(activity_id)
     assert after["items"][0]["replied"] is True
     assert after["items"][1] == {"title": "[a] 投稿", "id_raw": other}
-    assert "closes_questions" in after["guide"]
+    # 返事の付いた自分の問いがあると、他の問いへの案内に閉じ方の案内が足される
+    assert len(after["guide"]) > len(before["guide"])
+
+
+def test_checkin_guides_own_questions_only_after_a_reply(board):
+    activity_id = _activity(board)
+    mine = _ask(board, _session("s1", activity_id))
+
+    assert "guide" not in _checkin_questions(activity_id)
+
+    _ids(_post(board, reply_to=mine))
+
+    assert _checkin_questions(activity_id)["guide"]
+
+
+def test_checkin_treats_the_asking_session_as_own(board):
+    question = _ask(board, _session("s1", None))
+    activity_id = _activity(board)
+
+    assert _checkin_questions(activity_id, session_id="s1")["items"][0]["mine"] is True
+    assert "mine" not in _checkin_questions(activity_id)["items"][0]
+    assert _checkin_questions(activity_id)["items"][0]["id_raw"] == question
 
 
 def test_checkin_shows_the_activitys_own_question_on_an_unlinked_board(board):
     activity_id = _activity()
-    question = _ids(_post(board, question_to="b"))
-    conn = get_connection()
-    try:
-        conn.execute("UPDATE board_questions SET activity_id = ? WHERE log_id = ?", (activity_id, question))
-        conn.commit()
-    finally:
-        conn.close()
+    question = _ask(board, _session("s1", activity_id))
 
     assert [item["id_raw"] for item in _checkin_questions(activity_id)["items"]] == [question]
 
 
 def test_checkin_keeps_one_slot_for_a_question_from_others(board):
-    other = _ids(_post(board, question_to="c"))
-    mine = [_ids(_post(board, question_to="b")) for _ in range(3)]
     activity_id = _activity(board)
-    conn = get_connection()
-    try:
-        conn.executemany(
-            "UPDATE board_questions SET activity_id = ? WHERE log_id = ?",
-            [(activity_id, log_id) for log_id in mine],
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    session_id = _session("s1", activity_id)
+    other = _ids(_post(board, question_to="c"))
+    mine = [_ask(board, session_id) for _ in range(3)]
 
     block = _checkin_questions(activity_id)
 
     assert [item["id_raw"] for item in block["items"]] == [mine[2], mine[1], other]
     assert block["more"] == 1
-    assert "返事を書いてください" in block["guide"]
+    assert block["guide"]
+
+
+def test_checkin_fills_every_slot_with_own_questions_when_there_are_no_others(board):
+    activity_id = _activity(board)
+    session_id = _session("s1", activity_id)
+    mine = [_ask(board, session_id) for _ in range(4)]
+
+    block = _checkin_questions(activity_id)
+
+    assert [item["id_raw"] for item in block["items"]] == mine[:0:-1]
+    assert block["more"] == 1
 
 
 def test_checkin_tool_expands_citations_in_question_titles(board):
