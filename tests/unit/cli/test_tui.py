@@ -833,4 +833,11 @@ async def test_on_an_old_server_rename_and_message_are_hidden_and_say_why(tmp_pa
         await pilot.pause()
         assert not isinstance(app.screen, MessageDialog)
         assert "Needs a newer CALM server" in app.message[0]
+        await pilot.press("2")
+        await pilot.pause()
+        view = app.graph_tab.view
+        await pilot.click(view, offset=_cell_of(view, 4))
+        await pilot.pause()
+        shown = [b.name for b in app.graph_tab.query("#node-actions Button").results(Button) if b.display]
+        assert "rename" not in shown and "message" not in shown and "status" in shown
         assert client.sent == []

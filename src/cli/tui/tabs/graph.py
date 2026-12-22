@@ -372,6 +372,9 @@ class GraphTab(Horizontal):
                 button.display = ask is not None or cond is not None
             if button.name == "message":
                 button.disabled = act.get("status") == "completed"
+            if button.name in ("rename", "message"):
+                # 前の版のサーバーには題の付け直しと一言のルートが無い
+                button.display = not snapshot.legacy
         drawer = self.query_one("#graph-drawer")
         drawer.border_title = f"#{activity_id} {truncate(str(act.get('title') or ''), 30)}"
         if self.view.mode == GOALS:
