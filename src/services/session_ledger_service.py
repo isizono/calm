@@ -339,6 +339,10 @@ def touch_tool_call(session_id: str | None, now: float | None = None) -> None:
         _last_touch.pop(session_id, None)
 
 
+# 台帳に残す人の発話の本文の上限（字）。止める指示として別の窓に見せる分だけあればよい
+_HUMAN_PROMPT_LIMIT = 2000
+
+
 def _update_hook_ledger(sql: str, params: tuple) -> None:
     """hookから台帳を書く。DBのファイルが無ければ作らずに抜け、台帳の表がまだ無ければ黙って抜ける。
 
@@ -358,11 +362,23 @@ def _update_hook_ledger(sql: str, params: tuple) -> None:
         conn.close()
 
 
-def record_human_prompt(cli_session_id: str | None) -> None:
-    """人の発話の時刻（last_human_prompt_at）を、その会話の生きている行に書く（hookから呼ぶ）。"""
+def record_human_prompt(cli_session_id: str | None, prompt: str | None = None) -> None:
+    """人の発話の時刻（last_human_prompt_at）と本文（last_human_prompt）を、その会話の生きている行に書く（hookから呼ぶ）。"""
     if not cli_session_id:
         return
     _update_hook_ledger(
-        "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP WHERE cli_session_id = ? AND ended_at IS NULL",
+        "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP, last_human_prompt = ? "
+        "WHERE cli_session_id = ? AND ended_at IS NULL",
+        ((prompt or "")[:_HUMAN_PROMPT_LIMIT] or None, cli_session_id),
+    )
+
+
+def clear_human_prompt(cli_session_id: str | None) -> None:
+    """人でないターンが始まったら本文を消す（今のターンが人の発話で始まったかの印を降ろす）。"""
+    if not cli_session_id:
+        return
+    _update_hook_ledger(
+        "UPDATE sessions SET last_human_prompt = NULL WHERE cli_session_id = ? AND ended_at IS NULL "
+        "AND last_human_prompt IS NOT NULL",
         (cli_session_id,),
     )

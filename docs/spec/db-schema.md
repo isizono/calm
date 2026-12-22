@@ -772,9 +772,26 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `asked_human_*`は、返事の無いままターンを終えた窓が最後の出力で人に頼みを出していた時刻と頼みの本文（届いていた警告だけ）。頼みが警告の中身に触れていれば（文字の並びの重なりで見る）`missed_*`を付けず台帳にも積まない。触れていなければ`missed_cause='asked_unrelated'`で数える。台帳の行の`context.fault`は、届いていた警告なら`silent`、届く前なら`undelivered`
 - 人が前の決定を置き換えると書いた決定（人の声＋`supersedes`）では、書いた窓の欄を最初から`verdict='supersede'`で置く
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
+
+### 3.42 stop_notices
+
+宛先の作業が決まらない、人の止める指示。人の声の決定1件 × 宛先の窓1つで1行。人の発話が止める語（`hooks/breach_cue.STOP_WORDS`）に当たったとき、言われた窓と同じ`cwd`で生きている別の窓に置く。置く時点は2つある:
+
+- 発話の時点（`stop_notice_service.capture_from_prompt`）: まだ作業にcheck_inしていない窓があれば、サーバーが人の言葉そのままを人の声の決定として書き、その窓ごとに置く。宛先が無ければ何も書かない
+- 窓が人の声の決定を書いた時点（`stop_notice_service.capture_unaddressed`）: まだ作業にcheck_inしていない窓と、入っている作業がその決定の相手（`warnings`の`role='partner'`）に挙がった窓ごとに置く
+
+補足:
+- 届けるのは hook（PreToolUse・Stop）だけで、道具の応答には載せない。hook の無い呼び出し元（launcher を通らない接続と、リモートサーバー）にだけは応答に載せる
+- 止めたい仕事をしている窓が、人が止めた時点でまだ作業を作っていないと、作業に宛てる`warnings`（`role='partner'`は`activity_id`必須）には置けない。そのため窓に宛てる
+- 当たるかは受けた窓が確かめ、当たらなければ続けてよい。返事は求めず、`delivered_*`を立てたら2度は見せない。返らない警告にも数えない
+- 同じ人の言葉が、その窓の入った作業への止める指示（`warnings`の`human_words`付きの行）にもなったら、届く前のこの行は消して1本にする
+
+関連 migration: 0110_stop_notices
+
+カラム一覧・インデックス: `db-schema-tables.md` の `stop_notices` 節参照。
 
 ## 4. 関係メカニズム
 

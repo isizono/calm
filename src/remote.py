@@ -108,6 +108,9 @@ def create_remote_server() -> FastMCP:
     # 頼み方を足したリモート向けの版を渡す
     remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions(remote=True))
     remote.mount(internal_mcp)
+    from src.middleware import warning_middleware
+
+    warning_middleware.HOOKS_CARRY_STOPS = False
     serve_instructions_to(remote)
     import src.main as calm_main
     from src.middleware.hookless_instructions_middleware import HooklessInstructionsMiddleware

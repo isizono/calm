@@ -16,11 +16,13 @@ def db_path(tmp_path, monkeypatch):
 
 
 def test_no_db_file_is_left_untouched(db_path):
-    session_ledger_service.record_human_prompt("cli-a")
+    session_ledger_service.record_human_prompt("cli-a", "todo.py に --pending を足して")
+    session_ledger_service.clear_human_prompt("cli-a")
     assert unreturned_breach_line(None) is None
     assert not db_path.exists()
 
 
 def test_db_without_sessions_table_passes_silently(db_path):
     sqlite3.connect(db_path).close()
-    session_ledger_service.record_human_prompt("cli-a")
+    session_ledger_service.record_human_prompt("cli-a", "todo.py に --pending を足して")
+    session_ledger_service.clear_human_prompt("cli-a")

@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0108）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0110）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1587,6 +1587,7 @@ CREATE TABLE search_telemetry (
 | ended_at | TIMESTAMP | YES | — | — |
 | ended_reason | TEXT | YES | — | — |
 | last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
+| last_human_prompt | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1607,7 +1608,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL,
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL, last_human_prompt TEXT DEFAULT NULL,
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
@@ -1771,6 +1772,39 @@ CREATE TABLE skill_cards (
     created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK ((status = 'archived') = (archived_at IS NOT NULL))
+)
+```
+
+</details>
+
+### stop_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| decision_id | INTEGER | NO | — | — |
+| from_session_id | TEXT | YES | — | — |
+| to_session_id | TEXT | NO | — | — |
+| human_words | TEXT | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| delivered_session_id | TEXT | YES | — | — |
+
+インデックス:
+- `idx_stop_notices_open` ON `stop_notices`(to_session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE stop_notices (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id          INTEGER NOT NULL REFERENCES decisions(id),
+    from_session_id      TEXT,
+    to_session_id        TEXT NOT NULL,
+    human_words          TEXT NOT NULL,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    delivered_at         TIMESTAMP,
+    delivered_session_id TEXT
 )
 ```
 
@@ -2262,6 +2296,7 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | asked_human_at | TIMESTAMP | YES | `NULL` | — |
 | asked_human_text | TEXT | YES | `NULL` | — |
+| human_words | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_warnings_decision` ON `warnings`(decision_id)
@@ -2287,7 +2322,7 @@ CREATE TABLE warnings (
     delivered_session_id TEXT,
     missed_at            TIMESTAMP,
     missed_cause         TEXT,
-    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL,
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

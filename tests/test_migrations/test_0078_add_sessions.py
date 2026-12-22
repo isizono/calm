@@ -71,7 +71,7 @@ class TestSessionsTable:
             "cli_session_id", "cli_pid", "cli_resolve_status", "mode",
             "last_heartbeat_at", "last_tool_call_at",
             "last_checkin_activity_id", "last_checkin_at",
-            "ended_at", "ended_reason", "last_human_prompt_at",
+            "ended_at", "ended_reason", "last_human_prompt_at", "last_human_prompt",
         }
         assert indices == {"idx_sessions_live", "idx_sessions_cli_live"}
         pk_columns = {row["name"] for row in pk_rows if row["pk"] > 0}

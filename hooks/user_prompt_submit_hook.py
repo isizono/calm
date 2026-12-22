@@ -222,14 +222,30 @@ def main() -> None:
                 on_user_returned(session_id)
             except Exception as e:
                 print(f"user_prompt_submit_hook.py on_user_returned error: {e!r}", file=sys.stderr)
-            # 人がこの窓にいる目安として、人の最後の発話の時刻を台帳に書く
+            # 人がこの窓にいる目安として、人の最後の発話の時刻を台帳に書く。本文は、このターンで
+            # 窓が別の窓の作業を止めたとき、人の言葉としてその窓へ届けるのに使う
             if not data.get("agent_type") and not is_recorder_cwd(data.get("cwd")) and not is_remote_connection():
                 try:
                     from src.services.session_ledger_service import record_human_prompt
 
-                    record_human_prompt(session_id)
+                    record_human_prompt(session_id, data.get("prompt"))
                 except Exception as e:
                     print(f"user_prompt_submit_hook.py record_human_prompt error: {e!r}", file=sys.stderr)
+                # 人が止めた時点でまだ作業の無い別の窓へ、人の言葉を届ける（窓が決定を書かずに終えても残す）
+                try:
+                    from src.services.stop_notice_service import capture_from_prompt
+
+                    capture_from_prompt(session_id, data.get("prompt"), data.get("cwd"))
+                except Exception as e:
+                    print(f"user_prompt_submit_hook.py capture_from_prompt error: {e!r}", file=sys.stderr)
+        elif not data.get("agent_type"):
+            # 人でないターンでは、人の発話で始まったターンの印（本文）を降ろす
+            try:
+                from src.services.session_ledger_service import clear_human_prompt
+
+                clear_human_prompt(session_id)
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py clear_human_prompt error: {e!r}", file=sys.stderr)
 
         # 3.5 add_ask通知の二重網（add_ask後の回答待ちhookが無いハーネスや、
         # 待機が途切れた場合のフォールバック）。identity解決には一切触れない。他のnudgeより優先する

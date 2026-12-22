@@ -156,6 +156,16 @@
         ]
       },
       {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/stop_notice_hook.py"]
+          }
+        ]
+      },
+      {
         "matcher": "mcp__.*([Cc][Aa][Ll][Mm]|[Cc][Cc]-[Mm][Ee][Mm][Oo][Rr][Yy])__.*",
         "hooks": [
           {

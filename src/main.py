@@ -579,8 +579,23 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
     """
-    result = decision_service.add_decisions(items, caller_session_id=get_caller_session_id())
+    caller = get_caller_session_id()
+    result = decision_service.add_decisions(items, caller_session_id=caller)
     if "error" not in result:
+        # 人の発話のターンで人の言葉が止める語に当たれば、まだ作業の無い同じ場所の窓へ届ける
+        failed = {e.get("index") for e in result.get("errors", [])}
+        human_ids = [
+            c["decision_id"]
+            for item, c in zip([it for i, it in enumerate(items) if i not in failed], result.get("created", []))
+            if isinstance(item.get("ask"), dict) and item["ask"].get("decided_by") == "human" and "decision_id" in c
+        ]
+        if human_ids:
+            from src.services import stop_notice_service
+
+            try:
+                stop_notice_service.capture_unaddressed(caller, human_ids)
+            except Exception:  # noqa: BLE001 添え物。拾えなくても決定の記録は成功のまま
+                logger.warning("stop_notice_service.capture_unaddressed failed", exc_info=True)
         # tag_notes: 全アイテムのタグをUNIONして1回注入
         all_tags = set()
         for item in items:
@@ -1313,12 +1328,29 @@ def update_activity(
     """
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
-    return activity_service.update_activity(
+    result = activity_service.update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
         stop_reason=stop_reason, stop_holder=stop_holder,
     )
+    if "error" not in result:
+        # 人の発話のターンで、別の窓が入っている作業を止めたら、人の言葉をその窓へ届ける
+        from src.services import stop_notice_service
+
+        try:
+            notice = stop_notice_service.capture(
+                get_caller_session_id(), activity_id, status=status, description=description
+            )
+        except Exception:  # noqa: BLE001 添え物。拾えなくても更新は成功のまま
+            logger.warning("stop_notice_service.capture failed", exc_info=True)
+            notice = None
+        if notice:
+            result["stop_notice"] = (
+                f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
+                "その窓の次の書き換えの前に届けます。同じ指示の決定を重ねて書かなくてよい"
+            )
+    return result
 
 
 # ----------------------------

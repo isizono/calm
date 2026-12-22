@@ -839,6 +839,40 @@ class TestBreachCue:
         assert "report_signal" not in ctx
 
 
+class TestHumanPromptTextOnLedger:
+    """人の発話の本文を台帳に書き、人でないターンでは降ろす（別の窓へ人の言葉として届けるための印）。"""
+
+    def _prompt_on_ledger(self):
+        import contextlib
+
+        from src.db import get_connection
+
+        with contextlib.closing(get_connection()) as conn:
+            return conn.execute(
+                "SELECT last_human_prompt FROM sessions WHERE cli_session_id = ?", (_SESSION_ID,)
+            ).fetchone()[0]
+
+    def test_human_prompt_is_written_and_relay_turn_clears_it(self, state_dir, temp_db):
+        import contextlib
+
+        from src.db import get_connection
+
+        with contextlib.closing(get_connection()) as conn:
+            conn.execute(
+                "INSERT INTO sessions (session_id, id_kind, cli_session_id) VALUES ('bridge-1', 'bridge', ?)",
+                (_SESSION_ID,),
+            )
+            conn.commit()
+
+        _run_hook({"session_id": _SESSION_ID, "prompt": "summary の作業は止めて"}, state_dir)
+        assert self._prompt_on_ledger() == "summary の作業は止めて"
+
+        _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "Another Claude session sent a message: 進めて"}, state_dir
+        )
+        assert self._prompt_on_ledger() is None
+
+
 class TestFirstUseDefersFollowup:
     """check-in前の発話では、はじめの一言だけを出し、続く頼みと発話への一言は最初のCALMの道具の直前に出す"""
 
