@@ -35,6 +35,7 @@ from src.services.tag_service import (
     resolve_tag_ids,
     validate_and_parse_tags,
 )
+from src.services.title_history import keep_previous_titles
 from src.services.title_validation import validate_title
 
 logger = logging.getLogger(__name__)
@@ -389,7 +390,7 @@ def add_activity(
             def finalize(check_in_result: dict) -> dict:
                 return check_in_finalize(check_in_result, outer)
 
-        check_in_result = do_check_in(activity_id, finalize=finalize)
+        check_in_result = do_check_in(activity_id, finalize=finalize, check_title=False)
         result["check_in_result"] = check_in_result
 
     return result
@@ -895,7 +896,8 @@ def update_activity(
     Args:
         activity_id: アクティビティID
         status: 新しいステータス（optional）
-        title: 新しいタイトル（optional、35字以内）
+        title: 新しいタイトル（optional、35字以内）。変えると、前の題を説明の末尾に
+            「前の題: 」の行で残す。説明を書き換えてもその行は残る
         description: 新しい説明（optional）。現在値の先頭200字（末尾の省略記号・前後の空白は
             無視）と一致する値（get_activitiesが切って返した形）はVALIDATION_ERRORで拒否する
         tags: 新しいタグ配列（optional、指定時は全置換。1個以上必須）
@@ -1021,6 +1023,10 @@ def update_activity(
 
     conn = get_connection()
     try:
+        # 題か説明を書くときは、読んだ説明をもとに前の題の行を組むので、読む前に書き込みロックを取る
+        if title is not None or description is not None:
+            conn.execute("BEGIN IMMEDIATE")
+
         # 現在のアクティビティ情報を取得
         cursor = conn.execute("SELECT * FROM activities WHERE id = ?", (activity_id,))
         row = cursor.fetchone()
@@ -1121,6 +1127,18 @@ def update_activity(
         converted_title = converted_fields.get("title")
         converted_description = converted_fields.get("description")
 
+        # 題を変えるときと説明を書き換えるときは、前の題の行を説明に残す
+        replaced_title = (
+            row["title"] if title is not None and converted_title != row["title"] else None
+        )
+        written_description = None
+        if description is not None or replaced_title is not None:
+            written_description = keep_previous_titles(
+                current_description,
+                converted_description if description is not None else current_description,
+                replaced_title,
+            )
+
         # 動的SQL構築: 指定されたフィールドのみUPDATEする
         set_parts: list[str] = []
         values: list[Any] = []
@@ -1133,9 +1151,9 @@ def update_activity(
             set_parts.append("title = ?")
             values.append(converted_title)
 
-        if description is not None:
+        if written_description is not None:
             set_parts.append("description = ?")
-            values.append(converted_description)
+            values.append(written_description)
 
         if is_completing:
             set_parts.append("closed_at = CURRENT_TIMESTAMP")
@@ -1167,7 +1185,7 @@ def update_activity(
 
         # citations 全削除→再投入 (本文無変更でも実施)
         new_title = converted_title if title is not None else row["title"]
-        new_description = converted_description if description is not None else row["description"]
+        new_description = written_description if written_description is not None else row["description"]
         upsert_citations_for_owner_with_conn(
             conn, "activity", activity_id,
             title=new_title, description=new_description,

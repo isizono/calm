@@ -7,7 +7,7 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, decision_candidates, dependencies
+    control: goal, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
     env:     tag_notes, subjects, hints, coverage, session, flow_guide
@@ -112,6 +112,15 @@ _DECISION_CANDIDATES_GUIDE = (
     "add_decisionsで決定事項にしてadd_relationで候補と結ぶ（同じ決定事項が既にあればそれと結ぶ）。"
     "合意でなかったならretractする。曖昧ならユーザーに確かめる。"
     "閉じると、残りの候補が次のcheck_inで出る。"
+)
+
+# control.title_check。作ったときの題が残って中身とずれるのを、作業に着手したAIに直させる。
+_TITLE_CHECK_GUIDE = (
+    "題が今の中身（説明・直近の経緯）と合っていなければ、update_activityのtitleで付け直す。"
+    "題だけで何の作業か分かる35字以内にし、内輪の呼び名や内部の番号は使わない。"
+    "頭の[作業][統合]などの種類の印は残し、[未合意]などの状態の印は当てはまらなくなっていたら外す。"
+    "人が付けた題でもずれていれば直してよい（前の題は説明の末尾に残る）。"
+    "言い回しの好みでは変えない。合っていれば何もしない。"
 )
 
 # control.dependenciesの上限。
@@ -622,6 +631,7 @@ def collect_and_assemble(
     activity_id: int,
     session_id: str | None = None,
     finalize: Callable[[dict], dict] | None = None,
+    check_title: bool = True,
 ) -> dict:
     """アクティビティにcheck-inし、tier形（anchor/control/context/catalog/env）の
 
@@ -638,6 +648,8 @@ def collect_and_assemble(
         activity_id: アクティビティID
         finalize: 組み立てた応答に最後に当てる処理（flavorの展開・全体予算）。
             例外は他の失敗と同じく巻き戻してエラーにする
+        check_title: control.title_checkを付けるか。作成直後のcheck_inは、題を
+            いま付けたばかりなのでFalseを渡す
 
     Returns:
         tier形のcheck-in結果。中身が空の枠・キーは省く（anchor.activity・
@@ -717,9 +729,14 @@ def collect_and_assemble(
 
         waiting_records = wait_evidence_service.later_records_for_activities(conn, [activity_id]).get(activity_id)
         unrecorded_wait = wait_evidence_service.unrecorded_waiting_activity_ids(conn, [activity_id])
+        # 仕事の一部だけを任された呼び出し元（サブエージェント・headless）は、自分の分担に
+        # 合わせて全体の題を変えてしまうので、題の付け直しは頼まない
+        ask_title_check = check_title and ask_handover_service.caller_takes_orphans(conn, session_id)
+
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "title_check": _TITLE_CHECK_GUIDE if ask_title_check else None,
                 "new_logs": static["new_logs"],
                 "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
                 "later_records": waiting_records,
