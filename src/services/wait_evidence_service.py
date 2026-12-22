@@ -717,7 +717,40 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
             "matched": candidates[r],
             "excerpt": _excerpt(text, candidates[r]),
         })
+    attach_human_answers(conn, result["records"])
     return result
+
+
+def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_decisions: bool = False) -> bool:
+    """決定の行に、人が答えた問いとその答え（human_answer）を足す（in-place）。足した行があればTrue。
+
+    決定の行は type が "decision" の行（all_decisions=True なら全部の行）。答えは、その決定に
+    結ばれた誰が選んだかが人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
+    """
+    by_id: dict[int, list[dict]] = {}
+    for r in rows:
+        if all_decisions or r.get("type") == "decision":
+            rid = r.get("id_raw", r.get("id"))
+            if isinstance(rid, int):
+                by_id.setdefault(rid, []).append(r)
+    if not by_id:
+        return False
+    placeholders = ",".join("?" * len(by_id))
+    found = conn.execute(
+        f"""
+        SELECT promoted_decision_id AS decision_id, question, chosen, answer_body FROM asks
+        WHERE decided_by = 'human' AND status IN ('promoted', 'answered')
+          AND promoted_decision_id IN ({placeholders})
+        ORDER BY id
+        """,
+        tuple(by_id),
+    ).fetchall()
+    for row in found:
+        answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
+        line = _short(_strip_work_head(_question_line(row["question"])))
+        for r in by_id[row["decision_id"]]:
+            r["human_answer"] = f"人が答えた: {line} → {answer[:_ANSWER_CHARS]}"
+    return bool(found)
 
 
 PAST_JUDGMENTS_HINT = (

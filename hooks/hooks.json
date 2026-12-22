@@ -162,6 +162,11 @@
             "type": "command",
             "command": "uv",
             "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/agent_identity_hook.py"]
+          },
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/deferred_context_hook.py"]
           }
         ]
       }

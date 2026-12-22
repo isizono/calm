@@ -4,7 +4,8 @@ check_inしたactivityを起点に、以降のツール呼び出しのたびにt
 引き直し（購読テーブルは持たない）、関連topicへ新規追加されたdecision/log/
 materialがあれば、レスポンスにベルとして注入する。watermarkはMCPサーバー
 プロセス内のin-memory dictで保持し、DB・migrationは持たない。サーバー再起動で
-wipeされ、次のcheck_inで再ベースラインされる（意図した挙動）。
+wipeされる。台帳でcheck_in済みの窓が次に呼んだとき、既読位置が消えたことを一度
+知らせて今の位置から数え直す（見落としがあるかもしれないので、check_inし直しを頼む）。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from src.infra.session_identity import (
     evict_for_new_key,
     get_caller_session_id,
 )
-from src.services import delta_service
+from src.services import delta_service, session_ledger_service
 from src.services.checkin_queries import checkin_scope
 
 # セッション別watermark。キーはdelivery_key(get_caller_session_id())の解決結果（サブエージェントは親と別キー）。Noneが
@@ -92,6 +93,9 @@ class DeltaNotificationMiddleware(Middleware):
                 return result
             tool_name = context.message.name
 
+            session_ledger_service.touch_tool_call(get_caller_session_id())
+            if tool_name not in _CHECK_IN_TOOL_NAMES and tool_name not in _CHECK_IN_NESTED_KEY_TOOL_NAMES:
+                _recover_lost_watermark(session_key, result)
             if tool_name in _CHECK_IN_TOOL_NAMES:
                 _handle_check_in(session_key, result)
             elif tool_name in _CHECK_IN_NESTED_KEY_TOOL_NAMES:
@@ -149,6 +153,42 @@ def _handle_check_in(session_key: str, result: Any, nested_key: str | None = Non
             "log_id": baseline["log_id"],
             "material_id": baseline["material_id"],
         }
+
+
+LOST_WATERMARK_NOTICE = (
+    "📨 [デルタ通知] サーバーが起動し直したため、この窓の既読位置が消えました。"
+    "前にcheck_inしてから今までに、関連トピックへ足された記録を見落としているかもしれません。"
+    "作業を続ける前に、同じ作業へ check_in し直して読み直してください。"
+)
+
+
+def _recover_lost_watermark(session_key: str, result: Any) -> None:
+    """台帳ではcheck_in済みなのに既読位置が無い窓（サーバーが起動し直した）に、読み直しを頼む。
+
+    既読位置はDBに持たない。今の位置から数え直し、消えたことだけを一度知らせる。
+    サブエージェントのキー（親と別キー）は自分でcheck_inしていないことがあるので対象にしない。
+    """
+    session_id = get_caller_session_id()
+    if session_key != session_id:
+        return
+    with _watermarks_lock:
+        if session_key in _watermarks:
+            return
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        row = conn.execute(
+            "SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            return
+        baseline = delta_service.get_baseline(conn)
+    with _watermarks_lock:
+        if session_key in _watermarks:
+            return
+        evict_for_new_key(_watermarks, _WATERMARKS_MAX_SESSIONS)
+        _watermarks[session_key] = {"activity_id": row[0], **baseline}
+    result.content.append(TextContent(type="text", text=LOST_WATERMARK_NOTICE))
+    if result.structured_content is not None:
+        result.structured_content["delta_lost"] = True
 
 
 def _handle_write(session_key: str, tool_name: str, result: Any) -> None:

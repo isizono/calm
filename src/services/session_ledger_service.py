@@ -6,9 +6,11 @@
 """
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
 from typing import Literal
 
-from src.db import get_connection
+from src.db import get_connection, get_db_path
 from src.infra.session_identity import resolve_cli_session
 
 # heartbeatが届かないという推測で閉じた終了理由。同じsession_idのheartbeatが
@@ -263,3 +265,62 @@ def record_checkin(session_id: str | None, activity_id: int) -> None:
         raise
     finally:
         conn.close()
+
+
+# last_tool_call_at を書く間隔の下限（秒）。全ツール呼び出しで毎回書くと書き込みが
+# 他の書き込みとロックを取り合うので、セッションごとにこの間隔で間引く
+_TOUCH_INTERVAL_SEC = 60.0
+_last_touch: dict[str, float] = {}
+
+
+def touch_tool_call(session_id: str | None, now: float | None = None) -> None:
+    """窓がCALMに触れた時刻（last_tool_call_at）を書く。間引き・失敗の握りつぶし込み。"""
+    import time
+
+    if session_id is None:
+        return
+    now = time.monotonic() if now is None else now
+    last = _last_touch.get(session_id)
+    if last is not None and now - last < _TOUCH_INTERVAL_SEC:
+        return
+    _last_touch[session_id] = now
+    try:
+        conn = get_connection(load_vec=False)
+        try:
+            conn.execute(
+                "UPDATE sessions SET last_tool_call_at = CURRENT_TIMESTAMP WHERE session_id = ?", (session_id,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        _last_touch.pop(session_id, None)
+
+
+def _update_hook_ledger(sql: str, params: tuple) -> None:
+    """hookから台帳を書く。DBのファイルが無ければ作らずに抜け、台帳の表がまだ無ければ黙って抜ける。
+
+    入れたばかりでサーバーがまだDBを作っていないとき、hookが空のファイルを作ると、その後の
+    初期化が空のファイルを相手にすることになるので、ファイルの有無を先に見る。
+    """
+    if not Path(get_db_path()).exists():
+        return
+    conn = get_connection(load_vec=False)
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+    finally:
+        conn.close()
+
+
+def record_human_prompt(cli_session_id: str | None) -> None:
+    """人の発話の時刻（last_human_prompt_at）を、その会話の生きている行に書く（hookから呼ぶ）。"""
+    if not cli_session_id:
+        return
+    _update_hook_ledger(
+        "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP WHERE cli_session_id = ? AND ended_at IS NULL",
+        (cli_session_id,),
+    )

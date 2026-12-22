@@ -29,9 +29,16 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from hooks.breach_cue import (
+    _VOICE_BODY,
+    breach_cue_text,
+    human_voice_cue_text,
+    unreturned_breach_line,
+)
 from hooks.hook_state import HookState
 from hooks.hook_transcript import _CHECKIN_TOOLS, extract_events
 from hooks.recorder_marker import is_recorder_cwd
+from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
 from hooks.turn_origin import is_nonhuman_turn
 from src.harness import CodexHarness, select_harness
@@ -78,6 +85,13 @@ _FIRST_USE_REMINDER_BODY = (
     "方針が決まったら、返事の前にadd_decisionsで決めたことと理由を残します。"
     "一言で答えて終わる質問なら、何も作らなくてかまいません。"
 )
+# check-in前の発話の文脈に文を足すと、中身に関わらず、窓がはじめの一言の「先に引く」を飛ばして
+# 書き換えに入りやすくなる。はじめの一言に続く頼みと発話への一言は、その間だけ
+# deferred_context_hook に預け、窓が最初にCALMの道具を呼ぶ直前に出す
+_FIRST_USE_FOLLOWUP = (
+    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）と問いを付けて残し、"
+    "前の決定と食い違って聞き返すときも先に残します。"
+)
 # stop_hookの_CHECKIN_DEFER_TURNSと同じ値（テストで揃いを守る）。current_turnがこれ未満の間だけ出す
 _FIRST_USE_REMINDER_TURNS = 3
 
@@ -120,8 +134,21 @@ def _first_use_reminder(state: HookState, data: dict, harness) -> str | None:
     if _transcript_has_checkin(harness, data.get("transcript_path")):
         return None
     # ToolSearchでの読み込みはClaude Codeの道具の名前と読み込み方。Codexには当てはまらない
-    load = "" if isinstance(harness, CodexHarness) else _FIRST_USE_REMINDER_LOAD
-    return _wrap_system_reminder(_FIRST_USE_REMINDER_LEAD + load + _FIRST_USE_REMINDER_BODY)
+    codex = isinstance(harness, CodexHarness)
+    load = "" if codex else _FIRST_USE_REMINDER_LOAD
+    # CodexにはCALMの道具の前で文脈を足す口が無いので、続く頼みもここで渡す
+    followup = _FIRST_USE_FOLLOWUP if codex else ""
+    breach_line = unreturned_breach_line(data.get("cwd") or os.getcwd(), data.get("session_id")) or ""
+    return _wrap_system_reminder(_FIRST_USE_REMINDER_LEAD + load + _FIRST_USE_REMINDER_BODY + followup + breach_line)
+
+
+def _breach_cue(data: dict) -> tuple[str, str]:
+    """人の発話に当たった、窓に頼む一言の本文を (破れの合図, 人の声か作りの形) で返す。当たらなければ空文字。"""
+    if data.get("agent_type") or is_nonhuman_turn(data.get("prompt")):
+        return "", ""
+    if is_recorder_cwd(data.get("cwd")):
+        return "", ""
+    return breach_cue_text(data.get("prompt")) or "", human_voice_cue_text(data.get("prompt")) or ""
 
 
 def _record_nudge_body(repeat: int, turns_since: int) -> str:
@@ -195,6 +222,14 @@ def main() -> None:
                 on_user_returned(session_id)
             except Exception as e:
                 print(f"user_prompt_submit_hook.py on_user_returned error: {e!r}", file=sys.stderr)
+            # 人がこの窓にいる目安として、人の最後の発話の時刻を台帳に書く
+            if not data.get("agent_type") and not is_recorder_cwd(data.get("cwd")) and not is_remote_connection():
+                try:
+                    from src.services.session_ledger_service import record_human_prompt
+
+                    record_human_prompt(session_id)
+                except Exception as e:
+                    print(f"user_prompt_submit_hook.py record_human_prompt error: {e!r}", file=sys.stderr)
 
         # 3.5 add_ask通知の二重網（add_ask後の回答待ちhookが無いハーネスや、
         # 待機が途切れた場合のフォールバック）。identity解決には一切触れない。他のnudgeより優先する
@@ -227,6 +262,25 @@ def main() -> None:
         except Exception as e:
             first_use = None
             print(f"user_prompt_submit_hook.py first use reminder error: {e!r}", file=sys.stderr)
+        try:
+            breach, voice = _breach_cue(data)
+        except Exception as e:
+            breach, voice = "", ""
+            print(f"user_prompt_submit_hook.py breach cue error: {e!r}", file=sys.stderr)
+        # はじめの一言を出す発話では、続く頼みと、破れの合図・作りの形の一言を預ける。
+        # 人の声の一言（人が決めた・教えた発話）は預けると決定に残さずに終える窓が増えるので、その場で出す
+        defer = bool(first_use) and not isinstance(harness, CodexHarness)
+        held = voice if voice == _VOICE_BODY else ""
+        if not data.get("agent_type") and not is_nonhuman_turn(data.get("prompt")):
+            try:
+                followup = _FIRST_USE_FOLLOWUP + breach + ("" if held else voice) if defer else None
+                state.set_deferred_context(_wrap_system_reminder(followup) if followup else None)
+            except Exception as e:
+                defer = False
+                print(f"user_prompt_submit_hook.py deferred context error: {e!r}", file=sys.stderr)
+        cue_body = held if defer else breach + voice
+        cue = _wrap_system_reminder(cue_body) if cue_body else None
+        extras = [x for x in (first_use, cue) if x]
 
         ask_notify_lines = build_ask_notify_lines(session_id)
         # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の
@@ -245,9 +299,7 @@ def main() -> None:
 
         if ask_notify_lines:
             body = "\n".join([*ask_notify_lines, *side_lines])
-            out = _wrap_system_reminder(body)
-            if first_use:
-                out += "\n" + first_use
+            out = "\n".join([_wrap_system_reminder(body), *extras])
             harness.emit_additional_context(out)
             _mark_side_lines()
             return
@@ -259,8 +311,7 @@ def main() -> None:
                 parts.append(_wrap_system_reminder("\n".join(side_lines)))
             if message:
                 parts.append(message)
-            if first_use:
-                parts.append(first_use)
+            parts.extend(extras)
             if parts:
                 harness.emit_additional_context("\n".join(parts))
                 if side_lines:

@@ -109,6 +109,14 @@ def create_remote_server() -> FastMCP:
     remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions(remote=True))
     remote.mount(internal_mcp)
     serve_instructions_to(remote)
+    import src.main as calm_main
+    from src.middleware.hookless_instructions_middleware import HooklessInstructionsMiddleware
+
+    remote.add_middleware(
+        HooklessInstructionsMiddleware(
+            lambda: calm_main.build_instructions_with_habits(calm_main._always_habits, remote=True, hookless=True)
+        )
+    )
     return remote
 
 
