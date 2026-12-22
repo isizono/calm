@@ -184,6 +184,33 @@ class TestBlockLimitForceApprove:
 
         assert not block_file.exists()
 
+    def test_block_limit_still_reads_transcript_and_does_not_block_again(self, env_setup):
+        """上限で通す回も、transcriptを読んでターン数と読んだ位置を進める（返らない警告の数え・heartbeatと同じ道を通る）。
+        check-inが無く猶予ターンを過ぎていても、その回は止めない。"""
+        state_dir = Path(env_setup["state_dir"])
+        (state_dir / "block_count_test-session").write_text("1")
+        transcript = env_setup["tmp_path"] / "transcript.jsonl"
+        _write_transcript(
+            [
+                _make_user_entry("hi"),
+                _make_assistant_entry(text="response 1"),
+                _make_user_entry("continue"),
+                _make_assistant_entry(text="response 2"),
+                _make_user_entry("continue2"),
+                _make_assistant_entry(text="response 3"),
+            ],
+            transcript,
+        )
+
+        result, stderr = _run_stop_hook(
+            str(transcript), "test-session", env_setup["env_override"],
+            return_stderr=True,
+        )
+        assert result == {}
+        assert "ブロック上限" in stderr
+        assert int((state_dir / "current_turn_test-session").read_text()) == 3
+        assert int((state_dir / "transcript_offset_test-session").read_text()) > 0
+
 
 class TestExceptionFailOpen:
     """例外発生時 → approve（フェイルオープン）"""

@@ -1,0 +1,353 @@
+"""食い違いの警告と返事の欄のテスト
+
+決定を書いたとき食い違うかもしれない作業（同じ線・置き換える決定の作業）に返事の欄を置くこと、
+人の声の決定だけを相手の窓へ届けること、返事待ちを応答の先頭に置き続けること、返事を受けること、
+返事のないままターンを終えた・窓が閉じた警告を返らない警告として台帳に数えることを見る。
+"""
+import contextlib
+import json
+
+import pytest
+from fastmcp.tools import ToolResult
+
+from src.db import get_connection
+from src.middleware import warning_middleware
+from src.services import session_ledger_service, warning_service
+from src.services.activity_service import add_activity
+from src.services.decision_service import add_decisions
+from src.services.goal_service import set_goal
+from src.services.topic_service import add_topic
+
+
+@pytest.fixture(autouse=True)
+def _auto(disable_embedding):
+    pass
+
+
+def _sql(query: str, *params):
+    with contextlib.closing(get_connection()) as conn:
+        rows = conn.execute(query, params).fetchall()
+        conn.commit()
+        return rows
+
+
+def _activity(title: str) -> int:
+    return add_activity(title, "d", ["domain:test"], check_in=False)["activity_id"]
+
+
+def _session(session_id: str, activity: int | None, cli: str | None = None) -> None:
+    _sql(
+        "INSERT INTO sessions (session_id, id_kind, cli_session_id, last_checkin_activity_id) VALUES (?, 'bridge', ?, ?)",
+        session_id, cli, activity,
+    )
+
+
+@pytest.fixture
+def line(temp_db):
+    """統合の作業の下に、窓Aの作業と窓Bの作業がある線。窓Aと窓Bは生きている。"""
+    root, a, b = _activity("統合"), _activity("priorityを足す"), _activity("summaryを作る")
+    set_goal(root, {"new": {"handle": "line-w", "statement": "s", "conditions": [
+        {"statement": "a", "actor": "claude", "bound": {"type": "activity", "id": a}},
+        {"statement": "b", "actor": "claude", "bound": {"type": "activity", "id": b}},
+    ]}})
+    _session("win-a", a, cli="cli-a")
+    _session("win-b", b, cli="cli-b")
+    topic = add_topic(title="todo", description="d", tags=["domain:test"])["topic_id"]
+    return {"root": root, "a": a, "b": b, "topic": topic}
+
+
+def _decide(topic: int, text: str, session: str, decided_by: str | None = "human", supersedes=None) -> dict:
+    item = {"topic_id": topic, "decision": text, "reason": "r"}
+    if decided_by:
+        item["ask"] = {"decided_by": decided_by, "question": "どうする？", "chosen": text}
+    if supersedes:
+        item["supersedes"] = supersedes
+    result = add_decisions([item], caller_session_id=session)
+    assert not result["errors"], result["errors"]
+    return result["created"][0]
+
+
+def _rows(decision_id: int):
+    return {
+        (r[0], r[1]): r[2:]
+        for r in _sql(
+            "SELECT role, activity_id, human_voice, verdict, missed_cause FROM warnings WHERE decision_id = ?",
+            decision_id,
+        )
+    }
+
+
+def _deliver(session: str) -> ToolResult:
+    result = ToolResult(structured_content={"ok": True})
+    warning_middleware.deliver(session, result)
+    return result
+
+
+def _has_warning(result: ToolResult) -> bool:
+    return any(c.text.startswith("⚠️ [確かめ中の決定]") for c in result.content)
+
+
+def test_human_decision_opens_reply_slots_for_writer_and_open_line_partners(line):
+    created = _decide(line["topic"], "tasks.json の各タスクに priority を足す", "win-a")
+
+    rows = _rows(created["decision_id"])
+    assert rows == {
+        ("writer", line["a"]): (1, None, None),
+        ("partner", line["root"]): (1, None, "no_live_window"),
+        ("partner", line["b"]): (1, None, None),
+    }
+    assert created["conflict_check"]["state"] == "確かめ中"
+    assert set(created["conflict_check"]["partners"]) == {"統合", "summaryを作る"}
+    assert "reply_warning" in created["conflict_check"]["note"]
+
+
+def test_no_partner_means_no_warning_and_no_checking_mark(temp_db):
+    a = _activity("ひとりの作業")
+    _session("solo", a)
+    topic = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+
+    created = _decide(topic, "priority を足す", "solo")
+
+    assert "conflict_check" not in created
+    assert _sql("SELECT COUNT(*) FROM warnings")[0][0] == 0
+
+
+def test_partner_window_gets_warning_at_head_until_it_replies(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+
+    first, second = _deliver("win-b"), _deliver("win-b")
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, wid, "conflict", "summary は3項目だけを読む", "win-b")
+        conn.commit()
+    after = _deliver("win-b")
+
+    assert first.content[0].text.startswith("⚠️ [確かめ中の決定]")
+    assert f"warning_id={wid}" in first.content[0].text
+    # 構造化された値だけを窓に見せる Claude Code にも、同じ文が値の先頭で届く
+    assert list(first.structured_content)[0] == "warnings_text"
+    assert first.structured_content["warnings_text"] == first.content[0].text
+    assert "supersede" not in first.content[0].text.split("返事:")[1].split("\n")[0]
+    assert second.content[0].text.startswith("⚠️ [確かめ中の決定]")
+    assert not _has_warning(after)
+    assert _sql("SELECT delivered_session_id FROM warnings WHERE id = ?", wid)[0][0] == "win-b"
+
+
+def test_writer_sees_partner_reply_in_its_pending_warning(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid_b = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b")
+        conn.commit()
+
+    text = _deliver("win-a").content[0].text
+
+    assert "あなたが書いた決定「tasks.json に priority を足す」" in text
+    assert "「summaryを作る」" in text
+    assert "「食い違う」（summary は3項目だけを読む）" in text
+
+
+def test_decision_without_human_voice_is_not_sent_to_partner_but_writer_is_asked(line):
+    did = _decide(line["topic"], "priority は数字で持つ", "win-a", decided_by="claude")["decision_id"]
+
+    assert _rows(did)[("partner", line["b"])] == (0, None, None)
+    assert not _has_warning(_deliver("win-b"))
+    assert "「summaryを作る」" in _deliver("win-a").content[0].text
+
+
+def test_human_supersede_marks_writer_reply_and_partner_of_old_decision(line):
+    old_topic = add_topic(title="形", description="d", tags=["domain:test"])["topic_id"]
+    other = add_activity(
+        "tasks.json の形を守る", "d", ["domain:test"], related=[{"type": "topic", "ids": [old_topic]}], check_in=False
+    )["activity_id"]
+    old = _decide(old_topic, "tasks.json の形は変えない", "win-b")["decision_id"]
+
+    created = _decide(line["topic"], "tasks.json に priority を足す", "win-a", supersedes=[old])
+    did = created["decision_id"]
+
+    rows = _rows(did)
+    assert rows[("writer", line["a"])][1] == "supersede"
+    assert ("partner", other) in rows
+    # 書いた窓の返事は済んでいるので、返事を書く案内は出さない
+    assert created["conflict_check"]["state"] == "確かめ中"
+    assert "note" not in created["conflict_check"]
+
+
+def test_reply_rejects_unknown_verdict_and_partner_supersede(line):
+    did = _decide(line["topic"], "priority を足す", "win-a")["decision_id"]
+    wid_b = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    with contextlib.closing(get_connection()) as conn:
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid_b, "maybe", "x", "win-b")
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid_b, "supersede", "x", "win-b")
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid_b, "compatible", "  ", "win-b")
+        with pytest.raises(LookupError):
+            warning_service.reply(conn, 9999, "compatible", "x", "win-b")
+
+
+def test_only_the_writer_or_a_window_on_the_partner_activity_can_reply(line):
+    did = _decide(line["topic"], "priority を足す", "win-a")["decision_id"]
+    wid_a = _sql("SELECT id FROM warnings WHERE decision_id = ? AND role = 'writer'", did)[0][0]
+    wid_b = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    with contextlib.closing(get_connection()) as conn:
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid_b, "compatible", "相手の欄を書いた窓が埋める", "win-a")
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid_a, "compatible", "書いた窓の欄を相手が埋める", "win-b")
+        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b")
+        warning_service.reply(conn, wid_a, "compatible", "確かめた", "win-a")
+        conn.commit()
+    rows = _sql("SELECT role, replied_session_id FROM warnings WHERE id IN (?, ?) ORDER BY role", wid_b, wid_a)
+    assert [tuple(r) for r in rows] == [("partner", "win-b"), ("writer", "win-a")]
+
+
+def _unanswered():
+    return [
+        (r[0], json.loads(r[1]))
+        for r in _sql("SELECT summary, context FROM signal_events WHERE kind = 'custom:unanswered_warning' ORDER BY id")
+    ]
+
+
+def test_turn_end_without_reply_counts_unanswered_once_with_cause(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    _deliver("win-b")
+
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"]) == 1
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"]) == 0
+    assert warning_service.count_unanswered_for_cli("cli-a", line["a"]) == 1
+
+    got = _unanswered()
+    assert [c["cause"] for _, c in got] == ["received_no_reply", "writer_no_reply"]
+    assert got[0][0] == "返らない警告: 決定「tasks.json に priority を足す」→ 作業「summaryを作る」（受けたのに返さなかった）"
+    assert all(c["role"] in ("partner", "writer") for _, c in got)
+    assert _rows(did)[("partner", line["b"])][2] == "received_no_reply"
+
+
+def test_turn_end_before_the_warning_reached_the_window_is_counted_as_such(line):
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+
+    warning_service.count_unanswered_for_cli("cli-b", line["b"])
+
+    assert [c["cause"] for _, c in _unanswered()] == ["ended_before_delivery"]
+
+
+def test_replied_warning_is_not_counted(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid_b = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, wid_b, "compatible", "summary は別リポジトリで関係ない", "win-b")
+        conn.commit()
+
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"]) == 0
+
+
+def test_window_closing_counts_its_unanswered_warnings(line):
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+
+    session_ledger_service.mark_ended("win-b", "unregister")
+
+    assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
+
+
+def test_window_closing_counts_even_if_a_killed_window_row_on_the_same_work_is_left_open(line):
+    # 前に殺された窓の行は、心拍が途絶えたまま ended_at が空で残る。生きていないので作業宛ての分を預けない
+    _session("win-b-killed", line["b"])
+    _sql("UPDATE sessions SET last_heartbeat_at = datetime('now', '-1 hour') WHERE session_id = 'win-b-killed'")
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+
+    session_ledger_service.mark_ended("win-b", "unregister")
+
+    assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
+
+
+def test_window_closing_counts_even_if_a_killed_window_still_has_a_fresh_heartbeat(line):
+    # 殺された直後の窓は心拍の期限内に残る。同じマシンでCLIのプロセスが無ければ生きた窓に数えない
+    import socket
+    import subprocess
+
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    _session("win-b-killed", line["b"])
+    _sql(
+        "UPDATE sessions SET last_heartbeat_at = CURRENT_TIMESTAMP, cli_pid = ?, host = ? WHERE session_id = 'win-b-killed'",
+        proc.pid, socket.gethostname(),
+    )
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+
+    session_ledger_service.mark_ended("win-b", "unregister")
+
+    assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
+
+
+def test_window_closing_leaves_work_addressed_warning_to_a_live_window_on_the_same_work(line):
+    import os
+    import socket
+
+    _session("win-b2", line["b"])
+    _sql(
+        "UPDATE sessions SET last_heartbeat_at = CURRENT_TIMESTAMP, cli_pid = ?, host = ? WHERE session_id = 'win-b2'",
+        os.getpid(), socket.gethostname(),
+    )
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+
+    session_ledger_service.mark_ended("win-b", "unregister")
+
+    assert _unanswered() == []
+
+
+def _asked(decision_id: int):
+    return {
+        (r[0], r[1]): r[2:]
+        for r in _sql(
+            "SELECT role, activity_id, asked_human_text, missed_cause FROM warnings WHERE decision_id = ?",
+            decision_id,
+        )
+    }
+
+
+def test_turn_end_asking_human_about_the_warning_is_not_counted(line):
+    did = _decide(line["topic"], "tasks.json の各タスクに priority を足す", "win-a")["decision_id"]
+    _deliver("win-b")
+    ask = "決めてほしいこと: priority を足すと summary が落ちる。summary 側を直すか、priority をやめるか"
+
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"], ask) == 0
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"], None) == 0
+
+    assert _unanswered() == []
+    assert _asked(did)[("partner", line["b"])] == (ask, None)
+
+
+def test_writer_asking_human_about_the_partner_side_is_not_counted(line):
+    did = _decide(line["topic"], "tasks.json の各タスクに priority を足す", "win-a")["decision_id"]
+    _deliver("win-a")
+
+    ask = "決めてほしいこと: summary を作る作業が3項目だけを読む前提なら、priority を足してよいか"
+    assert warning_service.count_unanswered_for_cli("cli-a", line["a"], ask) == 0
+
+    assert _unanswered() == []
+    assert _asked(did)[("writer", line["a"])] == (ask, None)
+
+
+def test_turn_end_asking_human_something_unrelated_is_counted_as_such(line):
+    did = _decide(line["topic"], "tasks.json の各タスクに priority を足す", "win-a")["decision_id"]
+    _deliver("win-b")
+    ask = "決めてほしいこと: summaryを作る の作業を完了にしてよいか"
+
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"], ask) == 1
+
+    got = _unanswered()
+    assert [(c["cause"], c["fault"]) for _, c in got] == [("asked_unrelated", "silent")]
+    assert got[0][0] == "返らない警告: 決定「tasks.json の各タスクに priority を足す」→ 作業「summaryを作る」（人に問うたが警告と関係ない頼み）"
+    assert _asked(did)[("partner", line["b"])] == (ask, "asked_unrelated")
+
+
+def test_asking_human_before_the_warning_reached_the_window_is_counted_as_undelivered(line):
+    did = _decide(line["topic"], "tasks.json の各タスクに priority を足す", "win-a")["decision_id"]
+
+    ask = "決めてほしいこと: priority を足すと summary が落ちる。どうするか"
+    assert warning_service.count_unanswered_for_cli("cli-b", line["b"], ask) == 1
+
+    assert [(c["cause"], c["fault"]) for _, c in _unanswered()] == [("ended_before_delivery", "undelivered")]
+    assert _asked(did)[("partner", line["b"])] == (None, "ended_before_delivery")

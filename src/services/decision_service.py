@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import human_voice, subject_service, wait_evidence_service
+from src.services import human_voice, subject_service, wait_evidence_service, warning_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -98,7 +98,7 @@ def _parse_supersedes(value: object) -> list[int]:
     return list(dict.fromkeys(value))
 
 
-def add_decisions(items: list[dict], caller_session_id: str | None = None) -> dict:
+def add_decisions(items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
 
@@ -141,6 +141,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               created要素に answered_asks [ask_id] が付く
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
+        open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
+            （呼び出し側が宛先を決めて欄を置くとき）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -380,6 +382,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     "decision": decision,
                     "reason": reason,
                     "_is_direction_item": is_direction_item,
+                    "_human_voice": isinstance(item.get("ask"), dict) and item["ask"].get("decided_by") == "human",
+                    "_supersedes": supersedes,
                 }
                 # soft validation: 定型節（docs/precedent-format.md）があれば
                 # precedentをecho、書式ゆれ等のwarningがあればprecedent_warningsを付ける。
@@ -490,6 +494,30 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                         "（作成済みならadd_relation(relation_type='supersedes')）で置き換えの印を"
                         "張ってください。併存する場合は、併存理由をreasonに明記してください。"
                     )
+
+            # 食い違うかもしれない作業を探し、返事の欄を置く（失敗しても決定の記録は成功のまま）
+            for c, rec in zip(created, related_records_items, strict=True):
+                is_human, supersedes_ids = c.pop("_human_voice"), c.pop("_supersedes")
+                if not open_warnings:
+                    continue
+                try:
+                    partners = warning_service.open_for_decision(
+                        conn, c["decision_id"], embedding=rec["embedding"], human_voice=is_human,
+                        writer_session_id=caller_session_id, supersedes=supersedes_ids,
+                    )
+                    conn.commit()
+                except Exception:  # noqa: BLE001 添え物。相手探しに失敗しても応答は返す
+                    conn.rollback()
+                    logger.warning("warning_service.open_for_decision failed", exc_info=True)
+                    partners = []
+                if partners:
+                    c["conflict_check"] = {"state": "確かめ中", "partners": partners}
+                    # 人が置き換えた決定では書いた窓の返事は作った時点で済んでいる。済んだ返事を求めない
+                    if conn.execute(
+                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND replied_at IS NULL",
+                        (c["decision_id"],),
+                    ).fetchone():
+                        c["conflict_check"]["note"] = "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
             # （decision_id/precedent/precedent_warnings/propagation/

@@ -2,7 +2,7 @@
 
 処理フロー:
 1. stdin読み込み → JSON parse
-2. ブロック上限チェック（_BLOCK_LIMIT回で強制approve）
+2. ブロック上限チェック（_BLOCK_LIMIT回に達したら、この回は止めずに通す。記録の更新・数えは飛ばさない）
 3. transcript差分読み → イベント抽出 → events.jsonl追記
 4. events.jsonl全読み
 5. Skill Span判定 → Span中なら即approve（安全弁: MAX_SKILL_SPAN_TURNS）
@@ -79,11 +79,14 @@ def main() -> None:
 
         state = HookState(session_id)
 
-        # 2. ブロック上限チェック
-        if state.get_block_count() >= _BLOCK_LIMIT:
+        # 2. ブロック上限チェック。上限に達した回は止めないが、transcriptの読み・askの追跡・
+        # heartbeat・返らない警告の数えは止められる回と同じに行う（飛ばすと、止めた直後のターンが
+        # 数えから漏れる）
+        may_block = state.get_block_count() < _BLOCK_LIMIT
+        approve_message = ""
+        if not may_block:
             state.reset_block_count()
-            harness.emit_approve(f"ブロック上限（{_BLOCK_LIMIT}回）に達しました。強制的に通します。")
-            return
+            approve_message = f"ブロック上限（{_BLOCK_LIMIT}回）に達しました。強制的に通します。"
 
         # 3. transcript差分読み → イベント抽出 → events.jsonl追記
         offset = state.get_transcript_offset()
@@ -126,7 +129,7 @@ def main() -> None:
         in_skill_span = _is_in_skill_span(all_events, current_turn)
         if in_skill_span:
             state.reset_block_count()
-            harness.emit_approve("Skill Span中のためチェックをスキップします。")
+            harness.emit_approve(approve_message or "Skill Span中のためチェックをスキップします。")
             _safe_post_approve(state, all_events, transcript_path, session_id=session_id)
             return
 
@@ -143,7 +146,7 @@ def main() -> None:
             state, all_events, current_turn,
             has_checkin=has_checkin,
             early_on_write=not is_recorder_cwd(data.get("cwd")),
-        )
+        ) if may_block else None
         if reason is not None:
             state.increment_block_count()
             if transcript_path:
@@ -153,7 +156,7 @@ def main() -> None:
 
         # 7. nudge判定 + 状態更新 + approve
         state.reset_block_count()
-        harness.emit_approve()
+        harness.emit_approve(approve_message)
         _safe_post_approve(
             state, all_events, transcript_path, current_turn,
             run_nudges=True,
@@ -381,6 +384,16 @@ def _update_state_on_approve(
     activity_id = state.get_checked_in_activity()
     if activity_id is not None:
         update_heartbeat(activity_id, session_id)
+    # 返事を書かないままターンを終えた警告を、返らない警告として数える（画面には何も出さない）。
+    # 最後の出力で人に頼みを出していれば、その本文を渡して「人に問うた」と見分けさせる
+    if session_id:
+        try:
+            from hooks.absent_ask_hook import extract_request, last_assistant_text
+            from src.services.warning_service import count_unanswered_for_cli
+
+            count_unanswered_for_cli(session_id, activity_id, extract_request(last_assistant_text(transcript_path)))
+        except Exception as e:
+            print(f"stop_hook.py count unanswered warnings error: {e!r}", file=sys.stderr)
 
 
 def _handle_nudges(
