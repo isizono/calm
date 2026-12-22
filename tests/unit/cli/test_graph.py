@@ -296,3 +296,13 @@ def test_metro_look_puts_titles_under_the_stations(monkeypatch):
     assert rows[0].startswith("✶ ━") and "▸✓ ━" in rows[0] and "▸●" in rows[0]
     assert "一" in rows[1] and "二" in rows[1]
     assert "一" not in rows[0]
+
+
+def test_with_room_long_titles_wrap_instead_of_being_cut():
+    w = World()
+    w.act(1, "[統合] まとめ役", "children", orch=True)
+    w.act(2, "ログイン画面のバリデーションを直す", "live", parent=1)
+    text = graph.render(_snap(w), 1, width=100).text()
+    assert "…" not in text
+    assert "ログイン画面のバ" in text and "リデーションを直す" in text
+    assert "[統合]" not in text

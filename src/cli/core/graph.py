@@ -303,6 +303,11 @@ class Fit:
     straight: int
 
 
+# 幅を渡されて余裕があるときは、題を削らないよう広く取って2行まで折る（長い題が見切れないように）
+WIDE_FITS = (
+    Fit(24, 2, 2, 2, 4, 6),
+    Fit(20, 2, 2, 2, 4, 6),
+)
 # ゆったりから順に試し、渡された幅に収まった最初のものを使う
 FITS = (
     Fit(LABEL_WIDTH, 1, 2, 2, 4, 6),
@@ -522,7 +527,7 @@ def layout(nodes: dict[str | int, Node], edges: list[Edge], width: int | None = 
     gaps = _nets(everything, segments)
     orders = {layer: _order_lanes(nets) for layer, nets in gaps.items()}
     plan = None
-    for fit in FITS if width is not None else FITS[:1]:
+    for fit in (*WIDE_FITS, *FITS) if width is not None else FITS[:1]:
         plan = _place(nodes, vias, gaps, orders, fit)
         right = max((n.x + n.footprint for n in nodes.values()), default=0) + 1
         if width is None or right <= width:
@@ -802,7 +807,7 @@ def board(snapshot: Snapshot, activity_ids: list[int], width: int | None = None)
             )
         overflow[layer] = max(len(acts) - BOARD_COLUMN_CAP, 0)
     plan = None
-    for fit in FITS if width is not None else FITS[:1]:
+    for fit in (*WIDE_FITS, *FITS) if width is not None else FITS[:1]:
         plan = _place(nodes, {}, {}, {}, fit)
         right = max(n.x + n.footprint for n in nodes.values()) + 1
         if width is None or right <= width:
