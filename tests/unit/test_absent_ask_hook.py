@@ -199,6 +199,63 @@ class TestExtractRequest:
     def test_empty_section_is_none(self):
         assert hook.extract_request("本文\n## 依頼\n") is None
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "本文\n\n## 依頼\n宛先: 別の窓のClaude\n移行の手順を確かめてほしい",
+            "本文\n\n## 依頼\n\n**宛先**：Codex\nA: 読む\nB: 読まない",
+            "本文\n\n## 依頼\n**宛先:** Claude\n手順を見て",
+            "本文\n\n## 依頼\n`宛先: Claude`\n手順を見て",
+            "本文\n\n## 依頼\n- 宛先: 移行担当の窓\n手順を見て",
+            "本文\n\n## 依頼\n宛先: Claude、Codex\n手順を見て",
+            "本文\n\n依頼:\n宛先: Claude\n手順を確かめてください",
+            "本文\n\n宛先: Claude\n依頼: 手順を確かめてください",
+            "直しました。\n\n宛先: Claude\n手順を確かめてもらえますか？",
+        ],
+    )
+    def test_request_only_to_claude_is_not_picked(self, message):
+        assert hook.extract_request(message) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "移行の手順を確かめてほしい",
+            "宛先: 窓口の担当\n確かめて",
+            "宛先: 同窓会の幹事\n確かめて",
+            "宛先: Claudeとユーザー\n確かめて",
+            "宛先: Claudeと運営\n確かめて",
+            "宛先: いしぞのさん、Claude\n確かめて",
+            "宛先: Claude Code担当の田中\n確かめて",
+            "宛先: このセッションを開いている方\n確かめて",
+            "公開してよいか\n宛先: Claude\n手順を確かめて",
+            "宛先: Claude\n手順を確かめて\n\n公開してもいいですか？",
+            "宛先: Claude\n手順を確かめて\nユーザーへ: 公開してよいか教えて",
+            "宛先: Claude\n手順を確かめて\n確認事項: 公開してよいか",
+            "宛先: Claude\n手順を確かめて\n決めてもらいたいこと: 公開してよいか",
+            "宛先: Claude\n手順を確かめて\n### いしぞのさんへ\n公開してよいか",
+            "宛先: Claude\n手順を確かめて\n宛先: あなた\n公開してよいか",
+        ],
+    )
+    def test_request_that_may_be_for_a_human_is_picked(self, body):
+        assert hook.extract_request(f"本文\n\n## 依頼\n{body}") == body
+
+    @pytest.mark.parametrize(
+        "message, expected",
+        [
+            ("宛先: Claude\n\n決めてほしいこと: 公開してよいか", "公開してよいか"),
+            ("宛先: Claude\n決めてほしいこと: 公開してよいか", "公開してよいか"),
+            ("送信しました。\n- 件名: x\n- 宛先: Claude Code\n依頼: 公開してよいか", "公開してよいか"),
+            ("## 送ったもの\n宛先: 別の窓のClaude\n\n依頼: 公開してよいか", "公開してよいか"),
+            ("宛先: Claude\n依頼: 手順を見て\n\n公開してもいいですか？", "手順を見て"),
+        ],
+    )
+    def test_human_request_near_an_addressee_line_is_picked(self, message, expected):
+        assert hook.extract_request(message) == expected
+
+    def test_claude_only_section_keeps_an_earlier_human_section(self):
+        message = "## 依頼\n公開してよいか\n\n## お願い\n宛先: Claude\n手順を確かめて"
+        assert hook.extract_request(message) == "公開してよいか"
+
     def test_last_section_wins(self):
         msg = "## 依頼\n古い\n\n本文\n## 依頼\n新しい"
         assert hook.extract_request(msg) == "新しい"
@@ -268,6 +325,14 @@ class TestCreatesAskWhenUserStaysAway:
         code, stderr = _run_stop(_stop_payload(), sleep=sleep, now=now)
         assert code == 0
         assert stderr == ""
+
+    def test_request_only_to_claude_does_nothing(self, temp_db):
+        _checked_in_activity()
+        sleep, now = _clock()
+        code, _ = _run_stop(_stop_payload("## 依頼\n宛先: 別の窓のClaude\n手順を確かめて"), sleep=sleep, now=now)
+        assert code == 0
+        assert sleep.calls == []
+        assert _asks(temp_db) == []
 
     def test_no_request_section_does_nothing(self, temp_db):
         _checked_in_activity()
@@ -402,6 +467,23 @@ class TestNonHumanTurn:
         rows = _asks(temp_db)
         assert [(r[1], r[2]) for r in rows] == [(QUESTION, "open")]
         # 2回目は残り10分（60秒×10回）だけ待って作る
+        assert holder["sleeps"] == 10
+
+
+    def test_claude_only_request_keeps_the_earlier_human_one(self, temp_db):
+        """Claude宛てだけの依頼で終わるターンをはさんでも、人への依頼は待ち続ける。"""
+        _checked_in_activity()
+        holder = {}
+
+        def _next_stop():
+            sleep2, now2 = _clock(*([None] * 9), None, start=1000.0 + 5 * 60)
+            with patch.object(hook, "_ask_status", return_value="withdrawn"):
+                _run_stop(_stop_payload("## 依頼\n宛先: Claude\n手順を確かめて"), sleep=sleep2, now=now2)
+            holder["sleeps"] = len(sleep2.calls)
+
+        sleep, now = _clock(*([None] * 4), _next_stop, start=1000.0)
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        assert [(r[1], r[2]) for r in _asks(temp_db)] == [(QUESTION, "open")]
         assert holder["sleeps"] == 10
 
 
