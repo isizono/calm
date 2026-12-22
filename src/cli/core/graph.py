@@ -740,6 +740,11 @@ def _frame(
     cell(x1, y0, "╮")
     cell(x0, y1, "╰")
     cell(x1, y1, "╯")
+    # 枠の中は空いた桁も含めて押せば当たる（選んだときに枠ごと塗れる）
+    if node.activity_id is not None:
+        for y in range(max(y0 + 1, 0), min(y1, height)):
+            for x in range(x0 + 1, min(x1, width)):
+                hits[(x, y)] = node.activity_id
 
 
 def _stop_style(style: str) -> str:

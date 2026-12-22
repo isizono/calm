@@ -268,6 +268,8 @@ def test_card_look_frames_each_node_and_lines_join_the_frames(monkeypatch):
     # 枠の上もクリックでその作業に当たる
     x, y = picture.where(3)
     assert picture.hits[(x, y - 1)] == 3
+    node = picture.nodes[3]
+    assert picture.hits[(x + node.footprint - 2, y)] == 3  # 枠の中の空いた桁も
 
 
 def test_card_look_keeps_board_overflow_below_the_frames(monkeypatch):

@@ -191,7 +191,7 @@ class GraphView(ScrollView, can_focus=True):
         region = self.scrollable_content_region
         width, height = region.width, region.height
         node = self.picture.nodes.get(self.selected) if self.selected is not None else None
-        tall = (node.stop_y + 1 - node.y) if node is not None else 3
+        tall = (node.bottom + 1 - node.y) if node is not None else 3
         target_x = self.scroll_offset.x
         target_y = self.scroll_offset.y
         if x < target_x or x > target_x + width - 20:
