@@ -245,7 +245,8 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 ### 4.3 フロー層 service
 
 - `src/services/checkin_tier_service.py`: check-inの本体実装。アクティビティに紐づく tag-notes・資材カタログ・pinned・関連decisions・recent logs を anchor/control/context/catalog/env の5枠に分けて一括取得し、coverage と recompose hints を計算する (recompose hint は HintService 経由)。`src/services/checkin_queries.py` はこのモジュールと差分通知middlewareが共有するクエリヘルパーと`checkin_scope`のみを持つ
-- `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査と、止まった作業（ベータ機能 stale-autoclose、続いているプロジェクトでないdomainのin_progress・pending）のactivityを判定して閉じる（`closed_by='auto'`）。check_inの通知を組むとき、一覧より前に呼ぶ（check_in中のアクティビティは閉じない）。未判定のgoalには触れない
+- `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査、止まった作業（続いているプロジェクトでないdomainのin_progress・pending）、開発の作業（続いているプロジェクトのdomain、既定60日）のactivityを判定して閉じる（`closed_by='auto'`）。check_inの通知を組むとき、一覧より前に呼ぶ（check_in中のアクティビティは閉じない）。未判定のgoalには触れない。`CALM_AUTOCLOSE_KEEP_DOMAINS`のdomainは止まった作業として閉じない
+- `src/services/auto_bundle_service.py`: 同じ記録を共有する・依存でつながる未完了の作業の群（goalの条件で親子になった作業は木の頂点にまとめて数える）を、「[統合]」のactivityとgoal（子ごとの条件、noteに束ねた理由）へ自動で束ね、子が全部閉じた束を閉じる。人が立てた「[統合]」には触らない。自動の束はgoalのhandleの頭`auto-bundle-`とタグ`auto-bundle`で見分ける。check_inの通知を組むとき、自動クローズの後に呼ぶ
 - `src/services/hint_service.py`: hint一元化（`get_hints(scope, target_id) -> list[Hint]`）。recompose_bootstrap / recompose_delta / logs_sparse / direction_overflow / activity_cleanup / notes_over_budget を統一フォーマット（`Hint`型）で返す。follow_up_after_decision / record_missingはevents.jsonl状態が必要なため本module自体では判定せず、Stop hookが生成しつつtype名だけ本moduleに合わせて統一する。delivery_hint で immediate (check_in 同期注入) と deferred (Stop hook → events.jsonl → UserPromptSubmit 注入) を分岐する
 - `src/services/habit_service.py`: habitのCRUD。書き込み後は`habit_projection`経由で`~/.claude/rules`配下の自動生成ファイルへ投影する。`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェストとして投影される
 

@@ -22,7 +22,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
    - **続きの残タスクがあるなら、そこへ付け替える（原則）**: 残タスクがすでに別のactivityとして存在するならそのactivityへ、無ければ [activity-start](../activity-start/SKILL.md) skillで先に起こしてから、`update_activity(activity_id, move_asks_to=<新activityのid>, move_ask_ids=[<askのid>])` で付け替える。完了と同じ呼び出しに `move_asks_to` を含めてもよい（`move_ask_ids` を省くと未決着askを全件付け替える）
    - **実質決着しているなら記録して閉じる**: ユーザーが別の場で同じ件に答えた、会話の中で結論が出ている、など答えが既に分かっているaskは、その答えを `add_decisions` で決定事項として記録し、itemに `resolves: [<そのaskに結んだ条件のid>]` を付けてから片付ける。askは同じ書き込みで振り分け済みまで進む。振り分け待ちに残っていたときだけ `resolve_ask(action="triage", verdict="dismiss", dismiss_reason="答えは決定に記録済み")` で閉じる（`verdict="promote"` にすると同じ決定がもう1件できる）。askに結んだ条件が無い古いaskは、未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
    - **残タスクが無く、そのaskがまだ必要なら**: それを待つactivityをその場で起こして（[activity-start](../activity-start/SKILL.md)）付け替える
-   - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw")`、回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`
+   - **不要なら取り下げる**: 未回答なら `resolve_ask(action="withdraw", obsolete=True)` で、`reason` に要らないと判断した根拠を書いて閉じる（人に聞かない。間違いなら `resolve_ask(action="reopen")` で戻せる）。回答済み未triageなら `resolve_ask(action="triage", verdict="dismiss")`。`pending_asks` の要素に `no_open_work_left: true` が付いたaskは、ほかに止めている作業も残っていないので、付け替え先が無ければこれに当たることが多い
 
    askを閉じると、そのaskに結んだgoalの人の条件も同じ書き込みで閉じる（triageは `satisfied`、withdrawは `add_ask` が足した条件を `waived`。`condition_ids` で結んだ既存の条件は束縛だけが外れてopenに残るので、まだ待つのか `update_goal` で決める）。条件を手で閉じ直さない
 

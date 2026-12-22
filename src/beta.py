@@ -38,11 +38,6 @@ BETA_FEATURES: dict[str, str] = {
         "子セッション・相談役を scripts/spawn_pane.py で tmux のペインに対話セッションとして起こせるようにする。"
         "無効なら子は bg の単発で振る"
     ),
-    "stale-autoclose": (
-        "続いているプロジェクトでないdomainの止まった作業（in_progress・pending・期限切れsnoozed）を、"
-        "動きの無い日数が CALM_STALE_AUTOCLOSE_DAYS に達したら最初のcheck_inで自動で閉じる。"
-        "CALM開発のように作る仕事が続くdomainの作業と、回答待ちのaskに止められている作業は残す"
-    ),
     "skill-cards": (
         "手順カードを、発話に関係するときだけそのターンに届ける（hooks/skill_card_hook.py）。"
         "sync-memory がその場で通った手順をカードに書く"

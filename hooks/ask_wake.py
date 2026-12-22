@@ -180,6 +180,14 @@ def claim(ask_id: int, session_id: str) -> bool:
     return True
 
 
+def release(ask_id: int) -> None:
+    """引き取りの印を外す。取り下げで取った印を、reopenでaskがopenに戻ったときに外し、次の回答で起こせるようにする。"""
+    try:
+        _claim_path(ask_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
     """引き取りの印を取ったあとの「知らせ済み」の記録。失敗しても起こすのを止めない。
 

@@ -514,7 +514,7 @@ def add_logs(items: list[dict]) -> dict:
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
-        related_recordsは呼び出し全体で類似する既存記録（topic以外）上位3件。
+        related_recordsは類似する既存記録（topic以外）上位3件。superseded_by付きは置き換え済み。
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
@@ -551,7 +551,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topic内の類似decision上位3件）は矛盾・重複に気づく導線。
+        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）。形状はdocs/spec/mcp-tools.md 2.3節
@@ -1485,20 +1485,20 @@ def add_material(
     related: list[dict] | None = None,
 ) -> dict:
     """
-    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。独立エンティティとしてタグ付きで保存される。
+    ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。
 
     呼び出し前に recording skill の判断ガイドを通すこと。
 
     Args:
         title: 資材のタイトル（35字以内）
-        content: 資材の本文（マークダウン形式推奨）。先頭1-2文は内容の説明・要約を書くこと（check-in時にsnippetとして表示される）
+        content: 資材の本文（マークダウン推奨）。先頭1-2文に要約を書く（check-inのsnippetになる）
         tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
-        source: データの出自。典型的なソース種類: ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事、チーム議事録など
-        related: 関連エンティティ（optional）。[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...] 形式
+        source: データの出自（ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事など）
+        related: [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
 
     Returns:
         作成された資材情報。related_records（類似する既存記録上位3件
-        [{type, id, title, snippet}]、topicを除く全種別が対象）を含む。
+        [{type, id, title, snippet}]、topic以外。superseded_by付きは置き換え済み）を含む。
     """
     if err := require_domain_tag(tags):
         return err
@@ -2666,7 +2666,8 @@ def get_asks(
         成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
         notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
-        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。
+        state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
+        open askにはobsolete_hint（見せる前に要否判断）。
         失敗時: {"error": {"code": ..., "message": ...}}
 
     既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
@@ -2712,7 +2713,8 @@ _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
     "triage": frozenset(
         {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
     ),
-    "withdraw": frozenset({"reason"}),
+    "withdraw": frozenset({"reason", "obsolete"}),
+    "reopen": frozenset(),
     "unsubscribe": frozenset(),
 }
 
@@ -2724,7 +2726,7 @@ def _resolve_ask_error(message: str) -> dict:
 @mcp.tool()
 def resolve_ask(
     ask_id: int,
-    action: Literal["answer", "triage", "withdraw", "unsubscribe"],
+    action: Literal["answer", "triage", "withdraw", "reopen", "unsubscribe"],
     answer_body: str | None = None,
     verdict: Literal["promote", "dismiss"] | None = None,
     decision: str | None = None,
@@ -2735,19 +2737,19 @@ def resolve_ask(
     dismiss_reason: str | None = None,
     decision_id: int | None = None,
     decided_by: str | None = None,
+    obsolete: bool | None = None,
 ) -> dict:
-    """askを回答・振り分け・取り下げ・通知解除のいずれかで処理する（resolve an ask: answer/triage/withdraw/unsubscribe）。
+    """askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。
 
-    actionごとに使う引数が決まっており、他のactionの引数を渡すとVALIDATION_ERROR。
-    - answer: open askに回答する。1問1答で、open以外への再回答は拒否（訂正はadd_askで新規post）。
-      一覧して1件ずつ答える定型作業は`ask-answer` skillを経由する。decision_idを渡すと記録済みの
-      その決定に振り分けて閉じる
+    他のactionの引数を渡すとVALIDATION_ERROR。
+    - answer: open askに回答する（1問1答。訂正はadd_askで新規post）。一覧回答は`ask-answer`
+      skill経由。decision_idを渡すと記録済みのその決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      一般化ルールの発効は
-      メタask（kind="meta"）への人間のpromote裁定を経ること（判例の蓄積だけで自己発効しない）。
+      一般化ルールはメタask（kind="meta"）への人間のpromote裁定で発効する（判例だけでは発効しない）。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
-    - withdraw: 誤って積んだopen askを取り下げ、止めていたactivityのblockを外す（要求元の記録は残る）。
-      similar_asksの一貫した裁定に従い自己裁定するときもこれを使う
+    - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
+      （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
+    - reopen: 取り下げたaskをblockごとopenへ
     - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
       2件以上のaskは拒否
     詳細はdocs/spec/mcp-tools.mdの2.35節。
@@ -2764,8 +2766,9 @@ def resolve_ask(
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
             （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
-        withdraw: {id, status: "withdrawn"} / unsubscribe: {id, notify_wanted: false}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}（受け付けない状態・必須引数欠落を含む）
+        withdraw: {id, status: "withdrawn"} / reopen: {id, status: "open", blocks_restored, goal_conditions_reopened}
+        unsubscribe: {id, notify_wanted: false}
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
     """
     given = {name: value for name, value in locals().items() if name not in ("ask_id", "action")}
     if action not in _RESOLVE_ASK_ARGS:
@@ -2810,7 +2813,9 @@ def resolve_ask(
     if action == "withdraw":
         if reason is None:
             return _resolve_ask_error("reason is required for action='withdraw'")
-        return ask_service.withdraw_ask(ask_id, reason, session_id=session_id)
+        return ask_service.withdraw_ask(ask_id, reason, session_id=session_id, obsolete=bool(obsolete))
+    if action == "reopen":
+        return ask_service.reopen_ask(ask_id, session_id=session_id)
     return ask_service.unsubscribe_ask(ask_id)
 
 
