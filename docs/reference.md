@@ -26,6 +26,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | セッション | `get_sessions`, `set_session_alias` | 稼働中セッションの表示名→別名の対応表取得、自セッションの別名の付け替え |
 | シグナル・計測 | `report_signal`, `get_signals`, `update_signal`, `detect_reask_candidates`, `audit_workflow` | calm自身への故障報告・矛盾検出・聞き返し候補検出・詰まりの点検等の運用計測 |
 | Ask（人間への判断委譲） | `add_ask`, `get_asks`, `resolve_ask` | 離席中・セッション跨ぎの判断待ち問いの起票・取得・回答・振り分け・取り下げ・通知解除 |
+| 食い違いの警告 | `reply_warning` | 新しい決定と別の作業の決定が食い違うかもしれないときに届く警告への返事（食い違う・両立する・確かめられない・置き換える）と理由 |
 | インスタンス間連携 | `set_instance_identity`, `collect_export_candidates`, `export_bundle`, `import_bundle` | 自インスタンス識別子の設定、export候補の洗い出し、バンドルの書き出し、他インスタンスのバンドルの取り込み |
 | フィードバック | `get_feedback_entries`, `write_feedback_entry`, `add_feedback_note` | 発話・ツール失敗・実行直前・自分の出力文に配達するフィードバックエントリの取得・作成/変更/削除・ノート追加 |
 | 手順カード | `get_skill_cards`, `write_skill_card` | 発話に関係するときだけ届く手順カードの検索・取得（開く）・作成/変更/アーカイブ/復帰・skillやルールのファイルからの取り込み |
