@@ -437,7 +437,7 @@ def count_unanswered(
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
-        WHERE w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL
+        WHERE w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL AND d.retracted_at IS NULL
           AND ((w.role = 'partner' AND w.human_voice = 1 AND w.activity_id = ?)
                OR (w.role = 'writer' AND w.session_id IN ({marks})))
         """,

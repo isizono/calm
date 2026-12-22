@@ -344,10 +344,11 @@ _HUMAN_PROMPT_LIMIT = 2000
 
 
 def _update_hook_ledger(sql: str, params: tuple) -> None:
-    """hookから台帳を書く。DBのファイルが無ければ作らずに抜け、台帳の表がまだ無ければ黙って抜ける。
+    """hookから台帳を書く。DBのファイルが無ければ作らずに抜け、台帳の表・列がまだ無ければ黙って抜ける。
 
     入れたばかりでサーバーがまだDBを作っていないとき、hookが空のファイルを作ると、その後の
-    初期化が空のファイルを相手にすることになるので、ファイルの有無を先に見る。
+    初期化が空のファイルを相手にすることになるので、ファイルの有無を先に見る。プラグインを
+    更新した直後は、サーバーが新しいmigrationを当てるまで hook だけが新しく、列がまだ無い。
     """
     if not Path(get_db_path()).exists():
         return
@@ -356,7 +357,7 @@ def _update_hook_ledger(sql: str, params: tuple) -> None:
         conn.execute(sql, params)
         conn.commit()
     except sqlite3.OperationalError as e:
-        if "no such table" not in str(e):
+        if "no such table" not in str(e) and "no such column" not in str(e):
             raise
     finally:
         conn.close()
