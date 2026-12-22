@@ -11,6 +11,7 @@ import pytest
 
 from hooks import absent_ask_hook as hook
 from hooks import absent_ask_session_end_hook as end_hook
+from hooks import ask_notify_section
 from hooks.hook_state import HookState
 from src.services import ask_service
 from src.services.activity_service import add_activity, update_activity
@@ -845,3 +846,85 @@ class TestBetaSwitch:
         assert HookState(SESSION).get_absent_ask_gen() != "g1"
         assert hook.create_auto_ask(SESSION, "g1") is None
         assert _asks(temp_db) == []
+
+
+class TestWithdrawKeepsTheWait:
+    """自動askを下げても答えは確かめていないので、goalの待ちは残す。"""
+
+    def _checked_in_with_goal(self) -> tuple[int, int]:
+        from src.services import goal_service
+
+        act = _checked_in_activity()
+        result = goal_service.set_goal(
+            act,
+            {"new": {"handle": "keep-wait", "statement": "s",
+                     "conditions": [{"statement": "c", "actor": "claude"}]}},
+        )
+        return act, result["goal"]["goal_id_raw"]
+
+    def _human_conditions(self, goal_id: int) -> list[tuple]:
+        from src.db import get_connection
+
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT state, bound_type, bound_id FROM goal_conditions "
+                "WHERE goal_id = ? AND actor = 'human' ORDER BY id",
+                (goal_id,),
+            ).fetchall()
+            return [tuple(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _ask_and_return(self, message: str | None = None) -> None:
+        payload = _stop_payload(message) if message else _stop_payload()
+        sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
+        _run_stop(payload, sleep=sleep, now=now)
+
+    def test_user_return_leaves_the_wait_open_and_tells_once(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+
+        assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
+        assert self._human_conditions(goal_id) == [("open", None, None)]
+
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert "resolves" in lines[0]
+        assert lines[1].startswith("- 条件")
+        assert "本番の設定を変えてよいか" in lines[1]
+        assert ask_notify_section.build_open_ask_reminder_lines(SESSION) == ([], [])
+
+    def test_asking_again_rebinds_the_same_wait(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        self._ask_and_return()
+        # 同じ問いの積み直しを止める取り下げ直後の猶予を過ぎたことにする
+        conn = sqlite3.connect(temp_db)
+        conn.execute("UPDATE asks SET withdrawn_at = datetime('now', '-1 hour')")
+        conn.commit()
+        conn.close()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+
+        ask_id = _auto_ids()[0]
+        assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
+        # 結び直した待ちは知らせない
+        lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
+        assert not [line for line in lines if line.startswith("- 条件")]
+
+    def test_replaced_by_a_newer_request_keeps_both_waits(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        sleep, now = _clock()
+        _run_stop(_stop_payload("## 依頼\n公開してよいか"), sleep=sleep, now=now)
+
+        new_id = _auto_ids()[0]
+        assert self._human_conditions(goal_id) == [("open", None, None), ("open", "ask", new_id)]
+
+    def test_withdrawn_as_unneeded_is_still_waived(self, temp_db):
+        _, goal_id = self._checked_in_with_goal()
+        sleep, now = _clock()
+        _run_stop(_stop_payload(), sleep=sleep, now=now)
+        ask_service.withdraw_ask(_auto_ids()[0], "用が済んだ", obsolete=True)
+
+        assert [r[0] for r in self._human_conditions(goal_id)] == ["waived"]

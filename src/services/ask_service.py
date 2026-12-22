@@ -136,7 +136,7 @@ def _link_goal_conditions_with_conn(
       未判定の goal で、まだ何にも束縛されていない（かこの ask に束縛済みの）条件に限る
     - 渡さなければ、blocks の作業が紐づく未判定の goal ごとに、この ask に束縛した条件が
       まだ無ければ、問いを文にした open の人の条件を足して束縛する（同じ問いの再投稿では
-      足さない）。足した条件の note には LINKED_CONDITION_NOTE の印を入れる。戻すときは
+      足さない。同じ問いを下げたときに残した待ちがあれば、それに結び直す）。足した条件の note には LINKED_CONDITION_NOTE の印を入れる。戻すときは
       update_goal でその条件を waived にする
     ask が閉じるとき、結んだ条件は close_ask_conditions_with_conn で一緒に閉じる。
     goal の無い（未定義・不要印の）か goal が判定済みの、completed でない作業は goal_unlinked
@@ -217,6 +217,20 @@ def _link_goal_conditions_with_conn(
         if existing is not None:
             linked.append({"condition_id_raw": existing["id"], "goal_handle": row["handle"], "created": False})
             continue
+        # 同じ問いを下げたときに残した待ちがあれば、足さずに結び直す
+        kept = conn.execute(
+            "SELECT id FROM goal_conditions WHERE goal_id = ? AND actor = 'human' AND state = 'open' "
+            "AND bound_type IS NULL AND statement = ? AND note LIKE ? ORDER BY id LIMIT 1",
+            (goal_id, question, f"%{LINKED_CONDITION_NOTE}%"),
+        ).fetchone()
+        if kept is not None:
+            conn.execute(
+                "UPDATE goal_conditions SET bound_type = 'ask', bound_id = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (ask_id, kept["id"]),
+            )
+            linked.append({"condition_id_raw": kept["id"], "goal_handle": row["handle"], "created": False})
+            continue
         cursor = conn.execute(
             "INSERT INTO goal_conditions (goal_id, statement, actor, state, note, bound_type, bound_id) "
             "VALUES (?, ?, 'human', 'open', ?, 'ask', ?)",
@@ -235,6 +249,7 @@ def close_ask_conditions_with_conn(
     rebind: tuple[str, int] | None = None,
     unbind_note: str | None = None,
     goal_id: int | None = None,
+    keep_wait: bool = False,
 ) -> list[dict]:
     """ask が閉じたとき、その ask に束縛された未判定 goal の open の条件を一緒に閉じる。
 
@@ -244,7 +259,8 @@ def close_ask_conditions_with_conn(
       その記録（("decision", id) など）に向け替える
     - state='waived'（取り下げ）: add_ask が自動で足した条件（note に LINKED_CONDITION_NOTE）
       は waived にする。condition_ids で結んだ既存の条件は、待ちが ask より前からあるので
-      束縛だけ外して open に残す
+      束縛だけ外して open に残す。keep_wait=True（答えを確かめずに下げる取り下げ）なら、
+      自動で足した条件も束縛だけ外して open に残す
     note は自動で閉じた印として既存の note の頭に足し、確認の主体は claude にする。束縛だけ外す
     ときは unbind_note（無ければ note）を同じように頭に足す。
     戻すときは update_goal でその条件を open に戻す。goal_id を渡すと、その goal の条件だけを閉じる。
@@ -265,8 +281,8 @@ def close_ask_conditions_with_conn(
     closed: list[dict] = []
     for row in rows:
         auto_added = LINKED_CONDITION_NOTE in (row["note"] or "")
-        if state == "waived" and not auto_added:
-            # 待ちは ask より前からあるので open に残し、束縛だけ外す。誰がなぜ外したかを note の頭に残す
+        if state == "waived" and (keep_wait or not auto_added):
+            # 待ちが残るので open のまま束縛だけ外す。誰がなぜ外したかを note の頭に残す
             conn.execute(
                 """
                 UPDATE goal_conditions
@@ -1868,6 +1884,7 @@ def withdraw_ask_with_conn(
     reason: str,
     session_id: str | None = None,
     obsolete: bool = False,
+    keep_wait: bool = False,
 ) -> dict:
     """openのaskを取り下げる（状態確認とUPDATEを1段クエリに畳む、TOCTOU回避）。
 
@@ -1878,6 +1895,8 @@ def withdraw_ask_with_conn(
     このaskに束縛されたgoalの条件は、同じSAVEPOINTで閉じる（add_askが自動で足した条件は
     waived、condition_idsで結んだ既存の条件は束縛を外してopenに残す。
     close_ask_conditions_with_conn）。
+    keep_wait=Trueは、問いを下げるだけで答えは確かめていない取り下げ（人が戻った・新しい問いに
+    置き換わった）。自動で足した条件も見送らず、束縛を外して待ちとして残す。
 
     Returns:
         成功時: {"id", "status": "withdrawn"}（閉じた条件があれば"goal_conditions_closed"も含む）
@@ -1907,9 +1926,14 @@ def withdraw_ask_with_conn(
             return _validation_error(f"ask id={ask_id} is not in 'open' status")
 
         conn.execute("DELETE FROM ask_blocks WHERE ask_id = ?", (ask_id,))
+        unbind_prefix = (
+            "問いを下げたので束縛を外した（答えは未確認のため待ちはopenのまま）"
+            if keep_wait
+            else "askの取り下げで束縛を外した（待ちはaskより前からあるためopenのまま）"
+        )
         closed = close_ask_conditions_with_conn(
             conn, ask_id, state="waived", note=_close_note("askの取り下げで自動で見送った", reason),
-            unbind_note=_close_note("askの取り下げで束縛を外した（待ちはaskより前からあるためopenのまま）", reason),
+            unbind_note=_close_note(unbind_prefix, reason), keep_wait=keep_wait,
         )
         conn.execute("RELEASE SAVEPOINT withdraw_ask")
     except Exception:
@@ -1926,11 +1950,17 @@ def withdraw_ask_with_conn(
 
 
 def withdraw_ask(
-    ask_id: int, reason: str, session_id: str | None = None, obsolete: bool = False
+    ask_id: int,
+    reason: str,
+    session_id: str | None = None,
+    obsolete: bool = False,
+    keep_wait: bool = False,
 ) -> dict:
     conn = get_connection()
     try:
-        result = withdraw_ask_with_conn(conn, ask_id, reason, session_id=session_id, obsolete=obsolete)
+        result = withdraw_ask_with_conn(
+            conn, ask_id, reason, session_id=session_id, obsolete=obsolete, keep_wait=keep_wait
+        )
         if "error" in result:
             conn.rollback()
         else:

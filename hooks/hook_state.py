@@ -233,6 +233,26 @@ class HookState:
     def clear_absent_ask_pending(self) -> None:
         self._delete(self._path("absent_ask_pending"))
 
+    # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
+
+    def add_absent_ask_kept_waits(self, condition_ids: list[int]) -> None:
+        path = self._path("absent_ask_kept_waits")
+        with self._ask_ids_lock():
+            merged = sorted(set(self._read_kept_waits(path)) | set(condition_ids))
+            self._write(path, "\n".join(str(c) for c in merged))
+
+    def pop_absent_ask_kept_waits(self) -> list[int]:
+        path = self._path("absent_ask_kept_waits")
+        if not path.exists():
+            return []
+        with self._ask_ids_lock():
+            ids = self._read_kept_waits(path)
+            self._delete(path)
+        return ids
+
+    def _read_kept_waits(self, path: Path) -> list[int]:
+        return [int(x) for x in (self._read_str(path) or "").split() if x.isdigit()]
+
     # --- idle_sweep（人の発話が途絶えたらsync-memoryで掃かせる仕組み。hooks/idle_sweep_hook.py） ---
     #
     # idle_sweep_gen: 待っているhookの世代。Stop・発話・SessionStartで変わり、
