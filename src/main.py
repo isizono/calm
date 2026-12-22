@@ -1261,7 +1261,7 @@ def update_activity(
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
-        title: 新しいタイトル（35字以内）
+        title: 新しいタイトル（35字以内）。前の題は説明の末尾に残る
         description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
             書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
@@ -1635,13 +1635,14 @@ def check_in(
         flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        anchor: {activity, pinned} / control: {goal, asks, decision_candidates, dependencies} /
+        anchor: {activity, pinned} / control: {goal, title_check, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
         env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
+        control.title_checkは題を中身に合わせて付け直す案内。
         env.session.alias_collisionがtrueならユーザーに伝える。
     """
     flavor = _normalize_flavor(flavor)
