@@ -60,3 +60,28 @@ def test_hooks_name_registered_beta_features():
     for module in (absent_ask_hook, idle_sweep_hook):
         assert module.BETA_FEATURE in beta.BETA_FEATURES
     assert checkin_notices_service.IMPROVEMENT_NOTES_BETA_FEATURE in beta.BETA_FEATURES
+
+
+def test_misspelled_feature_is_reported_with_the_near_name(monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "panes,recoder,zzz")
+
+    notice = beta.unknown_feature_notice()
+
+    assert "recoder（recorder のことか）" in notice
+    assert "zzz" in notice
+    assert "panes" not in notice
+
+
+def test_known_features_need_no_notice(monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "panes, Recorder")
+
+    assert beta.unknown_feature_notice() is None
+
+
+@pytest.mark.parametrize("source", ["startup", "compact"])
+def test_session_start_reports_the_misspelled_feature(monkeypatch, source):
+    from hooks import session_start_hook
+
+    monkeypatch.setenv("CALM_BETA", "recoder")
+
+    assert beta.unknown_feature_notice() in session_start_hook.build_context(None, source, None)
