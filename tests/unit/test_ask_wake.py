@@ -717,7 +717,13 @@ class TestBoardWake:
         act, topic = _activity(), _board()
         me = _window(clis, A, act)
         other = _window(clis, B, _activity(), title="別の作業")
-        calls = []
+        calls, sql = [], []
+        connect = waiter._connect
+
+        def _traced(path):
+            conn = connect(path)
+            conn.set_trace_callback(sql.append)
+            return conn
 
         def _spy(module, name):
             real = getattr(module, name)
@@ -731,9 +737,12 @@ class TestBoardWake:
             ask_wake.claim(claimed, B, "board")
             _spy(session_registry_service, "registry_path")
             _spy(ask_handover_service, "live_session_rows")
+            monkeypatch.setattr(waiter, "_connect", _traced)
 
         assert _wait(A, _posts) == (0, "")
         assert calls == []
+        # 台帳の全件読み（WHEREの無いsessionsのSELECT）が無い
+        assert sql and not [q for q in sql if "FROM sessions" in q and "WHERE" not in q]
 
     def test_claimed_post_does_not_wake_another_window(self, clis):
         act, topic = _activity(), _board()

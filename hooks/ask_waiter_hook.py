@@ -304,14 +304,18 @@ def _board_posts(
             ).fetchall()
         }
         # 返事は自分の問いかこの作業で出た問いへのもの、問いは他の窓が誰かに宛てたもの
-        rows = [
-            r for r in rows
-            if (r[4] in mine or r[5] == activity_id if r[7] else r[4] not in mine and r[6] != ASKED_NOBODY)
-        ]
+        relevant = []
+        for row in rows:
+            asker, asked_from, asked_to, is_reply = row[4:]
+            if is_reply:
+                if asker in mine or asked_from == activity_id:
+                    relevant.append(row)
+            elif asker not in mine and asked_to != ASKED_NOBODY:
+                relevant.append(row)
 
         windows = _BoardWindows(conn)
         posts = []
-        for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply in rows:
+        for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply in relevant:
             if is_reply:
                 # 返事を誰が書いたかはDBに無いので除かない（自分で書いたものは会話の既読判定で外れる）
                 direct = asker in mine
