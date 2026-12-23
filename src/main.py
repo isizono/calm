@@ -2643,7 +2643,8 @@ def find_answers(question: str) -> dict:
     語の一致で決定論的に引く。答えが分かれば聞かずに進める。
 
     Returns:
-        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?}
+        {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
+        not_checked?}
     """
     conn = get_connection()
     try:

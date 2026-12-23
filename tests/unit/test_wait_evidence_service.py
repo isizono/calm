@@ -911,6 +911,22 @@ class TestFindAnswers:
         assert [(x["type"], x["id_raw"]) for x in result["records"]] == [("decision", wanted)]
         assert "not_checked" not in result
 
+    def test_two_character_words_match_materials_and_logs_too(self, temp_db):
+        _filler(30)
+        material = _material("料金の調査", "課金と上限の前例を集めた")
+        log = _log(_topic("料金"), "課金の上限を人に確かめる前のメモ")
+
+        result = self._ask("課金の上限はどうする")
+
+        assert {(x["type"], x["id_raw"]) for x in result["records"]} == {("material", material), ("log", log)}
+
+    def test_add_ask_also_says_it_was_not_checked(self, temp_db):
+        _decision(_topic("料金"), "課金の上限は月ごとにする", "請求と合わせる")
+
+        created = ask_service.add_ask("これでよいですか", blocks=[_activity("作業")], tags=["domain:test"], notify=False)
+
+        assert created["not_checked"] == we.NOT_CHECKED_HINT
+
     def test_question_without_usable_words_says_it_was_not_checked(self, temp_db):
         _decision(_topic("料金"), "課金の上限は月ごとにする", "請求と合わせる")
 
