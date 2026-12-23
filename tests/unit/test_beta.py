@@ -84,4 +84,4 @@ def test_session_start_reports_the_misspelled_feature(monkeypatch, source):
 
     monkeypatch.setenv("CALM_BETA", "recoder")
 
-    assert "recorder のことか" in session_start_hook.build_context(None, source, None)
+    assert beta.unknown_feature_notice() in session_start_hook.build_context(None, source, None)
