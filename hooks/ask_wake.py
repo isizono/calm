@@ -11,8 +11,9 @@
 - 作業ごとの待機の名簿（ask_waiters/<作業id>.json）: Stopで張る待機
   （ask_waiter_hook.py）が、作業・セッション・世代・ターンを終えた時刻を書き、
   ポーリングのたびに生存の印（beat）を更新する。抜けるときに自分の行を消す
-- askごとの引き取りの印（ask_claims/<ask id>）: 起こす側が排他作成で取る。
-  取れた1つだけが起こすので、同じ回答で2つの窓が起きない
+- askごとの引き取りの印（ask_claims/<ask id>）と、掲示板の投稿ごとの印
+  （board_claims/<ログid>。番号がaskと重なるので分ける）: 起こす側が排他作成で取る。
+  取れた1つだけが起こすので、同じ回答・投稿で2つの窓が起きない
 
 どれもファイルとファイルロックだけで、DBには書かない。
 """
@@ -156,18 +157,18 @@ def live_waiters(activity_ids: list[int], now: float) -> list[dict]:
     return entries
 
 
-def _claim_path(ask_id: int) -> Path:
-    return _dir("ask_claims") / str(int(ask_id))
+def _claim_path(ask_id: int, kind: str = "ask") -> Path:
+    return _dir(f"{kind}_claims") / str(int(ask_id))
 
 
-def is_claimed(ask_id: int) -> bool:
-    return _claim_path(ask_id).exists()
+def is_claimed(ask_id: int, kind: str = "ask") -> bool:
+    return _claim_path(ask_id, kind).exists()
 
 
-def claim(ask_id: int, session_id: str) -> bool:
-    """このaskの回答で起こす役を取る。既に誰かが取っていればFalse。"""
+def claim(ask_id: int, session_id: str, kind: str = "ask") -> bool:
+    """このask（kind="board"なら掲示板の投稿）で起こす役を取る。既に誰かが取っていればFalse。"""
     try:
-        fd = os.open(_claim_path(ask_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(_claim_path(ask_id, kind), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
     try:
@@ -175,7 +176,7 @@ def claim(ask_id: int, session_id: str) -> bool:
             f.write(session_id)
     except OSError:
         # 印だけ残して誰も起きない状態にしない
-        _claim_path(ask_id).unlink(missing_ok=True)
+        _claim_path(ask_id, kind).unlink(missing_ok=True)
         return False
     return True
 
@@ -203,15 +204,16 @@ def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
 
 def cleanup_claims(now: float | None = None) -> None:
     now = time.time() if now is None else now
-    try:
-        for f in _dir("ask_claims").iterdir():
-            try:
-                if now - f.stat().st_mtime > CLAIM_KEEP_SECONDS:
-                    f.unlink()
-            except OSError:
-                pass
-    except OSError:
-        pass
+    for name in ("ask_claims", "board_claims"):
+        try:
+            for f in _dir(name).iterdir():
+                try:
+                    if now - f.stat().st_mtime > CLAIM_KEEP_SECONDS:
+                        f.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
 
 def decide_for_waiter(

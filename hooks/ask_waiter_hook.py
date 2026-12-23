@@ -1,4 +1,5 @@
-"""Stop hook: check_in中の作業を止めているaskに回答が来たら、このセッションを起こす。
+"""Stop hook: check_in中の作業を止めているaskに回答が来たか、掲示板に自分あての投稿が
+来たら、このセッションを起こす。
 
 ターンを終えたセッションが、check_in中の作業（完了していないもの）を止めている
 askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、この作業で最後に
@@ -17,6 +18,10 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
 印が付く。hooks/ask_self_action_hook.py）。
 
+掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
+もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
+ターンを終えた待機が引き取る。会話の記録に題がもう出ている投稿では起きない。
+
 check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
 積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
 読み直す（同じStopで別のhookが書くので、待ち始めは前の値のことがある）。
@@ -25,7 +30,9 @@ check_in中の作業が完了していなければ、止めているaskがまだ
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -67,6 +74,14 @@ _LINE_TEMPLATE = (
     "答えを決定に残すなら add_decisions の answers_asks で、残さないなら "
     "resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"
     "（止めていた作業が閉じていれば、続ける作業へ update_activity(move_asks_to) で付け替えてから）。"
+)
+
+
+_BOARD_TEMPLATE = (
+    "CALM: 掲示板に次の投稿があります。\n{posts}\n"
+    'get_by_ids(items=[{{"type": "log", "id": 投稿のlog番号}}]) で読んでください。'
+    "返事を受け入れるなら、受け入れを書くadd_logsか決定のadd_decisionsに closes_questions=[問いのlog番号] を付けて閉じる。"
+    "自分宛ての問いには、add_logsの reply_to=問いのlog番号 で返してください。"
 )
 
 
@@ -174,6 +189,157 @@ def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple
         conn.close()
 
 
+def _board_posts(db_path: str, cli_session_id: str, activity_id: int, pickup_from: float) -> list[dict]:
+    """起こす候補の掲示板の投稿。開いた問いへの返事と、開いた問いのうち、この窓か、
+    この作業で引き取るもの（相手の窓がもう生きていない）に当たるもの。"""
+    conn = _connect(db_path)
+    if conn is None:
+        return []
+    try:
+        from src.services import ask_handover_service, session_registry_service
+        from src.services.board_service import ASKED_NOBODY, OPEN_QUESTION_SQL
+
+        window = (
+            f"p.retracted_at IS NULL AND p.created_at >= datetime('now', '-{PICKUP_DAYS} days')"
+            " AND p.created_at >= datetime(?, 'unixepoch')"
+        )
+        rows = conn.execute(
+            f"""
+            SELECT p.id, p.title, q.log_id, ql.title, q.session_id, q.activity_id, q.asked_to, 1
+              FROM board_replies r
+              JOIN board_questions q ON q.log_id = r.question_log_id
+              JOIN discussion_logs p ON p.id = r.log_id
+              JOIN discussion_logs ql ON ql.id = q.log_id
+             WHERE {OPEN_QUESTION_SQL} AND {window}
+            UNION ALL
+            SELECT p.id, p.title, q.log_id, p.title, q.session_id, q.activity_id, q.asked_to, 0
+              FROM board_questions q
+              JOIN discussion_logs p ON p.id = q.log_id
+             WHERE {OPEN_QUESTION_SQL} AND {window}
+             ORDER BY 1
+            """,
+            (int(pickup_from), int(pickup_from)),
+        ).fetchall()
+        if not rows:
+            return []
+        # bridge id -> (会話id, 最後のcheck_in先)。古い順に読み、後の行で上書きする
+        ledger = {
+            r[0]: (r[1], r[2])
+            for r in conn.execute(
+                "SELECT session_id, cli_session_id, last_checkin_activity_id FROM sessions"
+                " ORDER BY last_checkin_at"
+            ).fetchall()
+        }
+        live_ids = {r[0] for r in ask_handover_service._live_session_rows(conn)}
+        live_cli = {ledger[i][0] for i in live_ids if i in ledger} - {None}
+        # 問いに残るのはbridge id、hookが受け取るのは会話id。再接続前のbridge idも自分のもの
+        mine = {cli_session_id} | {i for i, (cli, _) in ledger.items() if cli == cli_session_id}
+        try:
+            registry = json.loads(session_registry_service.registry_path().read_text(encoding="utf-8"))
+            holders = {
+                e["alias"]: (cli, e.get("alias_activity_id"))
+                for cli, e in registry["sessions"].items()
+                if e.get("alias")
+            }
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            holders = {}
+        title = conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()
+        derived = re.compile(
+            re.escape(session_registry_service.derive_alias(title[0] if title else "", activity_id))
+            + r"(-\d+)?"
+        )
+
+        posts = []
+        for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply in rows:
+            if is_reply:
+                # 返事を誰が書いたかはDBに無いので除かない（自分で書いたものは会話の既読判定で外れる）
+                direct = asker in mine
+                asker_alive = asker in live_ids or ledger.get(asker, (None,))[0] in live_cli
+                takeover = not asker_alive and asked_from == activity_id
+            else:
+                if asker in mine or asked_to == ASKED_NOBODY:
+                    continue
+                holder = holders.get(asked_to)
+                direct = holder is not None and holder[0] == cli_session_id
+                if holder is None:
+                    # 窓が消えた後の別名は対応表から掃除されるので、この作業から作られる別名かで見る
+                    takeover = derived.fullmatch(asked_to) is not None
+                else:
+                    last = [a for cli, a in ledger.values() if cli == holder[0] and a is not None]
+                    takeover = holder[0] not in live_cli and (last[-1] if last else holder[1]) == activity_id
+            if direct or takeover:
+                posts.append(
+                    {"id": post_id, "title": post_title, "question_id": q_id,
+                     "question_title": q_title, "is_reply": bool(is_reply), "direct": direct}
+                )
+        return posts
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _in_transcript(path: str | None, title: str) -> bool:
+    """投稿の題が会話にもう出ているか。読めなければFalse（起こす側に倒す）。"""
+    if not path or not title:
+        return False
+    # 会話の記録はJSONで、道具の結果はその中のJSON文字列なので、2重のエスケープまで見る
+    forms = {title}
+    for _ in range(2):
+        forms |= {json.dumps(f, ensure_ascii=a)[1:-1] for f in forms for a in (True, False)}
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(f in text for f in forms)
+
+
+def _decide_board(
+    db_path: str,
+    activity_id: int,
+    pickup_from: float,
+    session_id: str,
+    gen: str,
+    now: float,
+    transcript_path: str | None,
+    *,
+    seen: set[int],
+    read: set[int],
+) -> list[str]:
+    """この窓が起きると決まった掲示板の投稿の知らせ（引き取りの印は取り済み）。"""
+    woke = []
+    for post in _board_posts(db_path, session_id, activity_id, pickup_from):
+        post_id = post["id"]
+        if post_id in read or ask_wake.is_claimed(post_id, "board"):
+            continue
+        # 1周おく。自分の投稿や読んだ投稿が会話の記録に書かれるのを待つ
+        if post_id not in seen:
+            seen.add(post_id)
+            continue
+        try:
+            if not post["direct"]:
+                live = ask_wake.live_waiters([activity_id], now)
+                if not live or (live[0]["session_id"], live[0]["gen"]) != (session_id, gen):
+                    continue
+            if _in_transcript(transcript_path, post["title"]):
+                read.add(post_id)
+                continue
+            if post["is_reply"]:
+                line = (
+                    f"- 問い(log {post['question_id']})「{post['question_title']}」への返事"
+                    f"(log {post_id})「{post['title']}」"
+                )
+            else:
+                line = f"- あなた宛ての問い(log {post_id})「{post['title']}」"
+            if not post["direct"]:
+                line += "（相手の窓がもう無いので、同じ作業のこの窓が引き取る）"
+            if ask_wake.claim(post_id, session_id, "board"):
+                woke.append(line)
+        except Exception:  # noqa: BLE001
+            continue
+    return woke
+
+
 def _blocks_of(db_path: str, ask_id: int) -> list[int]:
     conn = _connect(db_path)
     if conn is None:
@@ -246,7 +412,8 @@ def _register(activity_id: int, session_id: str, gen: str, stopped_at: float) ->
 
 
 def wait_for_answers(
-    session_id: str, activity_id: int, gen: str, db_path: str, *, sleep, now
+    session_id: str, activity_id: int, gen: str, db_path: str, *, sleep, now,
+    transcript_path: str | None = None,
 ) -> int:
     state = HookState(session_id)
     claude_pid = _read_int_env("CLAUDE_PID")
@@ -259,6 +426,9 @@ def wait_for_answers(
     # 下の作業のaskを拾うのは、それを始めてから回答されたものだけ（入れた直後に過去の
     # 回答でまとめて起きないため）
     line_pickup_from = ask_wake.pickup_since(start, kind="line")
+    board_pickup_from = ask_wake.pickup_since(start, kind="board")
+    board_seen: set[int] = set()
+    board_read: set[int] = set()
     _register(activity_id, session_id, gen, start)
     try:
         while True:
@@ -286,9 +456,9 @@ def wait_for_answers(
             if not ask_wake.beat(activity_id, session_id, gen, t, stopped_at):
                 return 0
             rows = _blocking_asks(db_path, activity_id, start, pickup_from)
+            woke, line_woke = [], []
             if rows is not None:
                 seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
-                woke = []
                 skipped = state.get_delivered_ask_ids()
                 for ask_id in _candidates(rows, seen_open, skipped):
                     if ask_wake.is_claimed(ask_id):
@@ -311,21 +481,31 @@ def wait_for_answers(
                 except Exception:
                     # 下の作業の拾い上げで失敗しても、この作業自身のaskの待ち受けは続ける
                     line_woke = []
-                if woke or line_woke:
-                    # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
-                    # （起きないと、印だけ残って誰もこの回答で起きなくなる）
-                    ask_wake.mark_delivered_best_effort(state, woke + line_woke)
-                    parts = []
-                    if woke:
-                        ids = "、".join(f"#{a}" for a in woke)
-                        parts.append(_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)))
-                    if line_woke:
-                        ids = "、".join(f"#{a}" for a in line_woke)
-                        parts.append(
-                            _LINE_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in line_woke))
-                        )
-                    sys.stderr.write("\n".join(parts) + "\n")
-                    return 2
+            try:
+                board_woke = _decide_board(
+                    db_path, activity_id, board_pickup_from, session_id, gen, t, transcript_path,
+                    seen=board_seen, read=board_read,
+                )
+            except Exception:
+                # 掲示板で失敗しても、askの待ち受けは続ける
+                board_woke = []
+            if woke or line_woke or board_woke:
+                # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
+                # （起きないと、印だけ残って誰もこの回答で起きなくなる）
+                ask_wake.mark_delivered_best_effort(state, woke + line_woke)
+                parts = []
+                if woke:
+                    ids = "、".join(f"#{a}" for a in woke)
+                    parts.append(_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in woke)))
+                if line_woke:
+                    ids = "、".join(f"#{a}" for a in line_woke)
+                    parts.append(
+                        _LINE_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in line_woke))
+                    )
+                if board_woke:
+                    parts.append(_BOARD_TEMPLATE.format(posts="\n".join(board_woke)))
+                sys.stderr.write("\n".join(parts) + "\n")
+                return 2
             if t - start > WAIT_LIMIT_SECONDS:
                 return 0
             sleep(ask_wake.POLL_INTERVAL_SECONDS)
@@ -370,7 +550,10 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         if _activity_status(db_path, activity_id) in (None, "completed"):
             return 0
         ask_wake.cleanup_claims(now())
-        return wait_for_answers(session_id, activity_id, gen, db_path, sleep=sleep, now=now)
+        return wait_for_answers(
+            session_id, activity_id, gen, db_path, sleep=sleep, now=now,
+            transcript_path=data.get("transcript_path"),
+        )
     except Exception:
         return 0
 
