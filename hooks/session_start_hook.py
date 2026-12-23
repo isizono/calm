@@ -21,6 +21,8 @@ from hooks.signal_capture import try_capture_signal
 from src.beta import unknown_feature_notice
 from src.harness import CodexHarness, select_harness
 
+_HABIT_OUTPUT_MAX_BYTES = 9000
+
 
 def _activity_lines(activity_id: int) -> list[str]:
     """check_in中のアクティビティの立ち位置。読めなければ空リスト。"""
@@ -54,11 +56,12 @@ def _activity_lines(activity_id: int) -> list[str]:
 
 
 def _habit_lines() -> list[str]:
-    """常時の振る舞いの全文と、それ以外の件数。読めなければ空リスト。"""
+    """常時の振る舞いの全文と、それ以外の題の一覧（大きすぎるときは件数）。読めなければ空リスト。"""
     if is_remote_connection():
         return []
     try:
         from src.db import get_connection, get_db_path
+        from src.services.habit_projection import render_manifest_section
         from src.services.habit_service import (
             get_active_habit_contents_with_conn,
             list_intelligently_habit_manifest_with_conn,
@@ -72,14 +75,19 @@ def _habit_lines() -> list[str]:
             others = list_intelligently_habit_manifest_with_conn(conn)
         finally:
             conn.close()
+        manifest_section = render_manifest_section(others) if others else ""
     except Exception:
         return []
     if not always and not others:
         return []
     lines = ["# 振る舞い", *(f"- {content}" for content in always)]
-    if others:
-        lines.append(f"他の振る舞い: {len(others)}件 → get_habits で確認")
-    return lines
+    if not others:
+        return lines
+    listed = [*lines, "", manifest_section]
+    # Codexはhookの出力を約10,000バイトまでしか受け取らない
+    if len("\n".join(listed).encode("utf-8")) <= _HABIT_OUTPUT_MAX_BYTES:
+        return listed
+    return [*lines, f"他の振る舞い: {len(others)}件 → get_habits で確認"]
 
 
 def build_context(
