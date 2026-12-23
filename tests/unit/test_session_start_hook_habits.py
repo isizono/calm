@@ -59,7 +59,7 @@ def test_codex_falls_back_to_count_when_output_is_too_large(temp_db):
 
     context = session_start_hook.build_context(None, "startup", None, codex=True)
 
-    assert len(context) < 9000
+    assert len(context.encode("utf-8")) <= session_start_hook._HABIT_OUTPUT_MAX_BYTES
     assert context.splitlines()[-1] == "他の振る舞い: 30件 → get_habits で確認"
     assert "必要なときの振る舞いB" not in context
 

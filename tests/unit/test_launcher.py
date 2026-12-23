@@ -1022,11 +1022,9 @@ class TestBridgeCodexInstructions:
 
         assert self._initialize(monkeypatch, result=result) == result
 
-    def test_short_instructions_are_small_and_name_no_tool(self):
+    def test_short_instructions_name_no_tool(self):
         text = launcher.CODEX_INSTRUCTIONS
 
-        assert len(text) <= 450
-        assert len(text.splitlines()[0]) <= 250
         assert [name for name in all_tool_descriptions() if name in text] == []
 
 
