@@ -727,7 +727,9 @@ _EXCERPT_CHARS = 160
 
 
 def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS) -> dict:
-    """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を新しい順に返す。
+    """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を返す。
+
+    並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。
 
     照合の規則は待ち項目と同じ（同義語・捨てる語・ありふれた語・待ちの状況報告の除外）。
     待ち始めもスレッドも無いので、時期と結び付きでは絞らない。質問から使える語が1つしか
@@ -759,8 +761,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         r: (title, text, ts) for r, (title, text, ts) in live.items()
         if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
     }
-    ranked = sorted(kept, key=lambda r: (kept[r][2], r), reverse=True)
-    for r in ranked[:limit]:
+    for r in _rank_answers(conn, kept)[:limit]:
         title, text, ts = kept[r]
         result["records"].append({
             "type": r[0],
@@ -772,6 +773,39 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         })
     attach_human_answers(conn, result["records"])
     return result
+
+
+def _rank_answers(conn: sqlite3.Connection, kept: dict) -> list:
+    """find_answersの候補を、件数で切る前に並べる。"""
+    decision_ids = [rid for kind, rid in kept if kind == "decision"]
+    superseded = set(get_current_heads(conn, decision_ids))
+    answered = {
+        row["decision_id"]
+        for row in _human_answer_rows(conn, [i for i in decision_ids if i not in superseded])
+    }
+
+    def is_in(ids: set, r: tuple) -> bool:
+        return r[0] == "decision" and r[1] in ids
+
+    ranked = sorted(kept, key=lambda r: (kept[r][2], r), reverse=True)
+    ranked.sort(key=lambda r: (is_in(superseded, r), not is_in(answered, r)))
+    return ranked
+
+
+def _human_answer_rows(conn: sqlite3.Connection, decision_ids: list[int]) -> list:
+    """決定に結ばれた、誰が選んだかが人のask（振り分け済み・回答済み）の行を古い順に返す。"""
+    if not decision_ids:
+        return []
+    placeholders = ",".join("?" * len(decision_ids))
+    return conn.execute(
+        f"""
+        SELECT promoted_decision_id AS decision_id, question, chosen, answer_body FROM asks
+        WHERE decided_by = 'human' AND status IN ('promoted', 'answered')
+          AND promoted_decision_id IN ({placeholders})
+        ORDER BY id
+        """,
+        tuple(decision_ids),
+    ).fetchall()
 
 
 def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_decisions: bool = False) -> bool:
@@ -793,18 +827,7 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
     for decision_id, head in get_current_heads(conn, list(by_id)).items():
         for r in by_id.pop(decision_id):
             r.setdefault("superseded_by", head)
-    if not by_id:
-        return False
-    placeholders = ",".join("?" * len(by_id))
-    found = conn.execute(
-        f"""
-        SELECT promoted_decision_id AS decision_id, question, chosen, answer_body FROM asks
-        WHERE decided_by = 'human' AND status IN ('promoted', 'answered')
-          AND promoted_decision_id IN ({placeholders})
-        ORDER BY id
-        """,
-        tuple(by_id),
-    ).fetchall()
+    found = _human_answer_rows(conn, list(by_id))
     for row in found:
         answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
         line = _short(_strip_work_head(_question_line(row["question"])))
