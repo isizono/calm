@@ -285,3 +285,19 @@ def test_judgments_come_back_even_when_no_record_matches(temp_db):
 
     assert result["records"] == []
     assert [e["id_raw"] for e in result["past_judgments"]] == [ask_id]
+
+
+def test_judgment_whose_decision_was_replaced_is_marked_and_listed_last(temp_db):
+    old = _inline({"decided_by": "human", "choices": ["Linux機", "Mac mini"], "chosen": "Linux機"})
+    topic_id = add_topic(title="推論環境の見直し", description="d", tags=["domain:test"])["topic_id"]
+    [new] = ds.add_decisions([{
+        "topic_id": topic_id, "title": "Mac miniで動かす", "decision": "Mac miniで動かす", "reason": "常時起動",
+        "supersedes": [old["decision_id"]],
+    }])["created"]
+    live_id = _answered("ローカルLLMのGPUはLinux機のものを使うか", "使う")
+
+    entries = _find()["past_judgments"]
+
+    assert [e["id_raw"] for e in entries] == [live_id, old["judged_asks"][0]["ask_id"]]
+    assert "superseded_by" not in entries[0]
+    assert entries[1]["superseded_by"] == {"id": new["decision_id"], "title": "Mac miniで動かす"}

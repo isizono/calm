@@ -20,6 +20,7 @@ from src.services import embedding_service, precedent_pure
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import (
     compute_destabilization_info_batch,
+    get_current_heads,
     get_superseded_by_batch,
 )
 from src.services.tag_service import (
@@ -2599,43 +2600,14 @@ def _fetch_related_records_snippets(keys: list[tuple[str, int]]) -> dict[tuple[s
 
 
 def _fetch_superseding_decisions(decision_ids: list[int]) -> dict[int, dict]:
-    """置き換え済みの decision について、置き換えを辿った先の現行の decision を返す。
-
-    置き換えの判定は supersede_service.get_superseded_by_batch（生きた置き換えのみ）に
-    合わせる。置き換えた側がさらに置き換えられていれば最後まで辿る。置き換えられて
-    いない id は返り値に含めない。
-    """
+    """get_current_heads を自前の接続で呼ぶ。"""
     if not decision_ids:
         return {}
     conn = get_connection(load_vec=False)
     try:
-        heads: dict[int, int] = {}
-        visited = {did: {did} for did in decision_ids}
-        pending = {did: did for did in decision_ids}
-        while pending:
-            newer = get_superseded_by_batch(conn, list(set(pending.values())))
-            following: dict[int, int] = {}
-            for origin, current in pending.items():
-                next_id = newer[current]
-                if next_id is None or next_id in visited[origin]:
-                    continue
-                visited[origin].add(next_id)
-                heads[origin] = following[origin] = next_id
-            pending = following
-        if not heads:
-            return {}
-        head_ids = list(set(heads.values()))
-        placeholders = ",".join("?" * len(head_ids))
-        titles = {
-            r["id"]: (r["title"] or "")[:config.RELATED_RECORDS_TITLE_MAX_LEN]
-            for r in conn.execute(
-                f"SELECT id, COALESCE(title, decision) AS title FROM decisions WHERE id IN ({placeholders})",
-                tuple(head_ids),
-            ).fetchall()
-        }
+        return get_current_heads(conn, decision_ids)
     finally:
         conn.close()
-    return {origin: {"id": head, "title": titles[head]} for origin, head in heads.items()}
 
 
 # 記録=クエリ添付: セッション内で既に提示済みの (type, id) を追跡し、同一セッション内での
