@@ -78,6 +78,13 @@ _TITLE_MAX_CHARS = 60
 # カタカナの連なり、漢字の連なり、英数字の語。いずれも3字以上（trigramで引ける長さ）。
 _TOKEN = re.compile(r"[\u30a0-\u30ffー]{3,}|[\u4e00-\u9fff々]{3,}|[A-Za-z][A-Za-z0-9_.+-]{2,}")
 
+# ちょうど2字の漢字・カタカナの語（「課金」「上限」「タグ」）。trigramの索引では引けないので、
+# 質問の文に3字以上の珍しい語が無いときだけ、記録の本文を直接なめて引く。
+_SHORT_TOKEN = re.compile(
+    r"(?<![\u4e00-\u9fff々])[\u4e00-\u9fff々]{2}(?![\u4e00-\u9fff々])"
+    r"|(?<![\u30a0-\u30ffー])[\u30a0-\u30ffー]{2}(?![\u30a0-\u30ffー])"
+)
+
 # 同じものを指す言い方。どれか1つが項目にあれば、記録側はどの言い方でも合ったとみなす。
 # 索引がtrigramなので、ここに置くのは3字以上の言い方だけ。誤って広げると無関係な記録が
 # 合うので、実例で言い換えが起きたものから足す。
@@ -93,6 +100,11 @@ _SYNONYM_OF = {form.lower(): group[0] for group in _SYNONYMS for form in group}
 # 待ちがまだ続いていることを表す言い方。項目を言い直した記録でこれを含むものは、解消の
 # 証拠ではなく状況報告とみなす。
 _WAITING = re.compile(r"待ち|未確認|未検証|未実施|未回答|未完|残り|まだ|保留|返答")
+
+NOT_CHECKED_HINT = (
+    "この問いは照合できていない（引ける珍しい語が無い）。recordsが空でも記録が無いとは限らないので、"
+    "searchで言い換えて確かめる"
+)
 
 # 種別 -> (テーブル, 取り消しの列があるか, 本文の式, 新しさの時刻の式)。活動・資材は後から
 # 書き足されるので、新しさは最終更新で見る。
@@ -188,8 +200,27 @@ class _Index:
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
         self._counts: dict[str, int] = {}
 
+    def _scan(self, word: str) -> dict[tuple[str, int], str]:
+        """3字未満の語を含む記録 -> 作成日時。trigramの索引で引けないので本文を直接なめる。"""
+        found: dict[tuple[str, int], str] = {}
+        for type_, (table, has_retracted, body, _time) in _ENTITY_TABLES.items():
+            live = "AND e.retracted_at IS NULL" if has_retracted else ""
+            rows = self.conn.execute(
+                f"""
+                SELECT e.id, e.created_at FROM (
+                    SELECT *, COALESCE(title, '') || char(10) || COALESCE({body}, '') AS words FROM {table}
+                ) e
+                WHERE instr(e.words, ?) > 0 {live}
+                """,
+                (word,),
+            ).fetchall()
+            found.update({(type_, r[0]): r[1] for r in rows})
+        return found
+
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
+        if concept not in self._hits and len(concept) < 3:
+            self._hits[concept] = self._scan(concept)
         if concept not in self._hits:
             found: dict[tuple[str, int], str] = {}
             for form in _forms(concept):
@@ -217,8 +248,8 @@ class _Index:
         FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
         （記録の異なり数）と等しい。
         """
-        if concept in self._hits:
-            return len(self._hits[concept])
+        if concept in self._hits or len(concept) < 3:
+            return len(self.hits(concept))
         if concept not in self._counts:
             forms = _forms(concept)
             union = " UNION ".join(
@@ -334,8 +365,21 @@ class _Plan:
     all_concepts: list[str] = field(default_factory=list)
 
 
-def _plan(index: _Index, item: WaitItem) -> _Plan:
-    own = [c for c in _concepts(item.text) if not index.is_stop(c)]
+def _short_words(text: str) -> list[str]:
+    """文からちょうど2字の漢字・カタカナの語を取り出す。出てきた順で重複なし。"""
+    return list(dict.fromkeys(_SHORT_TOKEN.findall(text)))
+
+
+def _question_plan(index: _Index, question: str) -> _Plan:
+    """自由な質問の文の引き方。3字以上の珍しい語が無いときは、2字の語も足して引く。"""
+    item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
+    plan = _plan(index, item)
+    return plan if plan.rare else _plan(index, item, short_words=True)
+
+
+def _plan(index: _Index, item: WaitItem, *, short_words: bool = False) -> _Plan:
+    found = _concepts(item.text) + (_short_words(item.text) if short_words else [])
+    own = [c for c in found if not index.is_stop(c)]
     context = [c for c in _concepts(item.context) if not index.is_stop(c)]
     rare = {c for c in own + context if not index.is_common(c)}
     # 主題: 文脈にだけある珍しい語（どの機械・どの話か）。項目の文にも出る語は主題に数えない。
@@ -687,18 +731,21 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
     照合の規則は待ち項目と同じ（同義語・捨てる語・ありふれた語・待ちの状況報告の除外）。
     待ち始めもスレッドも無いので、時期と結び付きでは絞らない。質問から使える語が1つしか
-    なければ1語の一致でよい（「GPU」だけの質問もある）。
+    なければ1語の一致でよい（「GPU」だけの質問もある）。3字以上の珍しい語が無い質問は2字の
+    漢字・カタカナの語でも引き、それでも引ける語が無ければ not_checked にそう書く。
 
     Returns:
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
-        excerpt}]}。見つからなければ records は空。
+        excerpt}]}。見つからなければ records は空。照合できなかったときは not_checked が付く。
     """
     index = _index_for(conn)
-    item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
-    plan = _plan(index, item)
+    plan = _question_plan(index, question)
     result: dict = {"concepts": plan.own, "records": []}
     _attach_past_judgments(conn, index, plan, question, result)
-    if index.total == 0 or not plan.own or not plan.rare:
+    if index.total == 0:
+        return result
+    if not plan.rare:
+        result["not_checked"] = NOT_CHECKED_HINT
         return result
     needed = min(_MIN_MATCHED, len(plan.own))
     matched: dict[tuple[str, int], list[str]] = {}
@@ -797,9 +844,8 @@ def past_judgments(conn: sqlite3.Connection, question: str, limit: int = _PAST_J
         合うaskが無ければ空のdict。
     """
     index = _index_for(conn)
-    item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
     result: dict = {}
-    _attach_past_judgments(conn, index, _plan(index, item), question, result, limit)
+    _attach_past_judgments(conn, index, _question_plan(index, question), question, result, limit)
     return result
 
 
@@ -843,7 +889,7 @@ def _attach_past_judgments(
     hits: dict[int, tuple[tuple, str, list[str], bool]] = {}
     for order, row in enumerate(rows):
         line = _strip_work_head(_question_line(row["question"]))
-        words = {c.lower() for c in _concepts(line)}
+        words = {c.lower() for c in _concepts(line) + _short_words(line)}
         matched = [c for w, c in own_lower.items() if w in words]
         same = row["fingerprint"] == fingerprint
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):

@@ -301,3 +301,11 @@ def test_judgment_whose_decision_was_replaced_is_marked_and_listed_last(temp_db)
     assert [e["id_raw"] for e in entries] == [live_id, old["judged_asks"][0]["ask_id"]]
     assert "superseded_by" not in entries[0]
     assert entries[1]["superseded_by"] == {"id": new["decision_id"], "title": "Mac miniで動かす"}
+
+
+def test_question_with_only_two_character_words_finds_the_past_judgment(temp_db):
+    ask_id = _answered("課金の上限は毎月でよいか", "毎月でよい")
+
+    entries = _find("上限と課金の扱いは")["past_judgments"]
+
+    assert [e["id_raw"] for e in entries] == [ask_id]

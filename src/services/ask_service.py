@@ -1123,7 +1123,7 @@ def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: 
     if found["records"]:
         result["answer_candidates"] = found["records"]
         result["answer_candidates_hint"] = wait_evidence_service.ANSWER_HINT
-    for key in ("past_judgments", "past_judgments_summary", "past_judgments_hint"):
+    for key in ("not_checked", "past_judgments", "past_judgments_summary", "past_judgments_hint"):
         if key in found:
             result[key] = found[key]
 
