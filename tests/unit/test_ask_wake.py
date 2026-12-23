@@ -527,6 +527,11 @@ def _post(topic: int, bridge: str | None, title: str, **marks) -> int:
     return result["created"][0]["log_id"]
 
 
+def _read_line(post_id: int, title: str) -> str:
+    """投稿を読んだときに会話の記録に残る1行。"""
+    return json.dumps({"log_id": post_id, "title": title}, ensure_ascii=False) + "\n"
+
+
 def _wait(session: str, *effects, transcript=None) -> tuple[int, str]:
     """待ち始めて、1周ごとにeffectsを起こす。起きなければ新しいStopに置き換わって抜ける。"""
     sleep, now = _clock(*effects, None, None, None, lambda: HookState(session).set_ask_waiter_gen("next"))
@@ -583,8 +588,11 @@ class TestBoardWake:
         for _ in range(escapes):
             written = json.dumps(written, ensure_ascii=ensure_ascii)[1:-1]
         transcript = tmp_path / "t.jsonl"
-        transcript.write_text(written, encoding="utf-8")
-        ask = lambda: _post(topic, other, title, question_to="設定を直す")  # noqa: E731
+
+        def ask():
+            post_id = _post(topic, other, title, question_to="設定を直す")
+            transcript.write_text(f'{{"id_raw": {post_id}, "title": "{written}"}}\n', encoding="utf-8")
+
         assert _wait(A, ask, transcript=str(transcript)) == (0, "")
         # 同じ投稿でも、記録に題が無い（読めない）なら起きる
         assert _wait(A, transcript=str(tmp_path / "missing"))[0] == 2
@@ -715,9 +723,34 @@ class TestBoardWake:
         act, topic = _activity(), _board()
         me = _window(clis, A, act)
         q = _post(topic, me, "[a] 問い", question_to="なし")
-        item = {"title": "[a] 自分で補足", "reply_to": q}
         transcript = tmp_path / "t.jsonl"
-        transcript.write_text(json.dumps({"type": "tool_use", "input": {"items": [item]}}), encoding="utf-8")
-        post = lambda: _post(topic, me, item["title"], reply_to=q)  # noqa: E731
+
+        def post():
+            # add_logsの応答の行
+            r = _post(topic, me, "[a] 自分で補足", reply_to=q)
+            transcript.write_text(_read_line(r, "[a] 自分で補足"), encoding="utf-8")
+
         assert _wait(A, post, transcript=str(transcript)) == (0, "")
         assert _wait(A)[0] == 2
+
+    def test_second_post_with_the_same_title_wakes(self, clis, tmp_path):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        first = _post(topic, None, "[b] 返事", reply_to=q)
+        ask_wake.claim(first, A, "board")
+        transcript = tmp_path / "t.jsonl"
+        made = {}
+
+        def post():
+            made["id"] = _post(topic, None, "[b] 返事", reply_to=q)
+            # 1通目を読んだ行と、2通目の番号だけがある行・番号を含む長い数の行
+            transcript.write_text(
+                _read_line(first, "[b] 返事")
+                + json.dumps({"n": made["id"]}) + "\n"
+                + _read_line(int(f"{made['id']}0"), "[b] 返事"),
+                encoding="utf-8",
+            )
+
+        code, stderr = _wait(A, post, transcript=str(transcript))
+        assert code == 2 and f"log {made['id']}" in stderr

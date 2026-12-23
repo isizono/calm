@@ -20,7 +20,7 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
-ターンを終えた待機が引き取る。会話の記録に題がもう出ている投稿では起きない。
+ターンを終えた待機が引き取る。会話の記録の同じ行に題と番号がもう出ている投稿では起きない。
 
 check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
 積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
@@ -279,19 +279,20 @@ def _board_posts(db_path: str, cli_session_id: str, activity_id: int, pickup_fro
         conn.close()
 
 
-def _in_transcript(path: str | None, title: str) -> bool:
-    """投稿の題が会話にもう出ているか。読めなければFalse（起こす側に倒す）。"""
+def _in_transcript(path: str | None, post_id: int, title: str) -> bool:
+    """投稿を会話でもう見ているか（同じ行に題と番号の両方がある）。読めなければFalse（起こす側に倒す）。"""
     if not path or not title:
         return False
     # 会話の記録はJSONで、道具の結果はその中のJSON文字列なので、2重のエスケープまで見る
     forms = {title}
     for _ in range(2):
         forms |= {json.dumps(f, ensure_ascii=a)[1:-1] for f in forms for a in (True, False)}
+    number = re.compile(rf"(?<!\d){int(post_id)}(?!\d)")
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        with open(path, encoding="utf-8", errors="replace") as lines:
+            return any(any(f in line for f in forms) and number.search(line) for line in lines)
     except OSError:
         return False
-    return any(f in text for f in forms)
 
 
 def _decide_board(
@@ -321,7 +322,7 @@ def _decide_board(
                 live = ask_wake.live_waiters([activity_id], now)
                 if not live or (live[0]["session_id"], live[0]["gen"]) != (session_id, gen):
                     continue
-            if _in_transcript(transcript_path, post["title"]):
+            if _in_transcript(transcript_path, post_id, post["title"]):
                 read.add(post_id)
                 continue
             if post["is_reply"]:
