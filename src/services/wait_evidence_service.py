@@ -49,6 +49,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
 
 MAX_RECORDS = 5
@@ -674,7 +675,8 @@ def later_records_for_activities(conn: sqlite3.Connection, activity_ids: list[in
 
 ANSWER_HINT = (
     "answer_candidatesは、質問と同じ語を含む記録を新しい順に並べたもの。"
-    "読んで答えが分かれば、ユーザーに聞かずに進める"
+    "読んで答えが分かれば、ユーザーに聞かずに進める。"
+    "superseded_byのある決定は置き換え済みなので、置き換えた先を読む"
 )
 _ANSWER_TYPES = ("decision", "material", "log", "activity")
 _EXCERPT_CHARS = 160
@@ -726,10 +728,12 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
 
 def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_decisions: bool = False) -> bool:
-    """決定の行に、人が答えた問いとその答え（human_answer）を足す（in-place）。足した行があればTrue。
+    """決定の行に、置き換えの印と、人が答えた問いとその答えを足す（in-place）。答えを足した行があればTrue。
 
-    決定の行は type が "decision" の行（all_decisions=True なら全部の行）。答えは、その決定に
-    結ばれた誰が選んだかが人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
+    決定の行は type が "decision" の行（all_decisions=True なら全部の行）。置き換え済みの決定には
+    答え（human_answer）を足さず、superseded_by（置き換えを辿った先の現行の決定の id と題。
+    行に superseded_by が既にあればそのまま）を足す。答えは、その決定に結ばれた誰が選んだかが
+    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
     """
     by_id: dict[int, list[dict]] = {}
     for r in rows:
@@ -737,6 +741,11 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
             rid = r.get("id_raw", r.get("id"))
             if isinstance(rid, int):
                 by_id.setdefault(rid, []).append(r)
+    if not by_id:
+        return False
+    for decision_id, head in get_current_heads(conn, list(by_id)).items():
+        for r in by_id.pop(decision_id):
+            r.setdefault("superseded_by", head)
     if not by_id:
         return False
     placeholders = ",".join("?" * len(by_id))
@@ -764,7 +773,8 @@ PAST_JUDGMENTS_HINT = (
     "聞かずにその答えで進める（add_askで積んだ後ならresolve_ask(action=\"withdraw\")で取り下げる）。"
     "Claudeが選んだ（claude）・誰が選んだか分からない（null）判断や、別の問いの判断は、答えとして流用しない。"
     "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
-    "委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない）"
+    "委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない）。"
+    "superseded_byのある判断は後の決定で置き換えられた古い答えなので使わず、置き換えた先の決定を読む"
 )
 _PAST_JUDGMENTS_MAX = 3
 # 突き合わせる答えの出たaskの数の上限（新しい順）
@@ -806,7 +816,8 @@ def _attach_past_judgments(
     問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
     askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
     same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
-    次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。最大limit件を返し、内訳は合った全件で数える。
+    次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。答えの決定が置き換え済みの判断は
+    superseded_by を足して後ろに回す。最大limit件を返し、内訳は合った全件で数える。
     """
     from src.services.ask_service import overrode_recommendation
     from src.services.dedup_helpers import compute_fingerprint16, normalize_text
@@ -852,8 +863,13 @@ def _attach_past_judgments(
             tuple(hits),
         )
     }
+    replaced = get_current_heads(
+        conn, [r["promoted_decision_id"] for r in details.values() if r["promoted_decision_id"] is not None]
+    )
     entries = []
-    for ask_id in sorted(hits, key=lambda i: hits[i][0], reverse=True):
+    for ask_id in sorted(
+        hits, key=lambda i: (details[i]["promoted_decision_id"] not in replaced, hits[i][0]), reverse=True
+    ):
         _, line, matched, same = hits[ask_id]
         row = details[ask_id]
         chosen = row["chosen"]
@@ -871,6 +887,9 @@ def _attach_past_judgments(
             "decision_id_raw": row["promoted_decision_id"],
             "matched": matched,
         })
+        head = replaced.get(row["promoted_decision_id"])
+        if head:
+            entries[-1]["superseded_by"] = head
     by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
     for e in entries:
         by[e["decided_by"] if e["decided_by"] in by else "unknown"] += 1

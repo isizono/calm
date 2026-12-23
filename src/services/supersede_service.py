@@ -7,6 +7,8 @@ decision が「いまも有効か」を決める判定（未決の印・生き�
 """
 import sqlite3
 
+from src import config
+
 # 未決の論点を decision として残していた旧運用の印。新しくは作らせず（add_decisions が拒否）、
 # 既存のものは判例の配信から外す。未決は goal の人の条件に置く。
 OPEN_QUESTION_PREFIX = "[議論中]"
@@ -324,3 +326,40 @@ def get_superseded_by_batch(
             if result[tid] is None:
                 result[tid] = r["source_id"]
     return result
+
+
+def get_current_heads(conn: sqlite3.Connection, decision_ids: list[int]) -> dict[int, dict]:
+    """置き換え済みの decision について、置き換えを辿った先の現行の decision を返す。
+
+    置き換えの判定は get_superseded_by_batch（生きた置き換えのみ）に合わせる。置き換えた側が
+    さらに置き換えられていれば最後まで辿る。置き換えられていない id は返り値に含めない。
+
+    Returns:
+        {decision_id: {"id": 現行のdecisionのid, "title": その題（短く切る）}}
+    """
+    heads: dict[int, int] = {}
+    visited = {did: {did} for did in decision_ids}
+    pending = {did: did for did in decision_ids}
+    while pending:
+        newer = get_superseded_by_batch(conn, list(set(pending.values())))
+        following: dict[int, int] = {}
+        for origin, current in pending.items():
+            next_id = newer[current]
+            if next_id is None or next_id in visited[origin]:
+                continue
+            visited[origin].add(next_id)
+            heads[origin] = following[origin] = next_id
+        pending = following
+    if not heads:
+        return {}
+    head_ids = list(set(heads.values()))
+    titles: dict[int, str] = {}
+    for start in range(0, len(head_ids), _IN_CHUNK):
+        chunk = head_ids[start:start + _IN_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"SELECT id, COALESCE(title, decision) AS title FROM decisions WHERE id IN ({placeholders})",
+            tuple(chunk),
+        ):
+            titles[r["id"]] = (r["title"] or "")[:config.RELATED_RECORDS_TITLE_MAX_LEN]
+    return {origin: {"id": head, "title": titles[head]} for origin, head in heads.items()}

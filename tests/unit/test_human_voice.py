@@ -188,3 +188,36 @@ def test_check_in_decisions_and_find_answers_carry_human_answer(temp_db, session
     assert "human_answer" not in decisions[claude_id]
     answers = [r.get("human_answer") for r in found["records"] if r["type"] == "decision" and r["id_raw"] == human_id]
     assert answers == ["人が答えた: 期限をどこに持つか → due.json に分ける"]
+
+
+def test_replaced_decision_shows_the_current_one_instead_of_the_human_answer(temp_db, session):
+    from src.db import get_connection
+    from src.services.checkin_queries import _get_decisions_from_topics
+    from src.services.wait_evidence_service import find_answers
+
+    topic = _topic()
+    old_id, _ = _human_and_claude_decisions(topic)
+    [new] = add_decisions([{
+        "topic_id": topic, "title": "期限は tasks.json", "decision": "期限は tasks.json に入れる", "reason": "やり直し",
+        "supersedes": [old_id],
+        "ask": {"decided_by": "human", "question": "期限をどこに持つか", "chosen": "tasks.json に入れる"},
+    }])["created"]
+    head = {"id": new["decision_id"], "title": "期限は tasks.json"}
+
+    rows = {r.get("id_raw", r.get("id")): r for r in search("due.json", entity_type="decision")["results"]}
+    assert "human_answer" not in rows[old_id]
+    assert rows[old_id]["superseded_by"] == new["decision_id"]
+
+    conn = get_connection()
+    try:
+        decisions = {d["id_raw"]: d for d in _get_decisions_from_topics(conn, [topic])}
+        found = find_answers(conn, "期限は due.json に分けるのか")
+    finally:
+        conn.close()
+    assert "human_answer" not in decisions[old_id]
+    assert decisions[old_id]["superseded_by"] == head
+    assert decisions[new["decision_id"]]["human_answer"] == "人が答えた: 期限をどこに持つか → tasks.json に入れる"
+    assert "superseded_by" not in decisions[new["decision_id"]]
+    [old_record] = [r for r in found["records"] if r["type"] == "decision" and r["id_raw"] == old_id]
+    assert "human_answer" not in old_record
+    assert old_record["superseded_by"] == head
