@@ -20,7 +20,7 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
-ターンを終えた待機が引き取る。会話の記録の同じ行に題と番号がもう出ている投稿では起きない。
+ターンを終えた待機が引き取る。会話の記録の末尾4MBの同じ行に題と番号がもう出ている投稿では起きない。
 
 check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
 積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
@@ -37,6 +37,8 @@ import sqlite3
 import sys
 import time
 import uuid
+from collections.abc import Callable
+from functools import cached_property
 from pathlib import Path
 
 import filelock
@@ -55,6 +57,7 @@ WAIT_LIMIT_SECONDS = 86400 - 300
 PICKUP_DAYS = 7
 START_GRACE_SECONDS = 3
 START_RETRIES = 5
+TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 
 _TEMPLATE = (
     "CALM: この作業を止めていたask {ids} に回答がありました。"
@@ -189,14 +192,84 @@ def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple
         conn.close()
 
 
-def _board_posts(db_path: str, cli_session_id: str, activity_id: int, pickup_from: float) -> list[dict]:
+class _BoardWindows:
+    """掲示板の問いの宛先を突き止めるための台帳と別名の対応表。要るときだけ読む。
+    別名は途中で変わるので、周回をまたいで持たない。"""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    @cached_property
+    def ledger(self) -> dict[str, tuple]:
+        """bridge id -> (会話id, 最後のcheck_in先)。古い順に並ぶ。"""
+        return {
+            r[0]: (r[1], r[2])
+            for r in self._conn.execute(
+                "SELECT session_id, cli_session_id, last_checkin_activity_id FROM sessions"
+                " ORDER BY last_checkin_at"
+            ).fetchall()
+        }
+
+    @cached_property
+    def live_ids(self) -> set[str]:
+        from src.services import ask_handover_service
+
+        return {r[0] for r in ask_handover_service.live_session_rows(self._conn)}
+
+    @cached_property
+    def live_cli(self) -> set[str]:
+        return {self.ledger[i][0] for i in self.live_ids if i in self.ledger} - {None}
+
+    @cached_property
+    def holders(self) -> dict[str, tuple]:
+        """別名 -> (会話id, 別名を付けた作業)。対応表が読めなければ空。"""
+        from src.services import session_registry_service
+
+        try:
+            registry = json.loads(session_registry_service.registry_path().read_text(encoding="utf-8"))
+            return {
+                e["alias"]: (cli, e.get("alias_activity_id"))
+                for cli, e in registry["sessions"].items()
+                if e.get("alias")
+            }
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            return {}
+
+    def asker_window(self, asker: str | None, asked_from: int | None) -> tuple[bool, int | None]:
+        """問いを出した窓が生きているかと、問いが出た作業。"""
+        alive = asker in self.live_ids or self.ledger.get(asker, (None,))[0] in self.live_cli
+        return alive, asked_from
+
+    def addressee_window(
+        self, asked_to: str, cli_session_id: str, activity_id: int
+    ) -> tuple[bool, bool, int | None]:
+        """宛先の窓が、この窓か、生きているか、最後にcheck_inした作業。"""
+        holder = self.holders.get(asked_to)
+        if holder is None:
+            # 窓が消えた後の別名は対応表から掃除されるので、この作業から作られる別名かで見る
+            from src.services import session_registry_service
+
+            title = self._conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()
+            base = session_registry_service.derive_alias(title[0] if title else "", activity_id)
+            derived = re.fullmatch(re.escape(base) + r"(-\d+)?", asked_to)
+            return False, False, activity_id if derived else None
+        cli, alias_activity_id = holder
+        if cli == cli_session_id:
+            return True, True, None
+        last = [a for c, a in self.ledger.values() if c == cli and a is not None]
+        return False, cli in self.live_cli, last[-1] if last else alias_activity_id
+
+
+def _board_posts(
+    db_path: str, cli_session_id: str, activity_id: int, pickup_from: float,
+    skip: Callable[[int], bool],
+) -> list[dict]:
     """起こす候補の掲示板の投稿。開いた問いへの返事と、開いた問いのうち、この窓か、
-    この作業で引き取るもの（相手の窓がもう生きていない）に当たるもの。"""
+    この作業で引き取るもの（相手の窓がもう生きていない）に当たるもの。skipが真の投稿は見ない。"""
     conn = _connect(db_path)
     if conn is None:
         return []
     try:
-        from src.services import ask_handover_service, session_registry_service
         from src.services.board_service import ASKED_NOBODY, OPEN_QUESTION_SQL
 
         window = (
@@ -220,54 +293,32 @@ def _board_posts(db_path: str, cli_session_id: str, activity_id: int, pickup_fro
             """,
             (int(pickup_from), int(pickup_from)),
         ).fetchall()
+        rows = [r for r in rows if not skip(r[0])]
         if not rows:
             return []
-        # bridge id -> (会話id, 最後のcheck_in先)。古い順に読み、後の行で上書きする
-        ledger = {
-            r[0]: (r[1], r[2])
+        # 問いに残るのはbridge id、hookが受け取るのは会話id。再接続前のbridge idも自分のもの
+        mine = {cli_session_id} | {
+            r[0]
             for r in conn.execute(
-                "SELECT session_id, cli_session_id, last_checkin_activity_id FROM sessions"
-                " ORDER BY last_checkin_at"
+                "SELECT session_id FROM sessions WHERE cli_session_id = ?", (cli_session_id,)
             ).fetchall()
         }
-        live_ids = {r[0] for r in ask_handover_service._live_session_rows(conn)}
-        live_cli = {ledger[i][0] for i in live_ids if i in ledger} - {None}
-        # 問いに残るのはbridge id、hookが受け取るのは会話id。再接続前のbridge idも自分のもの
-        mine = {cli_session_id} | {i for i, (cli, _) in ledger.items() if cli == cli_session_id}
-        try:
-            registry = json.loads(session_registry_service.registry_path().read_text(encoding="utf-8"))
-            holders = {
-                e["alias"]: (cli, e.get("alias_activity_id"))
-                for cli, e in registry["sessions"].items()
-                if e.get("alias")
-            }
-        except (OSError, ValueError, KeyError, AttributeError, TypeError):
-            holders = {}
-        title = conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()
-        derived = re.compile(
-            re.escape(session_registry_service.derive_alias(title[0] if title else "", activity_id))
-            + r"(-\d+)?"
-        )
+        # 返事は自分の問いかこの作業で出た問いへのもの、問いは他の窓が誰かに宛てたもの
+        rows = [
+            r for r in rows
+            if (r[4] in mine or r[5] == activity_id if r[7] else r[4] not in mine and r[6] != ASKED_NOBODY)
+        ]
 
+        windows = _BoardWindows(conn)
         posts = []
         for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply in rows:
             if is_reply:
                 # 返事を誰が書いたかはDBに無いので除かない（自分で書いたものは会話の既読判定で外れる）
                 direct = asker in mine
-                asker_alive = asker in live_ids or ledger.get(asker, (None,))[0] in live_cli
-                takeover = not asker_alive and asked_from == activity_id
+                alive, home = (True, None) if direct else windows.asker_window(asker, asked_from)
             else:
-                if asker in mine or asked_to == ASKED_NOBODY:
-                    continue
-                holder = holders.get(asked_to)
-                direct = holder is not None and holder[0] == cli_session_id
-                if holder is None:
-                    # 窓が消えた後の別名は対応表から掃除されるので、この作業から作られる別名かで見る
-                    takeover = derived.fullmatch(asked_to) is not None
-                else:
-                    last = [a for cli, a in ledger.values() if cli == holder[0] and a is not None]
-                    takeover = holder[0] not in live_cli and (last[-1] if last else holder[1]) == activity_id
-            if direct or takeover:
+                direct, alive, home = windows.addressee_window(asked_to, cli_session_id, activity_id)
+            if direct or (not alive and home == activity_id):
                 posts.append(
                     {"id": post_id, "title": post_title, "question_id": q_id,
                      "question_title": q_title, "is_reply": bool(is_reply), "direct": direct}
@@ -280,7 +331,8 @@ def _board_posts(db_path: str, cli_session_id: str, activity_id: int, pickup_fro
 
 
 def _in_transcript(path: str | None, post_id: int, title: str) -> bool:
-    """投稿を会話でもう見ているか（同じ行に題と番号の両方がある）。読めなければFalse（起こす側に倒す）。"""
+    """投稿を会話でもう見ているか（記録の末尾の、同じ行に題と番号の両方がある）。
+    読めなければFalse（起こす側に倒す）。"""
     if not path or not title:
         return False
     # 会話の記録はJSONで、道具の結果はその中のJSON文字列なので、2重のエスケープまで見る
@@ -289,10 +341,12 @@ def _in_transcript(path: str | None, post_id: int, title: str) -> bool:
         forms |= {json.dumps(f, ensure_ascii=a)[1:-1] for f in forms for a in (True, False)}
     number = re.compile(rf"(?<!\d){int(post_id)}(?!\d)")
     try:
-        with open(path, encoding="utf-8", errors="replace") as lines:
-            return any(any(f in line for f in forms) and number.search(line) for line in lines)
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - TRANSCRIPT_TAIL_BYTES))
+            tail = f.read().decode("utf-8", errors="replace")
     except OSError:
         return False
+    return any(any(f in line for f in forms) and number.search(line) for line in tail.split("\n"))
 
 
 def _decide_board(
@@ -309,10 +363,12 @@ def _decide_board(
 ) -> list[str]:
     """この窓が起きると決まった掲示板の投稿の知らせ（引き取りの印は取り済み）。"""
     woke = []
-    for post in _board_posts(db_path, session_id, activity_id, pickup_from):
+
+    def _done(post_id: int) -> bool:
+        return post_id in read or ask_wake.is_claimed(post_id, "board")
+
+    for post in _board_posts(db_path, session_id, activity_id, pickup_from, _done):
         post_id = post["id"]
-        if post_id in read or ask_wake.is_claimed(post_id, "board"):
-            continue
         # 1周おく。自分の投稿や読んだ投稿が会話の記録に書かれるのを待つ
         if post_id not in seen:
             seen.add(post_id)

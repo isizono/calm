@@ -5,6 +5,7 @@
 """
 import io
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +14,13 @@ from hooks import ask_self_action_hook as self_hook
 from hooks import ask_waiter_hook as waiter
 from hooks import ask_wake
 from hooks.hook_state import HookState
-from src.services import ask_service, session_ledger_service, session_registry_service
+from src.db import get_connection
+from src.services import (
+    ask_handover_service,
+    ask_service,
+    session_ledger_service,
+    session_registry_service,
+)
 from src.services.activity_service import add_activity
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
@@ -543,6 +550,30 @@ def _wait(session: str, *effects, transcript=None) -> tuple[int, str]:
     return code, stderr.getvalue()
 
 
+TAKEOVER_CASES = pytest.mark.parametrize(
+    ("kind", "registry_row"),
+    [("reply", True), ("reply", False), ("question", True), ("question", False)],
+)
+
+
+def _takeover_scene(clis, kind: str, registry_row: bool):
+    """同じ作業の「前の窓」が出した問い（reply）か宛てられた問い（question）を用意する。
+    (作業id, 前の窓のbridge id, 3つ目の窓からの投稿) を返す。"""
+    act, topic = _activity(), _board()
+    gone = _window(clis, "gone", act, title="前の窓")
+    _window(clis, A, act)
+    outsider = _window(clis, B, _activity(), title="別の作業")
+    alias = "前の窓"
+    if not registry_row:
+        # 対応表から消えた後は、作業から作られる別名でしか宛先を辿れない
+        alias = "設定を直す-9"
+        clis.pop(gone)
+    if kind == "reply":
+        q = _post(topic, gone, "[x] 問い", question_to="なし")
+        return act, gone, lambda: _post(topic, outsider, "[b] 返事", reply_to=q)
+    return act, gone, lambda: _post(topic, outsider, "[b] 宛てた問い", question_to=alias)
+
+
 class TestBoardWake:
     def test_reply_to_my_question_wakes_once(self, clis):
         act, topic = _activity(), _board()
@@ -619,16 +650,16 @@ class TestBoardWake:
         act, topic = _activity(), _board()
         me = _window(clis, A, act)
         q = _post(topic, me, "[a] 問い", question_to="なし")
-        _post(topic, None, "[b] 昔の返事", reply_to=q)
-        marker = ask_wake._dir("ask_claims").parent / f"since_board_{ask_wake._db_key()}"
-        marker.touch()
-        import os
-        import time
-
-        os.utime(marker, (time.time() + 60, time.time() + 60))
+        old = _post(topic, None, "[b] 昔の返事", reply_to=q)
+        conn = get_connection()
+        conn.execute("UPDATE discussion_logs SET created_at = datetime('now', '-1 hour') WHERE id = ?", (old,))
+        conn.commit()
+        conn.close()
+        ask_wake.pickup_since(time.time(), kind="board")
         assert _wait(A) == (0, "")
-        os.utime(marker, (0, 0))
-        assert _wait(A)[0] == 2
+        new = _post(topic, None, "[b] 今の返事", reply_to=q)
+        code, stderr = _wait(A)
+        assert code == 2 and f"log {new}" in stderr and f"log {old}" not in stderr
 
     def test_reply_after_reconnect_still_wakes_the_asker(self, clis):
         act, topic = _activity(), _board()
@@ -638,36 +669,71 @@ class TestBoardWake:
         code, _ = _wait(A, lambda: _post(topic, None, "[b] 返事", reply_to=q))
         assert code == 2
 
-    @pytest.mark.parametrize("registry_row", [True, False])
-    @pytest.mark.parametrize("kind", ["reply", "question"])
-    def test_one_waiter_in_the_same_activity_takes_over(self, clis, kind, registry_row):
-        act, topic = _activity(), _board()
-        gone = _window(clis, "gone", act, title="前の窓")
-        _window(clis, A, act)
-        outsider = _window(clis, B, _activity(), title="別の作業")
-        alias = "前の窓"
-        if not registry_row:
-            # 対応表から消えた後は、作業から作られる別名でしか宛先を辿れない
-            alias = "設定を直す-9"
-            clis.pop(gone)
-        if kind == "reply":
-            q = _post(topic, gone, "[x] 問い", question_to="なし")
-            post = lambda: _post(topic, outsider, "[b] 返事", reply_to=q)  # noqa: E731
-        else:
-            post = lambda: _post(topic, outsider, "[b] 宛てた問い", question_to=alias)  # noqa: E731
-        # 相手が生きている間は引き取らない
-        if registry_row or kind == "reply":
-            assert _wait(A, post) == (0, "")
-            post = None
+    @pytest.mark.parametrize(("kind", "registry_row"), [("reply", True), ("reply", False), ("question", True)])
+    def test_post_is_not_taken_over_while_the_other_window_is_alive(self, clis, kind, registry_row):
+        _, _, post = _takeover_scene(clis, kind, registry_row)
+        assert _wait(A, post) == (0, "")
+
+    @TAKEOVER_CASES
+    def test_takeover_yields_to_the_later_waiter(self, clis, kind, registry_row):
+        act, gone, post = _takeover_scene(clis, kind, registry_row)
         session_ledger_service.mark_ended(gone, "unregister")
         ask_wake.register_waiter(act, "newer", "g", 10**6)
-        # 後からターンを終えた待機がいれば、そちらに譲る
         assert _wait(A, post) == (0, "")
-        ask_wake.unregister_waiter(act, "newer", "g")
-        # 別の作業の窓は引き取らない
-        assert _wait(B) == (0, "")
-        code, stderr = _wait(A)
+
+    @TAKEOVER_CASES
+    def test_window_of_another_activity_does_not_take_over(self, clis, kind, registry_row):
+        _, gone, post = _takeover_scene(clis, kind, registry_row)
+        third = add_activity(title="第三の作業", description="d", tags=["domain:test"], check_in=False)
+        _window(clis, "third", third["activity_id"], title="第三の作業")
+        session_ledger_service.mark_ended(gone, "unregister")
+        assert _wait("third", post) == (0, "")
+
+    @TAKEOVER_CASES
+    def test_waiter_in_the_same_activity_takes_over(self, clis, kind, registry_row):
+        _, gone, post = _takeover_scene(clis, kind, registry_row)
+        session_ledger_service.mark_ended(gone, "unregister")
+        code, stderr = _wait(A, post)
         assert code == 2 and "引き取る" in stderr
+
+    @pytest.mark.parametrize("content", [None, "{broken", "[]"])
+    def test_unreadable_registry_still_takes_over_derived_alias(self, clis, tmp_path, content):
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        registry = tmp_path / "aliases.json"
+
+        def post():
+            _post(topic, other, "[b] 宛てた問い", question_to="設定を直す-9")
+            if content is None:
+                registry.unlink()
+            else:
+                registry.write_text(content, encoding="utf-8")
+
+        code, stderr = _wait(A, post)
+        assert code == 2 and "引き取る" in stderr
+
+    def test_ledger_and_registry_are_not_read_for_unrelated_posts(self, clis, monkeypatch):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        calls = []
+
+        def _spy(module, name):
+            real = getattr(module, name)
+            monkeypatch.setattr(module, name, lambda *a: calls.append(name) or real(*a))
+
+        def _posts():
+            _post(topic, me, "[a] 自分の問い", question_to="別の作業")
+            q = _post(topic, other, "[b] 他人の問い", question_to="なし")
+            _post(topic, None, "[c] 他人の問いへの返事", reply_to=q)
+            claimed = _post(topic, other, "[b] 引き取り済み", question_to="設定を直す")
+            ask_wake.claim(claimed, B, "board")
+            _spy(session_registry_service, "registry_path")
+            _spy(ask_handover_service, "live_session_rows")
+
+        assert _wait(A, _posts) == (0, "")
+        assert calls == []
 
     def test_claimed_post_does_not_wake_another_window(self, clis):
         act, topic = _activity(), _board()
@@ -688,8 +754,8 @@ class TestBoardWake:
             made["r"] = _post(topic, None, "[b] 返事", reply_to=q)
             ask_wake.claim(made["r"], B)
 
-        assert _wait(A, _reply)[0] == 2
-        assert made["r"] not in HookState(A).get_delivered_ask_ids()
+        code, stderr = _wait(A, _reply)
+        assert code == 2 and f"log {made['r']}" in stderr
 
     def test_board_failure_does_not_stop_ask_waiting(self, clis, monkeypatch):
         act = _activity()
@@ -754,3 +820,20 @@ class TestBoardWake:
 
         code, stderr = _wait(A, post, transcript=str(transcript))
         assert code == 2 and f"log {made['id']}" in stderr
+
+    @pytest.mark.parametrize(("padding_before", "code"), [(True, 0), (False, 2)])
+    def test_only_the_tail_of_the_transcript_counts_as_read(
+        self, clis, tmp_path, monkeypatch, padding_before, code
+    ):
+        monkeypatch.setattr(waiter, "TRANSCRIPT_TAIL_BYTES", 1000)
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        transcript = tmp_path / "t.jsonl"
+
+        def post():
+            line = _read_line(_post(topic, other, "[b] 問い", question_to="設定を直す"), "[b] 問い")
+            padding = "x" * 2000 + "\n"
+            transcript.write_text(padding + line if padding_before else line + padding, encoding="utf-8")
+
+        assert _wait(A, post, transcript=str(transcript))[0] == code
