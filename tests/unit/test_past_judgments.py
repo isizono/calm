@@ -309,4 +309,3 @@ def test_question_with_only_two_character_words_finds_the_past_judgment(temp_db)
     entries = _find("上限と課金の扱いは")["past_judgments"]
 
     assert [e["id_raw"] for e in entries] == [ask_id]
-
