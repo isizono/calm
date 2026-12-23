@@ -22,7 +22,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from src import config_registry
+from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
@@ -3799,6 +3799,8 @@ if __name__ == "__main__":
 
     for _name, _note in removed_settings_in_use():
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
+    if _notice := beta.unknown_feature_notice():
+        logger.warning(_notice)
 
     run_startup_tasks(heal_habit_projection=True)
 

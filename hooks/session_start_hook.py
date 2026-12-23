@@ -18,6 +18,7 @@ if str(_project_root) not in sys.path:
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
+from src.beta import unknown_feature_notice
 from src.harness import CodexHarness, select_harness
 
 
@@ -85,6 +86,9 @@ def build_context(
     session_id: str | None, source: str | None, transcript_path: str | None, *, codex: bool = False
 ) -> str:
     lines = _habit_lines() if codex else []
+    notice = unknown_feature_notice()
+    if notice:
+        lines.append(notice)
     if source != "compact":
         return "\n".join(lines)
     if session_id:
