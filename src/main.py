@@ -98,6 +98,7 @@ logger = logging.getLogger(__name__)
 
 # Instructions injected into the MCP server。リモート向けの版は頼み方の節の後ろに注記を挟むので、
 # その位置で前後に分けて持つ（RULESは前後をつないだもの）
+# Codexには短い版（src.launcher の CODEX_INSTRUCTIONS）が届く。決まりを変えるときは両方直す
 _RULES_HEAD = """# CALM 利用ガイド
 
 CALMは、会話が終わると消えてしまう「何をしたか」「なぜそう決めたか」を残し、次のセッションへ渡す記録です。「記録して」と言われなくても使います。残さなければ、次のセッションは経緯を聞かれても答えられません。

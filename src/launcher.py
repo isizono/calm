@@ -453,6 +453,19 @@ def _ensure_server_running(root: tuple[Path, str] | None = None) -> bool:
 # =============================================
 
 
+# Codexは利用ガイドの全文を道具の説明文すべてに付けるため、短い版を届ける。
+# 開始時にCodexに見えるのは1行目だけなので、1行目で要点が伝わる形にする。
+# 道具名を書くと説明文の検索で全部の道具に当たるので書かない。
+# 決まりを変えるときは src.main の RULES と両方直す。
+CODEX_INSTRUCTIONS = """CALMは、人と決めたこと・その理由・作業の経緯を残し、次のセッションへ渡す記録です。変更・調査・方針決めを頼まれたら、小さな頼みでも、最初に関連する記録を引き、ファイルを書き換える前に作業を登録し（続きなら既存の作業に入り直す）、方針が決まったら返事の前に決めたことと理由を残します。一言で終わる質問では何も作りません。
+
+- 人が決めた・教えたことには、誰が決めたかの印を付けます。人に質問する前に、記録で答えが分からないか確かめます
+- 人への頼みは応答の最後の`## 依頼`欄に、何の作業か・決めてほしいこと・選択肢・おすすめを普通の言葉で書きます。頼みが無ければ欄は書きません
+- CALMが振る番号は、発話・コミット・PR・コードのコメントに書かず、題や要約で言及します
+- 人の発言は提案であり決定ではありません。懸念や代替案を示し、双方が合意してから残します
+- 詳しい使い方は calm:man skill にあります"""
+
+
 # _current_harness_name() の判定結果。祖先 pid の探索は `ps` を複数回呼ぶため、
 # heartbeat ごとの再登録で繰り返さないよう初回の結果を保持する（launcher の
 # 生存中に起動元 CLI が変わることは無い）。
@@ -956,6 +969,12 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             and message.id == state.initialize_id
                         ):
                             state.protocol_version = message.result.get("protocolVersion")
+                            if (
+                                _IS_LOCAL
+                                and message.result.get("instructions")
+                                and _current_harness_name() == HARNESS_CODEX
+                            ):
+                                message.result["instructions"] = CODEX_INSTRUCTIONS
                         _write_message_to_stdout(message)
                         state.delivered_count += 1
                 except anyio.ClosedResourceError:

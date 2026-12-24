@@ -16,7 +16,7 @@
 
 `source == "compact"` のときだけ、check-in中のアクティビティの題名・状態・goalのlabelと次の一手、transcript pathを出す（check-inが無ければtranscript pathだけ）。Claude Codeでは、それ以外のsourceは何も出さない。
 
-Codexは`~/.claude/rules`を読まないため、どのsourceでも常時の振る舞いの全文（予算による打ち切りなし）と、それ以外の振る舞いの件数を出す。compactではこの後ろに上の立ち位置の表示が続く。一覧・askなどcheck_inの応答に添えるものは出さない。リモート接続（`CALM_URL`）では手元のDBを開かず、振る舞いはinstructionsに入る分だけが届く。
+Codexは`~/.claude/rules`を読まないため、どのsourceでも常時の振る舞いの全文（予算による打ち切りなし）を出し、それ以外の振る舞いは題の一覧を出す（9,000バイトを超えるときは件数だけ）。compactではこの後ろに上の立ち位置の表示が続く。一覧・askなどcheck_inの応答に添えるものは出さない。リモート接続（`CALM_URL`）では手元のDBを開かず、振る舞いはinstructionsに入る分だけが届く。
 
 ### check_in応答に添える一覧と通知
 
@@ -73,6 +73,8 @@ check_inを呼ばないセッションには、一覧とDB異常の警告は届�
 |---|---:|---|---|
 | MCP指示文の全文（RULES＋足した節） | ≤2,048（安全マージン1,900） | complete | MCPクライアント側で2,048字を超えると切り詰められる実態があるため、クライアントに届く指示文の全体（`build_instructions()` の戻り値。RULESの後ろに節を足す場合はその節も含み、リモートサーバー向けに頼み方の注記を足した版も含む）がこのハードリミット以内に収まることを回帰テストで保証する。RULESだけでも安全マージン1,900字以内を保つ。RULESの後ろに常時の振る舞いを並べる節を足すなら、使えるのは2,048字からRULESを引いた残りだけで、常時の振る舞いのうち上位だけに絞る。先頭に記録の目的、頼まれたときの順番（検索・アクティビティ・decision・log/material）、記録の決まり（トピック・タグ・find_answers・フィードバック）を置き、末尾に `calm:man` skillへの導線1行を置く |
 | always層のhabit | 利用ガイドと合わせて≤2,048（`main.INSTRUCTIONS_MAX_CHARS`） | truncated+count | サーバー起動時とhabitの更新時に、1件1行で利用ガイドの後ろへ足す。入らない分は「他N件 → get_habits」 |
+
+Codexのローカル接続には、上の指示文の代わりに短い利用ガイド（`src/launcher.py` の `CODEX_INSTRUCTIONS`）が届き、always層のhabitは指示文に含まれずSessionStart hookで届く。
 
 ## 4. UserPromptSubmit hook
 

@@ -30,6 +30,40 @@ def test_codex_gets_full_always_layer(temp_db, source):
     assert "- 常時の振る舞いA" in context.splitlines()
 
 
+def _add_on_demand(title: str) -> int:
+    return add_habit(title)["habit_id"]
+
+
+def test_codex_lists_other_habit_titles_after_always_layer(temp_db):
+    _add_always("常時の振る舞いA")
+    habit_id = _add_on_demand("必要なときの振る舞いB")
+
+    context = session_start_hook.build_context(None, "startup", None, codex=True)
+
+    listed = f"- 必要なときの振る舞いB (habit_id={habit_id})"
+    assert context.index("- 常時の振る舞いA") < context.index(listed)
+
+
+def test_codex_omits_the_section_without_other_habits(temp_db):
+    _add_always("常時の振る舞いA")
+
+    context = session_start_hook.build_context(None, "startup", None, codex=True)
+
+    assert "他の振る舞い" not in context
+
+
+def test_codex_falls_back_to_count_when_output_is_too_large(temp_db):
+    _add_always("あ" * 900)
+    for i in range(30):
+        _add_on_demand(f"必要なときの振る舞いB{i:02}" + "い" * 40)
+
+    context = session_start_hook.build_context(None, "startup", None, codex=True)
+
+    assert len(context.encode("utf-8")) <= session_start_hook._HABIT_OUTPUT_MAX_BYTES
+    assert context.splitlines()[-1] == "他の振る舞い: 30件 → get_habits で確認"
+    assert "必要なときの振る舞いB" not in context
+
+
 def test_claude_code_keeps_startup_empty(temp_db):
     _add_always("常時の振る舞いA")
 

@@ -19,6 +19,7 @@ import pytest
 
 from src import launcher
 from src.infra import git_repo, session_identity
+from tests.helpers import all_tool_descriptions
 
 
 class _HealthOkHandler(BaseHTTPRequestHandler):
@@ -951,6 +952,80 @@ class TestBridgeProtocolVersionHeader:
 
         assert sent[0].metadata is None
         assert sent[1].metadata.headers == {"mcp-protocol-version": "2025-11-25"}
+
+
+class TestBridgeCodexInstructions:
+    """_bridge: Codexから起動したローカル接続だけ、利用ガイドを短い版にして返す。"""
+
+    RESULT = {"protocolVersion": "2025-11-25", "capabilities": {}, "instructions": "全文"}
+
+    def _initialize(self, monkeypatch, *, result, harness="codex", local=True) -> dict:
+        import types as std_types
+        from contextlib import asynccontextmanager
+
+        import anyio
+        import mcp.client.streamable_http as streamable_http_module
+        from mcp import types
+        from mcp.shared.message import SessionMessage
+
+        state = launcher._StdinBridgeState()
+        stdout = io.BytesIO()
+
+        @asynccontextmanager
+        async def fake_client(**kwargs):
+            read_send, read_recv = anyio.create_memory_object_stream(10)
+            write_send, write_recv = anyio.create_memory_object_stream(10)
+
+            async def serve() -> None:
+                async for session_msg in write_recv:
+                    await read_send.send(
+                        SessionMessage(
+                            types.JSONRPCResponse(
+                                jsonrpc="2.0", id=session_msg.message.id, result=dict(result)
+                            )
+                        )
+                    )
+                    state.outbound.put_nowait(None)
+                await read_send.aclose()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(serve)
+                yield (read_recv, write_send)
+
+        monkeypatch.setattr(streamable_http_module, "streamable_http_client", fake_client)
+        monkeypatch.setattr(launcher.sys, "stdout", std_types.SimpleNamespace(buffer=stdout))
+        monkeypatch.setattr(launcher, "_harness_name_cache", harness)
+        monkeypatch.setattr(launcher, "_IS_LOCAL", local)
+        state.outbound.put_nowait(
+            SessionMessage(types.JSONRPCRequest(jsonrpc="2.0", id=1, method="initialize"))
+        )
+
+        asyncio.run(asyncio.wait_for(launcher._bridge(state), timeout=5.0))
+
+        return json.loads(stdout.getvalue())["result"]
+
+    def test_codex_local_gets_short_instructions_only(self, monkeypatch):
+        received = self._initialize(monkeypatch, result=self.RESULT)
+
+        assert received == {**self.RESULT, "instructions": launcher.CODEX_INSTRUCTIONS}
+
+    @pytest.mark.parametrize(
+        "harness,local", [("claude_code", True), ("codex", False)], ids=["claude_code", "remote"]
+    )
+    def test_others_are_passed_through(self, monkeypatch, harness, local):
+        received = self._initialize(monkeypatch, result=self.RESULT, harness=harness, local=local)
+
+        assert received == self.RESULT
+
+    def test_response_without_instructions_is_passed_through(self, monkeypatch):
+        result = {"protocolVersion": "2025-11-25", "capabilities": {}}
+
+        assert self._initialize(monkeypatch, result=result) == result
+
+    def test_short_instructions_name_no_tool(self):
+        text = launcher.CODEX_INSTRUCTIONS
+
+        assert [name for name in all_tool_descriptions() if name in text] == []
 
 
 class TestBridgeLargeSseEvent:
