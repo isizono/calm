@@ -1324,11 +1324,8 @@ def update_activity(
         （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
-    others = dict(
-        status=status, title=title, tags=tags, closed_by=closed_by, closed_reason=closed_reason,
-        move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
-        stop_reason=stop_reason, stop_holder=stop_holder,
-    )
+    # 引数を足しても記録だけの呼び出しに開かないよう、並べて書かずにここで全部拾う
+    others = {k: v for k, v in locals().items() if k not in ("activity_id", "description")}
     if refused := record_only.check_update_activity(others):
         return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
@@ -3819,7 +3816,11 @@ if __name__ == "__main__":
     run_startup_tasks(heal_habit_projection=True)
 
     if args.transport == "http":
-        from src.infra.session_manager import SessionManager, read_liveness_timeout_sec
+        from src.infra.session_manager import (
+            RemovalReason,
+            SessionManager,
+            read_liveness_timeout_sec,
+        )
 
         # 前のサーバープロセスの時代からended_atが空のまま残っているsessions行を
         # 閉じる（session_ledger_service.close_stale_sessions参照）。ベストエフォート:
@@ -3836,7 +3837,7 @@ if __name__ == "__main__":
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
-        def _on_session_removed(sid: str, reason: str) -> None:
+        def _on_session_removed(sid: str, reason: RemovalReason) -> None:
             session_ledger_service.mark_ended(sid, reason)
             # 閉じた窓が片づけるはずだった回答を数え直す
             unattended_pickup.notify()

@@ -8,13 +8,9 @@ import pytest
 
 from hooks import ask_wake
 from hooks.hook_state import HookState
+from src import launcher, main
 from src.db import get_connection
-from src.services import (
-    ask_service,
-    discussion_log_service,
-    record_only,
-    unattended_pickup,
-)
+from src.services import ask_service, discussion_log_service, unattended_pickup
 from src.services.activity_service import add_activity
 from src.services.topic_service import add_topic
 
@@ -248,8 +244,8 @@ def test_launch_passes_only_record_tools(monkeypatch):
     assert "7" in kwargs["input"] and "9" in kwargs["input"]
 
 
-def _stream(is_error):
-    use = {"type": "tool_use", "id": "t1", "name": "mcp__calm__get_by_ids"}
+def _stream(is_error, tool="get_by_ids"):
+    use = {"type": "tool_use", "id": "t1", "name": f"mcp__calm__{tool}"}
     result = {"type": "tool_result", "tool_use_id": "t1", "is_error": is_error}
     return "\n".join(json.dumps(e) for e in [
         {"type": "system", "subtype": "init"},
@@ -259,7 +255,9 @@ def _stream(is_error):
     ])
 
 
-@pytest.mark.parametrize("stdout", ["", "ok", _stream(is_error=True)])
+@pytest.mark.parametrize(
+    "stdout", ["", "ok", _stream(is_error=True), _stream(is_error=False, tool="search")]
+)
 def test_run_that_never_reached_calm_is_a_failure(stdout, monkeypatch):
     monkeypatch.setattr(
         unattended_pickup.subprocess, "run",
@@ -269,24 +267,55 @@ def test_run_that_never_reached_calm_is_a_failure(stdout, monkeypatch):
     assert not unattended_pickup._launch([("ask", 7)])
 
 
+def _call_as_recorder(monkeypatch):
+    """記録役のlauncherが送るヘッダを付けたHTTPリクエストの状態にする。"""
+    monkeypatch.setenv("CALM_RECORD_ONLY", "1")
+    headers = launcher._bridge_headers()
+    monkeypatch.setattr(
+        "fastmcp.server.dependencies.get_http_headers", lambda **_kwargs: headers
+    )
+
+
 def test_record_only_caller_cannot_answer_or_close(monkeypatch):
     activity = add_activity(title="作業", description="d", tags=["domain:test"], check_in=False)
-    ask_id = ask_service.add_ask("どちら？", [activity["activity_id"]], ["domain:test"])["id"]
-    items = [{"answers_asks": [ask_id]}]
-    assert record_only.check_resolve_ask("answer") is None
-    assert record_only.check_add_decisions(items) is None
+    activity_id = activity["activity_id"]
+    ask_id = ask_service.add_ask("どちら？", [activity_id], ["domain:test"])["id"]
+    topic = add_topic(title="話題", description="d", tags=["domain:test"])["topic_id"]
+    decision = {"topic_id": topic, "decision": "Aにする", "reason": "回答のとおり"}
+    _call_as_recorder(monkeypatch)
 
-    monkeypatch.setattr(record_only, "is_record_only_caller", lambda: True)
+    assert "triageだけ" in main.resolve_ask(ask_id, "answer", answer_body="Aで")["error"]["message"]
+    for extra in ({"answers_asks": [ask_id]}, {"resolves": [1]}):
+        result = main.add_decisions([decision | extra], ctx=None)
+        assert "記録だけの呼び出し" in result["error"]["message"]
+    # idを文字列で渡しても、決定の側の型検査で閉じられない
+    result = main.add_decisions([decision | {"answers_asks": [str(ask_id)]}], ctx=None)
+    assert result["created"] == []
+    for name, value in (("status", "completed"), ("title", "別の題"), ("stop_reason", "x")):
+        result = main.update_activity(activity_id, **{name: value})
+        assert "descriptionだけ" in result["error"]["message"]
+    assert "error" not in main.update_activity(activity_id, description="d\n次: 進める")
 
-    assert record_only.check_resolve_ask("answer")["error"]
-    assert record_only.check_resolve_ask("triage") is None
-    assert record_only.check_add_decisions(items)["error"]
-    assert record_only.check_add_decisions([{"resolves": [1]}])["error"]
-    assert record_only.check_update_activity({"status": "completed"})["error"]
-    assert record_only.check_update_activity({"status": None}) is None
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT status FROM asks WHERE id = ?", (ask_id,)).fetchone()[0] == "open"
+    finally:
+        conn.close()
 
-    assert "error" not in ask_service.answer_ask(ask_id, "Aで")
-    assert record_only.check_add_decisions(items) is None
+
+def test_other_callers_are_not_limited():
+    activity = add_activity(title="作業", description="d", tags=["domain:test"], check_in=False)
+    assert "error" not in main.update_activity(activity["activity_id"], title="別の題")
+
+
+def test_saving_an_answer_or_a_reply_recounts(monkeypatch):
+    calls = []
+    monkeypatch.setattr(unattended_pickup, "notify", lambda: calls.append(1))
+
+    _answered_ask()
+    assert len(calls) == 1
+    _board_reply()
+    assert len(calls) == 2
 
 
 def test_notify_does_nothing_until_a_server_enables_it():

@@ -269,7 +269,7 @@ def decide_for_idle_waiter(ask_id: int, session_id: str, gen: str, now: float) -
     live = [
         e for e in all_live_waiters(now)
         if e.get("session_id") != returned_by
-        and ask_id not in HookState(e.get("session_id")).get_delivered_ask_ids()
+        and ask_id not in HookState(e.get("session_id") or "").get_delivered_ask_ids()
     ]
     if not live or not _is_me(live[0], session_id, gen):
         return False

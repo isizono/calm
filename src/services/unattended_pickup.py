@@ -59,6 +59,8 @@ ALLOWED_TOOLS = (
     "get_decisions", "get_logs", "add_decisions", "resolve_ask", "update_activity",
 )
 # 呼び出し元の会話の中にいると誤解させる変数は、起動するClaudeに引き継がない
+# 渡した件を読むか書くかした道具。searchだけで終わった実行は、件を見ていないので成功にしない
+_HANDLING_TOOLS = ("get_by_ids", "get_asks", "get_logs", "add_decisions", "resolve_ask")
 _STRIPPED_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID",
                  "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR")
 
@@ -319,14 +321,18 @@ def build_command(claude: str, run_dir: Path, calm_root: Path) -> list[str]:
 
 
 def _calm_answered(stdout: str) -> bool:
-    """CALMの道具が1回でもエラーでない結果を返したか。CALMに繋がらなくてもclaudeは正常に終わる。"""
+    """渡した件を扱うCALMの道具が、1回でもエラーでない結果を返したか。
+
+    CALMに繋がらなくてもclaudeは正常に終わるので、終了コードだけでは分からない。
+    """
+    handling = {recorder_launcher_service.MCP_TOOL_PREFIX + name for name in _HANDLING_TOOLS}
     called: set[str] = set()
     for line in stdout.splitlines():
         try:
             content = json.loads(line)["message"]["content"]
             for block in content:
                 if block.get("type") == "tool_use":
-                    if block["name"].startswith(recorder_launcher_service.MCP_TOOL_PREFIX):
+                    if block["name"] in handling:
                         called.add(block["id"])
                 elif block.get("type") == "tool_result":
                     if block.get("tool_use_id") in called and not block.get("is_error"):

@@ -838,6 +838,13 @@ async def _stdin_reader_task(state: "_StdinBridgeState") -> None:
         state.stdin_eof.set()
 
 
+def _bridge_headers() -> dict[str, str]:
+    headers = {BRIDGE_SESSION_HEADER: _session_id}
+    if os.environ.get(RECORD_ONLY_ENV) == "1":
+        headers[RECORD_ONLY_HEADER] = "1"
+    return headers
+
+
 async def _bridge(state: "_StdinBridgeState") -> None:
     """共有state経由でJSON-RPCメッセージをHTTP POST /mcpに転送し、レスポンスを
     stdoutに書く。
@@ -877,11 +884,8 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 接続が、手動プロキシ設定はあるが環境変数が無い環境で社内プロキシへ
     # 誤って送られるのを防ぐため（リモートモードはプロキシ経由が必要な
     # 場合があるため既定どおりtrust_env=Trueのままにする）。
-    headers = {BRIDGE_SESSION_HEADER: _session_id}
-    if os.environ.get(RECORD_ONLY_ENV) == "1":
-        headers[RECORD_ONLY_HEADER] = "1"
     http_client = httpx2.AsyncClient(
-        headers=headers,
+        headers=_bridge_headers(),
         timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
         trust_env=not _IS_LOCAL,
     )
