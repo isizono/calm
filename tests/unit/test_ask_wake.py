@@ -846,3 +846,84 @@ class TestBoardWake:
             transcript.write_text(padding + line if padding_before else line + padding, encoding="utf-8")
 
         assert _wait(A, post, transcript=str(transcript))[0] == code
+
+
+def _answered_unclaimed(minutes_ago: int) -> int:
+    """よその作業を止めていた、回答からminutes_ago分たったask。拾い方は前から入っている。"""
+    import os
+
+    old = time.time() - 86400
+    ask_wake.pickup_since(0.0, kind="idle")
+    os.utime(ask_wake._dir("ask_claims").parent / f"since_idle_{ask_wake._db_key()}", (old, old))
+    ask_id = _ask(_activity())
+    ask_service.answer_ask(ask_id, "それで")
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE asks SET answered_at = datetime('now', ?) WHERE id = ?",
+            (f"-{minutes_ago} minutes", ask_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return ask_id
+
+
+def _idle_window(session: str) -> int:
+    act = _activity()
+    HookState(session).set_checked_in_activity(act)
+    return act
+
+
+def _stop_after(session: str, loops: int, *, start: float = 1000.0) -> tuple[int, str]:
+    """loops周まで待って、起きなければ次のStopに置き換わって抜ける。"""
+    effects = [None] * loops + [lambda: HookState(session).set_ask_waiter_gen("newer")]
+    sleep, now = _clock(*effects, start=start)
+    return _run_waiter(session, sleep=sleep, now=now)
+
+
+class TestIdlePickup:
+    def test_unrelated_window_takes_answer_left_for_five_minutes(self):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        code, stderr = _stop_after(A, 3)
+        assert code == 2 and f"#{ask_id}" in stderr and "どの窓も引き取っていない" in stderr
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_fresh_answer_is_left_to_its_own_windows(self):
+        ask_id = _answered_unclaimed(4)
+        _idle_window(A)
+        assert _stop_after(A, 3) == (0, "")
+        assert not ask_wake.is_claimed(ask_id)
+
+    def test_only_the_window_that_stopped_last_takes_it(self):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        # 別の作業で、この窓より後にターンを終えた待機がいる
+        ask_wake.register_waiter(_activity(), B, "gb", 5000.0)
+        assert _stop_after(A, 3) == (0, "")
+        assert not ask_wake.is_claimed(ask_id)
+
+    def test_claim_goes_back_once_when_the_window_does_not_triage(self):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        assert _stop_after(A, 3)[0] == 2
+        # 10分たたないうちの次のStopでは戻さない
+        assert _stop_after(A, 2, start=1100.0) == (0, "")
+        assert ask_wake.is_claimed(ask_id)
+        # 10分後も振り分けていなければ戻し、同じ窓はもう起きない
+        assert _stop_after(A, 2, start=2000.0) == (0, "")
+        assert not ask_wake.is_claimed(ask_id)
+        _idle_window(B)
+        assert _stop_after(B, 3, start=2100.0)[0] == 2
+        # 戻すのは1回だけ
+        assert _stop_after(B, 2, start=5000.0) == (0, "")
+        assert ask_wake.is_claimed(ask_id)
+
+    def test_triaged_answer_keeps_its_claim(self):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        assert _stop_after(A, 3)[0] == 2
+        ask_service.triage_ask(ask_id, "dismiss", dismiss_reason="対応済み")
+        assert _stop_after(A, 2, start=2000.0) == (0, "")
+        assert ask_wake.is_claimed(ask_id)
