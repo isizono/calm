@@ -21,7 +21,7 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 check_in中の作業にもその下の作業にも関係ないaskは、回答からask_wake.IDLE_GRACE_SECONDS
 （質問した窓か作業の線の窓が生きていればLINE_STUCK_SECONDS）たっても引き取りが無ければ、
 最後にターンを終えた窓が引き取る（直近7日・仕組みを入れた後の回答）。引き取った窓が振り分けない
-ままIDLE_RETURN_SECONDSたち、また待っていれば、印を一度だけ戻して別の窓に回す。
+ままIDLE_RETURN_SECONDSたち、また待っているか閉じていれば、印を一度だけ戻して別の窓に回す。
 
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
@@ -263,25 +263,40 @@ def _decide_idle(
 
 
 def _return_unhandled(db_path: str, session_id: str, now: float) -> None:
-    """引き取ったのに振り分けないままのaskの印を戻す。"""
-    due = ask_wake.idle_claims_due(session_id, now)
+    """作業に関係なく引き取られて、振り分けられないままのaskの印を戻す。戻すのは、
+    引き取った窓がまた待っているとき（自分）か、その窓が閉じたと台帳で分かるとき。"""
+    due = ask_wake.idle_claims_due(now)
     if not due:
         return
     conn = _connect(db_path)
     if conn is None:
         return
     try:
-        rows = conn.execute(
-            f"SELECT id FROM asks WHERE id IN ({','.join('?' * len(due))})"
-            " AND status = 'answered' AND triage IS NULL",
-            due,
-        ).fetchall()
+        from src.services import session_ledger_service
+
+        waiting = {
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM asks WHERE id IN ({','.join('?' * len(due))})"
+                " AND status = 'answered' AND triage IS NULL",
+                [ask_id for ask_id, _ in due],
+            ).fetchall()
+        }
+        returns = [
+            (ask_id, owner)
+            for ask_id, owner in due
+            if ask_id in waiting
+            and (owner == session_id or session_ledger_service.is_cli_session_gone(conn, owner))
+        ]
     except sqlite3.Error:
         return
     finally:
         conn.close()
-    for row in rows:
-        ask_wake.return_claim(int(row[0]), session_id)
+    for ask_id, _ in due:
+        if ask_id not in waiting:
+            ask_wake.forget_idle_claim(ask_id)
+    for ask_id, owner in returns:
+        ask_wake.return_claim(ask_id, owner)
 
 
 class _BoardWindows:

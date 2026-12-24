@@ -887,8 +887,25 @@ class TestIdlePickup:
         ask_id = _answered_unclaimed(6)
         _idle_window(A)
         code, stderr = _stop_after(A, 3)
-        assert code == 2 and f"#{ask_id}" in stderr and "どの窓も引き取っていない" in stderr
+        assert code == 2 and f"#{ask_id}" in stderr
+        assert ask_wake.idle_claims_due(1e12) == [(ask_id, A)]
+
+    def test_claim_of_closed_window_goes_back(self, clis):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        clis["bridge-a"] = {"cli_session_id": A, "cli_pid": 4242, "name": "cli", "cwd": "/x"}
+        session_ledger_service.register(
+            "bridge-a", id_kind="bridge", harness="claude_code", host="h", mode="interactive"
+        )
+        assert _stop_after(A, 3)[0] == 2
+        # 引き取った窓が生きているうちは、ほかの窓は印を戻さない
+        _idle_window(B)
+        assert _stop_after(B, 2, start=2000.0) == (0, "")
         assert ask_wake.is_claimed(ask_id)
+        # 引き取った窓が閉じたら、ほかの窓が戻して引き取る
+        session_ledger_service.mark_ended("bridge-a", "unregister")
+        assert _stop_after(B, 4, start=2100.0)[0] == 2
+        assert ask_wake.idle_claims_due(1e12) == [(ask_id, B)]
 
     def test_fresh_answer_is_left_to_its_own_windows(self):
         ask_id = _answered_unclaimed(4)
@@ -927,6 +944,7 @@ class TestIdlePickup:
         ask_service.triage_ask(ask_id, "dismiss", dismiss_reason="対応済み")
         assert _stop_after(A, 2, start=2000.0) == (0, "")
         assert ask_wake.is_claimed(ask_id)
+        assert ask_wake.idle_claims_due(1e12) == []
 
     def test_own_activity_answer_wakes_as_own_work(self):
         ask_id = _answered_unclaimed(6)
@@ -937,8 +955,9 @@ class TestIdlePickup:
             conn.close()
         HookState(A).set_checked_in_activity(act)
         code, stderr = _stop_after(A, 3)
-        assert code == 2 and "この作業を止めていた" in stderr
-        assert "どの窓も引き取っていない" not in stderr
+        assert code == 2 and f"#{ask_id}" in stderr
+        assert ask_wake.is_claimed(ask_id)
+        assert ask_wake.idle_claims_due(1e12) == []
 
     def test_window_that_already_knows_the_answer_does_not_block_others(self):
         ask_id = _answered_unclaimed(6)
