@@ -9,7 +9,12 @@ import pytest
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from src.db import get_connection
-from src.services import ask_service, discussion_log_service, record_only, unattended_pickup
+from src.services import (
+    ask_service,
+    discussion_log_service,
+    record_only,
+    unattended_pickup,
+)
 from src.services.activity_service import add_activity
 from src.services.topic_service import add_topic
 
