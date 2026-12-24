@@ -6,6 +6,8 @@
 それも居なければ、止めている作業の上の統合の作業（goalの条件で子・孫に結んだ作業）の
 待機が、近い段から順に引き取る（同じセッションを使い回さないので、後続のセッションが
 統合の作業から回答を拾えるように）。
+回答からIDLE_GRACE_SECONDSたっても引き取りが無ければ、どの作業の窓でも、最後にターンを
+終えた生きた待機が1つだけ引き取る。引き取った窓が振り分けないまま、または閉じたなら、一度だけ印を戻す。
 起こさなかったセッションには、次の発話の一覧（ask_notify_section）で知らせる。
 
 - 作業ごとの待機の名簿（ask_waiters/<作業id>.json）: Stopで張る待機
@@ -14,6 +16,8 @@
 - askごとの引き取りの印（ask_claims/<ask id>）と、掲示板の投稿ごとの印
   （board_claims/<ログid>。番号がaskと重なるので分ける）: 起こす側が排他作成で取る。
   取れた1つだけが起こすので、同じ回答・投稿で2つの窓が起きない
+- 作業に関係なく引き取ったaskの控え（ask_idle/<ask id>、中身は「セッション\n時刻」）:
+  片づくか印を戻すまで残す。印を戻す判定はこの控えだけを読む
 
 どれもファイルとファイルロックだけで、DBには書かない。
 """
@@ -42,6 +46,11 @@ YIELD_LIMIT_SECONDS = POLL_INTERVAL_SECONDS * 4
 LINE_GRACE_SECONDS = YIELD_LIMIT_SECONDS * 2 + POLL_INTERVAL_SECONDS
 # 止めている作業の待機が生きていても、回答からこの間誰も引き取らなければ統合の作業の待機が引き取る
 LINE_STUCK_SECONDS = LINE_GRACE_SECONDS * 4
+# どの窓も引き取らない回答を、作業に関係なく待っている窓が引き取るまでの時間（回答からの経過）
+IDLE_GRACE_SECONDS = 300
+# 上で引き取った窓が振り分けないままこの時間たち、また待っていれば、印を戻して別の窓に回す
+# （裏に任せた処理が終わる前に戻さないための余裕）
+IDLE_RETURN_SECONDS = 600
 # 引き取りの印を残す期間（これより古い印は掃除する）
 CLAIM_KEEP_SECONDS = 14 * 86400
 
@@ -129,7 +138,8 @@ def beat(activity_id: int, session_id: str, gen: str, now: float, stopped_at: fl
                 entries.append({"session_id": session_id, "gen": gen, "stopped_at": stopped_at, "beat": now})
             _write_entries(activity_id, entries)
             return True
-    except filelock.Timeout:
+    except (filelock.Timeout, OSError):
+        # Windowsでは、ほかの窓が名簿を読んでいる間の置き換えが失敗する
         return True
 
 
@@ -165,7 +175,7 @@ def is_claimed(ask_id: int, kind: str = "ask") -> bool:
     return _claim_path(ask_id, kind).exists()
 
 
-def claim(ask_id: int, session_id: str, kind: str = "ask") -> bool:
+def claim(ask_id: int, session_id: str, kind: str = "ask", *, idle_at: float | None = None) -> bool:
     """このask（kind="board"なら掲示板の投稿）で起こす役を取る。既に誰かが取っていればFalse。"""
     try:
         fd = os.open(_claim_path(ask_id, kind), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -174,6 +184,8 @@ def claim(ask_id: int, session_id: str, kind: str = "ask") -> bool:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(session_id)
+        if idle_at is not None:
+            (_dir("ask_idle") / str(int(ask_id))).write_text(f"{session_id}\n{idle_at}", encoding="utf-8")
     except OSError:
         # 印だけ残して誰も起きない状態にしない
         _claim_path(ask_id, kind).unlink(missing_ok=True)
@@ -181,12 +193,97 @@ def claim(ask_id: int, session_id: str, kind: str = "ask") -> bool:
     return True
 
 
+def _returned_path(ask_id: int) -> Path:
+    return _dir("ask_claims") / f"{int(ask_id)}.returned"
+
+
+def _returned_by(ask_id: int) -> str | None:
+    try:
+        return _returned_path(ask_id).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def idle_claims_due(now: float) -> list[tuple[int, str]]:
+    """作業に関係なく引き取られてからIDLE_RETURN_SECONDSたったaskの (id, 引き取ったセッション)。
+    片づいたか・戻すかは呼び出し側がDBで確かめる。"""
+    due = []
+    try:
+        files = list(_dir("ask_idle").iterdir())
+    except OSError:
+        return []
+    for f in files:
+        try:
+            owner, claimed_at = f.read_text(encoding="utf-8").split("\n")
+            if now - float(claimed_at) >= IDLE_RETURN_SECONDS:
+                due.append((int(f.name), owner))
+        except (OSError, ValueError):
+            continue
+    return sorted(due)
+
+
+def forget_idle_claim(ask_id: int) -> None:
+    """控えを消す（片づいた・もう戻さない）。"""
+    try:
+        (_dir("ask_idle") / str(int(ask_id))).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def return_claim(ask_id: int, owner: str) -> None:
+    """引き取ったが片づけなかったaskの印を戻し、別の窓が引き取れるようにする。
+    戻すのはaskごとに1回だけ（どの窓でも扱えないaskで、窓を順に起こし続けないため）。"""
+    if _returned_by(ask_id) is None:
+        try:
+            _returned_path(ask_id).write_text(owner, encoding="utf-8")
+            _claim_path(ask_id).unlink(missing_ok=True)
+        except OSError:
+            # 印を外せなければ（Windowsでは、ほかの窓が読んでいる間は消せない）、次の周でやり直す
+            try:
+                _returned_path(ask_id).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+    forget_idle_claim(ask_id)
+
+
+def all_live_waiters(now: float) -> list[dict]:
+    """作業を問わず、生きている待機を最後にターンを終えた順（新しい順）に返す。"""
+    try:
+        ids = [int(p.stem) for p in _dir("ask_waiters").glob("*.json") if p.stem.isdigit()]
+    except OSError:
+        return []
+    return live_waiters(ids, now)
+
+
+def decide_for_idle_waiter(ask_id: int, session_id: str, gen: str, now: float) -> bool:
+    """誰も引き取らないaskを、この窓が引き取るならTrue（引き取りの印は取り済み）。
+
+    生きている待機のうち最後にターンを終えた1つが引き取る。印を戻した窓と、このaskを
+    知らせ済みの窓（自分で回答した窓など）は数えない。数えると、その窓は引き取らず、
+    ほかの窓はその窓を待って、誰も起きない。
+    """
+    if is_claimed(ask_id):
+        return False
+    returned_by = _returned_by(ask_id)
+    live = [
+        e for e in all_live_waiters(now)
+        if e.get("session_id") != returned_by
+        and ask_id not in HookState(e.get("session_id")).get_delivered_ask_ids()
+    ]
+    if not live or not _is_me(live[0], session_id, gen):
+        return False
+    return claim(ask_id, session_id, idle_at=now)
+
+
 def release(ask_id: int) -> None:
     """引き取りの印を外す。取り下げで取った印を、reopenでaskがopenに戻ったときに外し、次の回答で起こせるようにする。"""
     try:
         _claim_path(ask_id).unlink(missing_ok=True)
+        _returned_path(ask_id).unlink(missing_ok=True)
     except OSError:
         pass
+    forget_idle_claim(ask_id)
 
 
 def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
@@ -204,7 +301,7 @@ def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
 
 def cleanup_claims(now: float | None = None) -> None:
     now = time.time() if now is None else now
-    for name in ("ask_claims", "board_claims"):
+    for name in ("ask_claims", "board_claims", "ask_idle"):
         try:
             for f in _dir(name).iterdir():
                 try:

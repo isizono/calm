@@ -239,6 +239,22 @@ def _cli_dead_here(cli_pid: int | None, host: str | None) -> bool:
     return isinstance(cli_pid, int) and host == socket.gethostname() and not is_process_alive(cli_pid)
 
 
+def is_cli_session_gone(conn, cli_session_id: str) -> bool:
+    """この会話の窓がもう無いと台帳で分かるか。台帳に行が無ければ分からないのでFalse。
+
+    列は位置で読む（hookの読み取り専用接続から呼ぶ）。
+    """
+    from src.services.ask_handover_service import live_session_rows
+
+    rows = conn.execute(
+        "SELECT session_id, cli_pid, host FROM sessions WHERE cli_session_id = ?", (cli_session_id,)
+    ).fetchall()
+    if not rows:
+        return False
+    live = {r[0] for r in live_session_rows(conn)}
+    return not any(sid in live and not _cli_dead_here(pid, host) for sid, pid, host in rows)
+
+
 def close_stale_sessions(liveness_timeout_sec: float) -> int:
     """前のサーバープロセスの時代から`ended_at`が空のまま残っている行を閉じる。
 

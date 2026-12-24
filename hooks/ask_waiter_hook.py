@@ -18,6 +18,11 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
 印が付く。hooks/ask_self_action_hook.py）。
 
+check_in中の作業にもその下の作業にも関係ないaskは、回答からask_wake.IDLE_GRACE_SECONDS
+（質問した窓か作業の線の窓が生きていればLINE_STUCK_SECONDS）たっても引き取りが無ければ、
+最後にターンを終えた窓が引き取る（直近7日・仕組みを入れた後の回答）。引き取った窓が振り分けない
+ままIDLE_RETURN_SECONDSたち、また待っているか閉じていれば、印を一度だけ戻して別の窓に回す。
+
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
 ターンを終えた待機が引き取る。会話の記録の末尾4MBの同じ行に題と番号がもう出ている投稿では起きない。
@@ -77,6 +82,17 @@ _LINE_TEMPLATE = (
     "答えを決定に残すなら add_decisions の answers_asks で、残さないなら "
     "resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"
     "（止めていた作業が閉じていれば、続ける作業へ update_activity(move_asks_to) で付け替えてから）。"
+)
+
+
+_IDLE_TEMPLATE = (
+    "CALM: 回答から{minutes}分たっても、どの窓も引き取っていないask {ids} があります。"
+    "この会話の作業と関係が無くても引き取ってください。手元の作業は大きく止めず、サブエージェントに任せて片づけます。"
+    "get_asks(ids=[{id_list}], status=null) で回答と止めている作業を読み、回答に沿って進め、結果をCALMに書いてください。"
+    "答えを決定に残すなら add_decisions の answers_asks で、残さないなら "
+    "resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じます"
+    "（止めていた作業が閉じていれば、続ける作業へ update_activity(move_asks_to) で付け替えてから）。"
+    "人に知らせるのは、この窓では扱えない・失敗した・人の判断がまた要るときだけです。"
 )
 
 
@@ -190,6 +206,97 @@ def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple
         return None
     finally:
         conn.close()
+
+
+def _idle_asks(db_path: str, pickup_from: float) -> list[int]:
+    """回答からIDLE_GRACE_SECONDS以上たち、振り分けられていない通知希望のaskのid。
+    質問した窓か、止めている作業の線の窓が生きているうちは、LINE_STUCK_SECONDSまで譲る
+    （その窓がターンの途中だと、同じ回答を別の窓が並行して片づけ始めるため）。"""
+    conn = _connect(db_path)
+    if conn is None:
+        return []
+    try:
+        from src.services import ask_handover_service
+
+        rows = conn.execute(
+            f"""
+            SELECT id, answered_at <= datetime('now', '-{ask_wake.LINE_STUCK_SECONDS} seconds') FROM asks
+            WHERE status = 'answered' AND triage IS NULL AND notify_wanted = 1
+              AND answered_at >= datetime('now', '-{PICKUP_DAYS} days')
+              AND answered_at >= datetime(?, 'unixepoch')
+              AND answered_at <= datetime('now', '-{ask_wake.IDLE_GRACE_SECONDS} seconds')
+            ORDER BY id
+            """,
+            (int(pickup_from),),
+        ).fetchall()
+        recent = [int(r[0]) for r in rows if not r[1]]
+        unattended = ask_handover_service.get_orphaned_ask_ids(
+            conn, ask_wake.IDLE_GRACE_SECONDS, ask_ids=recent
+        )
+        return [int(r[0]) for r in rows if r[1] or int(r[0]) in unattended]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _decide_idle(
+    db_path: str, pickup_from: float, session_id: str, gen: str, now: float, state: HookState,
+    *, exclude: set[int],
+) -> list[int]:
+    """誰も引き取らないaskのうち、この窓が引き取ると決まったもの（引き取りの印は取り済み）。"""
+    ids = _idle_asks(db_path, pickup_from)
+    if not ids:
+        return []
+    skipped = state.get_delivered_ask_ids() | exclude
+    woke = []
+    for ask_id in ids:
+        if ask_id in skipped:
+            continue
+        try:
+            if ask_wake.decide_for_idle_waiter(ask_id, session_id, gen, now):
+                woke.append(ask_id)
+        except Exception:  # noqa: BLE001
+            # 1件の失敗で、先に引き取った分を起こさずに終わらせない
+            continue
+    return woke
+
+
+def _return_unhandled(db_path: str, session_id: str, now: float) -> None:
+    """作業に関係なく引き取られて、振り分けられないままのaskの印を戻す。戻すのは、
+    引き取った窓がまた待っているとき（自分）か、その窓が閉じたと台帳で分かるとき。"""
+    due = ask_wake.idle_claims_due(now)
+    if not due:
+        return
+    conn = _connect(db_path)
+    if conn is None:
+        return
+    try:
+        from src.services import session_ledger_service
+
+        waiting = {
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM asks WHERE id IN ({','.join('?' * len(due))})"
+                " AND status = 'answered' AND triage IS NULL",
+                [ask_id for ask_id, _ in due],
+            ).fetchall()
+        }
+        returns = [
+            (ask_id, owner)
+            for ask_id, owner in due
+            if ask_id in waiting
+            and (owner == session_id or session_ledger_service.is_cli_session_gone(conn, owner))
+        ]
+    except sqlite3.Error:
+        return
+    finally:
+        conn.close()
+    for ask_id, _ in due:
+        if ask_id not in waiting:
+            ask_wake.forget_idle_claim(ask_id)
+    for ask_id, owner in returns:
+        ask_wake.return_claim(ask_id, owner)
 
 
 class _BoardWindows:
@@ -443,11 +550,13 @@ def _decide_line(
     state: HookState,
     *,
     exclude: set[int],
+    covered: set[int],
 ) -> list[int]:
     """下の作業のaskのうち、この窓が引き取ると決まったもの（引き取りの印は取り済み）。"""
     rows = _line_asks(db_path, activity_id, pickup_from)
     if not rows:
         return []
+    covered.update(r[0] for r in rows)
     skipped = state.get_delivered_ask_ids()
     woke = []
     for ask_id, age, blocks, levels, asker_alive in rows:
@@ -488,6 +597,7 @@ def wait_for_answers(
     # 回答でまとめて起きないため）
     line_pickup_from = ask_wake.pickup_since(start, kind="line")
     board_pickup_from = ask_wake.pickup_since(start, kind="board")
+    idle_pickup_from = ask_wake.pickup_since(start, kind="idle")
     board_seen: set[int] = set()
     board_read: set[int] = set()
     _register(activity_id, session_id, gen, start)
@@ -518,6 +628,8 @@ def wait_for_answers(
                 return 0
             rows = _blocking_asks(db_path, activity_id, start, pickup_from)
             woke, line_woke = [], []
+            # この窓の作業とその下の作業のask。下の2つの拾い方に任せる
+            covered = {ask_id for ask_id, _, _ in rows or []}
             if rows is not None:
                 seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
                 skipped = state.get_delivered_ask_ids()
@@ -537,11 +649,21 @@ def wait_for_answers(
                         woke.append(ask_id)
                 try:
                     line_woke = _decide_line(
-                        db_path, activity_id, line_pickup_from, session_id, gen, t, state, exclude=set(woke)
+                        db_path, activity_id, line_pickup_from, session_id, gen, t, state,
+                        exclude=set(woke), covered=covered,
                     )
                 except Exception:
                     # 下の作業の拾い上げで失敗しても、この作業自身のaskの待ち受けは続ける
                     line_woke = []
+            idle_woke = []
+            try:
+                _return_unhandled(db_path, session_id, t)
+                idle_woke = _decide_idle(
+                    db_path, idle_pickup_from, session_id, gen, t, state, exclude=covered,
+                )
+            except Exception:  # noqa: BLE001
+                # 関係ない作業の拾い上げで失敗しても、ほかの待ち受けは続ける
+                pass
             try:
                 board_woke = _decide_board(
                     db_path, activity_id, board_pickup_from, session_id, gen, t, transcript_path,
@@ -550,10 +672,10 @@ def wait_for_answers(
             except Exception:
                 # 掲示板で失敗しても、askの待ち受けは続ける
                 board_woke = []
-            if woke or line_woke or board_woke:
+            if woke or line_woke or idle_woke or board_woke:
                 # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
                 # （起きないと、印だけ残って誰もこの回答で起きなくなる）
-                ask_wake.mark_delivered_best_effort(state, woke + line_woke)
+                ask_wake.mark_delivered_best_effort(state, woke + line_woke + idle_woke)
                 parts = []
                 if woke:
                     ids = "、".join(f"#{a}" for a in woke)
@@ -562,6 +684,14 @@ def wait_for_answers(
                     ids = "、".join(f"#{a}" for a in line_woke)
                     parts.append(
                         _LINE_TEMPLATE.format(ids=ids, id_list=", ".join(str(a) for a in line_woke))
+                    )
+                if idle_woke:
+                    ids = "、".join(f"#{a}" for a in idle_woke)
+                    parts.append(
+                        _IDLE_TEMPLATE.format(
+                            minutes=ask_wake.IDLE_GRACE_SECONDS // 60,
+                            ids=ids, id_list=", ".join(str(a) for a in idle_woke),
+                        )
                     )
                 if board_woke:
                     parts.append(_BOARD_TEMPLATE.format(posts="\n".join(board_woke)))
