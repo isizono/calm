@@ -1258,6 +1258,10 @@ def answer_ask(
         # 前提となる状態が常に確定済みであることをここで保証する。
         if result.pop("_notify_wanted", False):
             ask_notify.write_notification(ask_id, "answered")
+        # 誰も片づけなければ記録役に渡す。循環importを避けて関数内でimportする
+        from src.services import unattended_pickup
+
+        unattended_pickup.notify()
         return result
     except Exception as e:
         conn.rollback()

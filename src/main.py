@@ -64,6 +64,7 @@ from src.services import (
     subject_service,
     timeline_service,
     topic_service,
+    unattended_pickup,
     wait_evidence_service,
     work_board_service,
     workflow_audit_service,
@@ -3823,9 +3824,14 @@ if __name__ == "__main__":
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
+        def _on_session_removed(sid: str, reason: str) -> None:
+            session_ledger_service.mark_ended(sid, reason)
+            # 閉じた窓が片づけるはずだった回答を数え直す
+            unattended_pickup.notify()
+
         # セッションマネージャー初期化
         _session_manager = _manager = SessionManager(
-            on_session_removed=lambda sid, reason: session_ledger_service.mark_ended(sid, reason),
+            on_session_removed=_on_session_removed,
         )
 
         def _shutdown_server(still_wanted: Callable[[], bool] | None = None) -> bool:
@@ -3848,10 +3854,14 @@ if __name__ == "__main__":
 
         # セッション0件での停止は、処理中のリクエストを待つ間に新しいセッションが
         # 登録されたら見送る（繋いだばかりのセッションからサーバーを消さないため）。
+        # 誰も片づけていない回答を待っている間も止めない（unattended_pickup参照）。
         _session_manager.set_shutdown_callback(
-            lambda: _shutdown_server(still_wanted=lambda: _manager.active_count == 0)
+            lambda: _shutdown_server(
+                still_wanted=lambda: _manager.active_count == 0 and not unattended_pickup.busy()
+            )
         )
         _session_manager.start_watchdog()
+        unattended_pickup.enable()
 
         # ファイル陳腐化検知ウォッチドッグ（プラグイン更新後に古いコードで動き続けない
         # ため）。session_managerとは独立したスレッド・独立した判定で動かす。

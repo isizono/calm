@@ -276,6 +276,18 @@ def decide_for_idle_waiter(ask_id: int, session_id: str, gen: str, now: float) -
     return claim(ask_id, session_id, idle_at=now)
 
 
+def mark_read(post_id: int) -> None:
+    """掲示板の投稿を、どれかの窓が会話で読んだと残す（起こすかどうかの判定には使わない）。"""
+    try:
+        (_dir("board_read") / str(int(post_id))).touch()
+    except OSError:
+        pass
+
+
+def was_read(post_id: int) -> bool:
+    return (_dir("board_read") / str(int(post_id))).exists()
+
+
 def release(ask_id: int) -> None:
     """引き取りの印を外す。取り下げで取った印を、reopenでaskがopenに戻ったときに外し、次の回答で起こせるようにする。"""
     try:
