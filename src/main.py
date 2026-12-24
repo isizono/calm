@@ -53,6 +53,7 @@ from src.services import (
     pin_service,
     precedent_pull_service,
     reask_detection_service,
+    record_only,
     relation_service,
     response_budget,
     retract_service,
@@ -64,6 +65,7 @@ from src.services import (
     subject_service,
     timeline_service,
     topic_service,
+    unattended_pickup,
     wait_evidence_service,
     work_board_service,
     workflow_audit_service,
@@ -589,6 +591,8 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
+    if refused := record_only.check_add_decisions(items):
+        return refused
     caller = get_caller_session_id()
     result = decision_service.add_decisions(items, caller_session_id=caller)
     if "error" not in result:
@@ -1320,6 +1324,10 @@ def update_activity(
         （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
+    # 引数を足しても記録だけの呼び出しに開かないよう、並べて書かずにここで全部拾う
+    others = {k: v for k, v in locals().items() if k not in ("activity_id", "description")}
+    if refused := record_only.check_update_activity(others):
+        return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
     result = activity_service.update_activity(
@@ -2866,6 +2874,8 @@ def resolve_ask(
         return _resolve_ask_error(
             f"action={action!r} does not take: {', '.join(extra)}"
         )
+    if refused := record_only.check_resolve_ask(action):
+        return refused
     session_id = get_caller_session_id()
     if action == "answer":
         if decision_id is not None:
@@ -3806,7 +3816,11 @@ if __name__ == "__main__":
     run_startup_tasks(heal_habit_projection=True)
 
     if args.transport == "http":
-        from src.infra.session_manager import SessionManager, read_liveness_timeout_sec
+        from src.infra.session_manager import (
+            RemovalReason,
+            SessionManager,
+            read_liveness_timeout_sec,
+        )
 
         # 前のサーバープロセスの時代からended_atが空のまま残っているsessions行を
         # 閉じる（session_ledger_service.close_stale_sessions参照）。ベストエフォート:
@@ -3823,9 +3837,14 @@ if __name__ == "__main__":
         _fixed_root = _ensure_project_root_cwd()
         logger.info("HTTP server cwd fixed to %s", _fixed_root)
 
+        def _on_session_removed(sid: str, reason: RemovalReason) -> None:
+            session_ledger_service.mark_ended(sid, reason)
+            # 閉じた窓が片づけるはずだった回答を数え直す
+            unattended_pickup.notify()
+
         # セッションマネージャー初期化
         _session_manager = _manager = SessionManager(
-            on_session_removed=lambda sid, reason: session_ledger_service.mark_ended(sid, reason),
+            on_session_removed=_on_session_removed,
         )
 
         def _shutdown_server(still_wanted: Callable[[], bool] | None = None) -> bool:
@@ -3848,10 +3867,14 @@ if __name__ == "__main__":
 
         # セッション0件での停止は、処理中のリクエストを待つ間に新しいセッションが
         # 登録されたら見送る（繋いだばかりのセッションからサーバーを消さないため）。
+        # 誰も片づけていない回答を待っている間も止めない（unattended_pickup参照）。
         _session_manager.set_shutdown_callback(
-            lambda: _shutdown_server(still_wanted=lambda: _manager.active_count == 0)
+            lambda: _shutdown_server(
+                still_wanted=lambda: _manager.active_count == 0 and not unattended_pickup.busy()
+            )
         )
         _session_manager.start_watchdog()
+        unattended_pickup.enable()
 
         # ファイル陳腐化検知ウォッチドッグ（プラグイン更新後に古いコードで動き続けない
         # ため）。session_managerとは独立したスレッド・独立した判定で動かす。

@@ -269,11 +269,23 @@ def decide_for_idle_waiter(ask_id: int, session_id: str, gen: str, now: float) -
     live = [
         e for e in all_live_waiters(now)
         if e.get("session_id") != returned_by
-        and ask_id not in HookState(e.get("session_id")).get_delivered_ask_ids()
+        and ask_id not in HookState(e.get("session_id") or "").get_delivered_ask_ids()
     ]
     if not live or not _is_me(live[0], session_id, gen):
         return False
     return claim(ask_id, session_id, idle_at=now)
+
+
+def mark_read(post_id: int) -> None:
+    """掲示板の投稿を、どれかの窓が会話で読んだと残す（起こすかどうかの判定には使わない）。"""
+    try:
+        (_dir("board_read") / str(int(post_id))).touch()
+    except OSError:
+        pass
+
+
+def was_read(post_id: int) -> bool:
+    return (_dir("board_read") / str(int(post_id))).exists()
 
 
 def release(ask_id: int) -> None:
@@ -301,7 +313,7 @@ def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
 
 def cleanup_claims(now: float | None = None) -> None:
     now = time.time() if now is None else now
-    for name in ("ask_claims", "board_claims", "ask_idle"):
+    for name in ("ask_claims", "board_claims", "ask_idle", "board_read", "unattended_done"):
         try:
             for f in _dir(name).iterdir():
                 try:

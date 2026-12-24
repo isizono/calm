@@ -40,6 +40,7 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとcheck_inで届く一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
+| `CALM_UNATTENDED_PICKUP` | `1` | 回答済みのaskと掲示板の返事が15分たっても片づいていないとき、CALMサーバーが記録だけをするClaude（`claude -p`、モデルは`sonnet`）を起動して記録する。Claudeの利用枠を使う（24時間に30件まで）。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
 | `CALM_IDLE_SWEEP_MINUTES` | `30` | 人の発話が途絶えてこの分数経ったら、セッションを起こしてsync-memory（最小形・無言）で取りこぼしを掃かせる。記録だけして文章は出さない。同じ発話には1回だけ。記録役が付いているセッションでは、記録役が書いた分は書き直さず、記録役が退避した決定事項の候補を閉じさせる。Claudeのサブスクリプションではメインの会話のキャッシュが1時間持つため、50分くらいまでなら起こしたときの読み直しがキャッシュから安く済む（起こすのは指定より少し遅れる。APIキー利用では5分で切れるので、値によらず読み直しは同じ費用。キャッシュの持ちはClaude Code側の仕様で変わりうる）。0で無効。ベータ機能 idle-sweep を有効にしたときだけ効く。hookが読むため`~/.claude/settings.json`の`env`で設定する |
 | `CALM_ONEOFF_AUTOCLOSE_DAYS` | `14` | 一回きりの相談・調査（intentがdiscuss・investigate・research・相談だけのin_progressアクティビティ）を、動きの無い日数がこの値に達したら自動で閉じる。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
 | `CALM_STALE_AUTOCLOSE_DAYS` | `30` | 止まった作業（続いているプロジェクトでないdomainのin_progress・pending・期限切れsnoozedアクティビティ。intentは問わない）を、動きの無い日数がこの値に達したら最初のcheck_inで自動で閉じ、閉じたものをその応答に一度だけ出す。askボードに出ている作業、pinされた作業、未判定goalの作業（自動の束は除く）、未完了の作業と繋がっている作業は残す。閉じたものは `check_in` で再開できる。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |

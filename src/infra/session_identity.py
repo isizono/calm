@@ -51,6 +51,10 @@ BRIDGE_SESSION_HEADER = "x-calm-bridge-session-id"
 # 改名前の旧ヘッダ名。改名前のコードで起動した launcher は新しいサーバーに接続
 # し直しても旧ヘッダしか送らないため、新ヘッダが無いときのフォールバックとして読む。
 LEGACY_BRIDGE_SESSION_HEADER = "x-cc-memory-bridge-session-id"
+# 記録だけを許す呼び出し（誰も片づけない回答を記録するClaude）の目印。launcherが
+# この環境変数を見てヘッダを足し、サーバーはできる操作を絞る（src/services/record_only.py）
+RECORD_ONLY_ENV = "CALM_RECORD_ONLY"
+RECORD_ONLY_HEADER = "x-calm-record-only"
 # 従来の初期化（initialize）で張ったstreamable HTTPの接続でクライアントが毎回送る、
 # 接続ごとのセッションID。
 MCP_SESSION_HEADER = "mcp-session-id"
@@ -177,6 +181,16 @@ def get_bridge_session_id() -> str | None:
         if isinstance(stable_id, str) and stable_id.strip():
             return stable_id.strip()
     return None
+
+
+def is_record_only_caller() -> bool:
+    """記録だけを許す呼び出しかを返す。"""
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        return get_http_headers().get(RECORD_ONLY_HEADER) == "1"
+    except Exception:
+        return False
 
 
 # サブエージェント内のCALM呼び出しに PreToolUse hook（hooks/agent_identity_hook.py）が足す引数名。

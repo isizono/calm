@@ -130,6 +130,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_REMOTE_PORT", "8001", "リモートサーバーのポート", "internal"),
     EnvVar("CALM_BASE_URL", None, "リモートサーバーの公開URL（リモート起動時に必須）", "internal"),
     EnvVar("CALM_ALLOWED_USERS", None, "リモートサーバーに入れるGitHubユーザー（リモート起動時に必須）", "internal"),
+    EnvVar("CALM_UNATTENDED_PICKUP", "1", "0で、誰も片づけていない回答・掲示板の返事を記録するClaude（claude -p）を起動しない", "user"),
+    EnvVar("CALM_RECORD_ONLY", None, "1で、このlauncher経由の呼び出しを記録だけに絞る。記録用に起動するClaudeに付ける", "internal"),
     EnvVar("CALM_PENDING_DIR", None, "bg依頼文ラッパーが、CALMに書けない内容を退避する場所", "internal"),
     EnvVar("CALM_PATROL_LLM_URL", None, "見回りの定期ジョブ（scripts/patrol.py）が止まっている理由の分類に使う、OpenAI互換のチャットAPIの宛先（例: http://192.0.2.10:8080）。未設定なら分類せず件数だけ数える", "internal"),
     EnvVar("CALM_PATROL_LLM_MODEL", None, "見回りの分類に使うモデル名。モデル名を求めるAPIのときだけ設定する", "internal"),

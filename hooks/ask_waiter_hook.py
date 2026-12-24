@@ -491,6 +491,8 @@ def _decide_board(
                     continue
             if _in_transcript(transcript_path, post_id, post["title"]):
                 read.add(post_id)
+                # 残さないと、誰も読んでいない返事として記録役に渡る
+                ask_wake.mark_read(post_id)
                 continue
             if post["is_reply"]:
                 line = (

@@ -216,6 +216,11 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
         subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
+        if any(isinstance(item, dict) and item.get("reply_to") for item in items):
+            # 掲示板の返事は、誰も読まなければ記録役に渡す。循環importを避けて関数内でimportする
+            from src.services import unattended_pickup
+
+            unattended_pickup.notify()
 
         # created分の有効タグを一括取得
         if created:
