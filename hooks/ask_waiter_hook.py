@@ -18,8 +18,9 @@ check_in中の作業の下の作業（goalの条件で結んだ子・孫…）�
 見てから1周おいて判定する（そのセッション自身がresolve_askで処理したなら、その間に
 印が付く。hooks/ask_self_action_hook.py）。
 
-作業に関係なく、回答からask_wake.IDLE_GRACE_SECONDSたっても引き取りが無いaskは、最後に
-ターンを終えた窓が引き取る（直近7日・仕組みを入れた後の回答）。引き取った窓が振り分けない
+check_in中の作業にもその下の作業にも関係ないaskは、回答からask_wake.IDLE_GRACE_SECONDS
+（質問した窓か作業の線の窓が生きていればLINE_STUCK_SECONDS）たっても引き取りが無ければ、
+最後にターンを終えた窓が引き取る（直近7日・仕組みを入れた後の回答）。引き取った窓が振り分けない
 ままIDLE_RETURN_SECONDSたち、また待っていれば、印を一度だけ戻して別の窓に回す。
 
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
@@ -208,14 +209,18 @@ def _line_asks(db_path: str, activity_id: int, pickup_from: float) -> list[tuple
 
 
 def _idle_asks(db_path: str, pickup_from: float) -> list[int]:
-    """回答からIDLE_GRACE_SECONDS以上たち、振り分けられていない通知希望のaskのid。"""
+    """回答からIDLE_GRACE_SECONDS以上たち、振り分けられていない通知希望のaskのid。
+    質問した窓か、止めている作業の線の窓が生きているうちは、LINE_STUCK_SECONDSまで譲る
+    （その窓がターンの途中だと、同じ回答を別の窓が並行して片づけ始めるため）。"""
     conn = _connect(db_path)
     if conn is None:
         return []
     try:
+        from src.services import ask_handover_service
+
         rows = conn.execute(
             f"""
-            SELECT id FROM asks
+            SELECT id, answered_at <= datetime('now', '-{ask_wake.LINE_STUCK_SECONDS} seconds') FROM asks
             WHERE status = 'answered' AND triage IS NULL AND notify_wanted = 1
               AND answered_at >= datetime('now', '-{PICKUP_DAYS} days')
               AND answered_at >= datetime(?, 'unixepoch')
@@ -224,7 +229,11 @@ def _idle_asks(db_path: str, pickup_from: float) -> list[int]:
             """,
             (int(pickup_from),),
         ).fetchall()
-        return [int(r[0]) for r in rows]
+        recent = [int(r[0]) for r in rows if not r[1]]
+        unattended = ask_handover_service.get_orphaned_ask_ids(
+            conn, ask_wake.IDLE_GRACE_SECONDS, ask_ids=recent
+        )
+        return [int(r[0]) for r in rows if r[1] or int(r[0]) in unattended]
     except sqlite3.Error:
         return []
     finally:
@@ -240,10 +249,17 @@ def _decide_idle(
     if not ids:
         return []
     skipped = state.get_delivered_ask_ids() | exclude
-    return [
-        ask_id for ask_id in ids
-        if ask_id not in skipped and ask_wake.decide_for_idle_waiter(ask_id, session_id, gen, now)
-    ]
+    woke = []
+    for ask_id in ids:
+        if ask_id in skipped:
+            continue
+        try:
+            if ask_wake.decide_for_idle_waiter(ask_id, session_id, gen, now):
+                woke.append(ask_id)
+        except Exception:  # noqa: BLE001
+            # 1件の失敗で、先に引き取った分を起こさずに終わらせない
+            continue
+    return woke
 
 
 def _return_unhandled(db_path: str, session_id: str, now: float) -> None:
@@ -519,11 +535,13 @@ def _decide_line(
     state: HookState,
     *,
     exclude: set[int],
+    covered: set[int],
 ) -> list[int]:
     """下の作業のaskのうち、この窓が引き取ると決まったもの（引き取りの印は取り済み）。"""
     rows = _line_asks(db_path, activity_id, pickup_from)
     if not rows:
         return []
+    covered.update(r[0] for r in rows)
     skipped = state.get_delivered_ask_ids()
     woke = []
     for ask_id, age, blocks, levels, asker_alive in rows:
@@ -595,6 +613,8 @@ def wait_for_answers(
                 return 0
             rows = _blocking_asks(db_path, activity_id, start, pickup_from)
             woke, line_woke = [], []
+            # この窓の作業とその下の作業のask。下の2つの拾い方に任せる
+            covered = {ask_id for ask_id, _, _ in rows or []}
             if rows is not None:
                 seen_open |= {ask_id for ask_id, status, _ in rows if status == "open"}
                 skipped = state.get_delivered_ask_ids()
@@ -614,7 +634,8 @@ def wait_for_answers(
                         woke.append(ask_id)
                 try:
                     line_woke = _decide_line(
-                        db_path, activity_id, line_pickup_from, session_id, gen, t, state, exclude=set(woke)
+                        db_path, activity_id, line_pickup_from, session_id, gen, t, state,
+                        exclude=set(woke), covered=covered,
                     )
                 except Exception:
                     # 下の作業の拾い上げで失敗しても、この作業自身のaskの待ち受けは続ける
@@ -623,8 +644,7 @@ def wait_for_answers(
             try:
                 _return_unhandled(db_path, session_id, t)
                 idle_woke = _decide_idle(
-                    db_path, idle_pickup_from, session_id, gen, t, state,
-                    exclude=set(woke) | set(line_woke),
+                    db_path, idle_pickup_from, session_id, gen, t, state, exclude=covered,
                 )
             except Exception:  # noqa: BLE001
                 # 関係ない作業の拾い上げで失敗しても、ほかの待ち受けは続ける

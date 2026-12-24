@@ -927,3 +927,40 @@ class TestIdlePickup:
         ask_service.triage_ask(ask_id, "dismiss", dismiss_reason="対応済み")
         assert _stop_after(A, 2, start=2000.0) == (0, "")
         assert ask_wake.is_claimed(ask_id)
+
+    def test_own_activity_answer_wakes_as_own_work(self):
+        ask_id = _answered_unclaimed(6)
+        conn = get_connection()
+        try:
+            act = conn.execute("SELECT activity_id FROM ask_blocks WHERE ask_id = ?", (ask_id,)).fetchone()[0]
+        finally:
+            conn.close()
+        HookState(A).set_checked_in_activity(act)
+        code, stderr = _stop_after(A, 3)
+        assert code == 2 and "この作業を止めていた" in stderr
+        assert "どの窓も引き取っていない" not in stderr
+
+    def test_window_that_already_knows_the_answer_does_not_block_others(self):
+        ask_id = _answered_unclaimed(6)
+        _idle_window(A)
+        ask_wake.register_waiter(_activity(), B, "gb", 5000.0)
+        HookState(B).mark_asks_delivered([ask_id])
+        assert _stop_after(A, 3)[0] == 2
+
+    def test_waits_longer_while_the_asking_window_is_alive(self):
+        ask_id = _answered_unclaimed(6)
+        session_ledger_service.register(
+            "asker-bridge", id_kind="bridge", harness="claude_code", host="h", mode="interactive"
+        )
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO ask_requesters (ask_id, requester_session_id) VALUES (?, 'asker-bridge')",
+                (ask_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _idle_window(A)
+        assert _stop_after(A, 3) == (0, "")
+        assert not ask_wake.is_claimed(ask_id)

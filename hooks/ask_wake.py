@@ -136,7 +136,8 @@ def beat(activity_id: int, session_id: str, gen: str, now: float, stopped_at: fl
                 entries.append({"session_id": session_id, "gen": gen, "stopped_at": stopped_at, "beat": now})
             _write_entries(activity_id, entries)
             return True
-    except filelock.Timeout:
+    except (filelock.Timeout, OSError):
+        # Windowsでは、ほかの窓が名簿を読んでいる間の置き換えが失敗する
         return True
 
 
@@ -228,7 +229,11 @@ def return_claim(ask_id: int, session_id: str) -> None:
         _returned_path(ask_id).write_text(session_id, encoding="utf-8")
         _claim_path(ask_id).unlink(missing_ok=True)
     except OSError:
-        pass
+        # 印を外せなければ（Windowsでは、ほかの窓が読んでいる間は消せない）、次の周でやり直す
+        try:
+            _returned_path(ask_id).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def all_live_waiters(now: float) -> list[dict]:
@@ -243,12 +248,18 @@ def all_live_waiters(now: float) -> list[dict]:
 def decide_for_idle_waiter(ask_id: int, session_id: str, gen: str, now: float) -> bool:
     """誰も引き取らないaskを、この窓が引き取るならTrue（引き取りの印は取り済み）。
 
-    生きている待機のうち最後にターンを終えた1つが引き取る。印を戻した窓は数えない。
+    生きている待機のうち最後にターンを終えた1つが引き取る。印を戻した窓と、このaskを
+    知らせ済みの窓（自分で回答した窓など）は数えない。数えると、その窓は引き取らず、
+    ほかの窓はその窓を待って、誰も起きない。
     """
     if is_claimed(ask_id):
         return False
     returned_by = _returned_by(ask_id)
-    live = [e for e in all_live_waiters(now) if e.get("session_id") != returned_by]
+    live = [
+        e for e in all_live_waiters(now)
+        if e.get("session_id") != returned_by
+        and ask_id not in HookState(e.get("session_id")).get_delivered_ask_ids()
+    ]
     if not live or not _is_me(live[0], session_id, gen):
         return False
     return claim(ask_id, session_id, idle_at=now)
