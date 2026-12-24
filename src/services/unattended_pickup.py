@@ -4,17 +4,19 @@
 （hooks/ask_waiter_hook.py）。窓が1つも無い・起きなかった・起きた窓が片づけなかった
 ときは誰も拾わないので、回答から15分たっても残っていれば、サーバーが `claude -p` を
 1回だけ起動する。起動するClaudeに渡すのはCALMの記録の道具だけで、ファイルも
-コマンドも触れない。
+コマンドも触れない。CALMの記録のうちできることも、サーバー側で絞る（record_only.py）。
 
 見回りはしない。回答か返事の保存・セッションの終了・サーバーの起動のたびに残りを数え、
-次に期限が来る時刻のタイマーを1本だけ持つ。1件の起動は1回までで、片づかなかった件は
-引き取りの印を外し、次に開いた窓が拾う。`claude` が無い環境では何もしない。
+次に期限が来る時刻のタイマーを1本だけ持つ。1件の起動は1回まで、1日に渡すのは
+MAX_ITEMS_PER_DAY件までで、片づかなかった件は引き取りの印を外し、次に開いた窓が拾う。
+起動に失敗したらBACKOFF_SECONDSのあいだ起動しない。`claude` が無い環境では何もしない。
 `CALM_UNATTENDED_PICKUP=0` で止められる。
 """
 
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import os
 import shutil
@@ -26,6 +28,7 @@ from pathlib import Path
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from src.db import get_connection
+from src.infra.session_identity import RECORD_ONLY_ENV
 from src.services import recorder_launcher_service, session_ledger_service
 from src.services.board_service import OPEN_QUESTION_SQL
 
@@ -40,15 +43,20 @@ RUN_TIMEOUT_SECONDS = 10 * 60
 # これより古い回答は拾わない
 PICKUP_DAYS = 7
 MAX_PER_RUN = 10
+MAX_ITEMS_PER_DAY = 30
+BACKOFF_SECONDS = 60 * 60
+# 窓と取り合って負けたときに数え直すまでの時間
+RETRY_SECONDS = 60
 MODEL = "sonnet"
+# 引き取りの印の持ち主。DONE_OWNERは、記録することが無いと確かめ終えた掲示板の返事
 OWNER = "unattended"
+DONE_OWNER = "unattended:done"
 
 INSTRUCTIONS_PATH = Path("hooks") / "unattended_pickup_instructions.md"
 # 記録に要る道具だけ。これ以外は --permission-mode dontAsk で断られる
 ALLOWED_TOOLS = (
     "search", "find_answers", "get_by_ids", "get_asks", "get_activities", "get_topics",
-    "get_decisions", "get_logs", "add_decisions", "add_logs", "resolve_ask",
-    "update_activity",
+    "get_decisions", "get_logs", "add_decisions", "resolve_ask", "update_activity",
 )
 # 呼び出し元の会話の中にいると誤解させる変数は、起動するClaudeに引き継がない
 _STRIPPED_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID",
@@ -60,6 +68,7 @@ _evaluating = threading.Lock()
 _timer: threading.Timer | None = None
 _running = False
 _enabled = False
+_blocked_until = 0.0
 
 
 def enable() -> None:
@@ -156,15 +165,41 @@ def _unsettled(conn, pickup_from: float) -> list[tuple[str, int, float]]:
     return [("ask", r[0], _epoch(r[1])) for r in asks] + [("board", r[0], _epoch(r[1])) for r in replies]
 
 
-def _plan(now: float) -> tuple[list[tuple[str, int]], float | None]:
-    """今渡す件と、次に数え直す時刻。"""
+def _takeable_at(conn, kind: str, saved_at: float, claim: tuple[str, float] | None) -> float | None:
+    """記録役が引き取ってよくなる時刻。窓に任せきる件はNone。"""
+    ready_at = saved_at + DELAY_SECONDS
+    if claim and not session_ledger_service.is_cli_session_gone(conn, claim[0]):
+        if kind == "board":
+            # 返事は起きた窓が読んだら片づき（問いは開いたままでよい）
+            return None
+        ready_at = max(ready_at, claim[1] + CLAIM_FRESH_SECONDS)
+    return ready_at
+
+
+def _handed_over_today(now: float) -> list[float]:
+    """この24時間に記録役へ渡した件の、渡した時刻。"""
+    times = []
+    for marker in ask_wake._dir("unattended_done").iterdir():
+        try:
+            at = marker.stat().st_mtime
+        except OSError:
+            continue
+        if now - at < 86400:
+            times.append(at)
+    return times
+
+
+def _plan(now: float) -> tuple[list[tuple[str, int, float]], float | None]:
+    """今渡す件(種類, id, 保存された時刻)と、次に数え直す時刻。"""
     pickup_from = ask_wake.pickup_since(now, OWNER)
-    due: list[tuple[str, int]] = []
+    due: list[tuple[str, int, float]] = []
     later: list[float] = []
     conn = get_connection()
     try:
         for kind, item_id, saved_at in _unsettled(conn, pickup_from):
             claim = _claim(kind, item_id)
+            if claim and claim[0] == DONE_OWNER:
+                continue
             if claim and claim[0] == OWNER:
                 # 起動した側が後始末の前に落ちた印は、期限を過ぎたら外して窓に返す
                 if now - claim[1] >= RUN_TIMEOUT_SECONDS:
@@ -176,19 +211,22 @@ def _plan(now: float) -> tuple[list[tuple[str, int]], float | None]:
                 continue
             if kind == "board" and ask_wake.was_read(item_id):
                 continue
-            ready_at = saved_at + DELAY_SECONDS
-            if claim and not session_ledger_service.is_cli_session_gone(conn, claim[0]):
-                if kind == "board":
-                    # 返事は起きた窓が読んだら片づき（問いは開いたままでよい）
-                    continue
-                ready_at = max(ready_at, claim[1] + CLAIM_FRESH_SECONDS)
+            ready_at = _takeable_at(conn, kind, saved_at, claim)
+            if ready_at is None:
+                continue
             if ready_at <= now:
-                due.append((kind, item_id))
+                due.append((kind, item_id, saved_at))
             else:
                 later.append(ready_at)
     finally:
         conn.close()
-    return due[:MAX_PER_RUN], min(later, default=None)
+    if due:
+        today = _handed_over_today(now)
+        room = max(0, MAX_ITEMS_PER_DAY - len(today))
+        if room == 0:
+            later.append(min(today) + 86400)
+        due = due[:min(room, MAX_PER_RUN)]
+    return due, min(later, default=None)
 
 
 def _evaluate() -> None:
@@ -203,26 +241,46 @@ def _evaluate() -> None:
             if _claude_path() is None:
                 return
             now = time.time()
+            if now < _blocked_until:
+                _arm(_blocked_until - now)
+                return
             due, next_at = _plan(now)
-            taken = [item for item in due if _take(*item)]
+            taken = [(kind, item_id) for kind, item_id, saved_at in due if _take(kind, item_id, saved_at)]
             if taken:
                 with _lock:
                     _running = True
                 threading.Thread(target=_run, args=(taken,), daemon=True).start()
+            elif due:
+                _arm(RETRY_SECONDS)
             elif next_at is not None:
                 _arm(max(1.0, next_at - now))
         except Exception:  # noqa: BLE001
             logger.warning("unattended pickup failed", exc_info=True)
 
 
-def _take(kind: str, item_id: int) -> bool:
-    """引き取りの印を取り、渡した印を残す。窓と同時に取りに行って負けたらFalse。"""
-    if _marker(kind, item_id).exists():
+def _take(kind: str, item_id: int, saved_at: float) -> bool:
+    """渡した印と引き取りの印を取る。ほかのサーバーや窓に先を越されたらFalse。"""
+    marker = _marker(kind, item_id)
+    try:
+        # 排他作成。同じDBを見るサーバーが2つ同時に数えても、渡すのは1つだけ
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
         return False
-    _drop_claim(kind, item_id)
+    claim = _claim(kind, item_id)
+    if claim:
+        conn = get_connection()
+        try:
+            ready_at = _takeable_at(conn, kind, saved_at, claim)
+        finally:
+            conn.close()
+        # 数えた後に窓が引き取った
+        if ready_at is None or ready_at > time.time():
+            marker.unlink(missing_ok=True)
+            return False
+        _drop_claim(kind, item_id)
     if not ask_wake.claim(item_id, OWNER, kind):
+        marker.unlink(missing_ok=True)
         return False
-    _marker(kind, item_id).touch()
     return True
 
 
@@ -238,24 +296,48 @@ def build_prompt(items: list[tuple[str, int]]) -> str:
 
 
 def build_command(claude: str, run_dir: Path, calm_root: Path) -> list[str]:
-    mcp = recorder_launcher_service.write_mcp_json(run_dir, calm_root)
+    config = recorder_launcher_service.build_mcp_config(calm_root)
+    # launcherがこの値を見て、サーバーに「記録だけの呼び出し」と伝える
+    config["mcpServers"]["calm"].setdefault("env", {})[RECORD_ONLY_ENV] = "1"
+    mcp = run_dir / "mcp.json"
+    mcp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     return [
         claude, "-p",
         "--model", MODEL,
-        # ユーザーの設定・プラグインのhookを読ませない
-        "--setting-sources", "project",
+        # ユーザーの設定・CLAUDE.md・プラグインのhookを読ませない
+        "--setting-sources", "",
         "--strict-mcp-config", "--mcp-config", str(mcp),
         "--tools", "",
         "--allowedTools",
         ",".join(f"{recorder_launcher_service.MCP_TOOL_PREFIX}{name}" for name in ALLOWED_TOOLS),
         "--permission-mode", "dontAsk",
         "--no-session-persistence",
-        "--append-system-prompt", (calm_root / INSTRUCTIONS_PATH).read_text(encoding="utf-8"),
+        "--output-format", "stream-json", "--verbose",
+        # 引数で本文を渡すと、Windowsのclaude.cmdは1行目で切る
+        "--append-system-prompt-file", str(calm_root / INSTRUCTIONS_PATH),
     ]
 
 
+def _calm_answered(stdout: str) -> bool:
+    """CALMの道具が1回でもエラーでない結果を返したか。CALMに繋がらなくてもclaudeは正常に終わる。"""
+    called: set[str] = set()
+    for line in stdout.splitlines():
+        try:
+            content = json.loads(line)["message"]["content"]
+            for block in content:
+                if block.get("type") == "tool_use":
+                    if block["name"].startswith(recorder_launcher_service.MCP_TOOL_PREFIX):
+                        called.add(block["id"])
+                elif block.get("type") == "tool_result":
+                    if block.get("tool_use_id") in called and not block.get("is_error"):
+                        return True
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return False
+
+
 def _launch(items: list[tuple[str, int]]) -> bool:
-    """記録役を1回動かし、正常に終わればTrue。出力はlast.logに残す。"""
+    """記録役を1回動かし、CALMを使って正常に終わればTrue。出力はlast.logに残す。"""
     claude = _claude_path()
     if claude is None:
         return False
@@ -278,17 +360,20 @@ def _launch(items: list[tuple[str, int]]) -> bool:
     (run_dir / "last.log").write_text(
         f"items={items}\nexit={result.returncode}\n{result.stdout}\n{result.stderr}", encoding="utf-8"
     )
-    return result.returncode == 0
+    return result.returncode == 0 and _calm_answered(result.stdout)
 
 
 def _run(items: list[tuple[str, int]]) -> None:
-    global _running
+    global _running, _blocked_until
     ok = False
     try:
         logger.info("unattended pickup: launching claude for %s", items)
         ok = _launch(items)
     except Exception:  # noqa: BLE001
         logger.warning("unattended pickup: claude did not finish", exc_info=True)
+    if not ok:
+        # 未ログイン・使用量の上限などで落ちる間に、残りの件の1回を使い切らない
+        _blocked_until = time.time() + BACKOFF_SECONDS
     try:
         _give_back(items, ok)
     finally:
@@ -305,6 +390,10 @@ def _give_back(items: list[tuple[str, int]], ok: bool) -> None:
     finally:
         conn.close()
     for kind, item_id in items:
-        # 返事は、問いを閉じずに「記録することは無い」で終わってよい
-        if (kind, item_id) in left and (kind == "ask" or not ok):
+        if (kind, item_id) not in left:
+            continue
+        if kind == "board" and ok:
+            # 返事は、問いを閉じずに「記録することは無い」で終わってよい
+            ask_wake._claim_path(item_id, kind).write_text(DONE_OWNER, encoding="utf-8")
+        else:
             _drop_claim(kind, item_id)

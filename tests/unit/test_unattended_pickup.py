@@ -1,4 +1,5 @@
 """誰も片づけない回答と返事を記録役に渡す（unattended_pickup）のテスト。"""
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import pytest
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from src.db import get_connection
-from src.services import ask_service, discussion_log_service, unattended_pickup
+from src.services import ask_service, discussion_log_service, record_only, unattended_pickup
 from src.services.activity_service import add_activity
 from src.services.topic_service import add_topic
 
@@ -17,8 +18,11 @@ LATER = unattended_pickup.DELAY_SECONDS + 60
 
 @pytest.fixture(autouse=True)
 def _state(temp_db, tmp_path, monkeypatch):
+    monkeypatch.delenv(unattended_pickup.ENABLE_ENV, raising=False)
+    monkeypatch.setattr(unattended_pickup, "_enabled", False)
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path / "state")
     monkeypatch.setattr(unattended_pickup, "_claude_path", lambda: "/usr/bin/claude")
+    monkeypatch.setattr(unattended_pickup, "_blocked_until", 0.0)
     # 仕組みを入れた後に保存された回答だけを拾うので、起点を先に作っておく
     ask_wake.pickup_since(time.time(), unattended_pickup.OWNER)
     marker = next((tmp_path / "state").glob("**/since_unattended_*"))
@@ -47,6 +51,14 @@ def _board_reply() -> int:
     return reply
 
 
+def _due(now):
+    return [(kind, item_id) for kind, item_id, _ in unattended_pickup._plan(now)[0]]
+
+
+def _take(kind, item_id):
+    return unattended_pickup._take(kind, item_id, time.time() - LATER)
+
+
 def _set_claim(kind, item_id, owner, age):
     assert ask_wake.claim(item_id, owner, kind)
     at = time.time() - age
@@ -68,9 +80,7 @@ def test_answer_and_reply_left_alone_are_due():
     ask_id = _answered_ask()
     reply_id = _board_reply()
 
-    due, _ = unattended_pickup._plan(time.time() + LATER)
-
-    assert due == [("ask", ask_id), ("board", reply_id)]
+    assert _due(time.time() + LATER) == [("ask", ask_id), ("board", reply_id)]
 
 
 def test_answer_from_before_the_feature_is_left():
@@ -104,39 +114,91 @@ def test_stale_ask_claim_is_taken_over():
     ask_id = _answered_ask()
     _set_claim("ask", ask_id, "window", age=unattended_pickup.CLAIM_FRESH_SECONDS)
 
-    due, _ = unattended_pickup._plan(time.time() + LATER)
-
-    assert due == [("ask", ask_id)]
-    assert unattended_pickup._take("ask", ask_id)
+    assert _due(time.time() + LATER) == [("ask", ask_id)]
+    assert _take("ask", ask_id)
     assert ask_wake._claim_path(ask_id).read_text(encoding="utf-8") == unattended_pickup.OWNER
 
 
 def test_each_item_is_handed_over_only_once():
     ask_id = _answered_ask()
-    assert unattended_pickup._take("ask", ask_id)
+    assert _take("ask", ask_id)
 
     # 片づかずに終わると印を返し（窓が拾える）、記録役にはもう渡さない
     unattended_pickup._give_back([("ask", ask_id)], ok=True)
 
     assert not ask_wake.is_claimed(ask_id)
     assert unattended_pickup._plan(time.time() + LATER) == ([], None)
-    assert not unattended_pickup._take("ask", ask_id)
+    assert not _take("ask", ask_id)
 
 
 def test_reply_with_nothing_to_record_stays_taken():
     reply_id = _board_reply()
-    assert unattended_pickup._take("board", reply_id)
+    assert _take("board", reply_id)
 
     unattended_pickup._give_back([("board", reply_id)], ok=True)
+
+    # 後で数え直しても印は外れない（窓を起こさず、記録役にも渡さない）
+    assert unattended_pickup._plan(time.time() + LATER) == ([], None)
     assert ask_wake.is_claimed(reply_id, "board")
 
+
+def test_reply_from_a_failed_run_goes_back_to_windows():
+    reply_id = _board_reply()
+    assert _take("board", reply_id)
+
     unattended_pickup._give_back([("board", reply_id)], ok=False)
+
     assert not ask_wake.is_claimed(reply_id, "board")
+
+
+def test_take_backs_off_when_a_window_claimed_meanwhile():
+    reply_id = _board_reply()
+    _set_claim("board", reply_id, "window", age=0)
+
+    assert not _take("board", reply_id)
+
+    assert ask_wake._claim_path(reply_id, "board").read_text(encoding="utf-8") == "window"
+    assert not unattended_pickup._marker("board", reply_id).exists()
+
+
+def test_second_take_of_the_same_item_loses():
+    ask_id = _answered_ask()
+
+    assert _take("ask", ask_id)
+    assert not _take("ask", ask_id)
+
+
+def test_daily_cap_holds_the_rest(monkeypatch):
+    _answered_ask()
+    second = _answered_ask("もう1つは？")
+    monkeypatch.setattr(unattended_pickup, "MAX_ITEMS_PER_DAY", 1)
+    assert _take("ask", second)
+
+    due, next_at = unattended_pickup._plan(time.time() + LATER)
+
+    assert due == []
+    assert next_at is not None
+
+
+def test_failed_run_stops_launching_for_a_while(monkeypatch):
+    ask_id = _answered_ask()
+    assert _take("ask", ask_id)
+    later_id = _answered_ask("もう1つは？")
+    monkeypatch.setattr(unattended_pickup, "_launch", lambda items: False)
+    monkeypatch.setattr(unattended_pickup, "DELAY_SECONDS", 0)
+    armed = []
+    monkeypatch.setattr(unattended_pickup, "_arm", armed.append)
+
+    unattended_pickup._run([("ask", ask_id)])
+    unattended_pickup._evaluate()
+
+    assert armed[-1] > unattended_pickup.BACKOFF_SECONDS - 60
+    assert not unattended_pickup._marker("ask", later_id).exists()
 
 
 def test_claim_left_by_a_dead_run_is_returned():
     ask_id = _answered_ask()
-    assert unattended_pickup._take("ask", ask_id)
+    assert _take("ask", ask_id)
 
     unattended_pickup._plan(time.time() + unattended_pickup.RUN_TIMEOUT_SECONDS + 1)
 
@@ -159,7 +221,7 @@ def test_launch_passes_only_record_tools(monkeypatch):
 
     def fake_run(argv, **kwargs):
         calls.append((argv, kwargs))
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return SimpleNamespace(returncode=0, stdout=_stream(is_error=False), stderr="")
 
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setattr(unattended_pickup.subprocess, "run", fake_run)
@@ -169,12 +231,57 @@ def test_launch_passes_only_record_tools(monkeypatch):
     argv, kwargs = calls[0]
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
-    assert argv[argv.index("--setting-sources") + 1] == "project"
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    with open(argv[argv.index("--mcp-config") + 1], encoding="utf-8") as f:
+        assert json.load(f)["mcpServers"]["calm"]["env"]["CALM_RECORD_ONLY"] == "1"
+    assert os.path.isfile(argv[argv.index("--append-system-prompt-file") + 1])
     allowed = argv[argv.index("--allowedTools") + 1].split(",")
     assert all(name.startswith("mcp__calm__") for name in allowed)
-    assert "mcp__calm__add_decisions" in allowed and "mcp__calm__add_ask" not in allowed
+    assert "mcp__calm__add_decisions" in allowed
+    assert "mcp__calm__add_ask" not in allowed and "mcp__calm__add_logs" not in allowed
     assert "CLAUDECODE" not in kwargs["env"]
     assert "7" in kwargs["input"] and "9" in kwargs["input"]
+
+
+def _stream(is_error):
+    use = {"type": "tool_use", "id": "t1", "name": "mcp__calm__get_by_ids"}
+    result = {"type": "tool_result", "tool_use_id": "t1", "is_error": is_error}
+    return "\n".join(json.dumps(e) for e in [
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"content": [use]}},
+        {"type": "user", "message": {"content": [result]}},
+        {"type": "result", "subtype": "success"},
+    ])
+
+
+@pytest.mark.parametrize("stdout", ["", "ok", _stream(is_error=True)])
+def test_run_that_never_reached_calm_is_a_failure(stdout, monkeypatch):
+    monkeypatch.setattr(
+        unattended_pickup.subprocess, "run",
+        lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout=stdout, stderr=""),
+    )
+
+    assert not unattended_pickup._launch([("ask", 7)])
+
+
+def test_record_only_caller_cannot_answer_or_close(monkeypatch):
+    activity = add_activity(title="作業", description="d", tags=["domain:test"], check_in=False)
+    ask_id = ask_service.add_ask("どちら？", [activity["activity_id"]], ["domain:test"])["id"]
+    items = [{"answers_asks": [ask_id]}]
+    assert record_only.check_resolve_ask("answer") is None
+    assert record_only.check_add_decisions(items) is None
+
+    monkeypatch.setattr(record_only, "is_record_only_caller", lambda: True)
+
+    assert record_only.check_resolve_ask("answer")["error"]
+    assert record_only.check_resolve_ask("triage") is None
+    assert record_only.check_add_decisions(items)["error"]
+    assert record_only.check_add_decisions([{"resolves": [1]}])["error"]
+    assert record_only.check_update_activity({"status": "completed"})["error"]
+    assert record_only.check_update_activity({"status": None}) is None
+
+    assert "error" not in ask_service.answer_ask(ask_id, "Aで")
+    assert record_only.check_add_decisions(items) is None
 
 
 def test_notify_does_nothing_until_a_server_enables_it():

@@ -53,6 +53,7 @@ from src.services import (
     pin_service,
     precedent_pull_service,
     reask_detection_service,
+    record_only,
     relation_service,
     response_budget,
     retract_service,
@@ -590,6 +591,8 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
+    if refused := record_only.check_add_decisions(items):
+        return refused
     caller = get_caller_session_id()
     result = decision_service.add_decisions(items, caller_session_id=caller)
     if "error" not in result:
@@ -1321,6 +1324,13 @@ def update_activity(
         （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
+    others = dict(
+        status=status, title=title, tags=tags, closed_by=closed_by, closed_reason=closed_reason,
+        move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
+        stop_reason=stop_reason, stop_holder=stop_holder,
+    )
+    if refused := record_only.check_update_activity(others):
+        return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
     result = activity_service.update_activity(
@@ -2867,6 +2877,8 @@ def resolve_ask(
         return _resolve_ask_error(
             f"action={action!r} does not take: {', '.join(extra)}"
         )
+    if refused := record_only.check_resolve_ask(action):
+        return refused
     session_id = get_caller_session_id()
     if action == "answer":
         if decision_id is not None:

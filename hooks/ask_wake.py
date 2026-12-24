@@ -313,7 +313,7 @@ def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
 
 def cleanup_claims(now: float | None = None) -> None:
     now = time.time() if now is None else now
-    for name in ("ask_claims", "board_claims", "ask_idle"):
+    for name in ("ask_claims", "board_claims", "ask_idle", "board_read", "unattended_done"):
         try:
             for f in _dir(name).iterdir():
                 try:

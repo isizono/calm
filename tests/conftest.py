@@ -36,6 +36,16 @@ def _isolate_habits_rules_projection(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _disable_unattended_pickup(monkeypatch):
+    """テストが起動するサーバーから、実際の`claude -p`が起動しないようにする。
+
+    サーバーの起動経路を通るテストがあると、以降のテストで回答を保存するたびに
+    タイマーが走り、実行環境のclaudeを起動しうる。
+    """
+    monkeypatch.setenv("CALM_UNATTENDED_PICKUP", "0")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_relay_state_dir(tmp_path, monkeypatch):
     """relay の状態ディレクトリをテストごとの一時パスへ強制する。
 

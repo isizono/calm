@@ -31,6 +31,8 @@ from src.infra.plugin_install import resolve_installed_plugin_root
 from src.infra.session_identity import (
     HARNESS_CLAUDE_CODE,
     HARNESS_CODEX,
+    RECORD_ONLY_ENV,
+    RECORD_ONLY_HEADER,
     ancestor_pids,
     detect_harness_by_ancestry,
     nearest_agent_cli_pid,
@@ -875,10 +877,11 @@ async def _bridge(state: "_StdinBridgeState") -> None:
     # 接続が、手動プロキシ設定はあるが環境変数が無い環境で社内プロキシへ
     # 誤って送られるのを防ぐため（リモートモードはプロキシ経由が必要な
     # 場合があるため既定どおりtrust_env=Trueのままにする）。
+    headers = {BRIDGE_SESSION_HEADER: _session_id}
+    if os.environ.get(RECORD_ONLY_ENV) == "1":
+        headers[RECORD_ONLY_HEADER] = "1"
     http_client = httpx2.AsyncClient(
-        headers={
-            BRIDGE_SESSION_HEADER: _session_id,
-        },
+        headers=headers,
         timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
         trust_env=not _IS_LOCAL,
     )
