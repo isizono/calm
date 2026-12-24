@@ -539,7 +539,7 @@ def add_logs(items: list[dict]) -> dict:
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
           activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
-        - question_to (str): 掲示板(boardタグ)の問いにする。呼んだ相手の名前、呼んでいなければ"なし"
+        - question_to (str): 掲示板(boardタグ)の問いにする。答えてほしい相手の別名(待機中でも起きる)。決まらない・もういなければ"なし"
         - reply_to (int): 返事先の問いのログid
         - closes_questions (list[int]): 答えを受け入れて閉じる問いのログid
 

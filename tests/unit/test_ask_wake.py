@@ -5,6 +5,7 @@
 """
 import io
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -13,8 +14,18 @@ from hooks import ask_self_action_hook as self_hook
 from hooks import ask_waiter_hook as waiter
 from hooks import ask_wake
 from hooks.hook_state import HookState
-from src.services import ask_service
+from src.db import get_connection
+from src.services import (
+    ask_handover_service,
+    ask_service,
+    session_ledger_service,
+    session_registry_service,
+)
 from src.services.activity_service import add_activity
+from src.services.decision_service import add_decisions
+from src.services.discussion_log_service import add_logs
+from src.services.retract_service import retract
+from src.services.topic_service import add_topic
 
 A = "sess-a"
 B = "sess-b"
@@ -24,6 +35,7 @@ B = "sess-b"
 def _isolate(tmp_path, monkeypatch, temp_db, disable_embedding):
     monkeypatch.setenv("HOOK_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("CALM_DB_PATH", temp_db)
+    monkeypatch.setenv("CALM_SESSION_REGISTRY_PATH", str(tmp_path / "aliases.json"))
     monkeypatch.delenv("CLAUDE_PID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
     monkeypatch.setattr(waiter, "is_remote_connection", lambda: False)
@@ -474,3 +486,363 @@ class TestSelfActionByRecords:
         self._close_with_decision(act, ask_id)
         self._run(A, "add_decisions", {"items": [{"decision": "d"}]}, {"created": [{"decision_id": 4242}]})
         assert not ask_wake.is_claimed(ask_id)
+
+
+# --- 掲示板の投稿で起こす ---
+
+
+@pytest.fixture
+def clis(monkeypatch):
+    """bridge id -> CLIの表示情報。台帳と別名の対応表は本物の書き込み関数で作る。"""
+    known: dict[str, dict] = {}
+    monkeypatch.setattr(session_ledger_service, "resolve_cli_session", known.get)
+    monkeypatch.setattr(session_registry_service.session_identity, "resolve_cli_session", known.get)
+    monkeypatch.setattr(
+        session_registry_service.cli_session,
+        "read_cli_session",
+        lambda pid: next((c for c in known.values() if c["cli_pid"] == pid), None),
+    )
+    monkeypatch.setattr(session_registry_service, "is_process_alive", lambda pid: True)
+    return known
+
+
+def _window(clis, session: str, act: int, *, bridge: str | None = None, title="設定を直す") -> str:
+    """actにcheck_inした窓を作り、bridge id（MCP側の識別子）を返す。"""
+    bridge = bridge or f"bridge-{session}"
+    pid = 1000 + len(clis)
+    clis[bridge] = {"cli_session_id": session, "cli_pid": pid, "name": f"cli-{pid}", "cwd": "/x"}
+    session_ledger_service.register(
+        bridge, id_kind="bridge", harness="claude_code", host="h", mode="interactive"
+    )
+    session_ledger_service.record_checkin(bridge, act)
+    session_registry_service.register_checkin(
+        bridge_session_id=bridge, activity_id=act, activity_title=title, activity_status="pending"
+    )
+    HookState(session).set_checked_in_activity(act)
+    return bridge
+
+
+def _board() -> int:
+    return add_topic("掲示板", "d", ["domain:test", "board"])["topic_id"]
+
+
+def _post(topic: int, bridge: str | None, title: str, **marks) -> int:
+    result = add_logs(
+        [{"topic_id": topic, "content": "本文", "title": title, **marks}], caller_session_id=bridge
+    )
+    assert not result["errors"], result["errors"]
+    return result["created"][0]["log_id"]
+
+
+def _read_line(post_id: int, title: str) -> str:
+    """投稿を読んだときに会話の記録に残る1行。"""
+    return json.dumps({"log_id": post_id, "title": title}, ensure_ascii=False) + "\n"
+
+
+def _wait(session: str, *effects, transcript=None) -> tuple[int, str]:
+    """待ち始めて、1周ごとにeffectsを起こす。起きなければ新しいStopに置き換わって抜ける。"""
+    sleep, now = _clock(*effects, None, None, None, lambda: HookState(session).set_ask_waiter_gen("next"))
+    payload = {"session_id": session, "hook_event_name": "Stop", "transcript_path": transcript}
+    stderr = io.StringIO()
+    with patch.object(waiter.sys, "stdin", io.StringIO(json.dumps(payload))), \
+         patch.object(waiter.sys, "stderr", stderr):
+        code = waiter.main(sleep=sleep, now=now)
+    return code, stderr.getvalue()
+
+
+TAKEOVER_CASES = pytest.mark.parametrize(
+    ("kind", "registry_row"),
+    [("reply", True), ("reply", False), ("question", True), ("question", False)],
+)
+
+
+def _takeover_scene(clis, kind: str, registry_row: bool):
+    """同じ作業の「前の窓」が出した問い（reply）か宛てられた問い（question）を用意する。
+    (作業id, 前の窓のbridge id, 3つ目の窓からの投稿) を返す。"""
+    act, topic = _activity(), _board()
+    gone = _window(clis, "gone", act, title="前の窓")
+    _window(clis, A, act)
+    outsider = _window(clis, B, _activity(), title="別の作業")
+    alias = "前の窓"
+    if not registry_row:
+        # 対応表から消えた後は、作業から作られる別名でしか宛先を辿れない
+        alias = "設定を直す-9"
+        clis.pop(gone)
+    if kind == "reply":
+        q = _post(topic, gone, "[x] 問い", question_to="なし")
+        return act, gone, lambda: _post(topic, outsider, "[b] 返事", reply_to=q)
+    return act, gone, lambda: _post(topic, outsider, "[b] 宛てた問い", question_to=alias)
+
+
+class TestBoardWake:
+    def test_reply_to_my_question_wakes_once(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        other = _window(clis, B, _activity())
+        q = _post(topic, me, "[a] どっちにする?", question_to="なし")
+        made = {}
+        code, stderr = _wait(A, lambda: made.update(r=_post(topic, other, "[b] 右がいい", reply_to=q)))
+        assert code == 2
+        assert f"log {q}" in stderr and f"log {made['r']}" in stderr and "closes_questions" in stderr
+        assert _wait(A) == (0, "")
+
+    def test_question_to_my_alias_wakes(self, clis):
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        code, stderr = _wait(A, lambda: _post(topic, other, "[b] これ分かる?", question_to="設定を直す"))
+        assert code == 2 and "これ分かる?" in stderr and "reply_to" in stderr
+
+    def test_my_post_unmarked_post_and_others_do_not_wake(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+
+        def _posts():
+            _post(topic, me, "[a] 自分への問い", question_to="設定を直す")
+            _post(topic, other, "[b] 周知")
+            _post(topic, other, "[b] 誰か分かる?", question_to="なし")
+            _post(topic, other, "[b] 他の人へ", question_to="別の作業")
+            q = _post(topic, other, "[b] 他人の問い", question_to="なし")
+            _post(topic, me, "[c] 他人の問いへの返事", reply_to=q)
+
+        assert _wait(A, _posts) == (0, "")
+
+    @pytest.mark.parametrize("escapes", [0, 1, 2])
+    @pytest.mark.parametrize("ensure_ascii", [True, False])
+    def test_post_already_in_transcript_does_not_wake(self, clis, tmp_path, escapes, ensure_ascii):
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        title = '[b] "これ"分かる?'
+        written = title
+        for _ in range(escapes):
+            written = json.dumps(written, ensure_ascii=ensure_ascii)[1:-1]
+        transcript = tmp_path / "t.jsonl"
+
+        def ask():
+            post_id = _post(topic, other, title, question_to="設定を直す")
+            transcript.write_text(f'{{"id_raw": {post_id}, "title": "{written}"}}\n', encoding="utf-8")
+
+        assert _wait(A, ask, transcript=str(transcript)) == (0, "")
+        # 同じ投稿でも、記録に題が無い（読めない）なら起きる
+        assert _wait(A, transcript=str(tmp_path / "missing"))[0] == 2
+
+    def test_retracted_and_closed_do_not_wake(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+
+        def _posts():
+            retract("log", [_post(topic, other, "[b] 取り消す返事", reply_to=q)])
+            retract("log", [_post(topic, other, "[b] 取り消す問い", question_to="設定を直す")])
+            closed = _post(topic, other, "[b] 閉じた問い", question_to="設定を直す")
+            result = add_decisions(
+                [{"topic_id": topic, "decision": "d", "reason": "r", "closes_questions": [closed]}],
+                caller_session_id=other,
+            )
+            assert not result["errors"], result["errors"]
+
+        assert _wait(A, _posts) == (0, "")
+
+    def test_reply_from_before_the_feature_does_not_wake(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        old = _post(topic, None, "[b] 昔の返事", reply_to=q)
+        conn = get_connection()
+        conn.execute("UPDATE discussion_logs SET created_at = datetime('now', '-1 hour') WHERE id = ?", (old,))
+        conn.commit()
+        conn.close()
+        ask_wake.pickup_since(time.time(), kind="board")
+        assert _wait(A) == (0, "")
+        new = _post(topic, None, "[b] 今の返事", reply_to=q)
+        code, stderr = _wait(A)
+        assert code == 2 and f"log {new}" in stderr and f"log {old}" not in stderr
+
+    def test_reply_after_reconnect_still_wakes_the_asker(self, clis):
+        act, topic = _activity(), _board()
+        old = _window(clis, A, act)
+        q = _post(topic, old, "[a] 問い", question_to="なし")
+        _window(clis, A, act, bridge="bridge-a-again")
+        code, _ = _wait(A, lambda: _post(topic, None, "[b] 返事", reply_to=q))
+        assert code == 2
+
+    @pytest.mark.parametrize(("kind", "registry_row"), [("reply", True), ("reply", False), ("question", True)])
+    def test_post_is_not_taken_over_while_the_other_window_is_alive(self, clis, kind, registry_row):
+        _, _, post = _takeover_scene(clis, kind, registry_row)
+        assert _wait(A, post) == (0, "")
+
+    @TAKEOVER_CASES
+    def test_takeover_yields_to_the_later_waiter(self, clis, kind, registry_row):
+        act, gone, post = _takeover_scene(clis, kind, registry_row)
+        session_ledger_service.mark_ended(gone, "unregister")
+        ask_wake.register_waiter(act, "newer", "g", 10**6)
+        assert _wait(A, post) == (0, "")
+
+    @TAKEOVER_CASES
+    def test_window_of_another_activity_does_not_take_over(self, clis, kind, registry_row):
+        _, gone, post = _takeover_scene(clis, kind, registry_row)
+        third = add_activity(title="第三の作業", description="d", tags=["domain:test"], check_in=False)
+        _window(clis, "third", third["activity_id"], title="第三の作業")
+        session_ledger_service.mark_ended(gone, "unregister")
+        assert _wait("third", post) == (0, "")
+
+    @TAKEOVER_CASES
+    def test_waiter_in_the_same_activity_takes_over(self, clis, kind, registry_row):
+        _, gone, post = _takeover_scene(clis, kind, registry_row)
+        session_ledger_service.mark_ended(gone, "unregister")
+        code, stderr = _wait(A, post)
+        assert code == 2 and "引き取る" in stderr
+
+    @pytest.mark.parametrize("content", [None, "{broken", "[]"])
+    def test_unreadable_registry_still_takes_over_derived_alias(self, clis, tmp_path, content):
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        registry = tmp_path / "aliases.json"
+
+        def post():
+            _post(topic, other, "[b] 宛てた問い", question_to="設定を直す-9")
+            if content is None:
+                registry.unlink()
+            else:
+                registry.write_text(content, encoding="utf-8")
+
+        code, stderr = _wait(A, post)
+        assert code == 2 and "引き取る" in stderr
+
+    def test_ledger_and_registry_are_not_read_for_unrelated_posts(self, clis, monkeypatch):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        calls, sql = [], []
+        connect = waiter._connect
+
+        def _traced(path):
+            conn = connect(path)
+            conn.set_trace_callback(sql.append)
+            return conn
+
+        def _spy(module, name):
+            real = getattr(module, name)
+            monkeypatch.setattr(module, name, lambda *a: calls.append(name) or real(*a))
+
+        def _posts():
+            _post(topic, me, "[a] 自分の問い", question_to="別の作業")
+            q = _post(topic, other, "[b] 他人の問い", question_to="なし")
+            _post(topic, None, "[c] 他人の問いへの返事", reply_to=q)
+            claimed = _post(topic, other, "[b] 引き取り済み", question_to="設定を直す")
+            ask_wake.claim(claimed, B, "board")
+            _spy(session_registry_service, "registry_path")
+            _spy(ask_handover_service, "live_session_rows")
+            monkeypatch.setattr(waiter, "_connect", _traced)
+
+        assert _wait(A, _posts) == (0, "")
+        assert calls == []
+        # 台帳の全件読み（WHEREの無いsessionsのSELECT）が無い
+        assert sql and not [q for q in sql if "FROM sessions" in q and "WHERE" not in q]
+
+    def test_claimed_post_does_not_wake_another_window(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        r = _post(topic, None, "[b] 返事", reply_to=q)
+        ask_wake.pickup_since(0, kind="board")
+        assert ask_wake.claim(r, B, "board")
+        assert _wait(A) == (0, "")
+
+    def test_ask_claim_with_the_same_number_does_not_block_the_post(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        made = {}
+
+        def _reply():
+            made["r"] = _post(topic, None, "[b] 返事", reply_to=q)
+            ask_wake.claim(made["r"], B)
+
+        code, stderr = _wait(A, _reply)
+        assert code == 2 and f"log {made['r']}" in stderr
+
+    def test_board_failure_does_not_stop_ask_waiting(self, clis, monkeypatch):
+        act = _activity()
+        ask_id = _ask(act)
+        _window(clis, A, act)
+
+        def _broken(*args):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(waiter, "_board_posts", _broken)
+        code, stderr = _wait(A, lambda: ask_service.answer_ask(ask_id, "それで"))
+        assert code == 2 and f"#{ask_id}" in stderr
+
+    def test_old_board_claims_are_cleaned(self):
+        assert ask_wake.claim(5, A, "board")
+        ask_wake.cleanup_claims(10**12)
+        assert not ask_wake.is_claimed(5, "board")
+
+    def test_reply_to_my_closed_question_does_not_wake(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+
+        def _posts():
+            _post(topic, me, "[a] 解決した", closes_questions=[q])
+            _post(topic, None, "[b] 遅れた返事", reply_to=q)
+
+        assert _wait(A, _posts) == (0, "")
+
+    def test_my_own_reply_to_my_question_is_skipped_by_the_transcript(self, clis, tmp_path):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        transcript = tmp_path / "t.jsonl"
+
+        def post():
+            # add_logsの応答の行
+            r = _post(topic, me, "[a] 自分で補足", reply_to=q)
+            transcript.write_text(_read_line(r, "[a] 自分で補足"), encoding="utf-8")
+
+        assert _wait(A, post, transcript=str(transcript)) == (0, "")
+        assert _wait(A)[0] == 2
+
+    def test_second_post_with_the_same_title_wakes(self, clis, tmp_path):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+        first = _post(topic, None, "[b] 返事", reply_to=q)
+        ask_wake.claim(first, A, "board")
+        transcript = tmp_path / "t.jsonl"
+        made = {}
+
+        def post():
+            made["id"] = _post(topic, None, "[b] 返事", reply_to=q)
+            # 1通目を読んだ行と、2通目の番号だけがある行・番号を含む長い数の行
+            transcript.write_text(
+                _read_line(first, "[b] 返事")
+                + json.dumps({"n": made["id"]}) + "\n"
+                + _read_line(int(f"{made['id']}0"), "[b] 返事"),
+                encoding="utf-8",
+            )
+
+        code, stderr = _wait(A, post, transcript=str(transcript))
+        assert code == 2 and f"log {made['id']}" in stderr
+
+    @pytest.mark.parametrize(("padding_before", "code"), [(True, 0), (False, 2)])
+    def test_only_the_tail_of_the_transcript_counts_as_read(
+        self, clis, tmp_path, monkeypatch, padding_before, code
+    ):
+        monkeypatch.setattr(waiter, "TRANSCRIPT_TAIL_BYTES", 1000)
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        transcript = tmp_path / "t.jsonl"
+
+        def post():
+            line = _read_line(_post(topic, other, "[b] 問い", question_to="設定を直す"), "[b] 問い")
+            padding = "x" * 2000 + "\n"
+            transcript.write_text(padding + line if padding_before else line + padding, encoding="utf-8")
+
+        assert _wait(A, post, transcript=str(transcript))[0] == code

@@ -12,7 +12,7 @@ import sqlite3
 
 from src import config
 from src.services import signal_service
-from src.services.ask_handover_service import _live_session_rows, get_line_activity_ids
+from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
 
 VERDICTS = ("conflict", "compatible", "unverifiable", "supersede")
@@ -141,7 +141,7 @@ def open_for_decision(
             (decision_id, writer_activity, writer_session_id, int(human_voice)),
         )
     # 相手の欄は人の声の決定でだけ相手に届け、数える。印の無い決定では書いた窓に相手を見せるためだけに置く
-    live = {r[1] for r in _live_session_rows(conn) if r[0] != writer_session_id}
+    live = {r[1] for r in live_session_rows(conn) if r[0] != writer_session_id}
     for aid in partners:
         nobody = human_voice and aid not in live
         conn.execute(

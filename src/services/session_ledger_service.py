@@ -211,14 +211,14 @@ def _count_unanswered_on_close(session_id: str) -> None:
     作業宛ての分を数えずに飛ばすので、心拍の期限と、同じマシンの行ならCLIのプロセスが生きているかも見る。
     """
     from src.services import warning_service
-    from src.services.ask_handover_service import _live_session_rows
+    from src.services.ask_handover_service import live_session_rows
 
     conn = get_connection(load_vec=False)
     try:
         row = conn.execute("SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         activity_id = row[0] if row else None
         if activity_id is not None:
-            live = {r[0] for r in _live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
+            live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
             if any(not _cli_dead_here(pid, host) for sid, pid, host in conn.execute(
                 "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
                 (activity_id,),

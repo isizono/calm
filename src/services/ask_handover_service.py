@@ -159,7 +159,7 @@ def get_line_activity_ids(conn: sqlite3.Connection, activity_id: int) -> list[in
     return sorted(int(r[0]) for r in rows)
 
 
-def _live_session_rows(conn: sqlite3.Connection) -> list:
+def live_session_rows(conn: sqlite3.Connection) -> list:
     """生きているセッションの (session_id, last_checkin_activity_id, mode)。
 
     閉じていないセッションのうち、起動器の心拍が途絶えたまま台帳の失効が追いついて
@@ -192,7 +192,7 @@ def _asked_by(conn: sqlite3.Connection, ask_ids: list[int], sessions: set) -> se
 
 def get_asks_with_live_requester(conn: sqlite3.Connection, ask_ids: list[int]) -> set[int]:
     """ask_idsのうち、質問したセッションが生きているもののid。列は位置で読む。"""
-    return _asked_by(conn, ask_ids, {r[0] for r in _live_session_rows(conn)})
+    return _asked_by(conn, ask_ids, {r[0] for r in live_session_rows(conn)})
 
 
 def get_orphaned_ask_ids(
@@ -234,7 +234,7 @@ def get_orphaned_ask_ids(
     if not candidates:
         return set()
     excluded = {s for s in (exclude_session_ids or []) if s}
-    live_rows = _live_session_rows(conn)
+    live_rows = live_session_rows(conn)
     live_sessions = {r[0] for r in live_rows}
     live_on: set[int] = {
         int(r[1])
