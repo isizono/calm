@@ -66,9 +66,38 @@ def test_question_outside_board_is_rejected_without_writing_the_log(temp_db):
 
 
 def test_plain_post_gets_no_mark(board):
-    log_id = _ids(_post(board))
+    log_id = _ids(_post(board, notice=True))
 
     assert _question(log_id) is None
+
+
+def test_board_post_without_a_kind_is_rejected_with_the_open_questions_to_pick_from(board):
+    answered = _ids(_post(board, question_to="b", title="済んだ問い"))
+    _ids(_post(board, closes_questions=[answered]))
+    question = _ids(_post(board, question_to="b", title="まだ開いている問い"))
+    _ids(_post(_topic("board"), question_to="b", title="よその掲示板の問い"))
+    before = len(get_logs("topic", board)["logs"])
+
+    result = _post(board, title="返事: 印を付け忘れた")
+
+    message = result["errors"][0]["error"]["message"]
+    assert result["created"] == [] and len(get_logs("topic", board)["logs"]) == before
+    assert all(key in message for key in ("question_to", "reply_to", "closes_questions", "notice"))
+    assert f"{question}「まだ開いている問い」" in message
+    assert "済んだ問い" not in message and "よその掲示板の問い" not in message
+
+
+def test_one_post_without_a_kind_does_not_stop_the_others(board):
+    item = {"topic_id": board, "content": "本文", "title": "投稿"}
+
+    result = add_logs([item, {**item, "notice": True}])
+
+    assert len(result["created"]) == 1
+    assert [e["index"] for e in result["errors"]] == [0]
+
+
+def test_post_outside_board_needs_no_kind(temp_db):
+    assert _ids(_post(_topic()))
 
 
 def test_reply_does_not_close_the_question(board):
@@ -80,7 +109,7 @@ def test_reply_does_not_close_the_question(board):
 
 
 def test_reply_to_a_plain_post_is_rejected(board):
-    plain = _ids(_post(board))
+    plain = _ids(_post(board, notice=True))
 
     result = _post(board, reply_to=plain)
 
@@ -124,7 +153,7 @@ def test_retracting_the_closer_reopens_the_question(board):
 
 @pytest.mark.parametrize(
     "extra",
-    [{"question_to": " "}, {"reply_to": "1"}, {"closes_questions": 1}, {"closes_questions": [True]}],
+    [{"question_to": " "}, {"reply_to": "1"}, {"closes_questions": 1}, {"closes_questions": [True]}, {"notice": "知らせ"}],
 )
 def test_malformed_marks_are_item_errors(board, extra):
     result = _post(board, **extra)
@@ -169,7 +198,7 @@ def test_retracted_question_is_not_open_and_cannot_be_answered(board):
 def test_get_logs_shows_the_marks(board):
     question = _ids(_post(board, question_to="b"))
     reply = _ids(_post(board, reply_to=question))
-    plain = _ids(_post(board))
+    plain = _ids(_post(board, notice=True))
 
     by_id = {item["id_raw"]: item for item in get_logs("topic", board)["logs"]}
 
@@ -189,11 +218,11 @@ def test_reply_outside_board_is_rejected(board):
 
 def test_one_bad_id_leaves_the_question_open_and_writes_nothing(board):
     question = _ids(_post(board, question_to="b"))
-    plain = _ids(_post(board))
+    plain = _ids(_post(board, notice=True))
 
     result = add_logs([
         {"topic_id": board, "content": "閉じる", "closes_questions": [question, plain]},
-        {"topic_id": board, "content": "別の投稿"},
+        {"topic_id": board, "content": "別の投稿", "notice": True},
     ])
     decision = add_decisions(
         [{"topic_id": board, "decision": "d", "reason": "r", "closes_questions": [plain]}]

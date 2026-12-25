@@ -654,7 +654,7 @@ class TestBoardInjection:
             activity_id=board_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください", "notice": True}])
         assert not log_result["errors"], log_result
 
         middleware = DestinationCandidateMiddleware()
@@ -682,7 +682,7 @@ class TestBoardInjection:
             activity_id=board_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "c", "notice": True}])
         middleware = DestinationCandidateMiddleware()
         tool_result = ToolResult(structured_content=log_result)
         result = await middleware.on_call_tool(
@@ -705,7 +705,7 @@ class TestBoardInjection:
             activity_id=board_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "c", "notice": True}])
         middleware = DestinationCandidateMiddleware()
         tool_result = ToolResult(structured_content=log_result)
         result = await middleware.on_call_tool(
@@ -738,8 +738,8 @@ class TestBoardInjection:
         )
 
         log_result = add_logs([
-            {"topic_id": board_topic_a, "content": "c1"},
-            {"topic_id": board_topic_b, "content": "c2"},
+            {"topic_id": board_topic_a, "content": "c1", "notice": True},
+            {"topic_id": board_topic_b, "content": "c2", "notice": True},
         ])
         assert not log_result["errors"], log_result
 
@@ -783,8 +783,8 @@ class TestBoardInjection:
         )
 
         log_result = add_logs([
-            {"topic_id": board_topic_a, "content": "c1"},
-            {"topic_id": board_topic_b, "content": "c2"},
+            {"topic_id": board_topic_a, "content": "c1", "notice": True},
+            {"topic_id": board_topic_b, "content": "c2", "notice": True},
         ])
         assert not log_result["errors"], log_result
 
@@ -822,7 +822,7 @@ class TestBoardInjection:
             activity_id=parent_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 前提が変わりました"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 前提が変わりました", "notice": True}])
         assert not log_result["errors"], log_result
 
         middleware = DestinationCandidateMiddleware()
@@ -850,7 +850,7 @@ class TestBoardInjection:
             activity_id=unrelated_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "c"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "c", "notice": True}])
         middleware = DestinationCandidateMiddleware()
         tool_result = ToolResult(structured_content=log_result)
         result = await middleware.on_call_tool(
@@ -886,7 +886,7 @@ class TestPeerNudgeDisabledResponseParity:
             activity_id=board_activity_id,
         )
 
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください", "notice": True}])
         assert not log_result["errors"], log_result
 
         monkeypatch.setattr(config, "PEER_NUDGE_ENABLED", False)

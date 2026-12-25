@@ -55,6 +55,8 @@ last-synced-migration: 0077
 **closes_questions**: この決定で答えを受け入れて閉じる、掲示板の問い（`question_to`を付けて投稿したログ。下の「掲示板の問いと返事」）のログidの配列。閉じた要素には`closed_questions`が付く。問いでない・取り下げ済み・すでに閉じているidを含むとそのitemは`ITEM_ERROR`になり、decisionも作られない。
 
 **掲示板の問いと返事**（`add_logs`の各item）:
+- 素タグ`board`のトピックへの投稿には、`question_to`（問い）・`reply_to`（返事）・`closes_questions`（締め）・`notice`（知らせ）のどれかが要る。1つも無いitemは`ITEM_ERROR`になり、選び方と、そのトピックで開いている問い（新しい順に5件まで）が`message`に入る。複数を同時に付けてよい。
+- `notice`（`true`だけ）: 答えの要らない周知・経過と、問いの印が無い投稿への返事。印は残らず、`get_logs`では何も付かない投稿として見える。`board`以外のトピックに付けても何も起きない。
 - `question_to`（str）: 素タグ`board`のトピックに問いとして投稿する。値は答えてほしい相手の別名で、相手が決まらない・もういないときだけ`"なし"`。`board`以外のトピックでは`ITEM_ERROR`。
 - `reply_to`（int）: 返事先の問いのログid。返事をしても問いは閉じない。
 - `closes_questions`（list[int]）: このログで答えを受け入れて閉じる問いのログid。作られた要素に`closed_questions`が付く。
