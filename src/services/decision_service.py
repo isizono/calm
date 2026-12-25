@@ -32,6 +32,7 @@ from src.services.embedding_service import (
     generate_and_store_embedding,
 )
 from src.services.habit_service import _add_habit_with_conn
+from src.services.item_keys import unknown_key_warnings
 from src.services.precedent_pure import (
     attach_precedent,
     parse_precedent_sections,
@@ -104,6 +105,12 @@ def _parse_supersedes(value: object) -> list[int]:
     return list(dict.fromkeys(value))
 
 
+_ITEM_KEYS = (
+    "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
+    "supersedes", "ask", "answers_asks", "closes_questions",
+)
+
+
 def add_decisions(items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -164,6 +171,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
         あってもdecision作成自体は拒否しない（soft validation）。warningがあればcreated
         要素に precedent_warnings（文字列のリスト）を付ける。tagsに intent:design を含む要素で
         「隣接確認:」節が無い場合も同様にprecedent_warningsへwarningが積まれる（decision作成は拒否しない）。
+        どの引数でもないキーを渡したitemがあれば、応答トップレベルに
+        warnings [{index, unknown_keys, message}] が付く（decisionは作成する）。
         propagate_to type='habit' が1件以上成功していれば~/.claude/rules配下への
         投影ファイル書き出しを試み、失敗時のみ "rules_projection" キーが付く（decision
         作成自体の成否には影響しない）。
@@ -557,6 +566,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             related_decisions = []
 
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        if unknown := unknown_key_warnings(items, _ITEM_KEYS):
+            response["warnings"] = unknown
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
