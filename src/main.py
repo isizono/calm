@@ -3353,7 +3353,7 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool | Literal["stumble", "undelivered", "overridden"] = False,
+    needs_attention: bool | feedback_service.Attention = False,
 ) -> dict:
     """Choose: 躓きを踏まえて自分に配達しているフィードバックエントリを読みたいとき（get feedback entries）。
 

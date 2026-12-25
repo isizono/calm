@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable
+from typing import Literal
 
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
@@ -155,8 +156,9 @@ def _condition_tool(row: sqlite3.Row) -> str | None:
     return tool if isinstance(tool, str) else None
 
 
-# 手入れの目安。値の名前はget_feedback_entriesのneeds_attentionで1つに絞るときに使う
-_ATTENTION: dict[str, Callable[[sqlite3.Row], bool]] = {
+# 手入れの目安。get_feedback_entriesのneeds_attentionで1つに絞るときに使う
+Attention = Literal["stumble", "undelivered", "overridden"]
+_ATTENTION: dict[Attention, Callable[[sqlite3.Row], bool]] = {
     "stumble": lambda row: row["pending_stumbles"] > 0,
     "undelivered": lambda row: row["delivered_count"] == 0,
     "overridden": lambda row: override_rate_high(row["delivered_count"], row["overridden_count"]),
@@ -189,7 +191,7 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool | str = False,
+    needs_attention: bool | Attention = False,
 ) -> dict:
     """エントリを引く。
 

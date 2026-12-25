@@ -625,9 +625,10 @@ class TestGetFeedbackEntriesFilters:
         assert _names(fs.get_feedback_entries(tool="Bash")) == ["bash-only"]
 
     def test_needs_attention(self, temp_db):
-        for name in ("pending", "never", "pushed", "healthy", "noted"):
+        for name in ("pending", "never", "pushed", "healthy", "noted", "new-stumble"):
             _create(name)
         fs.add_feedback_note("pending", "stumble", "踏んだ")
+        fs.add_feedback_note("new-stumble", "stumble", "まだ配達されていないのに踏んだ")
         fs.add_feedback_note("noted", "stumble", "踏んだ")
         fs.add_feedback_note("noted", "note", "条件を直した")
         conn = get_connection()
@@ -638,9 +639,9 @@ class TestGetFeedbackEntriesFilters:
         finally:
             conn.close()
 
-        assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "pending", "pushed"]
-        assert _names(fs.get_feedback_entries(needs_attention="stumble")) == ["pending"]
-        assert _names(fs.get_feedback_entries(needs_attention="undelivered")) == ["never"]
+        assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "new-stumble", "pending", "pushed"]
+        assert _names(fs.get_feedback_entries(needs_attention="stumble")) == ["new-stumble", "pending"]
+        assert _names(fs.get_feedback_entries(needs_attention="undelivered")) == ["never", "new-stumble"]
         assert _names(fs.get_feedback_entries(needs_attention="overridden")) == ["pushed"]
 
     @pytest.mark.parametrize("kwargs", [{"needs_attention": "later"}, {"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
