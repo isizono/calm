@@ -552,7 +552,8 @@ class TestTagDefinitions:
         from src.services.tag_service import update_tag
 
         _set_instance("team-a")
-        m1 = _material(tags=["domain:test-bundle", "hooks", "no-notes"])
+        m1 = _material(tags=["domain:test-bundle", "hooks", "no-notes", "emptied"])
+        update_tag("emptied", notes="")
         update_tag("domain:test-bundle", notes="短い")
         update_tag("hooks", notes="こちらのほうが長い")
         result = export_bundle(items=[{"type": "material", "ids": [m1]}])

@@ -344,7 +344,7 @@ def _fetch_tag_definitions_with_conn(conn: sqlite3.Connection, tag_strings: set[
     placeholders = " OR ".join("(namespace = ? AND name = ?)" for _ in parsed)
     params = [v for pair in parsed for v in pair]
     rows = conn.execute(
-        f"SELECT namespace, name, notes FROM tags WHERE ({placeholders}) AND notes IS NOT NULL",
+        f"SELECT namespace, name, notes FROM tags WHERE ({placeholders}) AND notes != ''",
         params,
     ).fetchall()
     result = [
