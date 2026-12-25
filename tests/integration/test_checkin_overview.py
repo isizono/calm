@@ -836,6 +836,17 @@ class TestOverviewSignals:
         assert "未トリアージのシグナル: 1件 (custom 1) → get_signals で確認" in context
 
 
+    def test_argument_mistakes_are_not_counted(self, temp_db):
+        """ツール引数の渡し間違い（検証エラーと案内つきエラー）は、件数にも内訳にも入らない"""
+        _seed_signal("machine_error", "ValidationError: 1 validation error for call[get_logs]\noffset")
+        _seed_signal("machine_error", "ToolError: get_by_ids: 必須引数 items がありません。正しい呼び方: ...")
+        assert "未トリアージのシグナル" not in _run_overview()
+
+        _seed_signal("machine_error", "ValueError: 検索索引の不整合")
+        _seed_signal("friction", "ValidationError: 1 validation error for call[get_logs] が分かりにくい")
+        assert "未トリアージのシグナル: 2件 (friction 1 / machine_error 1)" in _run_overview()
+
+
 class TestOverviewContextBudget:
     """dashboard + notices全体の字数回帰テスト
 

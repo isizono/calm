@@ -374,7 +374,8 @@ def _unexpected_args(text: str) -> set[str]:
     }
 
 
-def _is_arg_error(summary: str) -> bool:
+def is_arg_error(summary: str) -> bool:
+    """signalのsummaryが、ツール引数の渡し間違いとして記録されたものか。"""
     return bool(_CALL_VALIDATION.match(summary) or _ALIAS_ERROR.match(summary))
 
 
@@ -407,7 +408,7 @@ def _detect_tool_misuse(conn: sqlite3.Connection, window: _Window, baseline: _Ba
     ).fetchall()
     by_tool: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
-        if _is_arg_error(row["summary"]):
+        if is_arg_error(row["summary"]):
             by_tool.setdefault(row["source"].removeprefix("tool:"), []).append(row)
 
     detection = _Detection()
