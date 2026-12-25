@@ -3,6 +3,7 @@ import shutil
 import threading
 import time
 
+from src.infra.plugin_install import venv_python
 from src.infra.staleness_watchdog import (
     CHECK_INTERVAL_ENV,
     DEBOUNCE_ENV,
@@ -533,8 +534,8 @@ class TestRequireSyncedInstall:
         try:
             _point_install_path(tmp_path, monkeypatch, new)
             assert shutdown_called.wait(timeout=0.6) is False
-            (new / ".venv" / "bin").mkdir(parents=True)
-            (new / ".venv" / "bin" / "python").write_text("")
+            venv_python(new).parent.mkdir(parents=True)
+            venv_python(new).write_text("")
             assert shutdown_called.wait(timeout=3) is True
         finally:
             wd.stop()

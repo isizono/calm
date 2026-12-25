@@ -246,6 +246,20 @@ class TestStartHttpServer:
         assert called_with["kwargs"]["cwd"] == str(installed_root)
         assert called_with["kwargs"]["env"]["CALM_PROJECT_ROOT"] == str(installed_root)
 
+    @pytest.mark.parametrize(
+        ("platform", "python"),
+        [("win32", (".venv", "Scripts", "python.exe")), ("darwin", (".venv", "bin", "python"))],
+    )
+    def test_synced_installed_root_is_recognized_on_each_os(self, tmp_path, monkeypatch, platform, python):
+        """venvのPythonの置き場所が違うOSでも、sync済みのインストール先を選ぶ"""
+        installed_root = tmp_path / "installed" / "newver"
+        installed_root.joinpath(*python).parent.mkdir(parents=True)
+        installed_root.joinpath(*python).touch()
+        monkeypatch.setattr(launcher, "resolve_installed_plugin_root", lambda bundled_root: installed_root)
+        monkeypatch.setattr(sys, "platform", platform)
+
+        assert launcher._resolve_server_root() == (installed_root, "installed")
+
     def test_falls_back_to_bundled_root_when_installed_venv_not_synced(self, tmp_path, monkeypatch):
         """インストール先は解決できても.venv/bin/pythonが無い（未sync）場合はbundled rootにフォールバックする"""
         import src.db as db

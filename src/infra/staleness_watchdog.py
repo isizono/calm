@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from src.env_compat import env_get
-from src.infra.plugin_install import resolve_installed_plugin_root
+from src.infra.plugin_install import resolve_installed_plugin_root, venv_python
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +303,7 @@ class StalenessWatchdog:
         installed = resolve_installed_plugin_root(self._project_root)
         if installed is None or _same_dir(installed, self._project_root):
             return False
-        if self._require_synced_install and not (installed / ".venv" / "bin" / "python").exists():
+        if self._require_synced_install and not venv_python(installed).exists():
             return False
         return True
 
