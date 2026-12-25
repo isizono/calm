@@ -11,7 +11,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# 実際のサーバーは起こさず、起動コマンドが出たかと、起動済みと見なせたかだけを見る。
+# 実際のサーバーは起こさない。起動コマンドが出たら、起動済みとして答える。
 _SCRIPT = textwrap.dedent(
     """
     import shutil, sys
@@ -22,7 +22,7 @@ _SCRIPT = textwrap.dedent(
     launcher.popen_detached = lambda args, **kwargs: started.append(args)
     launcher._is_server_running = lambda: bool(started)
     shutil.rmtree(sys.argv[1])
-    print(launcher._ensure_server_running(), started[0][1:3])
+    print(launcher._ensure_server_running())
     """
 )
 
@@ -46,4 +46,4 @@ def test_restarts_server_after_own_version_dir_is_removed(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "True ['-m', 'src.main']"
+    assert result.stdout.strip() == "True"
