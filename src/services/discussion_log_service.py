@@ -63,6 +63,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             - reply_to (int, optional): 返事先の問いのログid
             - closes_questions (list[int], optional): このログで答えを受け入れて閉じる問いのログid。
               問いでない・閉じているときはitemエラー
+            - notice (bool, optional): 掲示板への知らせ・経過。boardタグのtopicへの投稿は、上の3つか
+              これのどれかが無いとitemエラー
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -182,7 +184,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     conn, resolves, "log", log_id, item_notify, session_id=caller_session_id
                 )
                 board_service.mark_post_with_conn(
-                    conn, log_id, topic_id, asked_to, reply_to, caller_session_id
+                    conn, log_id, topic_id, asked_to, reply_to, caller_session_id,
+                    other_kind=bool(closes_questions or item.get("notice")),
                 )
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "log", log_id, caller_session_id

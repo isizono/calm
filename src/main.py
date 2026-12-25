@@ -542,9 +542,11 @@ def add_logs(items: list[dict]) -> dict:
         - resolves (list[int], optional): このログが答えになるgoal条件id。同じ書き込みで
           satisfied・bound=このログにする（束縛先のaskは振り分け済みまで閉じる）。openでない・
           activity/decision等に束縛済み・振り分け前のメタaskならitemエラー
-        - question_to (str): 掲示板(boardタグ)の問いにする。答えてほしい相手の別名(待機中でも起きる)。決まらない・もういなければ"なし"
+        掲示板(boardタグ)への投稿は次のどれか必須:
+        - question_to (str): 問い。答えてほしい相手の別名(待機中でも起きる)。いなければ"なし"
         - reply_to (int): 返事先の問いのログid
         - closes_questions (list[int]): 答えを受け入れて閉じる問いのログid
+        - notice (true): 知らせ
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。

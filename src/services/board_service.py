@@ -1,6 +1,7 @@
 """掲示板（素タグboardのトピック）の投稿に付ける、問い・返事・閉じた印。
 
-投稿の実体はふつうのログ（add_logs）で、ここが持つのは印だけ。閉じるのは問いを出した側か
+投稿の実体はふつうのログ（add_logs）で、ここが持つのは印だけ。投稿には種別（問い・返事・締め・
+知らせ）のどれかが要る。知らせは印を残さないので、種別の無い投稿と同じに見える。閉じるのは問いを出した側か
 作業を引き継いだ側という決まりは掲示板の使い方（skills/board）の側にあり、ここでは縛らない。
 """
 from __future__ import annotations
@@ -20,6 +21,8 @@ _ANSWER_GUIDE = "答えを知っていれば返事を書いてください（add
 _OWN_REPLIED_GUIDE = "自分の問いの返事はget_logsで読み、答えを受け入れる記録のcloses_questionsで閉じる。"
 # 誰も呼ばずに置いた問いの「呼んだ相手」
 ASKED_NOBODY = "なし"
+# 種別の無い投稿を断るときに見せる、その掲示板の開いた問いの件数
+KIND_ERROR_QUESTIONS_MAX = 5
 
 # 問いが開いている条件（board_questionsをqと呼ぶクエリで使う）。取り消された問いは開いていない。
 # 閉じた記録が取り消されたら、答えを受け入れたことも取り消しになるので開いているとみなす
@@ -50,6 +53,8 @@ def parse_closes_questions(value: Any) -> list[int]:
 
 def parse_post_marks(item: dict) -> tuple[str | None, int | None]:
     """add_logsの1件から (呼んだ相手, 返事先の問いのログid) を取り出す。"""
+    if item.get("notice") not in (None, True):
+        raise ValueError("notice must be true (omit it for the other kinds)")
     asked_to = item.get("question_to")
     if asked_to is not None:
         if not isinstance(asked_to, str) or not asked_to.strip():
@@ -70,9 +75,34 @@ def _require_question(conn: sqlite3.Connection, log_id: int) -> sqlite3.Row:
     ).fetchone()
     if row is None:
         raise ValueError(
-            f"log {log_id} is not a board question (post without reply_to / closes_questions for it)"
+            f"log {log_id} is not a board question. "
+            "Drop its id from reply_to / closes_questions; to answer a post that is not a question, use notice: true"
         )
     return row
+
+
+def _missing_kind_message(conn: sqlite3.Connection, topic_id: int, log_id: int) -> str:
+    """種別の無い投稿を断る文。選び方と、返事先になりうる開いた問いを添える。"""
+    rows = conn.execute(
+        "SELECT q.log_id, l.title FROM board_questions q "
+        "JOIN discussion_logs l ON l.id = q.log_id "
+        "JOIN relations r ON r.source_type = 'log' AND r.source_id = q.log_id "
+        "AND r.target_type = 'topic' AND r.relation_type = 'belongs_to' "
+        f"WHERE r.target_id = ? AND q.log_id != ? AND {OPEN_QUESTION_SQL} "
+        "ORDER BY q.log_id DESC LIMIT ?",
+        (topic_id, log_id, KIND_ERROR_QUESTIONS_MAX),
+    ).fetchall()
+    questions = "、".join(
+        f"{row['log_id']}「{row['title'][:CHECKIN_QUESTION_TITLE_MAX_CHARS]}」" for row in rows
+    )
+    return (
+        "掲示板への投稿には種別が要ります。次のどれかを付けて送り直してください。"
+        f"問い: question_to（呼んだ相手の別名。いなければ\"{ASKED_NOBODY}\"） / "
+        "返事: reply_to（返事先の問いのid） / "
+        "締め: closes_questions（答えを受け入れて閉じる問いのidの配列） / "
+        "知らせ・経過・問いの印が無い投稿への返事: notice: true。"
+        f"この掲示板で開いている問い: {questions or '無し'}"
+    )
 
 
 def mark_post_with_conn(
@@ -82,15 +112,23 @@ def mark_post_with_conn(
     asked_to: str | None,
     reply_to: int | None,
     session_id: str | None,
+    *,
+    other_kind: bool,
 ) -> None:
-    """書いたばかりのログに、問い・返事の印を付ける。呼び出し元のSAVEPOINTの中で使う。"""
-    if asked_to is None and reply_to is None:
-        return
+    """書いたばかりのログに、問い・返事の印を付ける。呼び出し元のSAVEPOINTの中で使う。
+
+    other_kindは、締めか知らせとして投稿されたか。掲示板への投稿で種別が1つも無ければValueError
+    （呼び出し元はその1件を丸ごと取り消す）。
+    """
     on_board = conn.execute(
         "SELECT 1 FROM topic_tags tt JOIN tags t ON t.id = tt.tag_id "
         "WHERE tt.topic_id = ? AND t.namespace = '' AND t.name = ?",
         (topic_id, BOARD_TAG),
     ).fetchone()
+    if asked_to is None and reply_to is None:
+        if on_board is not None and not other_kind:
+            raise ValueError(_missing_kind_message(conn, topic_id, log_id))
+        return
     if on_board is None:
         raise ValueError(f"question_to / reply_to are only for topics tagged '{BOARD_TAG}'")
     if reply_to is not None:
