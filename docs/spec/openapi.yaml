@@ -780,6 +780,9 @@ paths:
                     type: object
                   - type: 'null'
                   default: null
+                include_tag_notes:
+                  default: true
+                  type: boolean
               required:
               - items
               type: object
