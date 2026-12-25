@@ -8,6 +8,7 @@ alertsはDB異常が続く間は毎回付ける。どの節の失敗もcheck_in�
 import functools
 import logging
 import threading
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from src.services.search_health_service import (
     search_index_check_state_path,
 )
 from src.services.signal_service import capture_signal_safe
+from src.services.workflow_audit_service import is_arg_error
 
 logger = logging.getLogger(__name__)
 
@@ -47,24 +49,31 @@ _SHOWN_CALLERS_MAX = 256
 def _build_signals_section(conn, session_id: str | None = None) -> str:
     """未トリアージ(status='new')のシグナル件数をkind内訳付きで1行表示する。
 
+    ツール引数の渡し間違いは数えない。件数が多く、その場でエラーとして返っていて
+    直す先も無いことがほとんどで、混ぜると故障の件数が埋もれる。傾向は
+    audit_workflowのtool_misuseで見る。
+
     0件時はコンテキスト消費ゼロ（空文字を返す）。signal_events テーブルが
     存在しない場合は例外が呼び出し元のsection単位try/exceptで握られ、
     セクション非表示にフォールバックする。custom: で始まるkindは個別名を
     出さず「custom N」の1項目に畳む（予約budget_charsをcustomの増殖で
     越えて行末の誘導が切れるのを防ぐため）。
     """
-    rows = conn.execute(
-        "SELECT kind, COUNT(*) AS c FROM signal_events WHERE status = 'new' GROUP BY kind"
-    ).fetchall()
-    if not rows:
+    counts = Counter(
+        "custom" if row["kind"].startswith("custom:") else row["kind"]
+        for row in conn.execute("SELECT kind, source, summary FROM signal_events WHERE status = 'new'")
+        if not (
+            row["kind"] == "machine_error"
+            and (row["source"] or "").startswith("tool:")
+            and is_arg_error(row["summary"])
+        )
+    )
+    if not counts:
         return ""
 
-    total = sum(row["c"] for row in rows)
-    custom_total = sum(row["c"] for row in rows if row["kind"].startswith("custom:"))
-    parts = [f"{row['kind']} {row['c']}" for row in rows if not row["kind"].startswith("custom:")]
-    if custom_total:
-        parts.append(f"custom {custom_total}")
-    breakdown = " / ".join(parts)
+    total = counts.total()
+    # customは末尾に置く
+    breakdown = " / ".join(f"{kind} {counts[kind]}" for kind in sorted(counts, key=lambda k: (k == "custom", k)))
     return f"未トリアージのシグナル: {total}件 ({breakdown}) → get_signals で確認\n"
 
 
