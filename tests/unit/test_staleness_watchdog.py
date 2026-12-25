@@ -1,9 +1,11 @@
 """staleness_watchdogモジュールのユニットテスト"""
 import shutil
+import sys
 import threading
 import time
 
-from src.infra.plugin_install import venv_python
+import pytest
+
 from src.infra.staleness_watchdog import (
     CHECK_INTERVAL_ENV,
     DEBOUNCE_ENV,
@@ -519,8 +521,13 @@ class TestInstallPathMoved:
 
 
 class TestRequireSyncedInstall:
-    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch):
-        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる"""
+    @pytest.mark.parametrize(
+        ("platform", "python"),
+        [("win32", (".venv", "Scripts", "python.exe")), ("darwin", (".venv", "bin", "python"))],
+    )
+    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch, platform, python):
+        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる。venvの中の置き場所はOSで違う"""
+        monkeypatch.setattr(sys, "platform", platform)
         old, new = _plugin_cache(tmp_path, "v1", "v2")
         _point_install_path(tmp_path, monkeypatch, old)
 
@@ -534,8 +541,8 @@ class TestRequireSyncedInstall:
         try:
             _point_install_path(tmp_path, monkeypatch, new)
             assert shutdown_called.wait(timeout=0.6) is False
-            venv_python(new).parent.mkdir(parents=True)
-            venv_python(new).write_text("")
+            new.joinpath(*python).parent.mkdir(parents=True)
+            new.joinpath(*python).touch()
             assert shutdown_called.wait(timeout=3) is True
         finally:
             wd.stop()
