@@ -277,6 +277,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - supersede先: 選択decisionのsupersede先（kind='replaces'）が選択集合外の場合、既定（`include_supersede_targets=False`）ではエッジ情報（複合キー）のみを運び実体は同梱しない。
 - 本文内参照の3段パイプライン: (1) 生の`X#NNN`参照を`{{cite:X#NNN}}`へ正規化（DB不在なら`[deleted X#NNN]`） (2) 参照先を複合キー形式へ書き換え（選択集合外でも書き換える。DB不在なら`[deleted X#NNN]`） (3) `#`省略形式等の残存生リテラルをマスク。マスク件数は`masked_literals`で返る。
 - decision/logのtitleも同じパイプラインに通す。titleが空のものは、表示と同じ規則（decisionは本文先頭80字、logは30字）で変換後の本文から導いたtitleを運ぶ。
+- タグのnotes: 同梱する記録に付いたタグのうちnotesを持つものは、notesの全文を`manifest.yaml`の`tag_definitions`に入れる（受け取る側のタグの確認で使う）。notesは選んだ記録の外にある文で、本文内参照の変換・マスクも通らないため、何が入ったかを`tag_notes`（`[{tag, chars}]`、大きい順）で返す。`include_tag_notes=False`なら1件も入れず、`tag_notes`は空になる。タグ自体は各記録のfrontmatterで運ばれる。
 - `selection`は`manifest.yaml`の`selection`フィールドにそのまま書き込まれるだけで、読み取り側の実装は無い。
 
 **import_bundle**:

@@ -2122,22 +2122,24 @@ def export_bundle(
     bundle_name: str | None = None,
     include_supersede_targets: bool = False,
     selection: dict | None = None,
+    include_tag_notes: bool = True,
 ) -> dict:
     """Choose: collect_export_candidatesで確定した候補リストから、他インスタンスへ渡すバンドルを書き出すとき（export a bundle to files）。候補の洗い出しはcollect_export_candidates、単発資材の書き出しはexport_materialを使う。
 
     instance_id未設定ならエラー（先にset_instance_identity）。選択decision/logのbelongs_to先topicは自動で同梱
-    する（activityは明示選択のみ）。選択外のsupersede先は既定ではエッジ（複合キー）だけ運ぶ。本文内の`X#NNN`
-    参照はcite正規化→複合キー化（DB不在は`[deleted X#NNN]`）→残った生リテラルのマスクの順に変換する。
+    する（activityは明示選択のみ）。選択外のsupersede先は既定ではエッジ（複合キー）だけ運ぶ。
     出力先は`~/cc-memory-export/bundles/<bundle-name>/`配下に限る。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
         items: 確定選択[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
         bundle_name: ディレクトリ名（省略時`<instance_id>-<日時>-<起点slug>`）
-        include_supersede_targets: Trueで選択外のsupersede先の実体も同梱する（既定False）
-        selection: collect_export_candidatesへの入力を記録する任意dict（manifest.yamlにそのまま書くだけ）
+        include_supersede_targets: Trueで選択外のsupersede先の実体も同梱する
+        selection: collect_export_candidatesへの入力を記録する任意dict
+        include_tag_notes: Falseでタグのnotesを同梱しない
 
     Returns:
-        成功時: {path, bundle_id, counts: {type: n}, auto_included, unresolved_refs, masked_literals, warnings}
+        成功時: {path, bundle_id, counts: {type: n}, auto_included, unresolved_refs, masked_literals, warnings,
+        tag_notes: [{tag, chars}]（同梱したnotes。渡す前に人に見せる）}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"INSTANCE_ID_NOT_SET"|"NOT_FOUND"|"IO_ERROR"|"DATABASE_ERROR", "message": str}}
     """
     return export_bundle_service.export_bundle(
@@ -2145,6 +2147,7 @@ def export_bundle(
         bundle_name=bundle_name,
         include_supersede_targets=include_supersede_targets,
         selection=selection,
+        include_tag_notes=include_tag_notes,
     )
 
 
