@@ -317,6 +317,17 @@ class TestUserPromptSubmit:
         assert self._say(capsys, "deploy", 1)
         assert self._say(capsys, "help", 0, session_id="s2")
 
+    def test_subagent_is_counted_apart_from_its_parent(self, db, capsys):
+        """親に届いた直後でもサブエージェントには届き、別のサブエージェントにも届く"""
+        _create_entry("stump-a", condition={"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "help"}]})
+        assert self._say(capsys, "help", 0)
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "help", "agent_type": "scout"}
+        hits = [
+            _run_main_with_event({**event, "prompt_id": f"a{i}", "agent_id": agent}, capsys) != {}
+            for i, agent in enumerate(("a1", "a1", "a2"))
+        ]
+        assert hits == [True, False, True]
+
     def test_at_most_3_entries_shown(self, db, capsys):
         for i in range(5):
             _create_entry(
