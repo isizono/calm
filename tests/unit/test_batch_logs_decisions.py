@@ -265,6 +265,45 @@ class TestV4PartialSuccessInvalidTags:
 
 
 # ========================================
+# 知らないキー
+# ========================================
+
+
+class TestUnknownItemKeys:
+    """どの引数でもないキーは保存されないので、黙って捨てずに応答で知らせる"""
+
+    @pytest.mark.parametrize(
+        ("write", "body"),
+        [(add_decisions, {"decision": "d", "reason": "r"}), (add_logs, {"content": "c"})],
+        ids=["decisions", "logs"],
+    )
+    def test_unknown_keys_are_reported_and_the_item_is_still_created(self, topic, write, body):
+        item = {"topic_id": topic["topic_id"], **body}
+        result = write([item, {**item, "related": [], "titel": "x"}])
+
+        assert_no_write_errors(result)
+        assert len(result["created"]) == 2
+        [warning] = result["warnings"]
+        assert warning["index"] == 1
+        assert warning["unknown_keys"] == ["related", "titel"]
+        assert "add_relation" in warning["message"]
+
+    def test_every_documented_key_is_known(self, topic):
+        """説明に載っているキーを渡しても警告しない（値が不正でitemエラーになる場合も含む）"""
+        tid = topic["topic_id"]
+        decision_keys = {
+            "title": "t", "tags": ["domain:test"], "resolves": [], "supersedes": [], "answers_asks": [],
+            "closes_questions": [], "propagate_to": None, "ask": None,
+        }
+        log_keys = {
+            "title": "t", "tags": ["domain:test"], "resolves": [], "question_to": None, "reply_to": None,
+            "closes_questions": [],
+        }
+        assert "warnings" not in add_decisions([{"topic_id": tid, "decision": "d", "reason": "r", **decision_keys}])
+        assert "warnings" not in add_logs([{"topic_id": tid, "content": "c", **log_keys}])
+
+
+# ========================================
 # V5: 全件失敗で {created: [], errors: [...]} が返る
 # ========================================
 

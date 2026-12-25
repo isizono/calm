@@ -20,6 +20,7 @@ from src.services.embedding_service import (
     build_embedding_text,
     generate_and_store_embedding,
 )
+from src.services.item_keys import unknown_key_warnings
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.relation_service import _add_relation_with_conn
 from src.services.tag_service import (
@@ -39,6 +40,11 @@ def _auto_generate_title(content: str) -> str | None:
     first_line = re.split(r'\n|\\n', content.strip(), maxsplit=1)[0].strip()
     title = truncate_keeping_cites(first_line, 50)
     return title if title else None
+
+
+_ITEM_KEYS = (
+    "topic_id", "content", "title", "tags", "resolves", "question_to", "reply_to", "closes_questions",
+)
 
 
 def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
@@ -68,6 +74,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
 
     Returns:
         {created: [...], errors: [{index, error}], related_records: [...]}
+        どの引数でもないキーを渡したitemがあれば warnings [{index, unknown_keys, message}] が付く
+        （ログは作成する）
         related_records（応答トップレベル、呼び出し全体で類似する既存記録上位3件
         [{type, id, title, snippet}]、similarity降順、topicを除く全種別が対象）は
         関連する既存の議論・決定・資材に気づくための導線。
@@ -270,7 +278,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
         else:
             related_records = []
 
-        return {"created": created, "errors": errors, "related_records": related_records}
+        response: dict[str, Any] = {"created": created, "errors": errors, "related_records": related_records}
+        if unknown := unknown_key_warnings(items, _ITEM_KEYS):
+            response["warnings"] = unknown
+        return response
 
     except Exception as e:
         conn.rollback()
