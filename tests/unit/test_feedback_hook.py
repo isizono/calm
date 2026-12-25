@@ -790,6 +790,8 @@ class TestToolRegexCondition:
 
 
 class TestMaintenanceHintReviewLine:
+    """配達回数だけを進めたいので、再配達の間隔に掛からないよう毎回別のセッションで送る。"""
+
     def test_review_line_appears_only_on_10th_delivery(self, db, capsys):
         _create_entry("stump-a", body="躓きメモ", condition={"tool": None, "all": []})
         for i in range(1, 10):
