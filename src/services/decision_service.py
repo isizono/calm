@@ -738,7 +738,7 @@ def get_decisions(
             # 別名と正規名を両方渡すと同じidが2回返る
             tag_filter = _tag_filter_sql(list(dict.fromkeys(tag_ids)))
 
-        if entity_type is None:
+        if entity_type is None or entity_id is None:
             where = f"WHERE 1=1{retract_filter.replace('retracted_at', 'd.retracted_at')}{tag_filter}"
             page = "" if start_id is None else " AND d.id >= ?"
             page_params = () if start_id is None else (start_id,)
