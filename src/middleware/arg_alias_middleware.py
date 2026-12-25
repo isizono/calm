@@ -31,6 +31,7 @@ _RENAMES: dict[str, dict[str, str]] = {
     "add_logs": {"entries": "items", "logs": "items"},
     "add_decisions": {"entries": "items", "decisions": "items"},
     "get_map": {"depth": "max_depth"},
+    "get_asks": {"ask_id": "ids"},
     "judge_goal": {"judge_note": "note"},
 }
 
@@ -60,6 +61,10 @@ _ITEMS_WRAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 # そのツールが受けない引数で、別のツールを使うべき取り違え。名前だけでは直せないので、
 # 素の検証エラーより先に、正しいツールへの案内つきエラーにする（machine_error で観測済みのもの）。
 _GET_ONE = 'get_by_ids(items=[{{"type": "{kind}", "id": 123}}])'
+_START_ID_HINT = (
+    "続きは start_id で取ります。前の応答の最後の id_raw に、entity_type が topic なら1を足し（古い順）、"
+    "activity なら1を引く（新しい順）"
+)
 _WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
     "get_activities": dict.fromkeys(
         ("activity_id", "activity_ids", "ids"),
@@ -71,7 +76,21 @@ _WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
         ("topic_id", "topic_ids", "ids"),
         "get_topics は一覧用で、id を指定して取れません。本文は " + _GET_ONE.format(kind="topic")
         + '、その下のログは get_logs(entity_type="topic", entity_id=123)',
+    )
+    | dict.fromkeys(
+        ("keyword", "query"),
+        'get_topics は言葉で探せません。search(keyword="...", entity_type="topic") を使う',
     ),
+    "get_logs": {
+        "offset": _START_ID_HINT,
+        "since": "get_logs は日付で絞れません。日付で探すなら "
+        'search(keyword="...", entity_type="log", date_after="2026-01-31")',
+    },
+    "get_decisions": {"offset": _START_ID_HINT},
+    "get_timeline": {
+        "entity_type": "起点は topic_id=123 か activity_id=123 で渡し、種別で絞るなら "
+        'entity_types=["decision"]',
+    },
     "search": dict.fromkeys(
         ("topic_id", "activity_id"),
         "search はトピック・アクティビティで絞れません。その下の記録は "
@@ -102,6 +121,14 @@ _USAGE: dict[str, tuple[tuple[str, ...], str]] = {
         ("goal_id",),
         'update_goal(goal_id=1, changes=[{"op": "set", "id": 10, "state": "satisfied"}])'
         "（goal_id は get_goal(handle=...) で引く）",
+    ),
+    "add_activity": (
+        ("title", "description", "tags"),
+        'add_activity(title="[調査] ...", description="...", tags=["domain:x", "intent:investigate"])',
+    ),
+    "add_ask": (
+        ("question", "tags"),
+        'add_ask(question="...", tags=["domain:x"], blocks=[123])（blocks は止める activity の id）',
     ),
     "add_material": (
         ("title", "content", "tags", "source"),
@@ -161,7 +188,17 @@ def _comparable(value: Any) -> Any:
     return value
 
 
+def _is_bare_id(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, str) and value.strip().isdecimal()
+    )
+
+
 def _rewrite(tool: str, args: dict[str, Any]) -> None:
+    # 1件を名指しした呼び出しなので、回答済みでも返す（statusの既定は回答待ちだけ）。
+    if tool == "get_asks" and "ask_id" in args and "ids" not in args:
+        args.setdefault("status", None)
+
     renamed: dict[str, str] = {}  # 正しい名前 -> 値を渡してきた別名
     for wrong, right in _RENAMES.get(tool, {}).items():
         if wrong in args:
@@ -194,7 +231,17 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
     if tool == "search" and isinstance(entity_type, list) and len(entity_type) == 1:
         args["entity_type"] = entity_type[0]
 
+    if tool == "get_asks" and _is_bare_id(args.get("ids")):
+        args["ids"] = [args["ids"]]
+
     if tool == "get_by_ids" and isinstance(args.get("items"), list):
+        bare = [str(v) for v in args["items"] if _is_bare_id(v)]
+        if bare:
+            raise ToolError(
+                f"get_by_ids: 引数 items の {', '.join(bare)} は種別が分かりません。"
+                f"正しい呼び方: {_USAGE['get_by_ids'][1]}"
+                "（type は topic・decision・activity・log・material のどれか）"
+            )
         args["items"] = [
             {"type": (m[1] or "").lower() or TYPE_CODE_TO_NAME[m[2]], "id": int(m[3])}
             if isinstance(v, str) and (m := _TYPED_ID.fullmatch(v.strip()))
