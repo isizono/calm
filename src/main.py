@@ -687,36 +687,38 @@ def get_logs(
 
 @mcp.tool()
 def get_decisions(
-    entity_type: Literal["topic", "activity"],
-    entity_id: int,
+    entity_type: Literal["topic", "activity"] | None = None,
+    entity_id: int | None = None,
+    tags: list[str] | None = None,
     start_id: int | None = None,
     limit: int = 30,
     include_retracted: bool = False,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """Choose: topic/activity に紐づく decision 一覧（list/get decisions）が欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
+    """Choose: topic/activity に紐づく、またはタグで絞った decision を本文つきで全件（list/get decisions）欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、着手時の文脈集約なら check_in、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
 
     Args:
-        entity_type: "topic" | "activity"
-        entity_id: 対象のID
-        start_id: 取得開始位置のdecision ID（ページネーション）
-        limit: 件数上限（最大30）
-        include_retracted: Trueで取り消し済みも含める
+        entity_type, entity_id: 対象。tagsだけなら省く
+        tags: AND条件（topicから継承したタグも数える）。対象と併用すればその中を絞る
+        start_id: 取得開始位置のdecision ID（ページネーション）。activity指定はid降順、ほかは昇順
+        limit: 最大30
+        include_retracted: 取り消し済みも含める
         flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        decision一覧（各tags付き）。activity指定時はrelated topics（上限10件）経由の集約で、activity直結の
-        decisionは含まない（10件を超えた古い側のtopicのdecisionはtotal_count/truncatedにも数えず不可視）。
-        total_count: 対象topic全体の件数（retractフィルタ後、limit/start_idに依らない）。
+        decision一覧。activity指定時はrelated topics経由の集約で、activity直結の
+        decisionは含まない（新しい10topicまで。超えた分は件数にも入らない）。
+        total_count: 条件に合う全件数（limit/start_idに依らない）。
         truncated: 続きのページがあるときtrue。
-        precedent: reasonに定型節（docs/precedent-format.md）があるときだけ付く{rejected_alternatives: 件数,
-        scope: bool, verification_anchors: [...], adjacent_check: [...]}。検証アンカーが空なら「決定のみ・実測未確認」。
+        precedent: reasonに定型節があるときだけ付く（docs/precedent-format.md）。検証アンカーが空なら「決定のみ・実測未確認」。
         archived_tags: archivedタグの集約[{tag, archived_reason}]（常に付く）。
-        destabilization: 未resolveのdestabilizesエッジを持つときだけ付く（形状はdocs/spec/mcp-tools.md 3.2節）。
-        supersede（is_superseded/supersede_chain）とは独立で、両方成立しうる
+        destabilization: 未resolveのdestabilizesエッジを持つときだけ付く（docs/spec/mcp-tools.md 3.2節）。
+        supersedeとは独立で、両方成立しうる
     """
     flavor = _normalize_flavor(flavor)
-    result = decision_service.get_decisions(entity_type, entity_id, start_id, limit, include_retracted=include_retracted)
+    result = decision_service.get_decisions(
+        entity_type, entity_id, start_id, limit, include_retracted=include_retracted, tags=tags
+    )
     if "error" not in result:
         _apply_flavor_to_items(result.get("decisions", []), "decision", flavor)
         all_tags = _collect_result_tags(result.get("decisions", []))
