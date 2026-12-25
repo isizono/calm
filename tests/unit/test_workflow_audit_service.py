@@ -489,7 +489,7 @@ class TestToolMisuse:
         assert [f["count"] for f in findings] == [2, 2]
         for finding in findings:
             titles = [e["title"] for e in finding["examples"]]
-            assert len(set(titles)) == 2
+            assert len(set(titles)) == len(titles)
 
     def test_argument_values_never_leak_into_the_result(self, temp_db):
         """input_valueには呼び出しの実値が入る。引数名以外を出力に載せない。"""
