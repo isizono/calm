@@ -10,11 +10,19 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from src.env_compat import env_get
 
 INSTALLED_PLUGINS_PATH_ENV = "CALM_INSTALLED_PLUGINS_PATH"
+
+
+def venv_python(root: Path) -> Path:
+    """`root`の`uv sync`が作るvenvのPython。置き場所はOSで違う。"""
+    if sys.platform == "win32":
+        return root / ".venv" / "Scripts" / "python.exe"
+    return root / ".venv" / "bin" / "python"
 
 
 def installed_plugins_path() -> Path:

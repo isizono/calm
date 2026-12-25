@@ -33,7 +33,7 @@ from src.infra import lock_file
 from src.infra.detached_process import popen_detached
 from src.infra.git_repo import resolve_main_repo_root
 from src.infra.loopback_http import NO_PROXY_OPENER
-from src.infra.plugin_install import resolve_installed_plugin_root
+from src.infra.plugin_install import resolve_installed_plugin_root, venv_python
 from src.infra.session_identity import (
     HARNESS_CLAUDE_CODE,
     HARNESS_CODEX,
@@ -315,7 +315,7 @@ def _resolve_server_root() -> tuple[Path, str]:
     """起動対象のプロジェクトルートを解決する。
 
     `~/.claude/plugins/installed_plugins.json`から、Claude Codeが現在有効と
-    しているインストール先が解決でき、かつ`uv sync`済み（`.venv/bin/python`が
+    しているインストール先が解決でき、かつ`uv sync`済み（venvのPythonが
     存在する）ならそれを使う。launcherプロセス自身は`_PROJECT_ROOT`
     （自分がバンドルされているバージョン）に起動時点で固定されてしまうため、
     毎回ここで読み直すことで、古い版のまま残っているlauncherが再起動しても
@@ -331,7 +331,7 @@ def _resolve_server_root() -> tuple[Path, str]:
         (root, source)。sourceは"installed"か"bundled"（ログ用）。
     """
     installed = resolve_installed_plugin_root(Path(_PROJECT_ROOT))
-    if installed is not None and (installed / ".venv" / "bin" / "python").exists():
+    if installed is not None and venv_python(installed).exists():
         return installed, "installed"
     return Path(_PROJECT_ROOT), "bundled"
 
@@ -372,7 +372,7 @@ def _start_http_server(root: tuple[Path, str] | None = None) -> bool:
     """HTTPサーバーをデーモンとして起動する。
 
     起動元ルートの解決は`_resolve_server_root()`に委ねる。そのルート配下の
-    venv Python（`.venv/bin/python`）を使う（bundled rootの場合は
+    venv Pythonを使う（bundled rootの場合は
     `.mcp.json`の「uv run python -m src.launcher」経由で起動された
     sys.executable自体がそれに当たる）。embedding_service等の子プロセスが
     起動元ルートを再解決できるよう、`CALM_PROJECT_ROOT`（新旧名）を起動対象の
@@ -386,7 +386,7 @@ def _start_http_server(root: tuple[Path, str] | None = None) -> bool:
     """
     root_dir, source = root if root is not None else _resolve_server_root()
     logger.info(f"Starting HTTP server from {source} root: {root_dir}")
-    python = str(root_dir / ".venv" / "bin" / "python") if source == "installed" else sys.executable
+    python = str(venv_python(root_dir)) if source == "installed" else sys.executable
     env = os.environ.copy()
     for name in env_names("CALM_PROJECT_ROOT"):
         env.pop(name, None)
