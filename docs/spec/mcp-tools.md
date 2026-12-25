@@ -292,7 +292,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 **condition の規則**（評価の実装は `src/services/feedback_rules.py`）:
 - `tool`: ツール名全体への正規表現（`re.fullmatch`）。記号を含まない名前はそのまま完全一致になる（`"Bash"`）。`"mcp__calm__.*"`のように書けば前方一致にもできる。前後の空白は除いて保存し、正規表現として読めなければ`VALIDATION_ERROR`。`timing`が`utterance`・`output`ならnull固定。
 - `field`は`timing`ごとに決まる:
-  - `utterance`: `"prompt"`固定（人の発話。他セッションの中継・バックグラウンドタスクの通知など人の発話でないターンには配達しない）
+  - `utterance`: `"prompt"`固定（人の発話。他セッションの中継・バックグラウンドタスクの通知など人の発話でないターンには配達しない）。同じセッションで同じエントリは5ターンに1回まで
   - `output`: `"text"`固定。照合対象は前回照合以降のassistantのtextブロックだけで、同じセッションで同じエントリは5ターンに1回まで
   - `tool_fail`: `"error"`（エラー本文）、`"$cwd"`（作業ディレクトリ）、`"$repo"`（先頭の`cd X`があればX、無ければcwdのgitリモートoriginを`owner/name`にしたもの）、またはtool_inputのドットパス（`"command"`・`"file_path"`など）
   - `pre_tool`: `"$cwd"`・`"$repo"`・tool_inputのドットパス（エラー本文は無い）
