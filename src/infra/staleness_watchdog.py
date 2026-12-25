@@ -189,6 +189,9 @@ class StalenessWatchdog:
         ファイルがOSのキャッシュに無い起動直後やウイルス対策ソフトが読み込みを
         検査する環境では数十秒かかることがあるため、ここでは待たない。
 
+        計算が終わるまでに書き換わったファイルは起動時の内容として扱われ、変更として
+        検知されない。installPathの付け替えはここで先に確定させるので、計算中でも検知する。
+
         ``check_interval_sec<=0``（env もしくは明示引数のいずれか経由）の
         場合は無効化する（スレッドを起動しない）。
         """
@@ -265,6 +268,7 @@ class StalenessWatchdog:
             # 起動時の計算に失敗している。比べる相手が無いまま「変わった」と
             # 判定しないよう、今の内容を基準にする。
             self._baseline_hash = current
+            logger.info("baseline hash taken on a later check")
             return
         if current == self._baseline_hash:
             return

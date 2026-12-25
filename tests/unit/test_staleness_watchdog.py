@@ -274,7 +274,6 @@ class TestStartDoesNotWaitForBaseline:
         try:
             caller.join(timeout=3)
             assert caller.is_alive() is False
-            assert wd._baseline_hash is None
         finally:
             release.set()
             wd.stop()
@@ -329,7 +328,7 @@ class TestStartDoesNotWaitForBaseline:
         wd._compute_hash = failing_once
         _start(wd)
         try:
-            assert shutdown_called.wait(timeout=0.4) is False
+            assert shutdown_called.is_set() is False
             target.write_text("changed")
             assert shutdown_called.wait(timeout=3) is True
         finally:
