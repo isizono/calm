@@ -660,7 +660,7 @@ def _count_decisions_for_topics(
 def _tag_filter_sql(tag_ids: list[int]) -> str:
     """tag_ids を全部持つ decision に絞る条件句。タグは所属 topic から継承したものも数える。
 
-    id はDBから引いた整数なので、呼び出し側のパラメータの並びを変えずに済むよう直に埋める。
+    呼び出し側のパラメータの並びを変えずに済むよう、id は int() を通して直に埋める（整数以外は例外になる）。
     """
     ids = ",".join(str(int(t)) for t in tag_ids)
     # topic_tags（指定タグの索引）を外側に固定する。普通の JOIN だと、統計の無い DB で

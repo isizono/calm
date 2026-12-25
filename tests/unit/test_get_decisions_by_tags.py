@@ -2,6 +2,7 @@
 import pytest
 
 from src.db import get_connection
+from src.services.activity_service import add_activity
 from src.services.decision_service import get_decisions
 from src.services.retract_service import retract
 from src.services.topic_service import add_topic
@@ -49,26 +50,41 @@ def test_tags_narrow_within_an_entity(topics):
     assert result["total_count"] == 1
 
 
-def test_pages_cover_every_match_with_a_steady_total(topics):
-    """start_idで最後までめくると、重なりも抜けもなく、総件数はどのページでも同じ"""
+@pytest.mark.parametrize(
+    ("target", "total", "step"),
+    [(None, 8, 1), ("topic", 6, 1), ("activity", 6, -1)],
+    ids=["all_topics", "in_topic", "in_activity"],
+)
+def test_pages_cover_every_match_with_a_steady_total(topics, target, total, step):
+    """start_idで最後までめくると、重なりも抜けもなく、総件数はどのページでも同じ。activityだけは新しい順"""
     for i in range(5):
-        _decide(f"追加{i}", topics["billing"])
+        _decide(f"追加{i}", topics["web"], ["domain:billing"])
         _decide(f"無関係{i}", topics["web"])
+    activity = add_activity(
+        title="[作業] 画面", description="d", tags=["domain:web", "intent:discuss"],
+        related=[{"type": "topic", "ids": [topics["web"]]}],
+    )
+    ids = {None: {}, "topic": {"entity_id": topics["web"]}, "activity": {"entity_id": activity["activity_id"]}}
+    kwargs = {"entity_type": target, **ids[target]} if target else {}
     seen, start_id = [], None
     while True:
-        page = get_decisions(tags=["domain:billing"], start_id=start_id, limit=3)
-        assert page["total_count"] == 8
+        page = get_decisions(tags=["domain:billing"], start_id=start_id, limit=3, **kwargs)
+        assert page["total_count"] == total
         seen += [d["id_raw"] for d in page["decisions"]]
         if not page["truncated"]:
             break
-        start_id = seen[-1] + 1
-    assert len(seen) == len(set(seen)) == 8
+        start_id = seen[-1] + step
+    assert seen == sorted(set(seen), reverse=step < 0)
+    assert len(seen) == total
 
 
 def test_retracted_is_excluded_unless_requested(topics):
     assert_no_write_errors(retract("decision", [_decide("取り消す決定", topics["billing"])]))
     assert get_decisions(tags=["domain:billing"])["total_count"] == 3
     assert get_decisions(tags=["domain:billing"], include_retracted=True)["total_count"] == 4
+    first_page = get_decisions(tags=["domain:billing"], include_retracted=True, limit=3)
+    assert first_page["truncated"] is True
+    assert get_decisions(tags=["domain:billing"], limit=3)["truncated"] is False
 
 
 def test_alias_resolves_to_the_canonical_tag(topics):
@@ -91,9 +107,15 @@ def test_unknown_tag_matches_nothing(topics):
 
 
 @pytest.mark.parametrize(
-    "kwargs",
-    [{}, {"entity_type": "topic"}, {"entity_id": 1}, {"entity_id": 1, "tags": ["ui"]}, {"tags": []}],
+    ("kwargs", "code"),
+    [
+        ({}, "VALIDATION_ERROR"),
+        ({"entity_type": "topic"}, "VALIDATION_ERROR"),
+        ({"entity_id": 1}, "VALIDATION_ERROR"),
+        ({"entity_id": 1, "tags": ["ui"]}, "VALIDATION_ERROR"),
+        ({"tags": []}, "TAGS_REQUIRED"),
+    ],
     ids=["none", "type_only", "id_only", "id_and_tags", "empty_tags"],
 )
-def test_incomplete_target_is_an_error(topics, kwargs):
-    assert "error" in get_decisions(**kwargs)
+def test_incomplete_target_is_an_error(topics, kwargs, code):
+    assert get_decisions(**kwargs)["error"]["code"] == code
