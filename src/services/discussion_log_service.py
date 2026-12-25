@@ -43,7 +43,8 @@ def _auto_generate_title(content: str) -> str | None:
 
 
 _ITEM_KEYS = (
-    "topic_id", "content", "title", "tags", "resolves", "question_to", "reply_to", "closes_questions",
+    "topic_id", "content", "title", "tags", "resolves",
+    "question_to", "reply_to", "closes_questions", "notice",
 )
 
 
