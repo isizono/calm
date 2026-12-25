@@ -19,6 +19,7 @@ mode値が不正のいずれも mode='off' 相当としてfail-open（何も出�
 動かさない（updated_at はエントリを書き換えた時刻として残す）。
 UserPromptSubmitでは、agent_typeの有無に関わらず、プロンプトが人間の発話でない
 ターン（hooks/turn_origin.py参照）のときは発話タイミングの配達を止める。
+UserPromptSubmitで届ける同じエントリは、COOLDOWN_TURNS回空くまで再配達しない。
 
 outputタイミング（Claude自身の直前の出力文への照合）もUserPromptSubmitで扱う。
 前回照合した位置以降にtranscriptへ追記されたassistantのtextブロックだけを読み、
@@ -53,10 +54,10 @@ UTTERANCE_BUDGET_CHARS = 1000
 TOOL_FAIL_BUDGET_CHARS = 600
 PRE_TOOL_BUDGET_CHARS = 600
 OUTPUT_BUDGET_CHARS = 600
-# 同じセッションで同じoutputエントリを再配達するまでに空けるUserPromptSubmitの回数。
-# 機構や教訓そのものを話題にするセッションで、自分の言及に毎ターン反応して
-# 雑音になるのを抑える。
-OUTPUT_COOLDOWN_TURNS = 5
+# 同じセッションで同じエントリ（timingがutterance・output）を再配達するまでに空ける
+# UserPromptSubmitの回数。同じ話題が続くあいだ毎ターン同じ文が出て、読み飛ばされる
+# ようになるのを抑える。1回きりにはしない（圧縮で文脈から消えた後も届くように）。
+COOLDOWN_TURNS = 5
 
 BOOTSTRAP_MESSAGE = (
     "躓いた・エラーに遭遇したら、get_feedback_entriesで既存を確かめ、"
@@ -183,6 +184,49 @@ def _notify_renderer(event: dict):
 
 
 # ---------------------------------------------------------------------------
+# 再配達の間隔（utterance・output）
+# ---------------------------------------------------------------------------
+
+# 通し番号だけを進めていて、transcriptをまだ一度も見ていないセッションの既読位置
+_TRANSCRIPT_UNSEEN = -1
+
+
+def _advance_turn(conn: sqlite3.Connection, key: str) -> int:
+    """UserPromptSubmitの通し番号を1つ進めて返す。
+
+    エントリやtranscriptの有無に関わらず毎回進める（進まない回があると、間隔が
+    空いたはずのエントリが止まったままになる）。
+    """
+    conn.execute(
+        """INSERT INTO feedback_output_cursor (session_id, byte_offset, turn_seq) VALUES (?, ?, 1)
+           ON CONFLICT (session_id) DO UPDATE SET
+               turn_seq = feedback_output_cursor.turn_seq + 1,
+               updated_at = CURRENT_TIMESTAMP""",
+        (key, _TRANSCRIPT_UNSEEN),
+    )
+    return conn.execute(
+        "SELECT turn_seq FROM feedback_output_cursor WHERE session_id = ?", (key,)
+    ).fetchone()["turn_seq"]
+
+
+def _cooling_down(conn: sqlite3.Connection, key: str, entry_id: int, turn_seq: int) -> bool:
+    row = conn.execute(
+        "SELECT last_turn_seq FROM feedback_output_cooldowns WHERE session_id = ? AND entry_id = ?",
+        (key, entry_id),
+    ).fetchone()
+    return row is not None and turn_seq - row["last_turn_seq"] < COOLDOWN_TURNS
+
+
+def _start_cooldown(conn: sqlite3.Connection, key: str, shown: list[tuple[sqlite3.Row, str]], turn_seq: int) -> None:
+    for entry, _text in shown:
+        conn.execute(
+            """INSERT INTO feedback_output_cooldowns (session_id, entry_id, last_turn_seq) VALUES (?, ?, ?)
+               ON CONFLICT (session_id, entry_id) DO UPDATE SET last_turn_seq = excluded.last_turn_seq""",
+            (key, entry["id"], turn_seq),
+        )
+
+
+# ---------------------------------------------------------------------------
 # output（transcript差分の照合）
 # ---------------------------------------------------------------------------
 
@@ -226,68 +270,42 @@ def _read_new_assistant_texts(path: str, offset: int) -> tuple[list[str], int]:
     return texts, offset + end
 
 
-def _output_candidates(conn: sqlite3.Connection, session_id: str, transcript_path: str) -> list[sqlite3.Row]:
+def _output_candidates(
+    conn: sqlite3.Connection, session_id: str, transcript_path: str, turn_seq: int
+) -> list[sqlite3.Row]:
     """今回のUserPromptSubmitで届けるoutputエントリを返す。
 
-    既読位置と通し番号は、エントリの有無・当たりの有無に関わらず毎回進める
+    既読位置は、エントリの有無・当たりの有無に関わらず毎回進める
     （後からエントリが作られたときに、過去の発言の山へ一斉に当たらないため）。
     初めて見るセッションは現在の末尾から始める（再開したセッションの過去分を
     掘り返さない）。
     """
-    row = conn.execute(
-        "SELECT byte_offset, turn_seq FROM feedback_output_cursor WHERE session_id = ?", (session_id,)
-    ).fetchone()
-    turn_seq = (row["turn_seq"] if row else 0) + 1
+    seen = conn.execute(
+        "SELECT byte_offset FROM feedback_output_cursor WHERE session_id = ?", (session_id,)
+    ).fetchone()["byte_offset"]
 
     entries = _fetch_entries(conn, strength="notify", timing="output")
-    if row is None or not entries:
+    if seen == _TRANSCRIPT_UNSEEN or not entries:
         # ponytail: 本文を読まず現在のファイル末尾へ進める。書きかけの行の途中に
         # 着地しうるが、次回その行はJSONとして読めず読み飛ばされるだけで済む。
         try:
             new_offset = Path(transcript_path).stat().st_size
         except OSError:
-            new_offset = row["byte_offset"] if row else 0
+            new_offset = max(seen, 0)
         texts: list[str] = []
     else:
-        texts, new_offset = _read_new_assistant_texts(transcript_path, row["byte_offset"])
+        texts, new_offset = _read_new_assistant_texts(transcript_path, seen)
 
     conn.execute(
-        """INSERT INTO feedback_output_cursor (session_id, byte_offset, turn_seq)
-           VALUES (?, ?, ?)
-           ON CONFLICT (session_id) DO UPDATE SET
-               byte_offset = excluded.byte_offset,
-               turn_seq = excluded.turn_seq,
-               updated_at = CURRENT_TIMESTAMP""",
-        (session_id, new_offset, turn_seq),
+        "UPDATE feedback_output_cursor SET byte_offset = ? WHERE session_id = ?", (new_offset, session_id)
     )
     if not texts:
         return []
-
-    candidates = []
-    for entry in entries:
-        cooldown = conn.execute(
-            "SELECT last_turn_seq FROM feedback_output_cooldowns WHERE session_id = ? AND entry_id = ?",
-            (session_id, entry["id"]),
-        ).fetchone()
-        if cooldown is not None and turn_seq - cooldown["last_turn_seq"] < OUTPUT_COOLDOWN_TURNS:
-            continue
-        if any(_matches(entry, timing="output", output_text=text) for text in texts):
-            candidates.append(entry)
-    return candidates
-
-
-def _mark_output_delivered(conn: sqlite3.Connection, session_id: str, shown: list[tuple[sqlite3.Row, str]]) -> None:
-    for entry, _text in shown:
-        conn.execute(
-            "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
-            (entry["id"],),
-        )
-        conn.execute(
-            """INSERT INTO feedback_output_cooldowns (session_id, entry_id, last_turn_seq)
-               VALUES (?, ?, (SELECT turn_seq FROM feedback_output_cursor WHERE session_id = ?))
-               ON CONFLICT (session_id, entry_id) DO UPDATE SET last_turn_seq = excluded.last_turn_seq""",
-            (session_id, entry["id"], session_id),
-        )
+    return [
+        entry for entry in entries
+        if not _cooling_down(conn, session_id, entry["id"], turn_seq)
+        and any(_matches(entry, timing="output", output_text=text) for text in texts)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -318,25 +336,27 @@ def _handle_user_prompt_submit(harness, event: dict) -> None:
             harness.emit_empty()
             return
 
+        key = _mark_key(event, session_id)
+        turn_seq = _advance_turn(conn, key)
         shown: list[tuple[sqlite3.Row, str]] = []
         if not nonhuman:
             entries = _fetch_entries(conn, strength="notify", timing="utterance")
             candidates = [
                 e for e in entries
-                if not _turn_marked(conn, _mark_key(event, session_id), prompt_id, e["id"])
+                if not _turn_marked(conn, key, prompt_id, e["id"])
+                and not _cooling_down(conn, key, e["id"], turn_seq)
                 and _matches(e, timing="utterance", prompt_text=prompt)
             ]
             shown = _select_shown(candidates, budget_chars=UTTERANCE_BUDGET_CHARS, render=_notify_renderer(event))
 
         shown_output: list[tuple[sqlite3.Row, str]] = []
         if transcript_path and not event.get("agent_type"):
-            output_candidates = _output_candidates(conn, session_id, transcript_path)
+            output_candidates = _output_candidates(conn, key, transcript_path, turn_seq)
             shown_output = _select_shown(output_candidates, budget_chars=OUTPUT_BUDGET_CHARS, render=_notify_renderer(event))
 
-        if shown:
-            _deliver(conn, _mark_key(event, session_id), prompt_id, shown)
-        if shown_output:
-            _mark_output_delivered(conn, session_id, shown_output)
+        delivered = shown + shown_output
+        _deliver(conn, key, prompt_id, delivered)
+        _start_cooldown(conn, key, delivered, turn_seq)
         conn.commit()
         if not shown and not shown_output:
             harness.emit_empty()
