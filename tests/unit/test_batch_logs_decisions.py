@@ -2,16 +2,18 @@
 
 V1-V10 の受け入れ基準をカバーする。
 """
+import re
 
 import numpy as np
 import pytest
 
 import src.services.embedding_service as emb
 from src.db import execute_query, get_connection
+from src.services import decision_service, discussion_log_service
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
 from src.services.topic_service import add_topic
-from tests.helpers import assert_no_write_errors
+from tests.helpers import all_tool_descriptions, assert_no_write_errors
 
 EMBEDDING_DIM = 384
 DEFAULT_TAGS = ["domain:test"]
@@ -288,19 +290,23 @@ class TestUnknownItemKeys:
         assert warning["unknown_keys"] == ["related", "titel"]
         assert "add_relation" in warning["message"]
 
-    def test_every_documented_key_is_known(self, topic):
-        """説明に載っているキーを渡しても警告しない（値が不正でitemエラーになる場合も含む）"""
-        tid = topic["topic_id"]
-        decision_keys = {
-            "title": "t", "tags": ["domain:test"], "resolves": [], "supersedes": [], "answers_asks": [],
-            "closes_questions": [], "propagate_to": None, "ask": None,
-        }
-        log_keys = {
-            "title": "t", "tags": ["domain:test"], "resolves": [], "question_to": None, "reply_to": None,
-            "closes_questions": [],
-        }
-        assert "warnings" not in add_decisions([{"topic_id": tid, "decision": "d", "reason": "r", **decision_keys}])
-        assert "warnings" not in add_logs([{"topic_id": tid, "content": "c", **log_keys}])
+    def test_failed_item_is_reported_too_and_only_related_points_to_add_relation(self, topic):
+        result = add_logs([{"content": "topic_idが無い", "titel": "x"}, "itemではない"])
+
+        assert [e["index"] for e in result["errors"]] == [0, 1]
+        [warning] = result["warnings"]
+        assert (warning["index"], warning["unknown_keys"]) == (0, ["titel"])
+        assert "add_relation" not in warning["message"]
+
+    @pytest.mark.parametrize(
+        ("tool", "known"),
+        [("add_decisions", decision_service._ITEM_KEYS), ("add_logs", discussion_log_service._ITEM_KEYS)],
+        ids=["decisions", "logs"],
+    )
+    def test_known_keys_match_the_tool_description(self, tool, known):
+        """ツールの説明に引数を足したのに一覧に足し忘れると、正しい引数に「保存していない」と出てしまう"""
+        documented = re.findall(r"^ *- (\w+) \(", all_tool_descriptions()[tool], re.M)
+        assert sorted(documented) == sorted(known)
 
 
 # ========================================

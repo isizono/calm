@@ -12,6 +12,8 @@ def unknown_key_warnings(items: list[dict], known: Iterable[str]) -> list[dict]:
     known = set(known)
     warnings = []
     for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
         unknown = sorted(str(k) for k in item if k not in known)
         if not unknown:
             continue
