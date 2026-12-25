@@ -301,7 +301,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 **get_feedback_entries**:
 - `query`は空白で区切った語のAND。各語は name・body・ref・condition（JSON文字列）・ノート本文のどれかに含まれれば当たる。`%`と`_`は文字どおりに扱う。
 - `tool`はconditionの`tool`がその名前に当たるエントリに絞る（`tool`がnullのエントリは含めない）。`timing`・`strength`は完全一致。
-- `needs_attention=True`は次のどれかに当たるものだけを返す: 最後のnoteより後のstumbleがある、一度も配達されていない、10回以上配達して半分を超えて押し切られている。
+- `needs_attention`は手入れの目安で絞る。`"stumble"`は最後のnoteより後のstumbleがあるもの、`"undelivered"`は一度も配達されていないもの、`"overridden"`は10回以上配達して半分を超えて押し切られているもの。`true`は3つのどれかに当たるもの。作ったばかりのエントリも`"undelivered"`に当たるので、躓きの手入れでは`"stumble"`を使う。
 - `detail="summary"`の各件は `{"name", "body", "strength", "timing", "tool", "delivered_count", "overridden_count", "pending_stumbles", "notes_count", "read_mark"}`（ref・notes・conditionを省く）。`read_mark`はfullと同じ値なので、そのままupdate・deleteに使える。
 - `updated_at`はエントリを書き換えた時刻（作成・更新・削除・復活）。配達・押し切りでは動かない。
 
