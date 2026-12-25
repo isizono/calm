@@ -478,16 +478,18 @@ class TestToolMisuse:
         )
         record_signal(
             "machine_error",
-            "ToolError: get_topics: 引数 items の 12 は種別が分かりません。正しい呼び方: x",
-            source="tool:get_topics",
+            "ToolError: get_by_ids: 引数 items の 12 は種別が分かりません。正しい呼び方: x",
+            source="tool:get_by_ids",
         )
-        _arg_error("get_topics", "topic_names")
+        for tool in ("get_topics", "get_by_ids"):
+            _arg_error(tool, "topic_names")
 
-        finding = _only(_audit("tool_misuse"))
+        findings = _audit("tool_misuse")["findings"]
 
-        assert finding["count"] == 3
-        titles = [e["title"] for e in finding["examples"]]
-        assert len(set(titles)) == len(titles)
+        assert [f["count"] for f in findings] == [2, 2]
+        for finding in findings:
+            titles = [e["title"] for e in finding["examples"]]
+            assert len(set(titles)) == 2
 
     def test_argument_values_never_leak_into_the_result(self, temp_db):
         """input_valueには呼び出しの実値が入る。引数名以外を出力に載せない。"""

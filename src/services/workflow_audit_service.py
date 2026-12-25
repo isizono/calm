@@ -383,9 +383,10 @@ def _is_arg_error(summary: str) -> bool:
 def _arg_error_label(summary: str) -> str:
     """signal1行を、呼び出しの実値を含まない短い見出しにする。"""
     if summary.startswith("ToolError"):
-        if "は受けません" in summary.split("\n", 1)[0]:
+        first_line = summary.split("\n", 1)[0]
+        if "は受けません" in first_line:
             return "別のツール向けの引数"
-        if "は種別が分かりません" in summary.split("\n", 1)[0]:
+        if "は種別が分かりません" in first_line:
             return "種別の無いid"
         return "必須引数の不足か、別名の食い違い"
     fields = [(m["arg"], m["type"]) for m in _FIELD_ERROR.finditer(summary)]

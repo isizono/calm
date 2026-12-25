@@ -80,6 +80,7 @@ async def test_entity_args_already_given_are_kept():
         ("get_by_ids", {"items": [12, 34]}, 'の 12, 34 は種別が分かりません。正しい呼び方: get_by_ids(items='),
         ("get_by_ids", {"items": "[12]"}, "の 12 は種別が分かりません"),
         ("get_by_ids", {"ids": ["12", {"type": "log", "id": 1}]}, "の 12 は種別が分かりません"),
+        ("get_by_ids", {"items": [" decision:1 ", 5]}, "の 5 は種別が分かりません"),
         ("get_logs", {"entity_type": "topic", "entity_id": 1, "offset": 30}, "start_id"),
         ("get_decisions", {"topic_id": 1, "offset": 30}, "start_id"),
         ("get_logs", {"topic_id": 1, "since": "2026-12-01"}, "date_after="),
