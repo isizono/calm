@@ -32,6 +32,7 @@ from src.services.embedding_service import (
     generate_and_store_embedding,
 )
 from src.services.habit_service import _add_habit_with_conn
+from src.services.item_keys import unknown_key_warnings
 from src.services.precedent_pure import (
     attach_precedent,
     parse_precedent_sections,
@@ -104,6 +105,12 @@ def _parse_supersedes(value: object) -> list[int]:
     return list(dict.fromkeys(value))
 
 
+_ITEM_KEYS = (
+    "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
+    "supersedes", "ask", "answers_asks", "closes_questions",
+)
+
+
 def add_decisions(items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -164,6 +171,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
         あってもdecision作成自体は拒否しない（soft validation）。warningがあればcreated
         要素に precedent_warnings（文字列のリスト）を付ける。tagsに intent:design を含む要素で
         「隣接確認:」節が無い場合も同様にprecedent_warningsへwarningが積まれる（decision作成は拒否しない）。
+        どの引数でもないキーを渡したitemがあれば、応答トップレベルに
+        warnings [{index, unknown_keys, message}] が付く（decisionは作成する）。
         propagate_to type='habit' が1件以上成功していれば~/.claude/rules配下への
         投影ファイル書き出しを試み、失敗時のみ "rules_projection" キーが付く（decision
         作成自体の成否には影響しない）。
@@ -557,6 +566,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             related_decisions = []
 
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        if unknown := unknown_key_warnings(items, _ITEM_KEYS):
+            response["warnings"] = unknown
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
@@ -657,24 +668,48 @@ def _count_decisions_for_topics(
     )
 
 
+def _tag_filter_sql(tag_ids: list[int]) -> str:
+    """tag_ids を全部持つ decision に絞る条件句。タグは所属 topic から継承したものも数える。
+
+    呼び出し側のパラメータの並びを変えずに済むよう、id は int() を通して直に埋める（整数以外は例外になる）。
+    """
+    ids = ",".join(str(int(t)) for t in tag_ids)
+    # topic_tags（指定タグの索引）を外側に固定する。普通の JOIN だと、統計の無い DB で
+    # relations の belongs_to を全走査する順になる
+    return f""" AND d.id IN (
+        SELECT decision_id FROM (
+            SELECT br.source_id AS decision_id, tt.tag_id FROM topic_tags tt
+            CROSS JOIN relations br ON br.target_type = 'topic' AND br.target_id = tt.topic_id
+                                   AND br.source_type = 'decision' AND br.relation_type = 'belongs_to'
+            WHERE tt.tag_id IN ({ids})
+            UNION
+            SELECT decision_id, tag_id FROM decision_tags WHERE tag_id IN ({ids})
+        ) GROUP BY decision_id HAVING COUNT(DISTINCT tag_id) = {len(tag_ids)}
+    )"""
+
+
 def get_decisions(
-    entity_type: str,
-    entity_id: int,
+    entity_type: str | None = None,
+    entity_id: int | None = None,
     start_id: int | None = None,
     limit: int = 30,
     include_retracted: bool = False,
+    tags: list[str] | None = None,
 ) -> dict:
     """
-    指定エンティティに関連する決定事項を取得する。
+    指定エンティティに関連する決定事項、または指定タグを持つ決定事項を取得する。
 
     Args:
-        entity_type: エンティティタイプ（"topic" または "activity"）
+        entity_type: エンティティタイプ（"topic" または "activity"）。entity_idと一緒に渡すか、
+            どちらも省いてtagsだけを渡す
         entity_id: 対象エンティティのID
         start_id: 取得開始位置の決定事項ID（ページネーション用）
         limit: 取得件数上限（最大30件）
+        tags: AND条件のタグ。所属topicから継承したタグも数える。entityと一緒に渡せば、その中を絞る
 
     Returns:
         決定事項一覧（各decisionにtags付き）
+        tagsだけ: 全topicを横断してid順に取得
         entity_type == "topic": topic_id で直接取得
         entity_type == "activity": related topics（上限10件）経由でdecisions集約。
             related topics が10件を超える場合、古い側の topic に属する decision は
@@ -689,11 +724,53 @@ def get_decisions(
     if limit < 1:
         # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
         return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
+    if (entity_type is None) != (entity_id is None) or (entity_type is None and tags is None):
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "entity_type と entity_id を一緒に渡すか、tags を渡す",
+            }
+        }
+    parsed_tags = None if tags is None else validate_and_parse_tags(tags, required=True)
+    if isinstance(parsed_tags, dict):
+        return parsed_tags
 
     conn = get_connection()
     try:
         # limitを30件に制限
         limit = min(limit, 30)
+
+        tag_filter = ""
+        if parsed_tags is not None:
+            tag_ids = resolve_tag_ids(conn, parsed_tags)
+            if len(tag_ids) < len(parsed_tags):
+                # 無いタグを含むので、全部を持つdecisionは無い
+                return {"decisions": [], "total_count": 0, "truncated": False}
+            # 別名と正規名を両方渡すと同じidが2回返る
+            tag_filter = _tag_filter_sql(list(dict.fromkeys(tag_ids)))
+
+        if entity_type is None or entity_id is None:
+            where = f"WHERE 1=1{retract_filter.replace('retracted_at', 'd.retracted_at')}{tag_filter}"
+            page = "" if start_id is None else " AND d.id >= ?"
+            page_params = () if start_id is None else (start_id,)
+            rows = conn.execute(
+                f"SELECT d.* FROM decisions d {where}{page} ORDER BY d.id LIMIT ?", (*page_params, limit)
+            ).fetchall()
+            decision_ids = [row["id"] for row in rows]
+            tags_map = get_effective_tags_batch_by_ids(conn, "decision", decision_ids)
+            supersede_map = compute_supersede_info_batch(conn, decision_ids)
+            destabilization_map = compute_destabilization_info_batch(conn, decision_ids)
+            count = f"SELECT COUNT(*) AS cnt FROM decisions d {where}"
+            total_count = conn.execute(count).fetchone()["cnt"]
+            remaining_count = conn.execute(count + page, page_params).fetchone()["cnt"]
+            return {
+                "decisions": [
+                    _build_decision_item(row_to_dict(row), tags_map, supersede_map, destabilization_map)
+                    for row in rows
+                ],
+                "total_count": total_count,
+                "truncated": len(rows) < remaining_count,
+            }
 
         if entity_type == "topic":
             topic_id = entity_id
@@ -715,7 +792,7 @@ def get_decisions(
                 }
 
             # decisions の親 topic は relations.belongs_to 経由で解決する
-            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at")
+            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at") + tag_filter
             if start_id is None:
                 rows = conn.execute(
                     f"""
@@ -787,7 +864,7 @@ def get_decisions(
             placeholders = ",".join("?" * len(topic_ids))
             # decisions の親 topic 集約も relations.belongs_to 経由。
             # DISTINCT で複数 topic に belongs_to する decision の重複を抑制
-            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at")
+            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at") + tag_filter
             if start_id is None:
                 rows = conn.execute(
                     f"""

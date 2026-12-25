@@ -5,6 +5,7 @@ instance_idゲート・複合キー生成・親topic自動同梱(decision/logの
 複合キー化→残存リテラルの最終スイープ)・manifest/frontmatterの整合性を検証する。
 """
 import os
+from pathlib import Path
 
 import pytest
 import yaml
@@ -545,3 +546,32 @@ class TestTagDefinitions:
         manifest = _load_manifest(result["path"])
         tags = [d["tag"] for d in manifest["tag_definitions"]]
         assert tags.count("domain:test-bundle") == 1
+
+    def test_bundled_notes_are_listed_in_the_result_largest_first(self, temp_db):
+        """notesは選んだ記録の外の文なので、何がどれだけ入ったかを返り値で渡す側に見せる。"""
+        from src.services.tag_service import update_tag
+
+        _set_instance("team-a")
+        m1 = _material(tags=["domain:test-bundle", "hooks", "no-notes", "emptied"])
+        update_tag("emptied", notes="")
+        update_tag("domain:test-bundle", notes="短い")
+        update_tag("hooks", notes="こちらのほうが長い")
+        result = export_bundle(items=[{"type": "material", "ids": [m1]}])
+        assert result["tag_notes"] == [
+            {"tag": "hooks", "chars": len("こちらのほうが長い")},
+            {"tag": "domain:test-bundle", "chars": len("短い")},
+        ]
+
+    def test_notes_can_be_left_out_while_tags_are_kept(self, temp_db):
+        """include_tag_notes=Falseでは、notesの文がバンドルのどのファイルにも残らず、タグは記録に付いたまま。"""
+        from src.services.tag_service import update_tag
+
+        _set_instance("team-a")
+        m1 = _material(tags=["domain:test-bundle"])
+        update_tag("domain:test-bundle", notes="渡さない覚え書き")
+        result = export_bundle(items=[{"type": "material", "ids": [m1]}], include_tag_notes=False)
+
+        assert result["tag_notes"] == []
+        texts = [p.read_text(encoding="utf-8") for p in Path(result["path"]).rglob("*") if p.is_file()]
+        assert not any("渡さない覚え書き" in t for t in texts)
+        assert any("domain:test-bundle" in t for t in texts)

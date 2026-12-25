@@ -287,21 +287,46 @@ class TestUserPromptSubmit:
         assert out == {}
         assert _row("stump-a")["delivered_count"] == 1
 
-    def test_different_prompt_id_delivers_again(self, db, capsys):
-        _create_entry(
-            "stump-a",
-            condition={"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "help"}]},
-        )
-        _run_main_with_event(
-            {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p1", "prompt": "help"},
-            capsys,
-        )
+    def _say(self, capsys, prompt: str, n: int, session_id: str = "s1") -> bool:
         out = _run_main_with_event(
-            {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p2", "prompt": "help"},
+            {"hook_event_name": "UserPromptSubmit", "session_id": session_id, "prompt_id": f"p{n}", "prompt": prompt},
             capsys,
         )
-        assert out != {}
+        return out != {}
+
+    def test_same_entry_is_not_repeated_until_n_turns_pass(self, db, capsys):
+        """同じ話題が続いても毎ターンは出ず、間隔が空けば同じセッションでもう一度届く。transcriptが無くても数える。"""
+        cond = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "help"}]}
+        _create_entry("stump-a", condition=cond)
+        hits = [self._say(capsys, "help", i) for i in range(hook.COOLDOWN_TURNS + 1)]
+        assert hits == [True] + [False] * (hook.COOLDOWN_TURNS - 1) + [True]
         assert _row("stump-a")["delivered_count"] == 2
+
+    def test_turns_without_a_match_count_toward_the_interval(self, db, capsys):
+        cond = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "help"}]}
+        _create_entry("stump-a", condition=cond)
+        assert self._say(capsys, "help", 0)
+        for i in range(1, hook.COOLDOWN_TURNS):
+            assert not self._say(capsys, "別の話", i)
+        assert self._say(capsys, "help", hook.COOLDOWN_TURNS)
+
+    def test_interval_is_per_entry_and_per_session(self, db, capsys):
+        for name, word in (("stump-a", "help"), ("stump-b", "deploy")):
+            _create_entry(name, condition={"tool": None, "all": [{"field": "prompt", "op": "regex", "value": word}]})
+        assert self._say(capsys, "help", 0)
+        assert self._say(capsys, "deploy", 1)
+        assert self._say(capsys, "help", 0, session_id="s2")
+
+    def test_subagent_is_counted_apart_from_its_parent(self, db, capsys):
+        """親に届いた直後でもサブエージェントには届き、別のサブエージェントにも届く"""
+        _create_entry("stump-a", condition={"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "help"}]})
+        assert self._say(capsys, "help", 0)
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "help", "agent_type": "scout"}
+        hits = [
+            _run_main_with_event({**event, "prompt_id": f"a{i}", "agent_id": agent}, capsys) != {}
+            for i, agent in enumerate(("a1", "a1", "a2"))
+        ]
+        assert hits == [True, False, True]
 
     def test_at_most_3_entries_shown(self, db, capsys):
         for i in range(5):
@@ -776,13 +801,15 @@ class TestToolRegexCondition:
 
 
 class TestMaintenanceHintReviewLine:
+    """配達回数だけを進めたいので、再配達の間隔に掛からないよう毎回別のセッションで送る。"""
+
     def test_review_line_appears_only_on_10th_delivery(self, db, capsys):
         _create_entry("stump-a", body="躓きメモ", condition={"tool": None, "all": []})
         for i in range(1, 10):
             out = _run_main_with_event(
                 {
                     "hook_event_name": "UserPromptSubmit",
-                    "session_id": "s1",
+                    "session_id": f"s{i}",
                     "prompt_id": f"p{i}",
                     "prompt": "hello",
                 },
@@ -793,7 +820,7 @@ class TestMaintenanceHintReviewLine:
         out = _run_main_with_event(
             {
                 "hook_event_name": "UserPromptSubmit",
-                "session_id": "s1",
+                "session_id": "s10",
                 "prompt_id": "p10",
                 "prompt": "hello",
             },
@@ -808,7 +835,7 @@ class TestMaintenanceHintReviewLine:
             out = _run_main_with_event(
                 {
                     "hook_event_name": "UserPromptSubmit",
-                    "session_id": "s1",
+                    "session_id": f"s{i}",
                     "prompt_id": f"p{i}",
                     "prompt": "hello",
                 },
@@ -837,7 +864,7 @@ class TestMaintenanceHintPromoteLine:
         note = fs.add_feedback_note(name="stump-a", kind="note", body="対応した")
         assert note["ok"], note
         out = _run_main_with_event(
-            {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p2", "prompt": "hello"},
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s2", "prompt_id": "p2", "prompt": "hello"},
             capsys,
         )
         assert "未処理の躓き" not in out["hookSpecificOutput"]["additionalContext"]
@@ -1173,7 +1200,7 @@ class TestOutputTiming:
         assert "再発ならnoteを残す" in out["hookSpecificOutput"]["additionalContext"]
 
     def test_already_read_text_is_not_matched_again(self, db, capsys, transcript, monkeypatch):
-        monkeypatch.setattr(hook, "OUTPUT_COOLDOWN_TURNS", 0)
+        monkeypatch.setattr(hook, "COOLDOWN_TURNS", 0)
         self._entry()
         _ups(capsys, transcript, prompt_id="p0")
         _append(transcript, _assistant_line({"type": "text", "text": "既に記録済み"}))
@@ -1203,11 +1230,19 @@ class TestOutputTiming:
         self._entry()
         _ups(capsys, transcript, prompt_id="p0")
         hits = []
-        for i in range(1, hook.OUTPUT_COOLDOWN_TURNS + 2):
+        for i in range(1, hook.COOLDOWN_TURNS + 2):
             _append(transcript, _assistant_line({"type": "text", "text": "既に記録済み"}))
             hits.append(_ups(capsys, transcript, prompt_id=f"p{i}") != {})
         # 1回目は届き、N-1回は抑えられ、N回後にまた届く
-        assert hits == [True] + [False] * (hook.OUTPUT_COOLDOWN_TURNS - 1) + [True]
+        assert hits == [True] + [False] * (hook.COOLDOWN_TURNS - 1) + [True]
+
+    def test_history_before_the_transcript_appears_is_not_matched(self, db, capsys, transcript):
+        """transcriptの場所が届かないターンが先にあっても、初めて見たときは末尾から始める"""
+        self._entry()
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "s-out", "prompt_id": "p0", "prompt": "x"}
+        _run_main_with_event(event, capsys)
+        _append(transcript, _assistant_line({"type": "text", "text": "既に記録済み"}))
+        assert _ups(capsys, transcript, prompt_id="p1") == {}
 
     def test_cooldown_is_per_session(self, db, capsys, transcript):
         self._entry()

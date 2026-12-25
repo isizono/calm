@@ -689,36 +689,38 @@ def get_logs(
 
 @mcp.tool()
 def get_decisions(
-    entity_type: Literal["topic", "activity"],
-    entity_id: int,
+    entity_type: Literal["topic", "activity"] | None = None,
+    entity_id: int | None = None,
+    tags: list[str] | None = None,
     start_id: int | None = None,
     limit: int = 30,
     include_retracted: bool = False,
     flavor: _FlavorArg = "internal",
 ) -> dict:
-    """Choose: topic/activity に紐づく decision 一覧（list/get decisions）が欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
+    """Choose: topic/activity に紐づく、またはタグで絞った decision を本文つきで全件（list/get decisions）欲しいとき。議論経緯の log なら get_logs、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、着手時の文脈集約なら check_in、設計判断前に近傍 topic の判例を網羅確認したいなら pull_precedents。
 
     Args:
-        entity_type: "topic" | "activity"
-        entity_id: 対象のID
-        start_id: 取得開始位置のdecision ID（ページネーション）
-        limit: 件数上限（最大30）
-        include_retracted: Trueで取り消し済みも含める
+        entity_type, entity_id: 対象。tagsだけなら省く
+        tags: AND条件（topicから継承したタグも数える）。対象と併用すればその中を絞る
+        start_id: 取得開始位置のdecision ID（ページネーション）。activity指定はid降順、ほかは昇順
+        limit: 最大30
+        include_retracted: 取り消し済みも含める
         flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        decision一覧（各tags付き）。activity指定時はrelated topics（上限10件）経由の集約で、activity直結の
-        decisionは含まない（10件を超えた古い側のtopicのdecisionはtotal_count/truncatedにも数えず不可視）。
-        total_count: 対象topic全体の件数（retractフィルタ後、limit/start_idに依らない）。
+        decision一覧。activity指定時はrelated topics経由の集約で、activity直結の
+        decisionは含まない（新しい10topicまで。超えた分は件数にも入らない）。
+        total_count: 条件に合う全件数（limit/start_idに依らない）。
         truncated: 続きのページがあるときtrue。
-        precedent: reasonに定型節（docs/precedent-format.md）があるときだけ付く{rejected_alternatives: 件数,
-        scope: bool, verification_anchors: [...], adjacent_check: [...]}。検証アンカーが空なら「決定のみ・実測未確認」。
+        precedent: reasonに定型節があるときだけ付く（docs/precedent-format.md）。検証アンカーが空なら「決定のみ・実測未確認」。
         archived_tags: archivedタグの集約[{tag, archived_reason}]（常に付く）。
-        destabilization: 未resolveのdestabilizesエッジを持つときだけ付く（形状はdocs/spec/mcp-tools.md 3.2節）。
-        supersede（is_superseded/supersede_chain）とは独立で、両方成立しうる
+        destabilization: 未resolveのdestabilizesエッジを持つときだけ付く（docs/spec/mcp-tools.md 3.2節）。
+        supersedeとは独立で、両方成立しうる
     """
     flavor = _normalize_flavor(flavor)
-    result = decision_service.get_decisions(entity_type, entity_id, start_id, limit, include_retracted=include_retracted)
+    result = decision_service.get_decisions(
+        entity_type, entity_id, start_id, limit, include_retracted=include_retracted, tags=tags
+    )
     if "error" not in result:
         _apply_flavor_to_items(result.get("decisions", []), "decision", flavor)
         all_tags = _collect_result_tags(result.get("decisions", []))
@@ -2124,22 +2126,24 @@ def export_bundle(
     bundle_name: str | None = None,
     include_supersede_targets: bool = False,
     selection: dict | None = None,
+    include_tag_notes: bool = True,
 ) -> dict:
     """Choose: collect_export_candidatesで確定した候補リストから、他インスタンスへ渡すバンドルを書き出すとき（export a bundle to files）。候補の洗い出しはcollect_export_candidates、単発資材の書き出しはexport_materialを使う。
 
     instance_id未設定ならエラー（先にset_instance_identity）。選択decision/logのbelongs_to先topicは自動で同梱
-    する（activityは明示選択のみ）。選択外のsupersede先は既定ではエッジ（複合キー）だけ運ぶ。本文内の`X#NNN`
-    参照はcite正規化→複合キー化（DB不在は`[deleted X#NNN]`）→残った生リテラルのマスクの順に変換する。
+    する（activityは明示選択のみ）。選択外のsupersede先は既定ではエッジ（複合キー）だけ運ぶ。
     出力先は`~/cc-memory-export/bundles/<bundle-name>/`配下に限る。詳細はdocs/spec/mcp-tools.mdの2.37節。
 
     Args:
         items: 確定選択[{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
         bundle_name: ディレクトリ名（省略時`<instance_id>-<日時>-<起点slug>`）
-        include_supersede_targets: Trueで選択外のsupersede先の実体も同梱する（既定False）
-        selection: collect_export_candidatesへの入力を記録する任意dict（manifest.yamlにそのまま書くだけ）
+        include_supersede_targets: Trueで選択外のsupersede先の実体も同梱する
+        selection: collect_export_candidatesへの入力を記録する任意dict
+        include_tag_notes: Falseでタグのnotesを同梱しない
 
     Returns:
-        成功時: {path, bundle_id, counts: {type: n}, auto_included, unresolved_refs, masked_literals, warnings}
+        成功時: {path, bundle_id, counts: {type: n}, auto_included, unresolved_refs, masked_literals, warnings,
+        tag_notes: [{tag, chars}]（同梱したnotes。渡す前に人に見せる）}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"INSTANCE_ID_NOT_SET"|"NOT_FOUND"|"IO_ERROR"|"DATABASE_ERROR", "message": str}}
     """
     return export_bundle_service.export_bundle(
@@ -2147,6 +2151,7 @@ def export_bundle(
         bundle_name=bundle_name,
         include_supersede_targets=include_supersede_targets,
         selection=selection,
+        include_tag_notes=include_tag_notes,
     )
 
 
@@ -3355,7 +3360,7 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool = False,
+    needs_attention: bool | feedback_service.Attention = False,
 ) -> dict:
     """Choose: 躓きを踏まえて自分に配達しているフィードバックエントリを読みたいとき（get feedback entries）。
 
@@ -3364,17 +3369,15 @@ def get_feedback_entries(
 
     Args:
         name: 完全一致
-        query: 空白区切りの語のAND(name/body/ref/condition/ノート本文への部分一致)
-        include_deleted: Trueで削除済みも含める
-        timing, strength: その値に絞る
-        tool: conditionのtoolがこのツール名に当たるもの
-        needs_attention: Trueで未処理の躓き・未配達・押し切り過半のものだけ
+        query: 空白区切りの語のAND(ノートも含む部分一致)
+        include_deleted: 削除済みも含める
+        timing, strength: 値で絞る
+        tool: conditionのtoolがこの名前に当たるもの
+        needs_attention: stumble=未処理の躓き、undelivered=未配達、overridden=押し切り過半、true=どれか
 
     Returns:
-        {"ok": true, "entries": [{"id", "name", "body", "ref", "strength", "timing",
-         "condition", "delivered_count", "overridden_count", "deleted_at",
-         "created_at", "updated_at", "notes": [{"kind","body","created_at"}, ...],
-         "read_mark": int}, ...]}
+        {ok, entries: [{id, name, body, ref, strength, timing, condition, delivered_count,
+        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark}]}
     """
     return feedback_service.get_feedback_entries(
         name=name,
