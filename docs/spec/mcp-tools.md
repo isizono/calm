@@ -409,6 +409,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 一括追加系（`add_logs` / `add_decisions`）: 最大10件
 - `get_by_ids`: 最大20件
 - `get_logs` / `get_decisions`: limit最大30（1未満は`INVALID_PARAMETER`）
+- `get_decisions(tags=)`: topicをまたいで、指定したタグを全部持つdecisionをid順に返す。タグはdecision自身のものと所属topicから継承したものを合わせて数え、別名は正規のタグに読み替える。棚卸しのように漏れなく見たいときは、`truncated`がtrueの間、最後の`id_raw`に1を足した`start_id`でめくる（`total_count`はどのページでも同じ）。`entity_type`・`entity_id`と一緒に渡すとその中を絞る。無いタグを含めば0件、対象もタグも渡さない・対象の片方だけなら`VALIDATION_ERROR`、`tags`が空配列なら`TAGS_REQUIRED`。対象が`activity`のときだけidの新しい順なので、めくるときは最後の`id_raw`から1を引く
 - `search`: limit最大50
 - `get_timeline`: limit最大100
 - `get_map`: max_depth上限10。取り消し済みのdecision/log/materialは返さず、経由にも使わず、topicの`materials_count`にも数えない

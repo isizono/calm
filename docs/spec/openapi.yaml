@@ -1039,7 +1039,7 @@ paths:
     post:
       tags:
       - decision
-      summary: 'Choose: topic/activity に紐づく decision 一覧（list/get decisions）が欲しいとき。'
+      summary: 'Choose: topic/activity に紐づく、またはタグで絞った decision を本文つきで全件（list/get decisions）欲しいとき。'
       requestBody:
         required: true
         content:
@@ -1048,12 +1048,25 @@ paths:
               additionalProperties: false
               properties:
                 entity_type:
-                  enum:
-                  - topic
-                  - activity
-                  type: string
+                  anyOf:
+                  - enum:
+                    - topic
+                    - activity
+                    type: string
+                  - type: 'null'
+                  default: null
                 entity_id:
-                  type: integer
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
+                tags:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
                 start_id:
                   anyOf:
                   - type: integer
@@ -1072,9 +1085,6 @@ paths:
                   - internal
                   - readable
                   type: string
-              required:
-              - entity_type
-              - entity_id
               type: object
       responses:
         '200':
