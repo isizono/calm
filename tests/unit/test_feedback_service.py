@@ -639,8 +639,11 @@ class TestGetFeedbackEntriesFilters:
             conn.close()
 
         assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "pending", "pushed"]
+        assert _names(fs.get_feedback_entries(needs_attention="stumble")) == ["pending"]
+        assert _names(fs.get_feedback_entries(needs_attention="undelivered")) == ["never"]
+        assert _names(fs.get_feedback_entries(needs_attention="overridden")) == ["pushed"]
 
-    @pytest.mark.parametrize("kwargs", [{"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
+    @pytest.mark.parametrize("kwargs", [{"needs_attention": "later"}, {"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
     def test_invalid_filter_values_rejected(self, temp_db, kwargs):
         result = fs.get_feedback_entries(**kwargs)
         assert result["ok"] is False

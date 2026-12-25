@@ -1129,8 +1129,14 @@ paths:
                   - type: 'null'
                   default: null
                 needs_attention:
+                  anyOf:
+                  - type: boolean
+                  - enum:
+                    - stumble
+                    - undelivered
+                    - overridden
+                    type: string
                   default: false
-                  type: boolean
               type: object
       responses:
         '200':

@@ -3353,7 +3353,7 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool = False,
+    needs_attention: bool | Literal["stumble", "undelivered", "overridden"] = False,
 ) -> dict:
     """Choose: 躓きを踏まえて自分に配達しているフィードバックエントリを読みたいとき（get feedback entries）。
 
@@ -3362,17 +3362,15 @@ def get_feedback_entries(
 
     Args:
         name: 完全一致
-        query: 空白区切りの語のAND(name/body/ref/condition/ノート本文への部分一致)
-        include_deleted: Trueで削除済みも含める
-        timing, strength: その値に絞る
-        tool: conditionのtoolがこのツール名に当たるもの
-        needs_attention: Trueで未処理の躓き・未配達・押し切り過半のものだけ
+        query: 空白区切りの語のAND(ノートも含む部分一致)
+        include_deleted: 削除済みも含める
+        timing, strength: 値で絞る
+        tool: conditionのtoolがこの名前に当たるもの
+        needs_attention: stumble=未処理の躓き、undelivered=未配達、overridden=押し切り過半、true=どれか
 
     Returns:
-        {"ok": true, "entries": [{"id", "name", "body", "ref", "strength", "timing",
-         "condition", "delivered_count", "overridden_count", "deleted_at",
-         "created_at", "updated_at", "notes": [{"kind","body","created_at"}, ...],
-         "read_mark": int}, ...]}
+        {ok, entries: [{id, name, body, ref, strength, timing, condition, delivered_count,
+        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark}]}
     """
     return feedback_service.get_feedback_entries(
         name=name,

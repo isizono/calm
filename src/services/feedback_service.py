@@ -10,6 +10,7 @@ import difflib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
@@ -154,13 +155,12 @@ def _condition_tool(row: sqlite3.Row) -> str | None:
     return tool if isinstance(tool, str) else None
 
 
-def _needs_attention(row: sqlite3.Row) -> bool:
-    """未処理の躓きがある・一度も配達されていない・押し切りが半分を超えている、のいずれか。"""
-    return (
-        row["pending_stumbles"] > 0
-        or row["delivered_count"] == 0
-        or override_rate_high(row["delivered_count"], row["overridden_count"])
-    )
+# 手入れの目安。値の名前はget_feedback_entriesのneeds_attentionで1つに絞るときに使う
+_ATTENTION: dict[str, Callable[[sqlite3.Row], bool]] = {
+    "stumble": lambda row: row["pending_stumbles"] > 0,
+    "undelivered": lambda row: row["delivered_count"] == 0,
+    "overridden": lambda row: override_rate_high(row["delivered_count"], row["overridden_count"]),
+}
 
 
 def _like_pattern(word: str) -> str:
@@ -189,14 +189,15 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool = False,
+    needs_attention: bool | str = False,
 ) -> dict:
     """エントリを引く。
 
     query は空白で区切った語のAND。各語は name・body・ref・condition_json・ノート本文の
     どれかへの部分一致（%と_は文字どおり）。tool はconditionのtoolがその名前に当たる
     エントリ（toolがnullのエントリは含めない）。detail='summary' はノート本文・ref・
-    conditionを省き、件数と手入れの目安だけを返す。
+    conditionを省き、件数と手入れの目安だけを返す。needs_attention はTrueで目安のどれかに
+    当たるもの、目安の名前（_ATTENTION のキー）でその目安に当たるものだけに絞る。
     """
     if detail not in _VALID_DETAILS:
         return _reject("VALIDATION_ERROR", f"detail は {_VALID_DETAILS} のいずれか")
@@ -204,6 +205,8 @@ def get_feedback_entries(
         return _reject("VALIDATION_ERROR", f"timing は {_VALID_TIMINGS} のいずれか")
     if strength is not None and strength not in _VALID_STRENGTHS:
         return _reject("VALIDATION_ERROR", f"strength は {_VALID_STRENGTHS} のいずれか")
+    if not isinstance(needs_attention, bool) and needs_attention not in _ATTENTION:
+        return _reject("VALIDATION_ERROR", f"needs_attention は true か {tuple(_ATTENTION)} のいずれか")
 
     conn = get_connection()
     try:
@@ -229,7 +232,8 @@ def get_feedback_entries(
         if tool is not None:
             rows = [r for r in rows if (t := _condition_tool(r)) is not None and tool_matches(t, tool)]
         if needs_attention:
-            rows = [r for r in rows if _needs_attention(r)]
+            checks = list(_ATTENTION.values()) if needs_attention is True else [_ATTENTION[needs_attention]]
+            rows = [r for r in rows if any(check(r) for check in checks)]
 
         ids = [r["id"] for r in rows]
         if detail == "summary":
