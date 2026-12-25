@@ -23,7 +23,13 @@ from pathlib import Path
 
 import psutil
 
+# サーバーを起こし直すときに使うモジュールは、関数の中ではなくここで読む。
+# launcherは、自分のバージョンのディレクトリがプラグイン更新で消された後も動き続ける。
+# 最初に使うときまで読まずにいると、サーバーが止まった時点でファイルが無く、
+# 起こし直せずにlauncherごと落ちる。
+from src import db
 from src.env_compat import env_get, env_names, env_set
+from src.infra import lock_file
 from src.infra.detached_process import popen_detached
 from src.infra.git_repo import resolve_main_repo_root
 from src.infra.loopback_http import NO_PROXY_OPENER
@@ -338,9 +344,7 @@ def _server_stderr_log_path() -> Path:
     （トップレベルimportの例外等）はlogging設定前のため、そちらでは
     拾えずこちらにしか残らない。
     """
-    from src.db import get_db_path
-
-    return Path(get_db_path()).parent / "logs" / "server.stderr.log"
+    return Path(db.get_db_path()).parent / "logs" / "server.stderr.log"
 
 
 @contextlib.contextmanager
@@ -419,17 +423,14 @@ def _ensure_server_running(root: tuple[Path, str] | None = None) -> bool:
     # 待機中も、自分で起動していない間はロックを読み直す。停止処理中の旧サーバー
     # （ポートは閉じたがロックはまだ残っている）を見て待ちに入った場合、その
     # ロックが消えた時点で起動しないと、誰もサーバーを起動しないまま待ち切ってしまう。
-    from src.infra.lock_file import LOCK_FILE, is_lock_stale
-    from src.infra.lock_file import read as read_lock
-
     def _lock_holder_alive() -> bool:
-        lock_info = read_lock()
+        lock_info = lock_file.read()
         if lock_info is None:
             return False
-        if is_lock_stale(lock_info):
+        if lock_file.is_lock_stale(lock_info):
             logger.info(f"Removing stale lock file: pid={lock_info['pid']}")
             try:
-                LOCK_FILE.unlink(missing_ok=True)
+                lock_file.LOCK_FILE.unlink(missing_ok=True)
             except OSError as e:
                 logger.warning(f"Failed to remove stale lock file: {e}")
             return False
