@@ -835,7 +835,6 @@ class TestOverviewSignals:
 
         assert "未トリアージのシグナル: 1件 (custom 1) → get_signals で確認" in context
 
-
     def test_argument_mistakes_are_not_counted(self, temp_db):
         """ツール引数の渡し間違い（検証エラーと案内つきエラー）は、件数にも内訳にも入らない"""
         _seed_signal("machine_error", "ValidationError: 1 validation error for call[get_logs]\noffset")
@@ -844,7 +843,9 @@ class TestOverviewSignals:
 
         _seed_signal("machine_error", "ValueError: 検索索引の不整合")
         _seed_signal("friction", "ValidationError: 1 validation error for call[get_logs] が分かりにくい")
-        assert "未トリアージのシグナル: 2件 (friction 1 / machine_error 1)" in _run_overview()
+        # audit_workflowが数えるのはツール呼び出しの行だけなので、それ以外の行はここに残す
+        _seed_signal("machine_error", "ValidationError: 1 validation error for call[get_map]", source="hook:preblock")
+        assert "未トリアージのシグナル: 3件 (friction 1 / machine_error 2)" in _run_overview()
 
 
 class TestOverviewContextBudget:

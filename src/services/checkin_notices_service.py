@@ -61,8 +61,12 @@ def _build_signals_section(conn, session_id: str | None = None) -> str:
     """
     counts = Counter(
         "custom" if row["kind"].startswith("custom:") else row["kind"]
-        for row in conn.execute("SELECT kind, summary FROM signal_events WHERE status = 'new'")
-        if not (row["kind"] == "machine_error" and is_arg_error(row["summary"]))
+        for row in conn.execute("SELECT kind, source, summary FROM signal_events WHERE status = 'new'")
+        if not (
+            row["kind"] == "machine_error"
+            and (row["source"] or "").startswith("tool:")
+            and is_arg_error(row["summary"])
+        )
     )
     if not counts:
         return ""
