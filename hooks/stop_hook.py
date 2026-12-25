@@ -56,7 +56,7 @@ def main() -> None:
 
         # 1. hook入力読み込み
         data = harness.read_hook_input()
-        transcript_path = data.get("transcript_path", "")
+        transcript_path = data.get("transcript_path") or ""
         session_id = data.get("session_id", "")
 
         if not session_id:

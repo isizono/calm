@@ -189,6 +189,10 @@ class ClaudeCodeHarness(Harness):
     def read_transcript_entries_from_offset(
         self, path: str, offset: int
     ) -> tuple[list[TranscriptEntry], int, bool]:
+        if not path:
+            # 空文字のPathはカレントディレクトリを指すので、存在確認では弾けない。
+            # 読んだ位置は進めも戻しもしない（次にパスが届いたとき続きから読む）
+            return [], offset, False
         p = Path(path).expanduser()
         if not p.exists():
             return [], 0, False
