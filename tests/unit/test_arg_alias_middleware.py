@@ -75,6 +75,18 @@ async def test_entity_args_already_given_are_kept():
         ("update_goal", {"handle": "x"}, "update_goal(goal_id=1, changes="),
         ("add_material", {"title": "t"}, 'add_material(title="...", content="...", tags='),
         ("add_material", {"source": "s"}, 'add_material(title="...", content="...", tags='),
+        ("add_activity", {"title": "t", "description": "d"}, "add_activity(title="),
+        ("add_ask", {"question": "q", "blocks": [1]}, 'add_ask(question="...", tags='),
+        ("get_by_ids", {"items": [12, 34]}, 'の 12, 34 は種別が分かりません。正しい呼び方: get_by_ids(items='),
+        ("get_by_ids", {"items": "[12]"}, "の 12 は種別が分かりません"),
+        ("get_by_ids", {"ids": ["12", {"type": "log", "id": 1}]}, "の 12 は種別が分かりません"),
+        ("get_by_ids", {"items": [" decision:1 ", 5]}, "の 5 は種別が分かりません"),
+        ("get_logs", {"entity_type": "topic", "entity_id": 1, "offset": 30}, "start_id"),
+        ("get_decisions", {"topic_id": 1, "offset": 30}, "start_id"),
+        ("get_logs", {"topic_id": 1, "since": "2026-12-01"}, "date_after="),
+        ("get_topics", {"keyword": "x"}, 'search(keyword="...", entity_type="topic")'),
+        ("get_topics", {"query": "x"}, 'search(keyword="...", entity_type="topic")'),
+        ("get_timeline", {"entity_type": "topic", "entity_id": 1}, "topic_id=123"),
     ],
 )
 async def test_unfixable_call_raises_error_with_example(tool, args, example):
@@ -85,6 +97,23 @@ async def test_unfixable_call_raises_error_with_example(tool, args, example):
     with pytest.raises(ToolError, match=re.escape(example)):
         await ArgAliasMiddleware().on_call_tool(ctx, call_next)
     call_next.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        # 1件を名指ししているので、回答済みのaskも返るよう状態で絞らない
+        ({"ask_id": 5}, {"ids": [5], "status": None}),
+        ({"ask_id": "5"}, {"ids": ["5"], "status": None}),
+        ({"ask_id": [5, 6]}, {"ids": [5, 6], "status": None}),
+        ({"ask_id": 5, "status": "open"}, {"ids": [5], "status": "open"}),
+        # 正しい名前で渡した呼び出しは、状態の既定に触れない
+        ({"ids": [5]}, {"ids": [5]}),
+    ],
+)
+async def test_get_asks_ask_id_becomes_ids(args, expected):
+    assert await _run("get_asks", args) == expected
 
 
 def test_middleware_is_registered_after_signal_capture():
@@ -301,7 +330,7 @@ async def test_alias_with_undecodable_json_string_is_renamed_but_not_decoded():
 @pytest.mark.parametrize(
     "tool,args,expected",
     [
-        ("get_by_ids", {"items": [" decision:1 ", 5]}, {"items": [{"type": "decision", "id": 1}, 5]}),
+        ("get_by_ids", {"items": [" decision:1 ", "x"]}, {"items": [{"type": "decision", "id": 1}, "x"]}),
     ],
 )
 async def test_values_are_normalized(tool, args, expected):

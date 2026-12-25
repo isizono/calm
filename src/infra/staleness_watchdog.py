@@ -131,7 +131,7 @@ class StalenessWatchdog:
     スレッドセーフではあるが、``start()`` は1インスタンスにつき1回のみ呼ぶ想定
     （二重起動は考慮しない、session_manager.SessionManager と同じ前提）。
 
-    比較は常に ``start()`` 呼び出し時点で計算した1回限りのベースラインハッシュに
+    比較は常に ``start()`` 直後に計算した1回限りのベースラインハッシュに
     対して行う。チェックのたびにハッシュを更新して次回と比較する「ローリング」
     実装は行わない — それだと「サーバーが眠っている間にキャッシュが更新された」
     ケースで、チェックN回目とN+1回目が両方とも新ハッシュを見て「変化なし」と
@@ -183,12 +183,17 @@ class StalenessWatchdog:
         self._shutdown_callback = callback
 
     def start(self) -> None:
-        """ベースラインハッシュを計算し、チェックループスレッドを起動する。
+        """チェックループスレッドを起動する。ベースラインハッシュもそのスレッドで計算する。
+
+        呼び出し側はこの後にHTTPの受付を始める。プロジェクトルート全体の読み込みは、
+        ファイルがOSのキャッシュに無い起動直後やウイルス対策ソフトが読み込みを
+        検査する環境では数十秒かかることがあるため、ここでは待たない。
+
+        計算が終わるまでに書き換わったファイルは起動時の内容として扱われ、変更として
+        検知されない。installPathの付け替えはここで先に確定させるので、計算中でも検知する。
 
         ``check_interval_sec<=0``（env もしくは明示引数のいずれか経由）の
-        場合は無効化する（スレッドを起動しない）。この判定は ``_compute_hash()``
-        より前に行う — プロジェクトルート全体を読み切る重い処理を、結果を
-        一切使わない無効化ケースでも同期実行してしまうことを避けるため。
+        場合は無効化する（スレッドを起動しない）。
         """
         if self._check_interval <= 0:
             logger.info(
@@ -196,7 +201,8 @@ class StalenessWatchdog:
                 "skipping thread start"
             )
             return
-        self._baseline_hash = self._compute_hash()
+        # ハッシュの計算が終わるのを待ってから見ると、計算中に入ったプラグイン更新で
+        # 「起動時から有効な版ではなかった」と誤って覚えてしまう。
         self._tracks_install_path = self._install_path_is_self()
         if self._tracks_install_path:
             logger.info(
@@ -225,6 +231,10 @@ class StalenessWatchdog:
         例外で死んで沈黙するスレッドが最悪の失敗モード（入れてあるのに
         何もしなくなる）なので、1周ごとに例外を捕捉してループを継続する。
         """
+        try:
+            self._baseline_hash = self._compute_hash()
+        except Exception:
+            logger.exception("baseline hash failed, retrying on the next check")
         while not self._stop_event.wait(timeout=self._check_interval):
             try:
                 self._check_once()
@@ -254,6 +264,12 @@ class StalenessWatchdog:
             return
 
         current = self._compute_hash()
+        if self._baseline_hash is None:
+            # 起動時の計算に失敗している。比べる相手が無いまま「変わった」と
+            # 判定しないよう、今の内容を基準にする。
+            self._baseline_hash = current
+            logger.info("baseline hash taken on a later check")
+            return
         if current == self._baseline_hash:
             return
 

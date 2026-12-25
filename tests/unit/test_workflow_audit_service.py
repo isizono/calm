@@ -440,13 +440,13 @@ class TestToolMisuse:
         """summaryは200字で切れるため、2つ目以降の引数名はdetailにしか残らない。"""
         record_signal(
             "machine_error",
-            "ValidationError: 2 validation errors for call[get_timeline]\nentity_type\n"
+            "ValidationError: 2 validation errors for call[get_timeline]\norder_by\n"
             "  Unexpected keyword argument [type=unexpected_keyword_argument, input_value='t'",
             source="tool:get_timeline",
             detail="...\nentity_id\n  Unexpected keyword argument [type=unexpected_keyword_argument, input_value='6'",
         )
 
-        assert "別名の候補: entity_id, entity_type" in _only(_audit("tool_misuse"))["why"]
+        assert "別名の候補: entity_id, order_by" in _only(_audit("tool_misuse"))["why"]
 
     @pytest.mark.parametrize(("tool", "arg"), [("search", "query"), ("get_logs", "topic_id")])
     def test_already_aliased_names_are_not_candidates(self, temp_db, tool, arg):
@@ -470,19 +470,26 @@ class TestToolMisuse:
         assert [e["title"] for e in finding["examples"]] == ["tags: list_type"]
 
     def test_args_meant_for_another_tool_are_counted_apart_from_unknown_args(self, temp_db):
-        """引数をそのツールが受けないと案内したエラーも取り違えとして数え、ただの未知の引数とは分けて見せる。"""
+        """引数を受けない・idの種別が分からないと案内したエラーも取り違えとして数え、ただの未知の引数とは分けて見せる。"""
         record_signal(
             "machine_error",
             "ToolError: get_topics: 引数 topic_ids は受けません。get_topics は一覧用で、id を指定して取れません。",
             source="tool:get_topics",
         )
-        _arg_error("get_topics", "topic_names")
+        record_signal(
+            "machine_error",
+            "ToolError: get_by_ids: 引数 items の 12 は種別が分かりません。正しい呼び方: x",
+            source="tool:get_by_ids",
+        )
+        for tool in ("get_topics", "get_by_ids"):
+            _arg_error(tool, "topic_names")
 
-        finding = _only(_audit("tool_misuse"))
+        findings = _audit("tool_misuse")["findings"]
 
-        assert finding["count"] == 2
-        titles = [e["title"] for e in finding["examples"]]
-        assert len(set(titles)) == len(titles)
+        assert [f["count"] for f in findings] == [2, 2]
+        for finding in findings:
+            titles = [e["title"] for e in finding["examples"]]
+            assert len(set(titles)) == len(titles)
 
     def test_argument_values_never_leak_into_the_result(self, temp_db):
         """input_valueには呼び出しの実値が入る。引数名以外を出力に載せない。"""

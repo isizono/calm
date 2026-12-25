@@ -358,7 +358,9 @@ def _detect_auto_ask_noise(conn: sqlite3.Connection, window: _Window, _: _Baseli
 # ArgAliasMiddlewareの例つきエラーの2種類。それ以外の machine_error は数えない。
 _CALL_VALIDATION = re.compile(r"^ValidationError: \d+ validation errors? for call\[")
 _ALIAS_ERROR = re.compile(
-    r"^ToolError: \w+: (?:必須引数 .+ がありません|.+ の別名で、値が食い違っています|引数 .+ は受けません)", re.S
+    r"^ToolError: \w+: (?:必須引数 .+ がありません|.+ の別名で、値が食い違っています"
+    r"|引数 .+ は受けません|引数 .+ は種別が分かりません)",
+    re.S,
 )
 # 引数名は行頭、種別は次の行の [type=...]。input_value には呼び出しの実値が入るため、
 # 引数名と種別のほかは読まない。"__" で始まる名前はハーネスが引数を解釈できなかった印で、
@@ -381,8 +383,11 @@ def _is_arg_error(summary: str) -> bool:
 def _arg_error_label(summary: str) -> str:
     """signal1行を、呼び出しの実値を含まない短い見出しにする。"""
     if summary.startswith("ToolError"):
-        if "は受けません" in summary.split("\n", 1)[0]:
+        first_line = summary.split("\n", 1)[0]
+        if "は受けません" in first_line:
             return "別のツール向けの引数"
+        if "は種別が分かりません" in first_line:
+            return "種別の無いid"
         return "必須引数の不足か、別名の食い違い"
     fields = [(m["arg"], m["type"]) for m in _FIELD_ERROR.finditer(summary)]
     if not fields:
