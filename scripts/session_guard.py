@@ -155,7 +155,7 @@ def _candidate_rows(live: LiveSession, rows: list[dict]) -> list[dict]:
 # 戻らずに残っているなら、その窓からCALMへの心拍が止まっている。
 _ENDED_CAUSE = {
     "unregister": "CALMとのつなぎが閉じた",
-    "superseded": "同じ会話を別の窓で開き直した",
+    "superseded": "同じ会話を名乗る別の起動器（入れ子で起こしたclaudeなど）に置き換えられた",
     "ttl": "心拍が途切れて期限切れ",
     "stale_on_startup": "サーバーの起動し直しで閉じ、その後の心拍が来ていない",
 }
@@ -168,11 +168,12 @@ def _ended_cause(rows: list[dict], now: float) -> str:
     beat = max((_parse_ts(r.get("last_heartbeat_at")) or 0) for r in rows)
     beat_txt = f"、最後の心拍は{int((now - beat) / 3600)}時間前" if beat else "、心拍の記録なし"
     cause = _ENDED_CAUSE.get(reason, reason)
-    fix = (
-        "その窓のCALMは切れているので、/mcp からcalmをつなぎ直せば戻る"
-        if reason != "superseded"
-        else "古い窓を閉じれば消える"
-    )
+    if reason == "superseded":
+        fix = (
+            "置き換えた側が終わっても元の行は戻らない。その窓で /mcp からcalmをつなぎ直せば新しい行が立つ"
+        )
+    else:
+        fix = "その窓のCALMは切れているので、/mcp からcalmをつなぎ直せば戻る"
     return f"終了理由: {cause}（{reason}{beat_txt}）。{fix}"
 
 
