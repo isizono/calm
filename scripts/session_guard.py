@@ -155,22 +155,40 @@ def _candidate_rows(live: LiveSession, rows: list[dict]) -> list[dict]:
 # 戻らずに残っているなら、その窓からCALMへの心拍が止まっている。
 _ENDED_CAUSE = {
     "unregister": "CALMとのつなぎが閉じた",
-    "superseded": "同じ会話を名乗る別の起動器（入れ子で起こしたclaudeなど）に置き換えられた",
+    "superseded": "同じ会話を名乗る別の起動器（窓から打った起こし直しスクリプトが立てたものなど）に置き換えられた",
     "ttl": "心拍が途切れて期限切れ",
     "stale_on_startup": "サーバーの起動し直しで閉じ、その後の心拍が来ていない",
 }
 
 
 def _ended_cause(rows: list[dict], now: float) -> str:
-    """いちばん新しい行の終了理由と最後の心拍から、直し方の見立てを一文にする。"""
-    last = max(rows, key=lambda r: _parse_ts(r.get("ended_at")) or 0)
+    """窓が作業していた行の終了理由と最後の心拍から、直し方の見立てを一文にする。
+
+    作業していた行は、道具を最後に呼んだ時刻がいちばん新しい行。窓の中から
+    起こし直しスクリプトを打つと、同じ会話を名乗る起動器の行が立って作業中の
+    行をsupersededで閉じ、自分は1秒足らずでunregisterで終わる。終了時刻が
+    いちばん新しい行を取ると、その短い行の理由を拾ってしまう。道具を呼んだ
+    行が無いときだけ、終了時刻がいちばん新しい行を使う。
+    """
+    called = [r for r in rows if _parse_ts(r.get("last_tool_call_at"))]
+    if called:
+        last = max(
+            called,
+            key=lambda r: (
+                _parse_ts(r.get("last_tool_call_at")) or 0,
+                _parse_ts(r.get("last_heartbeat_at")) or 0,
+            ),
+        )
+    else:
+        last = max(rows, key=lambda r: _parse_ts(r.get("ended_at")) or 0)
     reason = last.get("ended_reason") or "不明"
     beat = max((_parse_ts(r.get("last_heartbeat_at")) or 0) for r in rows)
     beat_txt = f"、最後の心拍は{int((now - beat) / 3600)}時間前" if beat else "、心拍の記録なし"
     cause = _ENDED_CAUSE.get(reason, reason)
     if reason == "superseded":
         fix = (
-            "置き換えた側が終わっても元の行は戻らない。その窓で /mcp からcalmをつなぎ直せば新しい行が立つ"
+            "置き換えた側が終わっても元の行は戻らない。窓から道具は呼べるが、宛先や生存の数え上げから外れる。"
+            "その窓で /mcp からcalmをつなぎ直せば新しい行が立つ"
         )
     else:
         fix = "その窓のCALMは切れているので、/mcp からcalmをつなぎ直せば戻る"
