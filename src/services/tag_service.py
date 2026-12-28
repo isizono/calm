@@ -662,7 +662,8 @@ def search_tags(
         limit: 取得件数上限（デフォルト20）
 
     Returns:
-        検索結果（tags配列、各要素にscore付き）
+        検索結果（tags配列、各要素にscore付き）。ほかに candidate_count（limitで切る前の候補の数）、
+        candidates_capped（その数が下限でしかないか）、degraded（意味の検索が使えていないか）
     """
     from src.services.embedding_service import search_similar_tags
 
@@ -826,7 +827,14 @@ def search_tags(
                     entry["notes"] = r["notes"]
                 tags.append(entry)
 
-            return {"tags": tags}
+            return {
+                "tags": tags,
+                "candidate_count": len(all_tag_ids),
+                # どちらかの経路が取得の上限に届いていれば、候補の数は下限でしかない
+                "candidates_capped": len(like_rows) >= limit * 5 or len(vec_results) >= limit * 3,
+                # 近い順に必ずk件返る検索なので、空ならサーバーが止まっているかタグの索引が無い
+                "degraded": not vec_results,
+            }
 
         finally:
             conn.close()

@@ -1046,7 +1046,7 @@ class TestFindAnswers:
         _filler(60)
 
         assert self._ask("ユーザーに確認して実行する？") == {
-            "concepts": [], "records": [], "not_checked": we.NOT_CHECKED_HINT,
+            "concepts": [], "records": [], "total_count": 0, "not_checked": we.NOT_CHECKED_HINT,
         }
 
     def test_add_ask_response_carries_the_candidates(self, temp_db):

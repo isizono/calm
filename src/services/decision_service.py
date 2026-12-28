@@ -105,6 +105,9 @@ def _parse_supersedes(value: object) -> list[int]:
     return list(dict.fromkeys(value))
 
 
+# activityの一覧でたどる、つながる話題の数の上限（新しい順）
+_ACTIVITY_TOPICS_MAX = 10
+
 _ITEM_KEYS = (
     "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
     "supersedes", "ask", "answers_asks", "closes_questions",
@@ -718,6 +721,8 @@ def get_decisions(
         truncated: この応答が limit/start_id により後続の decision を打ち切ったとき true
             （＝続きのページが存在する）。start_id 未指定時は total_count > limit と一致し、
             start_id 指定時は start_id 以降にさらに残件があるかを表す
+        remaining_count: この応答より後ろに残っている件数
+        topics_capped: activity指定で、つながる話題が上限を超えて古い話題を数えていないときtrue
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
@@ -770,6 +775,7 @@ def get_decisions(
                 ],
                 "total_count": total_count,
                 "truncated": len(rows) < remaining_count,
+                "remaining_count": remaining_count - len(rows),
             }
 
         if entity_type == "topic":
@@ -846,6 +852,7 @@ def get_decisions(
                 "decisions": decisions,
                 "total_count": total_count,
                 "truncated": len(decisions) < remaining_count,
+                "remaining_count": remaining_count - len(decisions),
             }
 
         elif entity_type == "activity":
@@ -853,10 +860,11 @@ def get_decisions(
             relation_rows = conn.execute(
                 "SELECT target_id FROM relations_view"
                 " WHERE source_type = ? AND source_id = ? AND target_type = 'topic'"
-                " ORDER BY target_id DESC LIMIT 10",
-                ("activity", entity_id),
+                " ORDER BY target_id DESC LIMIT ?",
+                ("activity", entity_id, _ACTIVITY_TOPICS_MAX + 1),
             ).fetchall()
-            topic_ids = [r["target_id"] for r in relation_rows]
+            topics_capped = len(relation_rows) > _ACTIVITY_TOPICS_MAX
+            topic_ids = [r["target_id"] for r in relation_rows[:_ACTIVITY_TOPICS_MAX]]
 
             if not topic_ids:
                 return {"decisions": [], "total_count": 0, "truncated": False}
@@ -916,6 +924,8 @@ def get_decisions(
                 "decisions": decisions,
                 "total_count": total_count,
                 "truncated": len(decisions) < remaining_count,
+                "remaining_count": remaining_count - len(decisions),
+                "topics_capped": topics_capped,
             }
 
         else:

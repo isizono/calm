@@ -738,11 +738,11 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
     Returns:
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
-        excerpt}]}。見つからなければ records は空。照合できなかったときは not_checked が付く。
+        excerpt}], "total_count": 件数で切る前の数}。見つからなければ records は空。照合できなかったときは not_checked が付く。
     """
     index = _index_for(conn)
     plan = _question_plan(index, question)
-    result: dict = {"concepts": plan.own, "records": []}
+    result: dict = {"concepts": plan.own, "records": [], "total_count": 0}
     _attach_past_judgments(conn, index, plan, question, result)
     if index.total == 0:
         return result
@@ -761,6 +761,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         r: (title, text, ts) for r, (title, text, ts) in live.items()
         if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
     }
+    result["total_count"] = len(kept)
     for r in _rank_answers(conn, kept)[:limit]:
         title, text, ts = kept[r]
         result["records"].append({

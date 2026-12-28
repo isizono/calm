@@ -396,6 +396,18 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 置き換え済みの決定の行には`human_answer`を付けない。`check_in`と`find_answers`では代わりに`superseded_by: {id, title}`（置き換えを辿った先の現行の決定）を足す。`search`の`superseded_by`は直接置き換えた決定のidのまま。
 
+### 4.1g 応答の先頭の1行（coverage_line）
+
+検索・一覧・答え探しの応答は、最初のキー`coverage_line`に「引き方: … ／ 件数: … ／ 次: …」の1行を持つ（次の手が無ければ`次`は省く）。応答の奥の件数や`degraded`は読み飛ばされ、見えた分だけを全部と取り違えたり、意味の検索が落ちているのに「記録に無い」と言ったりするため、構造化された値の先頭に置く。返事待ちの警告（2.40）があるときだけ、その`warnings_text`がさらに前に来る。
+
+- 付くツール: `search`・`search_tags`・`find_answers`・`get_topics`・`get_activities`・`get_decisions`・`get_logs`・`get_timeline`・`get_asks`・`get_signals`・`get_work_board`・`get_overview`
+- `引き方`: 検索は実際に使えた手段（語の一致・意味・タグ名）と、意味の検索が停止中か。一覧は効いている絞り込み（`status=active`のように既定で効くものも含む）
+- `件数`: 全体の数・見えている数・この後に残る数。0件なら理由。検索の数は関連度順の候補の数で、候補は`(offset+limit)×5`件までしか集めないので、そこに届いたら「以上」と書く
+- `次`: 続きの取り方か引き直し方。意味の検索が停止中のときと`find_answers`が0件のときは、「記録に無い」とは言わないことも書く
+- `get_decisions`・`get_logs`のactivity指定で、つながる話題が10を超えて古い話題を数えていないときは、そのことも`件数`に書く
+- エラーの応答には付かない。意味の検索が停止中で短い語を引けなかった`KEYWORD_TOO_SHORT`（`degraded: true`）だけは、引き直し方を書くために付く
+- `pull_precedents`は最初のキーの`guarantee`、`check_in`は`coverage`が同じ役目を持つので付かない
+
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
 

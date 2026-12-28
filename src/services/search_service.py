@@ -105,6 +105,9 @@ VEC_KNN_MAX_K = 4096
 # search() が retriever に渡す fetch_limit = (offset + limit) * FETCH_LIMIT_MULTIPLIER
 FETCH_LIMIT_MULTIPLIER = 5
 
+# search() のlimitの上限
+SEARCH_LIMIT_MAX = 50
+
 
 @dataclass(frozen=True)
 class SearchContext:
@@ -1823,7 +1826,7 @@ def _normalize(
     if date_before is not None and len(date_before) == 10:
         date_before = date_before + " 23:59:59"
 
-    limit = max(1, min(limit, 50))
+    limit = max(1, min(limit, SEARCH_LIMIT_MAX))
     offset = max(0, offset)
 
     tag_ids: list[int] | None = None
