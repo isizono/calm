@@ -66,4 +66,4 @@ def test_connection_without_launcher_gets_the_hookless_line_before_the_question_
 
     assert main._HOOKLESS_LINE + main._HOOKLESS_BEFORE in text
     assert "- いつもの振る舞い" in text
-    assert text.replace(main._HOOKLESS_LINE, "", 1) == main.build_instructions_with_habits(["いつもの振る舞い"])
+    assert text == main.build_instructions_with_habits(["いつもの振る舞い"], hookless=True)

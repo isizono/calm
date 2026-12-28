@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from src.main import RULES
+from src.main import RULES, build_instructions
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _HOOKS_DIR = _REPO_ROOT / "hooks"
@@ -102,3 +102,9 @@ def test_skill_reference_extraction_finds_current_name_references():
     """
     total = sum(len(_skill_refs(text, _CURRENT_PLUGIN_NAME)) for _, text in _sources())
     assert total > 0
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_hookless_guide_names_no_skill(remote):
+    """hookの無い接続にはプラグインのskillも無いので、skillの名前を配らない"""
+    assert _skill_refs(build_instructions(remote=remote, hookless=True), _CURRENT_PLUGIN_NAME) == []
