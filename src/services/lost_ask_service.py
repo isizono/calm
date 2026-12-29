@@ -7,12 +7,16 @@ add_askが断られた問い（refused）と、人待ちにしただけで問い
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 from collections.abc import Callable
 
 from src.db import get_connection
-from src.services import ask_service, wait_evidence_service
+from src.services import ask_lines, ask_service, wait_evidence_service
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
+
+logger = logging.getLogger(__name__)
 
 NOTICE_KEY = "lost_ask"
 REFUSED = "refused"
@@ -53,9 +57,27 @@ def _strings(value: object) -> object:
     return value
 
 
+def _as_list(value: object) -> list | None:
+    """配列。JSON文字列で渡された配列も、どの作業の問いかなどを読み取れるように開く。"""
+    if isinstance(value, str) and value.lstrip().startswith("["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, list) else None
+
+
+def _activity_id(value: object) -> int | None:
+    if isinstance(value, str) and value.strip().isdecimal():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 2**63:
+        return None
+    return value
+
+
 def _existing_activities(conn: sqlite3.Connection, value: object) -> dict[int, str]:
     """渡された値のうち、実在する作業の {id: status}。"""
-    ids = [v for v in value if isinstance(v, int) and not isinstance(v, bool)] if isinstance(value, list) else []
+    ids = [i for i in map(_activity_id, _as_list(value) or []) if i is not None]
     if not ids:
         return {}
     rows = conn.execute(
@@ -91,13 +113,13 @@ def keep_refused(conn: sqlite3.Connection, session_id: str | None, args: dict, r
         """
         INSERT INTO lost_asks (kind, session_id, activity_ids, question, fingerprint, payload, refusal, retry_at)
         VALUES ('refused', :session, :activities, :question, :fingerprint, :payload, :refusal, (
-            SELECT datetime(MAX(withdrawn_at), :cooldown) FROM asks
+            SELECT MAX(datetime(withdrawn_at, :cooldown)) FROM asks
              WHERE fingerprint = :fingerprint AND status = 'withdrawn'
-            HAVING datetime(MAX(withdrawn_at), :cooldown) > CURRENT_TIMESTAMP
+               AND datetime(withdrawn_at, :cooldown) >= CURRENT_TIMESTAMP
         ))
         ON CONFLICT (kind, fingerprint) WHERE settled_at IS NULL DO UPDATE SET
             session_id = excluded.session_id, activity_ids = excluded.activity_ids, payload = excluded.payload,
-            refusal = excluded.refusal, retry_at = excluded.retry_at, shown_at = NULL, shown_session_id = NULL,
+            refusal = excluded.refusal, retry_at = excluded.retry_at, created_at = CURRENT_TIMESTAMP, shown_at = NULL, shown_session_id = NULL,
             shown_count = 0
         RETURNING *
         """,
@@ -124,7 +146,7 @@ def keep_unasked_wait(conn: sqlite3.Connection, session_id: str | None, activity
         INSERT INTO lost_asks (kind, session_id, activity_ids, question, fingerprint)
         VALUES ('unasked_wait', ?, ?, ?, ?)
         ON CONFLICT (kind, fingerprint) WHERE settled_at IS NULL DO UPDATE SET
-            session_id = excluded.session_id, shown_at = NULL, shown_session_id = NULL, shown_count = 0
+            session_id = excluded.session_id, created_at = CURRENT_TIMESTAMP, shown_at = NULL, shown_session_id = NULL, shown_count = 0
         """,
         (session_id, json.dumps([activity_id]), title, f"activity:{activity_id}"),
     )
@@ -160,6 +182,7 @@ def _fix_lines(conn: sqlite3.Connection, row: sqlite3.Row) -> list[str]:
         )
     fixes += _block_fixes(conn, args, json.loads(row["activity_ids"]))
     fixes += _tag_fixes(conn, args.get("tags"), json.loads(row["activity_ids"]))
+    fixes += _type_fixes(args)
     choices = args.get("choices")
     if choices is not None and (
         not isinstance(choices, list)
@@ -180,20 +203,31 @@ def _block_fixes(conn: sqlite3.Connection, args: dict, activity_ids: list[int]) 
     if args.get("kind") == "meta" and not args.get("blocks"):
         return []
     blocks = args.get("blocks")
-    given = blocks if isinstance(blocks, list) else []
+    given = _as_list(blocks) or []
     existing = _existing_activities(conn, given)
-    missing = [b for b in given if b not in existing]
+    missing = [b for b in given if _activity_id(b) not in existing]
     remove = f"blocksの{missing}は作業のidではないので外す。" if missing else ""
     if not existing:
         where = f"この窓が開いている作業は{activity_ids[0]}" if activity_ids else "無ければadd_activityで作る"
         return [f"{remove}blocksに、答えを待つ作業のidを入れる（{where}）"]
     if all(status == "completed" for status in existing.values()):
         return [f"{remove}blocksの作業がどれも完了済み。続きの作業を1件入れるか、作業を開き直す"]
+    if not isinstance(blocks, list):
+        return [f"blocksを文字列でなく配列で渡す（blocks={sorted(existing)}）"]
     return [remove.rstrip("。")] if remove else []
 
 
+def _type_fixes(args: dict) -> list[str]:
+    if ask_lines.check_type(args.get("ask_type"), kind=args.get("kind") or "ask", required=True) is None:
+        return []
+    if args.get("kind") == "meta":
+        return ["ask_typeを外す（kind=\"meta\"には付けない）"]
+    types = "・".join(f"{code}={label}" for code, label in ask_lines.ASK_TYPES.items())
+    return [f"ask_typeに問いの型を1つ入れる（{types}。迷えばdesign_core）"]
+
+
 def _tag_fixes(conn: sqlite3.Connection, tags: object, activity_ids: list[int]) -> list[str]:
-    if isinstance(tags, list) and any(isinstance(t, str) and t.strip().lower().startswith("domain:") for t in tags):
+    if any(isinstance(t, str) and t.strip().lower().startswith("domain:") for t in _as_list(tags) or []):
         return []
     found = [
         f"domain:{r['name']}" for r in conn.execute(
@@ -220,10 +254,27 @@ def _bigrams(text: str) -> set[str]:
     return {flat[i:i + 2] for i in range(len(flat) - 1)}
 
 
+def _words(text: str) -> set[str]:
+    return {w.lower() for w in wait_evidence_service._concepts(text) + wait_evidence_service._short_words(text)}
+
+
+def _overlap(a: set[str], b: set[str]) -> float:
+    return len(a & b) / min(len(a), len(b)) if a and b else 0.0
+
+
 def _rewritten(kept: str, posted: str) -> bool:
-    """短くした・足した問いも同じとみなせるよう、短い方がどれだけ長い方に入っているかで比べる。"""
-    a, b = _bigrams(kept), _bigrams(posted)
-    return bool(a and b) and len(a & b) / min(len(a), len(b)) >= _SAME_QUESTION_RATIO
+    """短くした・足した問いも同じとみなせるよう、短い方がどれだけ長い方に入っているかで比べる。
+
+    「〜を決めてほしい」のような言い回しだけが重なる別の問いを同じとみなすと、控えが黙って消える。
+    何の話かを表す語と番号も合うことを求める。
+    """
+    if _overlap(_bigrams(kept), _bigrams(posted)) < _SAME_QUESTION_RATIO:
+        return False
+    a, b = _words(kept), _words(posted)
+    if a and b and _overlap(a, b) < _SAME_QUESTION_RATIO:
+        return False
+    a, b = set(re.findall(r"\d+", kept)), set(re.findall(r"\d+", posted))
+    return a <= b or b <= a
 
 
 def _refused_recorded(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
@@ -295,13 +346,15 @@ def settle(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 def discard(lost_id: int) -> dict:
     conn = get_connection(load_vec=False)
     try:
+        row = conn.execute("SELECT question FROM lost_asks WHERE id = ?", (lost_id,)).fetchone()
         if not _close(conn, lost_id, "dropped"):
             return {"error": {
                 "code": "VALIDATION_ERROR",
                 "message": f"no kept question with id={lost_id} (action='discard' takes the 控え number, not an ask id)",
             }}
         conn.commit()
-        return {"id": lost_id, "status": "discarded"}
+        # askの番号と取り違えて別の控えを捨てたときに気づけるよう、捨てた問いを返す
+        return {"id": lost_id, "status": "discarded", "question": _brief(row["question"])}
     finally:
         conn.close()
 
@@ -401,6 +454,15 @@ def _texts_for(
 
 
 # ---- 数 ----
+
+
+def summary_or_none() -> dict | None:
+    """summaryと同じ。添え物なので、数えられなくても（書き込みの競合など）一覧の応答は壊さない。"""
+    try:
+        return summary()
+    except Exception:  # noqa: BLE001
+        logger.warning("counting lost questions failed", exc_info=True)
+        return None
 
 
 def summary() -> dict:

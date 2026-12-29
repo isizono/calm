@@ -50,6 +50,10 @@ def work(title: str = "送料の線を決める", **kwargs) -> int:
 
 
 def call(tool: str, **args) -> dict:
+    if tool == "add_ask":
+        args = {"ask_type": "design_core", **args}
+        args = {k: v for k, v in args.items() if v is not None}
+
     async def run():
         async with Client(main.mcp) as client:
             return await client.call_tool(tool, args, raise_on_error=False)
@@ -127,6 +131,8 @@ def test_cooldown_refusal_offers_reopen_and_remaining_minutes_then_reminds_when_
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "choices": ["1", "2"], "recommended": "3"}, "choicesのどれか"),
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "condition_ids": [7]}, "condition_idsが合わなければ省く"),
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "context": "あ" * 8001}, "contextが1字長い"),
+        ({"tags": ["domain:shop"], "blocks": ["{a}"], "ask_type": None}, "naming=命名・言い回し"),
+        ({"tags": ["domain:shop"], "blocks": ["{a}"], "kind": "meta"}, "ask_typeを外す"),
     ],
 )
 def test_refusal_names_a_fix_that_passes(args, expected):
@@ -182,6 +188,42 @@ def test_a_different_question_on_the_same_work_does_not_close_the_kept_one():
     assert rows()[0]["settled_at"] is None
 
 
+@pytest.mark.parametrize(("kept", "posted", "same"), [
+    ("ロゴの色を決めてほしい", "名前の色を決めてほしい", False),
+    ("PR 12 をマージしてよいか", "PR 13 をマージしてよいか", False),
+    (LONG, LONG[:300], True),
+    ("送料を無料にする線を3000円と5000円のどちらにするか", "送料を無料にする線は5000円でよいか", True),
+    ("色は青でよいか", "色は青でよいか、今週中に知りたい", True),
+])
+def test_only_a_question_about_the_same_thing_counts_as_the_rewritten_one(kept, posted, same):
+    assert lost_ask_service._rewritten(kept, posted) is same
+
+
+def test_blocks_sent_as_text_still_tie_the_question_to_its_work():
+    a = work()
+    with pytest.raises(ToolError, match=rf"配列で渡す（blocks=\[{a}\]）"):
+        call("add_ask", question="名前はこれでよいか", tags='["domain:shop"]', blocks=f"[{a}]")
+    assert json.loads(rows()[0]["activity_ids"]) == [a]
+
+
+def test_a_question_refused_again_later_counts_as_just_refused(window):
+    window["id"] = None
+    a = work()
+    call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
+    sql("UPDATE lost_asks SET created_at = datetime('now', '-13 days')")
+    call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
+    assert KEY in other_call()
+
+
+def test_a_failed_count_does_not_break_the_list_of_asks(monkeypatch):
+    def locked():
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(lost_ask_service, "summary", locked)
+    stats = call("get_asks", include_stats=True)["stats"]
+    assert "by_status" in stats and "not_in_inbox" not in stats
+
+
 def test_a_refusal_leaves_the_other_kept_questions_for_the_next_response():
     a = work()
     call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
@@ -195,7 +237,8 @@ def test_a_refusal_leaves_the_other_kept_questions_for_the_next_response():
 def test_discard_and_expiry_stop_the_notices():
     a = work()
     call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
-    assert call("resolve_ask", ask_id=rows()[0]["id"], action="discard") == {"id": rows()[0]["id"], "status": "discarded"}
+    dropped = call("resolve_ask", ask_id=rows()[0]["id"], action="discard")
+    assert dropped["status"] == "discarded" and dropped["question"].startswith("送料を無料")
     assert "error" in call("resolve_ask", ask_id=rows()[0]["id"], action="discard")
     call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
     sql("UPDATE lost_asks SET created_at = datetime('now', '-15 days') WHERE settled_at IS NULL")

@@ -57,6 +57,9 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
     "deferred_context_hook.py",
+    # Codexの質問の道具（request_user_input）でPreToolUseが動くか確かめられていない。Codexでは
+    # 返事の終わりの照らし合わせ（stop_hook.py）だけが働く
+    "ask_recheck_hook.py",
 }
 
 # hooks/ 配下のスクリプトが自身の担当イベントを宣言する規約:

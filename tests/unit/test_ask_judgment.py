@@ -260,8 +260,8 @@ class TestDecisionCreatesInlineAsk:
         assert result["created"] == [] and "decided_by" in result["errors"][0]["error"]["message"]
 
     def test_unknown_key_rejected(self, temp_db):
-        result = _decide(_make_topic(), ask={"decided_by": "human", "question": "q", "answer": "x"})
-        assert result["created"] == [] and "answer" in result["errors"][0]["error"]["message"]
+        result = _decide(_make_topic(), ask={"decided_by": "human", "question": "q", "reply": "x"})
+        assert result["created"] == [] and "reply" in result["errors"][0]["error"]["message"]
 
     def test_recommended_must_be_a_choice(self, temp_db):
         result = _decide(_make_topic(), ask={

@@ -17,6 +17,7 @@ from pathlib import Path
 
 from src.infra.git_repo import resolve_main_repo_root
 from src.services import breach_service, signal_service, warning_service
+from src.services.alias_words import AliasWords
 from src.services.ask_handover_service import caller_takes_orphans
 from src.services.dedup_helpers import normalize_text
 from src.services.supersede_service import get_current_heads
@@ -185,12 +186,16 @@ def _wrong_replies(conn: sqlite3.Connection, refs: list[tuple[str, int]], activi
         others = [d for d in decisions if d != did]
         acts = direct | set(warning_service._activities_of_decisions(conn, others))
         rows = conn.execute(
-            "SELECT id, role, activity_id, verdict, reason FROM warnings WHERE decision_id = ? ORDER BY id", (did,)
+            "SELECT id, role, activity_id, verdict, reason, near_decision_id FROM warnings "
+            "WHERE decision_id = ? ORDER BY id",
+            (did,),
         ).fetchall()
+        # 近い決定との関係の欄は、その相手の決定が食い違いの当事者のときだけ見る
+        hit = [r for r in rows if r["near_decision_id"] in others]
         partners = [r for r in rows if r["role"] == "partner" and r["activity_id"] in acts]
-        if not partners:
-            continue
-        for r in [r for r in rows if r["role"] == "writer"] + partners:
+        if partners:
+            hit += [r for r in rows if r["role"] == "writer" and r["near_decision_id"] is None] + partners
+        for r in hit:
             if r["verdict"] == "compatible":
                 out[r["id"]] = {"warning_id": r["id"], "reason": r["reason"]}
     return list(out.values())
@@ -387,7 +392,7 @@ _NOTE = (
 _HOW = {
     "A": "人の答えを add_decisions に ask={decided_by: \"human\", question, chosen} を付けて残す",
     "B": (
-        "earlier の記録が次は届くようにする。人が使った言い方を対象の別名に足す（set_subject の aliases）、"
+        "earlier の記録が次は届くようにする。人が使った言い方（聞き違い・書き間違いも）を対象の別名に足す（set_subject の aliases）、"
         "同じ意味のタグを寄せる（update_tag の canonical）、今の作業やトピックに結ぶ・留める（add_relation・add_pin）のどれか"
     ),
     "C": (
@@ -480,14 +485,28 @@ _CANDIDATE_NOTE = (
 )
 
 
-def _question_words(question: str) -> tuple[str, set[str]]:
+def question_words(question: str) -> tuple[str, set[str]]:
     line = _strip_work_head(_question_line(question))
     return line, {w.lower() for w in _concepts(line) + _short_words(line)}
 
 
+def same_question(line: str, words: set[str], old_line: str, old_words: set[str]) -> bool:
+    """2つの問いが同じことを聞いているか。語の重なりを両方の問いで見て、番号や版だけが違う問いは別の問いとみなす。"""
+    # 語の取れない「どうしますか」は、文が同じでも何を聞いているか分からないので同じとみなさない
+    if words and normalize_text(line) == normalize_text(old_line):
+        return True
+    hit = len(words & old_words)
+    return (
+        hit >= _MIN_WORDS
+        and hit / min(len(words), len(old_words)) >= _AUTO_MIN_RATIO
+        and hit / max(len(words), len(old_words)) >= _AUTO_MAX_RATIO
+        and set(re.findall(r"\d+", line)) == set(re.findall(r"\d+", old_line))
+    )
+
+
 def asks_again(question: str, request: str) -> bool:
     """新しい依頼の文が、前の問いをもう一度聞いているか。前の問いの語の7.5割以上と番号がすべて入っているかで見る。"""
-    line, words = _question_words(question)
+    line, words = question_words(question)
     # 「設定変更」のように別の語とつながって書かれることもあるので、文の中にあるかで見る
     lowered = request.lower()
     hit = [w for w in words if w in lowered]
@@ -520,10 +539,10 @@ def _was_delivered(conn: sqlite3.Connection, session_id: str | None, decision_id
 
 def _earlier_answer(conn: sqlite3.Connection, ask: sqlite3.Row, session_id: str | None) -> tuple[sqlite3.Row, str] | None:
     """同じ問いに人が前に答えていた ask と、その問いの1行。生きている決定に残っているものだけを見る。"""
-    line, words = _question_words(ask["question"])
+    aliases = AliasWords.load(conn)
+    line, words = question_words(aliases.unify(ask["question"]))
     if _ONE_TIME.search(line):
         return None
-    numbers = set(re.findall(r"\d+", line))
     rows = conn.execute(
         """
         SELECT a.id, a.question, a.fingerprint, a.chosen, a.answer_body, a.promoted_decision_id AS decision_id,
@@ -540,19 +559,10 @@ def _earlier_answer(conn: sqlite3.Connection, ask: sqlite3.Row, session_id: str 
     for r in rows:
         if session_id is not None and r["triaged_session_id"] == session_id:
             continue
-        old_line, old_words = _question_words(r["question"])
-        same = r["fingerprint"] == ask["fingerprint"]
-        if not same:
-            hit = len(words & old_words)
-            if (
-                hit < _MIN_WORDS
-                or hit / min(len(words), len(old_words)) < _AUTO_MIN_RATIO
-                or hit / max(len(words), len(old_words)) < _AUTO_MAX_RATIO
-                # 番号や版だけが違う問いは別の問い
-                or numbers != set(re.findall(r"\d+", old_line))
-            ):
-                continue
-        hits.append((r, old_line))
+        old_line, old_words = question_words(aliases.unify(r["question"]))
+        if r["fingerprint"] != ask["fingerprint"] and not same_question(line, words, old_line, old_words):
+            continue
+        hits.append((r, question_words(r["question"])[0]))
     if not hits:
         return None
     superseded = get_current_heads(conn, [r["decision_id"] for r, _ in hits])

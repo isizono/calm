@@ -195,7 +195,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 resolved = resolve_conditions_with_conn(
                     conn, resolves, "log", log_id, item_notify, session_id=caller_session_id
                 )
-                board_service.mark_post_with_conn(
+                question = board_service.mark_post_with_conn(
                     conn, log_id, topic_id, asked_to, reply_to, caller_session_id,
                     other_kind=bool(closes_questions or item.get("notice")),
                 )
@@ -215,6 +215,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 }
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if question:
+                    created_item["question"] = question
                 if closed_questions:
                     created_item["closed_questions"] = closed_questions
                 created.append(created_item)
