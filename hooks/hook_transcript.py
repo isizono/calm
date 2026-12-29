@@ -93,8 +93,8 @@ def is_user_message(entry: TranscriptEntry) -> bool:
     return not any(block.get("type") == "tool_result" for block in entry.content)
 
 
-# ファイルを書き換えるツール。結果がエラー（拒否を含む）のものはイベントにしない
-_FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+# ファイルを書き換えるツール（apply_patchはCodex）。結果がエラー（拒否を含む）のものはイベントにしない
+_FILE_WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"})
 
 # Bashのうち、既にあるファイルをその場で書き換える書き方。リダイレクトとteeは、
 # 一時ファイルやログへの出力と見分けられないので含めない
@@ -112,16 +112,28 @@ def _is_file_write(block: dict) -> bool:
     return block.get("name") in _FILE_WRITE_TOOLS and not _is_claude_dir_write(block)
 
 
+def is_file_write(tool_name: object, tool_input: object) -> bool:
+    """hook入力の道具の名前と引数が、作業の成果物になるファイルを書き換える呼び出しか。"""
+    return _is_file_write({"name": tool_name, "input": tool_input})
+
+
 def _is_claude_dir_write(block: dict) -> bool:
     """書き込み先が`.claude`ディレクトリの下（auto-memory・計画・設定）か。
 
     これらは作業の成果物ではないので、file_writeに数えない。`.claude/worktrees`の下は
-    リポジトリの作業ツリーなので、作業の成果物として数える。
+    リポジトリの作業ツリーなので、作業の成果物として数える。複数のファイルを一度に
+    書き換えるもの（apply_patchの`file_paths`）は、全部がこの下にあるときだけ数えない。
     """
     tool_input = block.get("input")
     if not isinstance(tool_input, dict):
         return False
-    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    paths = tool_input.get("file_paths")
+    if isinstance(paths, list) and paths:
+        return all(_is_under_claude_dir(path) for path in paths)
+    return _is_under_claude_dir(tool_input.get("file_path") or tool_input.get("notebook_path"))
+
+
+def _is_under_claude_dir(path: object) -> bool:
     if not isinstance(path, str):
         return False
     parts = re.split(r"[/\\]", path)
@@ -136,7 +148,7 @@ def extract_events(
     次の型のイベントを抽出:
     - tool: calmツール呼び出し（assistantのtool_useブロック）。check_in・
       add_activityは、同じ範囲にある対応するtool_resultがエラーなら除く
-    - file_write: Edit/Write/MultiEdit/NotebookEditと、Bashでのその場の書き換え。
+    - file_write: Edit/Write/MultiEdit/NotebookEdit/apply_patchと、Bashでのその場の書き換え。
       対応するtool_resultがエラーなら除く
     - skill: スキル開始検出（User Messageの<command-name>タグ）
 
@@ -153,8 +165,6 @@ def extract_events(
     events_by_use_id: dict[str, dict] = {}
 
     for entry in entries:
-        _drop_failed_events(entry, events, events_by_use_id)
-
         # Turn境界検出: User Message到着で新turnが始まる
         if is_user_message(entry):
             current_turn += 1
@@ -237,6 +247,9 @@ def extract_events(
                             "name": name,
                             "turn": current_turn,
                         })
+
+        # Codexは呼び出しと結果が同じエントリに載るので、呼び出しを拾った後に見る
+        _drop_failed_events(entry, events, events_by_use_id)
 
     return events, current_turn
 

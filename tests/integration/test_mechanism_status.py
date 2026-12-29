@@ -128,6 +128,20 @@ def test_lesson_does_not_reach_a_remote_server(monkeypatch):
     assert _status("lessons")["zero_reason"] == "not_reachable"
 
 
+def test_tool_failure_lesson_reaches_codex():
+    _session(harness="codex")
+    _hook_ran()
+    result = feedback_service.write_feedback_entry(
+        name="old-flag", action="create", body="旧フラグは無い", strength="notify", timing="tool_fail",
+        condition={"tool": "Bash", "all": []},
+    )
+    assert result["ok"], result
+    result = _call("get_mechanism_status", name="lessons")
+    assert result["connection"]["kind"] == "codex"
+    assert result["lessons"][0]["zero_reason"] == "no_occasion"
+    assert not any("Codex" in name for name in result["mechanisms"][0]["not_counted_on"])
+
+
 def test_silent_hook_is_told_apart_from_no_occasion():
     _lesson()
     assert _status("lessons")["zero_reason"] == "unexplained"

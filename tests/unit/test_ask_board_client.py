@@ -186,3 +186,16 @@ def test_a_broken_reply_to_a_write_says_it_may_have_gone_through(payload):
     finally:
         thread.join(5)
     assert received[0].startswith(b"POST /api/asks/5/answer")
+
+
+def test_open_list_reads_the_human_queue_in_order_of_importance_and_keeps_the_count(stub):
+    waiting = {"total": 3, "asks": 2, "conditions": 1}
+    stub.routes[("GET", "/api/asks")] = (200, {"asks": [], "total_count": 0, "human_waiting": waiting})
+    client = AskClient(stub.url)
+
+    client.list_asks("open")
+    assert "with_human_waiting=true" in stub.requests[0][1] and "order=importance" in stub.requests[0][1]
+    assert client.human_waiting == waiting
+
+    client.count("open")
+    assert "with_human_waiting=true" in stub.requests[1][1]

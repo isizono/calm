@@ -195,8 +195,15 @@ def _count_applied_citations(packages: list[dict]) -> int:
 
 def _pull_metrics(conn: sqlite3.Connection, window_days: int | None, packages: list[dict] | None) -> dict:
     """pull miss 件数 / hit率。--packages-file 未供給時は件数のみ返す。"""
-    miss_rows = _fetch_signals(conn, "precedent_miss", window_days)
-    result: dict = {"miss_count": len(miss_rows), "no_writer_code": "precedent_miss" in _NO_WRITER_CODE_KINDS}
+    rows = _fetch_signals(conn, "precedent_miss", window_days)
+    # hookの無い窓は自分から申し出た分しか積まれず下限なので、率に入れず分けて出す
+    remote_rows = [r for r in rows if r["context"].get("without_launcher")]
+    miss_rows = [r for r in rows if not r["context"].get("without_launcher")]
+    result: dict = {
+        "miss_count": len(miss_rows),
+        "remote_miss_count_at_least": len(remote_rows),
+        "no_writer_code": "precedent_miss" in _NO_WRITER_CODE_KINDS,
+    }
     if packages is not None:
         denominator = _sum_citation_slots(packages)
         result["citation_slot_count"] = denominator
@@ -589,6 +596,7 @@ def format_text(metrics: dict) -> str:
             f"pull miss件数: {p['miss_count']} 件（--packages-file 未供給のため率は算出不可）"
             + (_WRITER_NOTE if p.get("no_writer_code") else "")
         )
+    lines.append(f"  hookの無い窓が申し出たpull miss: 少なくとも{p['remote_miss_count_at_least']} 件（上の数に含めない）")
 
     m = metrics["precedent_misapplied"]
     if "misapplied_rate" in m:

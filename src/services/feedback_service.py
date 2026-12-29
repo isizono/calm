@@ -13,6 +13,8 @@ import sqlite3
 from collections.abc import Callable
 from typing import Literal
 
+from sqlite_vec import serialize_float32
+
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
 from src.infra.session_identity import (
@@ -21,7 +23,7 @@ from src.infra.session_identity import (
     get_bridge_session_id,
     is_record_only_caller,
 )
-from src.services import feedback_scenes
+from src.services import embedding_service, feedback_scenes
 from src.services.feedback_rules import (
     PENDING_STUMBLES_SQL,
     ConditionError,
@@ -286,6 +288,51 @@ def get_feedback_entries(
         }
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 意味の近さで引く（作業を開いた応答に添える）
+# ---------------------------------------------------------------------------
+
+
+def is_on(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT mode FROM feedback_switch WHERE id = 1").fetchone()
+    return row is not None and row["mode"] == "on"
+
+
+def nearest_entries(conn: sqlite3.Connection, text: str, limit: int) -> list[dict]:
+    """文に意味の近い有効な教訓を近い順に返す。埋め込みを作れないとき・教訓が無いときは空。
+
+    近さの下限は置かない（当てはまるかは受け取った側が決める）。埋め込みサーバーの起動は待たない
+    （作業を開く応答が何十秒も遅れるより、教訓が付かない方がよい）。
+    """
+    if conn.execute("SELECT 1 FROM feedback_entries WHERE deleted_at IS NULL LIMIT 1").fetchone() is None:
+        return []
+    embedding = embedding_service.encode_query_without_waiting(text)
+    if embedding is None:
+        return []
+    # 消し損ねた行が混ざっても件数が減らないよう、余分に引いてから有効なものに絞る
+    near = conn.execute(
+        "SELECT rowid, distance FROM feedback_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+        (serialize_float32(embedding), limit * 5),
+    ).fetchall()
+    out = []
+    for hit in near:
+        row = conn.execute(
+            "SELECT id, name, body, ref FROM feedback_entries WHERE id = ? AND deleted_at IS NULL", (hit["rowid"],)
+        ).fetchone()
+        if row is not None:
+            out.append(dict(row))
+    return out[:limit]
+
+
+def note_attached(conn: sqlite3.Connection, entry_ids: list[int]) -> None:
+    """作業を開いた応答に添えた回数を足す。commitは呼び出し側。"""
+    conn.executemany(
+        "UPDATE feedback_entries SET attached_count = attached_count + 1, last_attached_at = CURRENT_TIMESTAMP "
+        "WHERE id = ?",
+        [(i,) for i in entry_ids],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +664,13 @@ def _past_check(conn: sqlite3.Connection, condition: dict, timing: str) -> dict 
     return feedback_scenes.run_scan(condition, timing=timing)
 
 
+def _indexed_text(row: sqlite3.Row | None) -> tuple | None:
+    """意味の近さの索引に載る中身。載らない（無い・削除済み）ならNone。"""
+    if row is None or row["deleted_at"] is not None:
+        return None
+    return row["name"], row["body"], row["ref"]
+
+
 def write_feedback_entry(
     name: str,
     action: str,
@@ -665,6 +719,8 @@ def write_feedback_entry(
         entry = _row_to_entry(conn, row)
         similar = _similar_entries(conn, entry) if action == "create" else []
         conn.commit()
+        if _indexed_text(existing) != _indexed_text(row):
+            embedding_service.refresh_feedback_embedding(entry_id)
         result: dict = {"ok": True, "entry": entry}
         # 会話を読むのは数秒かかりうるので、書き込みのロックを放してから行う
         if retested and normalized is not None and (past := _past_check(conn, normalized, row["timing"])):

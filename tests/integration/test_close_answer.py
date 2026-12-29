@@ -279,8 +279,9 @@ def test_each_close_returns_the_counts(hookless):
 
 def test_repeat_questions_are_counted_over_equal_periods_before_and_after(hookless):
     _seed_closes(["none"], [48])
-    for summary, hours in [("古すぎる", 200), ("前1", 90), ("前2", 50), ("後", 10)]:
-        signal = record_signal("precedent_miss", summary)["id"]
+    for summary, hours in [("古すぎる", 200), ("前1", 90), ("前2", 50), ("後", 10), ("遠隔", 10)]:
+        context = {"without_launcher": True} if summary == "遠隔" else None
+        signal = record_signal("precedent_miss", summary, context=context)["id"]
         with contextlib.closing(get_connection()) as conn:
             conn.execute(
                 "UPDATE signal_events SET first_seen_at = datetime('now', ?) WHERE id = ?", (f"-{hours} hours", signal)
@@ -290,7 +291,7 @@ def test_repeat_questions_are_counted_over_equal_periods_before_and_after(hookle
 
     repeats = _close(_activity(), human_answer="無し")["close_answers"]["repeat_questions"]
 
-    assert repeats == {"before": 2, "after": 1, "days": 2.0}
+    assert repeats == {"before": 2, "after": 1, "remote_at_least": {"before": 0, "after": 1}, "days": 2.0}
 
 
 def test_the_twentieth_close_carries_the_notice_once(hookless):

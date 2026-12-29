@@ -52,7 +52,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from src.services import check_target
+from src.services import check_target, human_words_service, validity_service
 from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
@@ -702,7 +702,7 @@ def ask_bound_to_human_wait_sql(alias: str) -> str:
 
 # 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
 # この種の活動は status=pending で作られていた（in_progressだけを見ると取りこぼす）。
-_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|回答待ち|承認待ち|保留)\]")
+_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|返事待ち|回答待ち|承認待ち|人待ち|本人待ち|保留)\]")
 _WAITING_DESCRIPTION = re.compile(
     r"未合意|承認待ち|回答待ち|返答待ち|返事待ち|確認待ち|聞いたが(?:まだ)?(?:未回答|返事|返答)|"
     r"ブロッカー: ?ユーザー|ユーザーの(?:承認|返事|返答|回答)待ち"
@@ -712,9 +712,15 @@ _WAITING_STATUSES = ("pending", "in_progress")
 
 
 UNRECORDED_WAIT_HINT = (
-    "題名・説明は人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
-    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない"
+    "題名・説明・止まっている理由のどれかは人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
+    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない。"
+    "もう待っていなければ、印を外す（理由は update_activity(stop_reason=\"\")）"
 )
+
+
+def has_waiting_mark(title: str) -> bool:
+    """題名の頭に人待ちの印があるか。"""
+    return bool(_WAITING_TITLE.match(title))
 
 
 def is_waiting_activity(title: str, description: str) -> bool:
@@ -758,18 +764,27 @@ def _activities_with_recorded_wait(conn: sqlite3.Connection, activity_ids: list[
     return {row["id"] for row in rows}
 
 
-def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) -> list[sqlite3.Row]:
+def has_recorded_wait(conn: sqlite3.Connection, activity_id: int) -> bool:
+    return bool(_activities_with_recorded_wait(conn, [activity_id]))
+
+
+def _unrecorded_waiting_rows(
+    conn: sqlite3.Connection, activity_ids: list[int], *, with_stop_holder: bool = False
+) -> list[sqlite3.Row]:
     if not activity_ids:
         return []
     placeholders = ",".join("?" * len(activity_ids))
     rows = conn.execute(
         f"""
-        SELECT id, title, description, created_at FROM activities
+        SELECT id, title, description, created_at, stop_holder FROM activities
         WHERE id IN ({placeholders}) AND status IN {_WAITING_STATUSES!r}
         """,
         activity_ids,
     ).fetchall()
-    marked = [row for row in rows if is_waiting_activity(row["title"], row["description"])]
+    marked = [
+        row for row in rows
+        if (with_stop_holder and row["stop_holder"] == "human") or is_waiting_activity(row["title"], row["description"])
+    ]
     if not marked:
         return []
     recorded = _activities_with_recorded_wait(conn, [row["id"] for row in marked])
@@ -777,12 +792,12 @@ def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) 
 
 
 def unrecorded_waiting_activity_ids(conn: sqlite3.Connection, activity_ids: list[int]) -> list[int]:
-    """印で人待ちを示すのに、待ちがaskにもgoalの人の条件にも記録されていない活動。
+    """印か止まっている理由（stop_holderが人）で人待ちを示すのに、待ちがaskにもgoalの人の条件にも無い活動。
 
     人待ちの真実源はaskとgoalの人の条件で、題名の印は移行前の名残り。印だけの活動は
     check_inで条件にするよう案内する（UNRECORDED_WAIT_HINT）。
     """
-    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids)]
+    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids, with_stop_holder=True)]
 
 
 def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
@@ -821,7 +836,9 @@ _ANSWER_TYPES = ("decision", "material", "log", "activity")
 _EXCERPT_CHARS = 160
 
 
-def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS) -> dict:
+def find_answers(
+    conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS, *, unrecorded_words: bool = False
+) -> dict:
     """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を返す。
 
     並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。
@@ -833,12 +850,19 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
     Returns:
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
-        excerpt}], "total_count": 件数で切る前の数}。見つからなければ records は空。照合できなかったときは not_checked が付く。
+        excerpt}], "total_count": 件数で切る前の数}。unrecorded_words=True のときは、人の言葉の控えに、記録に結ばれていないまま
+        同じ語を含むものがあれば unrecorded_words [{said_at, words, matched, asked?}] と読み方も付く。見つからなければ records は空。照合できなかったときは not_checked が付く。
     """
     index = _index_for(conn)
     plan = _question_plan(index, question)
     result: dict = {"concepts": plan.own, "records": [], "total_count": 0}
     _attach_past_judgments(conn, index, plan, question, result)
+    words = human_words_service.matching(
+        conn, {c: _forms(c) for c in plan.own}, plan.rare, min(_MIN_MATCHED, len(plan.own))
+    ) if unrecorded_words else []
+    if words:
+        result["unrecorded_words"] = words
+        result["unrecorded_words_hint"] = human_words_service.WORDS_HINT
     if index.total == 0:
         return result
     if not plan.rare:
@@ -868,6 +892,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
             "excerpt": _excerpt(text, candidates[r]),
         })
     attach_human_answers(conn, result["records"])
+    validity_service.attach(conn, result["records"])
     return result
 
 
@@ -910,7 +935,8 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
     決定の行は type が "decision" の行（all_decisions=True なら全部の行）。置き換え済みの決定には
     答え（human_answer）を足さず、superseded_by（置き換えを辿った先の現行の決定の id と題。
     行に superseded_by が既にあればそのまま）を足す。答えは、その決定に結ばれた誰が選んだかが
-    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
+    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。元の言葉の引用があれば、
+    控えに無い・まとめて了承したという印と一緒に後ろへ付ける。
     """
     by_id: dict[int, list[dict]] = {}
     for r in rows:
@@ -924,11 +950,15 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
         for r in by_id.pop(decision_id):
             r.setdefault("superseded_by", head)
     found = _human_answer_rows(conn, list(by_id))
+    quotes = human_words_service.quotes_of(conn, [row["decision_id"] for row in found])
     for row in found:
         answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
         line = _short(_strip_work_head(_question_line(row["question"])))
         for r in by_id[row["decision_id"]]:
             r["human_answer"] = f"人が答えた: {line} → {answer[:_ANSWER_CHARS]}"
+            # 答えそのものが元の言葉なら、同じ文を2度並べない
+            if (quote := quotes.get(row["decision_id"])) and quote != f"元の言葉「{answer}」":
+                r["human_answer"] += f" ／ {quote}"
     return bool(found)
 
 
@@ -981,7 +1011,7 @@ def _attach_past_judgments(
 
     問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
     askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
-    same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
+    same_questionは問いの指紋（add_askの重複判定と同じ正規化）か「決めてほしいこと」の行が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
     次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。答えの決定が置き換え済みの判断は
     superseded_by を足して後ろに回す。最大limit件を返し、内訳は合った全件で数える。
     """
@@ -994,7 +1024,8 @@ def _attach_past_judgments(
     # 使える語が無い・珍しい語が無い問いでも、同じ問い（指紋が一致）だけは引く
     by_words = bool(own_lower) and bool(plan.rare)
     needed = min(_MIN_MATCHED, len(own_lower))
-    fingerprint = compute_fingerprint16(normalize_text(question))
+    normalized = normalize_text(question)
+    fingerprint = compute_fingerprint16(normalized)
     rows = conn.execute(
         """
         SELECT a.id, a.question, a.fingerprint
@@ -1014,7 +1045,7 @@ def _attach_past_judgments(
             c for w, c in own_lower.items()
             if w in words or (isinstance(c, _AliasedWord) and mentions_any(line, c.forms))
         ]
-        same = row["fingerprint"] == fingerprint
+        same = row["fingerprint"] == fingerprint or normalize_text(line) == normalized
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
         hits[row["id"]] = ((same, sum(index.idf(c) for c in matched), -order), line, matched, same)
