@@ -293,6 +293,12 @@ def _skill_card_switch(conn: sqlite3.Connection) -> tuple[bool, str]:
     return beta.is_enabled("skill-cards") or ran, "CALM_BETA に skill-cards"
 
 
+def _human_words_switch(conn: sqlite3.Connection) -> tuple[bool, str]:
+    # 手順カードと同じく、控えるhookは窓の環境を見る
+    ran = _count_since(conn, "human_words", "said_at", _since(HOOK_SILENT_DAYS)) > 0
+    return beta.is_enabled("human-words") or ran, "CALM_BETA に human-words"
+
+
 def _with_occasions(
     measure: Callable[[sqlite3.Connection, str], Counts], table: str, at: str, where: str
 ) -> Callable[[sqlite3.Connection, str], Counts]:
@@ -348,12 +354,23 @@ MECHANISMS: tuple[Mechanism, ...] = (
     ),
     Mechanism("skill-cards", "手順カードの配達", "hook", _skill_cards, _skill_card_switch),
     Mechanism(
+        # 控えの行は30日で消えるので、数は最大30日分。届いた数は、確かめの行か次の窓で見せた言葉
+        "human-words", "記録に結ばれていない人の言葉の確かめ", "hook",
+        _table_counts("human_words", "cli_session_id", "said_at",
+                      where="(nudged_at IS NOT NULL OR shown_count > 0)", used="settled_at"),
+        _human_words_switch,
+    ),
+    Mechanism(
         "warnings", "決定の食い違いの警告", "server",
         _with_occasions(
             _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL AND near_decision_id IS NULL",
                           used="replied_at"),
             "warnings", "created_at", _WARNING_DUE,
         ),
+    ),
+    Mechanism(
+        "conflict-nudges", "食い違うと返したまま直していない窓への促し", "server",
+        _table_counts("conflict_pairs", "nudged_session_id", "nudged_at", where="nudged_at IS NOT NULL"),
     ),
     Mechanism(
         "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
@@ -363,6 +380,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "asks", "人への問い", "server",
         _table_counts("asks", "first_seen_session_id", "first_seen_at", where=_INBOX_ASK, used="answered_at"),
+    ),
+    Mechanism(
+        "lost-asks", "受け箱に入らなかった問いを控えて返す", "server",
+        _table_counts(
+            "lost_asks", "session_id", "created_at", used="CASE WHEN settled_how = 'recorded' THEN settled_at END",
+        ),
     ),
     Mechanism(
         "answer-handover", "人の答えを作業へ受け渡す", "server",
@@ -394,6 +417,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
             "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
         ),
     ),
+    Mechanism(
+        "record-validity", "記録の終わりの日・前提の版の書き込み", "server",
+        _table_counts("record_validity", "session_id", "created_at"),
+    ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
     Mechanism(
         "search", "検索", "server",
@@ -424,6 +451,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
     ),
     Mechanism("absent-ask", "返事の無い依頼を受け箱へ回す", "claude_code", switch=_beta("absent-ask"), automatic=True),
     Mechanism("idle-sweep", "手の空いた窓に記録の漏れを拾わせる", "claude_code", switch=_beta("idle-sweep"), automatic=True),
+    Mechanism(
+        "research-saves", "調べものの要点を途中で残す促し", "claude_code",
+        _table_counts("research_runs", "cli_session_id", "nudged_at", where="nudged_at IS NOT NULL", used="saved_at"),
+    ),
     Mechanism("improvement-notes", "改善案を残すよう添える一言", "server", switch=_beta("improvement-notes")),
 )
 
@@ -445,8 +476,7 @@ def _reaches(path: str, kind: str) -> bool:
 def _not_counted_on(mechanism: Mechanism) -> list[str]:
     """数に入っていないつなぎ方。"""
     if mechanism.path == "hook":
-        extra = ["Codex（ツールの失敗で届く教訓だけ）"] if mechanism.name == "lessons" else []
-        return [*_NO_HOOK_CONNECTIONS, *extra]
+        return [*_NO_HOOK_CONNECTIONS]
     if mechanism.path == "claude_code":
         return [*_NO_HOOK_CONNECTIONS, "Codex"]
     if mechanism.path == "hookless":
@@ -506,7 +536,7 @@ def _describe(
     return entry
 
 
-def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -> list[dict]:
+def _lesson_rows(conn: sqlite3.Connection, since: str, whole: dict) -> list[dict]:
     """教訓1件ごとの数。手入れの後の配達が多い順。"""
     rows = _all(
         conn,
@@ -529,8 +559,6 @@ def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -
         if not r["ran"]:
             if "zero_reason" in whole:
                 lesson["zero_reason"] = whole["zero_reason"]
-            elif r["timing"] == "tool_fail" and kind == HARNESS_CODEX:
-                lesson["zero_reason"] = NOT_REACHABLE
             elif r["delivered_count"] and r["last_delivered_at"] is None:
                 lesson["zero_reason"] = NOT_COUNTED
             else:
@@ -559,7 +587,7 @@ def get_status(name: str | None = None, days: int = DEFAULT_DAYS) -> dict:
                 "mechanisms": mechanisms,
             }
             if name == "lessons":
-                result["lessons"] = _lesson_rows(conn, since, kind, mechanisms[0])
+                result["lessons"] = _lesson_rows(conn, since, mechanisms[0])
             result["upkeep"] = [{"what": u.what, "how": u.how} for u in upkeep(conn, kind)]
     except sqlite3.Error as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}

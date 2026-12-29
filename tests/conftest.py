@@ -241,6 +241,21 @@ def _synchronous_fetch_telemetry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_background_session_touch(monkeypatch):
+    """ツール呼び出しの台帳への書き込みを、別スレッドで走らせない。
+
+    別スレッドの書き込みがテストの終わりより遅れると、片付け中の一時DBに -wal を作って
+    片付けを失敗させたり、次のテストのDBに行を書いたりする。書かれた行を見るテストは
+    自分で recorder を差し替えて flush() する。
+    """
+    from src.middleware import session_touch_middleware
+
+    monkeypatch.setattr(
+        session_touch_middleware, "_recorder", session_touch_middleware.ToolCallTouchRecorder(background=False)
+    )
+
+
+@pytest.fixture(autouse=True)
 def _synchronous_periodic_snapshot(monkeypatch):
     """定期スナップショットの別スレッドを、呼び出し内でjoinしてから返すようにする。
 
@@ -377,7 +392,14 @@ def temp_db(_temp_db_template):
         _injected_tags.clear()
         _fold_pointer_shown.clear()
         _greeted_sessions.clear()
+        # 突き合わせの一致数はメモリに溜めてから書くので、前のテストの分を次のDBへ持ち越さない
+        from src.services.session_notes_service import (
+            _pending_counts,
+            close_matcher_connection,
+        )
+        _pending_counts.clear()
         yield db_path
+        close_matcher_connection()
         if "DISCUSSION_DB_PATH" in os.environ:
             del os.environ["DISCUSSION_DB_PATH"]
         env_pop("CALM_DB_PATH")

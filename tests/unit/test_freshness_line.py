@@ -16,6 +16,7 @@ from src.middleware.delta_middleware import (
     DeltaNotificationMiddleware,
     _watermarks,
 )
+from src.middleware.session_touch_middleware import ToolCallTouchRecorder
 from src.services import session_ledger_service
 from src.services.activity_service import add_activity
 from src.services.ask_handover_service import get_line_activity_ids
@@ -28,7 +29,6 @@ from tests.unit.test_delta_middleware import _call_next_returning, _make_context
 @pytest.fixture(autouse=True)
 def _auto(disable_embedding):
     _watermarks.clear()
-    session_ledger_service._last_touch.clear()
     yield
     _watermarks.clear()
 
@@ -113,14 +113,22 @@ async def test_window_that_never_checked_in_gets_no_reread_notice(temp_db, monke
 
 def test_touch_tool_call_writes_time_and_thins_out(temp_db):
     _session("win-3")
-    session_ledger_service.touch_tool_call("win-3", now=1000.0)
-    first = _sql("SELECT last_tool_call_at FROM sessions WHERE session_id = 'win-3'")[0][0]
-    _sql("UPDATE sessions SET last_tool_call_at = '2000-01-01 00:00:00' WHERE session_id = 'win-3'")
+    now = 1000.0
+    recorder = ToolCallTouchRecorder(clock=lambda: now, background=False)
 
-    session_ledger_service.touch_tool_call("win-3", now=1030.0)  # 60秒以内は書かない
-    held = _sql("SELECT last_tool_call_at FROM sessions WHERE session_id = 'win-3'")[0][0]
-    session_ledger_service.touch_tool_call("win-3", now=1061.0)
-    again = _sql("SELECT last_tool_call_at FROM sessions WHERE session_id = 'win-3'")[0][0]
+    def _touch_and_read():
+        recorder.note("win-3", "bridge")
+        recorder.flush()
+        return _sql("SELECT last_tool_call_at FROM sessions WHERE session_id = 'win-3'")[0][0]
+
+    first = _touch_and_read()
+    _sql("UPDATE sessions SET last_tool_call_at = '2000-01-01 00:00:00', last_heartbeat_at = CURRENT_TIMESTAMP "
+         "WHERE session_id = 'win-3'")
+
+    now = 1030.0  # 60秒以内は書かない
+    held = _touch_and_read()
+    now = 1061.0
+    again = _touch_and_read()
 
     assert first is not None
     assert held == "2000-01-01 00:00:00"

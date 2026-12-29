@@ -369,6 +369,8 @@ class BoardApp:
             label = f" {n} {VIEW_LABELS[view]}" + (f" {count}" if count is not None else "") + " "
             attr = bold | curses.A_UNDERLINE if view == state.view else (self.painter.header & ~curses.A_BOLD)
             parts.append((" " + label, attr))
+        if state.human_total is not None:
+            parts.append((f"   本人が答える {state.human_total}件 ", bold))
         self.painter.bar(0, parts)
         hint = " ? ヘルプ  q 終了 "
         x = width - render.text_width(hint) - 1
@@ -560,7 +562,7 @@ class BoardApp:
 # 数の帯で色を決めるための、止まり方ごとのふつうの担い手
 _KIND_HOLDER = {
     "ask": "human", "human": "human", "external": "external", "close": "claude", "judge": "claude",
-    "unstarted": "claude",
+    "halted": "external", "unstarted": "claude",
 }
 
 

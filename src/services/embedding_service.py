@@ -402,6 +402,17 @@ def encode_document(text: str) -> list[float] | None:
     return result[0]
 
 
+def encode_document_if_running(text: str, timeout: float) -> list[float] | None:
+    """サーバーがいま応答するときだけembeddingを作る。起動はせず、timeout秒で諦めてNoneを返す。
+
+    書き込む前に使う。起動やモデルの読み込みを待つと、書く前に呼び出し側が時間切れになりうるため。
+    """
+    if not _is_server_running():
+        return None
+    result = _encode_batch([text], "document", timeout=timeout)
+    return result[0] if result else None
+
+
 def encode_query(text: str) -> list[float] | None:
     """クエリ用embedding生成。"""
     if not _ensure_initialized():
