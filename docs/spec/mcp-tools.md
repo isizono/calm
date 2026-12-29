@@ -118,7 +118,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, nearby_sessions, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 
-`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
+`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、溜まった片付けの1件（4.1ad節）、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
 `env.nearby_sessions`は、セッション台帳（`sessions`）で生きている他のセッションを最大5件、check_inのたびに付ける（全体予算の外。サブエージェントの呼び出しには付けず、該当が無ければキーを省く）。生きているとは、閉じておらず、起動器の心拍と最後のツール呼び出しの新しい方が1時間以内であること。台帳の列だけで決めるので、Codexやリモート接続のセッションも同じ扱いで載る。並びは、このactivityにcheck_inしている（`relation: "same_activity"`）→ このactivityと同じトピックか1段relatedなトピックの作業（`"near_topic"`）か、目印の一致（`reasons`）がある → その他、同じ段の中は最後に動いたのが新しい順。goalの条件の束縛でつながるorchの親子（このactivityの親、親の他の子、このactivityの子）にいるセッションは出さない。各件は`{harness, host, activity_title, idle_min, alias?, relation?, reasons?, activity_id_raw?}`で、`alias`は`get_sessions`と同じ別名（作業にcheck_inしていないセッションには付かない）、`reasons`は目印の強い・中くらいの一致を短い文で並べたもの（同じ外部リソース・同じエラー・同じファイルの重なり・同じブランチ。知らせの1日の上限を超えて届けなかった強い一致もここに出る。`docs/spec/db-schema.md`の`session_notes`節）、`idle_min`は最後に動いて（ツール呼び出しかcheck_in。起動器の心拍は数えない）からの分（動いた記録が無ければnull）。harness・hostは起動器が登録で申告した値で、申告の無い接続はnull。呼び出し元自身の行は出さず、セッションの識別子は載せない。
 
 **共有意識の知らせ（全ツール共通）**: 呼び出し元のセッション宛てに、同じものを触っている別のセッションの知らせ（`session_notes`）が積まれていれば、応答の末尾に1件1〜2行のテキストを足し、`structured_content.shared_awareness`にも同じものを`[{text, harness, host, activity_title, kind, label, idle_min, peer_active, urgent}]`で入れる。例: 「共有意識: Codexのセッション（mac-mini）が「見回りの試走」で同じファイル2件（src/work_board/patrol.py ほか）を変更中。12分前に動いた。中身はその作業の記録へ。」。障害の対応が重なった急ぎの知らせ（`urgent`）は両方のセッションに届き、2行目で、どちらが続けるかを相手のセッションと決めてログに残すよう促す（人の受け箱には積まない）。1回の応答に2件まで、急ぎを除いて1セッション1日5件まで。内部の識別子は出さない。サブエージェントの呼び出しには載せず、親の呼び出しで届く。接続IDの無い呼び出し元には、`check_in`の応答でだけ、作業・日付ごとに1回渡す。積み方・届け方は`docs/spec/db-schema.md`の`session_notes`節。
@@ -433,7 +433,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）・`record-validity`（欄を書いた記録の数。4.1ab節）
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）・`record-validity`（欄を書いた記録の数。4.1ab節）・`tidy`（4.1ad節）
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
 - 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
@@ -450,6 +450,9 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - 躓きのノートが1日以上見直されていない教訓がある
 - 手順カードが、直してから20回以上案内されて一度も開かれていない
 - 前は動いていた教訓のhookが、手元のClaude Codeの窓で7日動いていない
+- 動きの無さで自動で閉じた作業が20件以上あり、その3割以上が開き直されている（日数を延ばすか、閉じない領域を足す案を人に1件だけ聞く）
+
+**自動で閉じた当たり外れ**（`auto-close`の追加の欄）: `reopened`は`{recent, total, closed_total}`で、閉じた回数のうち誰かが入り直した回数。`kept_domains_stalled`は、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域ごとの、閉じる日数を過ぎても止まっている作業の件数（閉じずに溜まっている量）。
 
 **1行の知らせ**（`mechanism_notice`）: 手入れする物があれば、作業を開いた応答（`check_in`・`add_activity`の中のcheck_in）と新着の付いた応答の先頭に1行置く。全体で1週間に1行だけで、まだ知らせていない物から順に出す。サブエージェント・無人実行・記録だけの窓には出さない。どのつなぎ方でも届く。
 
@@ -768,6 +771,30 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - `told_by`があるのに`versions`が無い記録には、分かれば版を書くよう頼む
 
 `update_material`で本文を直しても欄は前のまま残る。過ぎた日や古い版が残っていれば、応答の`validity_note`で欄も直すよう知らせる。記録だけの呼び出しには頼まない。
+
+### 4.1ad 溜まった片付けを開いた窓に1件渡す（env.notices）
+
+判定だけが残った作業や返事の無い人待ちは、見に行く担い手がいないと溜まり続ける。作業を開いた窓に1件ずつ渡し、その窓に片付けさせる。
+
+- **出し方**: check_inの`env.notices`の「溜まった片付けを1件」の節に、対象の題と、片付ける道具の書き方を出す。自動クローズと自動の束ねの後に残ったものから選ぶ。サブエージェント・headless・記録だけの窓には出さない。`CALM_TIDY=0`で切る
+- **渡すもの**: いま開いた作業とそのgoalは除く。自動の束のgoalも除く
+
+| 種類 | 何か | 渡すまで |
+|---|---|---|
+| judge | 条件が全部終わり、判定だけが残った未判定のgoal | 7日進まない |
+| confirm | 残りが人の条件か未確認の条件だけの未判定のgoal（ほかの人・外を待つもの、開いた問いに結ばれたものは除く） | 7日進まない |
+| ask | 受け箱の開いた問い | `CALM_WAIT_RECHECK_DAYS`（既定30日、0で出さない）、最後に積まれてから返事が無い |
+| stop | 人の手を待つと書かれ、開いた問いが無い作業 | 同じ日数、書かれたまま |
+| conflict | `destabilizes`の辺が解消されず、両方の決定が有効な組 | 7日 |
+| unsettled | 食い違いの警告に、相手の作業の窓が`conflict`と返したまま、決定も作業も残っているもの | 7日 |
+| close | 自動クローズの日数を過ぎて進んでいないのに、条件に合わず閉じられなかった作業（pin・依存・返事待ちの問いがあるもの、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域は除く） | 自動クローズと同じ日数 |
+
+- **選び方**: 最後に渡したのが一番古い種類から見て、種類の中では長く止まっているもの。同じものは7日、残すと決まったものと3回渡して動かないものは30日、もう一度渡さない。呼び出し元を特定できない接続には、まとめて1時間に1件まで
+- **古い人待ち**: 大事なもの（問いの型が線を引けない型か、危なさが付いている。型の無い問いは窓が見て決める）だけ、人に「まだ要る・済んだ・やめる」で聞く。ほかは人に聞かずに取り下げる。人に出すのをオーケストレーターに固定した設定では、窓は聞かずに問いを積み直す。止めていた作業は棚上げにするが、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域の作業は棚上げにさせず、次にすることを書かせる
+- **結果**: サーバーは渡した相手の状態を変えない。判定・取り下げ・更新などの道具の後と、次に渡す前に、相手の今の状態から読んで付ける。`done`（済んだ・決まった）・`shelved`（棚上げ）・`kept`（残すと決めた。理由の書き直し・積み直し・仕事の進み）・`unhandled`（7日動かない）。別の窓が片付けた分も入る
+- **数**: `get_mechanism_status`の`tidy`。届いた数が渡した数、`used`が片付いた数、`outcomes`が結果ごとの件数（`waiting`は結果待ち）、`last_tidied_at`が最後に片付いた時刻（自動クローズを含む）
+
+時刻で回る処理は無い。どの窓も作業を開かない日は進まない。
 
 ### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
 

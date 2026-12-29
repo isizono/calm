@@ -40,7 +40,7 @@ _HOW_SHORT = (
     "順に 置き換える・並び立つ（一部だけ変えるときも）・関係ない"
 )
 
-_LIVING = """
+LIVING_DECISION = """
     d.retracted_at IS NULL AND NOT EXISTS (
         SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
         WHERE ds.target_id = d.id AND ds.kind = 'replaces' AND n.retracted_at IS NULL)
@@ -80,7 +80,7 @@ def find_near(
     ids = list(distance)
     living = {
         r[0] for r in conn.execute(
-            f"SELECT d.id FROM decisions d WHERE d.id IN ({','.join('?' * len(ids))}) AND {_LIVING}", ids
+            f"SELECT d.id FROM decisions d WHERE d.id IN ({','.join('?' * len(ids))}) AND {LIVING_DECISION}", ids
         )
     }
     tags = get_effective_tags_batch_by_ids(conn, "decision", [decision_id, *ids])

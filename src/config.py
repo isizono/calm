@@ -20,6 +20,10 @@ ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
 STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
 # 続いているプロジェクトのdomain（作る仕事が多いdomain）の止まった作業を閉じる日数。0で無効
 PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", "60"))
+# 作業を開いた応答に、溜まった片付けを1件だけ添えるか。0で切る
+TIDY: bool = env_get("CALM_TIDY", "1").strip().lower() not in ("0", "false", "no", "off", "")
+# 返事の無い人待ちを、まだ要るか確かめ直すまでの日数。0以下で古い人待ちを片付けに出さない
+WAIT_RECHECK_DAYS: int = int(env_get("CALM_WAIT_RECHECK_DAYS", "30"))
 # 止まった作業の自動クローズで閉じないdomain（カンマ区切り、"domain:"は付けない）。一回きりの相談には効かない
 AUTOCLOSE_KEEP_DOMAINS: frozenset[str] = frozenset(
     name.strip().removeprefix("domain:")
@@ -186,6 +190,7 @@ INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_V
 INJECTION_BUDGET_FIX_CHECKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_FIX_CHECKS", "400"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
 INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))
+INJECTION_BUDGET_TIDY_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_TIDY", "1200"))
 INJECTION_BUDGET_AUTO_BUNDLE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_AUTO_BUNDLE", "400"))
 INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が

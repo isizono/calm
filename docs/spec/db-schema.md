@@ -174,10 +174,12 @@ erDiagram
 - closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査、30日以上動きの無い止まった作業、60日以上動きの無い開発の作業、子がどれも完了せずに閉じた自動の束を、サーバーが check_in の応答を組むときに自動で閉じた場合に書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 - stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
 - stop_check_target・stop_check_done・stop_check_seen・stop_checked_at は 0131 で追加（§3.54）
+- resumed_at は 0141 で追加。作業を始めた（in_progressにした）か、閉じた作業を動かし直した時刻。NULL 許容の ADD COLUMN で、前からある行は、自動で閉じた後に開いているものだけ updated_at を入れた。期限切れの snoozed が pending に戻るときは書かない（§3.55）
+- idle_floor_at は 0141 で追加。自動クローズの日数を、これより前からは数えない時刻。0141 を当てたときに開いていた行に、その時点の updated_at を入れた（測り方を行の時刻から仕事の進みへ変えた直後に、まとめて閉じないため）。後から書く処理は無く、新しい行は NULL
 - last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
 - description_updated_at は 0125 で追加。説明を最後に書き換えた時刻（`update_activity`の`description`と取り込みで進む。題の変更で「前の題」の行が足されるだけでは進めない）。NULL 許容の ADD COLUMN で、NULL なら created_at で代える。check_in が、説明より後に増えた決定を数えるのに使う
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）/ 0141（resumed_at・idle_floor_at追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -1119,6 +1121,17 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0143_add_feedback_vec
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_vec` 節参照。
+
+### 3.66 auto_closes / tidy_handouts
+
+- `auto_closes`: 動きの無さで作業を自動で閉じた1回につき1行。`kind` は閉じた判定（oneoff / stale / project、0141 より前に閉じた分で見分けられないものは unknown）、`idle_days` は閉じたときの、仕事が進んでいなかった日数。誰かが入り直すと、その作業の最後の行の `reopened_at` に時刻が入る（check_in が失敗したら戻す）。自動の束を閉じた分は入らない
+- 0141 より前の分は、作業の行に残っていた最後の1回だけを写した。`idle_days` は NULL、開き直した時刻は残っていないので `updated_at` を入れた。自動で閉じた後に別の理由で閉じ直した作業は数に入らない
+- `tidy_handouts`: 作業を開いた窓に渡した片付け1件につき1行（使い方は `mcp-tools.md` §4.1ad）。`target_id` は `kind` ごとに、goal（judge・confirm）・ask（ask）・activity（stop・close）・警告（unsettled）・揺らがせた側の決定（conflict、`other_id` が揺らいだ側）の id。相手が消えても渡した記録は残すので、外部キーは張らない
+- `outcome` は、結果待ちが NULL、`done`・`shelved`・`kept` なら `done_at` に時刻が入る。`unhandled` は7日動かなかったもので、`done_at` は NULL のまま
+
+関連 migration: 0141_tidy_handouts
+
+カラム一覧・インデックス: `db-schema-tables.md` の `auto_closes`・`tidy_handouts` 節参照。
 
 ## 4. 関係メカニズム
 

@@ -543,11 +543,11 @@ def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str
         logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
 
 
-_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id")
+_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id", "resumed_at")
 
 
 def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | None:
-    """check_inが書き換える列（status・updated_at・heartbeat）の今の値を読む。
+    """check_inが書き換える列（status・updated_at・heartbeat・resumed_at）の今の値を読む。
 
     statusの遷移とheartbeatは応答の組み立てより先にコミットする（再オープンした
     activityのブロックaskを拾うため）。組み立てが例外で終わったときに元へ戻す
@@ -568,29 +568,31 @@ def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: d
     """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
 
     呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
-    残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
-    前に読んだ値(before)へ書き戻す。戻すのは4列がcheck_inの書いた直後の値(after)の
-    ままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
+    残ると、宣言と実態が食い違う。status・updated_at・heartbeat・resumed_atを、check_in
+    前に読んだ値(before)へ書き戻し、自動で閉じた作業の「戻された」印も外す。戻すのは
+    全部の列がcheck_inの書いた直後の値(after)のままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
     そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
     """
     if before == after:
         return
     try:
-        conn.execute(
+        restored = conn.execute(
             f"""
             UPDATE activities
-            SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
+            SET {", ".join(f"{c} = ?" for c in _CHECKIN_MARK_COLUMNS)}
             WHERE id = ? AND {" AND ".join(f"{c} IS ?" for c in _CHECKIN_MARK_COLUMNS)}
             """,
             (
-                before["status"],
-                before["updated_at"],
-                before["last_heartbeat_at"],
-                before["last_heartbeat_session_id"],
+                *(before[c] for c in _CHECKIN_MARK_COLUMNS),
                 activity_id,
                 *(after[c] for c in _CHECKIN_MARK_COLUMNS),
             ),
         )
+        if restored.rowcount == 1 and before["resumed_at"] != after["resumed_at"]:
+            conn.execute(
+                "UPDATE auto_closes SET reopened_at = NULL WHERE activity_id = ? AND reopened_at = ?",
+                (activity_id, after["resumed_at"]),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
