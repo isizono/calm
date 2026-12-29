@@ -43,8 +43,9 @@ def get_timeline(
         未対応（afterパラメータが必要だが現時点では未実装）。
 
     Returns:
-        {items: [{id, type, title, created_at, replaces, replaced_by}], total}
+        {items: [{id, type, title, created_at, replaces, replaced_by}], total, remaining_count}
         totalはbefore条件に関係なく、entity_types・topic_id条件に合致する全件数を返す。
+        remaining_countはbefore条件に合う分のうち、limitで切れて載っていない件数。
     """
     # --- バリデーション ---
 
@@ -219,6 +220,9 @@ def get_timeline(
         rows = conn.execute(query, params).fetchall()
         total_row = conn.execute(count_query, count_params).fetchone()
         total = total_row[0] if total_row else 0
+        remaining = total
+        if before:
+            remaining = conn.execute(f"{count_query} WHERE c.created_at < ?", (*count_params, before)).fetchone()[0]
 
         items = []
         for row in rows:
@@ -243,7 +247,7 @@ def get_timeline(
             strip_entity_id_inplace(item)
             items.append(item)
 
-        return {"items": items, "total": total}
+        return {"items": items, "total": total, "remaining_count": remaining - len(items)}
 
     except Exception as e:
         return {

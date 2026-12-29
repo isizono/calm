@@ -42,6 +42,9 @@ def _auto_generate_title(content: str) -> str | None:
     return title if title else None
 
 
+# activityの一覧でたどる、つながる話題の数の上限（新しい順）
+_ACTIVITY_TOPICS_MAX = 10
+
 _ITEM_KEYS = (
     "topic_id", "content", "title", "tags", "resolves",
     "question_to", "reply_to", "closes_questions", "notice",
@@ -342,6 +345,8 @@ def get_logs(
         total_count: 対象 topic 全体の log 総件数（retractフィルタ適用後、limit/start_idの影響を受けない）
         truncated: この応答が limit/start_id により後続の log を打ち切ったとき true
             （＝続きのページが存在する）
+        remaining_count: この応答より後ろに残っている件数
+        topics_capped: activity指定で、つながる話題が上限を超えて古い話題を数えていないときtrue
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
@@ -421,6 +426,7 @@ def get_logs(
                 "logs": logs,
                 "total_count": total_count,
                 "truncated": len(logs) < remaining_count,
+                "remaining_count": remaining_count - len(logs),
             }
 
         elif entity_type == "activity":
@@ -428,10 +434,11 @@ def get_logs(
             relation_rows = conn.execute(
                 "SELECT target_id FROM relations_view"
                 " WHERE source_type = ? AND source_id = ? AND target_type = 'topic'"
-                " ORDER BY target_id DESC LIMIT 10",
-                ("activity", entity_id),
+                " ORDER BY target_id DESC LIMIT ?",
+                ("activity", entity_id, _ACTIVITY_TOPICS_MAX + 1),
             ).fetchall()
-            topic_ids = [r["target_id"] for r in relation_rows]
+            topics_capped = len(relation_rows) > _ACTIVITY_TOPICS_MAX
+            topic_ids = [r["target_id"] for r in relation_rows[:_ACTIVITY_TOPICS_MAX]]
 
             if not topic_ids:
                 return {"logs": [], "total_count": 0, "truncated": False}
@@ -500,6 +507,8 @@ def get_logs(
                 "logs": logs,
                 "total_count": total_count,
                 "truncated": len(logs) < remaining_count,
+                "remaining_count": remaining_count - len(logs),
+                "topics_capped": topics_capped,
             }
 
         else:

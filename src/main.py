@@ -35,6 +35,7 @@ from src.services import (
     budget_service,
     checkin_notices_service,
     citation_renderer,
+    coverage_line,
     decision_service,
     destabilization_service,
     discussion_log_service,
@@ -639,7 +640,11 @@ def get_topics(
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
         _attach_archived_tags_summary(result, all_tags)
-    return result
+    return coverage_line.for_list(
+        result, "topics",
+        filters=_given(tags=tags, since=since, until=until),
+        offset=offset, next_page=_next_offset(result.get("topics", []), offset),
+    )
 
 
 @mcp.tool()
@@ -684,7 +689,7 @@ def get_logs(
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
         _attach_archived_tags_summary(result, all_tags)
-    return result
+    return _entity_list_line(result, "logs", entity_type, None, include_retracted)
 
 
 @mcp.tool()
@@ -727,7 +732,28 @@ def get_decisions(
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
         _attach_archived_tags_summary(result, all_tags)
-    return result
+    return _entity_list_line(result, "decisions", entity_type, tags, include_retracted)
+
+
+def _entity_list_line(
+    result: dict, items_key: str, entity_type: str | None, tags: list[str] | None, include_retracted: bool
+) -> dict:
+    """get_logs・get_decisionsの応答の先頭に、件数と続きの取り方の1行を付ける。"""
+    by_activity = entity_type == "activity"
+    target = {"topic": "この話題", "activity": "この作業につながる話題の記録。作業に直接つないだ記録は含まない"}
+    filters = [target[entity_type]] if entity_type in target else []
+    filters += _given(tags=tags)
+    return coverage_line.for_list(
+        result, items_key, filters=filters,
+        next_page=f"続きはstart_id=末尾のid_raw{'-' if by_activity else '+'}1",
+        zero_step="searchで探す",
+        zero_reason="該当なし" if include_retracted else "該当なし。取り消し済みは数えていない",
+    )
+
+
+def _given(**args: object) -> list[str]:
+    """渡された絞り込みの引数名。"""
+    return [name for name, value in args.items() if value is not None]
 
 
 @mcp.tool()
@@ -867,8 +893,9 @@ def search(
         results: 各{type, id, title, score, snippet, tags}。scoreは0〜1（全ソース1位で1.0、片方のみヒットは
         最大0.5。目安: 0.4以上=高関連、0.15未満=低関連）。snippetは先頭200字（全文はtype+idをget_by_idsへ）。
         search_methods_used: "fts5"/"vector"/"tag_like"の部分集合。
-        degraded: Trueはベクトル検索（embeddingサーバー）が使えず字面一致のみの結果。「見つからない」と判断する
-        前に確認し、Trueなら待って再検索を検討する（実行できれば0件でもFalse。検索前のエラーではキー自体が無い）。
+        coverage_line: 先頭の1行。使えた引き方・見えた件数と残り・次の手（一覧とfind_answersにも付く。
+        docs/spec/mcp-tools.mdの4.1g節）。
+        degraded: Trueはベクトル検索が使えず字面一致のみの結果（検索前のエラーではキー自体が無い）。
         nearby_tags: 共起タグ上位5件[{tag, co_count}]（offset>0では空）。
         archived_tags: 結果タグのうちarchivedなものの集約[{tag, archived_reason}]（常に付く）。各結果にも
         archived・archived_tags・score_breakdown.archived_factorが付き、全タグarchivedの結果だけdemoteされる。
@@ -903,7 +930,13 @@ def search(
             conn.close()
         if answered and human_voice.first_time(get_caller_session_id(), "human_answer"):
             result["human_answer_hint"] = human_voice.HUMAN_ANSWER_HINT
-    return result
+    return coverage_line.for_search(
+        result, limit=limit, offset=offset,
+        filters=_given(
+            tags=tags or None, domain=domain, entity_type=entity_type,
+            date_after=date_after, date_before=date_before,
+        ),
+    )
 
 
 def _compact_search_scores(results: list[dict]) -> None:
@@ -1040,7 +1073,9 @@ def search_tags(
     Returns:
         検索結果（tags配列、各要素にscore・archived（bool）・archived_reason（str|None）付き）
     """
-    return _search_tags(query, namespace, include_notes, limit)
+    return coverage_line.for_search_tags(
+        _search_tags(query, namespace, include_notes, limit), limit=limit, namespace=namespace
+    )
 
 
 @mcp.tool()
@@ -1284,7 +1319,16 @@ def get_activities(
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
         _attach_archived_tags_summary(result, all_tags)
-    return result
+    narrow = "tags・since・untilで絞る"
+    return coverage_line.for_list(
+        result, "activities",
+        filters=[f"status={status}", *_given(tags=tags, since=since, until=until)],
+        next_page=(
+            f"字数の上限で切れたので、{narrow}" if "truncated" in result
+            else f"続きはlimitを増やすか、{narrow}"
+        ),
+        zero_step="statusやほかの絞り込みを変えて引き直す",
+    )
 
 
 @mcp.tool()
@@ -1527,7 +1571,7 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
         {"generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog"}
         失敗時: {"error": {"code": "INVALID_PARAMETER" | "DATABASE_ERROR", "message": str}}
     """
-    return overview_service.get_overview(days=days, limit=limit)
+    return coverage_line.for_overview(overview_service.get_overview(days=days, limit=limit))
 
 
 @mcp.tool()
@@ -1546,7 +1590,15 @@ def get_work_board(holder: str | None = None, include_all: bool = False, limit: 
     Returns:
         {generated_at, counts, stuck_by_holder, total_count, activities}
     """
-    return work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
+    result = work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
+    filters = ["開いている作業" if include_all else "止まっている作業だけ"]
+    if holder is not None:
+        filters.append(f"holder={holder}")
+    return coverage_line.for_list(
+        result, "activities", filters=filters,
+        next_page=coverage_line.raise_limit_step(limit, work_board_service.SUMMARY_LIMIT_MAX, "holderで絞る"),
+        zero_step=None if include_all and holder is None else "ほかの作業も見るならinclude_all=trueかholderを外す",
+    )
 
 
 @mcp.tool()
@@ -2425,7 +2477,16 @@ def get_timeline(
         with contextlib.closing(get_connection()) as conn:
             for item in result.get("items", []) or []:
                 _flavor_snippet(item, flavor, conn)
-    return result
+    target = "この話題" if activity_id is None else "この作業が属する話題の記録。作業に直接つないだ記録は含まない"
+    older = "before=末尾のcreated_atを渡す" if order == "desc" else "order=descで新しい側から引く"
+    return coverage_line.for_list(
+        result, "items",
+        filters=[target, *_given(entity_types=entity_types, before=before)],
+        next_page=coverage_line.raise_limit_step(limit, timeline_service.MAX_LIMIT, older),
+        zero_step="searchで探す",
+        zero_reason="該当なし。取り消し済みは数えていない",
+        total_key="total",
+    )
 
 
 @mcp.tool()
@@ -2593,10 +2654,28 @@ def get_signals(
         idsを指定しない一覧では、300字を超えるdetailを300字に切ってdetail_truncated: trueを付ける
         （DBの値は変わらない）。全文はnextに従って取り直す
     """
-    return signal_service.get_signals(
+    result = signal_service.get_signals(
         status=status, kind=kind, ids=ids, limit=limit, offset=offset,
         include_stats=include_stats,
     )
+    return coverage_line.for_list(
+        result, "signals",
+        filters=[*_status_filter(status), *_given(kind=None if _is_null(kind) else kind, ids=ids or None)],
+        offset=offset, next_page=_next_offset(result.get("signals", []), offset),
+    )
+
+
+def _is_null(value: str | None) -> bool:
+    """nullか、nullの意味で渡された文字列"null"か。"""
+    return value is None or value.lower() == "null"
+
+
+def _status_filter(status: str | None) -> list[str]:
+    return [] if status is None or _is_null(status) else [f"status={status}"]
+
+
+def _next_offset(items: list, offset: int) -> str:
+    return f"続きはoffset={max(offset, 0) + len(items)}"
 
 
 @mcp.tool()
@@ -2664,7 +2743,7 @@ def find_answers(question: str) -> dict:
     """
     conn = get_connection()
     try:
-        return wait_evidence_service.find_answers(conn, question)
+        return coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
     finally:
         conn.close()
 
@@ -2788,7 +2867,17 @@ def get_asks(
     if "error" not in result:
         for ask in result.get("asks", []):
             _drop_null_ask_fields(ask)
-    return result
+    return coverage_line.for_list(
+        result, "asks",
+        filters=[
+            *(["triage_pending_only"] if triage_pending_only else _status_filter(status)),
+            *_given(
+                blocking_activity_id=blocking_activity_id, tags=tags,
+                kind=None if _is_null(kind) else kind, ids=ids or None,
+            ),
+        ],
+        offset=offset, next_page=_next_offset(result.get("asks", []), offset),
+    )
 
 
 # get_asksの応答でnullでも残すキー。choicesとoverrode_recommendationは

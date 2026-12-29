@@ -2,8 +2,8 @@
 
 境界値・COALESCEの落とし穴回帰検出等のロジック本体は
 tests/unit/test_overview_service.py が持つ。ここではMCPツール層が
-overview_service.get_overview へ引数をそのまま渡し、戻り値をそのまま
-返すことだけを検証する。
+overview_service.get_overview へ引数をそのまま渡し、戻り値の先頭に件数の行を
+足して返すことだけを検証する（行の中身はtests/integration/test_coverage_line.py）。
 """
 from src.main import get_overview
 from src.services.activity_service import add_activity, update_activity
@@ -25,7 +25,7 @@ def test_get_overview_returns_five_sections(temp_db):
 
     assert "error" not in result
     assert set(result.keys()) == {
-        "generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog",
+        "coverage_line", "generated_at", "params", "working", "stalled", "recently_done", "awaiting_human", "backlog",
     }
 
 
