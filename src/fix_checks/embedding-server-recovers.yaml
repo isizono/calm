@@ -1,0 +1,3 @@
+fixes: 意味の検索が混み合ったあと、固まったまま戻らなくなるのを直した
+trace: 版が入った後のsearchの応答がdegraded=falseで、search_methods_usedにvectorがある
+try: ふだんの言葉（3文字以上の語）でsearchを1回引き、degradedがfalseかを見る。trueなら1分待ってもう一度引く

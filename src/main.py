@@ -49,6 +49,7 @@ from src.services import (
     export_candidate_service,
     feedback_service,
     first_write_service,
+    fix_check_service,
     goal_service,
     habit_projection,
     habit_service,
@@ -449,6 +450,12 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
             conn.commit()
     except Exception:
         logger.exception("failed to prune old rule versions")
+
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            fix_check_service.record_startup(conn, _SERVER_ROOT, checkin_notices_service.server_version)
+    except Exception:
+        logger.exception("failed to record the running version")
 
     try:
         warning = backup_service.check_health_and_snapshot(get_db_path())
@@ -1722,17 +1729,13 @@ def update_material(
     tagsは全置換（指定時は既存タグを全削除して新しいタグに置き換える）。
     少なくとも1つのパラメータ（content/title/tags/source）を指定する必要がある。
 
-    典型的な使い方:
-    - 末尾に追記: update_material(material_id=5, content="## 追記...", mode="append")
-    - 複数同時: update_material(material_id=5, content="...", title="...", tags=["..."])
-
     Args:
         material_id: 資材のID
         content: 新しい本文（optional）。先頭1-2文は内容の説明・要約を書くこと（check-inやsearchのsnippetに使われるため）
         title: 新しいタイトル（optional、35字以内）
         tags: 新しいタグ配列（指定時は全置換。domain:必須。optional）
         source: 新しいソース（optional）
-        mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+区切り+既存、"append"=既存+区切り+新
+        mode: content指定時の結合動作（上のとおり）
 
     Returns:
         更新された資材情報
@@ -1751,18 +1754,12 @@ def get_material(
     """
     Choose: material_id 既知で資材の全文だけ取得したいとき（get/read a material's full text）。複数種別を一括なら get_by_ids、起点からの関連グラフ走査なら get_map、log/decision/material の混合時系列なら get_timeline。
 
-    資材の全文を取得する。
-
-    check_inのmaterialsセクションはsnippet（先頭200字）止まりで全文は含まれない。
-    全文が同梱されるのはpinされた資材とget_by_idsの応答のみ。ただしpinされた資材も
-    check_in応答全体が予算を超えると途中で切られる・スタブ化されることがある（応答の
-    nextフィールドにget_materialへのポインタが残る）。check_in経由でsnippetしか
-    見ていない資材の全文が必要なときや、material_idだけが手元にある単発ケースで使う。
+    check_inのmaterialsはsnippet（先頭200字）止まりで、pinされた資材も応答が予算を超えると切られる
+    （nextにget_materialへのポインタが残る）。その全文が要るときに使う。
 
     Args:
         material_id: 資材のID
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-                docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
         include_retracted: Trueのとき取り消し済みの資材も取得できる（デフォルトFalse）
 
     Returns:
@@ -2651,6 +2648,36 @@ def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
             return {"error": {"code": "NOT_FOUND", "message": str(e)}}
         conn.commit()
     return result
+
+
+@mcp.tool()
+def check_fixes(
+    name: str | None = None,
+    result: Literal["worked", "not_working", "not_yet"] | None = None,
+    note: str | None = None,
+) -> dict:
+    """Choose: check_inやget_overviewに、動いたか確かめる直しの件数が出たとき（check shipped fixes）。
+
+    引数なしで一覧（見る跡と試し方つき）。確かめたら1件ずつname・result・note（見たもの）で残す。
+    """
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        if name is None and result is None and note is None:
+            listed = fix_check_service.list_open(conn)
+            conn.commit()
+            return coverage_line.for_list(
+                listed, "checks", filters=["確かめが済んでいないものだけ"],
+                next_page="結果を残すと続きが出る", zero_step=None,
+            )
+        if name is None:
+            return {"error": {"code": "VALIDATION_ERROR", "message": "結果を残すには name も渡す"}}
+        try:
+            out = fix_check_service.record_result(conn, name, result, note, get_caller_session_id())
+        except ValueError as e:
+            return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
+        except LookupError as e:
+            return {"error": {"code": "NOT_FOUND", "message": str(e)}}
+        conn.commit()
+    return out
 
 
 # ----------------------------
