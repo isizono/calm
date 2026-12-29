@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0133）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0137）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1448,6 +1448,55 @@ CREATE TABLE log_tags (
   log_id INTEGER NOT NULL REFERENCES discussion_logs(id) ON DELETE CASCADE,
   tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
   PRIMARY KEY (log_id, tag_id)
+)
+```
+
+</details>
+
+### lost_asks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| kind | TEXT | NO | — | — |
+| session_id | TEXT | YES | — | — |
+| activity_ids | TEXT | NO | `'[]'` | — |
+| question | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| payload | TEXT | YES | — | — |
+| refusal | TEXT | YES | — | — |
+| retry_at | TIMESTAMP | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| shown_at | TIMESTAMP | YES | — | — |
+| shown_session_id | TEXT | YES | — | — |
+| shown_count | INTEGER | NO | `0` | — |
+| settled_at | TIMESTAMP | YES | — | — |
+| settled_how | TEXT | YES | — | — |
+
+インデックス:
+- `idx_lost_asks_created_at` ON `lost_asks`(created_at)
+- `idx_lost_asks_open` UNIQUE ON `lost_asks`(kind, fingerprint)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE lost_asks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('refused', 'unasked_wait')),
+    session_id TEXT,
+    activity_ids TEXT NOT NULL DEFAULT '[]',
+    question TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    payload TEXT,
+    refusal TEXT,
+    retry_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    shown_at TIMESTAMP,
+    shown_session_id TEXT,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    settled_at TIMESTAMP,
+    settled_how TEXT CHECK (settled_how IS NULL OR settled_how IN ('recorded', 'cleared', 'dropped', 'expired')),
+    CHECK ((settled_at IS NULL) = (settled_how IS NULL))
 )
 ```
 

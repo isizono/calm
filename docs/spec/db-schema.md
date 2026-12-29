@@ -512,7 +512,7 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - `status='open'` の行に限り `fingerprint` を UNIQUE とする部分インデックスを張る。同一 fingerprint の open 行が既存なら INSERT は競合し、アプリ層は occurrence_count を加算する（signal_events と同じ dedup パターン、helperは `dedup_helpers` として共有）。トリアージ済み（answered/promoted/dismissed）・取り下げ済み（withdrawn）の同型問い再発は新規行になる
 - CHECK制約で「open/withdrawn 以外は answer_body/answered_at 必須」「triage 設定は answered_at 必須」「promoted は promoted_decision_id 必須・それ以外は NULL 必須」「withdrawn は withdrawn_at 必須・それ以外は NULL 必須」を強制する
 - `kind`（0068 追加）は `'ask'`（通常ask、既定）/`'meta'`（メタask）の2値のみ CHECK制約で固定する。メタaskは、同型の問いが繰り返され裁定が一貫していると判断されたときに `ask-distill` skill 経由で起票される「この型の問いを今後判例に従って自己裁定してよいか」を問う一段上のask。一般化ルールの発効は人間のメタask裁定でのみ行われる
-- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
+- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大4択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大4件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。`add_ask`ツールで同じ問いを積み直すか`same_as`で合流すると、問いの文・`recommended`と一緒に今回の値に替わる。自動の問いとメタaskのdedupでは初回投入時の値を保持する
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
@@ -657,7 +657,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `read_mark`（変更前に必ず最新ノートを読ませる仕組み）はDBカラムではなく、`get_feedback_entries`が返す`MAX(feedback_notes.id)`をアプリ層で都度計算する形で実現している
 
 - `timing='output'`はClaude自身の直前の出力文（前回照合した位置以降にtranscriptへ追記されたassistantのtextブロック）への照合で、次のUserPromptSubmitで届く。`body`のDB上限は100字だが、新規作成と本文を変える更新にはサービス層が50字の上限を掛ける（上限導入前の既存エントリは本文を書き換えるまでそのまま通る）
-- `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える
+- `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える。Codexでは、ツールの失敗をtranscriptのどこまで読んだかも`feedback_output_cursor`の別の行（キーの末尾に`#tool_fail`、turn_seqは0のまま）に持つ
 
 - いつ・どのセッションに届いたかの履歴は持たず、回数と最後の時刻（`last_delivered_at`）だけを持つ。`delivered_human`・`delivered_automatic`は届いた回数のうち、人と話した窓の分と、サブエージェント・無人実行の分（どちらとも言えない分はどちらにも足さない）
 - `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
@@ -946,6 +946,20 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0133_add_human_words
 
 カラム一覧・インデックス: `db-schema-tables.md` の `human_words`・`human_word_links` 節参照。
+
+### 3.58 lost_asks
+
+受け箱に入らなかった問いの控え（`mcp-tools.md` §4.1y）。`kind`は`refused`（断られた`add_ask`）か`unasked_wait`（問いの無い人待ち）。
+
+- `activity_ids`は問いが止める作業のidのJSON配列。`refused`では渡された`blocks`のうち実在するもの、無ければ窓が開いていた作業、それも分からなければ空
+- `fingerprint`は`refused`では`asks.fingerprint`と同じ作り方、`unasked_wait`では`activity:<id>`。片づいていない行は`(kind, fingerprint)`ごとに1件
+- `payload`は`question`以外の引数のJSON。片づいたら消す。行そのものは件数を数えるために残す
+- `session_id`・`shown_session_id`は窓の識別子（サブエージェントは`<親>#<識別子>`）。見分けられない接続ではNULL
+- `settled_how`は`recorded`・`cleared`・`dropped`・`expired`のどれかで、`settled_at`と必ず一緒に入る
+
+関連 migration: 0137_add_lost_asks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `lost_asks` 節参照。
 
 ## 4. 関係メカニズム
 

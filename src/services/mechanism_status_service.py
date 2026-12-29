@@ -364,6 +364,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
         _table_counts("asks", "first_seen_session_id", "first_seen_at", where=_INBOX_ASK, used="answered_at"),
     ),
     Mechanism(
+        "lost-asks", "受け箱に入らなかった問いを控えて返す", "server",
+        _table_counts(
+            "lost_asks", "session_id", "created_at", used="CASE WHEN settled_how = 'recorded' THEN settled_at END",
+        ),
+    ),
+    Mechanism(
         "answer-handover", "人の答えを作業へ受け渡す", "server",
         _with_occasions(
             _table_counts("asks", "triaged_session_id", "triaged_at", where=f"{_INBOX_ASK} AND triaged_at IS NOT NULL"),
@@ -443,8 +449,7 @@ def _reaches(path: str, kind: str) -> bool:
 def _not_counted_on(mechanism: Mechanism) -> list[str]:
     """数に入っていないつなぎ方。"""
     if mechanism.path == "hook":
-        extra = ["Codex（ツールの失敗で届く教訓だけ）"] if mechanism.name == "lessons" else []
-        return [*_NO_HOOK_CONNECTIONS, *extra]
+        return [*_NO_HOOK_CONNECTIONS]
     if mechanism.path == "claude_code":
         return [*_NO_HOOK_CONNECTIONS, "Codex"]
     if mechanism.path == "hookless":
@@ -504,7 +509,7 @@ def _describe(
     return entry
 
 
-def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -> list[dict]:
+def _lesson_rows(conn: sqlite3.Connection, since: str, whole: dict) -> list[dict]:
     """教訓1件ごとの数。手入れの後の配達が多い順。"""
     rows = _all(
         conn,
@@ -527,8 +532,6 @@ def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -
         if not r["ran"]:
             if "zero_reason" in whole:
                 lesson["zero_reason"] = whole["zero_reason"]
-            elif r["timing"] == "tool_fail" and kind == HARNESS_CODEX:
-                lesson["zero_reason"] = NOT_REACHABLE
             elif r["delivered_count"] and r["last_delivered_at"] is None:
                 lesson["zero_reason"] = NOT_COUNTED
             else:
@@ -557,7 +560,7 @@ def get_status(name: str | None = None, days: int = DEFAULT_DAYS) -> dict:
                 "mechanisms": mechanisms,
             }
             if name == "lessons":
-                result["lessons"] = _lesson_rows(conn, since, kind, mechanisms[0])
+                result["lessons"] = _lesson_rows(conn, since, mechanisms[0])
             result["upkeep"] = [{"what": u.what, "how": u.how} for u in upkeep(conn, kind)]
     except sqlite3.Error as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
