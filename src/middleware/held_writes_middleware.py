@@ -51,10 +51,12 @@ class HeldWritesMiddleware(Middleware):
             except write_receipt_service.StillWriting as e:
                 raise ToolError("同じ記録の書き込みがまだ終わっていません。少し待ってから確かめてください") from e
             if records:
-                result = ToolResult(structured_content={
-                    "already_recorded": records,
-                    "message": "この記録は、接続が切れる前か送り直しで既に入っていたので、二重には書いていません",
-                })
+                message = "この記録は、接続が切れる前か送り直しで既に入っていたので、二重には書いていません"
+                if missing := write_receipt_service.missing_note(context.message.arguments, records):
+                    message += f"。{missing}"
+                if context.message.name == "add_activity":
+                    message += "。この作業に入るにはcheck_inを呼んでください"
+                result = ToolResult(structured_content={"already_recorded": records, "message": message})
         notice = _header(NOTICE_HEADER)
         if notice and fits(result, text := unquote(notice)):
             prepend(result, NOTICE_KEY, text)

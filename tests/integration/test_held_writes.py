@@ -239,3 +239,78 @@ def test_warnings_stay_above_the_notice():
     """外側で足した行ほど上に来る。人の決定と食い違う警告を、送り直しの知らせより上に残す。"""
     order = [type(m).__name__ for m in main.mcp.middleware]
     assert order.index("WarningDeliveryMiddleware") < order.index("HeldWritesMiddleware")
+
+
+def test_a_batch_that_went_in_partly_says_so(headers, http, arguments):
+    """入らなかった分の理由は切れた応答にしか無い。「入っていた」だけでは残りが黙って抜ける。"""
+    partly = {"items": [*arguments["add_logs"]["items"], {"topic_id": 99999, "content": "行き先が無い"}]}
+    headers[WRITE_ID_HEADER] = write_id = str(uuid.uuid4())
+    call("add_logs", partly)
+    answer = resend(http, "add_logs", partly, write_id).json()
+    assert answer["status"] == "already"
+    assert "3件のうち2件" in answer["message"]
+    assert "3件のうち2件" in call("add_logs", partly)["message"]
+
+
+@pytest.mark.parametrize("tool", ["add_logs", "add_decisions", "add_material", "add_ask"])
+def test_a_locked_database_is_retried_not_given_up(http, arguments, tool, monkeypatch):
+    import src.db as db
+
+    real = db.get_connection
+
+    def _impatient(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.execute("PRAGMA busy_timeout=20")
+        return conn
+
+    for module in ("discussion_log_service", "decision_service", "material_service", "ask_service"):
+        monkeypatch.setattr(f"src.services.{module}.get_connection", _impatient)
+    write_id = str(uuid.uuid4())
+    with contextlib.closing(real()) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        assert resend(http, tool, arguments[tool], write_id).json()["status"] == "retry"
+        blocker.rollback()
+    assert resend(http, tool, arguments[tool], write_id).json()["status"] == "recorded"
+
+
+def test_an_exception_inside_the_tool_is_retried(http, arguments, monkeypatch):
+    def _boom(*_a, **_kw):
+        raise OSError("disk")
+
+    monkeypatch.setattr(material_service, "add_material", _boom)
+    assert resend(http, "add_material", arguments["add_material"], str(uuid.uuid4())).json()["status"] == "retry"
+
+
+def test_a_number_written_by_another_server_meanwhile_counts_as_already_in(http, arguments, monkeypatch):
+    """サーバーの入れ替わりで2つが重なり、控えを見た後に相手が先に書いた場合。"""
+    write_id = str(uuid.uuid4())
+    assert resend(http, "add_material", arguments["add_material"], write_id).json()["status"] == "recorded"
+    real, seen = write_receipt_service.find, []
+
+    def _late(wid):
+        seen.append(wid)
+        return [] if len(seen) == 1 else real(wid)
+
+    monkeypatch.setattr(write_receipt_service, "find", _late)
+    answer = resend(http, "add_material", arguments["add_material"], write_id).json()
+    assert (answer["status"], answer["message"]) == ("already", "")
+    assert count("add_material") == 1
+
+
+def test_the_remote_server_does_not_expose_the_resend_route(arguments):
+    import src.remote as remote
+
+    server = remote._RemoteFastMCP("calm-remote")
+    server.mount(main.mcp)
+    client = TestClient(server.http_app(stateless_http=True))
+    assert resend(client, "add_material", arguments["add_material"], str(uuid.uuid4())).status_code == 404
+    assert count("add_material") == 0
+
+
+def test_a_resent_record_belongs_to_the_window_that_wrote_it(http, arguments, monkeypatch):
+    seen = []
+    real = main.decision_service.add_decisions
+    monkeypatch.setattr(main.decision_service, "add_decisions",
+                        lambda *a, **kw: seen.append(kw["caller_session_id"]) or real(*a, **kw))
+    resend(http, "add_decisions", arguments["add_decisions"], str(uuid.uuid4()))
+    assert seen == ["window"]

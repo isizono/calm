@@ -662,6 +662,16 @@ async def _resend_loop(state: "_StdinBridgeState") -> None:
     自分の預かりはすぐ、書いた窓がもう無い預かりは起動直後の接続を妨げないよう少し置いてから送る。
     サーバーが止まったままなら、間を空けて待ち、それでも戻らなければ起こす。
     """
+    while True:
+        try:
+            await _resend_held(state)
+        except Exception as e:
+            # 送り直しの不具合で、窓とサーバーの接続まで切らない
+            logger.warning("Resending held writes failed: %s", type(e).__name__)
+            await asyncio.sleep(BACKOFF_CAP_SEC)
+
+
+async def _resend_held(state: "_StdinBridgeState") -> None:
     if not state.writes.has_held:
         await asyncio.sleep(TAKE_OVER_DELAY_SEC)
     if _server_keeps_receipts:
@@ -728,6 +738,14 @@ class _StdinBridgeState:
             self.held_changed.set()
         return held
 
+    def forget_cancelled(self, message) -> None:
+        """取り消しの通知なら、その書き込みを返事待ちから外す（取り消した書き込みは預からない）。"""
+        if getattr(message, "method", None) != "notifications/cancelled":
+            return
+        request_id = (message.params or {}).get("requestId")
+        if request_id is not None and self.writes.cancelled(request_id):
+            self.held_changed.set()
+
 
 def _message_id(message):
     """JSONRPCMessage（Request/Notification/Response/Error）からidを取り出す。
@@ -783,6 +801,8 @@ def _hold_unanswered(state: "_StdinBridgeState") -> None:
         message = session_msg.message if session_msg is not None else None
         if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
             state.writes.headers_for(message.id, message.params)
+        else:
+            state.forget_cancelled(message)
     state.writes.lose_all()
 
 
@@ -1089,11 +1109,8 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             headers[MCP_PROTOCOL_VERSION_HEADER] = state.protocol_version
                         if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
                             headers |= state.writes.headers_for(message.id, message.params)
-                        elif getattr(message, "method", None) == "notifications/cancelled":
-                            # 取り消した書き込みは預からない
-                            request_id = (message.params or {}).get("requestId")
-                            if request_id is not None:
-                                state.writes.cancelled(request_id)
+                        else:
+                            state.forget_cancelled(message)
                         if headers:
                             session_msg.metadata = ClientMessageMetadata(headers=headers)
                         await write_stream.send(session_msg)
@@ -1133,14 +1150,15 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             continue
                         if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)):
                             state.pending_ids.discard(message.id)
-                            if isinstance(message, types.JSONRPCResponse):
-                                state.writes.answered(message.id, message.result)
-                            elif message.id is None:
+                            if message.id is None:
                                 pass
-                            elif not _is_lost_response(message.error):
-                                state.writes.answered(message.id, None)
-                            elif state.hold(message.id):
-                                message.error.message = HELD_ERROR
+                            elif isinstance(message, types.JSONRPCError) and _is_lost_response(message.error):
+                                if state.hold(message.id):
+                                    message.error.message = HELD_ERROR
+                            else:
+                                answer = message.result if isinstance(message, types.JSONRPCResponse) else None
+                                if state.writes.answered(message.id, answer):
+                                    state.held_changed.set()
                         if (
                             isinstance(message, types.JSONRPCResponse)
                             and message.id == state.initialize_id

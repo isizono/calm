@@ -170,6 +170,8 @@ class HeldWriteStore:
                 if (
                     held.write_id != path.stem or held.target != self._target
                     or held.tool not in HOLDABLE_TOOLS or not isinstance(held.arguments, dict)
+                    or not isinstance(held.session_id, str)
+                    or not isinstance(held.owner_pid, int) or held.owner_pid < 0
                 ):
                     continue
                 held.sent_at = float(held.sent_at)
@@ -223,8 +225,8 @@ class WriteKeeper:
         self._attempts: dict[str, int] = {}
         self._told: set[str] = set()
         self._resent: list[Outcome] = []
-        self._failed: list[str] = []
-        self._notice_calls: dict[int | str, tuple[set[str], int, int]] = {}
+        self._failed: list[tuple[str, str]] = []  # (書き込みの番号, 文)
+        self._notice_calls: dict[int | str, tuple[set[str], list[Outcome], list[tuple[str, str]]]] = {}
 
     @property
     def store(self) -> HeldWriteStore:
@@ -244,9 +246,6 @@ class WriteKeeper:
         tool, arguments = params.get("name"), params.get("arguments")
         arguments = arguments if isinstance(arguments, dict) else {}
         headers: dict[str, str] = {}
-        if AGENT_ID_ARG not in arguments and (notice := self._notice()):
-            headers[NOTICE_HEADER] = quote(notice, safe="")
-            self._notice_calls[request_id] = (set(self._held), len(self._resent), len(self._failed))
         if isinstance(tool, str) and tool in HOLDABLE_TOOLS and self._supported():
             write = HeldWrite(
                 write_id=str(uuid.uuid4()), tool=tool, arguments=arguments, session_id=self._session_id,
@@ -254,28 +253,41 @@ class WriteKeeper:
                 owner_pid=os.getpid(), owner_start=process_start_signature(os.getpid()),
             )
             known = self._write_ids.get(write.digest)
-            if known is not None and time.monotonic() - known[1] < _SAME_WRITE_SEC:
+            if known is not None and (known[0] in self._held or time.monotonic() - known[1] < _SAME_WRITE_SEC):
                 write.write_id = known[0]
             self._waiting[request_id] = write
             headers[WRITE_ID_HEADER] = write.write_id
+        if AGENT_ID_ARG not in arguments and (notice := self._notice()):
+            headers[NOTICE_HEADER] = quote(notice, safe="")
+            self._notice_calls[request_id] = (self._resting(), list(self._resent), list(self._failed))
         return headers
 
-    def answered(self, request_id: int | str, result: dict[str, Any] | None) -> None:
-        """サーバーから返事が来た。resultはツールの応答（エラーならNone）。"""
+    def answered(self, request_id: int | str, result: dict[str, Any] | None) -> bool:
+        """サーバーから返事が来た。resultはツールの応答（エラーならNone）。
+
+        預かっている物のやり直しが失敗したら、預かりを残してTrueを返す（また送り直す）。
+        """
         if (carried := self._notice_calls.pop(request_id, None)) and _carries_notice(result):
             told, resent, failed = carried
             self._told |= told & set(self._held)
-            del self._resent[:resent]
-            del self._failed[:failed]
+            # 並んだ呼び出しが同じ知らせを運ぶので、数ではなく載せた物そのもので消す
+            self._resent = [o for o in self._resent if not any(o is r for r in resent)]
+            self._failed = [f for f in self._failed if f not in failed]
         write = self._waiting.pop(request_id, None)
-        if write is not None and write.write_id in self._held:
-            # Claudeが自分でやり直した。結果はその応答で見えているので、預かりは要らない
-            self._forget(write.write_id)
-            self.store.remove(write.write_id)
+        if write is None or write.write_id not in self._held:
+            return False
+        if _did_not_finish(result):
+            return True
+        # Claudeが自分でやり直した。結果はその応答で見えているので、預かりは要らない
+        self._forget(write.write_id)
+        self.store.remove(write.write_id)
+        return False
 
-    def cancelled(self, request_id: int | str) -> None:
-        self._waiting.pop(request_id, None)
+    def cancelled(self, request_id: int | str) -> bool:
+        """呼び出しが取り消された。預かっている物のやり直しだったらTrue（預かりは残り、また送り直す）。"""
+        write = self._waiting.pop(request_id, None)
         self._notice_calls.pop(request_id, None)
+        return write is not None and write.write_id in self._held
 
     def lost(self, request_id: int | str) -> bool:
         """返事を受け取れないまま接続が切れた。預かれたらTrue。"""
@@ -307,8 +319,12 @@ class WriteKeeper:
 
     def to_send(self) -> list[HeldWrite]:
         """送り直す物を書いた順に返す。Claudeがやり直している最中の物は除く。"""
-        retrying = {w.write_id for w in self._waiting.values()}
-        return sorted((h for h in self._held.values() if h.write_id not in retrying), key=lambda h: h.sent_at)
+        resting = self._resting()
+        return sorted((h for h in self._held.values() if h.write_id in resting), key=lambda h: h.sent_at)
+
+    def _resting(self) -> set[str]:
+        """預かっている物のうち、Claudeがやり直している最中でない物。"""
+        return set(self._held) - {w.write_id for w in self._waiting.values()}
 
     def settle(self, held: HeldWrite, outcome: Outcome) -> bool:
         """送り直しの結果を片づける。続けて次を送ってよければTrue。"""
@@ -329,7 +345,7 @@ class WriteKeeper:
             path = self.store.reject(held.write_id)
             where = f"。中身は {path}" if path else ""
             reason = " ".join(outcome.message.split())[:200]
-            self._failed.append(f"{_label(held.tool, held.arguments)}: {reason}{where}")
+            self._failed.append((held.write_id, f"{_label(held.tool, held.arguments)}: {reason}{where}"))
         else:
             self.store.remove(held.write_id)
         return True
@@ -350,12 +366,23 @@ class WriteKeeper:
             shown = "、".join(records[:10]) + (" ほか" if len(records) > 10 else "")
             notes = [f"うち{already}件は既に入っていたので書いていない"] if already else []
             notes += [shown] if shown else []
+            if any(r["type"] == "activity" for o in self._resent for r in o.records):
+                notes.append("作った作業には入っていないので、続けるならcheck_inする")
             parts.append(f"{len(self._resent)}件を送り直した" + (f"（{'。'.join(notes)}）" if notes else ""))
-        if set(self._held) - self._told:
-            parts.append(f"{len(self._held)}件を手元に預かっている（自動で送り直すので書き直さない）")
+        if (resting := self._resting()) - self._told:
+            parts.append(f"{len(resting)}件を手元に預かっている（自動で送り直すので書き直さない）")
         if self._failed:
-            parts.append(f"{len(self._failed)}件は一部か全部が入らなかった（{'／'.join(self._failed[:3])}）")
+            parts.append(f"{len(self._failed)}件は一部か全部が入らなかった（{'／'.join(text for _, text in self._failed[:3])}）")
         return (_NOTICE_HEAD + "。".join(parts))[:_NOTICE_MAX_CHARS] if parts else ""
+
+
+def _did_not_finish(result: dict[str, Any] | None) -> bool:
+    """書けたか・中身が悪くて断られたかが決まらないまま終わった応答か。"""
+    if not isinstance(result, dict) or result.get("isError"):
+        return True
+    structured = result.get("structuredContent")
+    error = structured.get("error") if isinstance(structured, dict) else None
+    return isinstance(error, dict) and error.get("code") == "DATABASE_ERROR"
 
 
 def _carries_notice(result: dict[str, Any] | None) -> bool:

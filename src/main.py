@@ -3953,7 +3953,11 @@ def _tool_failures(result: object) -> tuple[bool, str]:
         return error.get("code") == "DATABASE_ERROR", str(error.get("message", ""))
     errors = result.get("errors")
     if isinstance(errors, list) and errors:
-        return False, " / ".join(
+        # 1件も入らず、理由が中身の検査でない（DBが塞がっていたなど）なら、また送れば入りうる
+        transient = not result.get("created") and any(
+            (e.get("error") or {}).get("code") == "ITEM_ERROR" for e in errors if isinstance(e, dict)
+        )
+        return transient, " / ".join(
             f"{e.get('index')}番目: {(e.get('error') or {}).get('message', '')}" for e in errors if isinstance(e, dict)
         )
     return False, ""
@@ -4000,15 +4004,24 @@ async def session_resend_write(request: Request) -> JSONResponse:
                 lambda: ArgAliasMiddleware().on_call_tool(MiddlewareContext(message=message), _call),
             )
             if records:
-                return _answer("already", records)
+                return _answer("already", records, write_receipt_service.missing_note(arguments, records))
             transient, reason = _tool_failures(result.structured_content)
             if records := write_receipt_service.find(write_id):
+                if isinstance(result.structured_content, dict) and "error" in result.structured_content:
+                    # 入れ替わりで重なった別のサーバーが、同じ番号を先に書いた
+                    return _answer("already", records, write_receipt_service.missing_note(arguments, records))
                 return _answer("recorded", records, reason)
             return _answer("retry" if transient else "rejected", [], reason)
     except write_receipt_service.StillWriting:
         return _answer("retry", [], "still writing")
     except (ToolError, ValidationError, FastMCPValidationError) as e:
-        logger.warning("Resent write was refused: tool=%s error=%s", tool, type(e).__name__)
+        cause = e.__cause__
+        logger.warning("Resent write was refused: tool=%s error=%s", tool, type(cause or e).__name__)
+        if isinstance(e, ToolError) and cause is not None and not isinstance(
+            cause, (ValidationError, FastMCPValidationError, ToolError)
+        ):
+            # 道具の中の例外（DBが塞がっていたなど）を包んだ物。中身の検査で落ちたのではない
+            return _answer("retry", [], str(e))
         return _answer("rejected", [], str(e))
     except Exception as e:
         logger.exception("session_resend_write failed")

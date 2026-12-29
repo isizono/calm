@@ -1,4 +1,6 @@
 """起動器の預かり: 置き場の権限、預かる・預からないの分かれ目、知らせの1行。"""
+import asyncio
+import json
 import logging
 import os
 import stat
@@ -7,6 +9,7 @@ import time
 
 import pytest
 
+from src import launcher
 from src.infra.held_writes import (
     NOTICE_HEADER,
     WRITE_ID_HEADER,
@@ -14,6 +17,7 @@ from src.infra.held_writes import (
     Outcome,
     WriteKeeper,
 )
+from src.infra.process_signature import process_start_signature
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIXの権限を前提とする")
 SECRET = "人に見せない本文"
@@ -239,3 +243,116 @@ def test_old_rejected_files_are_dropped(keeper, directory):
     os.utime(old, (time.time() - 31 * 86400,) * 2)
     k.find_orphans()
     assert list((directory / "rejected").glob("*.json")) == [new]
+
+
+# --- やり直し・取り消し・並んだ呼び出し ---
+
+
+@pytest.mark.parametrize("result", [
+    None,
+    {"isError": True, "content": []},
+    {"structuredContent": {"error": {"code": "DATABASE_ERROR", "message": "locked"}}},
+])
+def test_a_retry_that_failed_on_the_server_keeps_the_held_write(keeper, directory, result):
+    k = keeper()
+    write_id, _ = lose(k)
+    k.headers_for(2, {"name": "add_material", "arguments": ARGS})
+    assert k.answered(2, result)
+    assert [h.write_id for h in k.to_send()] == [write_id]
+    assert (directory / f"{write_id}.json").exists()
+
+
+def test_a_cancelled_retry_goes_back_to_being_sent(keeper):
+    k = keeper()
+    write_id, _ = lose(k)
+    k.headers_for(2, {"name": "add_material", "arguments": ARGS})
+    assert k.cancelled(2)
+    assert [h.write_id for h in k.to_send()] == [write_id]
+
+
+def test_retry_does_not_carry_a_notice_about_itself(keeper):
+    """やり直しの応答に「預かっているので書き直さない」と出ると、入ったのに入っていないと読める。"""
+    k = keeper()
+    lose(k)
+    assert NOTICE_HEADER not in k.headers_for(2, {"name": "add_material", "arguments": ARGS})
+
+
+def test_a_write_still_held_keeps_its_number_however_late_it_is_retried(keeper, monkeypatch):
+    k = keeper()
+    write_id, _ = lose(k)
+    now = time.monotonic()
+    monkeypatch.setattr("src.infra.held_writes.time.monotonic", lambda: now + 7200)
+    assert k.headers_for(2, {"name": "add_material", "arguments": ARGS})[WRITE_ID_HEADER] == write_id
+
+
+def test_parallel_calls_do_not_swallow_a_later_notice(keeper):
+    k = keeper()
+    lose(k, 1)
+    k.settle(k.to_send()[0], Outcome("recorded", [{"type": "material", "id": 3}]))
+    line = notice(k, 10)
+    assert notice(k, 11) == line
+    k.answered(10, {"structuredContent": {"resent_writes": line}})
+    lose(k, 2, args={**ARGS, "title": "後の物"})
+    k.settle(k.to_send()[0], Outcome("rejected", message="だめ"))
+    k.answered(11, {"structuredContent": {"resent_writes": line}})
+    assert "後の物" in notice(k, 12)
+
+
+def test_notice_says_a_resent_activity_is_not_checked_in(keeper):
+    k = keeper()
+    lose(k, tool="add_activity")
+    k.settle(k.to_send()[0], Outcome("recorded", [{"type": "activity", "id": 5}]))
+    assert "check_in" in notice(k)
+
+
+@pytest.mark.parametrize("broken", [{"owner_pid": "x"}, {"owner_pid": -1}, {"session_id": None}])
+def test_a_file_with_broken_fields_does_not_stop_the_others(keeper, directory, broken, monkeypatch):
+    first, _ = lose(keeper(), args={**ARGS, "title": "壊れる物"})
+    second, _ = lose(keeper())
+    path = directory / f"{first}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "owner_start": "0", **broken}))
+    monkeypatch.setattr("src.infra.held_writes.HeldWrite.owner_alive", property(
+        lambda self: process_start_signature(self.owner_pid) == "生きている"))
+    assert [h.write_id for h in keeper("new").find_orphans()] == [second]
+
+
+# --- 起動器 ---
+
+
+@pytest.fixture
+def state(keeper, monkeypatch):
+    monkeypatch.setattr(launcher, "_server_keeps_receipts", True)
+    s = launcher._StdinBridgeState()
+    s.writes = keeper()
+    return s
+
+
+def queue_line(state, **message):
+    launcher._handle_stdin_line(json.dumps({"jsonrpc": "2.0", **message}).encode(), state)
+
+
+def test_unsent_writes_are_held_at_exit_but_cancelled_ones_are_not(state):
+    for n in (1, 2):
+        queue_line(state, id=n, method="tools/call",
+                   params={"name": "add_material", "arguments": {**ARGS, "title": str(n)}})
+    queue_line(state, method="notifications/cancelled", params={"requestId": 1})
+    launcher._hold_unanswered(state)
+    assert [h.arguments["title"] for h in state.writes.to_send()] == ["2"]
+
+
+def test_a_bug_while_resending_does_not_end_the_bridge(state, monkeypatch):
+    calls = []
+
+    async def _fail(_state):
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(launcher, "_resend_held", _fail)
+    monkeypatch.setattr(launcher, "BACKOFF_CAP_SEC", 0)
+
+    async def _go():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(launcher._resend_loop(state), 0.05)
+
+    asyncio.run(_go())
+    assert len(calls) > 1

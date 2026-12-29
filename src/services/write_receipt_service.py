@@ -59,6 +59,17 @@ def find(write_id: str) -> list[dict]:
     return [{"type": row["entity_type"], "id": row["entity_id"]} for row in rows]
 
 
+def missing_note(arguments: dict[str, Any] | None, records: list[dict]) -> str:
+    """まとめ書きのうち一部だけが入っていたときの1行。全部入っていれば空。
+
+    入らなかった理由は、受け取れなかった応答にしか無い。
+    """
+    items = (arguments or {}).get("items")
+    if not isinstance(items, list) or len(records) >= len(items):
+        return ""
+    return f"{len(items)}件のうち{len(records)}件だけが入っている。残りは検査で落ちたので、入った物を見比べて足す"
+
+
 async def run_once(write_id: str, call: Callable[[], Awaitable[Any]]) -> tuple[list[dict], Any]:
     """番号の控えがあれば(前の記録, None)、無ければ書いて([], 結果)を返す。
 
