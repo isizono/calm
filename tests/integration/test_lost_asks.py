@@ -266,7 +266,8 @@ def test_text_that_does_not_fit_is_cut_or_left_for_the_next_call(window, monkeyp
 ])
 def test_putting_a_work_on_a_human_without_a_question_is_answered_at_once(args):
     a = work()
-    assert f"blocks=[{a}]" in call("update_activity", activity_id=a, **args)[KEY]
+    asked = call("update_activity", activity_id=a, **args)[KEY]
+    assert f"blocks=[{a}]" in asked and "ask_type=" in asked  # 書いてある形のまま呼べば通る
     assert "まだ受け箱にありません" in other_call()[KEY]
     assert KEY not in other_call()
     assert "unrecorded_wait" in call("check_in", activity_id=a)["control"]

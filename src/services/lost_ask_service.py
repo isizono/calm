@@ -43,7 +43,7 @@ _KEPT_TEXT_MAX = 20_000
 
 UNASKED_WAIT_NOTICE = (
     "📥 この作業は人待ちになりましたが、受け箱に問いが無く、goalの人の条件もありません。会話に書いただけの問いは、"
-    "別の端末で受け箱を見る人には見えません。返事が要るなら今 add_ask(question=…, blocks=[{id}], tags=…) で積み、"
+    "別の端末で受け箱を見る人には見えません。返事が要るなら今 add_ask(question=…, blocks=[{id}], tags=…, ask_type=…) で積み、"
     "人の手作業を待つならgoalの人の条件にします。もう待っていなければ、stop_reason=\"\" か題の印を外して消します"
 )
 
@@ -373,7 +373,7 @@ def _reminder(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
         activity_id = json.loads(row["activity_ids"])[0]
         return (
             f"📥 人待ちにした作業「{_brief(row['question'])}」(#{activity_id})の問いが、まだ受け箱にありません。"
-            f"返事が要るならadd_ask(blocks=[{activity_id}])で積む。待っていなければstop_reason=\"\"か題の印を外す"
+            f"返事が要るならadd_ask(question=…, blocks=[{activity_id}], tags=…, ask_type=…)で積む。待っていなければstop_reason=\"\"か題の印を外す"
         )
     return "\n".join([
         f"📥 さっき断られた問いが、まだ受け箱に入っていません（控え{row['id']}）: 「{_brief(row['question'])}」",
