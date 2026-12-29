@@ -110,7 +110,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 - `control`: `{repeat_questions, goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
-- `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, alerts, dashboard, notices}`。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
+- `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 
 `env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ、自動で閉じたアクティビティ、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
@@ -411,6 +411,17 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `get_decisions`・`get_logs`のactivity指定で、つながる話題が10を超えて古い話題を数えていないときは、そのことも`件数`に書く
 - エラーの応答には付かない。意味の検索が停止中で短い語を引けなかった`KEYWORD_TOO_SHORT`（`degraded: true`）だけは、引き直し方を書くために付く
 - `pull_precedents`は最初のキーの`guarantee`、`check_in`は`coverage`が同じ役目を持つので付かない
+
+### 4.1h 検索の前に書いたときの近い記録（similar_records）
+
+検索をしないまま記録を書いたセッションには、その最初の書き込みの応答の最初のキー`similar_records`に、書いたものに近い既存の記録を3件まで載せる。形は`{note, records: [{type, id, title, snippet, superseded_by?}]}`で、`records`の要素は`add_logs`の`related_records`と同じ。検索を飛ばして書き始めると、続きの作業や前に人が答えたことに気づかないまま進むため。
+
+- 付くツール: `add_activity`・`add_decisions`・`add_topic`。`add_logs`・`add_material`は毎回`related_records`を返すので重ねて付けず、最初の書き込みは済んだと数える
+- 検索と数えるもの: `search`・`find_answers`・`pull_precedents`。1回でも成功すれば、その後の書き込みには付かない
+- 呼び出し元を特定できない接続（接続のセッションIDが無いHTTP）では、検索したかも最初かも分からないので、`add_activity`にだけ毎回付ける
+- 近い記録が無い、または意味の検索が停止中なら、キー自体が無い
+- サブエージェントは親と別に数える。親が検索していても、その結果はサブエージェントに見えていないので、サブエージェントの最初の書き込みにも付く
+- 数えた印はサーバーのメモリに256件まで持つ。サーバーを起動し直したときと、256件を超えて古い印から消えたときは、済んだセッションにももう一度付くことがある
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
