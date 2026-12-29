@@ -67,6 +67,7 @@ from src.services import (
     retract_service,
     rule_update_service,
     search_service,
+    session_handover_service,
     session_ledger_service,
     session_registry_service,
     signal_service,
@@ -446,9 +447,10 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     try:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
             rule_update_service.prune(conn)
+            session_handover_service.prune(conn)
             conn.commit()
     except Exception:
-        logger.exception("failed to prune old rule versions")
+        logger.exception("failed to prune old rule versions and handovers")
 
     try:
         warning = backup_service.check_health_and_snapshot(get_db_path())
@@ -500,6 +502,12 @@ from src.middleware.rule_update_middleware import (  # noqa: E402
 
 mcp.add_middleware(RuleUpdateMiddleware(guide_for))
 mcp.add_middleware(RuleBaselineMiddleware(guide_for))
+
+# 会話で最初の呼び出しの応答に、引き継ぎの要点を一度だけ置く middleware を登録する
+# （警告と決まりの知らせより内側に置き、それらを上に残す）
+from src.middleware.handover_middleware import SessionHandoverMiddleware  # noqa: E402
+
+mcp.add_middleware(SessionHandoverMiddleware())
 
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
