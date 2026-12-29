@@ -12,7 +12,13 @@ from dataclasses import dataclass
 
 from sqlite_vec import serialize_float32
 
-from src.services.ask_constants import DECIDE_LABEL, WORK_LABEL
+from src.services.ask_constants import (
+    CHOICE_MAX_LEN,
+    CHOICES_MAX_COUNT,
+    DECIDE_LABEL,
+    QUESTION_MAX_LEN,
+    WORK_LABEL,
+)
 
 TO_HUMAN = "human"
 TO_CLAUDE = "claude"
@@ -31,10 +37,13 @@ NEAR_MAX = 3
 
 _URL = re.compile(r"https?://\S+")
 _PICTURE = re.compile(r"https?://\S+|[^\s()「」]+\.(?:png|jpe?g|gif|webp|svg|html?|pdf)\b", re.I)
-# 数の後に単位が続くもの（「ログ100行」「決定30件」）は番号ではない
-_NOT_COUNT = r"(?![\d件つ個回本行日時年月分秒字円人%％])"
+# 数の後に単位・小数・日付・時刻が続くもの（「ログ100行」「ログ500MB」「決定2026-12-29」）は番号ではない
+_NOT_COUNT = (
+    r"(?!\d|[A-Za-z]|\s?(?:[KMGT]i?B|bytes?)(?![A-Za-z])|[.,:/\-]\d"
+    r"|[件つ個回本行日時年月分秒字円人名枚台週歳点倍割社通%％百千万億]|以上|以下|以内|未満|文字|ページ|種類|か所|箇所|カ所)"
+)
 _INTERNAL_NUMBER = re.compile(
-    r"(?<![A-Za-z])(?:cmsg|session|trig|chan)_\w{6,}"
+    r"(?<![A-Za-z])(?:cmsg|session|trig|chan)_\d[A-Za-z0-9]{7,}"
     r"|(?<![A-Za-z])[DATLMG]#\d+"
     rf"|(?<![A-Za-z])(?:asks?|decisions?|activit(?:y|ies)|topics?|materials?|logs?|goals?|signals?)\s*#?\d+{_NOT_COUNT}"
     rf"|(?:決定|活動|作業|資材|話題|トピック|アクティビティ|ログ|条件)\s*#?\d{{2,}}{_NOT_COUNT}",
@@ -48,18 +57,19 @@ _INSIDER_WORDS = (
     (re.compile(r"担い手"), "担い手", "この作業をしているClaude"),
     (re.compile(r"相談役"), "相談役", "相談に乗る別のClaude"),
     (re.compile(r"(?<![A-Za-z])orch(?![A-Za-z])", re.I), "orch", "全体をまとめているClaude"),
-    (re.compile(r"(?<![A-Za-z])bg(?![A-Za-z])", re.I), "bg", "裏で動いている別のClaude"),
+    (re.compile(r"(?<![A-Za-z\-_])bg(?![A-Za-z\-_])", re.I), "bg", "裏で動いている別のClaude"),
 )
 # これだけを並べても何の話か分からない言い回し
 _EMPTY_PHRASES = re.compile(
     rf"{_REPO_WORD}|#?\d+"
     r"|この|その|あの|これ|それ|どちら|どっち|どれ|どう|上の|下の|番号|件|作業|変更|問い"
-    r"|マージ|承認|着手|続行|進め|閉じ|消し|決め|選ん|選ぶ"
+    r"|マージ|承認|着手|続行|対応|実行|反映|可否|ok(?![A-Za-z])|進め|閉じ|消し|決め|選ん|選ぶ"
     r"|して|する|した|てよい|てもよい|よい|良い|いい|ほしい|ください|ますか|ですか|か|に|を|の|は|が|で|て|も|る"
     r"|[\s、。・,.?？!！:：()（）「」\-—]",
     re.I,
 )
-_MIN_CONTENT_CHARS = 3
+# 残りがひらがなの切れ端だけなら中身の言葉は無い。「鍵を消してよいか」のように短くても、言葉があれば通す
+_NO_CONTENT = re.compile(r"[ぁ-ゖ]{0,2}")
 
 FOR_CLAUDE_MESSAGE = (
     "受け箱は人だけが読むので、Claude宛ての問いは積まない。相手が動いているなら get_sessions で宛先を引いて"
@@ -125,7 +135,7 @@ def _wording_problems(field: str, text: str, *, colors: bool = False) -> list[st
         )
     for pattern, word, plain in _INSIDER_WORDS:
         if pattern.search(text):
-            problems.append(f"{field}の「{word}」は内輪の呼び名。「{plain}」のように言い換える")
+            problems.append(f"{field}の「{word}」は内輪の呼び名。「{plain}」のように言い換える（普通の意味なら別の言葉にする）")
     return problems
 
 
@@ -153,7 +163,7 @@ def check(
         problems.append(f"decide: 決めてほしいことを、対象を入れた1文で（{DECIDE_MAX_LEN}字以内）")
     elif len(decide_text) > DECIDE_MAX_LEN:
         problems.append(f"decide: {DECIDE_MAX_LEN}字以内にする（いま{len(decide_text)}字）。事情はquestionに書く")
-    elif len(_EMPTY_PHRASES.sub("", _URL.sub("", decide_text))) < _MIN_CONTENT_CHARS:
+    elif _NO_CONTENT.fullmatch(_EMPTY_PHRASES.sub("", _URL.sub("", decide_text))):
         problems.append(
             f"decide:「{decide_text}」だけでは何の話か分からない。番号や「この」ではなく、中身を言葉で書く"
             "（例: 検索結果を新しい順に並べる変更をマージしてよいか）"
@@ -162,10 +172,14 @@ def check(
     situation = _text(question)
     if not situation:
         problems.append("question: 何が起きていて、なぜいま決める必要があるかを1〜3文で")
+    elif len(situation) > QUESTION_MAX_LEN:
+        problems.append(
+            f"question: {QUESTION_MAX_LEN}字以内にする（いま{len(situation)}字）。詳しい経緯はcontextに書く"
+        )
 
     options = [_text(c) for c in choices] if isinstance(choices, list) else []
     notes = [_text(e) for e in effects] if isinstance(effects, list) else []
-    if choices is None:
+    if not options:
         if ask_type not in FREE_ANSWER_TYPES:
             problems.append("choices: 選べる形にする（2〜4件。する／しないだけの問いも2件にする）")
         elif notes:
@@ -173,6 +187,12 @@ def check(
     else:
         if len(options) == 1:
             problems.append("choices: 選べるよう2件以上にする")
+        elif len(options) > CHOICES_MAX_COUNT:
+            problems.append(f"choices: {CHOICES_MAX_COUNT}件までに絞る（いま{len(options)}件）。残りはcontextに書く")
+        if not all(options) or len(set(options)) != len(options):
+            problems.append("choices: 空のもの・同じものを除く")
+        if any(len(o) > CHOICE_MAX_LEN for o in options):
+            problems.append(f"choices: 1件{CHOICE_MAX_LEN}字以内にする。説明はeffectsに書く")
         if len(notes) != len(options) or not all(notes):
             problems.append("effects: 選ぶと何が起きるかを、choicesと同じ順・同じ件数で1つずつ書く")
         elif any(len(n) > EFFECT_MAX_LEN for n in notes):
@@ -181,6 +201,8 @@ def check(
     pick, why = _text(recommended), _text(reason)
     if not pick and (options or ask_type not in FREE_ANSWER_TYPES):
         problems.append("recommended: おすすめを1つ選ぶ（choicesのどれかと同じ文字列）")
+    elif options and pick not in options:
+        problems.append("recommended: choicesのどれかと一字一句同じ文字列にする")
     if not why and (pick or options or ask_type not in FREE_ANSWER_TYPES):
         problems.append(f"reason: そのおすすめの理由を一言で（{REASON_MAX_LEN}字以内）")
     elif len(why) > REASON_MAX_LEN:
@@ -189,6 +211,7 @@ def check(
     if ask_type == "taste" and not _PICTURE.search(f"{situation}\n{_text(context)}"):
         problems.append(
             "question: 見た目は言葉では選べない。画面の写真か見本のページを用意し、そのリンクをquestionに入れて積み直す"
+            "（見た目ではない好みなら、ask_typeをdesign_coreかoutsideにする）"
         )
 
     for field, text in (

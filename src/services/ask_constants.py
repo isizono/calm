@@ -23,6 +23,10 @@ RESOLVES_CLOSED_MARK = "resolvesで閉じた"
 # 記録の書き込みで閉じたaskの回答本文に、題から作って入れる文の頭。人の言葉ではない
 ANSWER_RECORDED_PREFIXES = ("答えは決定「", "答えはログ「")
 
+QUESTION_MAX_LEN = 500
+CHOICE_MAX_LEN = 100
+CHOICES_MAX_COUNT = 4
+
 # add_askが組む問いの頭の2行（src/services/ask_shape.py）。1行目が作業名、2行目が決めること
 WORK_LABEL = "作業："
 DECIDE_LABEL = "決めてほしいこと："

@@ -2967,7 +2967,8 @@ def add_ask(
         （goalの無い作業にはgoal_unlinked・goal_hint）
         失敗時: {"error": {"code": "VALIDATION_ERROR", "message", near_open_asks?}}。"id"付きなら作成済みで、再実行でタグだけ付け直す
     """
-    if (type_error := ask_lines.check_type(ask_type, kind=kind, required=True)) is not None:
+    type_error = ask_lines.check_type(ask_type, kind=kind, required=True)
+    if type_error is not None and kind == "meta":
         return type_error
     shape: ask_shape.Shape | None = None
     if kind != "meta":
@@ -2975,9 +2976,16 @@ def add_ask(
             to=to, ask_type=ask_type or "", decide=decide, question=question, choices=choices, effects=effects,
             recommended=recommended, reason=reason, context=context,
         )
+        if type_error is not None:
+            # 型の誤りも形の欠けも1回で返す。Claude宛てなら型は要らない
+            if isinstance(checked, dict) and to != ask_shape.TO_CLAUDE:
+                checked["error"]["message"] += f"\n- ask_type: {type_error['error']['message']}"
+            return checked if isinstance(checked, dict) else type_error
         if isinstance(checked, dict):
             return checked
         shape = checked
+        # 「渡していない」を空の配列で送るクライアントもあるので、確かめた後の値で積む
+        choices, recommended = shape.choices, shape.recommended
     elif to == ask_shape.TO_CLAUDE:
         return ask_shape.validation_error(ask_shape.FOR_CLAUDE_MESSAGE)
     return ask_service.add_ask(

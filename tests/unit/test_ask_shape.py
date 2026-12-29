@@ -8,7 +8,14 @@ import src.services.ask_service as ak
 from hooks import ask_notify_section
 from src.ask_board.render import summarize
 from src.db import get_connection
-from src.services import ask_shape
+from src.services import (
+    ask_shape,
+    close_answer_service,
+    embedding_service,
+    goal_service,
+    work_board_service,
+    workflow_audit_service,
+)
 from src.services.activity_service import add_activity
 from src.services.ask_constants import AUTO_ASK_TAG, strip_auto_head
 from src.services.decision_service import add_decisions
@@ -84,6 +91,9 @@ def test_all_gaps_come_back_in_one_refusal_and_nothing_is_written():
     message = _message(main_module.add_ask("", tags=TAGS, blocks=[_activity()], ask_type="merge"))
     for field in ("to:", "decide:", "question:", "choices:", "recommended:", "reason:"):
         assert f"- {field}" in message
+    message = _message(main_module.add_ask("", tags=TAGS, blocks=[_activity()]))
+    assert "- to:" in message and "- ask_type:" in message
+    assert "ask_type is required" in _message(_ask(ask_type="unknown"))
     assert _count() == 0
 
 
@@ -119,20 +129,40 @@ def test_four_choices_are_accepted_and_five_are_not():
     assert "error" in _ask(choices=[*four, "黒案"], effects=["派手"] * 5, recommended="青案", same_as=0)
 
 
+def test_choices_that_would_fail_later_are_named_in_the_same_refusal():
+    message = _message(_ask(choices=["a", "b", "c", "d", "d"], effects=["x"] * 5, recommended="e", question="長" * 501))
+    for part in ("4件まで", "同じもの", "recommended: choicesのどれか", "question: 500字以内"):
+        assert part in message
+    assert "100字以内" in _message(_ask(choices=["長" * 101, "見送る"], recommended="見送る"))
+
+
+def test_empty_list_means_no_choices():
+    """渡さない引数を空の配列で送るクライアントでも、選択肢の要らない問いは積める。"""
+    free = {"choices": [], "effects": [], "recommended": "", "reason": "", "decide": "立ち会いに行ける日はいつか"}
+    assert _row(_ask(ask_type="fact", **free)["id"])["choices"] is None
+    assert "- choices: 選べる形" in _message(_ask(**free))
+
+
 # --- 番号と呼び名 ---
 
 
 @pytest.mark.parametrize(
     "decide",
-    ["PR #1090をマージしてよいか", "このPRをマージしてよいか", "#12と#13をマージしてよいか", "どちらにしますか？"],
+    ["PR #1090をマージしてよいか", "このPRをマージしてよいか", "#12と#13をマージしてよいか", "どちらにしますか？",
+     "この件の対応を進めてよいか", "#12を閉じるべきか", "これをマージしますか", "PR #12 OK?"],
 )
 def test_decision_that_is_only_a_number_or_a_pointer_is_refused(decide):
     assert "何の話か分からない" in _message(_ask(decide=decide))
 
 
+@pytest.mark.parametrize("decide", ["DBを消してよいか", "鍵を消してよいか", "車を売るか", "v2をマージしてよいか", "ごみをだすか"])
+def test_short_decision_with_a_real_word_passes(decide):
+    assert "error" not in _ask(decide=decide)
+
+
 @pytest.mark.parametrize(
     "text",
-    ["決定4938を直してよいか確かめたい", "ask 644の続き", "D#12の扱い", "資材1209を消す件", "cmsg_01S4aUjG4fcの返事", "#1090の続き"],
+    ["決定4938を直してよいか確かめたい", "ask 644の続き", "D#12の扱い", "資材1209を消す件", "cmsg_01S4aUjG4fcの返事", "#1090の続き", "決定4938。", "topics 12 and 13"],
 )
 def test_internal_numbers_are_refused(text):
     assert "番号" in _message(_ask(question=text))
@@ -146,6 +176,8 @@ def test_internal_numbers_are_refused(text):
         "https://example.com/issues/12#34 に絵がある。",
         "市役所の窓口に行く。子どもの分も要る。",
         "torch と background の設定を変えた。",
+        "ログ500MBを消す。ログ10万件、条件12文字以内、作業30名、goal 2.5%。",
+        "log4jを上げ、session_timeoutとbg-red-500を変えた。決定2026-12-29、作業12:30開始。",
     ],
 )
 def test_ordinary_numbers_and_words_pass(text):
@@ -164,7 +196,7 @@ def test_insider_words_come_back_with_a_rewording(word):
 def test_look_and_feel_needs_a_link_to_a_picture():
     look = {"ask_type": "taste", "decide": "一覧の行の色は青と緑のどちらがよいか", "choices": ["青 #336699", "緑"]}
     look |= {"recommended": "緑", "effects": ["落ち着く", "目立つ"]}
-    assert "リンク" in _message(_ask(**look))
+    assert "リンク" in _message(_ask(**look)) and "design_core" in _message(_ask(**look))
     assert "error" not in _ask(**look, question="一覧の色を選ぶ。見本: https://example.com/a.png")
     assert "error" not in _ask(**look, context="見本は docs/list.png", same_as=0)
 
@@ -192,6 +224,21 @@ def test_lists_show_the_decision_not_the_work_line():
     question = _row(_ask()["id"])["question"]
     assert summarize(question) == DECIDE
     assert ask_notify_section._question_head(strip_auto_head(question)) == DECIDE
+
+
+def test_other_lists_do_not_show_the_work_line_as_the_question():
+    act = _activity()
+    set_goal(act, {"new": {"handle": "g", "statement": "s", "conditions": [{"statement": "c", "actor": "claude"}]}})
+    question = _row(_ask(act)["id"])["question"]
+    assert goal_service._stalled_hint({"open_ask_question": question}).startswith("ask待ち『検索結果を")
+    conn = get_connection()
+    try:
+        items = work_board_service.build_board_with_conn(conn)["activities"]
+        assert close_answer_service._open_questions(conn, None, [act])[0][0]["question"].startswith(DECIDE)
+    finally:
+        conn.close()
+    assert next(i for i in items if i["id"] == act)["stop"]["reason"].startswith(DECIDE)
+    assert workflow_audit_service._example("ask", 1, question, 1)["title"].startswith("検索結果を")
 
 
 def test_same_question_is_found_when_only_the_decision_is_written():
@@ -286,6 +333,29 @@ def test_merge_target_must_be_an_open_question():
     assert "error" in _ask(same_as=99999)
 
 
+def test_merge_does_not_rewrite_a_question_answered_meanwhile(monkeypatch):
+    first = _ask()["id"]
+    before = _row(first)["question"]
+    real = ak._merge_target_with_conn
+
+    def answered_right_after(conn, *args):
+        target = real(conn, *args)
+        ak.answer_ask(first, "マージする", session_id="dashboard", decided_by="human")
+        return target
+
+    monkeypatch.setattr(ak, "_merge_target_with_conn", answered_right_after)
+    assert "get_asks" in _message(_ask(**REWORDED, same_as=first))
+    assert _row(first)["question"] == before and _count() == 1
+
+
+def test_looking_for_near_questions_does_not_wait_for_the_embedding_server_to_start(monkeypatch):
+    order = []
+    monkeypatch.setattr(embedding_service, "_is_server_running", lambda: False)
+    monkeypatch.setattr(ak, "encode_document", lambda _text: order.append(_count()))
+    assert "id" in _ask()
+    assert order == [1]
+
+
 def test_questions_about_different_numbers_are_not_near():
     _ask(decide="PR 12（検索結果の並び順の変更）をマージしてよいか")
     assert "error" not in _ask(decide="PR 13（検索結果の並び順の変更）をマージしてよいか", question="別の変更")
@@ -294,7 +364,7 @@ def test_questions_about_different_numbers_are_not_near():
 def test_near_by_meaning_when_words_do_not_overlap(monkeypatch):
     first = _ask()["id"]
     vector = [1.0] + [0.0] * 383
-    monkeypatch.setattr(ak, "encode_document", lambda _text: vector)
+    monkeypatch.setattr(ak, "encode_document_if_running", lambda _text, _timeout: vector)
     conn = get_connection()
     try:
         ak.insert_ask_embedding_with_conn(conn, first, vector)
@@ -303,7 +373,7 @@ def test_near_by_meaning_when_words_do_not_overlap(monkeypatch):
         conn.close()
     other = {"decide": "一覧の先頭に最近のものを出すようにするか", "question": "上に古いものが来る。"}
     assert _ask(**other)["error"]["near_open_asks"][0]["id_raw"] == first
-    monkeypatch.setattr(ak, "encode_document", lambda _text: [0.0, 1.0] + [0.0] * 382)
+    monkeypatch.setattr(ak, "encode_document_if_running", lambda _text, _timeout: [0.0, 1.0] + [0.0] * 382)
     assert "error" not in _ask(**other)
 
 

@@ -19,7 +19,10 @@ from src.services import ask_lines, ask_notify, ask_shape, search_service
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
     AUTO_ASK_TAG,
+    CHOICE_MAX_LEN,
+    CHOICES_MAX_COUNT,
     DECIDE_LABEL,
+    QUESTION_MAX_LEN,
     RESOLVES_CLOSED_MARK,
     SUPERSEDED_REASON,
     USER_RETURNED_REASON,
@@ -28,6 +31,7 @@ from src.services.decision_service import add_decisions
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 from src.services.embedding_service import (
     encode_document,
+    encode_document_if_running,
     insert_ask_embedding_with_conn,
 )
 from src.services.readable_id import strip_entity_id_inplace
@@ -41,11 +45,8 @@ from src.services.tag_service import (
 
 logger = logging.getLogger(__name__)
 
-QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
 ANSWER_BODY_MAX_LEN = 8000
-CHOICE_MAX_LEN = 100
-CHOICES_MAX_COUNT = 4
 # 推奨（recommended）と選ばれた答え（chosen）の長さ。選択肢が無いときは自由文で書くので、
 # 選択肢1件より長く、問いと同じ上限にする
 JUDGMENT_TEXT_MAX_LEN = 500
@@ -514,26 +515,28 @@ def _merge_with_conn(
     risks_json: str | None,
     session_id: str | None,
     notify: bool,
-) -> int:
-    """開いたaskの中身を今回の問いに替えて、積まれた回数を返す。
+) -> int | None:
+    """開いたaskの中身を今回の問いに替えて、積まれた回数を返す。もう開いていなければ何も書かずNone。
 
     問いの文には選択肢とおすすめも入っているので、文だけ・選択肢だけを残すと食い違う。まとめて替える。
     askを積んだときに自動で足した人の条件も、同じ文に替える。自動で作ったaskに合流したら自動の印を外す
     （手で積んだaskになったので、人が窓に戻っただけでは取り下げない）。
     """
-    count = conn.execute(
+    row = conn.execute(
         """
         UPDATE asks
         SET question = ?, context = ?, fingerprint = ?, choices = ?, recommended = ?, ask_type = ?, risks = ?,
             notify_wanted = MAX(notify_wanted, ?), occurrence_count = occurrence_count + 1,
             last_seen_at = CURRENT_TIMESTAMP, last_seen_session_id = ?
-        WHERE id = ? RETURNING occurrence_count
+        WHERE id = ? AND status = 'open' RETURNING occurrence_count
         """,
         (
             question, context, fingerprint, choices_json, recommended, ask_type, risks_json,
             int(notify), session_id, ask_id,
         ),
-    ).fetchone()[0]
+    ).fetchone()
+    if row is None:
+        return None
     conn.execute(
         """
         UPDATE goal_conditions SET statement = ?, updated_at = CURRENT_TIMESTAMP
@@ -548,7 +551,7 @@ def _merge_with_conn(
         "AND tag_id IN (SELECT id FROM tags WHERE namespace = '' AND name = ?)",
         (ask_id, AUTO_ASK_TAG),
     )
-    return count
+    return row[0]
 
 
 def add_ask_with_conn(
@@ -700,6 +703,11 @@ def add_ask_with_conn(
             recommended=recommended, ask_type=ask_type, risks_json=ask_lines.dumps_risks(normalized_risks),
             session_id=session_id, notify=notify and bool(same_as),
         )
+        if occurrence_count is None:
+            return _validation_error(
+                f"ask {ask_id} was answered or withdrawn just now. "
+                f"get_asks(ids=[{ask_id}], status=null)で答えを読み、それで足りなければsame_as=0で積む"
+            )
     else:
         cursor = conn.execute(
             """
@@ -776,6 +784,10 @@ def add_ask_with_conn(
     }
 
 
+# 積む前に文の埋め込みを待つ秒数。越えたら語の重なりだけで見て積む
+_NEAR_ENCODE_TIMEOUT_SEC = 5
+
+
 def _near_open_asks(conn: sqlite3.Connection, shape: ask_shape.Shape) -> tuple[list[dict], list[float] | None]:
     """近い開いた問いと、使った埋め込み。まったく同じ問いなら聞き返さず合流するので空を返す。
 
@@ -786,7 +798,7 @@ def _near_open_asks(conn: sqlite3.Connection, shape: ask_shape.Shape) -> tuple[l
     try:
         if isinstance(_merge_target_with_conn(conn, fingerprint, None), int):
             return [], None
-        embedding = encode_document(shape.identity.strip())
+        embedding = encode_document_if_running(shape.identity.strip(), _NEAR_ENCODE_TIMEOUT_SEC)
         return ask_shape.find_near_open_asks(conn, shape, embedding), embedding
     except Exception:
         logger.warning("add_ask: looking for near open asks failed", exc_info=True)
