@@ -38,7 +38,7 @@ _UNDELIVERED = (
     """
     SELECT 1 FROM sessions s JOIN warnings w ON w.activity_id = s.last_checkin_activity_id
     WHERE s.cli_session_id = ? AND s.ended_at IS NULL
-      AND w.human_words IS NOT NULL AND w.delivered_at IS NULL AND w.replied_at IS NULL
+      AND w.human_words IS NOT NULL AND w.delivered_at IS NULL AND w.replied_at IS NULL AND w.obsolete_at IS NULL
       AND (w.session_id IS NULL OR w.session_id != s.session_id)
     LIMIT 1
     """,
@@ -47,7 +47,7 @@ _UNDELIVERED = (
     SELECT 1 FROM sessions s JOIN warnings w ON w.activity_id = s.last_checkin_activity_id
     WHERE s.cli_session_id = ? AND s.ended_at IS NULL
       AND w.role = 'partner' AND w.human_voice = 1 AND w.human_words IS NULL
-      AND w.delivered_at IS NULL AND w.replied_at IS NULL
+      AND w.delivered_at IS NULL AND w.replied_at IS NULL AND w.obsolete_at IS NULL
       AND (w.session_id IS NULL OR w.session_id != s.session_id)
     LIMIT 1
     """,

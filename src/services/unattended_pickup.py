@@ -127,6 +127,12 @@ def _claim(kind: str, item_id: int) -> tuple[str, float] | None:
         return None
 
 
+def is_being_handled(ask_id: int) -> bool:
+    """回答を、起きた窓か記録役が今片づけているところか（引き取ったまま動かない印は数えない）。"""
+    claim = _claim("ask", ask_id)
+    return claim is not None and time.time() - claim[1] < CLAIM_FRESH_SECONDS
+
+
 def _drop_claim(kind: str, item_id: int) -> None:
     try:
         ask_wake._claim_path(item_id, kind).unlink(missing_ok=True)

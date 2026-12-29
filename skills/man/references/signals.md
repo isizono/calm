@@ -61,7 +61,7 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
 | `ids` | null | 指定時はこの signal id の集合だけに絞る（他のフィルタとAND条件）。`get_asks` の `ids` と同じ規約で空配列は条件なし扱い。指定時は下記の detail 切り詰めを行わない |
 | `limit` | 20 | 取得件数上限（最大100件） |
 | `offset` | 0 | 取得開始位置（ページネーション用） |
-| `include_stats` | false | true のとき kind×status のクロス集計と直近30日サマリを付与 |
+| `include_stats` | false | true のとき kind×status のクロス集計と直近30日サマリを付与。食い違いの警告があれば `warning_outcomes` に結末の内訳も付く。`by_window` の `miss_rate` が高い窓の種類は警告の届け方を、`off_target_by_match` の `rate` が高い条件は相手の探し方を直す |
 
 ### 3.2 返り値
 
