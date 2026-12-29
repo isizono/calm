@@ -270,6 +270,14 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # warning_checked_at: 道具の前で、作業宛ての警告を最後に確かめた時刻（epoch秒。hooks/stop_notice_hook.py）
+
+    def get_warning_checked_at(self) -> int:
+        return self._read_int(self._path("warning_checked_at"), 0)
+
+    def set_warning_checked_at(self, at: float) -> None:
+        self._write(self._path("warning_checked_at"), str(int(at)))
+
     # last_request: 直前の応答で人に頼んだこと（依頼欄の本文）。Stopが書き、次の人の発話が
     # 「Bでいいよ」のように短いとき、何への返事かを知るのに使う
 

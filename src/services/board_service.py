@@ -23,6 +23,12 @@ _OWN_REPLIED_GUIDE = "自分の問いの返事はget_logsで読み、答えを�
 ASKED_NOBODY = "なし"
 # 種別の無い投稿を断るときに見せる、その掲示板の開いた問いの件数
 KIND_ERROR_QUESTIONS_MAX = 5
+# 返事を待つ長さ。過ぎたら、問いを出した窓に集まった分で決めて閉じるよう知らせる
+REPLY_WITHIN_HOURS = 4
+# この長さ返事が無ければ、近い作業1つに答えを頼む
+ROUTE_AFTER_MINUTES = 30
+# 識別の無い窓が問いを出したとき、この時間内に動いた作業だけを、問いを出した作業の候補にする
+_ASKER_ACTIVITY_HOURS = 24
 
 # 問いが開いている条件（board_questionsをqと呼ぶクエリで使う）。取り消された問いは開いていない。
 # 閉じた記録が取り消されたら、答えを受け入れたことも取り消しになるので開いているとみなす
@@ -33,6 +39,12 @@ OPEN_QUESTION_SQL = (
     "     WHERE c.id = q.closed_by_id AND c.retracted_at IS NOT NULL))"
     " OR (q.closed_by_type = 'decision' AND EXISTS (SELECT 1 FROM decisions c"
     "     WHERE c.id = q.closed_by_id AND c.retracted_at IS NOT NULL)))"
+)
+
+# 問いに付いた返事のid（取り下げたものを除く。"12,15"の形で、無ければNULL）。qの使い方は上と同じ
+REPLY_IDS_SQL = (
+    "(SELECT group_concat(id) FROM (SELECT rl.id FROM board_replies rr JOIN discussion_logs rl ON rl.id = rr.log_id"
+    " WHERE rr.question_log_id = q.log_id AND rl.retracted_at IS NULL ORDER BY rl.id))"
 )
 
 
@@ -105,6 +117,74 @@ def _missing_kind_message(conn: sqlite3.Connection, topic_id: int, log_id: int) 
     )
 
 
+def nearby_topic_ids(conn: sqlite3.Connection, topic_ids: list[int]) -> set[int]:
+    """topicと、その隣（1段の関連）のtopic。"""
+    nearby = set(topic_ids)
+    if topic_ids:
+        placeholders = ",".join("?" * len(topic_ids))
+        nearby.update(
+            row["target_id"]
+            for row in conn.execute(
+                "SELECT target_id FROM relations_view WHERE source_type = 'topic' "
+                f"AND target_type = 'topic' AND source_id IN ({placeholders})",
+                topic_ids,
+            )
+        )
+    return nearby
+
+
+def open_activities_near_topic(conn: sqlite3.Connection, topic_id: int) -> list[sqlite3.Row]:
+    """topicかその隣のtopicにつながる、終わっていない作業（最後に動いた順）。idとlast_heartbeat_atを持つ。"""
+    topics = sorted(nearby_topic_ids(conn, [topic_id]))
+    placeholders = ",".join("?" * len(topics))
+    return conn.execute(
+        "SELECT a.id, a.last_heartbeat_at FROM activities a WHERE a.status != 'completed' AND a.id IN ("
+        "SELECT target_id FROM relations_view WHERE source_type = 'topic' AND target_type = 'activity' "
+        f"AND source_id IN ({placeholders})) ORDER BY a.last_heartbeat_at DESC, a.id DESC",
+        topics,
+    ).fetchall()
+
+
+def _asker_activity(conn: sqlite3.Connection, topic_id: int, session_id: str | None) -> int | None:
+    """問いを出した作業。窓の最後のcheck_in先で、窓を見分けられなければ、掲示板か元の話題につながる
+    作業のうち最後に動いたもの（識別の無い接続は、作業を開いた応答でしか返事を受け取れないため）。"""
+    session = (
+        conn.execute(
+            "SELECT s.last_checkin_activity_id FROM sessions s WHERE s.session_id = ?", (session_id,)
+        ).fetchone()
+        if session_id
+        else None
+    )
+    if session is not None:
+        activity_id = session["last_checkin_activity_id"]
+        exists = conn.execute("SELECT 1 FROM activities WHERE id = ?", (activity_id,)).fetchone()
+        return activity_id if exists else None
+    row = next(iter(open_activities_near_topic(conn, topic_id)), None)
+    if row is None or conn.execute(
+        "SELECT COALESCE(datetime(?) >= datetime('now', ?), 0)",
+        (row["last_heartbeat_at"], f"-{_ASKER_ACTIVITY_HOURS} hours"),
+    ).fetchone()[0] == 0:
+        return None
+    return row["id"]
+
+
+def _question_receipt(reply_by: str, identified: bool) -> dict:
+    """問いを置いた応答に付ける、このあと誰が何をするか。"""
+    where = (
+        "次のCALMの呼び出しの応答の先頭に届く" if identified
+        else "この問いを出した作業にcheck_inした応答の先頭に届く"
+    )
+    return {
+        "closer": "あなた（問いを出した窓。作業を引き継いだ窓があればその窓）",
+        "reply_by": f"{reply_by} UTC（{REPLY_WITHIN_HOURS}時間後）",
+        "next": (
+            f"返事は{where}。{ROUTE_AFTER_MINUTES}分返事が無ければ、近い作業の窓に答えを頼む。"
+            "期限を過ぎたら、待ち続けずに集まった分で決め、closes_questionsを付けた記録で閉じる。"
+            "人に決めてほしいことは、ここで待たずに受け箱（add_ask）へ積む。"
+        ),
+    }
+
+
 def mark_post_with_conn(
     conn: sqlite3.Connection,
     log_id: int,
@@ -114,8 +194,10 @@ def mark_post_with_conn(
     session_id: str | None,
     *,
     other_kind: bool,
-) -> None:
+) -> dict | None:
     """書いたばかりのログに、問い・返事の印を付ける。呼び出し元のSAVEPOINTの中で使う。
+
+    問いなら、締める役と期限（_question_receipt）を返す。
 
     other_kindは、締めか知らせとして投稿されたか。掲示板への投稿で種別が1つも無ければValueError
     （呼び出し元はその1件を丸ごと取り消す）。
@@ -128,32 +210,23 @@ def mark_post_with_conn(
     if asked_to is None and reply_to is None:
         if on_board is not None and not other_kind:
             raise ValueError(_missing_kind_message(conn, topic_id, log_id))
-        return
+        return None
     if on_board is None:
         raise ValueError(f"question_to / reply_to are only for topics tagged '{BOARD_TAG}'")
     if reply_to is not None:
         _require_question(conn, reply_to)
         conn.execute(
-            "INSERT INTO board_replies (log_id, question_log_id) VALUES (?, ?)", (log_id, reply_to)
+            "INSERT INTO board_replies (log_id, question_log_id, session_id) VALUES (?, ?, ?)",
+            (log_id, reply_to, session_id),
         )
     if asked_to is None:
-        return
-    session = (
-        conn.execute(
-            "SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        if session_id
-        else None
-    )
-    activity_id = session["last_checkin_activity_id"] if session else None
-    if activity_id is not None and conn.execute(
-        "SELECT 1 FROM activities WHERE id = ?", (activity_id,)
-    ).fetchone() is None:
-        activity_id = None
-    conn.execute(
-        "INSERT INTO board_questions (log_id, asked_to, session_id, activity_id) VALUES (?, ?, ?, ?)",
-        (log_id, asked_to, session_id, activity_id),
-    )
+        return None
+    reply_by = conn.execute(
+        """INSERT INTO board_questions (log_id, asked_to, session_id, activity_id, reply_by)
+           VALUES (?, ?, ?, ?, datetime('now', ?)) RETURNING reply_by""",
+        (log_id, asked_to, session_id, _asker_activity(conn, topic_id, session_id), f"+{REPLY_WITHIN_HOURS} hours"),
+    ).fetchone()["reply_by"]
+    return _question_receipt(reply_by, session_id is not None)
 
 
 def close_questions_with_conn(
@@ -208,17 +281,7 @@ def open_questions_for_checkin(
     返事の有無を付け、返事のある自分の問い・自分の問い・新しい順に並べる。自分の問いで枠が
     埋まっても、他の問いがあれば最後の1枠はそれに回す（拾える問いを隠し続けないため）。
     """
-    nearby = set(topic_ids)
-    if topic_ids:
-        placeholders = ",".join("?" * len(topic_ids))
-        nearby.update(
-            row["target_id"]
-            for row in conn.execute(
-                "SELECT target_id FROM relations_view WHERE source_type = 'topic' "
-                f"AND target_type = 'topic' AND source_id IN ({placeholders})",
-                topic_ids,
-            )
-        )
+    nearby = nearby_topic_ids(conn, topic_ids)
     placeholders = ",".join("?" * len(nearby))
     in_scope = "q.activity_id = ?"
     if nearby:
