@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0123）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0130）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -305,6 +305,11 @@ CREATE TABLE "ask_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 | reopened_at | TIMESTAMP | YES | — | — |
 | reopened_session_id | TEXT | YES | — | — |
 | reopened_from | TEXT | YES | — | — |
+| ask_type | TEXT | YES | — | — |
+| risks | TEXT | YES | — | — |
+| answer_signal | TEXT | YES | — | — |
+| signal_at | TIMESTAMP | YES | — | — |
+| settled_by_line | INTEGER | NO | `0` | — |
 
 インデックス:
 - `idx_asks_triage_pending` ON `asks`(last_seen_at)
@@ -345,7 +350,9 @@ CREATE TABLE asks (
     CHECK (kind IN ('ask', 'meta')), choices TEXT, notify_wanted INTEGER NOT NULL DEFAULT 1
   CHECK (notify_wanted IN (0, 1)), origin TEXT NOT NULL DEFAULT 'inbox'
   CHECK (origin IN ('inbox', 'inline')), recommended TEXT, chosen TEXT, decided_by TEXT
-  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')), withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete')), withdrawn_blocks TEXT, reopened_at TIMESTAMP NULL, reopened_session_id TEXT, reopened_from TEXT,
+  CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')), withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete')), withdrawn_blocks TEXT, reopened_at TIMESTAMP NULL, reopened_session_id TEXT, reopened_from TEXT, ask_type TEXT CHECK (ask_type IS NULL OR ask_type IN (
+  'merge', 'cleanup', 'proceed', 'naming', 'design_detail', 'design_core', 'taste', 'outside', 'fact')), risks TEXT, answer_signal TEXT CHECK (answer_signal IS NULL OR answer_signal IN (
+  'entrusted', 'as_recommended', 'already_done', 'needless', 'overrode')), signal_at TIMESTAMP, settled_by_line INTEGER NOT NULL DEFAULT 0 CHECK (settled_by_line IN (0, 1)),
 
     CHECK (
         (status IN ('open','withdrawn'))

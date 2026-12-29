@@ -20,6 +20,9 @@ AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (USER_RETURNED_REASON, SUPERSEDED_REASON)
 # 自分の書き込みで閉じたaskを引く。
 RESOLVES_CLOSED_MARK = "resolvesで閉じた"
 
+# 記録の書き込みで閉じたaskの回答本文に、題から作って入れる文の頭。人の言葉ではない
+ANSWER_RECORDED_PREFIXES = ("答えは決定「", "答えはログ「")
+
 
 def strip_auto_head(question: str) -> str:
     """不在時の自動askの問いの頭「（作業名｜場所）」を外して、依頼の本文を返す。

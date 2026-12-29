@@ -167,6 +167,18 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                risks:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -883,6 +895,11 @@ paths:
               properties:
                 question:
                   type: string
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               type: object
