@@ -810,6 +810,7 @@ def judge_goal_with_conn(
     verdict: str,
     note: str | None = None,
     judged_by: str = "session",
+    before_close: Callable[[sqlite3.Connection, list[int]], dict | None] | None = None,
 ) -> dict:
     if verdict not in VALID_VERDICTS:
         return _validation_error(f"verdict must be one of {sorted(VALID_VERDICTS)}")
@@ -899,6 +900,8 @@ def judge_goal_with_conn(
         """,
         (goal_id,),
     ).fetchall()
+    if before_close is not None and (refused := before_close(conn, [r["id"] for r in to_close])):
+        return refused
     conn.execute(
         """
         UPDATE activities
@@ -926,6 +929,7 @@ def judge_goal(
     verdict: str,
     note: str | None = None,
     judged_by: str = "session",
+    before_close: Callable[[sqlite3.Connection, list[int]], dict | None] | None = None,
 ) -> dict:
     """goalの終了を明示的に判定して閉じる。紐づく未完了のactivityも同時に閉じ、
     openのまま残る条件はwaivedにする（checked_at=今、checked_byは判定者。
@@ -935,11 +939,14 @@ def judge_goal(
     （label=closed。規則5〜14から評価）を添える。エラー
     （GOAL_NOT_READY・GOAL_NOTHING_SATISFIED・GOAL_BINDING_BROKEN等）には
     goalブロックを添えない（同梱する条件一覧で十分なため）。
+
+    before_close: 判定が通り、紐づく作業を閉じる直前に、接続と閉じる作業のidの列で呼ぶ。
+    エラーのdictを返したら、判定も含めて何も書かずにそれを返す。
     """
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        result = judge_goal_with_conn(conn, goal_id, verdict, note, judged_by)
+        result = judge_goal_with_conn(conn, goal_id, verdict, note, judged_by, before_close)
         if "error" in result:
             conn.rollback()
             return result

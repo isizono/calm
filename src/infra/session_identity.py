@@ -183,6 +183,11 @@ def get_bridge_session_id() -> str | None:
     return None
 
 
+def is_hookless_caller() -> bool:
+    """launcherを通らないHTTPの接続からの呼び出しか。この接続にはCALMのhookが無い。"""
+    return _in_http_request() and get_bridge_session_id() is None
+
+
 def is_record_only_caller() -> bool:
     """記録だけを許す呼び出しかを返す。"""
     try:

@@ -26,7 +26,7 @@ from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
-from src.infra.session_identity import get_caller_session_id
+from src.infra.session_identity import get_caller_session_id, is_hookless_caller
 from src.services import (
     activity_service,
     ask_service,
@@ -79,6 +79,7 @@ from src.services.checkin_tier_service import (
 from src.services.checkin_tier_service import (
     collect_and_assemble as _check_in,
 )
+from src.services.close_answer_service import CloseAnswer
 from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
@@ -1369,18 +1370,16 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    human_answer: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
-
-    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="完了")
 
     snoozedをstatus指定なしで更新するとstatus="pending"へ復活する。
     goalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でgoal_judge）。
 
     Args:
-        activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
-        title: 新しいタイトル（35字以内）。前の題は説明の末尾に残る
+        title: 新しい題（35字以内）。前の題は説明の末尾に残る
         description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
             書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
@@ -1390,11 +1389,12 @@ def update_activity(
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
+        human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
+            hookの無い接続では必須
 
     Returns:
         更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
-        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
-        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
+        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint、
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     # 引数を足しても記録だけの呼び出しに開かないよう、並べて書かずにここで全部拾う
@@ -1403,11 +1403,20 @@ def update_activity(
         return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
+    if human_answer is not None and status != "completed":
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "human_answer is only accepted together with status='completed'",
+            }
+        }
+    answer = _close_answer(human_answer)
     result = activity_service.update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
         stop_reason=stop_reason, stop_holder=stop_holder,
+        before_close=answer.check,
     )
     if "error" not in result:
         # 人の発話のターンで、別の窓が入っている作業を止めたら、人の言葉をその窓へ届ける
@@ -1425,7 +1434,12 @@ def update_activity(
                 f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
                 "その窓の次の書き換えの前に届けます。同じ指示の決定を重ねて書かなくてよい"
             )
-    return result
+    return answer.finish(result)
+
+
+def _close_answer(human_answer: str | None) -> CloseAnswer:
+    """作業を閉じる呼び出しの、人の答えの欄。答えを促すhookの無い接続でだけ必須にする。"""
+    return CloseAnswer(human_answer, required=is_hookless_caller(), session_id=get_caller_session_id())
 
 
 # ----------------------------
@@ -1511,6 +1525,7 @@ def judge_goal(
     verdict: str,
     note: str | None = None,
     judged_by: str = "session",
+    human_answer: str | None = None,
 ) -> dict:
     """Choose: goalの終了を明示的に判定して閉じたいとき（judge and close a goal as achieved or failed）。紐づく未完了のactivityも
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
@@ -1520,20 +1535,18 @@ def judge_goal(
     残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
     Args:
-        goal_id: 対象goal
         verdict: "achieved" | "failed"
-        note: 判定理由。failedでは必須、achievedでは何をもって達成としたかを1文で
-            書いてよい
-        judged_by: "session"(既定。セッション自身の判断) | "human"(ユーザーが同席して
-            完了を明言・同意した)
+        note: 判定理由。failedでは必須、achievedでは達成の根拠を1文で
+        judged_by: "session"(既定。セッション自身の判断) | "human"(ユーザーが完了を明言・同意した)
+        human_answer: update_activityと同じ。閉じる作業があるときに使う
 
     Returns:
         成功時: {"goal": {...}, "closed_activities": [{id_raw, title}, ...]}
         情報応答: {"info": "GOAL_ALREADY_CLOSED", "goal": {...}}
-        失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"GOAL_NOT_READY"
-            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"DATABASE_ERROR", ...}}
+        失敗時: {"error": {"code": ..., "message": ...}}
     """
-    return goal_service.judge_goal(goal_id, verdict, note, judged_by)
+    answer = _close_answer(human_answer)
+    return answer.finish(goal_service.judge_goal(goal_id, verdict, note, judged_by, before_close=answer.check))
 
 
 @mcp.tool()

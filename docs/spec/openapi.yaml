@@ -1732,6 +1732,11 @@ paths:
                 judged_by:
                   default: session
                   type: string
+                human_answer:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - goal_id
               - verdict
@@ -2578,6 +2583,11 @@ paths:
                   - type: 'null'
                   default: null
                 stop_holder:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                human_answer:
                   anyOf:
                   - type: string
                   - type: 'null'
