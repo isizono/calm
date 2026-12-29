@@ -35,15 +35,20 @@ _lock = threading.Lock()
 _MAX_SESSIONS = 256
 
 
-def settle(session_id: str | None) -> None:
-    """検索したか、近い記録を自分で返す書き込みをした。以後このセッションには添えない。"""
+def settle(session_id: str | None) -> bool:
+    """検索したか、近い記録を自分で返す書き込みをした。以後このセッションには添えない。
+
+    Returns: 先に済んでいなければTrue。呼び出し元を特定できないときは印を付けられないのでTrue。
+    """
     key = delivery_key(session_id)
     if key is None:
-        return
+        return True
     with _lock:
-        if key not in _settled:
-            evict_for_new_key(_settled, _MAX_SESSIONS)
-            _settled[key] = True
+        if key in _settled:
+            return False
+        evict_for_new_key(_settled, _MAX_SESSIONS)
+        _settled[key] = True
+        return True
 
 
 def is_first(session_id: str | None, *, when_unknown: bool = False) -> bool:
@@ -62,9 +67,13 @@ def is_first(session_id: str | None, *, when_unknown: bool = False) -> bool:
 def attach(result: dict, session_id: str | None, tool: str, created: list[tuple[str, int]]) -> dict:
     """近い既存の記録があれば、応答の最初のキーに置いた新しいdictを返す。無ければそのまま返す。
 
+    is_firstを見てから書き込みが終わるまでの間に、同じセッションの別の呼び出しが先に済んで
+    いれば添えない（並行した書き込みの両方に載せない）。
+
     created: 今書いた記録の(type, id)。自分自身は候補に入れない。
     """
-    settle(session_id)
+    if not settle(session_id):
+        return result
     try:
         items = [
             {"source_type": type_, "source_id": id_, "embedding": _stored_embedding(type_, id_)}
