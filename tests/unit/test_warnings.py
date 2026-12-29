@@ -20,8 +20,12 @@ from src.services.topic_service import add_topic
 
 
 @pytest.fixture(autouse=True)
-def _auto(disable_embedding):
-    pass
+def _auto(disable_embedding, monkeypatch, tmp_path):
+    from hooks.hook_state import HookState
+
+    # リモートサーバーを組み立てるテストが同じプロセスで先に走ると、この印が False のまま残る
+    monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", True)
+    monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
 
 
 def _sql(query: str, *params):
@@ -307,6 +311,116 @@ def test_window_closing_leaves_work_addressed_warning_to_a_live_window_on_the_sa
     session_ledger_service.mark_ended("win-b", "unregister")
 
     assert _unanswered() == []
+
+
+def _reach(decision_id: int) -> dict[int, str | None]:
+    return dict(
+        tuple(r) for r in _sql(
+            "SELECT activity_id, unreachable_reason FROM warnings WHERE decision_id = ? AND role = 'partner'", decision_id
+        )
+    )
+
+
+def test_writer_is_asked_to_check_the_partner_nobody_can_wake(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+
+    assert _reach(did) == {line["root"]: "no_window", line["b"]: None}
+    text = _deliver("win-a").content[0].text
+    unreachable = next(ln for ln in text.split("\n") if "起こせない相手:" in ln)
+    assert "「統合」（入った窓が無い）" in unreachable
+    assert "「summaryを作る」" not in unreachable
+    assert f"add_relation で作業 {line['root']} に結ぶ" in unreachable
+    # 相手に届いたら、代わりに確かめてもらう頼みは消える
+    _session("win-root", line["root"])
+    _deliver("win-root")
+    assert "起こせない相手:" not in _deliver("win-a").content[0].text
+
+
+def test_unreachable_partner_note_points_to_the_topic_of_its_activity(line):
+    old_topic = add_topic(title="形", description="d", tags=["domain:test"])["topic_id"]
+    add_activity(
+        "tasks.json の形を守る", "d", ["domain:test"], related=[{"type": "topic", "ids": [old_topic]}], check_in=False
+    )
+    old = _decide(old_topic, "tasks.json の形は変えない", "win-b")["decision_id"]
+
+    created = _decide(line["topic"], "tasks.json に priority を足す", "win-a", supersedes=[old])
+
+    # 書いた窓の返事は済んでいて返事待ちが出ないので、書き込みの応答で頼む
+    assert f"「tasks.json の形を守る」は add_logs の topic_id={old_topic}" in created["conflict_check"]["unreachable"]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("ended_at = CURRENT_TIMESTAMP, ended_reason = 'unregister'", "window_closed"),
+        ("ended_at = CURRENT_TIMESTAMP, ended_reason = 'unregister', mode = 'headless'", "headless"),
+        ("mode = 'headless'", "headless"),
+        ("harness = 'codex'", "no_hook"),
+        ("id_kind = 'ephemeral'", "no_hook"),
+        ("last_human_prompt_at = datetime('now', '-2 days')", "waiter_expired"),
+        ("last_human_prompt_at = datetime('now', '-2 days'), last_tool_call_at = CURRENT_TIMESTAMP", None),
+    ],
+)
+def test_reason_a_partner_window_cannot_be_woken(line, change, reason):
+    _sql(f"UPDATE sessions SET {change} WHERE session_id = 'win-b'")
+
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+
+    assert _reach(did)[line["b"]] == reason
+
+
+def test_on_a_remote_server_no_window_can_be_woken(line, monkeypatch):
+    monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", False)
+
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+
+    assert _reach(did)[line["b"]] == "no_hook"
+
+
+def test_one_wakeable_window_is_enough(line):
+    _session("win-b-codex", line["b"])
+    _sql("UPDATE sessions SET harness = 'codex' WHERE session_id = 'win-b-codex'")
+
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+
+    assert _reach(did)[line["b"]] is None
+
+
+def test_decision_without_human_voice_has_no_unreachable_partner(line):
+    did = _decide(line["topic"], "priority は数字で持つ", "win-a", decided_by="claude")["decision_id"]
+
+    assert set(_reach(did).values()) == {None}
+
+
+def test_window_that_only_told_the_human_can_mark_it_in_one_call(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    with contextlib.closing(get_connection()) as conn, pytest.raises(ValueError):
+        warning_service.reply(conn, wid, "in_conversation", "まだ読んでいない", "win-b")
+    first = _deliver("win-b").content[0].text
+    warning_service.count_unanswered_for_cli("cli-b", line["b"])
+    second = _deliver("win-b").content[0].text
+
+    assert "in_conversation" not in first
+    assert f'warning_id={wid}, verdict="in_conversation"' in second
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, wid, "in_conversation", "列が増えても影響しないと伝えた", "win-b")
+        conn.commit()
+
+    assert not _has_warning(_deliver("win-b"))
+    row = _sql("SELECT verdict, replied_at, answered_in_conversation_at IS NOT NULL FROM warnings WHERE id = ?", wid)[0]
+    assert tuple(row) == (None, None, 1)
+    assert "「人との会話で答えた」（列が増えても影響しないと伝えた）" in _deliver("win-a").content[0].text
+
+
+def test_conversation_mark_does_not_overwrite_a_reply(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    _deliver("win-b")
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, wid, "conflict", "3項目だけを読む", "win-b")
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid, "in_conversation", "伝えた", "win-b")
 
 
 def _asked(decision_id: int):

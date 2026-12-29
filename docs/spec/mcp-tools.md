@@ -326,9 +326,16 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 ### 2.40 reply_warning
 
-食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `unverifiable` | `supersede`。`supersede`は決定を書いた窓の欄だけ）・`reason`（1文、空不可）。書き直しもできる。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
+食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `unverifiable` | `supersede`。`supersede`は決定を書いた窓の欄だけ | `in_conversation`）・`reason`（1文、空不可）。書き直しもできる。`in_conversation`は、返事を書かずに前のターンで人に会話で答えた窓が付ける印で、判定ではない（届いていない警告・返事済みの欄には付けられない）。届いた警告に返さずにターンを終えた窓には、返事待ちの文がこの書き方も出す。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
 
 返事待ちは、どのツールの応答でも先頭に置く（`pending_warnings`に警告の番号）。構造化された値のある応答では、Claude Codeが値だけを窓に見せるので、同じ文を値の先頭の`warnings_text`にも置く。窓が返事を書くべき警告は、check_in先の作業に宛てた人の声の決定の欄と、自分が書いた決定の欄。返事を書かないままターンを終えるとStop hookが、返事を書かないまま窓が閉じると台帳の閉じる処理が、`signal_events`に`custom:unanswered_warning`を積む（原因つき、1件につき1回）。
+
+止まっている窓には次の道で届く:
+- **待機中の窓を起こす**（Claude Codeの`hooks/ask_waiter_hook.py`）: 人の声の決定の警告がまだ誰にも読まれていなければ、宛先の作業で最後にターンを終えた窓を1つだけ、警告1件につき1回起こす。起こす文は、警告を確かめて返事を書くことだけを頼み、待っていた作業の続きをさせない。人が5分以内に話しかけた窓とターンの途中の窓は起こさない。直近7日の警告が対象で、この仕組みを入れる前の警告では起こさない
+- **人の次の発話**（`hooks/user_prompt_submit_hook.py`）: まだ届いていない警告を、ほかの知らせより先に見せる。待機の上限（約24時間）が切れた窓にはここで届く
+- **CALMの次の呼び出し**: hookの無いつなぎ方（リモート接続など）では、これだけになる
+
+起こせる窓の無い相手（窓が無い・閉じた・無人実行・hookの無いつなぎ方・待機切れ）は、書いた窓への返事待ちの文に理由つきで出し、書いた窓が代わりに確かめて相手の作業のトピックに書き置きするよう頼む。書いた窓の返事が済んでいる決定（人が置き換えた決定）では、同じ文を`add_decisions`の`conflict_check.unreachable`に入れる。
 
 ## 3. 共通エンティティ型
 

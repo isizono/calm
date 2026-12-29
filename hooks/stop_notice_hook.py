@@ -8,6 +8,7 @@ CALM_STOP_NOTICE_MODE で切り替える: deny（既定。その1回の道具を
 拒否の文はその応答の呼び出しが全部終わってから読むので、残りを通すと止める指示を読む前に書き換わる。
 同じ応答かは transcript の message.id で見分ける（入力に message.id は無く、tool_use_id から引く）。
 Stop hook（hooks/stop_hook.py）も、届く前にターンを終えようとした窓へ同じ take() で1回だけ見せる。
+UserPromptSubmit hook も、止まっている間に届いた分を、人が次に話したときに同じ take() で見せる。
 
 人の声の決定で置かれた相手宛ての警告（人の言葉の無い partner の行）も、まだ届いていなければ同じ口で
 1回だけ見せる。CALMの道具の応答（warning_middleware）でしか届かないと、CALMを呼ばずに書き換えて終える窓に

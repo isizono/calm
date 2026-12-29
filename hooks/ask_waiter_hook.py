@@ -1,5 +1,5 @@
 """Stop hook: check_in中の作業を止めているaskに回答が来たか、掲示板に自分あての投稿が
-来たら、このセッションを起こす。
+来たか、作業に宛てた食い違いの警告が来たら、このセッションを起こす。
 
 ターンを終えたセッションが、check_in中の作業（完了していないもの）を止めている
 askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、この作業で最後に
@@ -27,6 +27,12 @@ check_in中の作業にもその下の作業にも関係ないaskは、回答か
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
 ターンを終えた待機が引き取る。会話の記録の末尾4MBの同じ行に題と番号がもう出ている投稿では起きない。
 
+食い違いの警告（src/services/warning_service.py）は、人が決めた決定のもので、まだ誰も読んで
+いなければ、この作業で最後にターンを終えた待機が起きる。1件の警告で起こすのは1回だけで、
+起こした印はDBの警告の行に付ける（この待機がDBに書くのはこのときだけ）。人が数分以内に話しかけた
+窓・待機を張った後に人が話しかけた窓（ターンの途中）は起こさない。ほかの用で起きる周では
+取らず、起きた窓の次の呼び出しで届くのに任せる。
+
 check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
 積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
 読み直す（同じStopで別のhookが書くので、待ち始めは前の値のことがある）。
@@ -35,6 +41,7 @@ check_in中の作業が完了していなければ、止めているaskがまだ
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -58,7 +65,7 @@ from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 PICKUP_DAYS = 7
 START_GRACE_SECONDS = 3
 START_RETRIES = 5
@@ -510,6 +517,43 @@ def _decide_board(
     return woke
 
 
+def _take_warnings(
+    db_path: str, activity_id: int, pickup_from: float, session_id: str, gen: str, now: float,
+    stopped_at: float, *, seen: set[int],
+) -> str | None:
+    """この窓が起きると決まった食い違いの警告の知らせ（起こした印は付け済み）。無ければNone。"""
+    from src.services import warning_service
+
+    conn = _connect(db_path)
+    if conn is None:
+        return None
+    try:
+        ids = warning_service.wakeable_ids(conn, session_id, activity_id, pickup_from)
+        if not ids or warning_service.human_is_here(conn, session_id, stopped_at, now):
+            return None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    # 1周おく。同じ作業で動いている窓が、次の道具で先に受け取るのを待つ
+    fresh = set(ids) - seen
+    seen |= fresh
+    if fresh:
+        return None
+    live = ask_wake.live_waiters([activity_id], now)
+    if not live or (live[0]["session_id"], live[0]["gen"]) != (session_id, gen):
+        return None
+
+    from src.db import get_connection
+
+    # 印を書けなければ例外のまま抜け、次の周でやり直す
+    with contextlib.closing(get_connection(load_vec=False)) as rw:
+        items = warning_service.take_for_wake(rw, session_id, activity_id, pickup_from)
+        text = warning_service.render_wake(items) if items else None
+        rw.commit()
+    return text
+
+
 def _blocks_of(db_path: str, ask_id: int) -> list[int]:
     conn = _connect(db_path)
     if conn is None:
@@ -600,6 +644,8 @@ def wait_for_answers(
     line_pickup_from = ask_wake.pickup_since(start, kind="line")
     board_pickup_from = ask_wake.pickup_since(start, kind="board")
     idle_pickup_from = ask_wake.pickup_since(start, kind="idle")
+    warning_pickup_from = ask_wake.pickup_since(start, kind="warning")
+    warning_seen: set[int] = set()
     board_seen: set[int] = set()
     board_read: set[int] = set()
     _register(activity_id, session_id, gen, start)
@@ -698,6 +744,17 @@ def wait_for_answers(
                 if board_woke:
                     parts.append(_BOARD_TEMPLATE.format(posts="\n".join(board_woke)))
                 sys.stderr.write("\n".join(parts) + "\n")
+                return 2
+            try:
+                warning_text = _take_warnings(
+                    db_path, activity_id, warning_pickup_from, session_id, gen, t, stopped_at,
+                    seen=warning_seen,
+                )
+            except Exception:  # noqa: BLE001
+                # 警告で失敗しても、ほかの待ち受けは続ける
+                warning_text = None
+            if warning_text:
+                sys.stderr.write(warning_text + "\n")
                 return 2
             if t - start > WAIT_LIMIT_SECONDS:
                 return 0
