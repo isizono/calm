@@ -580,7 +580,8 @@ def queue_from_answer(conn: sqlite3.Connection, decision_id: int, session_id: st
             session_id=session_id, candidate=True,
         )
         if queued is None:
-            return None
+            # この問いは前に見送った。同じ決定に結ばれたほかの問いは続けて見る
+            continue
         row = conn.execute("SELECT * FROM signal_events WHERE id = ?", (queued["id"],)).fetchone()
         item = _item(conn, row, _load(row["context"]))
         item["earlier_answer"] = " ".join((earlier["chosen"] or earlier["answer_body"] or "").split())[:_ANSWER_CHARS]

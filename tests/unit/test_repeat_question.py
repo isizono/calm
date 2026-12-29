@@ -13,6 +13,7 @@ from src.services import warning_service
 from src.services.activity_service import add_activity
 from src.services.checkin_tier_service import collect_and_assemble
 from src.services.decision_service import add_decisions
+from src.services.repeat_question_service import CAUSES
 
 MISS = "precedent_miss"
 CONFLICT = "custom:human_found_conflict"
@@ -308,7 +309,7 @@ def test_second_answer_to_same_question_is_queued_as_candidate(window):
     block = _answer_again("経理向けCSVの区切り文字は何にする")["repeat_question"]
     assert block["earlier"][0]["title"] == "セミコロン"
     assert block["earlier_answer"] == "セミコロン"
-    assert block["cause"].startswith("記録はあったが届いていなかった")
+    assert block["cause"].startswith(CAUSES["B"])
     row = _row(block["signal_id"])
     assert json.loads(row["refs"]) == _ref(earlier)
     assert json.loads(row["context"])["candidate"] is True
@@ -322,7 +323,7 @@ def test_cause_is_not_looked_at_when_earlier_answer_was_in_search_results(window
         "VALUES ('\"CSV\"', '{}', 1, ?, 's-b')",
         json.dumps([{"type": "decision", "id": earlier}]),
     )
-    assert _answer_again("CSVの区切り文字は何にする")["repeat_question"]["cause"].startswith("届く所にあったのに見なかった")
+    assert _answer_again("CSVの区切り文字は何にする")["repeat_question"]["cause"].startswith(CAUSES["C"])
 
 
 @pytest.mark.parametrize(
@@ -433,3 +434,79 @@ def test_failure_in_matching_keeps_decision(window, monkeypatch):
     monkeypatch.setattr(repeat_question_service, "queue_from_answer", lambda *a: 1 / 0)
     created = _answer_again("CSVの区切り文字は何にする")
     assert "decision_id" in created and "repeat_question" not in created
+
+
+def test_failure_for_one_decision_keeps_the_rest_of_the_batch(window, monkeypatch):
+    from src.services import repeat_question_service
+
+    _human_answer()
+    _human_answer("通知時刻は何時にする", "9時")
+    _age_answers()
+    real, calls = repeat_question_service.queue_from_answer, []
+
+    def fail_first(conn, decision_id, session_id):
+        calls.append(decision_id)
+        block = real(conn, decision_id, session_id)
+        return 1 / 0 if len(calls) == 1 else block
+
+    monkeypatch.setattr(repeat_question_service, "queue_from_answer", fail_first)
+    topic = add_topic("また別の話", "d", ["domain:todo"])["topic_id"]
+    created = add_decisions(
+        [
+            {
+                "topic_id": topic, "title": chosen, "decision": chosen, "reason": "人が答えた",
+                "ask": {"decided_by": "human", "question": question, "chosen": chosen},
+            }
+            for question, chosen in (("CSVの区切り文字は何にする", "セミコロン"), ("通知時刻は何時にする", "9時"))
+        ],
+        caller_session_id="s-b",
+    )["created"]
+    assert ["repeat_question" in c for c in created] == [False, True]
+    assert _sql("SELECT COUNT(*) FROM decisions WHERE id IN (?, ?)", *(c["decision_id"] for c in created))[0][0] == 2
+    assert _sql("SELECT COUNT(*) FROM asks WHERE promoted_decision_id IN (?, ?)", *(c["decision_id"] for c in created))[0][0] == 2
+    # 失敗した方の書きかけは残らない
+    assert _sql("SELECT COUNT(*) FROM signal_events")[0][0] == 1
+
+
+def test_dismissed_question_does_not_hide_another_question_of_same_decision(window):
+    from src.services import ask_service
+
+    _human_answer()
+    _human_answer("通知時刻は何時にする", "9時")
+    _age_answers()
+    update_signal(_answer_again("CSVの区切り文字は何にする")["repeat_question"]["signal_id"], "dismissed")
+    _age_answers()
+    act = _activity()
+    asks = [
+        ask_service.add_ask(q, tags=["domain:todo"], blocks=[act])["id"]
+        for q in ("CSVの区切り文字は何にする", "通知時刻は何時にする")
+    ]
+    topic = add_topic("まとめて答えた話", "d", ["domain:todo"])["topic_id"]
+    decision = add_decisions([{"topic_id": topic, "decision": "セミコロンと9時", "reason": "r"}])["created"][0]["decision_id"]
+    first = ask_service.settle_with_decision(asks[0], decision, decided_by="human", session_id="s-c")
+    assert "repeat_question" not in first
+    second = ask_service.settle_with_decision(asks[1], decision, decided_by="human", session_id="s-c")
+    assert second["repeat_question"]["earlier_answer"] == "9時"
+
+
+@pytest.mark.parametrize("decided_by, queued", [("human", True), (None, False)])
+def test_triaged_inbox_answer_is_checked_when_marked_as_human(window, decided_by, queued):
+    from src.services import ask_service
+
+    _human_answer()
+    _age_answers()
+    ask_id = ask_service.add_ask("CSVの区切り文字は何にする", tags=["domain:todo"], blocks=[_activity()])["id"]
+    ask_service.answer_ask(ask_id, "セミコロン", decided_by=decided_by)
+    topic = add_topic("また別の話", "d", ["domain:todo"])["topic_id"]
+    result = ask_service.triage_ask(
+        ask_id, "promote", decision="区切りはセミコロン", reason="人が答えた", topic_id=topic, session_id="s-b"
+    )
+    assert result["status"] == "promoted"
+    assert ("repeat_question" in result) is queued
+
+
+def test_retracted_answer_is_not_compared(window):
+    earlier = _human_answer()
+    _age_answers()
+    _sql("UPDATE decisions SET retracted_at = CURRENT_TIMESTAMP WHERE id = ?", earlier)
+    assert "repeat_question" not in _answer_again("CSVの区切り文字は何にする")
