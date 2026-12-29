@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0130）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0132）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -399,6 +399,13 @@ WHERE source IN ('write_auto_convert', 'bulk_migration')
 | closed_by_type | TEXT | YES | — | — |
 | closed_by_id | INTEGER | YES | — | — |
 | closed_session_id | TEXT | YES | — | — |
+| reply_by | TIMESTAMP | YES | — | — |
+| reply_by_told_at | TIMESTAMP | YES | — | — |
+| routed_activity_id | INTEGER | YES | — | — |
+| routed_match | TEXT | YES | — | — |
+| routed_at | TIMESTAMP | YES | — | — |
+| request_delivered_at | TIMESTAMP | YES | — | — |
+| request_delivered_session_id | TEXT | YES | — | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -413,7 +420,7 @@ CREATE TABLE board_questions (
     closed_at TIMESTAMP,
     closed_by_type TEXT CHECK (closed_by_type IN ('log', 'decision')),
     closed_by_id INTEGER,
-    closed_session_id TEXT,
+    closed_session_id TEXT, reply_by TIMESTAMP, reply_by_told_at TIMESTAMP, routed_activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL, routed_match TEXT, routed_at TIMESTAMP, request_delivered_at TIMESTAMP, request_delivered_session_id TEXT,
     CHECK ((closed_at IS NULL) = (closed_by_type IS NULL)),
     CHECK ((closed_at IS NULL) = (closed_by_id IS NULL))
 )
@@ -427,8 +434,12 @@ CREATE TABLE board_questions (
 |---|---|---|---|---|
 | log_id | INTEGER | NO | — | PK |
 | question_log_id | INTEGER | NO | — | — |
+| session_id | TEXT | YES | — | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| delivered_session_id | TEXT | YES | — | — |
 
 インデックス:
+- `idx_board_replies_undelivered` ON `board_replies`(question_log_id)
 - `idx_board_replies_question` ON `board_replies`(question_log_id)
 
 <details><summary>CREATE文（生成元migration）</summary>
@@ -437,7 +448,7 @@ CREATE TABLE board_questions (
 CREATE TABLE board_replies (
     log_id INTEGER PRIMARY KEY REFERENCES discussion_logs(id) ON DELETE CASCADE,
     question_log_id INTEGER NOT NULL REFERENCES board_questions(log_id) ON DELETE CASCADE
-)
+, session_id TEXT, delivered_at TIMESTAMP, delivered_session_id TEXT)
 ```
 
 </details>
@@ -2554,8 +2565,10 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | read_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_cause | TEXT | YES | `NULL` | — |
+| near_decision_id | INTEGER | YES | `NULL` | — |
 
 インデックス:
+- `idx_warnings_near_decision` ON `warnings`(near_decision_id)
 - `idx_warnings_decision` ON `warnings`(decision_id)
 - `idx_warnings_open_session` ON `warnings`(session_id)
 - `idx_warnings_open_activity` ON `warnings`(activity_id)
@@ -2581,7 +2594,7 @@ CREATE TABLE warnings (
     missed_cause         TEXT,
     created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL, off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1)), match_kind TEXT DEFAULT NULL
     CHECK (match_kind IS NULL OR match_kind IN ('line', 'superseded', 'near')), window_kind TEXT DEFAULT NULL, last_shown_at TIMESTAMP DEFAULT NULL, read_at TIMESTAMP DEFAULT NULL, obsolete_at TIMESTAMP DEFAULT NULL, obsolete_cause TEXT DEFAULT NULL
-    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')),
+    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')), near_decision_id INTEGER DEFAULT NULL REFERENCES decisions(id),
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

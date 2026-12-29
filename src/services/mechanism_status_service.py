@@ -336,10 +336,15 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "warnings", "決定の食い違いの警告", "server",
         _with_occasions(
-            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL",
+            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL AND near_decision_id IS NULL",
                           used="replied_at"),
             "warnings", "created_at", _WARNING_DUE,
         ),
+    ),
+    Mechanism(
+        "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
+        _table_counts("warnings", "delivered_session_id", "delivered_at",
+                      where="delivered_at IS NOT NULL AND near_decision_id IS NOT NULL", used="replied_at"),
     ),
     Mechanism(
         "asks", "人への問い", "server",
@@ -367,6 +372,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
             "(SELECT q.session_id, l.created_at, q.closed_at FROM board_questions q "
             "JOIN discussion_logs l ON l.id = q.log_id)",
             "session_id", "created_at", used="closed_at",
+        ),
+    ),
+    Mechanism(
+        "board-replies", "掲示板の返事を問いの窓へ届ける", "server",
+        _table_counts(
+            "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
         ),
     ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
