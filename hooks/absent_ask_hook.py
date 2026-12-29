@@ -25,7 +25,8 @@ askはその問いだけ読んで判断できるよう、ask-compose skillの形
   /exit等でhookごと止められた場合は absent_ask_session_end_hook.py が同じことをする
 - 同じセッションが前に自動で作ってまだ開いているaskは、新しいaskを作ったあとで取り下げる
 - 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）。
-  その番の終わりまでに答えに結ばれなかった分は、受け箱に戻す（restore_unanswered）
+  その番の終わりまでに答えに結ばれなかった分は、受け箱に戻す（restore_unanswered）。
+  戻したaskは、新しい依頼が同じことを聞いたときだけ置き換える（_asked_again_ids）
 - 自動で作ったaskは stop-escalation タグと、作ったセッション（first_seen_session_id）で
   見分ける。状態ファイルに持たないので、compact・resumeをまたいでも取り下げられる
 - 待ち時間0は無効。ベータ機能 absent-ask を CALM_BETA で有効にしていなければ動かない
@@ -423,12 +424,13 @@ def _claim_lock(session_id: str) -> filelock.BaseFileLock:
     return filelock.FileLock(str(lock_dir / f"{session_id.replace('/', '_')}.lock"), timeout=10)
 
 
-def open_auto_ask_ids(session_id: str) -> list[int]:
+def open_auto_ask_ids(session_id: str, *, restored: bool = False) -> list[int]:
     """このセッションのために自動で作って、まだ開いているaskのid。
 
     同じ問いを別のセッションも待っている（重複としてまとめられた）askは、
     そちらの待ちを消さないよう除く。一度下げて受け箱に戻したaskも除く（人が戻るたびに
-    下げて戻すのを繰り返さない。手で積んだaskと同じ扱いにする）。
+    下げて戻すのを繰り返さない。手で積んだaskと同じ扱いにする）。restored=Trueなら、
+    その受け箱に戻したaskだけを返す。
     """
     import sqlite3
 
@@ -440,11 +442,12 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
         return []
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT a.id FROM asks a
             JOIN ask_tags at ON at.ask_id = a.id
             JOIN tags t ON t.id = at.tag_id
-            WHERE a.status = 'open' AND a.reopened_at IS NULL AND a.first_seen_session_id = ?
+            WHERE a.status = 'open' AND a.reopened_at IS {'NOT NULL' if restored else 'NULL'}
+              AND a.first_seen_session_id = ?
               AND t.namespace = '' AND t.name = ?
               AND NOT EXISTS (
                   SELECT 1 FROM ask_requesters r
@@ -459,6 +462,26 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
         return []
     finally:
         conn.close()
+
+
+def _asked_again_ids(session_id: str, request: str) -> list[int]:
+    """受け箱に戻したaskのうち、新しい依頼が（言い回しを変えて）もう一度聞いているもの。
+
+    置き換えないと、聞き直すたびに同じ問いが受け箱に増える。違う問いは答えが出るまで残す。
+    """
+    ids = open_auto_ask_ids(session_id, restored=True)
+    if not ids:
+        return []
+    from src.db import get_connection
+    from src.services.repeat_question_service import asks_again
+
+    conn = get_connection()
+    try:
+        marks = ",".join("?" * len(ids))
+        rows = conn.execute(f"SELECT id, question FROM asks WHERE id IN ({marks}) ORDER BY id", ids).fetchall()
+    finally:
+        conn.close()
+    return [r["id"] for r in rows if asks_again(r["question"], request)]
 
 
 def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
@@ -596,7 +619,7 @@ def create_auto_ask(session_id: str, gen: str, *, session_ended: bool = False) -
             _withdraw([ask_id], USER_RETURNED_REASON, session_id)
         return None
 
-    stale = [a for a in previous if a != ask_id]
+    stale = [a for a in [*previous, *_asked_again_ids(session_id, request)] if a != ask_id]
     if stale:
         state.remove_tracked_ask_ids(_withdraw(stale, SUPERSEDED_REASON, session_id))
     if not session_ended:

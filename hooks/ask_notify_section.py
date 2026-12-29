@@ -209,7 +209,7 @@ def build_open_ask_reminder_lines(
     ]
     lines += [line for _, line in shown]
     if len(items) > len(shown):
-        lines.append(f"- ほか{len(items) - len(shown)}件（get_asksで確かめられます）")
+        lines.append(f"- ほか{len(items) - len(shown)}件（問いはget_asks、条件はget_goalで確かめられます）")
     return lines, [ask_id for ask_id, _ in shown if ask_id is not None]
 
 

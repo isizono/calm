@@ -1108,6 +1108,23 @@ class TestUnansweredGoesBackToTheInbox:
         hook.on_user_returned(SESSION)
         assert self._status(temp_db) == "open"
 
+    @pytest.mark.parametrize(("request_text", "replaced"), [
+        ("決めてほしいこと: 本番の設定変更を進めてよいですか", True),
+        ("ログの保存期間を30日にしてよいか", False),
+    ])
+    def test_restored_question_is_replaced_only_when_asked_again(self, temp_db, request_text, replaced):
+        _checked_in_activity()
+        _leave_pending("本番の設定を変えてよいか決めてください")
+        first = hook.create_auto_ask(SESSION, "g1")
+        hook.on_user_returned(SESSION)
+        hook.restore_unanswered(SESSION)
+
+        _leave_pending(request_text, gen="g2")
+        second = hook.create_auto_ask(SESSION, "g2")
+
+        status = {r[0]: r[2] for r in _asks(temp_db)}
+        assert status == {first: "withdrawn" if replaced else "open", second: "open"}
+
     def test_question_bound_to_a_decision_is_not_restored(self, temp_db):
         from src.services.decision_service import add_decisions
         from src.services.topic_service import add_topic

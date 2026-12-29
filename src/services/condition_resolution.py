@@ -26,7 +26,7 @@ UNCONFIRMED_HUMAN_WHERE = """(
 
 UNCONFIRMED_HOW_TO_FIX = (
     "人の答えに結ばれていない。答えの記録があればupdate_goalのeditでboundに結び、会話で答えが出ていれば"
-    "add_decisions/add_logsのresolvesに渡す。Claudeが確かめて済むものならeditでactor='claude'にし、"
+    "（条件のnoteに答えの中身が残っているときも）それを書いてadd_decisions/add_logsのresolvesに渡す。Claudeが確かめて済むものならeditでactor='claude'にし、"
     "要らなくなったならwaivedにする。どれでもなければopenに戻す（このためだけに人へ聞き直さない）"
 )
 

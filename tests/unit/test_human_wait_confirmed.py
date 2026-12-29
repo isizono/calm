@@ -128,6 +128,15 @@ class TestUnconfirmed:
         assert _condition(goal_id)["bound"]["id_raw"] == decision_id
         assert goal_service.get_goal(goal_id=goal_id)["label"] == "judge_ready"
 
+    def test_answer_left_in_the_note_can_be_logged_without_asking_again(self):
+        goal_id, [cond] = _goal(_human())
+        assert "note" in _satisfy_with_note(goal_id, cond)["unconfirmed_hint"]
+
+        result = add_logs([{"topic_id": _topic(), "title": "色の答え", "content": "口頭で聞いた", "resolves": [cond]}])
+
+        assert result["errors"] == []
+        assert goal_service.get_goal(goal_id=goal_id)["label"] == "judge_ready"
+
     def test_idle_work_is_not_autoclosed_as_done(self):
         from src.services.oneoff_autoclose_service import decide_outcome_with_conn
 
