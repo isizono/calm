@@ -547,7 +547,7 @@ def update_signal(
         if row["kind"] in repeat_question_service.REPEAT_KINDS and status in ("triaged", "promoted"):
             conn.execute(
                 "UPDATE signal_events SET context = ? WHERE id = ?",
-                (repeat_question_service.close_context(row["context"], fix), signal_id),
+                (repeat_question_service.close_context(row, fix), signal_id),
             )
         conn.commit()
 
