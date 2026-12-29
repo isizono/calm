@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import threading
+from http.client import BadStatusLine
+from urllib.error import URLError
 
 import httpx
 import pytest
@@ -167,6 +169,20 @@ def test_a_window_is_not_told_about_what_it_did_not_read_or_changed_itself(monke
     assert "取り下げ: 「D案」" in notice(call())
 
 
+def test_replacing_a_decision_does_not_report_the_older_one_it_had_replaced():
+    t = topic()
+    a = decide(t, "A案")
+    b = decide(t, "B案", supersedes=[a])
+    read(a, b)
+
+    replaced = call("add_decisions", items=[
+        {"topic_id": t, "title": "C案", "decision": "C案にする", "reason": "r", "supersedes": [b]}
+    ])
+
+    assert notice(replaced) is None
+    assert notice(call()) is None
+
+
 def test_change_by_another_window_is_kept_when_the_reader_names_the_decision():
     d = decide(topic(), "A案")
     read(d)
@@ -252,6 +268,20 @@ def test_after_restart_the_next_call_lists_what_changed_since_the_last_one():
     assert notice(call()) is None
 
 
+def test_after_restart_calls_running_together_report_only_once():
+    session_row("win-a", last_call="2026-01-10 00:00:00")
+    d = decide(topic(), "A案")
+    sql("UPDATE decisions SET created_at = '2026-01-01 00:00:00'")
+    retract_service.retract("decision", [d])
+    restart_server()
+
+    async def run():
+        async with Client(main.mcp) as client:
+            return await asyncio.gather(*(client.call_tool("get_habits", {}) for _ in range(3)))
+
+    assert [notice(r) is not None for r in asyncio.run(run())].count(True) == 1
+
+
 def test_new_window_is_not_told_about_old_changes():
     session_row("win-a")
     retract_service.retract("decision", [decide(topic(), "A案")])
@@ -315,6 +345,45 @@ def test_edit_goes_on_silently_when_the_server_is_not_there(monkeypatch):
     assert run_hook(monkeypatch, "cli-a") == {}
 
 
+@pytest.mark.parametrize("failure", [TimeoutError(), URLError(TimeoutError())])
+def test_edits_after_a_timeout_do_not_wait_for_the_server_again(monkeypatch, failure):
+    asked = []
+
+    class Hung:
+        def open(self, request, timeout):
+            asked.append(timeout)
+            raise failure
+
+    monkeypatch.setattr("src.infra.loopback_http.NO_PROXY_OPENER", Hung())
+
+    assert run_hook(monkeypatch, "cli-a") == {}
+    assert run_hook(monkeypatch, "cli-a") == {}
+    assert len(asked) == 1
+
+
+def test_change_stays_unread_when_the_hook_has_stopped_waiting(server, monkeypatch):
+    session_row("win-a", cli="cli-a")
+    d = decide(topic(), "A案")
+    read(d)
+    retract_service.retract("decision", [d])
+    monkeypatch.setattr(stop_notice_hook, "_PREMISE_TIMEOUT_SEC", -1)
+
+    assert run_hook(monkeypatch, "cli-a") == {}
+    assert "取り下げ: 「A案」" in notice(call())
+
+
+def test_warning_is_still_shown_when_the_server_answers_garbage(monkeypatch):
+    class Garbage:
+        def open(self, request, timeout):
+            raise BadStatusLine("x")
+
+    monkeypatch.setattr("src.infra.loopback_http.NO_PROXY_OPENER", Garbage())
+    monkeypatch.setattr(stop_notice_hook, "take_items", lambda _cli: [{"role": "partner"}])
+    monkeypatch.setattr("src.services.warning_service.render", lambda _items: "警告の文")
+
+    assert run_hook(monkeypatch, "cli-a")["additionalContext"] == "警告の文"
+
+
 def test_remote_connection_does_not_ask_the_local_server(server, monkeypatch):
     session_row("win-a", cli="cli-a")
     d = decide(topic(), "A案")
@@ -345,6 +414,26 @@ def test_answer_carries_the_related_decisions_changed_after_the_question():
         lines = "\n".join(item[premise_service.ASK_KEY])
         assert "「保存先はSQLite」（Claudeが決めた） → 「保存先はPostgres」（人が決めた）" in lines
         assert "よその案" not in lines
+
+
+def test_answer_lists_two_changes_and_only_those_after_its_own_question():
+    t = topic()
+    a = add_activity("作業", "d", ["domain:test"], related=[{"type": "topic", "ids": [t]}], check_in=False)["activity_id"]
+    ids = [decide(t, f"案{i}") for i in range(9)]
+    sql("UPDATE decisions SET created_at = '2026-01-01 00:00:00'")
+    early, late = (ask_service.add_ask(q, [a], ["domain:test"], session_id="win-a")["id"] for q in ("色は？", "保存先は？"))
+    for ask, at in ((early, "2026-01-02 00:00:00"), (late, "2026-01-04 00:00:00")):
+        ask_service.answer_ask(ask, "進める")
+        sql("UPDATE asks SET first_seen_at = ? WHERE id = ?", at, ask)
+    retract_service.retract("decision", ids)
+    sql("UPDATE decisions SET retracted_at = '2026-01-03 00:00:00'")
+
+    asks = {x["id_raw"]: x for x in call("get_asks", ids=[early, late], status=None).structured_content["asks"]}
+
+    lines = asks[early][premise_service.ASK_KEY]
+    assert sum(line.startswith("- 取り下げ") for line in lines) == 2
+    assert "ほか7件" in lines[-1] and lines[-1].count('"id"') == 5
+    assert premise_service.ASK_KEY not in asks[late]
 
 
 def test_answer_has_no_extra_key_when_nothing_changed():

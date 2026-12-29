@@ -109,13 +109,23 @@ def take(cli_session_id: str | None) -> str | None:
     return warning_service.render(items) if items else None
 
 
-_PREMISE_TIMEOUT_SEC = 2
+_PREMISE_TIMEOUT_SEC = 1
+# サーバーが時間内に返さなかった後、書き換えのたびに待たされないよう、この間は聞かない
+_PREMISE_PAUSE_SEC = 60
 
 
 def take_premise_changes(cli_session_id: str | None) -> str | None:
-    """この会話の窓が読んだ決定の、まだ知らせていない変化の文をサーバーから取る。無ければ None。"""
+    """この会話の窓が読んだ決定の、まだ知らせていない変化の文をサーバーから取る。無ければ None。
+
+    待つのをやめた後にサーバーが知らせ済みにすると、誰も見ないまま消える。待つ期限を渡し、過ぎていたら
+    サーバーは何も取り出さない。
+    """
     if not cli_session_id or is_remote_connection():
         return None
+    state = HookState(cli_session_id)
+    if time.time() - state.get_premise_timeout_at() < _PREMISE_PAUSE_SEC:
+        return None
+    import http.client
     import json
     import urllib.request
 
@@ -124,14 +134,20 @@ def take_premise_changes(cli_session_id: str | None) -> str | None:
 
     request = urllib.request.Request(
         f"http://{HTTP_HOST}:{HTTP_PORT}/session/premise-changes",
-        data=json.dumps({"cli_session_id": cli_session_id}).encode(),
+        data=json.dumps(
+            {"cli_session_id": cli_session_id, "deadline": time.time() + _PREMISE_TIMEOUT_SEC}
+        ).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
         with NO_PROXY_OPENER.open(request, timeout=_PREMISE_TIMEOUT_SEC) as response:
-            text = json.load(response).get("text")
-    except (OSError, ValueError):
+            answer = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        # つなぐ途中の時間切れは URLError に包まれて届く
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            state.set_premise_timeout_at(time.time())
         return None
+    text = answer.get("text") if isinstance(answer, dict) else None
     return text if isinstance(text, str) else None
 
 

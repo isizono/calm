@@ -30,6 +30,9 @@ _LINES_MAX = 5
 _REST_IDS_MAX = 20
 _TITLE_CHARS = 60
 _IN_CHUNK = 500
+# 答えに添える行。一覧では問いの数だけ並ぶので、次の呼び出しの知らせより少なくする
+_ASK_LINES_MAX = 2
+_ASK_REST_IDS_MAX = 5
 
 _HEAD_READ = (
     "📌 [前提の変化] この窓が読んだ決定が、読んだ後に変わりました。当てにして作業しているなら、"
@@ -130,9 +133,15 @@ def is_known(key: str) -> bool:
         return key in _reads
 
 
+def _about(reads: dict[int, State], decision_ids: set[int]) -> dict[int, State]:
+    """読んだ決定のうち、渡した決定か、置き換えた先が渡した決定のもの。"""
+    return {d: s for d, s in reads.items() if d in decision_ids or s.head in decision_ids}
+
+
 def has_read(key: str, decision_ids: set[int]) -> bool:
+    """渡した決定か、それに置き換えられた決定を、窓が読んでいるか。"""
     with _lock:
-        return not decision_ids.isdisjoint(_reads.get(key, ()))
+        return bool(_about(_reads.get(key, {}), decision_ids))
 
 
 def note_read(conn: sqlite3.Connection, key: str, decision_ids: Iterable[int]) -> None:
@@ -175,12 +184,11 @@ def _compare(decision_id: int, then: State, now: State) -> Change | None:
 
 
 def changed(conn: sqlite3.Connection, key: str, only: Iterable[int] | None = None) -> list[Change]:
-    """窓が読んだ決定のうち、覚えた状態から変わったもの。only を渡すとその中だけを見る。"""
+    """窓が読んだ決定のうち、覚えた状態から変わったもの。only を渡すと、その決定と、それに置き換えられた決定だけを見る。"""
     with _lock:
         reads = dict(_reads.get(key, ()))
     if only is not None:
-        wanted = set(only)
-        reads = {d: s for d, s in reads.items() if d in wanted}
+        reads = _about(reads, set(only))
     if not reads:
         return []
     now = _states(conn, reads)
@@ -203,28 +211,33 @@ def _without_repeats(key: str, changes: list[Change]) -> list[Change]:
     ]
 
 
-def changes_since(conn: sqlite3.Connection, since: str) -> list[Change]:
-    """since（DBの時刻）以後に置き換え・取り下げられた、それより前からある決定。新しい順。"""
-    rows = conn.execute(
+def _ended_since(conn: sqlite3.Connection, since: str) -> list[tuple[int, str, str]]:
+    """since（DBの時刻）以後に置き換え・取り下げの書かれた決定の (id, その時刻, 作られた時刻)。新しい順。"""
+    return [tuple(r) for r in conn.execute(
         """
-        SELECT id, MAX(at) AS at FROM (
-            SELECT id, retracted_at AS at FROM decisions WHERE retracted_at >= :since AND created_at <= :since
+        SELECT id, MAX(at) AS at, created_at FROM (
+            SELECT id, retracted_at AS at, created_at FROM decisions WHERE retracted_at >= :since
             UNION ALL
-            SELECT t.id, s.created_at FROM decision_supersedes s
+            SELECT t.id, s.created_at, t.created_at FROM decision_supersedes s
               JOIN decisions t ON t.id = s.target_id JOIN decisions n ON n.id = s.source_id
-             WHERE s.kind = 'replaces' AND s.created_at >= :since AND t.created_at <= :since
-               AND n.retracted_at IS NULL
+             WHERE s.kind = 'replaces' AND s.created_at >= :since AND n.retracted_at IS NULL
         ) GROUP BY id ORDER BY at DESC, id DESC
         """,
         {"since": since},
-    ).fetchall()
-    states = _states(conn, [r[0] for r in rows])
-    out = []
-    for r in rows:
-        now = states[r[0]]
-        if not now.alive:
-            out.append(Change(r[0], "replaced" if now.head is not None else "retracted", now))
-    return out
+    )]
+
+
+def _ended(states: dict[int, State], decision_ids: Iterable[int]) -> list[Change]:
+    return [
+        Change(d, "replaced" if states[d].head is not None else "retracted", states[d])
+        for d in decision_ids if not states[d].alive
+    ]
+
+
+def changes_since(conn: sqlite3.Connection, since: str) -> list[Change]:
+    """since（DBの時刻）以後に置き換え・取り下げられた、それより前からある決定。新しい順。"""
+    ids = [d for d, _, created in _ended_since(conn, since) if created <= since]
+    return _ended(_states(conn, ids), ids)
 
 
 def gap_changes(conn: sqlite3.Connection, session_id: str) -> list[Change]:
@@ -251,8 +264,10 @@ def readers_of(decision_ids: Iterable[int]) -> set[str]:
         return {key for key, reads in _reads.items() if not wanted.isdisjoint(reads)}
 
 
-def _lines(conn: sqlite3.Connection, changes: list[Change]) -> list[str]:
-    shown, rest = changes[:_LINES_MAX], changes[_LINES_MAX:]
+def _lines(
+    conn: sqlite3.Connection, changes: list[Change], lines_max: int = _LINES_MAX, rest_ids_max: int = _REST_IDS_MAX
+) -> list[str]:
+    shown, rest = changes[:lines_max], changes[lines_max:]
     ids = list({i for c in shown for i in (c.decision_id, c.now.head) if i is not None})
     names = {
         r[0]: _short(r[1])
@@ -293,7 +308,7 @@ def _lines(conn: sqlite3.Connection, changes: list[Change]) -> list[str]:
         else:
             lines.append(f"- 移し替え: {old} は話題{places(c.left)}から{places(c.now.topics)}へ移りました")
     if rest:
-        lines.append(f"- ほか{len(rest)}件: {_read_call([c.decision_id for c in rest[:_REST_IDS_MAX]])}")
+        lines.append(f"- ほか{len(rest)}件: {_read_call([c.decision_id for c in rest[:rest_ids_max]])}")
     return lines
 
 
@@ -344,23 +359,38 @@ def attach_to_answers(conn: sqlite3.Connection, asks: list[dict], key: str | Non
 
     見るのは、問いが止めている作業の話題の決定と、この窓が読んだ決定。どちらにも無ければ足さない。
     """
+    asked = {
+        r[0]: r[1]
+        for chunk in _chunks([a["id_raw"] for a in asks])
+        for r in conn.execute(f"SELECT id, first_seen_at FROM asks WHERE id IN ({_marks(chunk)})", chunk)
+    }
+    if not asked:
+        return
+    # 変わった決定を引くのは、いちばん古い問いの分で1回だけにする
+    rows = _ended_since(conn, min(asked.values()))
+    if not rows:
+        return
+    states = _states(conn, [r[0] for r in rows])
     with _lock:
         reads = set(_reads.get(key, ())) if key else set()
+    scopes: dict[int, set[int]] = {}
     for ask in asks:
-        row = conn.execute("SELECT first_seen_at FROM asks WHERE id = ?", (ask["id_raw"],)).fetchone()
-        if row is None:
-            continue
-        found = changes_since(conn, row[0])
-        if not found:
+        since = asked.get(ask["id_raw"])
+        if since is None:
             continue
         scope: set[int] = set()
         for (activity_id,) in conn.execute(
             "SELECT activity_id FROM ask_blocks WHERE ask_id = ?", (ask["id_raw"],)
         ).fetchall():
-            scope.update(delta_service.derive_scope(conn, activity_id))
-        near = [c for c in found if c.decision_id in reads or c.now.topics & scope]
+            if activity_id not in scopes:
+                scopes[activity_id] = set(delta_service.derive_scope(conn, activity_id))
+            scope |= scopes[activity_id]
+        near = _ended(states, [
+            d for d, at, created in rows
+            if created <= since <= at and (d in reads or states[d].topics & scope)
+        ])
         if near:
             ask[ASK_KEY] = [
                 "この問いを出した後に変わった決定です。答えが古い決定を前提にしていないか確かめてから使います:",
-                *_lines(conn, near),
+                *_lines(conn, near, _ASK_LINES_MAX, _ASK_REST_IDS_MAX),
             ]

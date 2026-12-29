@@ -46,8 +46,11 @@ class PremiseChangeMiddleware(Middleware):
 
         try:
             with contextlib.closing(get_connection(load_vec=False)) as conn:
-                # 引数に名指しされ、この呼び出しの間に変わったものは、窓が自分で変えた
+                # 引数に名指しされた（または置き換えた先が名指しされた）決定で、この呼び出しの間に
+                # 変わったものは、窓が自分で変えた
                 own = {c.decision_id for c in premise_service.changed(conn, key, only=named)} - before
+                if premise_service.is_known(key):
+                    gap = []  # 並んで走った呼び出しか書き換え前のhookが、もう知らせた
                 premise_service.note_read(conn, key, premise_service.decision_ids_in(result.structured_content))
                 text = premise_service.take(conn, key, gap, own)
             if text:

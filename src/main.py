@@ -9,6 +9,7 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3829,7 +3830,8 @@ async def session_premise_changes(request: Request) -> JSONResponse:
     """この会話の窓が読んだ決定の、まだ知らせていない変化の文を渡す。渡したものは知らせ済みになる。
 
     書き換えの道具の前のhook（hooks/stop_notice_hook.py）が呼ぶ。読んだ決定の控えはこのサーバーの
-    メモリにしか無いので、DBを直接読むhookからは分からない。
+    メモリにしか無いので、DBを直接読むhookからは分からない。deadline（UNIX時刻の秒）を過ぎていたら
+    hookはもう待っていないので、知らせ済みにせず何も渡さない。
     """
     origin_error = _check_origin(request)
     if origin_error is not None:
@@ -3837,6 +3839,9 @@ async def session_premise_changes(request: Request) -> JSONResponse:
     cli_session_id = await _read_string_field(request, "cli_session_id")
     if isinstance(cli_session_id, JSONResponse):
         return cli_session_id
+    deadline = (await request.json()).get("deadline")
+    if isinstance(deadline, (int, float)) and time.time() > deadline:
+        return JSONResponse({"text": None})
     try:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
             return JSONResponse({"text": premise_service.take_before_write(conn, cli_session_id)})

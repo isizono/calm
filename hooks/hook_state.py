@@ -270,6 +270,14 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # premise_timeout: 読んだ決定の変化をサーバーに聞いて時間切れになった時刻（hooks/stop_notice_hook.py）
+
+    def get_premise_timeout_at(self) -> int:
+        return self._read_int(self._path("premise_timeout"))
+
+    def set_premise_timeout_at(self, at: float) -> None:
+        self._write(self._path("premise_timeout"), str(int(at)))
+
     # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
     # （知らせが出力されてから消す。compact・resumeでも残す）
 
