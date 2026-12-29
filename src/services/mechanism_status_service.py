@@ -374,6 +374,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
             "session_id", "created_at", used="closed_at",
         ),
     ),
+    Mechanism(
+        "board-replies", "掲示板の返事を問いの窓へ届ける", "server",
+        _table_counts(
+            "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
+        ),
+    ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
     Mechanism(
         "search", "検索", "server",

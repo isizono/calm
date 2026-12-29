@@ -497,6 +497,13 @@ from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa:
 
 mcp.add_middleware(WarningDeliveryMiddleware())
 
+# 掲示板の返事・答えの頼み・期限の知らせを、相手の窓の次の応答の先頭に一度置く middleware を登録する
+from src.middleware.board_delivery_middleware import (  # noqa: E402
+    BoardDeliveryMiddleware,
+)
+
+mcp.add_middleware(BoardDeliveryMiddleware())
+
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
 from src.middleware.rule_update_middleware import (  # noqa: E402
@@ -1486,7 +1493,7 @@ def update_activity(
         if notice:
             result["stop_notice"] = (
                 f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
-                "その窓の次の書き換えの前に届けます。同じ指示の決定を重ねて書かなくてよい"
+                "その窓が次に書き換える前か、読んでいる間の数分おきの確かめで届けます。同じ指示の決定を重ねて書かなくてよい"
             )
     return answer.finish(result)
 

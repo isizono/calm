@@ -392,6 +392,13 @@ WHERE source IN ('write_auto_convert', 'bulk_migration')
 | closed_by_type | TEXT | YES | — | — |
 | closed_by_id | INTEGER | YES | — | — |
 | closed_session_id | TEXT | YES | — | — |
+| reply_by | TIMESTAMP | YES | — | — |
+| reply_by_told_at | TIMESTAMP | YES | — | — |
+| routed_activity_id | INTEGER | YES | — | — |
+| routed_match | TEXT | YES | — | — |
+| routed_at | TIMESTAMP | YES | — | — |
+| request_delivered_at | TIMESTAMP | YES | — | — |
+| request_delivered_session_id | TEXT | YES | — | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -406,7 +413,7 @@ CREATE TABLE board_questions (
     closed_at TIMESTAMP,
     closed_by_type TEXT CHECK (closed_by_type IN ('log', 'decision')),
     closed_by_id INTEGER,
-    closed_session_id TEXT,
+    closed_session_id TEXT, reply_by TIMESTAMP, reply_by_told_at TIMESTAMP, routed_activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL, routed_match TEXT, routed_at TIMESTAMP, request_delivered_at TIMESTAMP, request_delivered_session_id TEXT,
     CHECK ((closed_at IS NULL) = (closed_by_type IS NULL)),
     CHECK ((closed_at IS NULL) = (closed_by_id IS NULL))
 )
@@ -420,8 +427,12 @@ CREATE TABLE board_questions (
 |---|---|---|---|---|
 | log_id | INTEGER | NO | — | PK |
 | question_log_id | INTEGER | NO | — | — |
+| session_id | TEXT | YES | — | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| delivered_session_id | TEXT | YES | — | — |
 
 インデックス:
+- `idx_board_replies_undelivered` ON `board_replies`(question_log_id)
 - `idx_board_replies_question` ON `board_replies`(question_log_id)
 
 <details><summary>CREATE文（生成元migration）</summary>
@@ -430,7 +441,7 @@ CREATE TABLE board_questions (
 CREATE TABLE board_replies (
     log_id INTEGER PRIMARY KEY REFERENCES discussion_logs(id) ON DELETE CASCADE,
     question_log_id INTEGER NOT NULL REFERENCES board_questions(log_id) ON DELETE CASCADE
-)
+, session_id TEXT, delivered_at TIMESTAMP, delivered_session_id TEXT)
 ```
 
 </details>
