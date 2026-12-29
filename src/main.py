@@ -2842,8 +2842,8 @@ def audit_workflow(
 def get_mechanism_status(name: str | None = None, days: int = mechanism_status_service.DEFAULT_DAYS) -> dict:
     """Choose: CALMの仕組み（教訓の配達・警告・自動クローズ等）が動いているか、0件なのは壊れているのか・切ってあるのかを確かめたいとき（get mechanism status）。
 
-    仕組みごとに、有効か・今のつなぎ方で届くか・最後に動いた時・届いた数・使われた数・0件の訳
-    （zero_reason）と、手入れする物（upkeep）を返す。外すか直すかを決める前に引く。読み方はdocs/spec/mcp-tools.mdの2.45。
+    仕組みごとの有効・到達可否・最後に動いた時・届いた数・使われた数・0件の訳（zero_reason）と、
+    手入れする物（upkeep）を返す。外すか直すかの前に引く。読み方はdocs/spec/mcp-tools.mdの2.45。
 
     Args:
         name: 1つに絞る。"lessons"なら教訓1件ごとの結末も返す
