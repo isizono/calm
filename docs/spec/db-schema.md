@@ -172,6 +172,7 @@ erDiagram
 - stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
 - stop_check_target・stop_check_done・stop_check_seen・stop_checked_at は 0131 で追加（§3.54）
 - last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
+- description_updated_at は 0125 で追加。説明を最後に書き換えた時刻（`update_activity`の`description`と取り込みで進む。題の変更で「前の題」の行が足されるだけでは進めない）。NULL 許容の ADD COLUMN で、NULL なら created_at で代える。check_in が、説明より後に増えた決定を数えるのに使う
 
 関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）
 
@@ -639,12 +640,14 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - 既にended済みの行はheartbeat再送等で復活させない(`ON CONFLICT DO UPDATE ... WHERE ended_at IS NULL`によりno-opにする)。復活を許すと、supersededで閉じた旧世代の行に遅延したheartbeatが届いた際、新世代の生存行と`cli_session_id`が重複して部分一意索引違反になるため
 - `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。登録の届かない別の機械の起動器も、ツール呼び出しに添える目印のヘッダー(`X-Calm-Marks`、§3.41)で`harness`・`host`を送り、空いていれば埋める。サブエージェントの呼び出しは親の行として扱う。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
-- `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない
+- `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない（プロセスの生存を確かめる下の`repair_alive_sessions`だけが戻す）
 - `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
 - 生きている判定は「閉じておらず、`last_heartbeat_at`と`last_tool_call_at`の新しい方が1時間(`session_ledger_service.IDLE_TIMEOUT_SEC`)以内」。どちらも1時間無い行は、ツール呼び出しの書き込みのついでに5分に1回まで走る掃除(`close_idle_sessions`)が`ended_reason='ttl'`で閉じ、返していない警告を窓が閉じたときと同じく数える(心拍を送らない接続の行はin-memoryのliveness reaperが見ないため)
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。ただし最後のツール呼び出しが1時間以内の行は閉じない(心拍を送らないリモートの行を誤って閉じないため)。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
+- `activity_entered_at`は`last_checkin_activity_id`の作業に入った時刻（ミリ秒まで）。同じ作業に入り直しても進めず、つなぎ直しで替わった行は同じ会話の前の行から引き継ぐ（`last_checkin_at`は入り直すたびに進むので、どちらの窓が先に入ったかを決められない）。NULLの行は`last_checkin_at`で代える
+- 作業を作る・入る応答に相手の窓を載せるとき(`session_ledger_service.repair_alive_sessions`)は、終わり扱いの行でも、このマシンのCLIのプロセスが生きていて会話識別子が同じなら、`ended_at`/`ended_reason`を外して`last_heartbeat_at`を今にする。推測でなくプロセスを確かめた結果なので、`unregister`・`superseded`の行も戻す。同じ会話の別の行が生きていれば戻さず、その行に作業が無いときだけ`last_checkin_*`と`activity_entered_at`を写す
 
-関連 migration: 0078_add_sessions, 0086_sessions_add_stale_on_startup_reason, 0106_sessions_last_human_prompt_at
+関連 migration: 0078_add_sessions, 0086_sessions_add_stale_on_startup_reason, 0106_sessions_last_human_prompt_at, 0125_overlap_entered_at
 
 カラム一覧・インデックス: `db-schema-tables.md` の `sessions` 節参照。
 

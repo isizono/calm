@@ -65,6 +65,7 @@ from src.services import (
     lost_ask_service,
     material_service,
     mechanism_status_service,
+    near_activity_service,
     overview_service,
     pin_service,
     precedent_pull_service,
@@ -1360,7 +1361,8 @@ def add_activity(
         check_in: 作成後にcheck_inするか（既定True）
 
     Returns:
-        作成されたアクティビティ。check_in=Trueならcheck_in_result（check_inツールと同じ最終化を通す）を含む
+        作成されたアクティビティ。check_in=Trueならcheck_in_resultを含む。
+        近い作業は最初のキーnear_activitiesに付く
     """
     if err := require_domain_tag(tags):
         return err
@@ -1368,15 +1370,25 @@ def add_activity(
     hint = {"human_voice_hint": human_voice.ADD_ACTIVITY_HINT}
     caller = get_caller_session_id()
     first = first_write_service.is_first(caller, when_unknown=True)
-    reserved = {**hint, first_write_service.KEY: "x" * first_write_service.RESERVE_CHARS} if first else hint
+    reserved = {**hint, near_activity_service.KEY: "x" * near_activity_service.RESERVE_CHARS}
+    if first:
+        reserved[first_write_service.KEY] = "x" * first_write_service.RESERVE_CHARS
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
         check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **reserved}),
     )
     if "check_in_result" in result:
         _attach_checkin_extras_on_success(result["check_in_result"])
-    if "error" not in result and first:
-        result = first_write_service.attach(result, caller, "add_activity", [("activity", result["activity_id"])])
+    if "error" not in result:
+        # 記録役は作業を進めないので、相手の窓との段取りは決めさせない
+        near = None if is_record_only_caller() else near_activity_service.lookup(result["activity_id"], caller)
+        if first:
+            result = first_write_service.attach(
+                result, caller, "add_activity", [("activity", result["activity_id"])],
+                shown=[(r["type"], r["id"]) for r in near["records"]] if near else None,
+            )
+        if near:
+            result = {near_activity_service.KEY: near, **result}
     if "error" not in result and human_voice.first_time(caller, "add_activity"):
         result.update(hint)
     if "error" not in result and not check_in:
@@ -1918,9 +1930,9 @@ def check_in(
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
-        control.title_checkは題を中身に合わせて付け直す案内。
         control.repeat_questionsは直していない二度聞き。作業の前に直して閉じる。
         env.session.alias_collisionがtrueならユーザーに伝える。
+        最初のキーnear_activitiesは近い作業と窓。
     """
     flavor = _normalize_flavor(flavor)
     session_id = get_caller_session_id()
@@ -1945,6 +1957,11 @@ def check_in(
         if notice:
             result["stop_notice"] = notice["note"]
     _attach_checkin_extras_on_success(result)
+    # サブエージェントは親の作業の一部をし、記録役は作業を進めないので、相手の窓との段取りは決めさせない
+    if "error" not in result and current_agent_id() is None and not is_record_only_caller():
+        near = near_activity_service.lookup(activity_id, session_id, include_same=True)
+        if near:
+            result = {near_activity_service.KEY: near, **result}
     return result
 
 

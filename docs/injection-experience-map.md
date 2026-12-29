@@ -27,6 +27,7 @@ check_inを呼ばないセッションには、一覧とDB異常の警告は届�
 | 節 | 予算（字） | 保証種別 | 備考 |
 |---|---:|---|---|
 | env.alerts（DB異常減少の警告） | 上限なし（異常時のみ） | complete | 正常時は無し |
+| near_activities（近い作業と相手の窓） | 近い作業2件＋同じ作業1件、窓は作業ごとに2つ（`near_activity_service.MAX_ACTIVITIES`・`MAX_WINDOWS`） | selected | check_inと`add_activity`の応答の最初のキー。題と説明の近い作業を最後に動いた時刻つきで出し、生きた窓がいれば名前・話しかけ方・どちらが先に入ったかを添える。窓がいるときは段取りの決め方の案内も付く。無ければ非表示。check_inではサブエージェントに付けない |
 | env.nearby_sessions（近くにいる他のセッション） | 最大5件（`session_roster_service.NEARBY_MAX`） | selected | check_inのたびに付く（サブエージェントには付けない）。セッション台帳で生きている他のセッションを、同じ作業→近いトピック→最後に動いた順に並べ、ランタイム・機械・作業の題・別名・最後に動いてからの分を出す。いなければ非表示 |
 | 応答の末尾の「共有意識」（同じものを触っている別のセッション） | 1回の応答に最大2件（`session_notes_service.PER_RESPONSE_MAX`）、急ぎを除いて1セッション1日5件（`PER_DAY_MAX`） | selected | 全ツールの応答。check_in・目印の変化の後に応答の外で突き合わせ、強い一致があるときだけ、次のツール呼び出しに1件1〜2行で付く（サブエージェントには付けない）。障害の対応が重なった急ぎは両方のセッションに付き、どちらが続けるかを相手と決めるよう促す。無ければ非表示 |
 | env.notices: 自動クローズ | 0（閉じたものがあるときだけ ≤400、`config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS`） | selected+remainder | 14日（`config.ONEOFF_AUTOCLOSE_DAYS`、0で無効）以上動きの無い一回きりの相談・調査、30日（`config.STALE_AUTOCLOSE_DAYS`、0で無効）以上動きの無い止まった作業（続いているプロジェクトでないdomainのもの）、60日（`config.PROJECT_STALE_DAYS`、0で無効）以上動きの無い開発の作業（続いているプロジェクトのdomainのもの）を一覧の前に閉じ（いまcheck_inしているアクティビティと、`config.AUTOCLOSE_KEEP_DOMAINS`のdomainの作業は除く）、題名と閉じ方（completed/shelved）を閉じた回にだけ出す。予算に収まらない分は「他N件」に畳む |

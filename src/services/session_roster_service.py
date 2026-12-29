@@ -192,9 +192,20 @@ def _parents_of(conn: sqlite3.Connection, activity_id: int) -> set[int]:
     }
 
 
-def _orch_family(conn: sqlite3.Connection, activity_id: int) -> set[int]:
-    """名簿に出さない作業: 自分のorch（親）とその子（兄弟）、自分の子。自分の作業は含めない。"""
+def _orch_family(conn: sqlite3.Connection, activity_id: int, *, except_tag: str | None = None) -> set[int]:
+    """名簿に出さない作業: 自分のorch（親）とその子（兄弟）、自分の子。自分の作業は含めない。
+
+    except_tag: この素タグの付いた親は数えない（自動の束は手分けではないので、その子同士は隠さない）。
+    """
     parents = _parents_of(conn, activity_id)
+    if except_tag and parents:
+        parents -= {
+            row["activity_id"] for row in conn.execute(
+                f"SELECT at.activity_id FROM activity_tags at JOIN tags t ON t.id = at.tag_id "
+                f"WHERE t.namespace = '' AND t.name = ? AND at.activity_id IN ({_ids_sql(parents)})",
+                (except_tag,),
+            )
+        }
     family = parents | _children_of(conn, parents) | _children_of(conn, {activity_id})
     family.discard(activity_id)
     return family
