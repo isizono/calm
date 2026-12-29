@@ -46,8 +46,9 @@ class MechanismNoticeMiddleware(Middleware):
                     if caller_takes_orphans(conn, get_caller_session_id()):
                         line = mechanism_status_service.take_notice(conn)
                         if line:
-                            prepend(result, NOTICE_KEY, line)
+                            # 出した時刻を残せなければ出さない（残せない間、毎回出続けるのを避ける）
                             conn.commit()
+                            prepend(result, NOTICE_KEY, line)
         except Exception:  # noqa: BLE001
             logger.warning("adding the upkeep notice failed", exc_info=True)
         return result

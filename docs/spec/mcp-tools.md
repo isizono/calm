@@ -355,8 +355,9 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `name`・`label`・`enabled`・`switch`（切り替えのある仕組みだけ。入れ方）
 - `reaches_this_connection`: 今のつなぎ方で届くか。`connection.kind`は`remote`（リモートサーバー）・`hookless`（起動器を通らないHTTPの接続）・`claude_code`・`codex`・`local`（手元で種類が分からない）
 - `counting`: 数えているか。`false`なら以下の数のキーは無い（0件とは書かない）
-- `last_run_at`・`delivered: {recent, total, recent_by: {human, automatic, unknown}}`・`used: {recent, total}`（使われたかを残していなければ`null`）。`recent`は`days`日の間の数。`recent_by`は届いた先の窓で分ける。`human`は人の発話があった窓、`automatic`は無人実行・サブエージェントと自動で動いた分、`unknown`はどちらとも言えない窓
-- `enough_data`: 期間内に20回以上届いたか。`false`の間は外す判断に使わない
+- `last_run_at`・`delivered: {recent, total, recent_by: {human, automatic, unknown}}`・`used: {recent, total}`（使われたかを残していなければ`null`）。`recent`は`days`日の間の数。`recent_by`は届いた先の窓で分ける。`human`は人の発話があった窓、`automatic`は無人実行・サブエージェントと自動で動いた分、`unknown`はどちらとも言えない窓。`skill-cards`には本文ごと届けた回数`inlined_total`も付く（開く必要が無い分なので、開かれた数と比べるときは除く）
+- `lessons`は、いつ・どの窓に届いたかの履歴を持たないので、期間内に届いていれば`recent`は`null`で`recent_by`は無い。代わりに`total_by`（通算の回数を窓で分けたもの。分け始める前の分は`unknown`）と`since_review`（最後の手入れの後の回数）を返す。`used.total`は、手入れの後にやめた・直した回数
+- `enough_data`: 期間内に20回以上届いたか（`lessons`は手入れの後に20回以上届いたか）。`false`の間は外す判断に使わない
 - `zero_reason`・`detail`: 期間内に0件のとき、または数えていないときの訳
 - `not_counted_on`: 数に入っていないつなぎ方
 
@@ -366,9 +367,15 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 |---|---|
 | `switched_off` | 切ってある |
 | `not_reachable` | 今のつなぎ方では届かない |
-| `not_counted` | 数えていない（回数を残していない仕組みと、利用の記録を切っている仕組み。教訓は、配達1回ごとの記録を始めてからまだ1件も配っていないとき） |
-| `unexplained` | 使う場面はあったのに動いた跡が無い（壊れている疑い）。hookの仕組みでは、手元のClaude Codeの窓が使われているのにhookが動いた跡が無いとき |
+| `not_counted` | 数えていない（回数を残していない仕組みと、利用の記録を切っている仕組み。記録を始めてからまだ1件も無いときも） |
+| `unexplained` | 使う場面はあったのに動いた跡が無い（壊れている疑い）。何を場面と数えるかは下 |
 | `no_occasion` | 使う場面が来ていない |
+
+`unexplained`にする場面:
+- `lessons`: 手元のClaude Codeの窓に期間内に発話があったのに、hookが動いた跡が無い（発話の時刻が一度も残っていない窓は、ツールを使った時刻で見る）
+- `skill-cards`: カードができた後に人の発話があったのに、カードのhookが動いた跡が無い
+- `warnings`: 人の声の決定の警告が出てから1日以上たち、相手の作業を開いている窓がその後に道具を使ったのに、届いていない
+- `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
 - いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`close-answers`
@@ -377,7 +384,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 
 ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`だけは、最近動いた跡があれば有効とみなす）。
 
-**教訓の結末**（`lessons`の`outcomes`。`name="lessons"`なら教訓1件ごとの`lessons`にも付く）: `stopped`（やめた）・`fixed`（直した）・`unchanged`（そのまま）・`unknown`（不明）。`hooks/feedback_hook.py`が、配った後に同じ窓で次のツールを使う直前に決める。
+**教訓の結末**（`lessons`の`outcomes`。`name="lessons"`なら教訓1件ごとの`lessons`にも付く。最後の手入れの後の回数）: `stopped`（やめた）・`fixed`（直した）・`unchanged`（そのまま）・`unknown`（不明）。`hooks/feedback_hook.py`が、配った後に同じ窓で次のツールを使う直前に決める。
 - 同じ引数でもう一度なら`unchanged`。狙い（ファイルのパス、コマンドの最初の2語、ほかはツール名）が同じで引数が違えば`fixed`、ただし止める教訓にまた当たるなら`unchanged`。狙いの違う呼び出しが5回続いたら`stopped`
 - 発話と自分の出力文に届く教訓は、従ったかをツールの使い方から見られないので、いつも`unknown`。決まる前に窓が終わった分も`unknown`
 - 言い換えただけのコマンドを`fixed`と取り違えるなど、誤ることがある

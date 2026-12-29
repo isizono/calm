@@ -362,6 +362,16 @@ def _apply_delete(conn: sqlite3.Connection, name: str, existing, read_mark) -> i
     return existing["id"]
 
 
+def _start_counts_over(conn: sqlite3.Connection, entry_id: int) -> None:
+    """手入れをした（直した・見直した結果を残した）ので、手入れの後の回数をここから数え直す。"""
+    conn.execute(
+        "UPDATE feedback_entries SET reviewed_delivered = delivered_count, reviewed_overridden = overridden_count, "
+        "outcome_stopped = 0, outcome_fixed = 0, outcome_unchanged = 0 WHERE id = ?",
+        (entry_id,),
+    )
+    conn.execute("DELETE FROM feedback_outcome_waits WHERE entry_id = ?", (entry_id,))
+
+
 def _apply_update(
     conn: sqlite3.Connection, name: str, existing, body, ref, strength, timing, condition, read_mark
 ) -> tuple[int, dict]:
@@ -390,11 +400,11 @@ def _apply_update(
     normalized = _validate_content(strength, timing, condition)
     conn.execute(
         """UPDATE feedback_entries
-           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, updated_at = CURRENT_TIMESTAMP,
-               reviewed_delivered = delivered_count, reviewed_overridden = overridden_count
+           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ?""",
         (body, ref, strength, timing, json.dumps(normalized, ensure_ascii=False), existing["id"]),
     )
+    _start_counts_over(conn, existing["id"])
     return existing["id"], normalized
 
 
@@ -445,11 +455,11 @@ def _apply_create(
         conn.execute(
             """UPDATE feedback_entries
                SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?,
-                   deleted_at = NULL, updated_at = CURRENT_TIMESTAMP,
-                   reviewed_delivered = delivered_count, reviewed_overridden = overridden_count
+                   deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
                WHERE id = ?""",
             (body, ref, strength, timing, condition_json, existing["id"]),
         )
+        _start_counts_over(conn, existing["id"])
         return existing["id"], normalized
 
     cur = conn.execute(
@@ -593,12 +603,7 @@ def add_feedback_note(name: str, kind: str, body: str) -> dict:
             (entry_id, kind, body),
         )
         if kind == "note":
-            # 見直した結果を残したので、手入れの後の回数をここから数え直す
-            conn.execute(
-                "UPDATE feedback_entries SET reviewed_delivered = delivered_count, "
-                "reviewed_overridden = overridden_count WHERE id = ?",
-                (entry_id,),
-            )
+            _start_counts_over(conn, entry_id)
         note_row = conn.execute(
             "SELECT id, kind, body, created_at FROM feedback_notes WHERE id = ?", (cur.lastrowid,)
         ).fetchone()

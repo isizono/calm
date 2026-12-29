@@ -68,12 +68,12 @@ def _lesson(name: str = "no-force-push", delivered: int = 0, overridden: int = 0
     _run("UPDATE feedback_entries SET delivered_count = ?, overridden_count = ? WHERE name = ?", delivered, overridden, name)
 
 
-def _delivery(session: str, outcome: str | None, count: int = 1) -> None:
-    for _ in range(count):
-        _run(
-            "INSERT INTO feedback_deliveries (entry_id, session_id, timing, outcome) VALUES (1, ?, 'pre_tool', ?)",
-            session, outcome,
-        )
+def _card() -> None:
+    result = skill_card_service.write_skill_card(
+        action="create", name="release", title="リリースする", body="手順", summary="リリースの手順", kind="skill",
+        triggers={"keywords": ["リリース"]}, origin="ai", tags=["domain:test"],
+    )
+    assert result["ok"], result
 
 
 def _call(tool: str, **arguments) -> dict:
@@ -133,6 +133,39 @@ def test_silent_hook_is_told_apart_from_no_occasion():
     assert _status("lessons")["zero_reason"] == "no_occasion"
 
 
+def test_long_work_after_the_last_prompt_is_not_a_silent_hook():
+    _lesson()
+    _hook_ran(days_ago=8)
+    _run("UPDATE sessions SET last_human_prompt_at = datetime('now', '-8 days')")
+    assert _upkeep() == []
+    _run("UPDATE sessions SET last_human_prompt_at = NULL")
+    assert len(_upkeep()) == 1
+
+
+def test_new_card_is_not_reported_as_broken_before_the_next_prompt(monkeypatch):
+    monkeypatch.setenv("CALM_BETA", "skill-cards")
+    _hook_ran()
+    _run("UPDATE sessions SET last_human_prompt_at = datetime('now', '-1 hour')")
+    _card()
+    assert _status("skill-cards")["zero_reason"] == "no_occasion"
+    _run("UPDATE skill_cards SET created_at = datetime('now', '-2 hours')")
+    assert _status("skill-cards")["zero_reason"] == "unexplained"
+
+
+@pytest.mark.parametrize(
+    ("human_voice", "tool_days_ago", "reason"),
+    [(1, 0, "unexplained"), (0, 0, "no_occasion"), (1, 4, "no_occasion")],
+)
+def test_warning_is_unexplained_only_when_it_was_due(activity, human_voice, tool_days_ago, reason):
+    _run("INSERT INTO decisions (title, decision, reason) VALUES ('決定', '決めた', 'わけ')")
+    _run(
+        "INSERT INTO warnings (decision_id, role, activity_id, human_voice, created_at) "
+        "VALUES ((SELECT MAX(id) FROM decisions), 'partner', ?, ?, datetime('now', '-3 days'))", activity, human_voice,
+    )
+    _opened(activity, days_ago=5, last_tool_days_ago=tool_days_ago)
+    assert _status("warnings")["zero_reason"] == reason
+
+
 def test_totals_from_before_the_delivery_record_are_not_reported_as_zero():
     _lesson(delivered=5)
     _hook_ran()
@@ -140,11 +173,22 @@ def test_totals_from_before_the_delivery_record_are_not_reported_as_zero():
     assert (entry["zero_reason"], entry["delivered"]["total"]) == ("not_counted", 5)
 
 
-def test_answered_question_nobody_picked_up_is_unexplained():
+def _opened(activity_id: int, days_ago: int, last_tool_days_ago: int = 0) -> None:
+    _run(
+        "UPDATE sessions SET last_checkin_activity_id = ?, last_checkin_at = datetime('now', ?), "
+        "last_tool_call_at = datetime('now', ?)", activity_id, f"-{days_ago} days", f"-{last_tool_days_ago} days",
+    )
+
+
+def test_answer_is_unexplained_only_after_someone_opened_the_work_and_left_it(activity):
     _run(
         "INSERT INTO asks (question, fingerprint, status, answer_body, answered_at) "
         "VALUES ('どちらにする?', 'f', 'answered', 'A', datetime('now', '-3 days'))"
     )
+    _run("INSERT INTO ask_blocks (ask_id, activity_id) VALUES (1, ?)", activity)
+    _opened(activity, days_ago=5)
+    assert _status("answer-handover")["zero_reason"] == "no_occasion"
+    _opened(activity, days_ago=2)
     assert _status("answer-handover")["zero_reason"] == "unexplained"
     _run("UPDATE asks SET triage = 'dismiss', triaged_at = CURRENT_TIMESTAMP, status = 'dismissed'")
     entry = _status("answer-handover")
@@ -165,21 +209,34 @@ def test_usage_is_counted_only_when_telemetry_is_on(monkeypatch):
     assert on["delivered"] == {"recent": 1, "total": 1, "recent_by": {"human": 1, "automatic": 0, "unknown": 0}}
 
 
-def test_deliveries_are_split_by_who_was_in_the_window():
-    _lesson(delivered=6)
-    _session("bridge-2", "cli-2", mode="headless")
-    _session("bridge-3", "cli-3", human=False)
-    _delivery(CLI, "fixed", 2)
-    _delivery(f"{CLI}:agent-1", "stopped")
-    _delivery("cli-2", "unchanged")
-    _delivery("cli-3", None)
-    _delivery("gone", "unknown")
+def test_lesson_counts_have_no_history_but_tell_kind_of_window_and_outcome():
+    _hook_ran()
+    _lesson(delivered=30)
+    _run(
+        "UPDATE feedback_entries SET last_delivered_at = CURRENT_TIMESTAMP, delivered_human = 5, delivered_automatic = 3, "
+        "reviewed_delivered = 20, outcome_stopped = 1, outcome_fixed = 2, outcome_unchanged = 1"
+    )
     result = _call("get_mechanism_status", name="lessons")
     (entry,) = result["mechanisms"]
-    assert entry["delivered"] == {"recent": 6, "total": 6, "recent_by": {"human": 2, "automatic": 2, "unknown": 2}}
-    assert entry["outcomes"] == {"stopped": 1, "fixed": 2, "unchanged": 1, "unknown": 2}
-    assert (entry["used"]["recent"], entry["enough_data"]) == (3, False)
+    assert "zero_reason" not in entry
+    assert entry["delivered"] == {"recent": None, "total": 30}
+    assert entry["total_by"] == {"human": 5, "automatic": 3, "unknown": 22}
+    assert entry["outcomes"] == {"stopped": 1, "fixed": 2, "unchanged": 1, "unknown": 6}
+    assert (entry["used"]["total"], entry["since_review"], entry["enough_data"]) == (3, 10, False)
     assert result["lessons"][0]["outcomes"] == entry["outcomes"]
+    _run("UPDATE feedback_entries SET last_delivered_at = datetime('now', '-40 days')")
+    (entry,) = _call("get_mechanism_status", name="lessons")["mechanisms"]
+    assert (entry["delivered"]["recent"], entry["zero_reason"]) == (0, "no_occasion")
+
+
+def test_counts_are_split_by_who_was_in_the_window(monkeypatch):
+    monkeypatch.setenv("CALM_TELEMETRY", "true")
+    assert _status("search")["zero_reason"] == "not_counted"
+    _session("bridge-2", "cli-2", mode="headless")
+    _session("bridge-3", "cli-3", human=False)
+    for caller in (BRIDGE, BRIDGE, f"{BRIDGE}:agent-1", "bridge-2", "bridge-3", "gone"):
+        _run("INSERT INTO search_telemetry (query, parameters, result_count, caller_session_id) VALUES ('q', '{}', 1, ?)", caller)
+    assert _status("search")["delivered"]["recent_by"] == {"human": 2, "automatic": 2, "unknown": 2}
 
 
 def test_automatic_closes_are_counted_as_automatic():
@@ -226,6 +283,9 @@ def test_repeated_stumble_needs_upkeep_after_a_day():
         "VALUES (1, 'stumble', '前にもやった', datetime('now', '-2 days'))"
     )
     assert len(_upkeep()) == 1
+    assert feedback_service.add_feedback_note("no-force-push", "note", "直した")["ok"]
+    assert feedback_service.add_feedback_note("no-force-push", "stumble", "直した後にまた")["ok"]
+    assert _upkeep() == []
 
 
 def test_hook_that_stopped_running_needs_upkeep():
@@ -238,11 +298,7 @@ def test_hook_that_stopped_running_needs_upkeep():
 def test_card_never_opened_after_many_pointers_needs_upkeep(monkeypatch):
     monkeypatch.setenv("CALM_BETA", "skill-cards")
     _hook_ran()
-    result = skill_card_service.write_skill_card(
-        action="create", name="release", title="リリースする", body="手順", summary="リリースの手順", kind="skill",
-        triggers={"keywords": ["リリース"]}, origin="ai", tags=["domain:test"],
-    )
-    assert result["ok"], result
+    _card()
     _run("UPDATE skill_cards SET updated_at = datetime('now', '-2 days')")
     for i in range(20):
         _run("INSERT INTO skill_card_deliveries (session_id, card_id, prompt_seq, mode) VALUES (?, 1, ?, 'pointer')", CLI, i)
@@ -276,6 +332,15 @@ def test_notice_comes_first_when_opening_work_and_only_once_a_week(needs_upkeep,
     assert NOTICE_KEY not in _call("check_in", activity_id=activity)
     _run("UPDATE mechanism_notices SET shown_at = datetime('now', '-8 days')")
     assert NOTICE_KEY in _call("check_in", activity_id=activity)
+
+
+def test_notice_is_not_shown_when_it_cannot_be_remembered(needs_upkeep, activity):
+    _run(
+        "CREATE TRIGGER no_notice BEFORE INSERT ON mechanism_notices BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+    )
+    opened = _call("check_in", activity_id=activity)
+    assert "error" not in opened
+    assert NOTICE_KEY not in opened
 
 
 def test_notice_moves_on_to_what_was_not_shown_yet(needs_upkeep, activity):
