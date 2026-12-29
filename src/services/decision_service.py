@@ -11,6 +11,7 @@ from src.services import (
     near_decision_service,
     own_rule_writes,
     subject_service,
+    validity_service,
     wait_evidence_service,
     warning_service,
 )
@@ -113,7 +114,7 @@ _ACTIVITY_TOPICS_MAX = 10
 
 _ITEM_KEYS = (
     "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
-    "supersedes", "ask", "answers_asks", "closes_questions", "reflect",
+    "supersedes", "ask", "answers_asks", "closes_questions", "reflect", "validity",
 )
 
 
@@ -166,6 +167,7 @@ def add_decisions(
               {target, done, activity_id?}。その作業（省略時は呼び出した窓が開いている作業）の未判定の
               goalに、反映を確かめるclaudeの条件を1つ足す。created要素に reflect_wait が付く。
               無いのに仕組みを外す・変えると読める決定には、応答トップレベルの reflect_request で求める
+            - validity (dict, optional): いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
@@ -248,6 +250,7 @@ def add_decisions(
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
                 reflect = done_check_service.parse_reflect(item.get("reflect"))
+                validity = validity_service.parse(item.get("validity"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -383,6 +386,7 @@ def add_decisions(
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
                 )
+                validity = validity_service.save_with_conn(conn, "decision", decision_id, validity, caller_session_id)
 
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")
@@ -471,6 +475,8 @@ def add_decisions(
                     created_item["reflect_wait"] = reflect_wait
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
+                if validity:
+                    created_item["validity"] = validity
                 if item.get("ask") is None:
                     created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)

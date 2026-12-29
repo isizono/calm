@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0132）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0142）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1526,6 +1526,41 @@ CREATE TABLE precedent_telemetry (
     decisions_total INTEGER NOT NULL,
     full_count INTEGER NOT NULL,
     timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### record_validity
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| record_type | TEXT | NO | — | PK |
+| record_id | INTEGER | NO | — | PK |
+| as_of | TEXT | YES | `NULL` | — |
+| valid_until | TEXT | YES | `NULL` | — |
+| versions | TEXT | YES | `NULL` | — |
+| told_by | TEXT | YES | `NULL` | — |
+| session_id | TEXT | YES | `NULL` | — |
+| created_at | TEXT | NO | `strftime('%Y-%m-%d %H:%M:%S', 'now')` | — |
+| updated_at | TEXT | NO | `strftime('%Y-%m-%d %H:%M:%S', 'now')` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE record_validity (
+    record_type TEXT NOT NULL CHECK (record_type IN ('decision', 'log', 'material')),
+    record_id   INTEGER NOT NULL,
+    as_of       TEXT DEFAULT NULL,
+    valid_until TEXT DEFAULT NULL,
+    versions    TEXT DEFAULT NULL,
+    told_by     TEXT DEFAULT NULL,
+    session_id  TEXT DEFAULT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
+    PRIMARY KEY (record_type, record_id)
 )
 ```
 

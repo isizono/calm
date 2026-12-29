@@ -420,7 +420,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`record-validity`（欄を書いた記録の数。4.1ab節）
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
 - 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
@@ -636,6 +636,34 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 **後の記録の当て方**: 確かめ方のある条件の`later_records`（4.1b）は、文の語ではなく見る対象で当てる。PRは`リポジトリ/pull/番号`か`#番号`、ほかのアドレスはその字面を含む記録だけ。アドレスの無い対象は、対象の語を2つ以上（1つしか無ければ1つ）含み、うち1つが珍しい語の記録だけ。対象に触れない言い換えの報告は拾えない。
 
 **決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
+
+### 4.1ab 記録がいつまで・どの版で通じるか（validity / validity_note / validity_request）
+
+資材・決定・ログに持たせる欄。`add_material`の引数`validity`と、`add_logs`・`add_decisions`の`items[].validity`で書くときに付け、もう書いた記録には`set_validity`で付ける・直す・消す。
+
+| キー | 値 |
+|---|---|
+| `as_of` | いつ時点の話か（`YYYY-MM-DD`） |
+| `valid_until` | 終わりの日（`YYYY-MM-DD`。この日まで有効） |
+| `versions` | 前提の版。`{道具の名前: 版}`で5つまで。CALMの版に`"current"`と書くと、いま動いているサーバーの版に置き換えて残す |
+| `told_by` | 外の人の話を写したとき、誰・どこの話か（60字まで） |
+
+知らないキー・日付でない値・`as_of`より前の`valid_until`は`VALIDATION_ERROR`（一括の道具ではitemエラー）で、記録も作らない。`set_validity`は渡さなかった欄を前のまま残し、`""`か`{}`を渡した欄を消す。取り下げた記録には`NOT_FOUND`。
+
+**読むとき**（`validity_note`）: 次に当たる記録の行の先頭に1行を付ける。検索の順位は変えず、隠しもしない。
+- 終わりの日を過ぎている
+- 前提のCALMの版が、いま動いている版と違う。`1.12.0`のような番号どうしなら、書いた版の方が古いときだけ。前に動いていた版なら、いつまで動いていたかも出す
+- 外の人の話で、どの版でのことか書かれていない（「今の版では未確認」）
+- ほかの道具の版が書いてある。今の版と比べられないので、書いてあることを出すだけで、⚠は付けない
+
+付くのは`get_material`・`get_by_ids`・`search`・`find_answers`・`check_in`（`context`の資材・決定・最新のログ、`anchor.pinned`、`catalog.logs`、`control.new_logs`）・`get_decisions`・`get_logs`・`get_timeline`・`pull_precedents`の行。`check_in`で本文を省いてスタブにした行にも残す。`get_material`と`get_by_ids`は、欄の値`validity`も返す。`get_map`と、書き込みに添える`related_records`には付かない。
+
+**書いたとき**（`validity_request`）: 欄を付けずに書いた記録（`update_material`は`content`を直したとき）の文に、後で変わりそうな言い回しがあれば、当たった語と対象を並べて`set_validity`で付けるよう頼む。書き込みは断らない。
+- どの種類でも: まだ来ていない日を指す「〜まで」（「〜までに」は仕事の締め切りなので除く）、「来週まで」「復旧するまで」など、「〜さんによると」など
+- 資材だけ: 題の「手順」「やり方」など、本文の`1.2.3`の形の版、外の記事・issue・投稿などを指す`source`
+- `told_by`があるのに`versions`が無い記録には、分かれば版を書くよう頼む
+
+`update_material`で本文を直しても欄は前のまま残る。過ぎた日や古い版が残っていれば、応答の`validity_note`で欄も直すよう知らせる。記録だけの呼び出しには頼まない。
 
 ### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
 

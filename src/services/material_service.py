@@ -8,7 +8,7 @@ from typing import Literal
 import yaml
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service
+from src.services import subject_service, validity_service
 from src.services.citations_service import (
     apply_raw_to_cite_conversion,
     upsert_citations_for_owner_with_conn,
@@ -154,6 +154,7 @@ def add_material(
     source: str,
     related: list[dict] | None = None,
     caller_session_id: str | None = None,
+    validity: dict | None = None,
 ) -> dict:
     """
     資材を追加する
@@ -169,6 +170,7 @@ def add_material(
             例: [{"type": "activity", "ids": [123]}, {"type": "decision", "ids": [10]}]
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
+        validity: いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照、optional）
 
     Returns:
         作成された資材情報。related_records（類似する既存記録上位3件
@@ -213,6 +215,11 @@ def add_material(
         if err:
             return err
 
+    try:
+        parsed_validity = validity_service.parse(validity)
+    except ValueError as e:
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
+
     conn = get_connection()
     try:
         result = _add_material_with_conn(conn, title, content, tags, source, related=related)
@@ -221,6 +228,13 @@ def add_material(
             return result
 
         material_id = result["material_id"]
+        try:
+            saved_validity = validity_service.save_with_conn(
+                conn, "material", material_id, parsed_validity, caller_session_id
+            )
+        except ValueError as e:
+            conn.rollback()
+            return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
         subject_service.autolink_in_write_with_conn(conn, [("material", material_id)])
         conn.commit()
 
@@ -245,7 +259,10 @@ def add_material(
             caller_session_id=caller_session_id,
         )
 
-        return {"material_id": material_id, "related_records": related_records}
+        response = {"material_id": material_id, "related_records": related_records}
+        if saved_validity:
+            response["validity"] = saved_validity
+        return response
 
     except RelationEndpointNotFoundError as e:
         conn.rollback()
@@ -611,7 +628,9 @@ def get_material(material_id: int, include_retracted: bool = False) -> dict:
         # タグを取得
         tag_strings = get_entity_tags(conn, "material_tags", "material_id", material_id)
 
-        return _material_to_response(row_to_dict(row), tag_strings)
+        result = _material_to_response(row_to_dict(row), tag_strings)
+        validity_service.attach(conn, [result], "material", with_fields=True)
+        return result
 
     except Exception as e:
         return {
@@ -694,6 +713,7 @@ def _build_frontmatter(
     related: list[dict],
     created_at: str,
     updated_at: str,
+    validity: dict | None = None,
 ) -> str:
     """YAML frontmatter 文字列（`---\\n...\\n---\\n`）を返す。"""
     data = {
@@ -704,6 +724,7 @@ def _build_frontmatter(
         "related": related,
         "created_at": created_at,
         "updated_at": updated_at,
+        **({"validity": validity} if validity else {}),
     }
     body = yaml.safe_dump(
         data,
@@ -741,6 +762,7 @@ def export_material_to_file(material_id: int, dest_path: str | None = None) -> d
         material = row_to_dict(row)
         tags = get_entity_tags(conn, "material_tags", "material_id", material_id)
         related = _get_material_relations_with_conn(conn, material_id)
+        validity = validity_service.get_with_conn(conn, "material", material_id)
     except Exception as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
@@ -756,6 +778,7 @@ def export_material_to_file(material_id: int, dest_path: str | None = None) -> d
         related=related,
         created_at=material["created_at"],
         updated_at=material.get("updated_at") or material["created_at"],
+        validity=validity,
     )
     body = f"{frontmatter}\n# {title}\n\n{content}"
     if not body.endswith("\n"):

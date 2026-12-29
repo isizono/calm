@@ -930,6 +930,22 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
 
+### 3.65 record_validity
+
+資材・決定・ログの1件ごとに、いつ時点の話か・終わりの日・前提の版を持つ（`src/services/validity_service.py`、使い方は`mcp-tools.md` §4.1ab）。欄を付けた記録にだけ行がある。
+
+補足:
+- `record_type`・`record_id`の組が主キーで、記録1件に高々1行。記録の種類をまたぐのでFKは張らない（記録は取り下げるだけで消えない）
+- `as_of`・`valid_until`は`YYYY-MM-DD`。`valid_until`の日まで有効で、過ぎたかはサーバーのある機械の日付で見る
+- `versions`は`{道具の名前: 版}`のJSON。CALM自身の名前は`calm`に揃え、`current`と書かれた版は書いたときに動いていた版（`server_versions.version`と同じ文字列）に置き換えて残す
+- `told_by`は外の人の話を写したときの、その人や場所。`session_id`は最後に書いた窓
+- 欄が全部空になったら行を消す
+- バンドルのエクスポート/インポートでは運ばない（`export_material`のfrontmatterには載る）
+
+関連 migration: 0142_add_record_validity
+
+カラム一覧・インデックス: `db-schema-tables.md` の `record_validity` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。

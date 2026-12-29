@@ -80,6 +80,7 @@ from src.services import (
     timeline_service,
     topic_service,
     unattended_pickup,
+    validity_service,
     wait_evidence_service,
     work_board_service,
     workflow_audit_service,
@@ -626,6 +627,7 @@ def add_logs(items: list[dict]) -> dict:
         - reply_to (int): 返事先の問いのログid
         - closes_questions (list[int]): 答えを受け入れて閉じる問いのログid
         - notice (true): 知らせ
+        - validity (dict, optional): 後で変わる話に付ける（set_validity参照）
 
     Returns: {created: [...], errors: [{index, error}], related_records: [...]}
         resolves指定のcreated要素にはresolved_conditions [{id_raw, goal_handle}]。
@@ -641,6 +643,7 @@ def add_logs(items: list[dict]) -> dict:
                 all_tags.update(item["tags"])
         if all_tags:
             _maybe_inject_tag_notes(result, list(all_tags))
+        _request_validity(result, "log", items)
     return result
 
 
@@ -668,6 +671,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - closes_questions (list[int]): add_logsと同じ
         - reflect (dict): 仕組みを外す・変える決定に付ける {target: 反映されたか見る対象, done: 済んだ印,
           activity_id?(省略時は開いている作業)}。確かめる条件をそのgoalに足す
+        - validity (dict): 後で変わる話に付ける（set_validity参照）
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
@@ -693,7 +697,68 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
                 all_tags.update(item["tags"])
         if all_tags:
             _maybe_inject_tag_notes(result, list(all_tags))
+        _request_validity(result, "decision", items)
     return result
+
+
+def _request_validity(result: dict, record_type: str, items: list[dict]) -> None:
+    """add_logs・add_decisionsの応答に、後で変わりそうなのに期限も版も無い記録への頼みを足す（in-place）。"""
+    failed = {e["index"] for e in result["errors"]}
+    created = zip((item for i, item in enumerate(items) if i not in failed), result["created"], strict=True)
+    _ask_validity(result, [
+        ({
+            "type": record_type, "id_raw": made[f"{record_type}_id"], "title": made.get("title"),
+            "text": item.get("content") or f"{item.get('decision') or ''}\n{item.get('reason') or ''}",
+        }, made.get("validity"))
+        for item, made in created
+    ])
+
+
+def _ask_validity(result: dict, written: list[tuple[dict, dict | None]]) -> None:
+    """書いた記録と、そこに付いた欄の組から、足りない欄を頼む一言を応答に足す（in-place）。
+
+    記録だけの呼び出しは set_validity を使えないので頼まない。
+    """
+    if is_record_only_caller():
+        return
+    request = validity_service.request_for([record for record, saved in written if not saved])
+    if any(validity_service.version_missing(saved) for _, saved in written):
+        request = f"{validity_service.VERSION_MISSING}。{request}" if request else validity_service.VERSION_MISSING
+    if request:
+        result["validity_request"] = request
+
+
+def _note_validity(items: list[dict], record_type: str | None = None, *, with_fields: bool = False) -> None:
+    """記録の行に、終わりの日を過ぎた・版が古いと分かる1行を添える（in-place）。"""
+    if not items:
+        return
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        validity_service.attach(conn, items, record_type, with_fields=with_fields)
+
+
+@mcp.tool()
+def set_validity(
+    entity_type: Literal["decision", "log", "material"],
+    entity_id: int,
+    as_of: str | None = None,
+    valid_until: str | None = None,
+    versions: dict | None = None,
+    told_by: str | None = None,
+) -> dict:
+    """もう書いた記録に、いつまで・どの版で通じる話かを付ける・延ばす・消す（set validity of a record）。
+
+    応答に validity_request が出たときや、validity_note の付いた記録がまだ正しいと確かめたときに使う。
+    書くときは add_material・add_logs・add_decisions の validity に同じキーで渡す。
+    過ぎた日・古い版の記録には、開いた時と検索で1行（validity_note）が付く。
+
+    Args（渡さない欄は前のまま。""か{}で消す）:
+        as_of: いつ時点の話か（YYYY-MM-DD）
+        valid_until: 終わりの日（YYYY-MM-DD。この日まで有効）
+        versions: 前提の版。{"calm": "current"（いま動いている版）, "ほかの道具": "2.1.0"}
+        told_by: 外の人の話を写したとき、誰・どこの話か。どの版での話かを versions に
+    """
+    given = {"as_of": as_of, "valid_until": valid_until, "versions": versions, "told_by": told_by}
+    return validity_service.set_validity(entity_type, entity_id, given, get_caller_session_id())
 
 
 @mcp.tool()
@@ -710,8 +775,7 @@ def get_topics(
     tags: タグ配列（optional）。指定時はAND条件でフィルタ。未指定時は全件返す。例: ["domain:calm"]
     since: ISO日付文字列（例: "2026-03-10"）。この日付以降に作成されたトピックのみ返す
     until: ISO日付文字列。この日付以前に作成されたトピックのみ返す
-    flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-        docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+    flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
         トピック一覧。descriptionは200字で切って返し、切った項目には末尾に「…」と
@@ -746,16 +810,13 @@ def get_logs(
     """
     Choose: topic/activity に紐づく log 一覧（list/get discussion logs）が欲しいとき。決定事項一覧なら get_decisions、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）。
 
-    指定エンティティの議論ログを取得する。
-
     Args:
         entity_type: エンティティタイプ（"topic" または "activity"）
         entity_id: 対象エンティティのID
         start_id: 取得開始位置のログID（ページネーション用）
         limit: 取得件数上限（最大30件）
         include_retracted: Trueのとき取り消し済みログも含める（デフォルトFalse）
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-            docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
         議論ログ一覧（各logにtags付き）
@@ -772,6 +833,7 @@ def get_logs(
     result = discussion_log_service.get_logs(entity_type, entity_id, start_id, limit, include_retracted=include_retracted)
     if "error" not in result:
         _apply_flavor_to_items(result.get("logs", []), "log", flavor)
+        _note_validity(result.get("logs", []), "log")
         all_tags = _collect_result_tags(result.get("logs", []))
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
@@ -797,7 +859,7 @@ def get_decisions(
         start_id: 取得開始位置のdecision ID（ページネーション）。activity指定はid降順、ほかは昇順
         limit: 最大30
         include_retracted: 取り消し済みも含める
-        flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
         decision一覧。activity指定時はrelated topics経由の集約で、activity直結の
@@ -815,6 +877,7 @@ def get_decisions(
     )
     if "error" not in result:
         _apply_flavor_to_items(result.get("decisions", []), "decision", flavor)
+        _note_validity(result.get("decisions", []), "decision")
         all_tags = _collect_result_tags(result.get("decisions", []))
         if all_tags:
             _maybe_inject_tag_notes(result, all_tags, mark=False)
@@ -896,6 +959,9 @@ def pull_precedents(
         if all_tags:
             _maybe_inject_tag_notes(result, sorted(all_tags), mark=False)
         _attach_archived_tags_per_item(full_decisions, sorted(all_tags))
+        for topic in result.get("topics", []) or []:
+            _note_validity(topic.get("decisions") or [], "decision")
+            _note_validity(topic.get("materials") or [], "material")
         _remeasure_precedent_response(result)
     return result
 
@@ -975,7 +1041,7 @@ def search(
         include_details: Trueで上位10件にdetailsを添付
         domain: tags=["domain:{domain}"]にマージされる
         date_after / date_before: 日付フィルタ（YYYY-MM-DD または YYYY-MM-DD HH:MM:SS）
-        flavor: citation展開モード（raw/internal/readable、既定internal。docs/spec/mcp-tools.mdの「flavor共通引数」節）
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
         results: 各{type, id, title, score, snippet, tags}。scoreは0〜1（全ソース1位で1.0、片方のみヒットは
@@ -1015,6 +1081,7 @@ def search(
         conn = get_connection()
         try:
             answered = wait_evidence_service.attach_human_answers(conn, result.get("results", []))
+            validity_service.attach(conn, result.get("results", []))
         finally:
             conn.close()
         if answered and human_voice.first_time(get_caller_session_id(), "human_answer"):
@@ -1088,17 +1155,9 @@ def get_by_ids(
     """
     Choose: search 結果の type+id ペアを本文付きで一括取得（get records by ids, fetch full text）したいとき（複数種別 OK）。material 単独なら get_material、topic/activity 起点の log/decision 集約なら get_logs / get_decisions、関連グラフ走査なら get_map。
 
-    search結果の詳細情報を取得する。
-
-    searchツールで得られたtype + idペアを指定して、
-    各アイテムの全文を返す。1件でも複数件でも使える。
-
     Args:
-        items: 取得対象のリスト。各要素は {type: str, id: int}（最大20件）
-               type: データ種別（'topic', 'decision', 'activity', 'log', 'material'）
-               id: データのID
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-                docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        items: [{type: 'topic'|'decision'|'activity'|'log'|'material', id: int}, ...]（最大20件）
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
         取得結果（各アイテムの詳細情報）
@@ -1106,16 +1165,19 @@ def get_by_ids(
         無ければnull。取り下げ済みの後継は数えない）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
         書式は docs/precedent-format.md）があれば precedent（get_decisionsと同形のコンパクト形）
         が付く。節が無いdecisionにはキー自体が無い
-        未resolveなdestabilizesエッジを持つdecisionには destabilization（{destabilized_by,
-        unresolved_count, latest_source, sources: [{decision_id, title, created_at,
-        kind_reason}, ...]}）が付く。エッジが無い、または全てresolve_destabilizationで
-        解消済みならキー自体が無い。is_superseded/superseded_byとは独立に併記される
+        未resolveなdestabilizesエッジを持つdecisionだけに destabilization が付く
+        （docs/spec/mcp-tools.md 3.2節）。is_supersededとは独立で、両方成立しうる
         archived_tags: 応答に含まれる全アイテムのタグのうちarchivedなものの集約
-            （{tag, archived_reason}の配列。該当なしでも空配列で常に付く）
+            （[{tag, archived_reason}]。常に付く）
     """
     flavor = _normalize_flavor(flavor)
     result = search_service.get_by_ids(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
+        for kind in validity_service.RECORD_TABLES:
+            _note_validity(
+                [r["data"] for r in result.get("results", []) if r.get("type") == kind and "data" in r],
+                kind, with_fields=True,
+            )
         with contextlib.closing(get_connection()) as conn:
             for entry in result.get("results", []):
                 data = entry.get("data")
@@ -1723,6 +1785,7 @@ def add_material(
     tags: list[str],
     source: str,
     related: list[dict] | None = None,
+    validity: dict | None = None,
 ) -> dict:
     """
     ドラフト・調査結果・分析などの成果物を資材として保存する（add/save a material, document, or report）。
@@ -1735,6 +1798,7 @@ def add_material(
         tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
         source: データの出自（ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事など）
         related: [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
+        validity: 後で変わる話・手順・外の人の話に付ける {as_of, valid_until, versions, told_by}（set_validity参照）
 
     Returns:
         作成された資材情報。related_records（類似する既存記録上位3件
@@ -1744,10 +1808,14 @@ def add_material(
         return err
     result = material_service.add_material(
         title, content, tags, source, related=related,
-        caller_session_id=get_caller_session_id(),
+        caller_session_id=get_caller_session_id(), validity=validity,
     )
     if "error" not in result:
         first_write_service.settle(get_caller_session_id())
+        written = {
+            "type": "material", "id_raw": result["material_id"], "title": title, "text": content, "source": source,
+        }
+        _ask_validity(result, [(written, result.get("validity"))])
     return result
 
 
@@ -1762,26 +1830,37 @@ def update_material(
 ) -> dict:
     """既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
 
-    contentはmodeで動作を選べる。"overwrite"（既定）は上書き、"prepend"は新content+区切り+既存content、
-    "append"は既存content+区切り+新content。区切りは改行2つ。既存contentが空の場合はoverwrite相当。
-    contentを指定しない場合（None）はmodeは無視される。
-    tagsは全置換（指定時は既存タグを全削除して新しいタグに置き換える）。
-    少なくとも1つのパラメータ（content/title/tags/source）を指定する必要がある。
+    contentのmodeは、"overwrite"（既定）は上書き、"prepend"は新content+区切り+既存content、
+    "append"は既存content+区切り+新content。区切りは改行2つ。
+    tagsは全置換。
 
     Args:
         material_id: 資材のID
-        content: 新しい本文（optional）。先頭1-2文は内容の説明・要約を書くこと（check-inやsearchのsnippetに使われるため）
-        title: 新しいタイトル（optional、35字以内）
-        tags: 新しいタグ配列（指定時は全置換。domain:必須。optional）
-        source: 新しいソース（optional）
-        mode: content指定時の結合動作（上のとおり）
+        content: 新しい本文。先頭1-2文に要約を書く（snippetになる）
+        title: 35字以内
+        tags: domain:必須
 
     Returns:
         更新された資材情報
     """
     if tags is not None and (err := require_domain_tag(tags, replacing=("material", material_id))):
         return err
-    return material_service.update_material(material_id, content=content, title=title, tags=tags, source=source, mode=mode)
+    result = material_service.update_material(
+        material_id, content=content, title=title, tags=tags, source=source, mode=mode
+    )
+    if "error" not in result and content is not None:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            saved = validity_service.get_with_conn(conn, "material", material_id)
+        written = {
+            "type": "material", "id_raw": material_id, "title": title, "text": content, "source": source,
+        }
+        _ask_validity(result, [(written, saved)])
+        # 本文を直しても欄は前のまま残るので、過ぎた日・古い版なら付け直せるよう見せる
+        row = {"id_raw": material_id}
+        _note_validity([row], "material")
+        if note := row.get(validity_service.NOTE_KEY):
+            result[validity_service.NOTE_KEY] = f"{note}（本文を直して今の話になったなら、set_validity で欄も直す）"
+    return result
 
 
 @mcp.tool()
@@ -1793,8 +1872,7 @@ def get_material(
     """
     Choose: material_id 既知で資材の全文だけ取得したいとき（get/read a material's full text）。複数種別を一括なら get_by_ids、起点からの関連グラフ走査なら get_map、log/decision/material の混合時系列なら get_timeline。
 
-    check_inのmaterialsはsnippet（先頭200字）止まりで、pinされた資材も応答が予算を超えると切られる
-    （nextにget_materialへのポインタが残る）。その全文が要るときに使う。
+    check_inのsnippetや切られたpinの全文が要るときに使う。
 
     Args:
         material_id: 資材のID
@@ -2558,8 +2636,6 @@ def get_timeline(
     """
     Choose: topic/activity に紐づく decision/log/material を時系列順に並べたいとき（get timeline）。log だけなら get_logs、decision だけなら get_decisions、関連グラフ走査なら get_map、activity の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）。
 
-    トピックまたはアクティビティに紐づくdecision・log・materialを時系列で返す。
-
     activity_idを指定すると、そのactivityが属するtopicに紐づく記録を集める。
     activityに直接relatedでつないだ記録は含まれず、topicを持たないactivityでは空になる。
     activityに直接つないだ資材は、get_map(entity_type="activity")かcheck_inのcontext.materialsで見える。
@@ -2571,8 +2647,7 @@ def get_timeline(
         before: ページネーション用カーソル（ISO 8601形式のcreated_at）
         limit: 取得件数上限（デフォルト50、最大100）
         order: ソート方向（"desc"または"asc"、デフォルト"desc"）
-        flavor: citation展開モード（raw/internal/readable、既定internal）。3値の意味・出力例は
-            docs/spec/mcp-tools.mdの「flavor共通引数」節を参照
+        flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
     """
     flavor = _normalize_flavor(flavor)
     result = timeline_service.get_timeline(
@@ -2589,6 +2664,8 @@ def get_timeline(
         with contextlib.closing(get_connection()) as conn:
             for item in result.get("items", []) or []:
                 _flavor_snippet(item, flavor, conn)
+    if "error" not in result:
+        _note_validity(result.get("items", []) or [])
     target = "この話題" if activity_id is None else "この作業が属する話題の記録。作業に直接つないだ記録は含まない"
     older = "before=末尾のcreated_atを渡す" if order == "desc" else "order=descで新しい側から引く"
     return coverage_line.for_list(

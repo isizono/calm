@@ -99,6 +99,8 @@ docstringを正とする。同一内容の再報告は `report_signal` 側で自
 - `add_material` は `add_decisions` と違って「双方の合意」が不要。成果物が出た時点でユーザーに確認せず呼ぶ
 - `add_material` の content に事実と推論が混在する場合は明示的に区別する（例: 「【事実】」「【推論】」見出しを付ける）
 - `tags` には `domain:` を必ず付け、内容を表す素タグも追加する。`intent:` namespace の例: `intent:discuss` / `intent:design` / `intent:implement` / `intent:investigate`
+- 後で変わる話には `validity` を付ける（`add_logs` は item の中）。機械や外の作業の一時的な状態なら `valid_until`（終わりの日）と `as_of`（いつ時点か）、手順なら `as_of` と `versions`（前提の版。CALMの話なら `{"calm": "current"}`、ほかの道具は版をそのまま書く）、外の人の話を写したなら `told_by` と、どの版での話か（`versions`）。元の話に版が無ければ空けておく。終わった経緯・変わらない話には付けない。付け忘れると応答の `validity_request` で頼まれるので、`set_validity` で付ける
+- 引いた記録に `validity_note` が付いていたら、古いかもしれない印なので、今も同じか確かめてから使う。まだ正しければ `set_validity` で終わりの日や版を直し、違っていれば資材は `update_material`、ログは新しいログで書き直す
 - `related` で関連する activity / topic / decision / log / material と紐付ける
 - `add_logs` は `topic_id` 必須。tag だけでは紐付かない
 - `add_logs` / `add_material` のレスポンスには `related_records`（類似する既存記録の上位3件。同一セッションで一度提示した記録は再提示されない）が付く。既存記録と矛盾・重複に気づいたら `report_signal(kind="contradiction")` を呼ぶ

@@ -347,6 +347,12 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                validity:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
               required:
               - title
               - content
@@ -2566,6 +2572,60 @@ paths:
                   default: null
               required:
               - handle
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/set_validity:
+    post:
+      tags:
+      - decision
+      summary: もう書いた記録に、いつまで・どの版で通じる話かを付ける・延ばす・消す（set validity of a record）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                entity_type:
+                  enum:
+                  - decision
+                  - log
+                  - material
+                  type: string
+                entity_id:
+                  type: integer
+                as_of:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                valid_until:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                versions:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
+                told_by:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+              required:
+              - entity_type
+              - entity_id
               type: object
       responses:
         '200':
