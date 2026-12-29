@@ -29,6 +29,7 @@ from src.env_compat import env_get
 from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
+    delivery_key,
     get_caller_session_id,
     is_unidentified_http_caller,
 )
@@ -59,6 +60,7 @@ from src.services import (
     overview_service,
     pin_service,
     precedent_pull_service,
+    premise_service,
     reask_detection_service,
     record_only,
     relation_service,
@@ -490,6 +492,11 @@ mcp.add_middleware(DeltaNotificationMiddleware())
 from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa: E402
 
 mcp.add_middleware(WarningDeliveryMiddleware())
+
+# 窓が読んだ決定が読んだ後に変わったら、次の応答の先頭に一度置く middleware を登録する（警告のすぐ下）
+from src.middleware.premise_middleware import PremiseChangeMiddleware  # noqa: E402
+
+mcp.add_middleware(PremiseChangeMiddleware())
 
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
@@ -2967,6 +2974,14 @@ def get_asks(
     if "error" not in result:
         for ask in result.get("asks", []):
             _drop_null_ask_fields(ask)
+        # 回答済みの問いと、番号で名指しした問い（答えの知らせから読みに来る）にだけ足す
+        given = [
+            a for a in result.get("asks", [])
+            if a.get("status") == "answered" or (ids and a.get("status") == "promoted")
+        ]
+        if given:
+            with contextlib.closing(get_connection(load_vec=False)) as conn:
+                premise_service.attach_to_answers(conn, given, delivery_key(get_caller_session_id()))
     return coverage_line.for_list(
         result, "asks",
         filters=[
@@ -3807,6 +3822,27 @@ async def session_register(request: Request) -> JSONResponse:
     except Exception as e:
         logger.exception("session_register failed")
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@mcp.custom_route("/session/premise-changes", methods=["POST"])
+async def session_premise_changes(request: Request) -> JSONResponse:
+    """この会話の窓が読んだ決定の、まだ知らせていない変化の文を渡す。渡したものは知らせ済みになる。
+
+    書き換えの道具の前のhook（hooks/stop_notice_hook.py）が呼ぶ。読んだ決定の控えはこのサーバーの
+    メモリにしか無いので、DBを直接読むhookからは分からない。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    cli_session_id = await _read_string_field(request, "cli_session_id")
+    if isinstance(cli_session_id, JSONResponse):
+        return cli_session_id
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            return JSONResponse({"text": premise_service.take_before_write(conn, cli_session_id)})
+    except Exception:
+        logger.exception("session_premise_changes failed")
+        return JSONResponse({"text": None}, status_code=500)
 
 
 @mcp.custom_route("/session/unregister", methods=["POST"])

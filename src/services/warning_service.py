@@ -15,7 +15,7 @@ import sqlite3
 import time
 
 from src import config
-from src.services import signal_service
+from src.services import premise_service, signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
 
@@ -30,6 +30,7 @@ WAKE_DAYS = 7
 # （道具1回の実行はふつうこれより短い）
 QUIET_SECONDS = 600
 OUTSIDE_LINE_LIMIT = 3
+READER_LIMIT = 3
 UNANSWERED_KIND = "custom:unanswered_warning"
 _ASKED_TEXT_LIMIT = 2000
 
@@ -106,10 +107,13 @@ def find_partners(
     writer_activity_id: int | None,
     embedding: list[float] | None,
     supersedes: list[int] | None = None,
+    *,
+    readers: bool = False,
 ) -> list[int]:
     """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）。
 
-    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（3件まで）。
+    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（3件まで）
+    ∪ readers なら、Xに近い決定を読んだ生きている窓の作業（3件まで）。
     """
     exclude = {writer_activity_id} if writer_activity_id else set()
     partners: list[int] = []
@@ -137,6 +141,9 @@ def find_partners(
             ids = [r["id"]] if r["type"] == "activity" else _activities_of_decisions(conn, [r["id"]])
             ordered.extend(i for i in ids if i not in ordered)
         take(ordered, OUTSIDE_LINE_LIMIT)
+        if readers:
+            who = premise_service.readers_of(r["id"] for r in near if r["type"] == "decision")
+            take([r[1] for r in live_session_rows(conn) if r[0] in who and r[1] is not None], READER_LIMIT)
     return partners
 
 
@@ -231,7 +238,7 @@ def open_for_decision(
 ) -> list[str]:
     """Xの相手を探して返事の欄を置く。相手の作業の題を返す（相手がいなければ空で、何も置かない）。"""
     writer_activity = activity_for_session(conn, writer_session_id)
-    partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes)
+    partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes, readers=human_voice)
     if not partners:
         return []
     if human_voice and supersedes:

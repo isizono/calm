@@ -1,0 +1,366 @@
+"""窓が読んだ決定の控えと、読んだ後に変わった決定の知らせ。
+
+作業の途中で前提の決定が置き換え・取り下げ・移し替えられても、書き換えを続ける窓は記録を引き直さない
+ので気づけない。窓が読んだ決定を読んだ時の状態（取り下げ・置き換えた先・属する話題）と一緒に覚え、
+次の呼び出しで今の状態と比べて、変わったものだけを1回知らせる。書いた側の道具を問わず状態で比べるので、
+どの経路の変更も拾える。
+
+控えはサーバーのメモリにだけ持つ（何を読んだかは記録に残さない）。サーバーが起動し直して控えが
+消えた窓には、前の呼び出しより後の置き換えと取り下げを、読んだかは分からないものとして1回知らせる。
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from src.infra.session_identity import evict_for_new_key
+from src.services import delta_service
+from src.services.supersede_service import get_current_heads
+
+NOTICE_KEY = "premise_changes"
+ASK_KEY = "changed_since_asked"
+
+_MAX_WINDOWS = 256
+_MAX_READS = 1000
+_LINES_MAX = 5
+# 行にしない残りは番号だけを添える（get_by_ids が1回で受ける件数）
+_REST_IDS_MAX = 20
+_TITLE_CHARS = 60
+_IN_CHUNK = 500
+
+_HEAD_READ = (
+    "📌 [前提の変化] この窓が読んだ決定が、読んだ後に変わりました。当てにして作業しているなら、"
+    "書き換えを続ける前に今の決定に合わせてください（返事は要りません。関係なければそのまま続けます）:"
+)
+_HEAD_GAP = (
+    "📌 [前提の変化] サーバーが起動し直すなどして、この窓が読んだ決定の控えが消えました。前の呼び出しより後に"
+    "変わった決定です。読んで当てにしているものがあれば、今の決定に合わせてください（返事は要りません）:"
+)
+
+_DECIDER = {"human": "人が決めた", "claude": "Claudeが決めた"}
+_DECIDER_UNKNOWN = "誰が決めたかの印なし"
+
+
+@dataclass(frozen=True)
+class State:
+    retracted: bool
+    head: int | None  # 置き換えを辿った先の現行の決定
+    topics: frozenset[int]
+
+    @property
+    def alive(self) -> bool:
+        return not self.retracted and self.head is None
+
+
+@dataclass(frozen=True)
+class Change:
+    decision_id: int
+    kind: str  # replaced / retracted / restored / moved
+    now: State
+    left: frozenset[int] = frozenset()  # moved で外れた話題
+
+
+_reads: dict[str, dict[int, State]] = {}
+_lock = threading.Lock()
+
+
+def _chunks(ids: list[int]) -> Iterable[list[int]]:
+    for start in range(0, len(ids), _IN_CHUNK):
+        yield ids[start:start + _IN_CHUNK]
+
+
+def _marks(ids: list[int]) -> str:
+    return ",".join("?" * len(ids))
+
+
+def _states(conn: sqlite3.Connection, decision_ids: Iterable[int]) -> dict[int, State]:
+    """決定の今の状態。無い id は含めない。"""
+    ids = list(dict.fromkeys(decision_ids))
+    retracted: dict[int, bool] = {}
+    topics: dict[int, set[int]] = {}
+    for chunk in _chunks(ids):
+        for r in conn.execute(
+            f"SELECT id, retracted_at IS NOT NULL FROM decisions WHERE id IN ({_marks(chunk)})", chunk
+        ):
+            retracted[r[0]] = bool(r[1])
+        for r in conn.execute(
+            f"SELECT source_id, target_id FROM relations WHERE source_type = 'decision' AND source_id IN ({_marks(chunk)}) "
+            "AND target_type = 'topic' AND relation_type = 'belongs_to'",
+            chunk,
+        ):
+            topics.setdefault(r[0], set()).add(r[1])
+    heads = get_current_heads(conn, list(retracted))
+    return {
+        d: State(gone, heads[d]["id"] if d in heads else None, frozenset(topics.get(d, ())))
+        for d, gone in retracted.items()
+    }
+
+
+def decision_ids_in(value: Any) -> set[int]:
+    """ツールの応答に載っている決定の id。置き換えの連なりなど、番号だけの参照は数えない。"""
+    found: set[int] = set()
+
+    def walk(node: Any, listed_as_decision: bool = False) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item, listed_as_decision)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "decision" or (listed_as_decision and "type" not in node):
+            data = node.get("data")
+            for holder in (node, data if isinstance(data, dict) else {}):
+                found.update(holder[k] for k in ("id_raw", "id") if type(holder.get(k)) is int)
+        for key in ("decision_id", "decision_id_raw"):
+            if type(node.get(key)) is int:
+                found.add(node[key])
+        for key, child in node.items():
+            walk(child, key == "decisions")
+
+    walk(value)
+    return found
+
+
+def is_known(key: str) -> bool:
+    """この窓の控えがあるか。無ければ、初めての窓か、サーバーが起動し直して控えが消えた窓。"""
+    with _lock:
+        return key in _reads
+
+
+def has_read(key: str, decision_ids: set[int]) -> bool:
+    with _lock:
+        return not decision_ids.isdisjoint(_reads.get(key, ()))
+
+
+def note_read(conn: sqlite3.Connection, key: str, decision_ids: Iterable[int]) -> None:
+    """窓が読んだ決定を今の状態で覚える。もう覚えているものは、読んだ時の状態を変えない。"""
+    wanted = list(dict.fromkeys(decision_ids))
+    with _lock:
+        known = set(_reads.get(key, ()))
+    states = _states(conn, [d for d in wanted if d not in known])
+    with _lock:
+        if key not in _reads:
+            evict_for_new_key(_reads, _MAX_WINDOWS)
+            _reads[key] = {}
+        reads = _reads[key]
+        for d in wanted:
+            # 読み直したものは新しい側へ移し、古いものから忘れる
+            if (state := reads.pop(d, None) or states.get(d)) is not None:
+                reads[d] = state
+        for d in list(reads)[: max(0, len(reads) - _MAX_READS)]:
+            del reads[d]
+
+
+def _settle(key: str, states: dict[int, State]) -> None:
+    with _lock:
+        reads = _reads.get(key)
+        if reads is not None:
+            reads.update((d, s) for d, s in states.items() if d in reads)
+
+
+def _compare(decision_id: int, then: State, now: State) -> Change | None:
+    if now.head is not None and now.head != then.head:
+        return Change(decision_id, "replaced", now)
+    if then.alive and now.retracted:
+        return Change(decision_id, "retracted", now)
+    if not then.alive and now.alive:
+        return Change(decision_id, "restored", now)
+    left = then.topics - now.topics
+    if now.alive and left:
+        return Change(decision_id, "moved", now, left)
+    return None
+
+
+def changed(conn: sqlite3.Connection, key: str, only: Iterable[int] | None = None) -> list[Change]:
+    """窓が読んだ決定のうち、覚えた状態から変わったもの。only を渡すとその中だけを見る。"""
+    with _lock:
+        reads = dict(_reads.get(key, ()))
+    if only is not None:
+        wanted = set(only)
+        reads = {d: s for d, s in reads.items() if d in wanted}
+    if not reads:
+        return []
+    now = _states(conn, reads)
+    return [c for d, then in reads.items() if d in now and (c := _compare(d, then, now[d]))]
+
+
+def settle(key: str, changes: list[Change]) -> None:
+    """知らせた（または自分で変えた）決定を、今の状態で覚え直す。"""
+    _settle(key, {c.decision_id: c.now for c in changes})
+
+
+def _without_repeats(key: str, changes: list[Change]) -> list[Change]:
+    """読んだ決定の置き換えた先もまた置き換わったとき、先の行だけを残す（同じ新しい決定を2行で言わない）。"""
+    with _lock:
+        reads = dict(_reads.get(key, ()))
+    replaced = {c.decision_id for c in changes if c.kind == "replaced"}
+    return [
+        c for c in changes
+        if not (c.kind == "replaced" and c.decision_id in reads and reads[c.decision_id].head in replaced)
+    ]
+
+
+def changes_since(conn: sqlite3.Connection, since: str) -> list[Change]:
+    """since（DBの時刻）以後に置き換え・取り下げられた、それより前からある決定。新しい順。"""
+    rows = conn.execute(
+        """
+        SELECT id, MAX(at) AS at FROM (
+            SELECT id, retracted_at AS at FROM decisions WHERE retracted_at >= :since AND created_at <= :since
+            UNION ALL
+            SELECT t.id, s.created_at FROM decision_supersedes s
+              JOIN decisions t ON t.id = s.target_id JOIN decisions n ON n.id = s.source_id
+             WHERE s.kind = 'replaces' AND s.created_at >= :since AND t.created_at <= :since
+               AND n.retracted_at IS NULL
+        ) GROUP BY id ORDER BY at DESC, id DESC
+        """,
+        {"since": since},
+    ).fetchall()
+    states = _states(conn, [r[0] for r in rows])
+    out = []
+    for r in rows:
+        now = states[r[0]]
+        if not now.alive:
+            out.append(Change(r[0], "replaced" if now.head is not None else "retracted", now))
+    return out
+
+
+def gap_changes(conn: sqlite3.Connection, session_id: str) -> list[Change]:
+    """控えの消えた窓に、前の呼び出しより後の置き換えと取り下げ。check_in先の作業の話題のものを先に並べる。
+
+    CALMを初めて呼ぶ窓には無い。
+    """
+    row = conn.execute(
+        "SELECT last_tool_call_at, last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if row is None or row[0] is None:
+        return []
+    found = changes_since(conn, row[0])
+    if not found or row[1] is None:
+        return found
+    scope = set(delta_service.derive_scope(conn, row[1]))
+    return sorted(found, key=lambda c: not c.now.topics & scope)
+
+
+def readers_of(decision_ids: Iterable[int]) -> set[str]:
+    """決定のどれかを読んだ窓の session_id。サブエージェントが読んだ分は親の窓に数えない。"""
+    wanted = set(decision_ids)
+    with _lock:
+        return {key for key, reads in _reads.items() if not wanted.isdisjoint(reads)}
+
+
+def _lines(conn: sqlite3.Connection, changes: list[Change]) -> list[str]:
+    shown, rest = changes[:_LINES_MAX], changes[_LINES_MAX:]
+    ids = list({i for c in shown for i in (c.decision_id, c.now.head) if i is not None})
+    names = {
+        r[0]: _short(r[1])
+        for r in conn.execute(
+            f"SELECT id, COALESCE(title, decision) FROM decisions WHERE id IN ({_marks(ids)})", ids
+        )
+    }
+    by = {
+        r[0]: r[1]
+        for r in conn.execute(
+            f"SELECT promoted_decision_id, decided_by FROM asks WHERE promoted_decision_id IN ({_marks(ids)}) "
+            "AND decided_by IS NOT NULL ORDER BY decided_by = 'human'",
+            ids,
+        )
+    }
+    topic_ids = list({t for c in shown if c.kind == "moved" for t in c.left | c.now.topics})
+    topics = {
+        r[0]: _short(r[1])
+        for r in conn.execute(f"SELECT id, title FROM discussion_topics WHERE id IN ({_marks(topic_ids)})", topic_ids)
+    }
+
+    def name(decision_id: int) -> str:
+        return f"「{names[decision_id]}」（{_DECIDER.get(by.get(decision_id, ''), _DECIDER_UNKNOWN)}）"
+
+    def places(ids: frozenset[int]) -> str:
+        return "".join(f"「{topics[t]}」" for t in sorted(ids) if t in topics)
+
+    lines = []
+    for c in shown:
+        old = name(c.decision_id)
+        if c.kind == "replaced":
+            assert c.now.head is not None
+            lines.append(f"- 置き換え: {old} → {name(c.now.head)}。新しい方を読む: {_read_call([c.now.head])}")
+        elif c.kind == "retracted":
+            lines.append(f"- 取り下げ: {old}。代わりの決定はありません")
+        elif c.kind == "restored":
+            lines.append(f"- また有効: {old}。取り下げか置き換えが無くなりました")
+        else:
+            lines.append(f"- 移し替え: {old} は話題{places(c.left)}から{places(c.now.topics)}へ移りました")
+    if rest:
+        lines.append(f"- ほか{len(rest)}件: {_read_call([c.decision_id for c in rest[:_REST_IDS_MAX]])}")
+    return lines
+
+
+def _short(text: str | None) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= _TITLE_CHARS else text[: _TITLE_CHARS - 1] + "…"
+
+
+def _read_call(ids: list[int]) -> str:
+    return "get_by_ids(items=[" + ", ".join(f'{{"type": "decision", "id": {i}}}' for i in ids) + "])"
+
+
+def take(
+    conn: sqlite3.Connection, key: str, gap: list[Change] | None = None, own: Iterable[int] = ()
+) -> str | None:
+    """この窓にまだ知らせていない変化の文を取り、知らせたものとして覚え直す。無ければ None。
+
+    gap は控えの消えた窓にだけ渡す。own は窓が今の呼び出しで自分で変えた決定で、知らせずに覚え直す。
+    """
+    found = changed(conn, key)
+    mine = set(own)
+    changes = _without_repeats(key, [c for c in found if c.decision_id not in mine])
+    blocks = []
+    if changes:
+        blocks.append("\n".join([_HEAD_READ, *_lines(conn, changes)]))
+    if gap:
+        blocks.append("\n".join([_HEAD_GAP, *_lines(conn, gap)]))
+    settle(key, found)
+    return "\n".join(blocks) or None
+
+
+def take_before_write(conn: sqlite3.Connection, cli_session_id: str) -> str | None:
+    """書き換えの道具を使う前に、この会話の窓へ知らせる文。サブエージェントの控えは見ない。"""
+    texts = []
+    for (session_id,) in conn.execute(
+        "SELECT session_id FROM sessions WHERE cli_session_id = ? AND ended_at IS NULL", (cli_session_id,)
+    ).fetchall():
+        gap = None
+        if not is_known(session_id):
+            gap = gap_changes(conn, session_id)
+            note_read(conn, session_id, [])
+        texts.append(take(conn, session_id, gap))
+    return "\n".join(t for t in texts if t) or None
+
+
+def attach_to_answers(conn: sqlite3.Connection, asks: list[dict], key: str | None) -> None:
+    """答えの出た問いに、問いを出した後で変わった決定を足す（in-place）。
+
+    見るのは、問いが止めている作業の話題の決定と、この窓が読んだ決定。どちらにも無ければ足さない。
+    """
+    with _lock:
+        reads = set(_reads.get(key, ())) if key else set()
+    for ask in asks:
+        row = conn.execute("SELECT first_seen_at FROM asks WHERE id = ?", (ask["id_raw"],)).fetchone()
+        if row is None:
+            continue
+        found = changes_since(conn, row[0])
+        if not found:
+            continue
+        scope: set[int] = set()
+        for (activity_id,) in conn.execute(
+            "SELECT activity_id FROM ask_blocks WHERE ask_id = ?", (ask["id_raw"],)
+        ).fetchall():
+            scope.update(delta_service.derive_scope(conn, activity_id))
+        near = [c for c in found if c.decision_id in reads or c.now.topics & scope]
+        if near:
+            ask[ASK_KEY] = [
+                "この問いを出した後に変わった決定です。答えが古い決定を前提にしていないか確かめてから使います:",
+                *_lines(conn, near),
+            ]

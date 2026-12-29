@@ -13,6 +13,9 @@ UserPromptSubmit hook も、止まっている間に届いた分を、人が次�
 人の声の決定で置かれた相手宛ての警告（人の言葉の無い partner の行）も、まだ届いていなければ同じ口で
 1回だけ見せる。CALMの道具の応答（warning_middleware）でしか届かないと、CALMを呼ばずに書き換えて終える窓に
 届かない。こちらは返事を求める警告なので、拒否の形でも拒否せず文脈を足すだけにする。
+
+この窓が読んだ決定が、読んだ後に置き換え・取り下げ・移し替えられた知らせも同じ口で見せる（文脈を足すだけ）。
+読んだ決定の控えはサーバーのメモリにしか無いので、手元のサーバーに聞く。サーバーがいなければ何も出さない。
 """
 from __future__ import annotations
 
@@ -104,6 +107,32 @@ def take(cli_session_id: str | None) -> str | None:
 
     items = take_items(cli_session_id)
     return warning_service.render(items) if items else None
+
+
+_PREMISE_TIMEOUT_SEC = 2
+
+
+def take_premise_changes(cli_session_id: str | None) -> str | None:
+    """この会話の窓が読んだ決定の、まだ知らせていない変化の文をサーバーから取る。無ければ None。"""
+    if not cli_session_id or is_remote_connection():
+        return None
+    import json
+    import urllib.request
+
+    from src.http_config import HTTP_HOST, HTTP_PORT
+    from src.infra.loopback_http import NO_PROXY_OPENER
+
+    request = urllib.request.Request(
+        f"http://{HTTP_HOST}:{HTTP_PORT}/session/premise-changes",
+        data=json.dumps({"cli_session_id": cli_session_id}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with NO_PROXY_OPENER.open(request, timeout=_PREMISE_TIMEOUT_SEC) as response:
+            text = json.load(response).get("text")
+    except (OSError, ValueError):
+        return None
+    return text if isinstance(text, str) else None
 
 
 # 拒否の文は窓に「PreToolUse:Edit hook error: …」の見出しで出るので、頭で故障ではないと言う
@@ -208,7 +237,11 @@ def main() -> None:
                 return
             if denied:
                 state.clear_stop_notice_denied()
-            harness.emit_empty()
+            changes = take_premise_changes(cli_session_id)
+            if changes:
+                harness.emit_additional_context(changes)
+            else:
+                harness.emit_empty()
             return
         from src.services import warning_service
 
@@ -228,7 +261,8 @@ def main() -> None:
                 )
             harness.emit_permission_decision("deny", DENY_HEAD + text)
         else:
-            harness.emit_additional_context(text)
+            changes = take_premise_changes(cli_session_id)
+            harness.emit_additional_context(f"{text}\n{changes}" if changes else text)
     except Exception as e:
         print(f"stop_notice_hook.py error: {e!r}", file=sys.stderr)
         harness.emit_empty()

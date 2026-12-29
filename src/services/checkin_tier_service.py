@@ -37,6 +37,7 @@ from src.services import (
     breach_service,
     goal_service,
     hint_service,
+    premise_service,
     repeat_question_service,
     response_budget,
     session_ledger_service,
@@ -206,12 +207,13 @@ def _get_immediate_hints(conn: sqlite3.Connection, activity_id: int) -> list[hin
     return [h for h in hints if h["delivery_hint"] == "immediate"][:HINTS_MAX]
 
 
-def _cap_asks(pending_asks: dict, activity_id: int) -> dict | None:
+def _cap_asks(conn: sqlite3.Connection, pending_asks: dict, activity_id: int) -> dict | None:
     """awaiting_answer/awaiting_triageを合わせて新しい順にASKS_MAX件へ絞る。
 
     6件目以降はmoreに件数、nextにget_asksへのポインタを付ける
     （黙って落とさない）。awaiting_triageの残った要素はanswer_bodyを
-    ASK_ANSWER_BODY_MAX_CHARSで切り、answer_truncated: trueを付ける。
+    ASK_ANSWER_BODY_MAX_CHARSで切り、answer_truncated: trueを付ける。問いを出した後に
+    変わった決定があればchanged_since_askedを足す。
     """
     combined = [(item, "awaiting_answer") for item in pending_asks.get("awaiting_answer") or []]
     combined += [(item, "awaiting_triage") for item in pending_asks.get("awaiting_triage") or []]
@@ -229,6 +231,9 @@ def _cap_asks(pending_asks: dict, activity_id: int) -> dict | None:
                 item["answer_body"] = body[:ASK_ANSWER_BODY_MAX_CHARS]
                 item["answer_truncated"] = True
         result[kind].append(item)
+    premise_service.attach_to_answers(
+        conn, result["awaiting_triage"], session_identity.delivery_key(session_identity.get_caller_session_id())
+    )
 
     if overflow:
         result["more"] = len(overflow)
@@ -757,7 +762,7 @@ def collect_and_assemble(
                 "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
                 "later_records": waiting_records,
                 "later_records_hint": wait_evidence_service.HINT if waiting_records else None,
-                "asks": _cap_asks(pending_asks, activity_id),
+                "asks": _cap_asks(conn, pending_asks, activity_id),
                 "neighbor_asks": neighbor_asks,
                 "recent_settled_asks": recent_settled_asks,
                 "orphan_asks": orphan_asks,
