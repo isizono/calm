@@ -2782,10 +2782,11 @@ def find_answers(question: str) -> dict:
         {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
         not_checked?}
     """
-    first_write_service.settle(get_caller_session_id())
     conn = get_connection()
     try:
-        return coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        first_write_service.settle(get_caller_session_id())
+        return result
     finally:
         conn.close()
 
