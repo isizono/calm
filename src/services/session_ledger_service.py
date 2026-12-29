@@ -353,6 +353,16 @@ def _entered_at_sql(activity_id: str) -> str:
         ELSE {_NOW_MS_SQL} END"""
 
 
+def moved_activity_since(session_id: str | None, sent_at: float) -> bool:
+    """この窓が、sent_at（epoch秒）より後に別の作業へ移ったか。同じ作業への入り直しは数えない。"""
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        return conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ? "
+            "AND COALESCE(activity_entered_at, last_checkin_at) > strftime('%Y-%m-%d %H:%M:%f', ?, 'unixepoch')",
+            (session_id, sent_at),
+        ).fetchone() is not None
+
+
 def repair_alive_sessions(activity_ids: list[int]) -> int:
     """activity_idsに最後にいた窓のうち、台帳では終わり扱いだがプロセスは生きているものを直す。
 

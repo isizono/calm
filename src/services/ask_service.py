@@ -22,6 +22,7 @@ from src.services import (
     human_queue,
     instruction_scope_service,
     search_service,
+    write_receipt_service,
 )
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
@@ -899,6 +900,7 @@ def add_ask(
         if "error" in result:
             conn.rollback()
             return result
+        write_receipt_service.mark_with_conn(conn, [("ask", result["id"])])
         conn.commit()
 
         ask_id = result["id"]

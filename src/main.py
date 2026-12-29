@@ -16,6 +16,12 @@ from typing import Literal, cast, get_args
 
 import fastmcp
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ValidationError as FastMCPValidationError
+from fastmcp.server.middleware import MiddlewareContext
+from fastmcp.tools.base import ToolResult
+from mcp.types import CallToolRequestParams
+from pydantic import ValidationError
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -26,14 +32,21 @@ from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
+from src.infra.held_writes import HOLDABLE_TOOLS, WRITE_ID_HEADER
 from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
+    AGENT_ID_ARG,
     HARNESS_CODEX,
+    RESEND_AGENT_ID,
+    RESEND_SUBAGENT_ID,
     current_agent_id,
     get_bridge_session_id,
     get_caller_session_id,
+    is_main_window_call,
     is_record_only_caller,
     is_unidentified_http_caller,
+    reset_current_agent_id,
+    set_current_agent_id,
 )
 from src.services import (
     activity_service,
@@ -70,11 +83,13 @@ from src.services import (
     overview_service,
     pin_service,
     precedent_pull_service,
+    previous_window_service,
     reask_detection_service,
     record_only,
     relation_service,
     remote_window_service,
     repeat_question_service,
+    research_service,
     response_budget,
     retract_service,
     rule_update_service,
@@ -87,6 +102,7 @@ from src.services import (
     signal_service,
     skill_card_service,
     subject_service,
+    tidy_service,
     timeline_service,
     topic_service,
     unattended_pickup,
@@ -94,6 +110,7 @@ from src.services import (
     wait_evidence_service,
     work_board_service,
     workflow_audit_service,
+    write_receipt_service,
 )
 from src.services.activity_service import ACTIVITIES_BUDGET_POLICY
 from src.services.checkin_tier_service import (
@@ -483,7 +500,11 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
 
 # 処理中リクエスト数を数える middleware（シャットダウンガード用）。全 middleware を
 # 包むよう最初に登録する
-from src.infra.inflight import InflightMiddleware, shutdown_when_idle  # noqa: E402
+from src.infra.inflight import (  # noqa: E402
+    InflightMiddleware,
+    counted_inflight,
+    shutdown_when_idle,
+)
 
 mcp.add_middleware(InflightMiddleware())
 
@@ -530,9 +551,16 @@ mcp.add_middleware(warning_middleware.WarningDeliveryMiddleware())
 # 記録が書かれたら、最後の記録の後の書き換えの数え直しを始める middleware を登録する
 from src.middleware.unrecorded_write_middleware import (  # noqa: E402
     UnrecordedWriteMiddleware,
+    is_record,
 )
 
 mcp.add_middleware(UnrecordedWriteMiddleware())
+
+# 起動器の付けた番号で記録の書き込みを1回だけ受け付け、送り直した件数の1行を置く middleware を登録する
+# （警告より内側に置き、警告を一番上に残す）
+from src.middleware.held_writes_middleware import HeldWritesMiddleware  # noqa: E402
+
+mcp.add_middleware(HeldWritesMiddleware())
 
 # 掲示板の返事・答えの頼み・期限の知らせを、相手の窓の次の応答の先頭に一度置く middleware を登録する
 from src.middleware.board_delivery_middleware import (  # noqa: E402
@@ -584,7 +612,7 @@ from src.middleware.research_middleware import ResearchMiddleware  # noqa: E402
 mcp.add_middleware(ResearchMiddleware())
 
 # 渡した片付けの結果を、窓が道具を呼んだ後に記録へ付ける middleware を登録する（応答には何も足さない）
-from src.middleware.tidy_middleware import TidyMiddleware  # noqa: E402
+from src.middleware.tidy_middleware import SETTLING_TOOLS, TidyMiddleware  # noqa: E402
 
 mcp.add_middleware(TidyMiddleware())
 
@@ -740,7 +768,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     # 記録だけの呼び出しは reply_warning を使えないので、関係を返す欄を置かない
     result = decision_service.add_decisions(
         items, caller_session_id=caller, ask_relations=not is_record_only_caller(),
-        require_words=current_agent_id() is None and not is_record_only_caller(),
+        require_words=is_main_window_call() and not is_record_only_caller(),
         require_scope=True,
     )
     if "error" not in result:
@@ -4142,6 +4170,8 @@ async def session_register(request: Request) -> JSONResponse:
             logger.exception("session_ledger_service.register failed")
         return JSONResponse({
             "registered": is_new,
+            # 起動器は、これを返すサーバーへ送った記録だけを預かって送り直す
+            "write_receipts": True,
             "active_sessions": mgr.active_count,
         })
     except Exception as e:
@@ -4190,6 +4220,141 @@ async def session_unregister(request: Request) -> JSONResponse:
     except Exception as e:
         logger.exception("session_unregister failed")
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+def _tool_failures(result: object) -> tuple[bool, str]:
+    """記録を書く道具の応答から、(全体が一時的なエラーか, 入らなかった分の理由)を読む。"""
+    if not isinstance(result, dict):
+        return False, ""
+    error = result.get("error")
+    if isinstance(error, dict):
+        return error.get("code") == "DATABASE_ERROR", str(error.get("message", ""))
+    errors = result.get("errors")
+    if isinstance(errors, list) and errors:
+        # 1件も入らず、理由が中身の検査でない（DBが塞がっていたなど）なら、また送れば入りうる
+        transient = not result.get("created") and any(
+            (e.get("error") or {}).get("code") == "DATABASE_ERROR" for e in errors if isinstance(e, dict)
+        )
+        return transient, " / ".join(
+            f"{e.get('index')}番目: {(e.get('error') or {}).get('message', '')}" for e in errors if isinstance(e, dict)
+        )
+    return False, ""
+
+
+_MOVED_ACTIVITY = (
+    "書いた後に窓が別の作業へ移ったので、「この作業」がどれか決められない。"
+    'ask.scope は "activity:<id>"、reflect は activity_id で、書いたときの作業を指して書き直す'
+)
+
+
+def _means_the_open_activity(arguments: dict) -> bool:
+    """「この作業」を、書いた窓が開いている作業から決める決定が入っているか。"""
+    items = arguments.get("items")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        ask, reflect = item.get("ask"), item.get("reflect")
+        scope = ask.get("scope") if isinstance(ask, dict) else None
+        if isinstance(scope, str) and scope.strip() == "activity":
+            return True
+        if isinstance(reflect, dict) and reflect.get("activity_id") is None:
+            return True
+    return False
+
+
+def _settle_after_resend(message: CallToolRequestParams, result: ToolResult, sent_at: float | None) -> None:
+    """窓の記録が入ったことで片づく物を片づける。普段はmiddlewareがする。失敗しても記録は入っている。"""
+    caller = get_caller_session_id()
+    try:
+        if is_record(message.name, message.arguments, result):
+            previous_window_service.close_unrecorded(caller, until=sent_at)
+            if is_main_window_call():
+                with contextlib.closing(get_connection(load_vec=False)) as conn:
+                    research_service.mark_saved(conn, caller)
+                    conn.commit()
+        if message.name in SETTLING_TOOLS:
+            with contextlib.closing(get_connection(load_vec=False)) as conn:
+                if tidy_service.record_outcomes_with_conn(conn, caller):
+                    conn.commit()
+    except Exception:
+        logger.warning("settling after a resent write failed", exc_info=True)
+
+
+@mcp.custom_route("/session/resend-write", methods=["POST"])
+async def session_resend_write(request: Request) -> JSONResponse:
+    """起動器が預かっていた記録の書き込みを受け取る。
+
+    呼んだ窓・記録だけの印・書き込みの番号は、元の呼び出しと同じヘッダで受け取る。応答は起動器が
+    読むだけで窓には見えないので、窓に1回だけ出す知らせのmiddlewareは通さない。
+
+    応答のstatus: recorded（書いた）/ already（もう入っていた）/ rejected（送り直しても入らない）/
+    retry（一時的なエラー）。messageは入らなかった分の理由。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    body = await _read_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    tool, arguments = body.get("tool"), body.get("arguments")
+    write_id = request.headers.get(WRITE_ID_HEADER, "").strip()
+    if tool not in HOLDABLE_TOOLS or not isinstance(arguments, dict) or not write_id:
+        return _validation_response("tool, arguments and the write id header are required")
+    sent_at = body.get("sent_at")
+    if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
+        sent_at = None
+    by_subagent = AGENT_ID_ARG in arguments
+    arguments = {k: v for k, v in arguments.items() if k != AGENT_ID_ARG}
+    if tool == "add_activity":
+        # 作業に入るのは書いた窓がすること。後から送り直すときは作るだけにする
+        arguments["check_in"] = False
+    message = CallToolRequestParams(name=tool, arguments=arguments)
+
+    async def _call(context: MiddlewareContext[CallToolRequestParams]) -> ToolResult:
+        if (
+            tool == "add_decisions" and sent_at is not None and _means_the_open_activity(arguments)
+            and session_ledger_service.moved_activity_since(get_caller_session_id(), sent_at)
+        ):
+            raise ToolError(_MOVED_ACTIVITY)
+        return await mcp.call_tool(message.name, message.arguments, run_middleware=False)
+
+    def _answer(status: str, records: list[dict], reason: str = "") -> JSONResponse:
+        return JSONResponse({"status": status, "records": records, "message": reason})
+
+    # 窓ごとに1回だけ出す物（扱いの注意など）を、誰も読まないこの応答で使い切らない
+    token = set_current_agent_id(RESEND_SUBAGENT_ID if by_subagent else RESEND_AGENT_ID)
+    try:
+        with counted_inflight():
+            records, result = await write_receipt_service.run_once(
+                write_id,
+                lambda: ArgAliasMiddleware().on_call_tool(MiddlewareContext(message=message), _call),
+            )
+            if records:
+                return _answer("already", records, write_receipt_service.missing_note(arguments, records))
+            transient, reason = _tool_failures(result.structured_content)
+            if records := write_receipt_service.find(write_id):
+                if isinstance(result.structured_content, dict) and "error" in result.structured_content:
+                    # 入れ替わりで重なった別のサーバーが、同じ番号を先に書いた
+                    return _answer("already", records, write_receipt_service.missing_note(arguments, records))
+                _settle_after_resend(message, result, sent_at)
+                return _answer("recorded", records, reason)
+            return _answer("retry" if transient else "rejected", [], reason)
+    except write_receipt_service.StillWriting:
+        return _answer("retry", [], "still writing")
+    except (ToolError, ValidationError, FastMCPValidationError) as e:
+        cause = e.__cause__
+        logger.warning("Resent write was refused: tool=%s error=%s", tool, type(cause or e).__name__)
+        if isinstance(e, ToolError) and cause is not None and not isinstance(
+            cause, (ValidationError, FastMCPValidationError, ToolError)
+        ):
+            # 道具の中の例外（DBが塞がっていたなど）を包んだ物。中身の検査で落ちたのではない
+            return _answer("retry", [], str(e))
+        return _answer("rejected", [], str(e))
+    except Exception as e:
+        logger.exception("session_resend_write failed")
+        return _answer("retry", [], type(e).__name__)
+    finally:
+        reset_current_agent_id(token)
 
 
 # サーバー起動

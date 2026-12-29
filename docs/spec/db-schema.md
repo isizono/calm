@@ -130,6 +130,7 @@ erDiagram
 | `feedback_vec` | — | feedback_entries と rowid 連動する sqlite-vec 仮想テーブル（384次元、cosine距離） |
 | `injection_telemetry` | — | 記録=クエリ添付（記録系ツールの関連既存記録top3提示）の追随カウンタ present側台帳 |
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
+| `write_receipts` | — | 起動器が付けた番号ごとの、その書き込みで作った記録の控え（送り直しで二重に書かないため） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
 | `unrecorded_writes` | — | 最後の記録の後にファイルを書き換えた回数と触ったファイル（会話とactivityの組ごと） |
@@ -1149,6 +1150,21 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0145_add_decision_scopes
 
 カラム一覧・インデックス: `db-schema-tables.md` の `decision_scopes` 節参照。
+
+### 3.68 write_receipts
+
+接続が切れて返事の無かった書き込みを送り直すとき、もう入っているかを確かめる控え（使い方は`mcp-tools.md` §4.1af）。`src/launcher.py`が書き込み1回ごとに付けた番号`write_id`と、その呼び出しで作った記録を、記録と同じトランザクションで残す。記録が取り消されれば控えも残らず、控えがあれば記録も必ずある。
+
+補足:
+- 1回の呼び出しで複数の記録を作ったら、作った順に`seq`を振って1行ずつ置く
+- 同じ番号で2度目に書こうとすると主キーの違反になり、記録ごと取り消される。普段はその前に`write_receipt_service.run_once`が控えを見て、書かずに前の記録を返す
+- 番号の無い呼び出し（起動器を通らない接続）では何も置かない
+- `entity_type`は記録の種別のほかに`ask`・`habit`・`feedback_note`を取る。記録を後で消しても控えは残す
+- 本文は持たない。行は消さない
+
+関連 migration: 0148_add_write_receipts
+
+カラム一覧: `db-schema-tables.md` の `write_receipts` 節参照。
 
 ## 4. 関係メカニズム
 

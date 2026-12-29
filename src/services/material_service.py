@@ -8,7 +8,12 @@ from typing import Literal
 import yaml
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import research_service, subject_service, validity_service
+from src.services import (
+    research_service,
+    subject_service,
+    validity_service,
+    write_receipt_service,
+)
 from src.services.citations_service import (
     apply_raw_to_cite_conversion,
     upsert_citations_for_owner_with_conn,
@@ -237,6 +242,7 @@ def add_material(
             conn.rollback()
             return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
         subject_service.autolink_in_write_with_conn(conn, [("material", material_id)])
+        write_receipt_service.mark_with_conn(conn, [("material", material_id)])
         conn.commit()
 
         # embedding生成（失敗してもmaterial作成には影響しない）

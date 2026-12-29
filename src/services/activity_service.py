@@ -12,6 +12,7 @@ from src.services import (
     done_check_service,
     goal_service,
     subject_service,
+    write_receipt_service,
 )
 from src.services.check_target import parse_check, parse_seen
 from src.services.citations_service import (
@@ -346,6 +347,7 @@ def add_activity(
                 bump_updated_at_with_conn(conn, target_type, target_id)
 
         subject_service.autolink_in_write_with_conn(conn, [("activity", activity_id)])
+        write_receipt_service.mark_with_conn(conn, [("activity", activity_id)])
         conn.commit()
 
         # タグを取得

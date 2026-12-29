@@ -4,7 +4,12 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import board_service, subject_service, validity_service
+from src.services import (
+    board_service,
+    subject_service,
+    validity_service,
+    write_receipt_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -229,13 +234,18 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
-                error_code = "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError) else "ITEM_ERROR"
+                # DBが塞がっていたなどは、中身を直さなくても、もう一度送れば入る
+                error_code = (
+                    "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError)
+                    else "DATABASE_ERROR" if isinstance(e, sqlite3.OperationalError) else "ITEM_ERROR"
+                )
                 errors.append({
                     "index": i,
                     "error": {"code": error_code, "message": str(e)},
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
         if any(isinstance(item, dict) and item.get("reply_to") for item in items):

@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0147）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0148）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -3296,6 +3296,33 @@ CREATE TABLE warnings (
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))
+)
+```
+
+</details>
+
+### write_receipts
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| write_id | TEXT | NO | — | PK |
+| seq | INTEGER | NO | — | PK |
+| entity_type | TEXT | NO | — | — |
+| entity_id | INTEGER | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE write_receipts (
+    write_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (write_id, seq)
 )
 ```
 

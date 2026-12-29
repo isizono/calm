@@ -18,6 +18,7 @@ from src.services import (
     validity_service,
     wait_evidence_service,
     warning_service,
+    write_receipt_service,
 )
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
@@ -543,13 +544,18 @@ def add_decisions(
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
-                error_code = "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError) else "ITEM_ERROR"
+                # DBが塞がっていたなどは、中身を直さなくても、もう一度送れば入る
+                error_code = (
+                    "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError)
+                    else "DATABASE_ERROR" if isinstance(e, sqlite3.OperationalError) else "ITEM_ERROR"
+                )
                 errors.append({
                     "index": i,
                     "error": {"code": error_code, "message": str(e)},
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
         own_rule_writes.note(*rule_writes)
         notify_answered_asks(notify_asks)

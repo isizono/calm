@@ -12,6 +12,7 @@ CALMは`$HOME`配下にいくつかのファイルを生成し、hookを全イ�
 |------|------|------|
 | データベース | `~/.claude/.claude-code-memory/discussion.db` | トピック・決定事項・ログ・アクティビティ等 |
 | スナップショット | `~/.claude/.claude-code-memory/snapshots/` | 既定12時間毎・最大5世代の定期バックアップ |
+| 送り直し待ちの記録 | `~/.claude/.claude-code-memory/held-writes/` | 書き込みの途中で接続が切れた記録の中身（本人だけが読める権限）。送り直せたら消える。入らなかった物は`rejected/`に30日残る |
 | 振る舞い（habits）投影 | `~/.claude/rules/cc-memory-habits.md` | habits DBから自動生成。**手編集は次回同期で上書きされて失われます** |
 | サーバーログ | `~/.claude/.claude-code-memory/logs/` | `server.log`（通常ログ）と`server.stderr.log`（起動直後の致命的失敗用。起動のたびに上書き）。`CALM_DB_PATH`を変えている場合はそのDBと同じ階層の`logs/` |
 | hook発火ログ・状態ファイル | `~/.cc-memory/`, `~/.cache/cc-memory/` | 内部IDブロック時のログ、embeddingサーバーのログ、セッション別名対応表、ask通知ファイル等 |
