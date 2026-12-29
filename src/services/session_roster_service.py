@@ -67,7 +67,7 @@ def _alias_entry(row: sqlite3.Row, alias_entries: dict[str, dict]) -> dict:
     return entry if isinstance(entry, dict) and entry.get("alias") else {}
 
 
-def window_aliases(rows: list[sqlite3.Row], alias_entries: dict[str, dict]) -> dict[str, tuple[str, str]]:
+def window_aliases(rows: list[sqlite3.Row], alias_entries: dict[str, dict]) -> dict[str, tuple[str, str | None]]:
     """生きている行（_LIVE_ROWS_SQL、台帳に載った順）の別名と、その付き方。session_id → (alias, source)。
 
     別名ファイルに行があればそれ。無ければ、check_inしている作業の題の後ろに@ランタイムを付けて作る
@@ -75,7 +75,7 @@ def window_aliases(rows: list[sqlite3.Row], alias_entries: dict[str, dict]) -> d
     """
     from src.services.session_registry_service import derive_alias
 
-    result = {}
+    result: dict[str, tuple[str, str | None]] = {}
     taken = set()
     for row in rows:
         entry = _alias_entry(row, alias_entries)
