@@ -570,7 +570,7 @@ def mark_read(conn: sqlite3.Connection, items: list[dict], session_id: str, call
 
     called_at（epoch秒）は呼び出しの始まり。並べて呼んだ道具の応答どうしを、読んだ後の動きと取り違えないために見る。
     """
-    ids = [i["warning_id"] for i in items if i["unread"]]
+    ids = [i["warning_id"] for i in items if i.get("unread")]
     if not ids:
         return False
     return conn.execute(

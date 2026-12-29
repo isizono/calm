@@ -26,7 +26,7 @@ ALTER TABLE warnings ADD COLUMN obsolete_at TIMESTAMP DEFAULT NULL;
 ALTER TABLE warnings ADD COLUMN obsolete_cause TEXT DEFAULT NULL
     CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded'));
 
-UPDATE warnings SET last_shown_at = delivered_at;
+UPDATE warnings SET last_shown_at = delivered_at WHERE delivered_at IS NOT NULL;
 
 UPDATE warnings SET window_kind = COALESCE(
     (SELECT CASE WHEN s.harness = 'codex' THEN 'codex' WHEN s.mode = 'headless' THEN 'headless'
