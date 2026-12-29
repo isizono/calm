@@ -930,6 +930,20 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
 
+### 3.58 lost_asks
+
+受け箱に入らなかった問いの控え（`mcp-tools.md` §4.1y）。`kind`は`refused`（断られた`add_ask`）か`unasked_wait`（問いの無い人待ち）。
+
+- `activity_ids`は問いが止める作業のidのJSON配列。`refused`では渡された`blocks`のうち実在するもの、無ければ窓が開いていた作業、それも分からなければ空
+- `fingerprint`は`refused`では`asks.fingerprint`と同じ作り方、`unasked_wait`では`activity:<id>`。片づいていない行は`(kind, fingerprint)`ごとに1件
+- `payload`は`question`以外の引数のJSON。片づいたら消す。行そのものは件数を数えるために残す
+- `session_id`・`shown_session_id`は窓の識別子（サブエージェントは`<親>#<識別子>`）。見分けられない接続ではNULL
+- `settled_how`は`recorded`・`cleared`・`dropped`・`expired`のどれかで、`settled_at`と必ず一緒に入る
+
+関連 migration: 0137_add_lost_asks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `lost_asks` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。

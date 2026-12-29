@@ -348,6 +348,11 @@ def summarize(question: str) -> str:
 _WORK_LABEL_MAX_WIDTH = 24
 
 
+def not_in_inbox_label(count: int) -> str:
+    """受け箱に入らなかった問いの数の見出し。サーバーが気づけた分だけなので「以上」と書く。"""
+    return f"積み漏れ {count}件以上" if count else ""
+
+
 def list_row(
     ask: dict,
     width: int,

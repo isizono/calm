@@ -702,7 +702,7 @@ def ask_bound_to_human_wait_sql(alias: str) -> str:
 
 # 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
 # この種の活動は status=pending で作られていた（in_progressだけを見ると取りこぼす）。
-_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|回答待ち|承認待ち|保留)\]")
+_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|返事待ち|回答待ち|承認待ち|人待ち|本人待ち|保留)\]")
 _WAITING_DESCRIPTION = re.compile(
     r"未合意|承認待ち|回答待ち|返答待ち|返事待ち|確認待ち|聞いたが(?:まだ)?(?:未回答|返事|返答)|"
     r"ブロッカー: ?ユーザー|ユーザーの(?:承認|返事|返答|回答)待ち"
@@ -712,9 +712,15 @@ _WAITING_STATUSES = ("pending", "in_progress")
 
 
 UNRECORDED_WAIT_HINT = (
-    "題名・説明は人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
-    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない"
+    "題名・説明・止まっている理由のどれかは人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
+    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない。"
+    "もう待っていなければ、印を外す（理由は update_activity(stop_reason=\"\")）"
 )
+
+
+def has_waiting_mark(title: str) -> bool:
+    """題名の頭に人待ちの印があるか。"""
+    return bool(_WAITING_TITLE.match(title))
 
 
 def is_waiting_activity(title: str, description: str) -> bool:
@@ -758,18 +764,27 @@ def _activities_with_recorded_wait(conn: sqlite3.Connection, activity_ids: list[
     return {row["id"] for row in rows}
 
 
-def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) -> list[sqlite3.Row]:
+def has_recorded_wait(conn: sqlite3.Connection, activity_id: int) -> bool:
+    return bool(_activities_with_recorded_wait(conn, [activity_id]))
+
+
+def _unrecorded_waiting_rows(
+    conn: sqlite3.Connection, activity_ids: list[int], *, with_stop_holder: bool = False
+) -> list[sqlite3.Row]:
     if not activity_ids:
         return []
     placeholders = ",".join("?" * len(activity_ids))
     rows = conn.execute(
         f"""
-        SELECT id, title, description, created_at FROM activities
+        SELECT id, title, description, created_at, stop_holder FROM activities
         WHERE id IN ({placeholders}) AND status IN {_WAITING_STATUSES!r}
         """,
         activity_ids,
     ).fetchall()
-    marked = [row for row in rows if is_waiting_activity(row["title"], row["description"])]
+    marked = [
+        row for row in rows
+        if (with_stop_holder and row["stop_holder"] == "human") or is_waiting_activity(row["title"], row["description"])
+    ]
     if not marked:
         return []
     recorded = _activities_with_recorded_wait(conn, [row["id"] for row in marked])
@@ -777,12 +792,12 @@ def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) 
 
 
 def unrecorded_waiting_activity_ids(conn: sqlite3.Connection, activity_ids: list[int]) -> list[int]:
-    """印で人待ちを示すのに、待ちがaskにもgoalの人の条件にも記録されていない活動。
+    """印か止まっている理由（stop_holderが人）で人待ちを示すのに、待ちがaskにもgoalの人の条件にも無い活動。
 
     人待ちの真実源はaskとgoalの人の条件で、題名の印は移行前の名残り。印だけの活動は
     check_inで条件にするよう案内する（UNRECORDED_WAIT_HINT）。
     """
-    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids)]
+    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids, with_stop_holder=True)]
 
 
 def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
