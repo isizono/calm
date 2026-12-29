@@ -2960,14 +2960,15 @@ def add_ask(
     """
     if (type_error := ask_lines.check_type(ask_type, kind=kind, required=True)) is not None:
         return type_error
-    shape = None
+    shape: ask_shape.Shape | None = None
     if kind != "meta":
-        shape = ask_shape.check(
-            to=to, ask_type=ask_type, decide=decide, question=question, choices=choices, effects=effects,
+        checked = ask_shape.check(
+            to=to, ask_type=ask_type or "", decide=decide, question=question, choices=choices, effects=effects,
             recommended=recommended, reason=reason, context=context,
         )
-        if isinstance(shape, dict):
-            return shape
+        if isinstance(checked, dict):
+            return checked
+        shape = checked
     elif to == ask_shape.TO_CLAUDE:
         return ask_shape.validation_error(ask_shape.FOR_CLAUDE_MESSAGE)
     return ask_service.add_ask(

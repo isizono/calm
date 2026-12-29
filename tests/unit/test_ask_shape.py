@@ -180,6 +180,14 @@ def test_first_two_lines_are_the_work_and_the_decision():
     assert "おすすめ：マージする（理由：戻すのも簡単だから）" in question
 
 
+def test_work_line_stays_one_line_for_long_titles_and_several_works():
+    # 字数の決まりができる前の長い題の作業も、問いに結べる
+    shape = ask_shape.Shape(DECIDE, "事情", None, None, None, None)
+    first, second = shape.compose(["[作業] " + "長" * 60, "[作業] 別の窓"]).splitlines()[:2]
+    assert first.startswith("作業：「[作業] 長") and first.endswith("…」ほか1件") and len(first) < 60
+    assert second == f"決めてほしいこと：{DECIDE}"
+
+
 def test_lists_show_the_decision_not_the_work_line():
     question = _row(_ask()["id"])["question"]
     assert summarize(question) == DECIDE
@@ -203,6 +211,11 @@ def test_same_question_is_found_when_only_the_decision_is_written():
 def test_automatic_ask_is_not_checked():
     result = ak.add_ask("（作業｜場所）ask 12 どうする？", [_activity()], [*TAGS, AUTO_ASK_TAG])
     assert _row(result["id"])["question"] == "（作業｜場所）ask 12 どうする？"
+
+
+def test_question_about_how_to_ask_is_filed_as_written():
+    result = main_module.add_ask("ask 12 の型は自分で決めてよいか", tags=TAGS, kind="meta")
+    assert _row(result["id"])["question"] == "ask 12 の型は自分で決めてよいか"
 
 
 # --- 近い開いた問い ---
