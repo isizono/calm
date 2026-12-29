@@ -1766,7 +1766,7 @@ def _stalled_hint(liveness: dict | None) -> str | None:
     if liveness is None:
         return None
     if liveness["open_ask_question"] is not None:
-        return f"ask待ち『{_truncate_note(liveness['open_ask_question'])}』"
+        return f"ask待ち『{_truncate_note(strip_auto_head(liveness['open_ask_question']))}』"
     if liveness["status"] == "completed":
         return "判定せず完了"
     if liveness["status"] in ("snoozed", "shelved"):
