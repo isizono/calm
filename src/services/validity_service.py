@@ -30,6 +30,7 @@ _VERSIONS_MAX = 5
 # 番号で新旧を比べられないCALMの版（commitの番号）は、動かなくなってからこの日数で古いとみなす。
 # commitの版は更新のたびに変わるので、違うだけで古いとすると、書いた翌日には全部に⚠が付く
 _COMMIT_STALE_DAYS = 30
+_COMMIT = re.compile(r"[0-9a-f]{7,40}")
 
 
 # ---- 書く ----
@@ -262,6 +263,14 @@ def _bare(version: str) -> str:
     return version.strip().removeprefix("git ").strip()
 
 
+def _same_version(a: str, b: str) -> bool:
+    """commitの番号は、人が書くときとサーバーの版とで長さが違う（8桁と12桁など）ので、短い方に合わせて比べる。"""
+    a, b = _bare(a).lower(), _bare(b).lower()
+    if a == b:
+        return True
+    return bool(_COMMIT.fullmatch(a) and _COMMIT.fullmatch(b)) and (a.startswith(b) or b.startswith(a))
+
+
 def _numbers(version: str) -> tuple[int, ...] | None:
     match = re.fullmatch(r"v?(\d+(?:\.\d+)+)", version)
     return tuple(int(n) for n in match[1].split(".")) if match else None
@@ -270,19 +279,20 @@ def _numbers(version: str) -> tuple[int, ...] | None:
 def _calm_changed(conn: sqlite3.Connection, written: str, today: date) -> tuple[str, bool] | None:
     """書いたときのCALMの版が、いま動いている版と違えば、その説明と、古いとみなすか。"""
     running = _running_version(conn)
-    if running is None or _bare(written) == _bare(running):
+    if running is None or _same_version(written, running):
         return None
     old, new = _numbers(_bare(written)), _numbers(_bare(running))
     comparable = bool(old and new)
     if old and new and old >= new:
         return None
     # server_versions は版が切り替わるたびの行なので、次の行の始まりが、その版の終わり
-    row = conn.execute(
-        "SELECT started_at FROM server_versions WHERE id > "
-        "(SELECT MAX(id) FROM server_versions WHERE version IN (?, ?)) ORDER BY id LIMIT 1",
-        (_bare(written), f"git {_bare(written)}"),
-    ).fetchone()
-    replaced_at = row[0][:10] if row else None
+    replaced_at = None
+    ran = False
+    for version, started_at in conn.execute("SELECT version, started_at FROM server_versions ORDER BY id"):
+        if _same_version(written, version):
+            ran, replaced_at = True, None
+        elif ran and replaced_at is None:
+            replaced_at = started_at[:10]
     until = f"（{replaced_at} まで動いていた版）" if replaced_at else ""
     long_gone = replaced_at is not None and (today - date.fromisoformat(replaced_at)).days >= _COMMIT_STALE_DAYS
     return f"CALM {written}{until}での話で、今は {running}", comparable or long_gone
