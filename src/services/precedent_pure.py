@@ -19,6 +19,8 @@ __all__ = [
     "parse_precedent_sections",
     "summarize_precedent",
     "attach_precedent",
+    "parse_evidence",
+    "evidence_missing",
 ]
 
 # 正規の節見出し語彙（行頭に置き、`:` で終える）
@@ -277,3 +279,60 @@ def attach_precedent(item: dict, reason: str | None) -> None:
     parsed = parse_precedent_sections(reason or "")
     if parsed is not None:
         item["precedent"] = summarize_precedent(parsed)
+
+
+# ---- 調べた結果の検証の行（資料の本文） ----
+# `- <結論> / <見た元> / <試した か 記事の主張> / <見た日> [/ 確かめ直す日 <日付>]`
+
+_RECHECK_RE = re.compile(r"確かめ直す日\s*[:：]?\s*(\d{4}-\d{2}-\d{2})")
+_BASIS_RE = (
+    ("tried", re.compile(r"(自分で)?(試した|動かした|動かして確かめた|確かめた|実測)")),
+    ("claim", re.compile(r"(記事|資料|文書|公式)の(主張|記載|記述)|主張")),
+)
+# URLの中の / では切らないよう、前後に空白のある / だけを区切りにする（全角はいつも区切り）
+_FIELD_SEP_RE = re.compile(r"\s+/\s+|\s*／\s*")
+
+
+def parse_evidence(content: str) -> list[dict]:
+    """検証節の行を、結論ごとの見た元・確かめ方・日付に分ける。
+
+    Returns:
+        [{"raw": str, "source": bool, "basis": "tried" | "claim" | None,
+          "date": str | None, "recheck": str | None}, ...]
+        source は、結論のほかに見た元が書かれているか。検証節が無ければ空リスト。
+    """
+    parsed = parse_precedent_sections(content or "")
+    lines = []
+    for anchor in (parsed or {}).get("verification_anchors") or []:
+        raw = anchor["raw"]
+        recheck = _RECHECK_RE.search(raw)
+        fields = _FIELD_SEP_RE.split(_RECHECK_RE.sub("", raw))
+        date = _DATE_RE.search(" ".join(fields[1:]) or fields[0])
+        basis = None
+        rest = []
+        # 先頭は結論なので、「試したが動かない」のような結論を確かめ方と読まない
+        for part in fields[1:]:
+            found = next((name for name, pattern in _BASIS_RE if pattern.match(part)), None)
+            if found:
+                basis = basis or found
+            elif _DATE_RE.sub("", part).strip(" 　見た日:：()（）"):
+                rest.append(part)
+        lines.append({
+            "raw": raw,
+            "source": bool(rest) or "://" in raw,
+            "basis": basis,
+            "date": date.group(0) if date else None,
+            "recheck": recheck.group(1) if recheck else None,
+        })
+    return lines
+
+
+def evidence_missing(line: dict) -> list[str]:
+    """parse_evidence の1行に欠けている物の名前。"""
+    return [
+        label
+        for label, present in (
+            ("見た元", line["source"]), ("試したか記事の主張か", line["basis"]), ("見た日", line["date"]),
+        )
+        if not present
+    ]

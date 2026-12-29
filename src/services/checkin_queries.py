@@ -6,6 +6,7 @@ collect_and_assemble（checkin_tier_service）とdelta_middlewareの両方が
 """
 import sqlite3
 
+from src.services import research_service
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import compute_destabilization_info_batch
 from src.services.topic_service import (
@@ -378,6 +379,7 @@ def _get_pinned_targets(conn: sqlite3.Connection, activity_id: int) -> dict:
             if mid in row_map:
                 row = row_map[mid]
                 item = {"id": row["id"], "title": row["title"], "content": row["content"], "source": row["source"]}
+                research_service.attach_age(item, row["content"])
                 strip_entity_id_inplace(item)
                 materials.append(item)
         if materials:

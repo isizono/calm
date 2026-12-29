@@ -134,6 +134,7 @@ erDiagram
 | `subjects` | subject | 機械・repoなど記録の外にある対象（handle で一意） |
 | `subject_aliases` | — | subject の別名（大文字小文字無視で一意、3文字以上は既定で自動リンク対象） |
 | `subject_facts` | — | subject についての事実。key ごとに現行1件（superseded_by IS NULL）、置き換え履歴と確認日時を持つ |
+| `research_runs` | — | 記録を残さずに続けた調べもの（Web検索・ページ取得）の回数と、促した時刻・残った時刻 |
 
 行数感（規模）はランタイム情報のため本ドキュメントでは未記載とする。
 
@@ -929,6 +930,20 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0131_add_done_checks
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
+
+### 3.60 research_runs
+
+手元のClaude Codeの窓が、記録を残さずに続けたWeb検索とページ取得の1続き。hook（`hooks/research_nudge_hook.py`）が数え、サーバーが記録の書き込みで閉じる。最後の呼び出しから60分空いた行は閉じずに置き、次の行を立てる。
+
+- `cli_session_id`: Claude Codeの会話の識別子
+- `calls`・`started_at`・`last_call_at`: 呼び出しの回数と、最初・最後の時刻
+- `nudged_at`: 要点を残すよう促した時刻。NULLは促していない
+- `saved_at`: 記録が残った時刻。NULLは残っていない
+- 最後の呼び出しから180日過ぎた行は、次の行を立てるときに消す
+
+関連 migration: 0140_add_research_runs
+
+カラム一覧・インデックス: `db-schema-tables.md` の `research_runs` 節参照。
 
 ## 4. 関係メカニズム
 

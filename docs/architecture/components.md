@@ -199,6 +199,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
 | `hooks/stop_notice_hook.py` | PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。リモート接続では何もしない |
+| `hooks/research_nudge_hook.py` | PreToolUse（`WebSearch`・`WebFetch`） | 記録を残さずに調べものを続けたら、次の呼び出しの前に要点を残すよう1回だけ促す（文脈を足すだけで、呼び出しは止めない）。CALMにつながっていない会話・サブエージェント・リモート接続では何もしない。Codexには登録していない（`docs/spec/mcp-tools.md` 4.1z） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
@@ -264,6 +265,7 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
                        → 状態クリア / compact時の立ち位置表示（Codexは常時の振る舞いの全文と他の題の一覧も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
                        → ask_recheck_hook（AskUserQuestion限定）→ 人が前に答えた問いなら1回だけblock
+                       → research_nudge_hook（WebSearch・WebFetch限定）→ 調べものが続いて記録が無ければ、要点を残すよう1回だけ促す
                        → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる）
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
