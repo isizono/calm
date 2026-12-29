@@ -97,6 +97,38 @@ class TestExistingDatabaseWithPending:
         meta = json.loads(json_files[0].read_text(encoding="utf-8"))
         assert meta["pending_migrations"] == ["9101_probe_new"]
 
+    @pytest.mark.parametrize("file_copy", [False, True])
+    def test_database_restored_from_premigration_snapshot_starts(
+        self, temp_db, extended_migrations_dir, monkeypatch, file_copy
+    ):
+        """premigrationスナップショットから戻したDBで、次の起動のmigrationが通る"""
+        from src.services import backup_service
+
+        _write_new_migration(
+            extended_migrations_dir,
+            "9104_probe_restore.sql",
+            "CREATE TABLE pipeline_probe_restore (id INTEGER PRIMARY KEY);",
+        )
+        monkeypatch.setattr(db, "MIGRATIONS_DIR", extended_migrations_dir)
+        monkeypatch.setattr(backup_service, "_server_appears_running", lambda: (False, ""))
+        db._apply_migrations()
+        snapshot = next((Path(temp_db).parent / "snapshots" / "premigration").glob("*.db"))
+
+        backup_service.restore_snapshot(str(snapshot), temp_db, file_copy=file_copy, yes=True)
+
+        def applied() -> int:
+            conn = sqlite3.connect(temp_db)
+            try:
+                return conn.execute(
+                    "SELECT COUNT(*) FROM _yoyo_migration WHERE migration_id = '9104_probe_restore'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+
+        assert applied() == 0, "復元後はmigration前の状態に戻っているはず"
+        db._apply_migrations()
+        assert applied() == 1
+
     def test_dry_run_failure_blocks_real_apply(self, temp_db, extended_migrations_dir, monkeypatch):
         _write_new_migration(
             extended_migrations_dir,

@@ -685,6 +685,7 @@ def restore_snapshot(
       3. schema_head比較による互換性警告。巻き戻し疑いはyes=Trueでのみ続行
       4. 復元前の現行DBをkind=prerestoreで自動退避（backup API不可なら生ファイルコピー）
       5. 復元本体（既定はsqlite3.backup()、file_copy=Trueでファイル直接置換 + -wal/-shm削除）
+         スナップショットに写っているmigrationのロックは、ここで外す
       6. 復元後のDBでperiodicスナップショットを取り、ヘルスチェックの基準を復元した状態に
          揃える（基準が復元前の行数のままだと、古い世代へ戻した減少を毎回異常と判定し続ける）
     """
@@ -795,6 +796,16 @@ def restore_snapshot(
                 dest.close()
         finally:
             source.close()
+
+    # premigrationスナップショットはmigrationのロックを保持したまま取得されるため、yoyo_lockの
+    # 行が写っている。残すと、次の起動のmigrationがLockTimeoutで止まる
+    conn = sqlite3.connect(db_path)
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'yoyo_lock'").fetchone():
+            conn.execute("DELETE FROM yoyo_lock")
+            conn.commit()
+    finally:
+        conn.close()
 
     restored_row_counts = get_row_counts(db_path)
 
