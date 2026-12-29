@@ -30,6 +30,7 @@ from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
     get_caller_session_id,
+    is_record_only_caller,
     is_unidentified_http_caller,
 )
 from src.services import (
@@ -640,11 +641,11 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - topic_id (int, 必須)
         - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
-          docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
-        - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
+          docs/precedent-format.md）。空項目は書かない
+        - title (str): 要点1行（35字以内）。強く推奨。tagsにlayer:directionを含むなら必須
         - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
-          tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
+          tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
@@ -657,12 +658,14 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・repeat_question（二度聞き）が付く。
+        near_decisions（近い有効な決定）が付いたら、1件ずつreply_warningで関係を返す。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
     if refused := record_only.check_add_decisions(items):
         return refused
     caller = get_caller_session_id()
-    result = decision_service.add_decisions(items, caller_session_id=caller)
+    # 記録だけの呼び出しは reply_warning を使えないので、関係を返す欄を置かない
+    result = decision_service.add_decisions(items, caller_session_id=caller, ask_relations=not is_record_only_caller())
     if "error" not in result:
         if result["created"] and first_write_service.is_first(caller):
             result = first_write_service.attach(
@@ -2647,7 +2650,7 @@ def roll_dice(sides: int = 10) -> dict:
 
 @mcp.tool()
 def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
-    """食い違いの警告に返事を書く。書き方は返事待ちの文にある。"""
+    """食い違いの警告・近い決定との関係に返事を書く。書き方は返事待ちの文にある。"""
     from src.services import warning_service
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:

@@ -336,10 +336,15 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "warnings", "決定の食い違いの警告", "server",
         _with_occasions(
-            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL",
+            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL AND near_decision_id IS NULL",
                           used="replied_at"),
             "warnings", "created_at", _WARNING_DUE,
         ),
+    ),
+    Mechanism(
+        "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
+        _table_counts("warnings", "delivered_session_id", "delivered_at",
+                      where="delivered_at IS NOT NULL AND near_decision_id IS NOT NULL", used="replied_at"),
     ),
     Mechanism(
         "asks", "人への問い", "server",

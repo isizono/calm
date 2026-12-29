@@ -10,6 +10,9 @@
 返らなかった分は、直す先が決まるように結末を分ける（_OUTCOME_SQL）。本当に返さなかった分（missed）と、
 窓を見分けられず分からない分（unknown）・元の決定が消えて用が済んだ分（obsolete）・関係ない作業に
 当たった分（off_target）・届いた直後に窓が落ちた分（unread）は別に数える。
+
+書いた窓の欄のうち near_decision_id のあるものは、作業ではなく近い決定1件との関係を返してもらう欄で、
+置く・文にする・返事の効き目は near_decision_service が持つ。
 """
 from __future__ import annotations
 
@@ -188,7 +191,7 @@ def _off_target_counts(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
     rows = conn.execute(
         f"""
         SELECT p.match_kind, SUM(CASE WHEN p.replied_at IS NOT NULL THEN p.off_target ELSE w.off_target END), COUNT(*)
-        FROM warnings p JOIN warnings w ON w.decision_id = p.decision_id AND w.role = 'writer'
+        FROM warnings p JOIN warnings w ON w.decision_id = p.decision_id AND w.role = 'writer' AND w.near_decision_id IS NULL
         WHERE p.role = 'partner' AND p.match_kind IS NOT NULL AND p.created_at >= datetime('now', '-{STATS_DAYS} days')
           AND (p.replied_at IS NOT NULL OR (w.replied_at IS NOT NULL AND w.verdict != 'supersede'))
         GROUP BY p.match_kind
@@ -366,7 +369,7 @@ def unidentified_ask(conn: sqlite3.Connection, decision_id: int) -> str | None:
     """窓の識別が無い呼び出しで書いた決定の、返事待ちの文。応答の先頭の返事待ちはこの窓には出せないので、書いた応答で見せる。"""
     row = conn.execute(
         "SELECT w.id, COALESCE(d.title, d.decision) FROM warnings w JOIN decisions d ON d.id = w.decision_id "
-        "WHERE w.decision_id = ? AND w.role = 'writer' AND w.session_id IS NULL AND w.replied_at IS NULL",
+        "WHERE w.decision_id = ? AND w.role = 'writer' AND w.near_decision_id IS NULL AND w.session_id IS NULL AND w.replied_at IS NULL",
         (decision_id,),
     ).fetchone()
     if row is None:
@@ -429,6 +432,8 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
     """この窓が返事を書くべき警告（check_in先の作業に宛てたものと、自分が書いた決定のもの）。"""
     if not session_id:
         return []
+    from src.services import near_decision_service
+
     activity_id = activity_for_session(conn, session_id)
     rows = conn.execute(
         """
@@ -440,7 +445,8 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
                ? IN (w.delivered_session_id, w.woken_session_id)
                  AND (w.asked_human_at IS NOT NULL OR w.missed_cause IN (?, ?, ?)) AS ended_turn,
                ? = w.delivered_session_id AND w.read_at IS NULL AS unread,
-               w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due
+               w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due,
+               w.near_decision_id
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
@@ -465,6 +471,10 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
         }
         if r[7] is not None:
             item.update(human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10])
+        if r[14] is not None:
+            item["near"] = near_decision_service.describe(conn, r[14])
+            out.append(item)
+            continue
         if r[1] == "writer":
             item["partners"] = _partners(conn, r[2])
             item["unreachable"] = unreachable_partners(conn, r[2])
@@ -476,7 +486,7 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
 def _replies(conn: sqlite3.Connection, decision_id: int, exclude_id: int | None = None) -> list[dict]:
     rows = conn.execute(
         "SELECT w.id, w.role, CASE WHEN w.off_target = 1 THEN 'off_target' ELSE w.verdict END, w.reason, a.title FROM warnings w LEFT JOIN activities a ON a.id = w.activity_id "
-        "WHERE w.decision_id = ? AND (w.replied_at IS NOT NULL OR w.answered_in_conversation_at IS NOT NULL) "
+        "WHERE w.decision_id = ? AND w.near_decision_id IS NULL AND (w.replied_at IS NOT NULL OR w.answered_in_conversation_at IS NOT NULL) "
         "ORDER BY COALESCE(w.replied_at, w.answered_in_conversation_at)",
         (decision_id,),
     ).fetchall()
@@ -520,10 +530,16 @@ def render_stop(it: dict) -> str:
 def render(items: list[dict]) -> str:
     """応答の先頭に置く返事待ちの文。止める指示の行は先に別の形で出す。"""
     stops = [it for it in items if it.get("human_words") is not None]
-    items = [it for it in items if it.get("human_words") is None]
+    near = [it for it in items if it.get("near")]
+    items = [it for it in items if it.get("human_words") is None and not it.get("near")]
     blocks = [render_stop(it) for it in stops]
+    tail = []
+    if near:
+        from src.services import near_decision_service
+
+        tail = [near_decision_service.render(near)]
     if not items:
-        return "\n".join(blocks)
+        return "\n".join([*blocks, *tail])
     lines = [f"⚠️ [確かめ中の決定] 返事待ちの警告が{len(items)}件あります。読んで確かめ、1件ずつ reply_warning で返事を書いてください。"]
     for it in items:
         read_x = f'get_by_ids(items=[{{"type": "decision", "id": {it["decision_id"]}}}])'
@@ -555,7 +571,7 @@ def render(items: list[dict]) -> str:
                 f'verdict="{IN_CONVERSATION}", reason="<人に伝えたことを1文>")'
             )
     lines.append(_HOW_TO_SETTLE + "。reply_warning が読み込まれていなければ ToolSearch で読み込みます。")
-    return "\n".join([*blocks, *lines])
+    return "\n".join([*blocks, *lines, *tail])
 
 
 def mark_items_delivered(conn: sqlite3.Connection, items: list[dict], session_id: str | None) -> None:
@@ -695,11 +711,17 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
         raise ValueError("reason に1文を書く")
     row = conn.execute(
         "SELECT role, decision_id, session_id, activity_id, delivered_at, replied_at, delivered_session_id, "
-        "woken_session_id FROM warnings WHERE id = ?",
+        "woken_session_id, near_decision_id, verdict FROM warnings WHERE id = ?",
         (warning_id,),
     ).fetchone()
     if row is None:
         raise LookupError(f"warning_id={warning_id} の警告が無い")
+    near_id = row[8]
+    if near_id is not None:
+        from src.services import near_decision_service
+
+        if verdict not in near_decision_service.RELATIONS:
+            raise ValueError(f"近い決定との関係は {', '.join(near_decision_service.RELATIONS)} のどれかで返す")
     if verdict == "supersede" and row[0] != "writer":
         raise ValueError("supersede を返せるのは決定を書いた窓だけ")
     # 呼び出し元が分からないときは確かめられないので通す
@@ -733,6 +755,9 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
         )
     if session_id is not None:
         conn.execute("UPDATE warnings SET window_kind = ? WHERE id = ?", (window_kind(conn, session_id), warning_id))
+    if near_id is not None:
+        effect = near_decision_service.apply_reply(conn, row[1], near_id, verdict, row[9])
+        return {"warning_id": warning_id, "verdict": verdict, **effect}
     return {"warning_id": warning_id, "verdict": verdict, "other_replies": _replies(conn, row[1], exclude_id=warning_id)}
 
 
@@ -754,15 +779,15 @@ def touches_warning(conn: sqlite3.Connection, warning_id: int, request: str) -> 
     """人への頼みが警告の中身に触れているか。文字の並びの重なりだけで見る（意味の近さは使わない）。
 
     比べるのは、その窓にとって警告で初めて知る側: 相手の窓なら書かれた決定、書いた窓なら
-    相手の作業の題とその作業の決定（書かれた決定そのものは除く）。窓が自分の作業の題に
+    相手の作業の題とその作業の決定（書かれた決定そのものは除く）、近い決定の欄ならその決定。窓が自分の作業の題に
     出てくる並び（「summary コマンドの作業を完了してよいか」の summary 等）は重なりに数えない。
     """
-    role, did, aid = conn.execute(
-        "SELECT role, decision_id, activity_id FROM warnings WHERE id = ?", (warning_id,)
+    role, did, aid, near_id = conn.execute(
+        "SELECT role, decision_id, activity_id, near_decision_id FROM warnings WHERE id = ?", (warning_id,)
     ).fetchone()
-    if role == "partner":
+    if role == "partner" or near_id is not None:
         other = [r[0] for r in conn.execute(
-            "SELECT COALESCE(title, '') || ' ' || decision FROM decisions WHERE id = ?", (did,)
+            "SELECT COALESCE(title, '') || ' ' || decision FROM decisions WHERE id = ?", (near_id or did,)
         )]
     else:
         other = []
@@ -815,7 +840,8 @@ def count_unanswered(
     rows = conn.execute(
         f"""
         SELECT w.id, w.role, w.decision_id, w.activity_id, w.delivered_at,
-               COALESCE(d.title, d.decision), a.title, w.woken_at, w.read_at, w.unreachable_reason
+               COALESCE(d.title, d.decision), a.title, w.woken_at, w.read_at, w.unreachable_reason,
+               w.near_decision_id, (SELECT COALESCE(n.title, n.decision) FROM decisions n WHERE n.id = w.near_decision_id)
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
@@ -830,7 +856,7 @@ def count_unanswered(
     ).fetchall()
     counted = 0
     window = window_kind(conn, session_ids[0]) if rows and session_ids else None
-    for wid, role, did, aid, delivered, dtitle, atitle, woken, read, unreachable in rows:
+    for wid, role, did, aid, delivered, dtitle, atitle, woken, read, unreachable, near_id, near_title in rows:
         asked = request if delivered and not closing else None
         if asked:
             conn.execute(
@@ -857,17 +883,17 @@ def count_unanswered(
         )
         if cause in UNKNOWN_CAUSES:
             continue
-        target = f"作業「{atitle}」" if atitle else "書いた窓"
+        target = f"近い決定「{near_title}」との関係" if near_id else f"作業「{atitle}」" if atitle else "書いた窓"
         signal_service.record_signal(
             UNANSWERED_KIND,
             f"返らない警告: 決定「{dtitle}」→ {target}（{_CAUSE_LABEL[cause]}）",
             source="hook:stop",
-            refs=[{"type": "decision", "id": did}] + ([{"type": "activity", "id": aid}] if aid else []),
+            refs=[{"type": "decision", "id": i} for i in (did, near_id) if i] + ([{"type": "activity", "id": aid}] if aid else []),
             context={
                 "warning_id": wid, "role": role, "cause": cause, "activity_id": aid,
                 "fault": "undelivered" if not delivered else "unread" if cause == "no_read_mark" else "silent",
                 "window_kind": window, "unreachable_reason": unreachable,
-                "woken": woken is not None,
+                "woken": woken is not None, **({"near_decision_id": near_id} if near_id else {}),
             },
             session_id=session_ids[0] if session_ids else None,
             conn=conn,
@@ -945,6 +971,21 @@ def settle_silent(conn: sqlite3.Connection) -> None:
         logger.warning("settle_silent failed", exc_info=True)
 
 
+def gone_cause(conn: sqlite3.Connection, decision_id: int) -> str | None:
+    """決定がもう有効でない理由（retracted・superseded）。有効なら None。"""
+    row = conn.execute(
+        """
+        SELECT CASE WHEN d.retracted_at IS NOT NULL THEN 'retracted'
+                    WHEN EXISTS (SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
+                                 WHERE ds.target_id = d.id AND ds.kind = 'replaces' AND n.retracted_at IS NULL)
+                    THEN 'superseded' END
+        FROM decisions d WHERE d.id = ?
+        """,
+        (decision_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
     """決定の取り下げ・置き換えの今の状態に、返事の無い欄の用済みの印を合わせる（commit は呼び出し元）。
 
@@ -952,27 +993,18 @@ def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
     人の止める指示の行（human_words）は、決定が書き直されても人の言葉は生きているので、取り下げでだけ用済みにする。
     """
     for did in dict.fromkeys(decision_ids):
-        row = conn.execute(
-            """
-            SELECT CASE WHEN d.retracted_at IS NOT NULL THEN 'retracted'
-                        WHEN EXISTS (SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
-                                     WHERE ds.target_id = d.id AND ds.kind = 'replaces' AND n.retracted_at IS NULL)
-                        THEN 'superseded' END
-            FROM decisions d WHERE d.id = ?
-            """,
-            (did,),
-        ).fetchone()
-        cause = row[0] if row else None
+        cause = gone_cause(conn, did)
         if cause:
             conn.execute(
                 "UPDATE warnings SET obsolete_at = COALESCE(obsolete_at, CURRENT_TIMESTAMP), obsolete_cause = ? "
-                "WHERE decision_id = ? AND obsolete_cause IS NOT ? AND replied_at IS NULL "
+                "WHERE decision_id = ? AND near_decision_id IS NULL AND obsolete_cause IS NOT ? AND replied_at IS NULL "
                 "AND answered_in_conversation_at IS NULL AND (? = 'retracted' OR human_words IS NULL)",
                 (cause, did, cause, cause),
             )
         else:
             conn.execute(
-                "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL WHERE decision_id = ? AND obsolete_at IS NOT NULL",
+                "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL "
+                "WHERE decision_id = ? AND near_decision_id IS NULL AND obsolete_at IS NOT NULL",
                 (did,),
             )
         if cause == "superseded":
@@ -982,9 +1014,14 @@ def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
                 (did,),
             )
         for wid, is_stop in conn.execute(
-            "SELECT id, human_words IS NOT NULL FROM warnings WHERE decision_id = ? AND missed_at IS NOT NULL", (did,)
+            "SELECT id, human_words IS NOT NULL FROM warnings WHERE decision_id = ? AND near_decision_id IS NULL "
+            "AND missed_at IS NOT NULL",
+            (did,),
         ).fetchall():
             _sync_signal(conn, wid, None if is_stop and cause == "superseded" else cause)
+    from src.services import near_decision_service
+
+    near_decision_service.refresh_obsolete(conn, decision_ids)
 
 
 def refresh_after_retract(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
@@ -1024,7 +1061,7 @@ def outcome_stats(conn: sqlite3.Connection) -> dict | None:
     """直近の警告の結末の内訳。警告が無ければ None。
 
     miss_rate は、返せたはずの警告のうち返らなかった割合（返事不明・用済み・届かなかった・読まれた印なしは
-    入れない）。off_target は、相手を見つけた条件ごとの外れ。
+    入れない）。off_target は、相手を見つけた条件ごとの外れ。近い決定との関係の欄は near_decisions に分けて数える。
     """
     by_window: dict[str, dict] = {}
     undelivered: dict[str, int] = {}
@@ -1034,7 +1071,7 @@ def outcome_stats(conn: sqlite3.Connection) -> dict | None:
                CASE WHEN outcome = 'undelivered' THEN COALESCE(unreachable_reason, missed_cause) END, COUNT(*)
         FROM (SELECT w.*, {_OUTCOME_SQL} AS outcome FROM warnings w
               WHERE (w.role = 'writer' OR w.human_voice = 1) AND w.created_at >= datetime('now', '-{STATS_DAYS} days')
-                AND NOT (w.role = 'writer' AND w.verdict IS 'supersede'))
+                AND w.near_decision_id IS NULL AND NOT (w.role = 'writer' AND w.verdict IS 'supersede'))
         GROUP BY 1, 2, 3 ORDER BY 1, 2
         """
     ).fetchall():
@@ -1042,7 +1079,10 @@ def outcome_stats(conn: sqlite3.Connection) -> dict | None:
         counts[outcome] = counts.get(outcome, 0) + n
         if why:
             undelivered[why] = undelivered.get(why, 0) + n
-    if not by_window:
+    from src.services import near_decision_service
+
+    near = near_decision_service.stats(conn)
+    if not by_window and near is None:
         return None
     for counts in by_window.values():
         missed = counts.get("missed", 0)
@@ -1057,4 +1097,6 @@ def outcome_stats(conn: sqlite3.Connection) -> dict | None:
             k: {"off_target": off, "judged": judged, "rate": round(off / judged, 2)} for k, (off, judged) in matched.items()
         }
     out["near_limit"] = near_limit(conn)
+    if near:
+        out["near_decisions"] = near
     return out
