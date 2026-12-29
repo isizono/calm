@@ -14,7 +14,8 @@ codex-rs/hooks/src/schema.rs）。このためhook入出力はClaudeCodeHarness�
 
 rolloutには同じ発話が複数の形で記録される（モデル生の `response_item` と、
 Codexが整形した `event_msg`/`item_completed` のitemストリーム）。正規化は
-**item_completedのみ**を情報源とし、それ以外の行は kind="other" に落とす:
+**item_completed**を情報源とし、それ以外の行は、下の1つの例外を除いて
+kind="other" に落とす:
 
 - `response_item` のuser roleには実発話と機械注入（`<environment_context>`
   等）が混在し、行単体では区別できない。item側の `UserMessage` は実発話
@@ -31,6 +32,26 @@ item → 中間表現の対応:
 | UserMessage | user | text block列 |
 | AgentMessage | assistant | text block列 |
 | McpToolCall | assistant | tool_use block + tool_result block |
+| CommandExecution | assistant | 同上（ツール名は`Bash`） |
+| FileChange | assistant | 同上（ツール名は`apply_patch`） |
+
+itemの形は、Codexの公開ソース（codex-rs/protocol/src/items.rs）で確かめたもの。
+Codexの公式文書は「transcriptの形はhook向けの安定した取り決めではなく、変わりうる」と
+している。知らない形の行は kind="other" になり、読み手の側では何も起きない。
+
+- ツール名とcommandは、PreToolUse hookが受け取る値に揃える（条件を書く側が
+  hookの入力と記録とで書き分けずに済む）。itemのcommandはシェルの起動引数ごと
+  入っているので、中のスクリプトだけを取り出す
+- CommandExecutionは終わったときに1行で書かれるので、呼び出しと結果を1エントリに
+  まとめる。人が自分で打ったコマンド（user_shell）と、動いているコマンドへの入力
+  （unified_exec_interaction）は、エージェントの新しい呼び出しではないので落とす
+- FileChangeのchangesは順序の無いmapなので、パスは並べ替えてから`file_paths`に入れる
+- 失敗（status=failed）と、実行されなかったもの（declined）は `is_error: True` に
+  する。declinedは人が断った分を含むので、resultに `declined: True` も付けて
+  見分けられるようにする
+- 例外: パッチが対象の文に合わない・読めないときは、Codexは適用前に断り、
+  FileChange itemを書かない。モデルへの返事（`response_item`）にだけ
+  `apply_patch verification failed` で始まる文が残るので、その行は拾う
 
 McpToolCallは `mcp__{server}__{tool}` 形式のツール名でtool_use blockを
 合成する。呼び出し側（hook_transcriptのcalmツール判定 `calm__` マーカー・
@@ -39,6 +60,8 @@ activity_id抽出）がClaude Code形式と同じコードパスで処理でき�
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from typing import Any
 
 from src.harness.claude_code import ClaudeCodeHarness
@@ -85,6 +108,103 @@ def _result_content(result: Any) -> list[dict]:
     return [{"type": "text", "text": str(result)}]
 
 
+# このsourceのCommandExecutionは、エージェントの新しいコマンド呼び出しではない
+_NOT_AGENT_COMMAND_SOURCES = frozenset({"user_shell", "unified_exec_interaction"})
+
+_SHELL_NAMES = frozenset({"bash", "zsh", "sh", "powershell", "pwsh", "cmd"})
+_SHELL_SCRIPT_FLAGS = frozenset({"-lc", "-c", "-Command", "/c"})
+
+_PATCH_REJECTED_PREFIX = "apply_patch verification failed"
+
+
+def _command_text(command: Any) -> str:
+    """CommandExecutionのcommand（起動引数の列）から、実行したスクリプトを取り出す。
+
+    `["/bin/bash", "-lc", "<スクリプト>"]` のようなシェル越しの起動は中身だけを返し、
+    シェルを通さない起動は引数をつなげて返す。
+    """
+    if isinstance(command, str):
+        return command
+    if not isinstance(command, list) or not command:
+        return ""
+    argv = [str(arg) for arg in command]
+    shell = re.split(r"[/\\]", argv[0])[-1].lower().removesuffix(".exe")
+    if len(argv) >= 3 and shell in _SHELL_NAMES and argv[-2] in _SHELL_SCRIPT_FLAGS:
+        return argv[-1]
+    return shlex.join(argv)
+
+
+def _call_content(
+    call_id: Any, name: str, tool_input: dict, result: list[dict], status: Any
+) -> list[dict]:
+    """呼び出し1回分のtool_use block + tool_result blockを組み立てる。"""
+    result_block: dict = {"type": "tool_result", "tool_use_id": call_id, "content": result}
+    if status in ("failed", "declined"):
+        result_block["is_error"] = True
+    if status == "declined":
+        result_block["declined"] = True
+    return [{"type": "tool_use", "id": call_id, "name": name, "input": tool_input}, result_block]
+
+
+def _command_content(item: dict) -> list[dict]:
+    """CommandExecution item → content。エージェントの呼び出しでないものは空。"""
+    status = item.get("status")
+    if item.get("source") in _NOT_AGENT_COMMAND_SOURCES or status == "in_progress":
+        return []
+    output = item.get("aggregated_output")
+    text = output if isinstance(output, str) else ""
+    if status == "failed" and item.get("exit_code") is not None:
+        # Claude Codeのツール失敗のエラー文と同じ書き出しにする
+        text = f"Exit code {item['exit_code']}\n{text}"
+    return _call_content(
+        item.get("id", ""), "Bash", {"command": _command_text(item.get("command"))},
+        [{"type": "text", "text": text}], status,
+    )
+
+
+def _file_change_content(item: dict) -> list[dict]:
+    """FileChange item → content。"""
+    changes = item.get("changes")
+    paths = sorted(changes) if isinstance(changes, dict) else []
+    tool_input = {"file_path": paths[0], "file_paths": paths} if paths else {}
+    text = "\n".join(t for t in (item.get("stderr"), item.get("stdout")) if isinstance(t, str) and t)
+    return _call_content(
+        item.get("id", ""), "apply_patch", tool_input, [{"type": "text", "text": text}], item.get("status"),
+    )
+
+
+def _mcp_call_content(item: dict) -> list[dict]:
+    """McpToolCall item → content。"""
+    result = item.get("result")
+    error = item.get("error")
+    if result is None and isinstance(error, dict):
+        result = error.get("message")
+    return _call_content(
+        item.get("id", ""), f"mcp__{item.get('server', '')}__{item.get('tool', '')}",
+        _parse_arguments(item.get("arguments")), _result_content(result), item.get("status"),
+    )
+
+
+def _rejected_patch_content(payload: dict) -> list[dict]:
+    """適用前に断られたパッチの返事（response_item）→ content。ほかの返事は空。
+
+    どのファイルへのパッチだったかは、この行からは分からないのでinputは空にする。
+    """
+    if payload.get("type") not in ("custom_tool_call_output", "function_call_output"):
+        return []
+    blocks = _text_blocks(payload.get("output"))
+    if not blocks or not blocks[0]["text"].startswith(_PATCH_REJECTED_PREFIX):
+        return []
+    return _call_content(payload.get("call_id", ""), "apply_patch", {}, blocks, "failed")
+
+
+_CALL_CONTENT_BY_ITEM_TYPE = {
+    "McpToolCall": _mcp_call_content,
+    "CommandExecution": _command_content,
+    "FileChange": _file_change_content,
+}
+
+
 class CodexHarness(ClaudeCodeHarness):
     """Codex CLI用のHarness実装。
 
@@ -119,6 +239,15 @@ class CodexHarness(ClaudeCodeHarness):
         return False
 
     @property
+    def has_tool_failure_hook(self) -> bool:
+        """CodexにはPostToolUseFailureに当たるhookイベントが無い。
+
+        PostToolUseは0以外で終わったコマンドでも来るが、入力に終了コードが無く
+        失敗だったと分からない。失敗したapply_patchとMCPの呼び出しでは来ない。
+        """
+        return False
+
+    @property
     def supports_transcript_rewrite(self) -> bool:
         """Codexのrolloutはセッション中のファイル差し替えを許容しない。
 
@@ -136,17 +265,19 @@ class CodexHarness(ClaudeCodeHarness):
     @staticmethod
     def to_entry(raw: dict) -> TranscriptEntry:
         """rollout 1行を中間表現へ正規化する（方針はモジュールdocstring）。"""
+        other = TranscriptEntry(kind="other", content=[], raw=raw)
         payload = raw.get("payload", {})
-        if (
-            raw.get("type") != "event_msg"
-            or not isinstance(payload, dict)
-            or payload.get("type") != "item_completed"
-        ):
-            return TranscriptEntry(kind="other", content=[], raw=raw)
+        if not isinstance(payload, dict):
+            return other
+        if raw.get("type") == "response_item":
+            content = _rejected_patch_content(payload)
+            return TranscriptEntry(kind="assistant", content=content, raw=raw) if content else other
+        if raw.get("type") != "event_msg" or payload.get("type") != "item_completed":
+            return other
 
         item = payload.get("item", {})
         if not isinstance(item, dict):
-            return TranscriptEntry(kind="other", content=[], raw=raw)
+            return other
         item_type = item.get("type")
 
         if item_type == "UserMessage":
@@ -157,25 +288,9 @@ class CodexHarness(ClaudeCodeHarness):
             return TranscriptEntry(
                 kind="assistant", content=_text_blocks(item.get("content")), raw=raw
             )
-        if item_type == "McpToolCall":
-            call_id = item.get("id", "")
-            name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
-            content = [
-                {
-                    "type": "tool_use",
-                    "id": call_id,
-                    "name": name,
-                    "input": _parse_arguments(item.get("arguments")),
-                },
-                {
-                    "type": "tool_result",
-                    "tool_use_id": call_id,
-                    "content": _result_content(item.get("result")),
-                },
-            ]
-            return TranscriptEntry(kind="assistant", content=content, raw=raw)
-
-        return TranscriptEntry(kind="other", content=[], raw=raw)
+        to_content = _CALL_CONTENT_BY_ITEM_TYPE.get(item_type)
+        content = to_content(item) if to_content else []
+        return TranscriptEntry(kind="assistant", content=content, raw=raw) if content else other
 
     def rewrite_transcript_entry(self, path: str, entry: TranscriptEntry) -> bool:
         """rolloutの書き戻しは非対応のためFalse（未サポート扱い）。

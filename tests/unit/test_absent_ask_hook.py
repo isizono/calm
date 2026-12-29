@@ -279,6 +279,17 @@ class TestLastAssistantText:
         path.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}))
         assert hook.last_assistant_text(str(path)) is None
 
+    def test_reads_codex_transcript(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALM_HARNESS", "codex")
+        path = tmp_path / "rollout.jsonl"
+        items = [
+            {"type": "UserMessage", "id": "1", "content": [{"type": "text", "text": "やって"}]},
+            {"type": "AgentMessage", "id": "2", "content": [{"type": "Text", "text": "## 依頼\nX"}]},
+        ]
+        path.write_text("\n".join(
+            json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": i}}) for i in items))
+        assert hook.last_assistant_text(str(path)) == "## 依頼\nX"
+
 
 def _auto_ids() -> list[int]:
     return hook.open_auto_ask_ids(SESSION)

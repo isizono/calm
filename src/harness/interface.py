@@ -47,6 +47,9 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 | message_display_id_titles.py | stdin JSON (delta/assistant_message) | read_hook_input |
 | | hookSpecificOutput.displayContent | emit_display_content（未サポート系統） |
 | hook_transcript.py | フラット`type`/`message.content`のJSONL解析 | read_transcript_entries(_from_offset) + TranscriptEntry |
+| feedback_hook.py | PostToolUseFailureの有無 | has_tool_failure_hook |
+| | transcriptの自分の文・失敗の差分読み | read_transcript_entries_from_offset |
+| absent_ask_hook.py | transcriptの最後のassistantの文 | read_transcript_entries |
 | src/infra/session_identity.py | HTTPヘッダ / 祖先pid探索によるidentity解決 | resolve_session_identity |
 
 現時点ではインターフェース定義とClaude Code実装
@@ -188,6 +191,15 @@ class Harness(ABC):
         続けるため。Codexにはバックグラウンド実行のポーリング確認
         （`/ps`相当）はあるが、完了・新着時にモデルを起こすイベント駆動の
         永続監視は無い（相当機構なしの調査結果は #616 を参照）。
+        """
+
+    @property
+    @abstractmethod
+    def has_tool_failure_hook(self) -> bool:
+        """ツールが失敗したときだけ動くhookイベントの有無。
+
+        Falseのハーネスでは、失敗をきっかけにする処理（失敗の教訓の配達）を、
+        次に動くhookがtranscriptから前回以降の失敗を読んで行う。
         """
 
     @property

@@ -36,7 +36,6 @@ askはその問いだけ読んで判断できるよう、ask-compose skillの形
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -388,33 +387,16 @@ def last_assistant_text(transcript_path: str | None) -> str | None:
     if not transcript_path:
         return None
     try:
-        raw_lines = Path(transcript_path).read_text(encoding="utf-8").splitlines()
+        entries = select_harness().read_transcript_entries(transcript_path)
     except OSError:
         return None
-    for raw in reversed(raw_lines):
-        try:
-            entry = json.loads(raw)
-        except ValueError:
-            continue
-        etype = entry.get("type")
-        content = (entry.get("message") or {}).get("content")
-        if etype == "user":
-            is_prompt = isinstance(content, str) or (
-                isinstance(content, list)
-                and any(isinstance(c, dict) and c.get("type") == "text" for c in content)
-            )
-            if is_prompt:
-                return None
-            continue
-        if etype != "assistant":
-            continue
-        if isinstance(content, str) and content.strip():
-            return content
-        if isinstance(content, list):
-            parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-            text = "\n".join(p for p in parts if p)
-            if text.strip():
-                return text
+    for entry in reversed(entries):
+        texts = [b["text"] for b in entry.content if b.get("type") == "text" and isinstance(b.get("text"), str)]
+        if entry.kind == "user" and texts:
+            return None
+        text = "\n".join(t for t in texts if t)
+        if entry.kind == "assistant" and text.strip():
+            return text
     return None
 
 

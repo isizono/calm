@@ -157,6 +157,10 @@ class ClaudeCodeHarness(Harness):
         return True
 
     @property
+    def has_tool_failure_hook(self) -> bool:
+        return True
+
+    @property
     def supports_transcript_rewrite(self) -> bool:
         return True
 
