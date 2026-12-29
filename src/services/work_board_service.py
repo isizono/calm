@@ -64,6 +64,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
+from src.services.ask_constants import strip_auto_head
 from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
@@ -359,12 +360,12 @@ def _classify(
         return {"kind": "resting", "holder": "none", "reason": reason, "since": _touch_time(a)}
     if asks:
         oldest = min((k["first_seen_at"] for k in asks if k.get("first_seen_at")), default=None)
-        return {"kind": "ask", "holder": "human", "reason": asks[0]["question"], "since": oldest}
+        return {"kind": "ask", "holder": "human", "reason": strip_auto_head(asks[0]["question"]), "since": oldest}
     human = _open_conditions(goal, "human")
     if human:
         cond = human[0]
         text = cond["bound_title"] if cond["bound_type"] == "ask" and cond["bound_title"] else cond["statement"]
-        return {"kind": "human", "holder": "human", "reason": text, "since": _cond_time(cond)}
+        return {"kind": "human", "holder": "human", "reason": strip_auto_head(text), "since": _cond_time(cond)}
     heartbeat = _parse_time(a.get("last_heartbeat_at"))
     if heartbeat is not None and (now - heartbeat).total_seconds() <= HEARTBEAT_TIMEOUT_MINUTES * 60:
         return {"kind": "live", "holder": "claude", "reason": "セッションが触っている", "since": None}

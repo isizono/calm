@@ -179,6 +179,33 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                to:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                decide:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                effects:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                same_as:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags

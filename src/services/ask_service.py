@@ -15,9 +15,14 @@ import logging
 import sqlite3
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_lines, ask_notify, search_service
+from src.services import ask_lines, ask_notify, ask_shape, search_service
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
+    AUTO_ASK_TAG,
+    CHOICE_MAX_LEN,
+    CHOICES_MAX_COUNT,
+    DECIDE_LABEL,
+    QUESTION_MAX_LEN,
     RESOLVES_CLOSED_MARK,
     SUPERSEDED_REASON,
     USER_RETURNED_REASON,
@@ -26,6 +31,7 @@ from src.services.decision_service import add_decisions
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 from src.services.embedding_service import (
     encode_document,
+    encode_document_if_running,
     insert_ask_embedding_with_conn,
 )
 from src.services.readable_id import strip_entity_id_inplace
@@ -39,11 +45,8 @@ from src.services.tag_service import (
 
 logger = logging.getLogger(__name__)
 
-QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
 ANSWER_BODY_MAX_LEN = 8000
-CHOICE_MAX_LEN = 100
-CHOICES_MAX_COUNT = 3
 # 推奨（recommended）と選ばれた答え（chosen）の長さ。選択肢が無いときは自由文で書くので、
 # 選択肢1件より長く、問いと同じ上限にする
 JUDGMENT_TEXT_MAX_LEN = 500
@@ -479,6 +482,78 @@ def _normalize_judgment_text(
     return value
 
 
+def _merge_target_with_conn(conn: sqlite3.Connection, fingerprint: str, same_as: int | None) -> int | None | dict:
+    """今回の問いを合流させる開いたaskのid（無ければNone）。same_asの0は「どれとも違う」。"""
+    exact = conn.execute(
+        "SELECT id FROM asks WHERE fingerprint = ? AND status = 'open' AND kind = 'ask'", (fingerprint,)
+    ).fetchone()
+    if not same_as:
+        return exact["id"] if exact else None
+    row = conn.execute("SELECT status, kind FROM asks WHERE id = ?", (same_as,)).fetchone()
+    if row is None or row["kind"] != "ask":
+        return _validation_error(f"same_as: ask {same_as} is not a question in the inbox")
+    if row["status"] != "open":
+        return _validation_error(
+            f"same_as: ask {same_as} is already {row['status']}. "
+            f"get_asks(ids=[{same_as}], status=null)で答えを読み、それで足りなければsame_as=0で積む"
+        )
+    if exact and exact["id"] != same_as:
+        return _validation_error(f"same_as: the same question is already open as ask {exact['id']}; pass that id")
+    return same_as
+
+
+def _merge_with_conn(
+    conn: sqlite3.Connection,
+    ask_id: int,
+    *,
+    question: str,
+    context: str | None,
+    fingerprint: str,
+    choices_json: str | None,
+    recommended: str | None,
+    ask_type: str | None,
+    risks_json: str | None,
+    session_id: str | None,
+    notify: bool,
+) -> int | None:
+    """開いたaskの中身を今回の問いに替えて、積まれた回数を返す。もう開いていなければ何も書かずNone。
+
+    問いの文には選択肢とおすすめも入っているので、文だけ・選択肢だけを残すと食い違う。まとめて替える。
+    askを積んだときに自動で足した人の条件も、同じ文に替える。自動で作ったaskに合流したら自動の印を外す
+    （手で積んだaskになったので、人が窓に戻っただけでは取り下げない）。
+    """
+    row = conn.execute(
+        """
+        UPDATE asks
+        SET question = ?, context = ?, fingerprint = ?, choices = ?, recommended = ?, ask_type = ?, risks = ?,
+            notify_wanted = MAX(notify_wanted, ?), occurrence_count = occurrence_count + 1,
+            last_seen_at = CURRENT_TIMESTAMP, last_seen_session_id = ?
+        WHERE id = ? AND status = 'open' RETURNING occurrence_count
+        """,
+        (
+            question, context, fingerprint, choices_json, recommended, ask_type, risks_json,
+            int(notify), session_id, ask_id,
+        ),
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute(
+        """
+        UPDATE goal_conditions SET statement = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE bound_type = 'ask' AND bound_id = ? AND actor = 'human' AND state = 'open'
+          AND instr(COALESCE(note, ''), ?) > 0
+          AND goal_id IN (SELECT id FROM goals WHERE closed = 0)
+        """,
+        (question, ask_id, LINKED_CONDITION_NOTE),
+    )
+    conn.execute(
+        "DELETE FROM ask_tags WHERE ask_id = ? "
+        "AND tag_id IN (SELECT id FROM tags WHERE namespace = '' AND name = ?)",
+        (ask_id, AUTO_ASK_TAG),
+    )
+    return row[0]
+
+
 def add_ask_with_conn(
     conn: sqlite3.Connection,
     question: str,
@@ -493,6 +568,8 @@ def add_ask_with_conn(
     recommended: str | None = None,
     ask_type: str | None = None,
     risks: list[str] | None = None,
+    shape: ask_shape.Shape | None = None,
+    same_as: int | None = None,
 ) -> dict:
     """検証 + upsert + ask_blocks/ask_requestersのUNION追記をconn上で行う。
 
@@ -518,6 +595,10 @@ def add_ask_with_conn(
     型が「聞かない」に入り、1件ごとの条件も満たす新しい問いは、人に聞かずおすすめで答え済みに
     する（ask_lines。人の条件は足さない）。既に人を待っている問い（同じ問いのopenのask・
     condition_idsの条件・同じ文の人の条件）と、同じ問いに人が前に違う答えを選んだものは人に聞く。
+
+    shape（ask_shape.checkを通った問い）を渡すと、作業名と決めることを頭に置いた問いの文を組んで
+    書き、同じ問いかは決めることと事情の文で比べる。同じ問いか、same_asで指した問いが開いていれば、
+    その行の問いの文・選択肢・おすすめを今回のものに替えて合流する（_merge_with_conn）。
 
     ask の行を書いた後、同じトランザクションで答え待ちを goal の人の条件に結ぶ
     （_link_goal_conditions_with_conn。メタaskは condition_ids を渡したときだけ）。結べない条件を condition_ids に渡すと
@@ -585,7 +666,18 @@ def add_ask_with_conn(
                 "blocks must include at least one activity that is not completed"
             )
 
-    fingerprint = compute_fingerprint16(normalize_text(question))
+    fingerprint = compute_fingerprint16(normalize_text(shape.identity if shape else question))
+    if shape is not None:
+        titles = {
+            r["id"]: r["title"]
+            for r in conn.execute(
+                f"SELECT id, title FROM activities WHERE id IN ({','.join('?' * len(block_ids))})", block_ids
+            )
+        }
+        question = shape.compose([titles[bid] for bid in block_ids])
+    merge_id = _merge_target_with_conn(conn, fingerprint, same_as) if shape is not None else None
+    if isinstance(merge_id, dict):
+        return merge_id
 
     recent_withdraw = conn.execute(
         """
@@ -596,7 +688,7 @@ def add_ask_with_conn(
         """,
         (fingerprint, f"-{WITHDRAW_COOLDOWN_MINUTES} minutes"),
     ).fetchone()
-    if recent_withdraw:
+    if recent_withdraw and merge_id is None:
         return _validation_error(
             "this question was withdrawn within the last "
             f"{WITHDRAW_COOLDOWN_MINUTES} minutes; wait before re-posting"
@@ -604,31 +696,44 @@ def add_ask_with_conn(
 
     choices_json = json.dumps(choices, ensure_ascii=False) if choices is not None else None
 
-    cursor = conn.execute(
-        """
-        INSERT INTO asks (
-            question, context, fingerprint, kind, choices,
-            first_seen_session_id, last_seen_session_id, notify_wanted, recommended,
-            ask_type, risks
+    if merge_id is not None:
+        ask_id, stored_kind = merge_id, "ask"
+        occurrence_count = _merge_with_conn(
+            conn, ask_id, question=question, context=context, fingerprint=fingerprint, choices_json=choices_json,
+            recommended=recommended, ask_type=ask_type, risks_json=ask_lines.dumps_risks(normalized_risks),
+            session_id=session_id, notify=notify and bool(same_as),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(fingerprint) WHERE status = 'open'
-        DO UPDATE SET
-            occurrence_count = asks.occurrence_count + 1,
-            last_seen_at = CURRENT_TIMESTAMP,
-            context = excluded.context,
-            last_seen_session_id = excluded.last_seen_session_id,
-            ask_type = CASE WHEN asks.kind = 'ask' THEN COALESCE(asks.ask_type, excluded.ask_type) END,
-            risks = COALESCE(asks.risks, excluded.risks)
-        RETURNING id, occurrence_count, kind
-        """,
-        (
-            question, context, fingerprint, kind, choices_json,
-            session_id, session_id, 1 if notify else 0, recommended,
-            ask_type, ask_lines.dumps_risks(normalized_risks),
-        ),
-    )
-    ask_id, occurrence_count, stored_kind = cursor.fetchone()
+        if occurrence_count is None:
+            return _validation_error(
+                f"ask {ask_id} was answered or withdrawn just now. "
+                f"get_asks(ids=[{ask_id}], status=null)で答えを読み、それで足りなければsame_as=0で積む"
+            )
+    else:
+        cursor = conn.execute(
+            """
+            INSERT INTO asks (
+                question, context, fingerprint, kind, choices,
+                first_seen_session_id, last_seen_session_id, notify_wanted, recommended,
+                ask_type, risks
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fingerprint) WHERE status = 'open'
+            DO UPDATE SET
+                occurrence_count = asks.occurrence_count + 1,
+                last_seen_at = CURRENT_TIMESTAMP,
+                context = excluded.context,
+                last_seen_session_id = excluded.last_seen_session_id,
+                ask_type = CASE WHEN asks.kind = 'ask' THEN COALESCE(asks.ask_type, excluded.ask_type) END,
+                risks = COALESCE(asks.risks, excluded.risks)
+            RETURNING id, occurrence_count, kind
+            """,
+            (
+                question, context, fingerprint, kind, choices_json,
+                session_id, session_id, 1 if notify else 0, recommended,
+                ask_type, ask_lines.dumps_risks(normalized_risks),
+            ),
+        )
+        ask_id, occurrence_count, stored_kind = cursor.fetchone()
 
     for bid in block_ids:
         conn.execute(
@@ -648,6 +753,7 @@ def add_ask_with_conn(
             occurrence_count > 1
             or parsed_condition_ids
             or _has_human_wait_of_same_text(conn, block_ids, question)
+            or (shape is not None and _has_human_wait_of_same_text(conn, block_ids, shape.decide))
         ):
             verdict |= {"ask_human": True, "why": "この問いはもう人の答えを待っているので、受け箱で待つ"}
         elif not verdict["ask_human"] and ask_lines.human_chose_otherwise(conn, fingerprint, recommended):
@@ -678,6 +784,27 @@ def add_ask_with_conn(
     }
 
 
+# 積む前に文の埋め込みを待つ秒数。越えたら語の重なりだけで見て積む
+_NEAR_ENCODE_TIMEOUT_SEC = 5
+
+
+def _near_open_asks(conn: sqlite3.Connection, shape: ask_shape.Shape) -> tuple[list[dict], list[float] | None]:
+    """近い開いた問いと、使った埋め込み。まったく同じ問いなら聞き返さず合流するので空を返す。
+
+    確かめられなかったときは近い問いは無いものとして積む（人への問いを失うより重なるほうがよい）。
+    """
+    fingerprint = compute_fingerprint16(normalize_text(shape.identity))
+    embedding = None
+    try:
+        if isinstance(_merge_target_with_conn(conn, fingerprint, None), int):
+            return [], None
+        embedding = encode_document_if_running(shape.identity.strip(), _NEAR_ENCODE_TIMEOUT_SEC)
+        return ask_shape.find_near_open_asks(conn, shape, embedding), embedding
+    except Exception:
+        logger.warning("add_ask: looking for near open asks failed", exc_info=True)
+        return [], embedding
+
+
 def add_ask(
     question: str,
     blocks: list[int] | None,
@@ -691,11 +818,17 @@ def add_ask(
     recommended: str | None = None,
     ask_type: str | None = None,
     risks: list[str] | None = None,
+    shape: ask_shape.Shape | None = None,
+    same_as: int | None = None,
 ) -> dict:
     """MCPツール本体。add_ask_with_connで書き込みcommit後、タグ解決・紐付け、
     embedding生成と近傍検索（similar_precedents/similar_asks）を行う。
 
-    choices: 選択肢テンプレート（optional、最大3件、1件100字以内）。指定すると
+    shape/same_as: add_askツールが宛先と形を確かめた問いと、近い開いた問いへの答え（合流先のid、
+        どれとも違えば0）。shapeがあり、近い開いた問いがあるのにsame_asが無ければ、積まずに
+        VALIDATION_ERROR（near_open_asks付き）を返す。
+
+    choices: 選択肢テンプレート（optional、最大4件、1件100字以内）。指定すると
         AskUserQuestion風の選択式UIをダッシュボード等で組み立てられる。回答
         （answer_ask）は引き続き自由文字列のまま。
 
@@ -735,6 +868,12 @@ def add_ask(
     conn = get_connection()
     created_id: int | None = None
     try:
+        text = shape.identity if shape is not None else question
+        embedding = None
+        if shape is not None and same_as is None:
+            near, embedding = _near_open_asks(conn, shape)
+            if near:
+                return ask_shape.near_error(near)
         result = add_ask_with_conn(
             conn,
             question,
@@ -749,6 +888,8 @@ def add_ask(
             recommended=recommended,
             ask_type=ask_type,
             risks=risks,
+            shape=shape,
+            same_as=same_as,
         )
         if "error" in result:
             conn.rollback()
@@ -787,7 +928,7 @@ def add_ask(
         similar_precedents: list = []
         similar_asks: list = []
         try:
-            embedding = encode_document(question.strip())
+            embedding = embedding or encode_document(text.strip())
             if embedding is not None:
                 insert_ask_embedding_with_conn(conn, ask_id, embedding)
                 conn.commit()
@@ -801,7 +942,7 @@ def add_ask(
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
         try:
-            _attach_answer_candidates(conn, result, question)
+            _attach_answer_candidates(conn, result, text)
         except Exception:
             logger.warning("add_ask: answer candidates failed for ask %s", ask_id, exc_info=True)
         return result
@@ -1708,6 +1849,28 @@ def bound_ask_ids_with_conn(conn: sqlite3.Connection, condition_ids: list[int]) 
     return list(dict.fromkeys(ask_ids))
 
 
+def _waiting_ask_deciding(conn: sqlite3.Connection, question: str) -> sqlite3.Row | None:
+    """答えか振り分けを待つ受け箱のaskのうち、「決めてほしいこと」の行がこの文と同じもの。
+
+    add_askが組んだ問いの指紋は事情の文も含むので、決めることだけを書かれると指紋では一致しない。
+    """
+    wanted = normalize_text(question)
+    for row in conn.execute(
+        """
+        SELECT id, question FROM asks
+        WHERE kind = 'ask' AND (status = 'open' OR (status = 'answered' AND triage IS NULL))
+          AND instr(question, ?) > 0 ORDER BY id DESC
+        """,
+        (DECIDE_LABEL,),
+    ):
+        if any(
+            line.startswith(DECIDE_LABEL) and normalize_text(line[len(DECIDE_LABEL):]) == wanted
+            for line in row["question"].splitlines()[:2]
+        ):
+            return row
+    return None
+
+
 def record_decision_judgment_with_conn(
     conn: sqlite3.Connection,
     judgment: dict,
@@ -1782,7 +1945,7 @@ def record_decision_judgment_with_conn(
         LIMIT 1
         """,
         (fingerprint,),
-    ).fetchone()
+    ).fetchone() or _waiting_ask_deciding(conn, question)
     if pending:
         raise ValueError(
             f"ask: the same question is waiting in the inbox as ask {pending['id']} (open or answered, "

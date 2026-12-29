@@ -15,6 +15,7 @@ import sqlite3
 from datetime import datetime
 
 from src.db import get_connection
+from src.services.ask_constants import strip_auto_head
 from src.services.title_validation import TITLE_MAX_LEN
 
 logger = logging.getLogger(__name__)
@@ -137,7 +138,7 @@ def _open_questions(
         """,
         (session_id, *activity_ids),
     ).fetchall()
-    shown = [{"id_raw": r[0], "question": r[1][:_QUESTION_CHARS]} for r in rows[:_QUESTIONS_LIMIT]]
+    shown = [{"id_raw": r[0], "question": strip_auto_head(r[1])[:_QUESTION_CHARS]} for r in rows[:_QUESTIONS_LIMIT]]
     return shown, len(rows) - len(shown)
 
 

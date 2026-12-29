@@ -30,6 +30,6 @@ open askを一覧し、1件ずつ人間に提示して回答を得たら`resolve
 
 ## 関連skillとの境界
 
-- `ask-compose`: `add_ask`を呼ぶ**前**にquestion/contextを構成する。ask-answerは既に起票済みのaskに答える側であり、起票前の作業は担当しない
+- `ask-compose`: `add_ask`を呼ぶ**前**に問いの各欄とcontextを構成する。ask-answerは既に起票済みのaskに答える側であり、起票前の作業は担当しない
 - `ask-distill`: `add_ask`呼び出し**後**、`similar_asks`から同型askの反復に気づいたときにメタaskを起票する。ask-answerは回答フローに専念し、同型判定・メタask起票は行わない
 - `ask-watch`: open askの滞留をMonitorでイベント駆動監視し続けるスキル。ask-answerは1回限りの一覧+回答フローであり、継続監視は行わない
