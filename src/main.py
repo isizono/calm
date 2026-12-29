@@ -26,6 +26,7 @@ from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
+from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import get_caller_session_id
 from src.services import (
     activity_service,
@@ -412,6 +413,7 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     行うか。起動しただけでは投影ファイルに触れない。
     """
     checkin_notices_service.heal_habit_projection = heal_habit_projection
+    checkin_notices_service.server_version = running_version(_SERVER_ROOT)
     habit_projection.add_commit_listener(refresh_instructions)
     try:
         refresh_instructions()
@@ -486,24 +488,10 @@ HTTP_STATELESS = True
 _SERVER_STARTED_AT = datetime.now(UTC)
 
 
-def _version_id_for_root(root: Path) -> str | None:
-    """`root`のディレクトリ名を版識別子として返す。
-
-    プラグインキャッシュ配置では`.../plugins/cache/<marketplace>/<plugin>/<version>/`の
-    versionディレクトリ名がこれに当たり、installed_plugins.jsonのエントリと
-    直接比較できる。gitチェックアウト（開発用worktree含む）から直接実行して
-    いる場合はディレクトリ名がバージョンを意味しないため、Noneを返す
-    （呼び出し側は版不明として扱う）。
-    """
-    if (root / ".git").exists():
-        return None
-    return root.name
-
-
 # サーバー自身の起動元ルートと版識別子（/health で返す。起動中は不変なので
 # 一度だけ計算する）
 _SERVER_ROOT = Path(__file__).resolve().parent.parent
-_SERVER_VERSION_ID = _version_id_for_root(_SERVER_ROOT)
+_SERVER_VERSION_ID = version_id_for_root(_SERVER_ROOT)
 
 # セッション管理（HTTPモードで使用）
 _session_manager = None
@@ -1769,7 +1757,7 @@ def check_in(
     Returns:
         anchor: {activity, pinned} / control: {goal, title_check, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
-        env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
+        env: {tag_notes, subjects, hints, coverage, session, flow_guide, server_version}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
