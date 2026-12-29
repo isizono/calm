@@ -1032,6 +1032,39 @@ CREATE TABLE fetch_telemetry (
 
 </details>
 
+### fix_checks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| name | TEXT | NO | — | PK |
+| version | TEXT | NO | — | — |
+| first_seen_at | TIMESTAMP | NO | — | — |
+| status | TEXT | NO | `'open'` | — |
+| notify_at | TIMESTAMP | NO | — | — |
+| note | TEXT | YES | — | — |
+| checked_at | TIMESTAMP | YES | — | — |
+| checked_by | TEXT | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE fix_checks (
+    name TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    first_seen_at TIMESTAMP NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'worked', 'not_working', 'not_applicable', 'baseline')),
+    notify_at TIMESTAMP NOT NULL,
+    note TEXT,
+    checked_at TIMESTAMP,
+    checked_by TEXT
+)
+```
+
+</details>
+
 ### goal_activities
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -1728,6 +1761,28 @@ CREATE TABLE search_telemetry (
     result_count INTEGER NOT NULL,
     timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 , results_json TEXT, diagnostics_json TEXT, caller_session_id TEXT)
+```
+
+</details>
+
+### server_versions
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| version | TEXT | NO | — | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE server_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version TEXT NOT NULL,
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
 ```
 
 </details>

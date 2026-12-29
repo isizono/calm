@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import difflib
+from datetime import date
 
 from src.env_compat import env_get
 
@@ -48,6 +49,17 @@ BETA_FEATURES: dict[str, str] = {
     "improvement-notes": (
         "最初のcheck_inで、気づいた改善案をfrictionシグナルに残すよう一言添える"
     ),
+}
+
+# 機能名 → 見直し日。過ぎると、有効にしている利用者のcheck_inに出て、使われているかを確かめさせる。
+# 続けるなら日付を延ばす。Noneは、日付ではなく別の条件で見直すもの。
+BETA_REVIEW_ON: dict[str, date | None] = {
+    "recorder": None,
+    "absent-ask": date(2027, 3, 31),
+    "idle-sweep": date(2027, 3, 31),
+    "panes": date(2027, 3, 31),
+    "skill-cards": date(2027, 3, 31),
+    "improvement-notes": date(2027, 3, 31),
 }
 
 

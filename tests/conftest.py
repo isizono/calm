@@ -165,9 +165,10 @@ def _quiet_checkin_housekeeping(monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_server_version(monkeypatch):
     """起動の処理を通るテストが入れたサーバーの版を、後のテストのcheck_inの応答に残さない。"""
-    from src.services import checkin_notices_service
+    from src.services import checkin_notices_service, fix_check_service
 
     monkeypatch.setattr(checkin_notices_service, "server_version", None)
+    monkeypatch.setattr(fix_check_service, "_bundled", {})
 
 
 @pytest.fixture(autouse=True)

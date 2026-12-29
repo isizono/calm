@@ -870,6 +870,22 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_outcome_waits`・`mechanism_notices` 節参照。
 
+### 3.47 server_versions / fix_checks
+
+動いた版の切り替わりと、版に入った直しがこの利用者の手元で動いたかの確かめ（`src/services/fix_check_service.py`、`mcp-tools.md` §2.41）。
+
+補足:
+- `server_versions`は、起動したサーバーの版が最後の行と違うときだけ1行足す。`version`はcheck_inの`env.server_version`と同じ文字列
+- `fix_checks.name`は、版に同梱された`src/fix_checks/<name>.yaml`の名前か、見直し日を過ぎた試しの機能（`beta:<機能名>:<日付>`）。直しの中身は同梱ファイルが持ち、DBには写さない
+- `version`・`first_seen_at`は、その直しが初めて動いた版と時刻
+- `status`は`open`（まだ確かめていない）・`worked`・`not_working`・`not_applicable`（この利用者には関係ない）・`baseline`（入れたばかりの利用者の、初めから入っていた直し。対象にしない）
+- `notify_at`は次にcheck_inで知らせる時刻。知らせるたびに先へ送る
+- エクスポート/インポートでは運ばない（機械ごとの状態）
+
+関連 migration: 0120_add_fix_checks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。
