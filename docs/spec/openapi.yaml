@@ -167,6 +167,18 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                risks:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -565,6 +577,48 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/check_fixes:
+    post:
+      tags:
+      - misc
+      summary: 'Choose: check_inやget_overviewに、動いたか確かめる直しの件数が出たとき（check shipped fixes）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                name:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                result:
+                  anyOf:
+                  - enum:
+                    - worked
+                    - not_working
+                    - not_applicable
+                    - not_yet
+                    type: string
+                  - type: 'null'
+                  default: null
+                note:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/check_in:
     post:
       tags:
@@ -841,6 +895,11 @@ paths:
               properties:
                 question:
                   type: string
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               type: object
@@ -1354,6 +1413,36 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_mechanism_status:
+    post:
+      tags:
+      - misc
+      summary: 'Choose: CALMの仕組み（教訓の配達・警告・自動クローズ等）が動いているか、0件なのは壊れているのか・切ってあるのかを確かめたいとき（get mechanism status）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                name:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                days:
+                  default: 30
+                  type: integer
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/get_overview:
     post:
       tags:
@@ -1732,6 +1821,11 @@ paths:
                 judged_by:
                   default: session
                   type: string
+                human_answer:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - goal_id
               - verdict
@@ -1897,7 +1991,7 @@ paths:
     post:
       tags:
       - decision
-      summary: 食い違いの警告に返事を書く。
+      summary: 食い違いの警告・近い決定との関係に返事を書く。
       requestBody:
         required: true
         content:
@@ -2486,7 +2580,7 @@ paths:
     post:
       tags:
       - relation
-      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
       requestBody:
         required: true
         content:
@@ -2578,6 +2672,17 @@ paths:
                   - type: 'null'
                   default: null
                 stop_holder:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                stop_check:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
+                human_answer:
                   anyOf:
                   - type: string
                   - type: 'null'
@@ -2753,7 +2858,7 @@ paths:
     post:
       tags:
       - misc
-      summary: シグナルのトリアージ状態を遷移する（update signal triage status、orch/親セッション専用）。
+      summary: シグナルのトリアージ状態を遷移する（update signal triage status）。
       requestBody:
         required: true
         content:
@@ -2773,6 +2878,11 @@ paths:
                 promoted_id:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+                fix:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:

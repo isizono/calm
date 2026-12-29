@@ -69,7 +69,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     # --- internal: 検索・表示・予算の調整 ---
     EnvVar("CALM_SNOOZE_DURATION_DAYS", "3", "snoozeの既定期間（日）", "internal"),
-    EnvVar("CALM_STOP_NOTICE_MODE", "deny", "人が別の窓で止めた作業に入っている窓へ、書き換えの道具の前で指示を見せる形。deny=最初の1回だけ道具を拒否して見せる、context=文脈を足すだけ", "internal"),
+    EnvVar("CALM_STOP_NOTICE_MODE", "deny", "人が別の窓で止めた作業に入っている窓へ、道具の前で指示を見せる形。deny=最初の1回だけ道具を拒否して見せる、context=文脈を足すだけ", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR", "0.15", "検索のrecency boost下限", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7", "現役decisionのrecency boost下限", "internal"),
     EnvVar("CALM_ARCHIVED_DEMOTION_FACTOR", "0.3", "全タグがarchivedのアイテムのfinal_score降格係数", "internal"),
@@ -90,6 +90,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_INJECTION_BUDGET_VERSION_CHECK", "300", "check_in応答の版チェック節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300", "check_in応答の検索健全性節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400", "check_in応答の自動クローズ節の予算（文字数）", "internal"),
+    EnvVar("CALM_INJECTION_BUDGET_FIX_CHECKS", "400", "check_in応答の、動いたか確かめる直しの節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_AUTO_BUNDLE", "400", "check_in応答の自動で束ねた作業の節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300", "check_in応答の改善案の案内節の予算（文字数）", "internal"),
     EnvVar("CALM_ACTIVITIES_BUDGET_CHARS", "10000", "get_activities応答全体の予算（文字数）", "internal"),
@@ -144,6 +145,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     # --- beta ---
     EnvVar("CALM_BETA", None, "有効にするベータ機能の名前をカンマ区切りで並べる（例: panes）。未設定ならベータ機能はすべて無効", "beta"),
     # --- ci ---
+    EnvVar("CALM_PR_TITLE", None, "CIのPR検査がPRの題を受け取る", "ci"),
     EnvVar("CALM_PR_BODY", None, "CIのlintがPR本文を受け取るための値", "ci"),
 )
 

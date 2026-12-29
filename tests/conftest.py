@@ -165,9 +165,10 @@ def _quiet_checkin_housekeeping(monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_server_version(monkeypatch):
     """起動の処理を通るテストが入れたサーバーの版を、後のテストのcheck_inの応答に残さない。"""
-    from src.services import checkin_notices_service
+    from src.services import checkin_notices_service, fix_check_service
 
     monkeypatch.setattr(checkin_notices_service, "server_version", None)
+    monkeypatch.setattr(fix_check_service, "_bundled", {})
 
 
 @pytest.fixture(autouse=True)
@@ -237,6 +238,21 @@ def _synchronous_fetch_telemetry(monkeypatch):
         return thread
 
     monkeypatch.setattr(search_service, "_record_fetch_telemetry_async", synchronous_wrapper)
+
+
+@pytest.fixture(autouse=True)
+def _no_background_session_touch(monkeypatch):
+    """ツール呼び出しの台帳への書き込みを、別スレッドで走らせない。
+
+    別スレッドの書き込みがテストの終わりより遅れると、片付け中の一時DBに -wal を作って
+    片付けを失敗させたり、次のテストのDBに行を書いたりする。書かれた行を見るテストは
+    自分で recorder を差し替えて flush() する。
+    """
+    from src.middleware import session_touch_middleware
+
+    monkeypatch.setattr(
+        session_touch_middleware, "_recorder", session_touch_middleware.ToolCallTouchRecorder(background=False)
+    )
 
 
 @pytest.fixture(autouse=True)

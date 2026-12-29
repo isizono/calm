@@ -16,7 +16,7 @@ from pathlib import PurePath
 
 from src.db import get_connection
 from src.infra import session_identity
-from src.services import session_ledger_service
+from src.services import session_ledger_service, session_roster_service
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +30,13 @@ _LIVE_GUIDE = (
     "返事を待つ間は、重ならない所を進めてよい。"
 )
 _TALK_SEND = "SendMessageでnameの窓に聞いて（作法はpeer-nudge skill。同じnameが複数ならget_sessionsで見分ける）"
-_TALK_BOARD = "「board」タグの話題に書いて（直接は話しかけられない窓。急ぎなら人に確かめて）"
+_TALK_BOARD = (
+    "、aliasをquestion_toにした問いを「board」タグの話題に置いて（作法はboard skill。ここからは直接"
+    "話しかけられず、届くのは相手が次にCALMを呼んだときになりうる。急ぎなら人に確かめて）"
+)
 _TALK_MIXED = (
-    "、nameのある窓にはSendMessageで聞いて（作法はpeer-nudge skill）、無い窓には「board」タグの話題に書いて"
+    "、nameのある窓にはSendMessageで聞いて（作法はpeer-nudge skill）、無い窓にはaliasをquestion_toにした問いを"
+    "「board」タグの話題に置いて（作法はboard skill）"
 )
 _MAYBE_SELF_GUIDE = "maybe_selfの行は、自分のつなぎ直しで残った古い接続かもしれない。心当たりがあれば無視する。"
 _MOVED_ON_GUIDE = "moved_onの窓は、今は別の作業に入っている。"
@@ -83,7 +87,8 @@ def _unrecorded(row: sqlite3.Row | None, cwd: str | None) -> dict | None:
 def _windows(conn: sqlite3.Connection, activity_id: int) -> list[tuple[sqlite3.Row, bool, bool]]:
     """この作業に最後に入った窓と、この作業に記録の無い書き換えを残した窓。(行, 生きているか, 今もこの作業か)。
 
-    生きている窓が先、その中は動いたのが新しい順。つなぎ直しや再開では同じ会話に新しい行が立ち、その行は
+    生きている窓が先、その中は動いた（ツール呼び出しかcheck_in。窓を使っていなくても届く起動器の心拍は
+    数えない）のが新しい順。つなぎ直しや再開では同じ会話に新しい行が立ち、その行は
     check_in し直すまで作業を持たないので、会話ごとに1つにまとめ、生死は生きている行で、作業は最後の
     check_in で見る。
     """
@@ -92,7 +97,7 @@ def _windows(conn: sqlite3.Connection, activity_id: int) -> list[tuple[sqlite3.R
         SELECT s.session_id, s.id_kind, s.harness, s.host, s.cwd, s.cli_session_id, s.cli_pid, s.ended_reason,
                s.last_checkin_activity_id AS activity_id, s.last_checkin_at,
                {session_ledger_service.live_condition_sql('s')} AS live,
-               MAX({session_ledger_service.last_active_sql('s')}, COALESCE(s.last_checkin_at, '')) AS last_active_at
+               NULLIF(MAX(COALESCE(s.last_tool_call_at, ''), COALESCE(s.last_checkin_at, '')), '') AS last_active_at
           FROM sessions s
          WHERE s.last_checkin_activity_id = :a
             OR s.cli_session_id IN (
@@ -187,8 +192,7 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
         return None
 
     can_send = me is not None and me["harness"] == session_identity.HARNESS_CLAUDE_CODE
-    if can_send:
-        _add_names(live)
+    _add_names(conn, live, with_name=can_send)
     entries = [e for _, e in live] + ended
     guide = []
     working_here = [e for _, e in live if "moved_on" not in e]
@@ -211,21 +215,19 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
     return _drop_none({"live": [e for _, e in live] or None, "ended": ended or None, "guide": "".join(guide)})
 
 
-def _add_names(live: list[tuple[sqlite3.Row, dict]]) -> None:
-    """SendMessage の宛先に使える名前を足す。名前は同じマシンのClaude Codeの窓にだけある。"""
+def _add_names(conn: sqlite3.Connection, live: list[tuple[sqlite3.Row, dict]], *, with_name: bool) -> None:
+    """相手を呼ぶ別名と、SendMessage の宛先に使える名前を足す（どちらも get_sessions と同じ値）。
+
+    名前は同じマシンのClaude Codeの窓にだけあり、使えるのもClaude Codeの窓だけ。
+    """
     if not live:
         return
-    try:
-        from src.services import session_registry_service
-
-        aliases = session_registry_service.live_alias_entries()
-    except Exception:
-        logger.debug("session alias registry unreadable", exc_info=True)
-        return
+    entries = session_roster_service.read_alias_entries()
+    rows = conn.execute(session_roster_service._LIVE_ROWS_SQL).fetchall()
+    aliases = session_roster_service.window_aliases(rows, entries)
     for row, entry in live:
-        alias = aliases.get(row["cli_session_id"]) or {}
-        if alias.get("name"):
-            entry.update(_drop_none({"name": alias["name"], "alias": alias.get("alias")}))
+        name = entries.get(row["cli_session_id"], {}).get("name") if with_name else None
+        entry.update(_drop_none({"name": name, "alias": aliases.get(row["session_id"], (None,))[0]}))
 
 
 def close_unrecorded(session_id: str | None) -> None:

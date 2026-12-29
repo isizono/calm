@@ -6,6 +6,8 @@
 3. events.jsonl全読み
 3.5. add_ask通知の二重網（追跡中askがopen以外になっていれば表示・消費、
      他のnudgeより優先） → system-reminder注入
+3.6 この窓の作業に宛てた、まだ届いていない食い違いの警告・人の止める指示を、人の発話の
+     ときだけ、ほかの行より先に出す（待機が切れて起こせなかった窓のため）
 4. 未消費のnudgeイベント判定 → system-reminder注入
 4.5 まだcheck-inしていないセッションの人の発言1〜3回目には、手を付ける前の一言を添える
 5. 何もなし → 空JSON出力
@@ -254,15 +256,17 @@ def main() -> None:
             mark_open_asks_reminded,
         )
 
-        # 人が戻ってきたターンだけ、このセッションが積んでまだ開いているaskを一度知らせる
-        # （会話の中で片付いていれば閉じてもらう）。隣の作業の行と同じ扱いで出す。
+        # 人の発話のターンだけ、その発言が答えになっていそうな、まだ開いている問いを見せる
+        # （会話の中で答えが出ていれば結んでもらう）。隣の作業の行と同じ扱いで出す。
         # 順序に注意: build_ask_notify_linesより先に呼ぶ。後にすると、そちらが通知を外したaskを
         # 追跡から外した後に読むことになり、そのaskの知らせが黙って消える。
         open_lines: list[str] = []
         open_ids: list[int] = []
         if not is_nonhuman_turn(data.get("prompt")):
+            whole_job = not data.get("agent_type") and not is_recorder_cwd(data.get("cwd"))
+            answer_text = data.get("prompt") if whole_job else None
             try:
-                open_lines, open_ids = build_open_ask_reminder_lines(session_id)
+                open_lines, open_ids = build_open_ask_reminder_lines(session_id, answer_text)
             except Exception as e:
                 print(f"user_prompt_submit_hook.py open ask reminder error: {e!r}", file=sys.stderr)
 
@@ -306,16 +310,28 @@ def main() -> None:
             except Exception as e:
                 print(f"user_prompt_submit_hook.py mark side lines error: {e!r}", file=sys.stderr)
 
+        # この窓の作業に宛てた警告のうち、まだ届いていないもの。待機が切れた窓・人がいるので
+        # 起こさなかった窓には、ここで初めて届く。取ると届けた印が付くので、出力の直前で取る
+        head: list[str] = []
+        if not data.get("agent_type") and not is_nonhuman_turn(data.get("prompt")) and not is_recorder_cwd(data.get("cwd")):
+            try:
+                from hooks.stop_notice_hook import take as take_warnings
+
+                if warning_text := take_warnings(session_id):
+                    head.append(_wrap_system_reminder(warning_text))
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py undelivered warnings error: {e!r}", file=sys.stderr)
+
         if ask_notify_lines:
             body = "\n".join([*ask_notify_lines, *side_lines])
-            out = "\n".join([_wrap_system_reminder(body), *extras])
+            out = "\n".join([*head, _wrap_system_reminder(body), *extras])
             harness.emit_additional_context(out)
             _mark_side_lines()
             return
 
         def _emit(message: str | None) -> None:
             """neighbor行・開いたままのaskの行（あれば）とnudge文面（あれば）を1回の出力にまとめて出す。"""
-            parts = []
+            parts = list(head)
             if side_lines:
                 parts.append(_wrap_system_reminder("\n".join(side_lines)))
             if message:
@@ -328,7 +344,7 @@ def main() -> None:
             else:
                 harness.emit_empty()
 
-        # 3.6 人間の発話でないターン（SAの報告中継・他セッションからのメッセージ・
+        # 3.7 人間の発話でないターン（SAの報告中継・他セッションからのメッセージ・
         # バックグラウンドタスク通知・システム通知）ではnudgeを配達しない。
         # イベントはconsumedマークせず温存し、次の人間の発話で改めて判定する。
         if is_nonhuman_turn(data.get("prompt")):

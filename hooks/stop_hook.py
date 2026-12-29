@@ -6,7 +6,8 @@
 3. transcript差分読み → イベント抽出 → events.jsonl追記
 4. events.jsonl全読み
 5. Skill Span判定 → Span中なら即approve（安全弁: MAX_SKILL_SPAN_TURNS）
-6. 終わり際のチェックイン（止める判定はこの1本だけ。_closing_checkin_reason）
+   （人の前の答えがある問いを出しているときだけは、ここでも止める。hooks/past_answer_recheck.py）
+6. 終わり際のチェックイン（_closing_checkin_reason）と、人の前の答えの照らし合わせ。両方に当たれば1回にまとめて止める
    (a) 猶予ターン以降でcheck_in/add_activityが無い
    (b) 完了の合図があるのに、最初のcheck_in以降にadd_logsが無い
    どちらも1セッション1回だけblockする。委任先かどうか・記録役が付いているかで分けない
@@ -86,6 +87,14 @@ def main() -> None:
         approve_message = ""
         if not may_block:
             state.reset_block_count()
+            # 止められた依頼をそのまま出し直したなら、いつもの依頼として待つ（hooks/past_answer_recheck.py）
+            try:
+                from hooks.absent_ask_hook import extract_request
+
+                if extract_request(data.get("last_assistant_message")):
+                    state.set_rechecked_request(None)
+            except Exception as e:
+                print(f"stop_hook.py rechecked request error: {e!r}", file=sys.stderr)
             approve_message = f"ブロック上限（{_BLOCK_LIMIT}回）に達しました。強制的に通します。"
 
         # 2.5 この窓の作業に届いた人の止める指示と相手宛ての警告が、まだ届いていなければ1回だけ見せる
@@ -140,32 +149,46 @@ def main() -> None:
         # 4. events.jsonl全読み
         all_events = state.read_events()
 
-        # 5. Skill Span判定
-        in_skill_span = _is_in_skill_span(all_events, current_turn)
-        if in_skill_span:
-            state.reset_block_count()
-            harness.emit_approve(approve_message or "Skill Span中のためチェックをスキップします。")
-            _safe_post_approve(state, all_events, transcript_path, session_id=session_id)
-            return
-
-        # 6. check-in判定
         has_checkin = any(
             e["e"] == "tool" and e.get("name") in _CHECKIN_TOOLS
             for e in all_events
         )
         if has_checkin:
-            # activity_idを抽出して保存
+            # activity_idを抽出して保存。4.5が今の作業の分野を見るので、その前に済ませる
             _update_checked_in_activity(state, all_events, transcript_path, harness)
 
+        # 4.5 人に出している問いに、人の前の答えがあるか。問いを組み立てるskillの途中でも見る
+        past_answers = None
+        if may_block and not is_recorder_cwd(data.get("cwd")):
+            past_answers = _past_answer_reason(state, harness, data)
+
+        # 5. Skill Span判定
+        in_skill_span = _is_in_skill_span(all_events, current_turn)
+        if in_skill_span and past_answers is not None:
+            state.increment_block_count()
+            harness.emit_block(past_answers)
+            return
+        if in_skill_span:
+            state.reset_block_count()
+            harness.emit_approve(approve_message or "Skill Span中のためチェックをスキップします。")
+            _safe_post_approve(
+                state, all_events, transcript_path, session_id=session_id,
+                last_message=data.get("last_assistant_message"),
+            )
+            return
+
+        # 6. check-in判定
         reason = _closing_checkin_reason(
             state, all_events, current_turn,
             has_checkin=has_checkin,
             early_on_write=not is_recorder_cwd(data.get("cwd")),
         ) if may_block else None
+        if reason is not None and transcript_path:
+            reason += f"\nこのセッションのtranscript path: {transcript_path}"
+        if past_answers is not None:
+            reason = past_answers if reason is None else f"{reason}\n\n{past_answers}"
         if reason is not None:
             state.increment_block_count()
-            if transcript_path:
-                reason += f"\nこのセッションのtranscript path: {transcript_path}"
             harness.emit_block(reason)
             return
 
@@ -176,6 +199,7 @@ def main() -> None:
             state, all_events, transcript_path, current_turn,
             run_nudges=True,
             session_id=session_id,
+            last_message=data.get("last_assistant_message"),
         )
 
     except Exception as e:
@@ -183,6 +207,18 @@ def main() -> None:
         print(f"stop_hook.py error: {e}", file=sys.stderr)
         try_capture_signal(kind="machine_error", source="hook:stop", summary=str(e)[:200])
         harness.emit_approve(f"stop_hook.py internal error: {e}")
+
+
+def _past_answer_reason(state: HookState, harness: Harness, data: dict) -> str | None:
+    """人の前の答えがある問いを出していれば、止める理由。照らし合わせに失敗したら止めない。"""
+    try:
+        from hooks.past_answer_recheck import recheck_message
+
+        return recheck_message(state, harness, data)
+    except Exception as e:
+        print(f"stop_hook.py past answer error: {e!r}", file=sys.stderr)
+        try_capture_signal(kind="machine_error", source="hook:stop:past_answer", summary=str(e)[:200])
+        return None
 
 
 def _is_in_skill_span(events: list[dict], current_turn: int) -> bool:
@@ -231,7 +267,7 @@ def _closing_checkin_reason(
 ) -> str | None:
     """終わり際のチェックインでblockする理由を返す。blockしないならNone。
 
-    hookで止めるのはこの判定だけで、次のどちらかに当たるときに止める。
+    次のどちらかに当たるときに止める。
     (a) 猶予ターン（_CHECKIN_DEFER_TURNS）以降で、check_in/add_activityが無い。
         猶予の途中でも、ファイルを書き換えていれば（file_writeイベント）止める。
         early_on_writeがFalse（記録役のセッション）のときは書き換えを見ない
@@ -367,13 +403,16 @@ def _safe_post_approve(
     *,
     run_nudges: bool = False,
     session_id: str | None = None,
+    last_message: str | None = None,
 ) -> None:
     """approve出力後の状態更新。例外はstderrログのみ（double-output防止）。
 
     各処理は独立したtryブロックで囲み、一方の失敗が他方を阻害しないようにする。
     """
     try:
-        _update_state_on_approve(state, events, transcript_path, session_id=session_id)
+        _update_state_on_approve(
+            state, events, transcript_path, session_id=session_id, last_message=last_message
+        )
     except Exception as e:
         print(
             f"stop_hook.py post-approve error (state): {e}\n{traceback.format_exc()}",
@@ -393,8 +432,9 @@ def _update_state_on_approve(
     state: HookState, events: list[dict], transcript_path: str,
     *,
     session_id: str | None = None,
+    last_message: str | None = None,
 ) -> None:
-    """approve時の状態更新（heartbeat）"""
+    """approve時の状態更新（heartbeat、返らない警告の数え、答えに結ばれなかった問いの戻し）"""
     # heartbeat更新
     activity_id = state.get_checked_in_activity()
     if activity_id is not None:
@@ -409,11 +449,23 @@ def _update_state_on_approve(
     # 返事を書かないままターンを終えた警告を、返らない警告として数える（画面には何も出さない）。
     # 最後の出力で人に頼みを出していれば、その本文を渡して「人に問うた」と見分けさせる
     if session_id:
+        request = None
         try:
-            from hooks.absent_ask_hook import extract_request, last_assistant_text
+            from hooks.absent_ask_hook import (
+                extract_request,
+                last_assistant_text,
+                restore_unanswered,
+            )
+
+            request = extract_request(last_message or last_assistant_text(transcript_path))
+            state.set_last_request(request)
+            restore_unanswered(session_id)
+        except Exception as e:
+            print(f"stop_hook.py restore unanswered asks error: {e!r}", file=sys.stderr)
+        try:
             from src.services.warning_service import count_unanswered_for_cli
 
-            count_unanswered_for_cli(session_id, activity_id, extract_request(last_assistant_text(transcript_path)))
+            count_unanswered_for_cli(session_id, activity_id, request)
         except Exception as e:
             print(f"stop_hook.py count unanswered warnings error: {e!r}", file=sys.stderr)
 

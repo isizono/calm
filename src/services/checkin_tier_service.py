@@ -36,9 +36,11 @@ from src.services import (
     ask_handover_service,
     board_service,
     breach_service,
+    condition_resolution,
     goal_service,
     hint_service,
     previous_window_service,
+    repeat_question_service,
     response_budget,
     session_ledger_service,
     subject_service,
@@ -762,6 +764,8 @@ def collect_and_assemble(
 
         control = _drop_empty(
             {
+                "repeat_questions": repeat_question_service.unfixed_for_activity(conn, activity_id, session_id),
+                "reopened_waits": condition_resolution.reopened_waits_with_conn(conn, activity_id),
                 "goal": goal_block,
                 "previous_windows": _previous_windows(conn, activity_id, session_id),
                 "title_check": _TITLE_CHECK_GUIDE if ask_title_check else None,

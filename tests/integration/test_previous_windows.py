@@ -25,6 +25,7 @@ from src.services import (
     previous_window_service,
     session_ledger_service,
     session_registry_service,
+    session_roster_service,
 )
 from src.services.activity_service import add_activity
 from src.services.checkin_tier_service import collect_and_assemble
@@ -277,7 +278,7 @@ def test_live_window_is_named_with_how_to_talk(activity, monkeypatch):
 
     shown = _previous(activity, "b")
     [entry] = shown["live"]
-    assert (entry["name"], entry["unrecorded"]["writes"]) == ("calm-a2", 1)
+    assert (entry["name"], entry["alias"], entry["unrecorded"]["writes"]) == ("calm-a2", "[作業] 大きい書き換え", 1)
     assert "SendMessage" in shown["guide"] and "ended" not in shown
     assert _previous(activity, "b") is None  # 入り直しでは繰り返さない
 
@@ -288,6 +289,29 @@ def test_live_window_that_cannot_be_messaged_points_to_the_board(activity):
 
     guide = _previous(activity, "remote")["guide"]
     assert "「board」" in guide and "SendMessage" not in guide
+
+
+def test_live_codex_window_shows_the_alias_that_the_board_accepts(activity):
+    """Codexの窓はSendMessageの宛先に無いので、連絡板の問いの宛先に使える別名を出す。"""
+    _window("codex", activity, harness="codex", cli_session_id=None)
+    _window("b")
+
+    shown = _previous(activity, "b")
+    [entry] = shown["live"]
+    assert entry["alias"].endswith("@codex") and "name" not in entry
+    assert "question_to" in shown["guide"] and "SendMessage" not in shown["guide"]
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        assert session_roster_service.board_window(conn, entry["alias"]) == ("codex", activity)
+
+
+def test_heartbeat_alone_does_not_make_a_window_look_active(activity):
+    """開いたまま使っていない窓にも起動器の心拍は届くので、最後に動いた時刻には数えない。"""
+    _window("a", activity)
+    _sql("UPDATE sessions SET last_checkin_at = datetime('now', '-3 days') WHERE session_id = 'a'")
+    _window("b")
+
+    [entry] = _previous(activity, "b")["live"]
+    assert entry["last_active_min"] >= 3 * 24 * 60
 
 
 def test_killed_cli_on_this_machine_is_ended_before_the_heartbeat_expires(activity):
