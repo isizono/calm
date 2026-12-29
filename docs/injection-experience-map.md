@@ -27,6 +27,7 @@ check_inを呼ばないセッションには、一覧とDB異常の警告は届�
 | 節 | 予算（字） | 保証種別 | 備考 |
 |---|---:|---|---|
 | env.alerts（DB異常減少の警告） | 上限なし（異常時のみ） | complete | 正常時は無し |
+| near_activities（近い作業と相手の窓） | 近い作業2件＋同じ作業1件、窓は作業ごとに2つ（`near_activity_service.MAX_ACTIVITIES`・`MAX_WINDOWS`） | selected | check_inと`add_activity`の応答の最初のキー。題と説明の近い作業を最後に動いた時刻つきで出し、生きた窓がいれば名前・話しかけ方・どちらが先に入ったかを添える。窓がいるときは段取りの決め方の案内も付く。無ければ非表示。check_inではサブエージェントに付けない |
 | env.nearby_sessions（近くにいる他のセッション） | 最大5件（`session_roster_service.NEARBY_MAX`） | selected | check_inのたびに付く（サブエージェントには付けない）。セッション台帳で生きている他のセッションを、同じ作業→近いトピック→最後に動いた順に並べ、ランタイム・機械・作業の題・最後に動いてからの分を出す。いなければ非表示 |
 | env.notices: 自動クローズ | 0（閉じたものがあるときだけ ≤400、`config.INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS`） | selected+remainder | 14日（`config.ONEOFF_AUTOCLOSE_DAYS`、0で無効）以上動きの無い一回きりの相談・調査、30日（`config.STALE_AUTOCLOSE_DAYS`、0で無効）以上動きの無い止まった作業（続いているプロジェクトでないdomainのもの）、60日（`config.PROJECT_STALE_DAYS`、0で無効）以上動きの無い開発の作業（続いているプロジェクトのdomainのもの）を一覧の前に閉じ（いまcheck_inしているアクティビティと、`config.AUTOCLOSE_KEEP_DOMAINS`のdomainの作業は除く）、題名と閉じ方（completed/shelved）を閉じた回にだけ出す。予算に収まらない分は「他N件」に畳む |
 | env.notices: 自動の束ね | 0（束ねた・閉じた束があるときだけ ≤400、`config.INJECTION_BUDGET_AUTO_BUNDLE_CHARS`） | selected+remainder | 自動クローズの後に、子が全部閉じた自動の束を閉じ、同じ記録を共有する・依存でつながる作業の群に、束の無い頂点が`config.AUTO_BUNDLE_MIN`件以上（依存のある2件でもよい）あれば「[統合]」に束ねる（`config.AUTO_BUNDLE`、0で無効）。作った・足した束と子の件数、束ねた理由（40字まで）、閉じた束を、した回にだけ出す。予算に収まらない分は「他N件」に畳む |

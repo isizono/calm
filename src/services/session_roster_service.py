@@ -36,7 +36,7 @@ _LIVE_ROWS_SQL = f"""
 """
 
 
-def _parse_ts(value: str | None) -> datetime | None:
+def parse_ts(value: str | None) -> datetime | None:
     """台帳の時刻（CURRENT_TIMESTAMPの形式、UTC）を読む。読めなければNone。"""
     if not value:
         return None
@@ -48,13 +48,13 @@ def _parse_ts(value: str | None) -> datetime | None:
 
 
 def _iso(value: str | None) -> str | None:
-    ts = _parse_ts(value)
+    ts = parse_ts(value)
     return ts.strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
 
 
-def _last_moved(row: sqlite3.Row) -> datetime | None:
+def last_moved(row: sqlite3.Row) -> datetime | None:
     """最後に動いた時刻（ツール呼び出しかcheck_in。launcherの心拍は動きに数えない）。"""
-    times = [t for t in (_parse_ts(row["last_tool_call_at"]), _parse_ts(row["last_checkin_at"])) if t]
+    times = [t for t in (parse_ts(row["last_tool_call_at"]), parse_ts(row["last_checkin_at"])) if t]
     return max(times) if times else None
 
 
@@ -126,9 +126,20 @@ def _parents_of(conn: sqlite3.Connection, activity_id: int) -> set[int]:
     }
 
 
-def _orch_family(conn: sqlite3.Connection, activity_id: int) -> set[int]:
-    """名簿に出さない作業: 自分のorch（親）とその子（兄弟）、自分の子。自分の作業は含めない。"""
+def orch_family(conn: sqlite3.Connection, activity_id: int, *, except_tag: str | None = None) -> set[int]:
+    """名簿に出さない作業: 自分のorch（親）とその子（兄弟）、自分の子。自分の作業は含めない。
+
+    except_tag: この素タグの付いた親は数えない（自動の束は手分けではないので、その子同士は隠さない）。
+    """
     parents = _parents_of(conn, activity_id)
+    if except_tag and parents:
+        parents -= {
+            row["activity_id"] for row in conn.execute(
+                f"SELECT at.activity_id FROM activity_tags at JOIN tags t ON t.id = at.tag_id "
+                f"WHERE t.namespace = '' AND t.name = ? AND at.activity_id IN ({_ids_sql(parents)})",
+                (except_tag,),
+            )
+        }
     family = parents | _children_of(conn, parents) | _children_of(conn, {activity_id})
     family.discard(activity_id)
     return family
@@ -177,7 +188,7 @@ def nearby_sessions(
     ]
     if not rows:
         return []
-    family = _orch_family(conn, activity_id)
+    family = orch_family(conn, activity_id)
     own_reconnect = own_reconnect_filter(conn, self_session_id, activity_id)
     rows = [
         row for row in rows
@@ -201,7 +212,7 @@ def nearby_sessions(
             rank, relation = 1, RELATION_NEAR_TOPIC
         else:
             rank, relation = 2, None
-        moved = _last_moved(row)
+        moved = last_moved(row)
         entry = {
             "harness": row["harness"],
             "host": row["host"],
@@ -257,18 +268,23 @@ def list_sessions(
     return items
 
 
-def get_sessions_result(self_session_id: str | None) -> dict:
-    """get_sessionsツールの返り値 {sessions, count}。別名ファイルが読めなくても台帳の行は返す。"""
+def alias_entries() -> dict[str, dict]:
+    """Claude Codeの別名ファイルの生きている行（cli_session_id → 行）。読めなければ空。"""
     try:
         from src.services import session_registry_service
 
-        alias_entries = session_registry_service.live_alias_entries()
+        return session_registry_service.live_alias_entries()
     except Exception:
         logger.debug("session alias registry unreadable", exc_info=True)
-        alias_entries = {}
+        return {}
+
+
+def get_sessions_result(self_session_id: str | None) -> dict:
+    """get_sessionsツールの返り値 {sessions, count}。別名ファイルが読めなくても台帳の行は返す。"""
+    aliases = alias_entries()
     conn = get_connection(load_vec=False)
     try:
-        sessions = list_sessions(conn, self_session_id, alias_entries)
+        sessions = list_sessions(conn, self_session_id, aliases)
     finally:
         conn.close()
     return {"sessions": sessions, "count": len(sessions)}

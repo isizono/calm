@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import logging
+import socket
 import sqlite3
 from pathlib import Path
 from typing import Literal
 
 from src.db import get_connection, get_db_path
+from src.infra.cli_session import read_cli_session
+from src.infra.lock_file import is_process_alive
 from src.infra.session_identity import resolve_cli_session
 
 logger = logging.getLogger(__name__)
@@ -246,7 +249,7 @@ def _count_unanswered_on_close(session_id: str) -> None:
         activity_id = row[0] if row else None
         if activity_id is not None:
             live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
-            if any(not _cli_dead_here(pid, host) for sid, pid, host in conn.execute(
+            if any(not cli_dead_here(pid, host) for sid, pid, host in conn.execute(
                 "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
                 (activity_id,),
             ) if sid in live):
@@ -257,12 +260,8 @@ def _count_unanswered_on_close(session_id: str) -> None:
         conn.close()
 
 
-def _cli_dead_here(cli_pid: int | None, host: str | None) -> bool:
+def cli_dead_here(cli_pid: int | None, host: str | None) -> bool:
     """このマシンの行で、CLIのプロセスがもう無いと分かるか。別のマシンの行や pid の無い行は分からないので False。"""
-    import socket
-
-    from src.infra.lock_file import is_process_alive
-
     return isinstance(cli_pid, int) and host == socket.gethostname() and not is_process_alive(cli_pid)
 
 
@@ -279,7 +278,7 @@ def is_cli_session_gone(conn, cli_session_id: str) -> bool:
     if not rows:
         return False
     live = {r[0] for r in live_session_rows(conn)}
-    return not any(sid in live and not _cli_dead_here(pid, host) for sid, pid, host in rows)
+    return not any(sid in live and not cli_dead_here(pid, host) for sid, pid, host in rows)
 
 
 def close_stale_sessions(liveness_timeout_sec: float) -> int:
@@ -332,13 +331,107 @@ def close_stale_sessions(liveness_timeout_sec: float) -> int:
         conn.close()
 
 
+# 作業に入った時刻はミリ秒まで残す（同じ秒に入った窓の順も決める）
+_NOW_MS_SQL = "strftime('%Y-%m-%d %H:%M:%f', 'now')"
+
+
+def _entered_at_sql(activity_id: str) -> str:
+    """check_in先がactivity_idになる行の、その作業に入った時刻の式（UPDATEの中で古い値を読む）。
+
+    同じ作業への入り直しでは進めない。つなぎ直しで替わった行は、同じ会話の前の行が最後に
+    いた作業が同じなら、その時刻を引き継ぐ。
+    """
+    return f"""CASE
+        WHEN sessions.last_checkin_activity_id IS {activity_id}
+        THEN COALESCE(sessions.activity_entered_at, sessions.last_checkin_at, {_NOW_MS_SQL})
+        WHEN sessions.last_checkin_activity_id IS NULL
+        THEN COALESCE((
+            SELECT CASE WHEN prev.last_checkin_activity_id = {activity_id}
+                        THEN COALESCE(prev.activity_entered_at, prev.last_checkin_at) END
+            FROM sessions AS prev
+            WHERE prev.cli_session_id = sessions.cli_session_id AND prev.harness IS sessions.harness
+              AND prev.session_id != sessions.session_id AND prev.last_checkin_at IS NOT NULL
+            ORDER BY prev.last_checkin_at DESC LIMIT 1), {_NOW_MS_SQL})
+        ELSE {_NOW_MS_SQL} END"""
+
+
+def repair_alive_sessions(activity_ids: list[int]) -> int:
+    """activity_idsに最後にいた窓のうち、台帳では終わり扱いだがプロセスは生きているものを直す。
+
+    CALMとのつなぎが切れた・心拍が途絶えた窓は、人と話し続けていても台帳から消える。この
+    マシンの行で、CLIのプロセスが生きていて会話識別子も同じなら、生きていると確かめたことに
+    なるので、終わりの印を外して今の時刻を心拍に書く。同じ会話の別の行がもう生きていれば
+    （つなぎ直し）その行を残し、作業がまだ無いときだけ引き継がせる。
+
+    Returns:
+        直した行数。
+    """
+    if not activity_ids:
+        return 0
+    marks = ",".join("?" * len(activity_ids))
+    conn = get_connection(load_vec=False)
+    try:
+        # 同じ会話の行のうち、最後にcheck_inした行だけを見る（前にいた作業へ戻さない）
+        rows = conn.execute(
+            f"""
+            SELECT s.session_id, s.harness, s.cli_session_id, s.cli_pid, s.last_checkin_activity_id AS activity_id,
+                   s.last_checkin_at, s.activity_entered_at
+            FROM sessions s
+            WHERE s.last_checkin_activity_id IN ({marks}) AND s.ended_at IS NOT NULL
+              AND s.host = ? AND s.cli_session_id IS NOT NULL AND s.cli_pid IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM sessions o
+                  WHERE o.cli_session_id = s.cli_session_id AND o.harness IS s.harness AND o.session_id != s.session_id
+                    AND (o.last_checkin_at, o.session_id) > (s.last_checkin_at, s.session_id))
+            """,
+            (*activity_ids, socket.gethostname()),
+        ).fetchall()
+        alive = []
+        for row in rows:
+            session = read_cli_session(row["cli_pid"])
+            if session is not None and session["cli_session_id"] == row["cli_session_id"]:
+                alive.append(row)
+        if not alive:
+            return 0
+        conn.execute("BEGIN IMMEDIATE")
+        repaired = 0
+        for row in alive:
+            live = conn.execute(
+                "SELECT session_id, last_checkin_activity_id FROM sessions "
+                "WHERE cli_session_id = ? AND harness IS ? AND ended_at IS NULL",
+                (row["cli_session_id"], row["harness"]),
+            ).fetchone()
+            if live is None:
+                cursor = conn.execute(
+                    "UPDATE sessions SET ended_at = NULL, ended_reason = NULL, last_heartbeat_at = CURRENT_TIMESTAMP "
+                    "WHERE session_id = ? AND ended_at IS NOT NULL",
+                    (row["session_id"],),
+                )
+            elif live["last_checkin_activity_id"] is None:
+                cursor = conn.execute(
+                    "UPDATE sessions SET last_checkin_activity_id = ?, last_checkin_at = ?, activity_entered_at = ? "
+                    "WHERE session_id = ? AND last_checkin_activity_id IS NULL",
+                    (row["activity_id"], row["last_checkin_at"], row["activity_entered_at"], live["session_id"]),
+                )
+            else:
+                continue
+            repaired += cursor.rowcount
+        conn.commit()
+        return repaired
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def record_checkin(
     session_id: str | None,
     activity_id: int,
     *,
     id_kind: Literal["bridge", "ephemeral"] | None = None,
 ) -> None:
-    """check_in時にlast_checkin_activity_id/last_checkin_atを書く。
+    """check_in時にlast_checkin_activity_id/last_checkin_at/activity_entered_atを書く。
 
     session_idがNoneなら何もしない。対応する行が無いとき、id_kindが分かれば
     （台帳に載せる呼び出し元なら）その場で行を作る。ツール呼び出しによる行の作成
@@ -351,23 +444,25 @@ def record_checkin(
     try:
         if id_kind is None:
             conn.execute(
-                """
+                f"""
                 UPDATE sessions
-                SET last_checkin_activity_id = ?, last_checkin_at = CURRENT_TIMESTAMP
-                WHERE session_id = ?
+                SET last_checkin_activity_id = :activity, last_checkin_at = CURRENT_TIMESTAMP,
+                    activity_entered_at = {_entered_at_sql(':activity')}
+                WHERE session_id = :session
                 """,
-                (activity_id, session_id),
+                {"activity": activity_id, "session": session_id},
             )
         else:
             conn.execute(
-                """
+                f"""
                 INSERT INTO sessions (
                     session_id, id_kind, mode, last_tool_call_at,
-                    last_checkin_activity_id, last_checkin_at
-                ) VALUES (?, ?, 'interactive', CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+                    last_checkin_activity_id, last_checkin_at, activity_entered_at
+                ) VALUES (?, ?, 'interactive', CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP, {_NOW_MS_SQL})
                 ON CONFLICT(session_id) DO UPDATE SET
                     last_checkin_activity_id = excluded.last_checkin_activity_id,
-                    last_checkin_at = excluded.last_checkin_at
+                    last_checkin_at = excluded.last_checkin_at,
+                    activity_entered_at = {_entered_at_sql('excluded.last_checkin_activity_id')}
                 """,
                 (session_id, id_kind, activity_id),
             )

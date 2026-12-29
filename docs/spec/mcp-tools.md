@@ -107,7 +107,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
 - `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
-- `control`: `{repeat_questions, goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
+- `control`: `{repeat_questions, goal, title_check, confirm_still_happens, decisions_after_description, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, nearby_sessions, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
@@ -115,6 +115,9 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 `env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ、自動で閉じたアクティビティ、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
 `env.nearby_sessions`は、セッション台帳（`sessions`）で生きている他のセッションを最大5件、check_inのたびに付ける（全体予算の外。サブエージェントの呼び出しには付けず、該当が無ければキーを省く）。生きているとは、閉じておらず、起動器の心拍と最後のツール呼び出しの新しい方が1時間以内であること。台帳の列だけで決めるので、Codexやリモート接続のセッションも同じ扱いで載る。並びは、このactivityにcheck_inしている（`relation: "same_activity"`）→ このactivityと同じトピックか1段relatedなトピックの作業（`"near_topic"`）→ その他、同じ段の中は最後に動いたのが新しい順。goalの条件の束縛でつながるorchの親子（このactivityの親、親の他の子、このactivityの子）にいるセッションは出さない。各件は`{harness, host, activity_title, idle_min, relation?, activity_id_raw?}`で、`idle_min`は最後に動いて（ツール呼び出しかcheck_in。起動器の心拍は数えない）からの分（動いた記録が無ければnull）。harness・hostは起動器が登録で申告した値で、申告の無い接続はnull。呼び出し元自身の行は出さず、セッションの識別子は載せない。
+応答の最初のキー`near_activities`は、題と説明の近い作業と、そこやこのactivityにいる別の窓（4.1k節）。
+
+`control.decisions_after_description`は、このactivityの話題に、説明を最後に書いた時刻（`activities.description_updated_at`。書き換えの記録が無い作業は作った時刻）より後に残された決定があるときに付く`{count, latest, guide}`。`count`は取り下げ・置き換え済みを除いた件数、`latest`は新しい3件の`{id_raw, title}`。説明を書き直すと数え直す（題や状態だけの変更では数え直さない）。`control.confirm_still_happens`は、直しの作業（`intent:debug`、または`intent:implement`で題に「直す」「修正」「不具合」「バグ」などを含むもの）に付く、今のコードでまだ起きるかを先に確かめるよう促す案内文。
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
@@ -424,7 +427,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 ### 4.1h 検索の前に書いたときの近い記録（similar_records）
 
-検索をしないまま記録を書いたセッションには、その最初の書き込みの応答の最初のキー`similar_records`に、書いたものに近い既存の記録を3件まで載せる。形は`{note, records: [{type, id, title, snippet, superseded_by?}]}`で、`records`の要素は`add_logs`の`related_records`と同じ。検索を飛ばして書き始めると、続きの作業や前に人が答えたことに気づかないまま進むため。
+検索をしないまま記録を書いたセッションには、その最初の書き込みの応答の最初のキー`similar_records`に、書いたものに近い既存の記録を3件まで載せる（近い作業も付くときは`near_activities`の次。4.1k節）。形は`{note, records: [{type, id, title, snippet, superseded_by?}]}`で、`records`の要素は`add_logs`の`related_records`と同じ。検索を飛ばして書き始めると、続きの作業や前に人が答えたことに気づかないまま進むため。
 
 - 付くツール: `add_activity`・`add_decisions`・`add_topic`。`add_logs`・`add_material`は毎回`related_records`を返すので重ねて付けず、最初の書き込みは済んだと数える
 - 検索と数えるもの: `search`・`find_answers`・`pull_precedents`。1回でも成功すれば、その後の書き込みには付かない
@@ -445,7 +448,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - ツールの説明文は接続したときにしか読まれないので届かない。利用ガイドの変更を知らせるときに、そのことも書く
 - 会話を要約・消去した後に、一度届けた行を出し直すことはしない
 
-起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
+起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`（`near_activities`も付くときはその次）に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
 
 ### 4.1j 閉じるときの人の答え（human_answer / close_answers）
 
@@ -468,6 +471,27 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 | `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
 
 20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
+
+### 4.1k 近い作業と、そこにいる窓（near_activities）
+
+`add_activity`と`check_in`の応答の最初のキー`near_activities`に、題と説明の近い作業を2件まで、最後に動いた時刻つきで載せる。始める前に重なりへ気づけるようにするため。話題のつながりは見ないので、作ったばかりでまだ話題に結ばれていない作業でも見つかる。形は4.1hと同じ`{note, records}`で、`records`の要素は次のとおり。
+
+| キー | 中身 |
+|---|---|
+| `type` / `id` / `title` / `snippet` / `status` | `type`は`"activity"`。進行中・未着手・寝かせ中・見送り・完了のどれも載る |
+| `last_moved_at` / `last_moved` | 最後に動いた時刻（UTC）と、そこから今までの長さ（「12分前」など）。作業の更新・heartbeat・そこにいたセッションの最後のツール呼び出しの新しい方 |
+| `relation` | `check_in`で、同じ作業にいる別の窓を載せた要素だけに付く`"same_activity"`。2件とは別に先頭に置き、`snippet`と`last_moved*`は付かない |
+| `windows` / `more_windows` | その作業に最後にcheck_inした、生きた窓を2つまで（先に入った順）と、残りの数 |
+
+`windows`の要素は`{name?, alias?, harness?, host?, idle?, entered, talk}`。`entered`は、呼び出し元より先に入った窓なら`before_you`、後なら`after_you`。作業に入った時刻（`sessions.activity_entered_at`）で比べ、入り直しやつなぎ直しでは変わらないので、両方の窓から見て順番が一致する。`talk`は話しかけ方で、同じ機械のClaude Code同士なら`SendMessage`の宛先、それ以外（Codex・リモート接続・別の機械・無人実行）なら`board`タグの話題に問いを置く道。
+
+- 近さは、書き込みのときに保存した埋め込みの類似度が`CALM_RELATED_RECORDS_SIMILARITY_THRESHOLD`以上のもの。意味の検索が停止中で埋め込みが無い作業では、近い作業は探さない（同じ作業にいる窓は載る）
+- 上から2件に窓のいる作業が無くても、しきい値を超えた候補に窓のいる終わっていない作業があれば、2件目をそれにする
+- 載せないもの: goalの条件でつながる親・子・同じ親の子（手分けしている作業）、自動の束。関連・依存でもう結んである作業は、終わっていなくて窓がいるときだけ載せる。自動の束の子どうしは手分けではないので載せる
+- 窓の生死は台帳で決めるが、このサーバーと同じ機械の窓ではCLIのプロセスも見る。プロセスが無ければ載せない。台帳で終わり扱いでも、プロセスが生きていて会話識別子が同じなら載せ、台帳の終わりの印を外す（同じ会話の別の行が生きていれば、その行に作業を引き継がせる）
+- 窓のいる終わっていない作業があるとき、`note`に段取りの決め方が付く: 先に入った窓が続け、後の窓は事実を渡して別の切り口に移る。返事が無ければ相手の作業の話題に書き残して進む。決めた段取りは自分の作業の説明に残し、人には、待ちや結果が変わるときだけ1行で知らせる。人に聞くのは方向が食い違うときだけ
+- `add_activity`で`similar_records`も付くときは、`near_activities`が先で、そこに載せた作業は`similar_records`に重ねない。`check_in_result`の中には付けない
+- サブエージェントの`check_in`には付けない（親の作業の一部をしているため）。`add_activity`には付く
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

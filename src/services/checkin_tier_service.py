@@ -7,8 +7,8 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions,
-             decision_candidates, dependencies
+    control: goal, title_check, confirm_still_happens, decisions_after_description, new_logs, asks,
+             neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
     env:     tag_notes, subjects, hints, coverage, session, flow_guide
@@ -16,6 +16,7 @@ anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -47,6 +48,7 @@ from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
     _count_decisions_from_topics,
     _get_activities_overview,
+    _get_decisions_after,
     _get_decisions_from_topics,
     _get_direct_relations,
     _get_logs_catalog_from_topics,
@@ -127,6 +129,18 @@ _TITLE_CHECK_GUIDE = (
     "人が付けた題でもずれていれば直してよい（前の題は説明の末尾に残る）。"
     "言い回しの好みでは変えない。合っていれば何もしない。"
 )
+
+# control.decisions_after_description。説明だけを読んで、その後に決まったことを知らずに進めるのを防ぐ。
+DECISIONS_AFTER_DESCRIPTION_MAX = 3
+_DECISIONS_AFTER_DESCRIPTION_GUIDE = (
+    "説明より後に決まったこと。食い違うところは決定に従い、get_decisionsで読んでから説明を書き直す"
+)
+
+# control.confirm_still_happens。別の窓や別の変更でもう直っている不具合を、もう一度直し始めるのを防ぐ。
+_CONFIRM_STILL_HAPPENS_GUIDE = (
+    "直し始める前に、今のコードでまだ起きるかを確かめる。もう起きなければ、直した変更を書いて閉じる"
+)
+_FIX_TITLE_RE = re.compile(r"直す|直し|修正|不具合|バグ|壊れ|\b(?:fix|bug)", re.IGNORECASE)
 
 # control.dependenciesの上限。
 DEPENDENCIES_MAX = 10
@@ -382,6 +396,21 @@ def _build_decision_candidates(candidates: list[dict], total: int) -> dict | Non
 ALWAYS_INJECT_NAMESPACES = ["intent"]
 
 
+def _decisions_after_description(conn: sqlite3.Connection, activity: dict, topic_ids: list[int]) -> dict | None:
+    """説明を書いた後（書き換えの記録が無ければ作った後）に増えた決定の件数と、新しい3件の題。"""
+    count, items = _get_decisions_after(
+        conn, topic_ids, activity["description_updated_at"] or activity["created_at"], DECISIONS_AFTER_DESCRIPTION_MAX
+    )
+    if not count:
+        return None
+    return {"count": count, "latest": items, "guide": _DECISIONS_AFTER_DESCRIPTION_GUIDE}
+
+
+def _is_fix(title: str, tags: list[str]) -> bool:
+    """直しの作業か。原因を調べる作業（intent:debug）と、題が直しを指す実装の作業。"""
+    return "intent:debug" in tags or ("intent:implement" in tags and bool(_FIX_TITLE_RE.search(title)))
+
+
 def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict | None:
     """statusを変更する前に完結する読み取り。
 
@@ -445,6 +474,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
         "board_questions": board_questions,
+        "decisions_after_description": _decisions_after_description(conn, activity, direct["topic"]),
         "materials": materials,
         "recent_decisions": recent_decisions,
         "latest_log": latest_log,
@@ -754,6 +784,10 @@ def collect_and_assemble(
                 "repeat_questions": repeat_question_service.unfixed_for_activity(conn, activity_id, session_id),
                 "goal": goal_block,
                 "title_check": _TITLE_CHECK_GUIDE if ask_title_check else None,
+                "confirm_still_happens": (
+                    _CONFIRM_STILL_HAPPENS_GUIDE if _is_fix(activity["title"], static["tags"]) else None
+                ),
+                "decisions_after_description": static["decisions_after_description"],
                 "new_logs": static["new_logs"],
                 "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
                 "later_records": waiting_records,
