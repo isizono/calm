@@ -56,6 +56,7 @@ from src.services import (
     human_voice,
     import_bundle_service,
     instance_service,
+    lost_ask_service,
     material_service,
     mechanism_status_service,
     overview_service,
@@ -481,6 +482,15 @@ from src.middleware.agent_identity_middleware import (  # noqa: E402
 
 mcp.add_middleware(AgentIdentityMiddleware())
 
+# add_askが断られたら中身を控えて直し方を添える middleware を登録する（引数の形が違って断られた分も
+# 拾えるよう、引数を直す middleware と例外を残す middleware より外側に置く）
+from src.middleware.lost_ask_middleware import (  # noqa: E402
+    LostAskCaptureMiddleware,
+    LostAskNoticeMiddleware,
+)
+
+mcp.add_middleware(LostAskCaptureMiddleware())
+
 # tool呼び出し中の未捕捉例外を signal_events へ自動捕捉する middleware を登録する
 from src.services.signal_middleware import SignalCaptureMiddleware  # noqa: E402
 
@@ -511,6 +521,9 @@ mcp.add_middleware(RuleBaselineMiddleware(guide_for))
 from src.middleware.handover_middleware import SessionHandoverMiddleware  # noqa: E402
 
 mcp.add_middleware(SessionHandoverMiddleware())
+
+# 受け箱に入らなかった問いを、人待ちにした応答・同じ窓の次の応答・その作業を開いた応答の先頭に置く
+mcp.add_middleware(LostAskNoticeMiddleware())
 
 # 手入れする仕組みがあるとき、作業を開いた応答と新着の先頭に1行だけ置く middleware を登録する
 # （新着が付いたかを見るので、新着を注入する middleware の外側に置く）
@@ -2988,7 +3001,7 @@ def get_asks(
         ids: このask idだけに絞る（他フィルタとAND）。状態を問わず引くならstatus=nullも指定する
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
-        include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
+        include_stats: Trueでstatus別・直近30日・受け箱に入らなかった問いの数を付与
         order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
             通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
             ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
@@ -3017,6 +3030,8 @@ def get_asks(
         order=order,
     )
     if "error" not in result:
+        if include_stats:
+            result["stats"]["not_in_inbox"] = lost_ask_service.summary()
         for ask in result.get("asks", []):
             _drop_null_ask_fields(ask)
     return coverage_line.for_list(
@@ -3057,6 +3072,7 @@ _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
     "withdraw": frozenset({"reason", "obsolete"}),
     "reopen": frozenset(),
     "unsubscribe": frozenset(),
+    "discard": frozenset(),
 }
 
 
@@ -3067,7 +3083,7 @@ def _resolve_ask_error(message: str) -> dict:
 @mcp.tool()
 def resolve_ask(
     ask_id: int,
-    action: Literal["answer", "triage", "withdraw", "reopen", "unsubscribe"],
+    action: Literal["answer", "triage", "withdraw", "reopen", "unsubscribe", "discard"],
     answer_body: str | None = None,
     verdict: Literal["promote", "dismiss"] | None = None,
     decision: str | None = None,
@@ -3080,7 +3096,7 @@ def resolve_ask(
     decided_by: str | None = None,
     obsolete: bool | None = None,
 ) -> dict:
-    """askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。
+    """askを処理する（resolve an ask: answer/triage/withdraw/reopen）。
 
     他のactionの引数を渡すとVALIDATION_ERROR。
     - answer: open askに回答する（1問1答。訂正はadd_askで新規post）。一覧回答は`ask-answer`
@@ -3091,8 +3107,8 @@ def resolve_ask(
     - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
       （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
     - reopen: 取り下げたaskをblockごとopenへ
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
-      2件以上のaskは拒否
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない。要求元が2件以上のaskは拒否
+    - discard: 控えた問い（ask_id=控えの番号）を捨てる
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
@@ -3108,8 +3124,7 @@ def resolve_ask(
             （decision_id指定時は {id, status: "promoted", promoted_decision_id, answered}）
         triage: {id, status: "promoted", promoted_decision_id(, next_step: metaのみ)} / {id, status: "dismissed"}
         withdraw: {id, status: "withdrawn"} / reopen: {id, status: "open", blocks_restored, goal_conditions_reopened}
-        unsubscribe: {id, notify_wanted: false}
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}
+        unsubscribe: {id, notify_wanted: false} / discard: {id, status}
     """
     given = {name: value for name, value in locals().items() if name not in ("ask_id", "action")}
     if action not in _RESOLVE_ASK_ARGS:
@@ -3159,6 +3174,8 @@ def resolve_ask(
         return ask_service.withdraw_ask(ask_id, reason, session_id=session_id, obsolete=bool(obsolete))
     if action == "reopen":
         return ask_service.reopen_ask(ask_id, session_id=session_id)
+    if action == "discard":
+        return lost_ask_service.discard(ask_id)
     return ask_service.unsubscribe_ask(ask_id)
 
 
@@ -3323,6 +3340,11 @@ async def http_get_asks(request: Request) -> JSONResponse:
             return _validation_response("triage_pending_only must be true or false")
         kwargs["triage_pending_only"] = triage_pending_only
     result = ask_service.get_asks(**kwargs)
+    if "error" not in result:
+        try:
+            result["not_in_inbox"] = lost_ask_service.summary()
+        except Exception:  # noqa: BLE001 添え物。数えられなくても一覧は返す
+            logger.warning("counting lost questions failed", exc_info=True)
     return _ask_result_response(result, "http_get_asks")
 
 

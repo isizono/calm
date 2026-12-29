@@ -13,7 +13,7 @@ from hooks import ask_wake
 from src import config
 from src.db import get_connection
 from src.infra import session_identity
-from src.middleware import handover_middleware
+from src.middleware import handover_middleware, response_head
 from src.services import checkin_notices_service
 from src.services import session_handover_service as handover
 from src.services.activity_service import add_activity
@@ -162,7 +162,7 @@ async def test_reconnecting_within_a_conversation_does_not_repeat_it_but_resumin
 async def test_a_result_near_the_size_limit_is_left_alone_and_the_next_call_gets_it(window, monkeypatch):
     entered("old", work("棚の並べ替え"))
     with monkeypatch.context() as m:
-        m.setattr(handover_middleware, "CHECKIN_HARD_MAX_CHARS", 100)
+        m.setattr(response_head, "CHECKIN_HARD_MAX_CHARS", 100)
         assert await first() is None
     assert await first()
 

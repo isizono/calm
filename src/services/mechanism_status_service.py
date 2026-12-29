@@ -346,6 +346,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
         _table_counts("asks", "first_seen_session_id", "first_seen_at", where=_INBOX_ASK, used="answered_at"),
     ),
     Mechanism(
+        "lost-asks", "受け箱に入らなかった問いを控えて返す", "server",
+        _table_counts(
+            "lost_asks", "session_id", "created_at", used="CASE WHEN settled_how = 'recorded' THEN settled_at END",
+        ),
+    ),
+    Mechanism(
         "answer-handover", "人の答えを作業へ受け渡す", "server",
         _with_occasions(
             _table_counts("asks", "triaged_session_id", "triaged_at", where=f"{_INBOX_ASK} AND triaged_at IS NOT NULL"),

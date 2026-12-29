@@ -17,6 +17,7 @@ from src.ask_board.client import (
     VIEWS,
     AskBoardError,
     AskClient,
+    not_in_inbox,
 )
 from src.ask_board.server_keeper import REPO_ROOT, ServerKeeper, installed_plugin_root
 
@@ -60,6 +61,8 @@ def print_list(client: AskClient, view: str, width: int = 100) -> int:
     result = client.list_asks(view)
     asks = result.get("asks", [])
     print(f"{VIEW_LABELS[view]}: {result.get('total_count', len(asks))}件")
+    if missing := render.not_in_inbox_label(not_in_inbox(result)):
+        print(missing)
     for ask in asks:
         print(render.list_row(ask, width, show_status=True).lstrip())
     return 0
