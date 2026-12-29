@@ -8,7 +8,7 @@ from typing import Literal
 import yaml
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service, validity_service
+from src.services import research_service, subject_service, validity_service
 from src.services.citations_service import (
     apply_raw_to_cite_conversion,
     upsert_citations_for_owner_with_conn,
@@ -47,6 +47,7 @@ def _material_to_response(material: dict, tags: list[str]) -> dict:
         "tags": tags,
         "created_at": material["created_at"],
     }
+    research_service.attach_age(result, material["content"])
     if material.get("retracted_at"):
         result["retracted_at"] = material["retracted_at"]
     strip_entity_id_inplace(result, id_key="material_id")
@@ -323,8 +324,10 @@ def get_materials_by_relation_with_conn(conn, activity_id: int, limit: int | Non
             "tags": tags_map.get(row["id"], []),
             "created_at": row["created_at"],
         }
-        strip_entity_id_inplace(item)
         result.append(item)
+    research_service.attach_ages(conn, result)
+    for item in result:
+        strip_entity_id_inplace(item)
     return result
 
 

@@ -2,7 +2,7 @@
 
 - 返事: 問いを出した窓へ。その窓がもう無い・見分けられないときは、問いを出した作業に入った窓へ
 - 答えの頼み: 返事の無いまま board_service.ROUTE_AFTER_MINUTES 分たった問いを、近い作業1つに
-  宛てて、その作業に入っている窓へ
+  宛てて、その作業に入っている窓へ。掲示板でしか呼べない窓（Codexなど）を名指しした問いは、待たずにその窓へ
 - 期限: 返事を待つ期限を過ぎた問いを、返事と同じ窓へ。集まった分で決めて閉じるよう促す
 
 サーバーは見回らない。経過時間を見るのは、どれかの窓がCALMを呼んだときだけ。待って止まっている
@@ -18,7 +18,7 @@ import struct
 
 from src import config
 from src.db import get_connection
-from src.services import board_service, citation_renderer
+from src.services import board_service, citation_renderer, session_roster_service
 from src.services.ask_handover_service import (
     caller_takes_orphans,
     get_line_activity_ids,
@@ -165,9 +165,12 @@ def _overdue_questions(conn: sqlite3.Connection, caller: _Caller, takes_over: bo
 
 
 def _called_activity(conn: sqlite3.Connection, asked_to: str) -> int | None:
-    """名指しされた窓が最後に入った作業。別名の対応表に無ければNone。"""
+    """名指しされた窓が最後に入った作業。その別名の窓が見つからなければNone。"""
     if asked_to == ASKED_NOBODY:
         return None
+    window = session_roster_service.board_window(conn, asked_to)
+    if window is not None:
+        return window[1]
     from src.services import session_registry_service
 
     try:
@@ -276,11 +279,37 @@ def choose_answerer(conn: sqlite3.Connection, question: sqlite3.Row) -> tuple[in
     return fallback
 
 
+def _route_called_windows(conn: sqlite3.Connection) -> bool:
+    """名指しの問いのうち、掲示板でしか呼べない窓（Codexなど）宛ての分を、待たずにその窓の作業へ向ける。
+
+    Claude Codeの窓は、置かれた時点で待機から起きるかSendMessageで呼べるので、ここでは扱わない。
+    """
+    rows = conn.execute(
+        f"""SELECT q.log_id, q.asked_to FROM board_questions q JOIN discussion_logs ql ON ql.id = q.log_id
+             WHERE q.reply_by > datetime('now') AND q.routed_at IS NULL AND q.request_delivered_at IS NULL
+               AND instr(q.asked_to, '@') > 0 AND {OPEN_QUESTION_SQL} AND NOT {_REPLIED_SQL}"""
+    ).fetchall()
+    routed = False
+    for row in rows:
+        window = session_roster_service.board_window(conn, row["asked_to"])
+        if window is None:
+            continue
+        conn.execute(
+            "UPDATE board_questions SET routed_activity_id = ?, routed_match = 'called', "
+            "routed_at = CURRENT_TIMESTAMP WHERE log_id = ?",
+            (window[1], row["log_id"]),
+        )
+        routed = True
+    return routed
+
+
 def route_waiting_questions(conn: sqlite3.Connection) -> bool:
     """返事の無いまま時間のたった問いに、答えを頼む作業を選んで残す。選び直したらTrue。
 
-    近い作業が無かったか、選んだ作業が閉じたなら、間をおいて選び直す。
+    掲示板でしか呼べない窓を名指しした問いは待たない。近い作業が無かったか、選んだ作業が
+    閉じたなら、間をおいて選び直す。
     """
+    called = _route_called_windows(conn)
     wait = f"-{board_service.ROUTE_AFTER_MINUTES} minutes"
     rows = conn.execute(
         f"""SELECT q.log_id, q.asked_to, q.session_id, q.activity_id
@@ -301,14 +330,23 @@ def route_waiting_questions(conn: sqlite3.Connection) -> bool:
             "WHERE log_id = ?",
             (*(target or (None, None)), row["log_id"]),
         )
-    return bool(rows)
+    return called or bool(rows)
+
+
+def _another_window_is_called(conn: sqlite3.Connection, asked_to: str, caller: _Caller) -> bool:
+    """掲示板でしか呼べない別の窓が名指しされ、まだ生きているか。
+
+    同じ作業の別の窓が先に受け取らないように見る。
+    """
+    window = session_roster_service.board_window(conn, asked_to)
+    return window is not None and window[0] not in caller.own_ids
 
 
 def _requests_for(conn: sqlite3.Connection, caller: _Caller) -> list[dict]:
     if caller.activity_id is None:
         return []
     rows = conn.execute(
-        f"""SELECT q.log_id, ql.title, ql.content, q.routed_match, q.session_id AS asker, q.activity_id,
+        f"""SELECT q.log_id, ql.title, ql.content, q.asked_to, q.routed_match, q.session_id AS asker, q.activity_id,
                    CAST((julianday('now') - julianday(ql.created_at)) * 1440 AS INTEGER) AS minutes,
                    (SELECT target_id FROM relations WHERE source_type = 'log' AND source_id = q.log_id
                      AND target_type = 'topic' AND relation_type = 'belongs_to') AS topic_id
@@ -318,7 +356,14 @@ def _requests_for(conn: sqlite3.Connection, caller: _Caller) -> list[dict]:
              ORDER BY q.log_id""",
         (caller.activity_id,),
     ).fetchall()
-    requests = [dict(r) for r in rows if r["asker"] not in caller.own_ids]
+    requests = [
+        dict(r) for r in rows
+        if r["asker"] not in caller.own_ids
+        and not (
+            r["routed_match"] == "called" and r["minutes"] < board_service.ROUTE_AFTER_MINUTES
+            and _another_window_is_called(conn, r["asked_to"], caller)
+        )
+    ]
     if any(r["activity_id"] == caller.activity_id for r in requests):
         # 問いを出した窓がもう無い作業では、この窓が締める側。自分の側の問いに答えを頼まない
         live = _live_windows(conn)
@@ -368,7 +413,7 @@ def _render(conn: sqlite3.Connection, replies: list[dict], due: list[dict], requ
     for q in requests:
         lines.append(
             f"- 答えてほしい問い(log {q['log_id']})「{title(q['title'])}」: 「{_one_line(conn, q['content'], _EXCERPT_CHARS)}」。"
-            f"{q['minutes']}分返事が無い。あなたに頼む理由: {MATCH_REASONS.get(q['routed_match'], MATCH_REASONS['near'])}。"
+            f"{'' if q['minutes'] < board_service.ROUTE_AFTER_MINUTES else str(q['minutes']) + '分返事が無い。'}あなたに頼む理由: {MATCH_REASONS.get(q['routed_match'], MATCH_REASONS['near'])}。"
             f"全文は {_read(q['log_id'])}。知っていることがあれば、手元の作業の切れ目で add_logs(items=[{{\"topic_id\": {q['topic_id']}, "
             f"\"reply_to\": {q['log_id']}, \"content\": ...}}]) で返す。知らなければ何もしなくてよい"
         )

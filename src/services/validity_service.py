@@ -332,6 +332,8 @@ def _until_cue(text: str, today: date) -> str | None:
 
 def _cues(record_type: str, title: str, text: str, source: str, today: date) -> list[str]:
     whole = f"{title}\n{text}"
+    if record_type == "material" and "確かめ直す日" in whole:
+        return []  # 調べた結果の行が、確かめ直す日を自分で持っている
     cues = [cue] if (cue := _until_cue(whole, today)) else []
     if match := _TOLD.search(whole):
         cues.append(match[0])

@@ -64,21 +64,27 @@ def is_first(session_id: str | None, *, when_unknown: bool = False) -> bool:
         return key not in _settled
 
 
-def attach(result: dict, session_id: str | None, tool: str, created: list[tuple[str, int]]) -> dict:
+def attach(
+    result: dict, session_id: str | None, tool: str, created: list[tuple[str, int]],
+    shown: list[tuple[str, int]] | None = None,
+) -> dict:
     """近い既存の記録があれば、応答の最初のキーに置いた新しいdictを返す。無ければそのまま返す。
 
     is_firstを見てから書き込みが終わるまでの間に、同じセッションの別の呼び出しが先に済んで
     いれば添えない（並行した書き込みの両方に載せない）。
 
     created: 今書いた記録の(type, id)。自分自身は候補に入れない。
+    shown: 同じ応答の別のキーに載せた記録の(type, id)。重ねて載せない。
     """
     if not settle(session_id):
         return result
     try:
         items = [
-            {"source_type": type_, "source_id": id_, "embedding": _stored_embedding(type_, id_)}
+            {"source_type": type_, "source_id": id_, "embedding": stored_embedding(type_, id_)}
             for type_, id_ in created
         ]
+        # 埋め込みの無い項目は探す側には使われず、候補から外すだけになる
+        items += [{"source_type": type_, "source_id": id_, "embedding": None} for type_, id_ in shown or []]
         records = search_service.build_related_records_manifest(
             trigger_tool=tool,
             created_items=items,
@@ -93,7 +99,7 @@ def attach(result: dict, session_id: str | None, tool: str, created: list[tuple[
     return {KEY: {"note": _NOTE, "records": records}, **result}
 
 
-def _stored_embedding(type_: str, id_: int) -> list[float] | None:
+def stored_embedding(type_: str, id_: int) -> list[float] | None:
     """書き込みのときに保存した埋め込み。埋め込みサーバーが止まっていて保存されていなければNone。"""
     try:
         rows = execute_query(

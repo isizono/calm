@@ -368,3 +368,26 @@ class TestRewriteTranscriptEntry:
 
         assert harness.rewrite_transcript_entry(str(transcript), entry) is False
         assert transcript.read_text(encoding="utf-8") == before
+
+
+class TestReadFromTheEnd:
+    @pytest.mark.parametrize("chunk", [1, 7, 64, 1_000_000])
+    @pytest.mark.parametrize("ending", ["", "\n", "\n\n"])
+    def test_先頭からの読みと同じエントリを逆順で返す(self, tmp_path, monkeypatch, chunk, ending):
+        monkeypatch.setattr("src.harness.claude_code._REVERSE_CHUNK_BYTES", chunk)
+        path = tmp_path / "t.jsonl"
+        lines = [
+            json.dumps({"type": "assistant", "message": {"content": f"あ\u2028{i}" * (i + 1)}}, ensure_ascii=False)
+            for i in range(5)
+        ]
+        lines[2:2] = ["{broken", "", '{"type": "user", "message": null}']
+        path.write_text("\n".join(lines) + ending, encoding="utf-8")
+        harness = ClaudeCodeHarness()
+        entries = harness.read_transcript_entries(str(path))
+        assert len(entries) == 6
+        assert list(harness.iter_transcript_entries_reversed(str(path))) == entries[::-1]
+
+    def test_無いファイルは空(self, tmp_path):
+        harness = ClaudeCodeHarness()
+        assert list(harness.iter_transcript_entries_reversed(str(tmp_path / "none"))) == []
+        assert list(harness.iter_transcript_entries_reversed("")) == []

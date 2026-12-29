@@ -187,17 +187,19 @@ def _item_id(item: dict) -> int | None:
     return item.get("id_raw") if "id_raw" in item else item.get("id")
 
 
-_STUB_KEYS = frozenset({"id_raw", "title", "chars", "next", "validity_note"})
+# 本文を省いても残す、古さを知らせる欄
+_AGE_KEYS = ("validity_note", "evidence_age")
+_STUB_KEYS = frozenset({"id_raw", "title", "chars", "next", *_AGE_KEYS})
 
 
 def _stub(item: dict, chars: int) -> dict:
     """本文を省いた形。古いと知らせる1行だけは、本文を開く前に読めるよう残す。"""
-    note = {"validity_note": item["validity_note"]} if "validity_note" in item else {}
+    note = {key: item[key] for key in _AGE_KEYS if key in item}
     return {**note, "id_raw": _item_id(item), "title": item.get("title"), "chars": chars}
 
 
 def _is_stub(item: dict) -> bool:
-    """{id_raw, title, chars, next?, validity_note?}のスタブ（stub_dict・pinnedの件数上限が作る形）か。"""
+    """{id_raw, title, chars, next?, validity_note?, evidence_age?}のスタブ（stub_dict・pinnedの件数上限が作る形）か。"""
     return "chars" in item and set(item) <= _STUB_KEYS
 
 

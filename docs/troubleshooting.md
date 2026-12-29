@@ -48,6 +48,7 @@ CALMのhookはfail-open設計であり、1つのhookが例外を投げてもClau
 - PreToolUseの内部IDリークブロックhookが失敗した場合（`hook:preblock`）
 - PreToolUseのbg起動拒否hookが失敗した場合（`hook:deny_nested_bg`）
 - 質問の道具の直前に人の前の答えと照らすhookが失敗した場合（`hook:ask_recheck`）
+- 調べものの要点を残すよう促すhookが失敗した場合（`hook:research_nudge`）
 
 venvの破損や依存パッケージの欠落でhookがimport時点で落ちた場合は、この記録自体が動かず標準エラー出力のみに残る（記録機構自体がDB層のimportに依存するため）。表示専用hook・transcript sanitize系hookも現状この記録の対象外。頻発する場合は`get_signals`で`source`（`hook:section:<セクション名>`等）を確認し、原因を調査する。
 

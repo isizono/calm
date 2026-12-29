@@ -95,7 +95,7 @@ def test_near_living_decision_is_asked_even_without_any_partner_activity():
 
     (created,) = _write(topic, "区切りはカンマに変える")
 
-    assert "conflict_check" not in created
+    assert created["conflict_check"] == {"result": "いなかった"}
     (candidate,) = created["near_decisions"]["candidates"]
     assert candidate["decision_id"] == old and candidate["title"] == "区切りはタブ"
     head = _head()
