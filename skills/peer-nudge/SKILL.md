@@ -11,7 +11,7 @@ user-invocable: false
 ## 発動契機
 
 - ツール応答に「📮 [宛先候補]」が現れ、実際に話しかけようとしている場面（判定待ちのgoalに関連する他セッションが見つかったとき）
-- check_inの`env.nearby_sessions`や`get_sessions`を見て、相手に直接確かめたい場面
+- check_inの`control.previous_windows.live`（同じ作業に先に入っている窓）、`env.nearby_sessions`や`get_sessions`を見て、相手に直接確かめたい場面
 - ユーザーが同期の声かけ（「近くのセッションに聞いて」等）を明示的に指示した場面
 
 ## 対象外

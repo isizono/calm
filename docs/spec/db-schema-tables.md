@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0111）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0127）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -2202,6 +2202,43 @@ CREATE TABLE "topic_vec_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id,chunk
 
 ```sql
 CREATE TABLE "topic_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
+```
+
+</details>
+
+### unrecorded_writes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | NO | — | — |
+| write_count | INTEGER | NO | — | — |
+| files | TEXT | NO | `'[]'` | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_write_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| closed_at | TIMESTAMP | YES | `NULL` | — |
+| closed_by | TEXT | YES | `NULL` | — |
+
+インデックス:
+- `idx_unrecorded_writes_activity` ON `unrecorded_writes`(activity_id)
+- `idx_unrecorded_writes_open` UNIQUE ON `unrecorded_writes`(cli_session_id, activity_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE unrecorded_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    write_count INTEGER NOT NULL CHECK (write_count > 0),
+    files TEXT NOT NULL DEFAULT '[]',
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_write_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at TIMESTAMP DEFAULT NULL,
+    closed_by TEXT DEFAULT NULL CHECK (closed_by IS NULL OR closed_by IN ('self', 'successor')),
+    CHECK ((closed_at IS NULL) = (closed_by IS NULL))
+)
 ```
 
 </details>

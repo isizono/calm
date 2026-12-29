@@ -399,6 +399,13 @@ def _update_state_on_approve(
     activity_id = state.get_checked_in_activity()
     if activity_id is not None:
         update_heartbeat(activity_id, session_id)
+    # 最後の記録の後の書き換えの数のうち、まだDBに写していない分を写す
+    try:
+        from hooks import write_tally
+
+        write_tally.flush(session_id)
+    except Exception as e:
+        print(f"stop_hook.py write tally error: {e!r}", file=sys.stderr)
     # 返事を書かないままターンを終えた警告を、返らない警告として数える（画面には何も出さない）。
     # 最後の出力で人に頼みを出していれば、その本文を渡して「人に問うた」と見分けさせる
     if session_id:

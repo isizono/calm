@@ -12,6 +12,8 @@ Stop hook（hooks/stop_hook.py）も、届く前にターンを終えようと�
 人の声の決定で置かれた相手宛ての警告（人の言葉の無い partner の行）も、まだ届いていなければ同じ口で
 1回だけ見せる。CALMの道具の応答（warning_middleware）でしか届かないと、CALMを呼ばずに書き換えて終える窓に
 届かない。こちらは返事を求める警告なので、拒否の形でも拒否せず文脈を足すだけにする。
+
+拒否しなかった書き換えは、最後の記録の後の書き換えとして数える（hooks/write_tally.py）。
 """
 from __future__ import annotations
 
@@ -189,48 +191,66 @@ def _same_response(denied: dict, data: dict) -> bool:
 
 def main() -> None:
     harness = select_harness(hook_event_name="PreToolUse")
+    data = None
     try:
         data = harness.read_hook_input()
-        # サブエージェントの道具では出さない（宛先は作業に入っている親の窓）
-        if not data or data.get("agent_type"):
-            harness.emit_empty()
+        if _notify(harness, data):
             return
-        cli_session_id = data.get("session_id")
-        if os.environ.get("HOOK_STATE_DIR"):
-            HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
-        state = HookState(cli_session_id) if cli_session_id else None
-        items = take_items(cli_session_id)
-        if not items:
-            denied = state.get_stop_notice_denied() if state else None
-            if denied and _same_response(denied, data):
-                harness.emit_permission_decision("deny", SIBLING_DENY)
-                return
-            if denied:
-                state.clear_stop_notice_denied()
-            harness.emit_empty()
-            return
-        from src.services import warning_service
-
-        text = warning_service.render(items)
-        # 拒否するのは人の止める指示だけ（相手宛ての警告は文脈を足すだけ）
-        deny = any(it.get("human_words") is not None for it in items)
-        if deny and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
-            offset = _transcript_size(data.get("transcript_path"))
-            if state and data.get("tool_use_id") and offset is not None:
-                state.set_stop_notice_denied(
-                    {
-                        "tool_use_id": data["tool_use_id"],
-                        "transcript_path": data["transcript_path"],
-                        "offset": offset,
-                        "at": time.time(),
-                    }
-                )
-            harness.emit_permission_decision("deny", DENY_HEAD + text)
-        else:
-            harness.emit_additional_context(text)
     except Exception as e:
         print(f"stop_notice_hook.py error: {e!r}", file=sys.stderr)
         harness.emit_empty()
+    if not data:
+        return
+    try:
+        if os.environ.get("HOOK_STATE_DIR"):
+            HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
+        from hooks import write_tally
+
+        write_tally.count(data)
+    except Exception as e:
+        print(f"stop_notice_hook.py write tally error: {e!r}", file=sys.stderr)
+
+
+def _notify(harness, data: dict) -> bool:
+    """届いていない止める指示・警告があれば見せる。この呼び出しを拒否したらTrue。"""
+    # サブエージェントの道具では出さない（宛先は作業に入っている親の窓）
+    if not data or data.get("agent_type"):
+        harness.emit_empty()
+        return False
+    cli_session_id = data.get("session_id")
+    if os.environ.get("HOOK_STATE_DIR"):
+        HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
+    state = HookState(cli_session_id) if cli_session_id else None
+    items = take_items(cli_session_id)
+    if not items:
+        denied = state.get_stop_notice_denied() if state else None
+        if denied and _same_response(denied, data):
+            harness.emit_permission_decision("deny", SIBLING_DENY)
+            return True
+        if denied:
+            state.clear_stop_notice_denied()
+        harness.emit_empty()
+        return False
+    from src.services import warning_service
+
+    text = warning_service.render(items)
+    # 拒否するのは人の止める指示だけ（相手宛ての警告は文脈を足すだけ）
+    deny = any(it.get("human_words") is not None for it in items)
+    if deny and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
+        offset = _transcript_size(data.get("transcript_path"))
+        if state and data.get("tool_use_id") and offset is not None:
+            state.set_stop_notice_denied(
+                {
+                    "tool_use_id": data["tool_use_id"],
+                    "transcript_path": data["transcript_path"],
+                    "offset": offset,
+                    "at": time.time(),
+                }
+            )
+        harness.emit_permission_decision("deny", DENY_HEAD + text)
+        return True
+    harness.emit_additional_context(text)
+    return False
 
 
 if __name__ == "__main__":

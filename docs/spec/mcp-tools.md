@@ -107,7 +107,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
 - `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
-- `control`: `{goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
+- `control`: `{goal, previous_windows, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, nearby_sessions, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
@@ -419,6 +419,18 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 近い記録が無い、または意味の検索が停止中なら、キー自体が無い
 - サブエージェントは親と別に数える。親が検索していても、その結果はサブエージェントに見えていないので、サブエージェントの最初の書き込みにも付く
 - 数えた印はサーバーのメモリに256件まで持つ。サーバーを起動し直したときと、256件を超えて古い印から消えたときは、済んだセッションにももう一度付くことがある
+
+### 4.1o 前に入った窓の様子（control.previous_windows）
+
+`check_in`したactivityに前に入ったセッションが、生きているか終わったかと、最後の記録の後にファイルを書き換えた分を返す。途中で落ちたセッションの「作業中」の印が残っていても、後から入るセッションが、入ってよいかと、どこから確かめればよいかを最初の応答で分かるようにするため。形は`{live: [...], ended: [...], guide}`で、どちらも最大3件。出すものが無ければキー自体を省く。サブエージェントには付けない。
+
+- 各件は`{harness, host, cwd, last_active_min, unrecorded?}`に、`live`では宛先の`name`・`alias`、`ended`では`ended_how`が付く。値の分からないキーは省く
+- `live`: 生きているセッション。このactivityへ新しく入ったcheck_inにだけ出す（入り直しでは繰り返さない）。`name`は、呼び出し元と相手が同じ機械のClaude Codeのときだけ付く。`guide`は、`name`のある相手にはSendMessage、無い相手には掲示板で分担を決めるよう案内する。台帳は後から入るのを断らない
+- `ended`: 終わったセッション。`ended_how`は`closed`（閉じた）か`lost`（心拍が途切れた・プロセスが無い・別の世代に替わった）。新しく入ったcheck_inでは最後に終わった1件と、`unrecorded`のあるものを出す。入り直しでは`unrecorded`のあるものだけを、記録が書かれるまで出す
+- 生死はセッション台帳から導く（`env.nearby_sessions`と同じ規則。サーバーと同じ機械の行は、CLIのプロセスが無ければ心拍の期限を待たずに終わったとみなす）。生きているセッションを終わったと見誤ることがあるので、`lost`には`guide`でそう添える
+- `unrecorded`: `{writes, last_write_min, files?, more_files?}`。`writes`は最後の記録の後の書き換えの回数（少なくとも。落ちたセッションでは最後の数回が入らないことがある）、`files`は触ったファイル5件まで（`cwd`の下なら相対パス）。書き換えの道具の前のhookが数えるので、hookの動かない接続（リモート接続・Codex）のセッションの分は無く、シェルでの書き換えは`sed -i`などその場の書き換えだけを数える
+- `unrecorded`は、`add_logs`・`add_decisions`・`add_material`・`update_material`か、`description`を渡した`update_activity`が成功すると消えて、数え直しになる。そのセッション自身の記録のほか、終わったセッションの分は、その後にこのactivityへ入ったセッションの記録でも消える
+- `moved_on`は、今は別のactivityに入っているセッション（`unrecorded`を残したときだけ出る）。`maybe_self`は、リモート接続のつなぎ直しで残った呼び出し元自身の古い接続かもしれない行。呼び出し元と同じ会話の行は出さない
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

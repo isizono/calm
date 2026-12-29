@@ -60,6 +60,7 @@ check_inを呼ばないセッションには、一覧とDB異常の警告は届�
 
 | フィールド | 保証種別 | 備考 |
 |---|---|---|
+| control.previous_windows | selected | 前に同じactivityへ入ったセッションの生死と、最後の記録の後の書き換え。生きているもの・終わったものを各3件、ファイルは5件（残りは件数）まで。activityへ新しく入ったときと、終わったセッションの記録の無い書き換えが残っている間だけ付く |
 | context.decisions | selected+remainder | 関連topic横断で新しい順に上位15件（`DECISIONS_FULL_LIMIT`）。`env.coverage.decisions` に "選抜件数/総件数" を明示。全体予算超過時はさらに末尾から削られ、分子も削った後の件数へ書き換わる |
 | context.materials | selected+remainder | リレーション経由のカタログ形式。`env.coverage.materials` に総件数を明示。全体予算超過時はさらに末尾から削られ、分子も削った後の件数へ書き換わる |
 | catalog.logs / context.latest_log | selected+remainder | 最新1件（`context.latest_log`）はcontent付き、残り（`catalog.logs`）はid+titleのカタログ。`env.coverage.logs` に総件数を明示。全体予算超過時はまずcatalog.logsが末尾から削られ、それでも収まらなければ最新1件がスタブ化される（このときのみ分子が0になる） |

@@ -7,7 +7,7 @@
 anchor.activity・control.goal・env.coverage・env.sessionは常に置く）。
 
     anchor:  activity, pinned
-    control: goal, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions,
+    control: goal, previous_windows, title_check, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions,
              decision_candidates, dependencies
     context: topics, activities, decisions, latest_log, materials
     catalog: logs, map
@@ -38,6 +38,7 @@ from src.services import (
     breach_service,
     goal_service,
     hint_service,
+    previous_window_service,
     response_budget,
     session_ledger_service,
     subject_service,
@@ -576,6 +577,17 @@ def _build_goal_block(conn: sqlite3.Connection, activity_id: int, session_id: st
         return {"error": {"code": "DATABASE_ERROR", "message": "goal ブロックを組み立てられなかった"}}
 
 
+def _previous_windows(conn: sqlite3.Connection, activity_id: int, session_id: str | None) -> dict | None:
+    """この作業に前に入った窓の様子。サブエージェントには出さない（親が受け取る）。失敗しても他のキーは失わない。"""
+    if session_identity.current_agent_id() is not None:
+        return None
+    try:
+        return previous_window_service.build(conn, activity_id, session_id)
+    except Exception:
+        logger.warning("Failed to build previous windows of activity %d", activity_id, exc_info=True)
+        return None
+
+
 def _register_session(
     activity_id: int, activity: dict,
 ) -> tuple[dict, str | None, tuple[str, dict | None] | None]:
@@ -751,6 +763,7 @@ def collect_and_assemble(
         control = _drop_empty(
             {
                 "goal": goal_block,
+                "previous_windows": _previous_windows(conn, activity_id, session_id),
                 "title_check": _TITLE_CHECK_GUIDE if ask_title_check else None,
                 "new_logs": static["new_logs"],
                 "unrecorded_wait": wait_evidence_service.UNRECORDED_WAIT_HINT if unrecorded_wait else None,
