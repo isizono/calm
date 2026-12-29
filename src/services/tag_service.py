@@ -8,6 +8,7 @@ from typing import Literal, cast
 from src.config import TAG_NOTES_DECAY_DAYS
 from src.db import get_connection, row_to_dict
 from src.infra.session_identity import delivery_key, evict_for_new_key
+from src.services import own_rule_writes
 from src.services.decay_utils import is_decay_eligible
 
 VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer'}
@@ -1086,6 +1087,7 @@ def update_tag(
                 (notes, tag_id),
             )
             conn.commit()
+            own_rule_writes.note(own_rule_writes.tag_notes_write(namespace, name, existing_notes, notes))
             return {"tag": tag_str, "notes": notes, "updated": True}
 
         # --- archived 更新 ---
@@ -1571,6 +1573,11 @@ def _read_fold_pointer_text(tag_str: str) -> str:
     )
 
 
+def is_notes_pointer(tag_str: str, text: str) -> bool:
+    """tag_notesの1件が、全文の代わりに置いた1行ポインタかを返す。"""
+    return text in (_decay_pointer_text(tag_str), _fold_pointer_text(tag_str), _read_fold_pointer_text(tag_str))
+
+
 def fold_read_tag_notes(notes: list[dict], cap_chars: int) -> None:
     """読み取り経路（mark=False）のtag_notesを天井に収める（in-place）。
 
@@ -1611,8 +1618,13 @@ def _set_tag_notes_by_id_with_conn(
         conn.execute("UPDATE tags SET notes = ? WHERE id = ?", (notes, tag_id))
 
 
-def _append_tag_notes_with_conn(conn, tag_str: str, content: str) -> int:
-    """タグのnotesにcontentを追記しtag_idを返す。タグ不在時はValueError。"""
+def _append_tag_notes_with_conn(
+    conn, tag_str: str, content: str, written: list[own_rule_writes.RuleWrite]
+) -> int:
+    """タグのnotesにcontentを追記しtag_idを返す。タグ不在時はValueError。
+
+    書いた前後の文をwrittenに足す。commitした呼び出し元がown_rule_writes.noteに渡す。
+    """
     if not content or not content.strip():
         raise ValueError("content must not be empty")
     parsed = validate_and_parse_tags([tag_str])
@@ -1632,6 +1644,7 @@ def _append_tag_notes_with_conn(conn, tag_str: str, content: str) -> int:
         "UPDATE tags SET notes = ?, notes_updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (new_notes, tag_id),
     )
+    written.append(own_rule_writes.tag_notes_write(namespace, name, existing, new_notes))
     return tag_id
 
 
@@ -1960,6 +1973,7 @@ def demote_tag_notes(
             }
 
         conn.commit()
+        own_rule_writes.note(own_rule_writes.tag_notes_write(namespace, name, existing_notes, new_notes))
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {"error": {"code": "CONSTRAINT_VIOLATION", "message": str(e)}}
