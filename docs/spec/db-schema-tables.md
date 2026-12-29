@@ -1484,6 +1484,33 @@ CREATE VIEW relations_view AS
   FROM decision_supersedes
 ```
 
+### rule_versions
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| kind | TEXT | NO | — | PK |
+| name | TEXT | NO | — | PK |
+| version | INTEGER | NO | — | PK |
+| body | TEXT | NO | — | — |
+| changed_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE rule_versions (
+    kind TEXT NOT NULL CHECK (kind IN ('guide', 'habits', 'tag_notes')),
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    changed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, name, version)
+)
+```
+
+</details>
+
 ### sanitize_event_log
 
 VIEW。定義SQL:
@@ -1644,6 +1671,35 @@ CREATE TABLE search_telemetry (
     result_count INTEGER NOT NULL,
     timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 , results_json TEXT, diagnostics_json TEXT, caller_session_id TEXT)
+```
+
+</details>
+
+### session_rules
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| kind | TEXT | NO | — | PK |
+| name | TEXT | NO | — | PK |
+| version | INTEGER | NO | — | — |
+| given_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_session_rules_version` ON `session_rules`(kind, name, version)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_rules (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    given_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, kind, name),
+    FOREIGN KEY (kind, name, version) REFERENCES rule_versions(kind, name, version)
+)
 ```
 
 </details>

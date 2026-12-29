@@ -10,7 +10,7 @@ from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from src.infra.session_identity import is_hookless_caller
+from src.infra.session_identity import is_unidentified_http_caller
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,7 @@ class HooklessInstructionsMiddleware(Middleware):
     async def _swap(self, context: MiddlewareContext, call_next: CallNext) -> Any:
         result = await call_next(context)
         try:
-            if not is_hookless_caller():
+            if not is_unidentified_http_caller():
                 return result
             if isinstance(result, dict):
                 if result.get("instructions"):

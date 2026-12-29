@@ -27,7 +27,11 @@ from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
 from src.infra.server_version import running_version, version_id_for_root
-from src.infra.session_identity import get_caller_session_id, is_hookless_caller
+from src.infra.session_identity import (
+    HARNESS_CODEX,
+    get_caller_session_id,
+    is_unidentified_http_caller,
+)
 from src.services import (
     activity_service,
     ask_service,
@@ -60,6 +64,7 @@ from src.services import (
     relation_service,
     response_budget,
     retract_service,
+    rule_update_service,
     search_service,
     session_ledger_service,
     session_registry_service,
@@ -408,6 +413,21 @@ def refresh_instructions() -> None:
         server.instructions = build_instructions_with_habits(_always_habits, remote=True)
 
 
+def guide_for(harness: str | None) -> tuple[str, str]:
+    """起動器から来た窓が受け取る利用ガイドの、配り先の種類の名と文。
+
+    名を分けるのは、1つのDBを手元とリモートの両方のサーバーが使うとき、互いの文の違いを
+    書き換えと取り違えないため。
+    """
+    if _remote_servers:
+        return "remote", build_instructions(remote=True)
+    if harness == HARNESS_CODEX:
+        from src.launcher import CODEX_INSTRUCTIONS
+
+        return "local-codex", CODEX_INSTRUCTIONS
+    return "local", build_instructions()
+
+
 def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
 
@@ -421,6 +441,13 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
         refresh_instructions()
     except Exception:
         logger.exception("failed to add habits to instructions")
+
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            rule_update_service.prune(conn)
+            conn.commit()
+    except Exception:
+        logger.exception("failed to prune old rule versions")
 
     try:
         warning = backup_service.check_health_and_snapshot(get_db_path())
@@ -462,6 +489,16 @@ mcp.add_middleware(DeltaNotificationMiddleware())
 from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa: E402
 
 mcp.add_middleware(WarningDeliveryMiddleware())
+
+# 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
+# （警告より内側に置き、警告を一番上に残す）
+from src.middleware.rule_update_middleware import (  # noqa: E402
+    RuleBaselineMiddleware,
+    RuleUpdateMiddleware,
+)
+
+mcp.add_middleware(RuleUpdateMiddleware(guide_for))
+mcp.add_middleware(RuleBaselineMiddleware(guide_for))
 
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
@@ -1431,7 +1468,7 @@ def update_activity(
 
 def _close_answer(human_answer: str | None) -> CloseAnswer:
     """作業を閉じる呼び出しの、人の答えの欄。答えを促すhookの無い接続でだけ必須にする。"""
-    return CloseAnswer(human_answer, required=is_hookless_caller(), session_id=get_caller_session_id())
+    return CloseAnswer(human_answer, required=is_unidentified_http_caller(), session_id=get_caller_session_id())
 
 
 # ----------------------------
@@ -1817,6 +1854,28 @@ def _attach_checkin_extras_on_success(result: dict) -> None:
     """
     if "error" not in result:
         checkin_notices_service.attach_checkin_extras(result)
+        _attach_rules_version(result)
+
+
+def _attach_rules_version(result: dict) -> None:
+    """窓を見分けられない接続（起動器を通らないHTTPの接続）のcheck_inの先頭に、決まりの版と最近の変更を置く。
+
+    渡した版を覚えておけず、変わった行を一度だけ届けることができないため。
+    """
+    if not is_unidentified_http_caller():
+        return
+    try:
+        remote = bool(_remote_servers)
+        guide = build_instructions(remote, hookless=True)
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            line = rule_update_service.version_line(conn, "remote-hookless" if remote else "local-hookless", guide)
+            conn.commit()
+    except Exception:
+        logger.warning("rules version line failed", exc_info=True)
+        return
+    rest = dict(result)
+    result.clear()
+    result.update({rule_update_service.VERSION_LINE_KEY: line, **rest})
 
 
 def _finalize_checkin_result(
