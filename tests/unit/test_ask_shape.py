@@ -237,7 +237,7 @@ def test_other_lists_do_not_show_the_work_line_as_the_question():
         assert close_answer_service._open_questions(conn, None, [act])[0][0]["question"].startswith(DECIDE)
     finally:
         conn.close()
-    assert next(i for i in items if i["id"] == act)["stop"]["reason"].startswith(DECIDE)
+    assert next(i for i in items if i["id"] == act)["stop"]["human_waits"]["first"].startswith(DECIDE)
     assert workflow_audit_service._example("ask", 1, question, 1)["title"].startswith("検索結果を")
 
 

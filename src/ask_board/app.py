@@ -194,6 +194,7 @@ class BoardApp:
                 self.state.counts[view] = self.client.count(view)
             except AskBoardError:
                 self.state.counts[view] = None
+        self.state.human_waiting = self.client.human_waiting
 
     def submit(self, effect: Effect) -> list[Effect]:
         self.draw()
@@ -298,6 +299,7 @@ class BoardApp:
             text = f"[{label}]" if view == self.state.view else f" {label} "
             style = render.BOLD if view == self.state.view else render.NORMAL
             x += self.painter.text(0, x, " " + text, style, curses.A_REVERSE)
+        x += self.painter.text(0, x, f"  {self.state.human_label()}", render.BOLD, curses.A_REVERSE)
         missing = render.not_in_inbox_label(self.state.not_in_inbox)
         if missing and x + render.text_width(missing) + 2 <= width:
             x += self.painter.text(0, x, f"  {missing}", render.BOLD, curses.A_REVERSE)

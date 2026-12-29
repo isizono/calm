@@ -37,7 +37,7 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
 | `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。check_inで届く一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、check_inで届く一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。CALMサーバーが読む（check_inで届く一覧と`get_config`の`ask_presentation`）ため、変更はサーバーの再起動後に効く。サーバーを別に起動しているならその環境に置く |
-| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとcheck_inで届く一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとcheck_inで届く一覧が一度に人に見せるaskの件数（期限の近いもの・多くの作業を止めているものから。`get_asks`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
 | `CALM_UNATTENDED_PICKUP` | `1` | 回答済みのaskと掲示板の返事が15分たっても片づいていないとき、CALMサーバーが記録だけをするClaude（`claude -p`、モデルは`sonnet`）を起動して記録する。Claudeの利用枠を使う（24時間に30件まで）。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |

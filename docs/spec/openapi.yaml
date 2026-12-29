@@ -179,6 +179,11 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                due_on:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
                 to:
                   anyOf:
                   - type: string
@@ -1045,8 +1050,10 @@ paths:
                   default: false
                   type: boolean
                 order:
-                  default: recent
-                  type: string
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               type: object
       responses:
         '200':

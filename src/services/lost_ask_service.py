@@ -40,7 +40,7 @@ _CONTEXT_CUT_CHARS = 300
 # 控えに残す引数。長すぎて断られた背景も書き直せるよう、add_askの上限より長く持つ
 _KEPT_ARGS = (
     "blocks", "tags", "kind", "context", "choices", "recommended", "condition_ids", "ask_type", "risks",
-    "to", "decide", "effects", "reason",
+    "to", "decide", "effects", "reason", "due_on",
 )
 _KEPT_TEXT_MAX = 20_000
 

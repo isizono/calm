@@ -1713,9 +1713,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - stalled: in_progressのまま12時間以上触られていないもの（hours_idle・session_endedつき、新しく止まった順）。
       止まった作業はここで拾い直す。誰の手で止まっているかはget_work_board
     - recently_done: days日以内の完了（更新日時で近似するので「今週の完了数」として語らない）
-    - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
-      閉じたがgoalが未判定のgoal_human_stale）。itemsは条件に束縛されないopen ask、回答済み未トリアージは
-      triage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず含む）
+    - awaiting_human: human_waiting（本人が答える件数）、goalの人の条件（goal_human_waiting と、作業は
+      閉じたがgoalが未判定のgoal_human_stale）、items（条件に束縛されないopen ask）、回答済み未トリアージは
+      triage_pending_count/triage_pending_items
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
@@ -1734,9 +1734,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
 def get_work_board(holder: str | None = None, include_all: bool = False, limit: int = 20) -> dict:
     """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
 
-    開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
-    id・title・status・stop{kind, label, holder, reason, since, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
-    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
+    既定は止まっているものだけで、人の番（大事な順。上の3件にorder_reason）→外部→Claude。Claudeの条件が残る間は
+    Claudeの番で、人の待ちはstop.human_waitsに添える。
+    human_waitingは本人が答える件数（get_asks・get_overviewと同じ）。詳細はdocs/spec/mcp-tools.mdの2.38節。
 
     Args:
         holder: "human"|"claude"|"external"で絞る
@@ -1744,7 +1744,7 @@ def get_work_board(holder: str | None = None, include_all: bool = False, limit: 
         limit: 既定20、最大100
 
     Returns:
-        {generated_at, counts, stuck_by_holder, total_count, activities}
+        {generated_at, human_waiting, counts, stuck_by_holder, total_count, activities}
     """
     result = work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
     filters = ["開いている作業" if include_all else "止まっている作業だけ"]
@@ -2996,6 +2996,7 @@ def add_ask(
     recommended: str | None = None,
     ask_type: str | None = None,
     risks: list[str] | None = None,
+    due_on: str | None = None,
     to: str | None = None,
     decide: str | None = None,
     effects: list[str] | None = None,
@@ -3007,7 +3008,7 @@ def add_ask(
     離席中・セッション跨ぎでしか答えられない判断に限る（その場で答えられるなら聞いてdecisionにする）。
     `ask-compose` skillで組み立てる（kind="meta"は直接呼ぶ）。宛先・形の欠けや内部の番号・内輪の呼び名は断る。
     人がおすすめに任せてきた型の問いは、積まずにおすすめで答え済みにして返す（status: "answered"。next_stepに従う）。
-    同じ問いがopenなら合流し、問い・選択肢・おすすめを今回のものに替える。
+    同じ問いがopenなら合流し、問い・選択肢・おすすめを今回のものに替える（due_onは渡せば上書き）。
 
     Args:
         question: 何が起きていて、なぜ今決めるか（500字以内。選択肢とおすすめはサーバーが足す）
@@ -3023,6 +3024,7 @@ def add_ask(
         ask_type: 問いの型（必須、迷えばdesign_core）。merge|cleanup|proceed（着手・続行）|naming（命名・言い回し）|
             design_detail|design_core（設計の根っこ）|taste（好み・見た目。絵へのリンク必須）|outside（外部・お金・私生活）|fact（事実の確認）
         risks: irreversible|external（外への連絡・個人情報）|costのうち当てはまるもの。無ければ[]（省くと必ず人に聞く）
+        due_on: 期限（YYYY-MM-DD、任意）
         to: "human"|"claude"（必須。claudeは積まず掲示板への置き方を返す）
         decide: 決めてほしいこと1文（必須、100字以内）
         effects: choicesごとの影響（同じ順）
@@ -3068,6 +3070,7 @@ def add_ask(
         recommended=recommended,
         ask_type=ask_type,
         risks=risks,
+        due_on=due_on,
         shape=shape,
         same_as=same_as,
     )
@@ -3084,14 +3087,14 @@ def get_asks(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
-    order: str = "recent",
+    order: str | None = None,
 ) -> dict:
     """add_askで記録されたaskを一覧・集計する（list/get asks）。
 
     Args:
         status: "open"（既定）|"answered"|"promoted"|"dismissed"|"withdrawn"。null（文字列"null"も可）で
             全status。triage_pending_only指定時は無視
-        blocking_activity_id: そのactivityをblockしているaskだけに絞る
+        blocking_activity_id: そのactivityを止めているaskだけ
         triage_pending_only: Trueでanswered かつ未トリアージのみ
         tags: AND条件のタグフィルタ（空配列はVALIDATION_ERROR）
         kind: "ask"|"meta"。null（文字列"null"も可）でフィルタなし
@@ -3099,17 +3102,18 @@ def get_asks(
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
         include_stats: Trueでstatus別・型別・直近30日・受け箱に入らなかった問いの数を付与
-        order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
-            通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。一度に見せる件数はget_configの
-            ask_presentation.show_limit（残りは件数だけ見せる）
+        order: "importance"（人に見せる順。openの既定。上の3件にorder_reason）|"recent"（最後に積まれた順。
+            ほかの既定）。人に一度に見せるのは先頭からget_configのask_presentation.show_limit件、残りは件数だけ
 
     Returns:
-        成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw、
+        成功時: {asks, total_count, human_waiting?, stats?}。openの一覧（ids・blocking_activity_idでの絞り込みを除く）には
+        本人が答える件数human_waitingを付ける。各askはid_raw・promoted_decision_id_raw、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
         notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
         state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
         open askにはobsolete_hint（見せる前に要否判断）。
     """
+    listing_open = not triage_pending_only and status == "open"
     result = ask_service.get_asks(
         status=status,
         blocking_activity_id=blocking_activity_id,
@@ -3120,7 +3124,8 @@ def get_asks(
         limit=limit,
         offset=offset,
         include_stats=include_stats,
-        order=order,
+        order=order or ("importance" if listing_open else "recent"),
+        with_human_waiting=listing_open and not ids and blocking_activity_id is None,
     )
     if "error" not in result:
         if include_stats and (not_in_inbox := lost_ask_service.summary_or_none()) is not None:
@@ -3426,6 +3431,15 @@ async def http_get_asks(request: Request) -> JSONResponse:
     origin = request.query_params.get("origin")
     if origin is not None:
         kwargs["origin"] = origin
+    order = request.query_params.get("order")
+    if order is not None:
+        kwargs["order"] = order
+    raw_with_human_waiting = request.query_params.get("with_human_waiting")
+    if raw_with_human_waiting is not None:
+        with_human_waiting = _parse_bool_param(raw_with_human_waiting)
+        if with_human_waiting is None:
+            return _validation_response("with_human_waiting must be true or false")
+        kwargs["with_human_waiting"] = with_human_waiting
     raw_triage = request.query_params.get("triage_pending_only")
     if raw_triage is not None:
         triage_pending_only = _parse_bool_param(raw_triage)

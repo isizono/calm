@@ -244,3 +244,14 @@ def test_tabs_and_control_characters_do_not_reach_the_screen():
     assert lines == ["a bcd e"]
     # 1行に切って描く側（一覧の行・見出し）も同じ
     assert render.truncate("題名\tの\x1bつづき", 40) == "題名 のつづき"
+
+
+def test_order_reason_and_due_date_are_shown():
+    ask = {
+        "id_raw": 5, "status": "open", "question": "送ってよいか", "blocks": [], "due_on": "2026-12-31",
+        "order_reason": "期限12/31・取り消せない",
+    }
+    assert "［期限12/31・取り消せない］送ってよいか" in render.list_row(ask, 80)
+    assert render.text_width(render.list_row(ask, 30)) <= 30
+    body = "\n".join(render.plain(line) for line in render.ask_body_lines(ask, 80))
+    assert "期限 2026-12-31" in body

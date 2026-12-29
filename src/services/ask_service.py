@@ -15,7 +15,7 @@ import logging
 import sqlite3
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_lines, ask_notify, ask_shape, search_service
+from src.services import ask_lines, ask_notify, ask_shape, human_queue, search_service
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
     AUTO_ASK_TAG,
@@ -73,23 +73,8 @@ DASHBOARD_SESSION_ID = "dashboard"
 VALID_STATUSES = {"open", "answered", "promoted", "dismissed", "withdrawn"}
 VALID_KINDS = {"ask", "meta"}
 VALID_ORIGINS = {"inbox", "inline"}
-# get_asksの並べ方。recent=最後に積まれた順（既定）、importance=人に見せる順
+# get_asksの並べ方。recent=最後に積まれた順、importance=人に見せる順（human_queueの並べ方）
 VALID_ORDERS = {"recent", "importance"}
-# importanceの並び。人に一度に見せる件数を絞るとき、先頭に来るものから見せる。
-# 1. 動いている作業（pending・in_progress）を止めている通常のask
-# 2. 同じ問いが何度も積まれたもの（occurrence_countが大きい）
-# 3. 最後に積まれたのが新しいもの
-# askには期限や取り消しにくさの列が無いので、作業を止めているかと繰り返しの回数で近似する
-# 寝かせた作業（snoozed）は、期限切れで起きる前でも後でも「動いている」に数えない。
-# 人が寝かせると決めた作業を止めている問いを、今日の判断より先に出さないため
-_IMPORTANCE_ORDER_SQL = """
-    CASE WHEN a.kind = 'ask' AND EXISTS (
-        SELECT 1 FROM ask_blocks ab JOIN activities act ON act.id = ab.activity_id
-        WHERE ab.ask_id = a.id AND act.status IN ('pending', 'in_progress')
-    ) THEN 0 ELSE 1 END,
-    a.occurrence_count DESC,
-    a.last_seen_at DESC, a.id DESC
-"""
 _RECENT_ORDER_SQL = "a.last_seen_at DESC, a.id DESC"
 
 # get_asks の limit 引数の上限。get_signals と同じ値を採用する
@@ -515,6 +500,7 @@ def _merge_with_conn(
     risks_json: str | None,
     session_id: str | None,
     notify: bool,
+    due_on: str | None,
 ) -> int | None:
     """開いたaskの中身を今回の問いに替えて、積まれた回数を返す。もう開いていなければ何も書かずNone。
 
@@ -527,12 +513,12 @@ def _merge_with_conn(
         UPDATE asks
         SET question = ?, context = ?, fingerprint = ?, choices = ?, recommended = ?, ask_type = ?, risks = ?,
             notify_wanted = MAX(notify_wanted, ?), occurrence_count = occurrence_count + 1,
-            last_seen_at = CURRENT_TIMESTAMP, last_seen_session_id = ?
+            last_seen_at = CURRENT_TIMESTAMP, last_seen_session_id = ?, due_on = COALESCE(?, due_on)
         WHERE id = ? AND status = 'open' RETURNING occurrence_count
         """,
         (
             question, context, fingerprint, choices_json, recommended, ask_type, risks_json,
-            int(notify), session_id, ask_id,
+            int(notify), session_id, due_on, ask_id,
         ),
     ).fetchone()
     if row is None:
@@ -568,6 +554,7 @@ def add_ask_with_conn(
     recommended: str | None = None,
     ask_type: str | None = None,
     risks: list[str] | None = None,
+    due_on: str | None = None,
     shape: ask_shape.Shape | None = None,
     same_as: int | None = None,
 ) -> dict:
@@ -590,6 +577,7 @@ def add_ask_with_conn(
     ことを防ぐ）。recommended（問いを立てた側の推奨。choicesがあればそのどれか）も
     dedup時は初回値を保持する。tagsの扱いは呼び出し元（add_ask）がask_tagsの実在で判定する
     （本関数の責務外、add_askのdocstring参照）。
+    due_on（期限）だけは、渡されればdedup時も書き換える（延びた・縮んだ期限を積み直しで直せるように）。
 
     ask_type（問いの型）・risks（1件ごとの危なさ）はdedup時も、まだ書かれていなければ埋める。
     型が「聞かない」に入り、1件ごとの条件も満たす新しい問いは、人に聞かずおすすめで答え済みに
@@ -642,6 +630,11 @@ def add_ask_with_conn(
     if isinstance(recommended_or_error, dict):
         return recommended_or_error
     recommended = recommended_or_error
+
+    try:
+        due_on = human_queue.parse_due_on(due_on)
+    except ValueError as e:
+        return _validation_error(str(e))
 
     parsed_tags = validate_and_parse_tags(tags, required=True)
     if isinstance(parsed_tags, dict):
@@ -701,7 +694,7 @@ def add_ask_with_conn(
         occurrence_count = _merge_with_conn(
             conn, ask_id, question=question, context=context, fingerprint=fingerprint, choices_json=choices_json,
             recommended=recommended, ask_type=ask_type, risks_json=ask_lines.dumps_risks(normalized_risks),
-            session_id=session_id, notify=notify and bool(same_as),
+            session_id=session_id, notify=notify and bool(same_as), due_on=due_on,
         )
         if occurrence_count is None:
             return _validation_error(
@@ -714,9 +707,9 @@ def add_ask_with_conn(
             INSERT INTO asks (
                 question, context, fingerprint, kind, choices,
                 first_seen_session_id, last_seen_session_id, notify_wanted, recommended,
-                ask_type, risks
+                ask_type, risks, due_on
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(fingerprint) WHERE status = 'open'
             DO UPDATE SET
                 occurrence_count = asks.occurrence_count + 1,
@@ -724,13 +717,14 @@ def add_ask_with_conn(
                 context = excluded.context,
                 last_seen_session_id = excluded.last_seen_session_id,
                 ask_type = CASE WHEN asks.kind = 'ask' THEN COALESCE(asks.ask_type, excluded.ask_type) END,
-                risks = COALESCE(asks.risks, excluded.risks)
+                risks = COALESCE(asks.risks, excluded.risks),
+                due_on = COALESCE(excluded.due_on, asks.due_on)
             RETURNING id, occurrence_count, kind
             """,
             (
                 question, context, fingerprint, kind, choices_json,
                 session_id, session_id, 1 if notify else 0, recommended,
-                ask_type, ask_lines.dumps_risks(normalized_risks),
+                ask_type, ask_lines.dumps_risks(normalized_risks), due_on,
             ),
         )
         ask_id, occurrence_count, stored_kind = cursor.fetchone()
@@ -818,6 +812,7 @@ def add_ask(
     recommended: str | None = None,
     ask_type: str | None = None,
     risks: list[str] | None = None,
+    due_on: str | None = None,
     shape: ask_shape.Shape | None = None,
     same_as: int | None = None,
 ) -> dict:
@@ -836,6 +831,8 @@ def add_ask(
         戻り値のnotify_pathへ完了通知を書き込んでほしい場合はTrueのままにする。
         不要ならFalseを渡すか、後からunsubscribe_ask(ask_id)で外す。Falseに
         しても回答自体はpull（check_in/get_asks）で通常通り見える。
+
+    due_on: 任意の期限（YYYY-MM-DD）。人に見せる順に効く。
 
     タグ解決（`tag_service.resolve_tags`）は、このask（ask_id）にまだ1件も
     タグが紐付いていない場合にのみ行う（occurrence_countではなくask_tagsの実在で
@@ -888,6 +885,7 @@ def add_ask(
             recommended=recommended,
             ask_type=ask_type,
             risks=risks,
+            due_on=due_on,
             shape=shape,
             same_as=same_as,
         )
@@ -1124,6 +1122,7 @@ def get_asks_with_conn(
     unbound_only: bool = False,
     order: str = "recent",
     origin: str | None = None,
+    with_human_waiting: bool = False,
     skip_conflicts: bool = False,
 ) -> dict:
     """askを一覧・集計する（conn共有版）。呼び出し元のconnをそのまま使い、
@@ -1152,10 +1151,10 @@ def get_asks_with_conn(
         unbound_only: Trueで、人待ちとして数えるgoalの人の条件に束縛されていないaskだけに絞る
             （get_overviewが、条件の側で数えた待ちをaskとして二度出さないために使う。ツールには出さない）
         order: 並べ方。"recent"（既定）は最後に積まれた順。"importance"は人に見せる順で、
-            動いている作業を止めている通常のaskを先頭に、同じ問いが積まれた回数の多い順、
-            最後に積まれた順で並べる
+            並べ方と理由の付け方は human_queue。上の数件に order_reason（並べた理由）が付く
         origin: "inbox"（受け箱に積んだ問い）|"inline"（その場で決めて決定と一緒に残した判断）で絞る。
             Noneで両方。人の受け箱の一覧（ask board）が、その場で決めた判断を並べないために使う
+        with_human_waiting: Trueで、本人が答える件数を human_waiting（human_queue.human_waiting）に付ける
         skip_conflicts: Trueで、食い違いの組について積んだ問い（conflict_pairs）を除く。人の受け箱にだけ
             出す問いなので、窓の始まりに差し込む一覧が使う（ツールには出さない）
 
@@ -1264,14 +1263,26 @@ def get_asks_with_conn(
             f"SELECT COUNT(*) FROM asks a {where_clause}", params
         ).fetchone()[0]
 
-        rows = conn.execute(
-            f"""
-            SELECT a.* FROM asks a {where_clause}
-            ORDER BY {_IMPORTANCE_ORDER_SQL if order == "importance" else _RECENT_ORDER_SQL}
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
+        reasons: dict[int, str] = {}
+        if order == "importance":
+            light = conn.execute(
+                "SELECT a.id, a.risks, a.due_on, a.first_seen_at, a.last_seen_at, a.occurrence_count "
+                f"FROM asks a {where_clause}",
+                params,
+            ).fetchall()
+            ranked = human_queue.rank_asks(conn, light)
+            reasons = {ask_id: reason for ask_id, reason in ranked[: human_queue.REASON_TOP] if reason}
+            page = [ask_id for ask_id, _ in ranked[offset : offset + limit]]
+            by_id = {
+                r["id"]: r
+                for r in conn.execute(f"SELECT * FROM asks WHERE id IN ({','.join('?' * len(page))})", page)
+            }
+            rows = [by_id[ask_id] for ask_id in page]
+        else:
+            rows = conn.execute(
+                f"SELECT a.* FROM asks a {where_clause} ORDER BY {_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                params + [limit, offset],
+            ).fetchall()
 
         fetched_ids = [row["id"] for row in rows]
         tags_map = get_entity_tags_batch(conn, "ask_tags", "ask_id", fetched_ids)
@@ -1287,8 +1298,13 @@ def get_asks_with_conn(
             )
             for row in rows
         ]
+        for ask in asks:
+            if ask["id_raw"] in reasons:
+                ask["order_reason"] = reasons[ask["id_raw"]]
 
         result: dict = {"asks": asks, "total_count": total_count}
+        if with_human_waiting:
+            result["human_waiting"] = human_queue.human_waiting(conn)
         if include_stats:
             result["stats"] = _compute_ask_stats(conn)
         return result
@@ -1309,6 +1325,7 @@ def get_asks(
     unbound_only: bool = False,
     order: str = "recent",
     origin: str | None = None,
+    with_human_waiting: bool = False,
 ) -> dict:
     """askを一覧・集計する（get_asks_with_connのdocstring参照）。自前でconnを
     開いて閉じるだけの薄いラッパー。"""
@@ -1328,6 +1345,7 @@ def get_asks(
             unbound_only=unbound_only,
             order=order,
             origin=origin,
+            with_human_waiting=with_human_waiting,
         )
         _attach_later_records(conn, result)
         return result

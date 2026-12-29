@@ -222,7 +222,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 
 ### 2.35 add_ask
 
-**同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、最終出現時刻を進める。`add_ask`ツールで積む`kind="ask"`の問いでは、問いの文・`choices`・`recommended`・`context`・`ask_type`・`risks`を今回のものに替え（4.1x）、`kind`/`notify`は初回の値を保つ。ツールを通らない自動の問いとメタaskでは、`context`だけを今回の値にし、`choices`/`recommended`は初回の値を保つ（`ask_type`・`risks`は、初回に無かったときだけ入れる）。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
+**同一問いの集約（dedup）**: 正規化後のquestionのfingerprintが一致するask（同じ問い）が答え待ち（open）で既にあれば、新規行を作らず出現回数（`occurrence_count`）を+1する。`blocks`と要求元セッションはUNIONで追記し、最終出現時刻を進める。`add_ask`ツールで積む`kind="ask"`の問いでは、問いの文・`choices`・`recommended`・`context`・`ask_type`・`risks`を今回のものに替え（4.1x）、`kind`/`notify`は初回の値を保つ。ツールを通らない自動の問いとメタaskでは、`context`だけを今回の値にし、`choices`/`recommended`は初回の値を保つ（`ask_type`・`risks`は、初回に無かったときだけ入れる）。`due_on`はどの問いでも、渡せば今回の値で上書きする。`tags`はこのaskにまだ1件も紐付いていない場合のみ解決・付与する（タグ解決自体が失敗した場合は、次回の同一問いの再postで再試行される）。answered/promoted/dismissed/withdrawnの同一問いは別のライフとして新規行になる（訂正は新規postで行い、リンクは張らない）。
 
 **判断の履歴（推奨・選ばれた答え・誰が選んだか）**: `recommended`（任意、選ぶ前に勧めた答え）を渡すと残す。`choices`があればそのどれかと一致しなければならず（外れるとVALIDATION_ERROR）、無ければ自由文（500字以内）。回答が`choices`のどれかと完全に一致すれば、それを`chosen`（選ばれた答え）に残す。誰が選んだか（`decided_by`）は、ダッシュボードのPOST API（`/api/asks/{id}/answer`）で答えたときだけ`'human'`にする。`resolve_ask`のanswerはツールを呼んだClaudeが人の答えを書き写したのか自分で選んだのかを区別できないので、記録の`resolves`でopenのaskが答えられたときと同じく`decided_by`を空（分からない）のままにし、決定に残すときに同じitemの`ask`（2.3）で`"human"`か`"claude"`と書く。`get_asks`の各askは`origin`（`inbox`=受け箱に積んだ問い、`inline`=その場で決めて`add_decisions`の`ask`で残した判断）・`recommended`・`chosen`・`decided_by`と、`choices`があり推奨と選ばれた答えの両方があるときだけ真偽の入る`overrode_recommendation`（推奨を覆したか。片方でも無いか、`choices`の無い問いならnull。選択肢の無い問いの推奨・答えは自由文で、言い回しの違いを覆したと数えないため）を持つ。`get_asks`の応答では、値がnullの項目（未回答の`answer_body`、`promoted_decision_id_raw`、`recommended`等）はキーごと省く。`choices`と`overrode_recommendation`だけはnullでも付く。`include_stats`の集計には`by_origin`と、型のある問いの`by_type`（4.1r）が付き、`by_status`と直近30日の件数には両方のoriginが入る。
 
@@ -251,7 +251,7 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 - 回数: 1件につき1回。1回の起動に10件まで、24時間に30件まで。片づかずに終わった件は引き取りの印を外し、次に開いた窓が拾う。起動に失敗した（CALMのツールを1回も使えなかった場合を含む）ら1時間は起動しない。`claude`がPATHに無い環境では何もせず、次の窓を待つ。
 - 止めるとき: `CALM_UNATTENDED_PICKUP=0`。対象は共有HTTPサーバーとリモートサーバーで、stdioで直接起動したサーバーでは動かない。
 
-**人に見せる順と件数**: `get_asks`は既定で最後に積まれた順（`order="recent"`）に並べる。`order="importance"`では、動いている作業（pending・in_progress）を止めている通常のaskを先頭に、同じ問いが積まれた回数（`occurrence_count`）の多い順、最後に積まれた順で並べる。askには期限や取り消しにくさの列が無いので、作業を止めているかと繰り返しの回数で重要さを近似している。寝かせた作業（snoozed）は、期限が切れていても「動いている」に数えない（人が寝かせると決めた作業を止める問いを、今日の判断より先に出さないため）。メタaskは作業を止める答え待ちではないので先頭の組に入らない。人にaskを差し出す側（オーケストレーターと、check_inの`env.notices`のopen askの一覧）は、`get_config`の`ask_presentation`（`receiver`: `auto`|`orchestrator`|`inbox`、`show_limit`: 一度に見せる件数）を読み、この並びの先頭から`show_limit`件を見せて残りは件数だけにする。受け箱（askボード）は人が自分で開いて裁く窓なので、件数で絞らず全件を並べる。`env.notices`の回答済み未捌きの一覧はClaudeのトリアージ用なので、この設定は当てない。回答済み未捌きの一覧では、拾い手のいないask（`control.orphan_asks`と同じ判定。blocksの無いメタaskも、質問したセッションが閉じれば入る）に「［拾い手なし］」の目印を付け、目印の付いた行を出すときだけ、引き取る手順の1行をその一覧の末尾に足す（手順はサブエージェントとheadlessの窓には出さない）。`receiver`が`auto`ならオーケストレーターがいればそこが人に出し、いなければ受け箱が出す。`orchestrator`では`env.notices`の一覧を件数だけにし、`inbox`ではオーケストレーターは件数だけ伝える。設定は`CALM_ASK_RECEIVER`・`CALM_ASK_SHOW_LIMIT`。
+**人に見せる順と件数**: `get_asks`は、openのaskの一覧では人に見せる順（`order="importance"`）、それ以外では最後に積まれた順（`order="recent"`）を既定にする。人に見せる順の決め方・並べた理由（`order_reason`）・本人が答える件数（`human_waiting`）は4.1z。寝かせた作業（snoozed）は、期限が切れていても「止めている作業」に数えない（人が寝かせると決めた作業を止める問いを、今日の判断より先に出さないため）。人にaskを差し出す側（オーケストレーターと、check_inの`env.notices`のopen askの一覧）は、`get_config`の`ask_presentation`（`receiver`: `auto`|`orchestrator`|`inbox`、`show_limit`: 一度に見せる件数）を読み、この並びの先頭から`show_limit`件を見せて残りは件数だけにする。受け箱（askボード）は人が自分で開いて裁く窓なので、件数で絞らず全件を並べる。`env.notices`の回答済み未捌きの一覧はClaudeのトリアージ用なので、この設定は当てない。回答済み未捌きの一覧では、拾い手のいないask（`control.orphan_asks`と同じ判定。blocksの無いメタaskも、質問したセッションが閉じれば入る）に「［拾い手なし］」の目印を付け、目印の付いた行を出すときだけ、引き取る手順の1行をその一覧の末尾に足す（手順はサブエージェントとheadlessの窓には出さない）。`receiver`が`auto`ならオーケストレーターがいればそこが人に出し、いなければ受け箱が出す。`orchestrator`では`env.notices`の一覧を件数だけにし、`inbox`ではオーケストレーターは件数だけ伝える。設定は`CALM_ASK_RECEIVER`・`CALM_ASK_SHOW_LIMIT`。
 
 **会話の中で片付いたask**: askを積んだ後、人が受け箱を通さずそのセッションへ戻って会話の中で答えることがある。別の窓が聞いた問いに、いま話している窓で答えることもある。
 - 人の発話のターン（UserPromptSubmit）で、答えになっていそうな問いを3件まで見せ、残りは件数だけ出す。どの発言がどの問いの答えかはサーバーでは決めず、窓が読んで`answers_asks`・`resolves`で結ぶ。並びは、(1) 人が戻ったので下げたばかりの自動ask、(2) 発言と珍しい語を2つ以上共有する開いた問い（どの窓が積んだものでも。別の窓の問いには「［別の窓の問い］」を付け、1問につき一度だけ）、(3) このセッションが積んでまだ知らせていないask（合流したaskは除く）、(4) 新しい依頼で置き換えた自動askの残った待ち。発言が60字以下なら、直前の応答の`## 依頼`欄の文も合わせて(2)を探す。知らせた印は`near_ask_ids`（(2)）と`reminded_open_ask_ids`に残し、compactをまたいで残す。resumeでは消してもう一度出す
@@ -284,7 +284,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `working`: 今動いているもの。heartbeatが生きているか、in_progressかつmax(更新日時, heartbeat)が12時間以内。status='in_progress'は宣言であって実態ではないため、鮮度を掛けたものだけを載せる。
 - `stalled`: in_progressのまま、heartbeatが生きておらず12時間以上触られていないもの。止まっている時間（`hours_idle`）と、最後に触ったセッションが終わったか（`session_ended`、不明はnull）つきで新しく止まった順に返す。止まった作業はここで拾い直す。
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
-- `awaiting_human`: 人待ちの正本はgoalの人の条件なので、openのaskのうち人待ちの条件に束縛されていないもの（メタask・goalの無い作業のask）だけを`items`に返す。条件に束縛されたaskの待ちは、条件として下の`goal_human_*`に出し、項目に答えるためのaskのid（`ask.id_raw`）を添える。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件（回答済みで振り分け前のaskに束縛されたものは、答えが出ていて振り分けを待つだけなので除く。そのaskは`triage_pending_items`に出る）を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件を作った時刻から。満たしてから開き直した条件は最後に満たした時刻から。askを結ぶ・noteを直すといった操作では数え直さない）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。同じ待ちを`items`のaskと二度数えない（上のとおり、条件に束縛されたaskは`items`に出さない）。
+- `awaiting_human`: `human_waiting`は本人が答える件数（作業ボード・askの一覧と同じ数。4.1z）。人待ちの正本はgoalの人の条件なので、openのaskのうち人待ちの条件に束縛されていないもの（メタask・goalの無い作業のask）だけを`items`に返す。条件に束縛されたaskの待ちは、条件として下の`goal_human_*`に出し、項目に答えるためのaskのid（`ask.id_raw`）を添える。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件（回答済みで振り分け前のaskに束縛されたものは、答えが出ていて振り分けを待つだけなので除く。そのaskは`triage_pending_items`に出る）を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件を作った時刻から。満たしてから開き直した条件は最後に満たした時刻から。askを結ぶ・noteを直すといった操作では数え直さない）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。同じ待ちを`items`のaskと二度数えない（上のとおり、条件に束縛されたaskは`items`に出さない）。
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
 - `fix_checks`: 動いている版に入った、動いたか確かめる番の直しの件数（`open_count`、うち14日を過ぎたものと見直し日を過ぎた試しの機能は`overdue_count`）と次の手（`next`）。0件ならキーごと無い。読むだけで、check_inで知らせる番は進めない
 
@@ -294,13 +294,13 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 開いているアクティビティ（pending・in_progress）ごとの止まり方を、作業ボード（端末の`src/work_board`が読むローカルのHTTP口）と同じ判定で返す。読み取り専用で、DBを書き換えない。MCPツールなので、リモートサーバー（コネクタ）からも読める。
 
-- 対象: 既定は止まっているもの（`stop.kind`が`ask`・`human`・`dep`・`external`・`close`・`judge`・`children`・`stalled`・`unstarted`）だけ。`include_all=true`で進行中・作業中・未着手も含める。完了（親・子・依存先として載るだけのもの）と寝かせた作業（snoozed・shelved）はどちらでも含めない
-- 絞り込み: `holder`は`human`|`claude`|`external`。それ以外は`VALIDATION_ERROR`。担い手が`none`の作業（依存か親子が輪になって根っこが無いもの）は絞り込みでは選べず、絞らないときだけ出る
-- 並び: 担い手が人→外部→Claude→なし、同じ担い手なら止まり方の順（ボードの表示順と同じ）、その中では最後に触られてから長い順
+- 対象: 既定は止まっているもの（`stop.kind`が`ask`・`human`・`dep`・`external`・`halted`・`close`・`judge`・`children`・`stalled`・`unstarted`）と、人の番のもの・人の待ちが添えてあるもの（`stop.human_waits`）だけ。`include_all=true`で進行中・作業中・未着手も含める。完了（親・子・依存先として載るだけのもの）と寝かせた作業（snoozed・shelved）はどちらでも含めない
+- 絞り込み: `holder`は`human`|`claude`|`external`。それ以外は`VALIDATION_ERROR`。担い手が`none`の作業（誰も着手していないもの、依存か親子が輪になって根っこが無いもの）は絞り込みでは選べず、絞らないときだけ出る
+- 並び: 担い手が人→外部→Claude→なし。人の番の中は大事な順（4.1z。上の3件に`stop.order_reason`）、ほかは同じ担い手なら止まり方の順（ボードの表示順と同じ）、その中では最後に触られてから長い順
 - 件数: `limit`は1以上（0以下・真偽値は`VALIDATION_ERROR`）で、100を超えると100に丸める。`total_count`は絞り込みに当たった全件数で、`activities`の長さと違えば切り詰めている
 - 振ったが未着手（`unstarted`、担い手Claude）: pendingの子で、開いた（pending・in_progressの）親の判定前のgoalの、開いたClaudeの条件に結ばれて6時間以上たち、その後にcheck-in（heartbeat）もログも無いもの。結んだ時刻は条件の`updated_at`（無ければ`created_at`）で、複数の親に結ばれていれば最も古いもの。`updated_at`は条件のnoteを書き換えても進むので、そのときは数え直しになる
-- 未着手（`idle`）の担い手: 開いたorch（`orch`タグか「[統合]」で始まる題）の判定前のgoalの開いた条件に結ばれた子ならClaude（振る番）、それ以外は人（やるか・いつやるかを決める番）
-- 各項目: `id`・`title`・`status`・`stop`（`kind`・`label`・`holder`・`reason`・`since`・`reason_source`・`can_claude_act`）・`hours_since_touch`。`since`は今の止まり方がいつ始まったかの目安（止まり方の履歴は持たないので導く）: `ask`は止めているopen askのうち最も古いものが出た時刻、`human`・`external`は理由に出した条件の`updated_at`（無ければ`created_at`）、`stalled`・`idle`は最後に触られた時刻（無ければ作った時刻）、`unstarted`は親の条件に結ばれた時刻、`dep`は開いた依存先への依存を張った時刻のうち最も新しいもの、`children`は開いた子を結んだ条件の`updated_at`のうち最も新しいもの、それ以外（`live`・`working`・`close`・`judge`）は`null`。上の止まり方（askなど）が解けて落ちてきた場合はその時刻まで遡れないので、実際より早く出ることがある。`reason_source`は理由の出どころで、記録から導いたなら`derived`、書かれた理由を使ったなら書いた主体（`worker`＝作業者・`patrol`＝見回り）。`can_claude_act`はClaudeが手を出せるかで、書かれた理由を使ったときだけその担い手がClaudeか（`true`/`false`）、導いたときは`null`（推測しない）。依存先待ち・子待ちでは`stop.root_causes`（たどって行き着いた、それ自身は待っていない開いた作業のid。最大5件）が付き、5件を超えたときだけ総数の`stop.root_cause_count`が付く。担い手はその根っこから決める（人が持つ根っこが1つでもあれば人）。あれば`parents`（親の作業のid）・`children_summary`（子の止まり方の内訳`{total, open, by_kind}`）・`asks`（止めているopenのask`[{id, question}]`）が付き、無ければキーごと省く。本文・タグ・ログの数などボードの表示用の欄は載せない
+- 未着手（`idle`）の担い手: 開いたorch（`orch`タグか「[統合]」で始まる題）の判定前のgoalの開いた条件に結ばれた子ならClaude（振る番）。開いた親の人の条件に結ばれた子は、人がやる作業なので人。それ以外は誰の番でもない（`none`）。着手していないだけの作業に、本人が答えることは無いため
+- 各項目: `id`・`title`・`status`・`stop`（`kind`・`label`・`holder`・`reason`・`since`・`reason_source`・`can_claude_act`）・`hours_since_touch`。`since`は今の止まり方がいつ始まったかの目安（止まり方の履歴は持たないので導く）: `ask`は止めているopen askのうち最も古いものが出た時刻、`human`・`external`は理由に出した条件の`updated_at`（無ければ`created_at`）、`stalled`・`idle`は最後に触られた時刻（無ければ作った時刻）、`unstarted`は親の条件に結ばれた時刻、`dep`は開いた依存先への依存を張った時刻のうち最も新しいもの、`children`は開いた子を結んだ条件の`updated_at`のうち最も新しいもの、それ以外（`live`・`working`・`close`・`judge`）は`null`。上の止まり方（askなど）が解けて落ちてきた場合はその時刻まで遡れないので、実際より早く出ることがある。`reason_source`は理由の出どころで、記録から導いたなら`derived`、書かれた理由を使ったなら書いた主体（`worker`＝作業者・`patrol`＝見回り）。`can_claude_act`はClaudeが手を出せるかで、書かれた理由を使ったときだけその担い手がClaudeか（`true`/`false`）、導いたときは`null`（推測しない）。依存先待ち・子待ちでは`stop.root_causes`（たどって行き着いた、それ自身は待っていない開いた作業のid。最大5件）が付き、5件を超えたときだけ総数の`stop.root_cause_count`が付く。担い手はその根っこから決める（Claudeが持つ根っこが残っていればClaude、無ければ人→外部→なし。4.1z）。あれば`parents`（親の作業のid）・`children_summary`（子の止まり方の内訳`{total, open, by_kind}`）・`asks`（止めているopenのask`[{id, question}]`）が付き、無ければキーごと省く。本文・タグ・ログの数などボードの表示用の欄は載せない
 - 書かれた理由: `update_activity`の`stop_reason`・`stop_holder`（作業者が書く。書いた主体は`worker`）か見回りが書いた、止まっている理由の一行と担い手。導いた止まり方がただ触られていないだけのもの（`stalled`・`idle`・`unstarted`・`resting`）のときだけ、`stop.reason`と`stop.holder`をそれで置き換える（`since`は導いた値のまま）。それ以外の止まり方では導いた方が勝ち、書かれた理由は使わない。書いた後にアクティビティが触られていれば（更新・heartbeat。ただし書いてからheartbeatの途切れ判定の時間（既定20分）の間は、書いたターンの終わりの触りとして数えない）古い理由として使わない。担い手の置き換えは根っこをたどる前に行うので、`stuck_by_holder`と、その作業を根っこに持つ依存先待ち・子待ちの担い手にも効く
 - `counts`: 開いている作業全体（寝かせた作業を除く）の止まり方別の件数。`stuck_by_holder`: 止まっている作業の担い手別の件数。どちらも`holder`・`include_all`・`limit`に関わらず全体の数
 
@@ -613,6 +613,31 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 返事の終わり（Stop）では何もしない。サブエージェントと記録役の呼び出しにも、別の機械からの接続とコネクタにも出さない（言葉をこの機械の外へ渡さないため）。貼り付けた文や他人の話も人の発言として控えるので、本人の方針かどうかは読んだ窓が見分ける。
 
 **消す**: 結ばれた発言は1日後に本文を、控えの行は30日で行ごと消す（控えるとき・作業を開いた応答を組むとき・サーバーの起動時）。日数はDBの中の行の話で、スナップショットの写しは世代が入れ替わるまで残る。引用は記録の側（`human_word_links`）に残る。
+
+### 4.1z 人の番（due_on / human_waiting / order_reason）
+
+本人が答える番には、本人が答えるか手を動かすまで進まないものを残す。判定・数え方・並べ方はサーバーの読み出しの中（`src/services/human_queue.py`・`work_board_service.py`）にあり、`get_work_board`・`get_asks`・`get_overview`と、作業ボード・askボードのHTTP APIが同じものを使う。hookに頼らないので、リモート接続やCodexから引いても同じ結果になる。
+
+そもそも人に聞くかどうかは4.1rの線が決める。線が聞かずに済ませた問いは積んだ時点で答え済みなので、ここには出ない。線がまだ聞く側の問いは、軽い問いでも人の番に出る。
+
+**誰の番か（`get_work_board`）**:
+- 自分のgoalにClaudeの条件が1つでも開いていれば、人の待ち（open ask・人の条件）があってもClaudeの番にし、待ちは`stop.human_waits`（`{count, first}`）に添える。人の答えを待つaskに結んだClaudeの条件は残りに数えない
+- Claudeの条件が残っていても、待っている先が外部・誰も着手していない作業・人の番の作業だけで、Claudeに今できることが無いなら、人の番に戻す
+- それ以外で、人がやるまで残りも進められないときは、作業者が止まっている理由を人の担い手で書けば人の番になる
+- 親・依存待ちの担い手は、根っこにClaudeの番が残っていればClaude、無ければ人→外部→なし。担い手が分かれていれば`stop.root_holders`に担い手ごとの根っこの数を返す
+- `halted`（窓が止まった、担い手は外部）: 作業者が理由を書いた後に、その作業を最後に開いた窓の心拍が途絶えたもの。書いた理由は使わず`stop.stale_reason`に残し、人の番と書いてあったなら`stop.reason`にも「止まる前は人の番」と出す。普通に閉じた窓、同じ作業を開いた生きている窓があるもの、心拍の無いつなぎ方、確かめ方のある理由（4.1s）は`halted`にしない。open askか人の条件が残っていれば、`halted`ではなく人の番になる
+
+**本人が答える件数**: `human_waiting`は`{total, asks, conditions}`。`total`＝`asks`（open askの数）＋`conditions`（判定前のgoalの開いた人の条件の数）。`conditions`に数えないのは、open askに結んだもの（askの側で1件）、記録に結んだもの、作業に結んだもの（人がやる作業としてまだ着手されておらず、open askも無いものは数える）、作業が全部completed・shelvedのgoalのもの。人の番の作業の数とは一致しないことがある（1つの作業に問いが2つある、Claudeの番の作業に問いが添えてあるなど）
+- `get_asks`では、`status="open"`の一覧に付く。`ids`か`blocking_activity_id`で引いたときは付けない
+
+**並べ方**: 上から順に比べる。上の3件には理由（`order_reason`。例「期限12/31・3件を止めている・取り消せない・5日待ち」）を付ける
+1. 期限が過ぎたか3日以内のもの（近い順）。期限は`add_ask`の`due_on`（任意、`YYYY-MM-DD`。形が違えば`VALIDATION_ERROR`）
+2. 止めている作業の数が多い順。問いが止める作業に、依存で待つ作業と上の計画までたどった開いた作業を足して数える
+3. 取り消せないもの（`risks`に`irreversible`がある問い）
+4. 期限のあるもの（近い順）
+5. 待った日数の長い順（同じ日数なら、積まれた回数の多い順）
+
+`get_work_board`では、根っこの人の番を待つだけの作業を、人が直接手を打てる作業の後に並べる。
 
 ### 4.1q 掲示板の返事・答えの頼み・期限の知らせ（board_notice）
 

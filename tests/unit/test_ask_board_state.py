@@ -151,3 +151,12 @@ def test_normalize_key_maps_enter_escape_and_japanese_text():
     assert normalize_key("\n") == "ENTER"
     assert normalize_key("\x1b") == "ESC"
     assert normalize_key("あ") == "あ"
+
+
+def test_header_shows_the_human_count_and_splits_off_waits_without_a_question():
+    board = _board(OPEN)
+    assert board.human_label() == ""
+    board.human_waiting = {"total": 3, "asks": 3, "conditions": 0}
+    assert board.human_label() == "本人が答える 3件"
+    board.human_waiting = {"total": 5, "asks": 3, "conditions": 2}
+    assert board.human_label() == "本人が答える 5件（うち作業の条件2）"

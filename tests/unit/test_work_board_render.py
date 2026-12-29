@@ -98,3 +98,32 @@ def test_detail_says_it_is_still_reading_until_progress_arrives():
     lines = [render.plain(line) for line in render.detail_lines(_item(), {}, 60, LABELS, [], progress=None)]
     assert "  記録を読んでいる…" in lines
     assert "  ログが無い" in lines
+
+
+def _text(item, width=100):
+    return "\n".join(render.plain(line) for line in render.detail_lines(item, {}, width, LABELS, []))
+
+
+def test_row_and_detail_show_why_it_is_near_the_top():
+    item = _item(stop={**_item()["stop"], "order_reason": "3件を止めている"})
+    line = render.row_line(item, Row(id=7), 100, tree=False, labels=LABELS)
+    assert "［3件を止めている］配色は？" in render.plain(line)
+    assert render.text_width(render.plain(line)) == 100
+    assert "3件を止めている" in _text(item)
+
+
+def test_waits_on_the_human_are_a_side_note_while_claude_holds_the_turn():
+    item = _item(stop={"kind": "working", "holder": "claude", "label": "進行中", "reason": "Claudeの残り: 書く",
+                       "human_waits": {"count": 2, "first": "配色は？"}})
+    assert "［人の待ち2件］Claudeの残り: 書く" in render.plain(
+        render.row_line(item, Row(id=7), 100, tree=False, labels=LABELS))
+    assert "人の待ち: 配色は？  ほか1件" in _text(item)
+
+
+def test_halted_window_shows_the_old_reason_as_old_and_a_parent_shows_the_split():
+    halted = _item(stop={"kind": "halted", "holder": "external", "label": "窓が止まった", "reason": "",
+                         "stale_reason": "返事を待つ"})
+    assert "✕ 窓が止まった" in _text(halted) and "止まる前に書いた理由: 返事を待つ" in _text(halted)
+    parent = _item(stop={"kind": "children", "holder": "claude", "label": "子待ち", "reason": "",
+                         "root_holders": {"claude": 2, "human": 1}})
+    assert "持っている: Claude（根っこ: Claude2・人1）" in _text(parent)

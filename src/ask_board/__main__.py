@@ -61,6 +61,8 @@ def print_list(client: AskClient, view: str, width: int = 100) -> int:
     result = client.list_asks(view)
     asks = result.get("asks", [])
     print(f"{VIEW_LABELS[view]}: {result.get('total_count', len(asks))}件")
+    if result.get("human_waiting"):
+        print(f"本人が答える: {result['human_waiting']['total']}件")
     if missing := render.not_in_inbox_label(not_in_inbox(result)):
         print(missing)
     for ask in asks:
