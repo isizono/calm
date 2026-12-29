@@ -15,6 +15,7 @@ from typing import Literal
 
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
+from src.services import write_receipt_service
 from src.services.feedback_rules import (
     PENDING_STUMBLES_SQL,
     ConditionError,
@@ -613,6 +614,7 @@ def add_feedback_note(name: str, kind: str, body: str) -> dict:
             f"SELECT {PENDING_STUMBLES_SQL} AS p FROM feedback_entries e WHERE e.id = ?",
             (entry_id,),
         ).fetchone()
+        write_receipt_service.mark_with_conn(conn, [("feedback_note", note_row["id"])])
         conn.commit()
         result = {
             "ok": True,

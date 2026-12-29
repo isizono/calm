@@ -13,6 +13,7 @@ from src.services import (
     subject_service,
     wait_evidence_service,
     warning_service,
+    write_receipt_service,
 )
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
@@ -485,6 +486,7 @@ def add_decisions(
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
         own_rule_writes.note(*rule_writes)
         notify_answered_asks(notify_asks)

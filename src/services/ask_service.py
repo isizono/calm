@@ -15,7 +15,12 @@ import logging
 import sqlite3
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_lines, ask_notify, search_service
+from src.services import (
+    ask_lines,
+    ask_notify,
+    search_service,
+    write_receipt_service,
+)
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
     RESOLVES_CLOSED_MARK,
@@ -753,6 +758,7 @@ def add_ask(
         if "error" in result:
             conn.rollback()
             return result
+        write_receipt_service.mark_with_conn(conn, [("ask", result["id"])])
         conn.commit()
 
         ask_id = result["id"]

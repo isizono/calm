@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import board_service, subject_service
+from src.services import board_service, subject_service, write_receipt_service
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -231,6 +231,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
         if any(isinstance(item, dict) and item.get("reply_to") for item in items):
