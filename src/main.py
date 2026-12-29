@@ -80,6 +80,7 @@ from src.services import (
     session_ledger_service,
     session_registry_service,
     session_roster_service,
+    shared_awareness_health,
     signal_service,
     skill_card_service,
     subject_service,
@@ -490,11 +491,6 @@ from src.middleware.agent_identity_middleware import (  # noqa: E402
 
 mcp.add_middleware(AgentIdentityMiddleware())
 
-# ツールを呼んだセッションをセッション台帳に載せ、最後に動いた時刻を残す middleware を登録する
-from src.middleware.session_touch_middleware import SessionTouchMiddleware  # noqa: E402
-
-mcp.add_middleware(SessionTouchMiddleware())
-
 # add_askが断られたら中身を控えて直し方を添える middleware を登録する（引数の形が違って断られた分も
 # 拾えるよう、引数を直す middleware と例外を残す middleware より外側に置く）
 from src.middleware.lost_ask_middleware import (  # noqa: E402
@@ -513,6 +509,14 @@ mcp.add_middleware(SignalCaptureMiddleware())
 from src.middleware.arg_alias_middleware import ArgAliasMiddleware  # noqa: E402
 
 mcp.add_middleware(ArgAliasMiddleware())
+
+# ツールを呼んだセッションをセッション台帳に載せ、launcherの目印ヘッダーとadd_logsの書き込みから
+# セッションが今触っているものの目印を拾い、同じものを触っている別のセッションの知らせを応答の
+# 末尾に載せる middleware を、1つの層にまとめて登録する（引数名の書き換えの後に置き正しい名前の
+# 引数を見る。差分通知より外側に置き、知らせが応答の一番最後に来るようにする）
+from src.middleware import shared_awareness_middleware  # noqa: E402
+
+mcp.add_middleware(shared_awareness_middleware.SharedAwarenessMiddleware())
 
 # 食い違いの警告の返事待ちを、応答の先頭に置く middleware を登録する
 from src.middleware import warning_middleware  # noqa: E402
@@ -3637,6 +3641,25 @@ async def http_set_stop_reason(request: Request) -> JSONResponse:
         activity_id, reason, holder or None, source="patrol", seen_touch_at=seen
     )
     return _board_result_response(result, "http_set_stop_reason")
+
+
+@mcp.custom_route("/api/shared-awareness/health", methods=["GET", "POST"])
+async def http_shared_awareness_health(request: Request) -> JSONResponse:
+    """手元の見回り（scripts/patrol.py）が、共有意識が黙って壊れていないかを確かめる。
+
+    GETは読むだけ。POSTは同じ結果を返し、挙がった異常をシグナルに書く（signals に結果）。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    try:
+        result = shared_awareness_health.check()
+        if request.method == "POST":
+            result["signals"] = shared_awareness_health.report(result["alarms"])
+    except (sqlite3.Error, ValueError) as e:
+        logger.error("http_shared_awareness_health: %s", e)
+        return JSONResponse({"error": {"code": "DATABASE_ERROR", "message": "internal error"}}, status_code=500)
+    return JSONResponse(result)
 
 
 @mcp.custom_route("/api/goal-conditions/{condition_id}/resolve", methods=["POST"])

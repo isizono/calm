@@ -162,6 +162,55 @@ class TestRecorderThrottle:
         assert sweeps == [1000.0, 1300.0]
 
 
+class TestSubmittedJobs:
+    def test_jobs_run_after_the_touch_in_submit_order(self, temp_db, recorder):
+        """積んだ仕事は flush で台帳の書き込みの後に、積んだ順に走る（行がある状態で動ける）。"""
+        seen = []
+        recorder.note("s1", "bridge")
+        recorder.submit(lambda: seen.append(("first", _rows())))
+        recorder.submit(lambda: seen.append(("second", None)))
+        assert seen == []
+        recorder.flush()
+        assert seen == [("first", [("s1", "bridge", 1)]), ("second", None)]
+
+    def test_failing_job_does_not_stop_the_rest(self, temp_db, recorder):
+        seen = []
+
+        def boom():
+            raise RuntimeError("write failed")
+
+        recorder.submit(boom)
+        recorder.submit(lambda: seen.append("after"))
+        recorder.flush()
+        assert seen == ["after"]
+
+    def test_submit_refuses_beyond_the_pending_limit(self, temp_db, recorder, monkeypatch):
+        monkeypatch.setattr(session_touch_middleware, "_MAX_PENDING_JOBS", 2)
+        seen = []
+        assert recorder.submit(lambda: seen.append(1)) is True
+        assert recorder.submit(lambda: seen.append(2)) is True
+        assert recorder.submit(lambda: seen.append(3)) is False
+        recorder.flush()
+        assert seen == [1, 2]
+        # 捨てた仕事は数え上げに残る（黙って止まらない）
+        from src.services import session_marks_service
+
+        assert [(c["harness"], c["name"], c["count"]) for c in session_marks_service.get_counters()] == [
+            ("unknown", "jobs_dropped", 1)
+        ]
+
+    def test_failed_touch_is_counted(self, temp_db, recorder, monkeypatch):
+        def boom(entries):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(session_ledger_service, "touch_tool_calls", boom)
+        recorder.note("s1", "bridge")
+        recorder.flush()
+        from src.services import session_marks_service
+
+        assert [(c["name"], c["count"]) for c in session_marks_service.get_counters()] == [("write_failed", 1)]
+
+
 class TestBackgroundWriter:
     def test_background_thread_writes_without_flush(self, temp_db):
         recorder = ToolCallTouchRecorder()
@@ -196,6 +245,17 @@ class TestBackgroundWriter:
         recorder._thread = dead
         recorder.note("s1", "bridge")
         assert _wait_until(_rows)
+        assert recorder._thread is not dead
+
+    def test_dead_thread_is_restarted_on_next_submit(self, temp_db):
+        recorder = ToolCallTouchRecorder()
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        recorder._thread = dead
+        done = threading.Event()
+        recorder.submit(done.set)
+        assert done.wait(5)
         assert recorder._thread is not dead
 
 

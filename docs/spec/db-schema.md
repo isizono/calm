@@ -637,7 +637,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `(harness, cli_session_id)`の一意性は「`cli_session_id`がNULLでなく、かつ終了していない」行に限定した部分一意索引(`idx_sessions_cli_live`)で担保する。会話識別子が解決できない行、およびharnessが異なる行同士は複数存在してよい。一意性をharnessでも区切るのは、会話識別子の番号体系がharnessごとに異なり、異なるharness間で同じ`cli_session_id`値が偶然一致しても別の会話として扱う必要があるため
 - 世代交代(同じharness・同じ`cli_session_id`を持つ新しい`session_id`の登録)は、新しい行を立てる前に旧行を`ended_reason='superseded'`で閉じ、閉じる処理と新行の挿入を同一トランザクションで行うことで部分一意索引違反を避ける。この順序はDB制約ではなくサービス層(`session_ledger_service.register`)が保証する
 - 既にended済みの行はheartbeat再送等で復活させない(`ON CONFLICT DO UPDATE ... WHERE ended_at IS NULL`によりno-opにする)。復活を許すと、supersededで閉じた旧世代の行に遅延したheartbeatが届いた際、新世代の生存行と`cli_session_id`が重複して部分一意索引違反になるため
-- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。サブエージェントの呼び出しは親の行として扱う。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
+- `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。登録の届かない別の機械の起動器も、ツール呼び出しに添える目印のヘッダー(`X-Calm-Marks`、§3.41)で`harness`・`host`を送り、空いていれば埋める。サブエージェントの呼び出しは親の行として扱う。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない
 - `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
@@ -897,6 +897,61 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0120_add_fix_checks
 
 カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
+
+### 3.48 session_marks / session_mark_counters
+
+セッションが今触っているものの目印。同じものを触っている別のセッションに気づくための土台で、自己申告させず（ツールの引数は増やさない）launcherとログから自動で取る。`(session_id, kind, fingerprint)`で一意。
+
+| kind | 書き手 | fingerprint（照合キー） | label（表示名） | 書き方 |
+|---|---|---|---|---|
+| `repo` | launcher | 小文字の`owner/name` | `owner/name` | そのセッションの今の集合で置き換える |
+| `branch` | launcher | `owner/name:ブランチ` | ブランチ名 | 同上 |
+| `file` | launcher | `owner/name:相対パス` | 相対パス | 同上（変更が無くなったファイルは消す） |
+| `error` | サーバー（`add_logs`の本文） | 正規化した文のハッシュ（16桁） | 正規化した文を短く切ったもの | 追記 |
+| `resource` | サーバー（`add_logs`の本文とタグ） | `aws:<種類>:<名前>` / `gh:owner/repo#N` / `res:<タグの名前>` | `AWS <種類> <名前>` / `owner/repo#N` / タグの名前 | 追記 |
+
+補足:
+- launcherが見る場所は、起動元のエージェントCLI（Claude Code・Codex）の作業フォルダ（psutilで読む）と、その会話が直近24時間に書き換えたgitの作業ツリー（新しい順に4つまで）。後者は、書き換えの道具の前のhook（`hooks/touched_folders.py`）が会話ごとに手元の状態ファイルへ控える（gitの外で開いた窓や、開いた場所と違う作業ツリーで書き換える窓のため。読んだだけの場所は控えない）。Codexは、ツール呼び出しに添えられた作業フォルダのリポジトリをプロセスの作業フォルダの代わりに使う。それぞれのgitから origin の owner/name・ブランチ・変更中のファイル（未コミットの変更と、`origin/HEAD`（無ければ`origin/main`）との merge-base 以降にコミットした分。最大50件）を集めて、ツール呼び出しの`X-Calm-Marks`ヘッダー（JSONをbase64urlにしたもの、8192字まで）で送る。送るのは中身が変わったとき・接続し直したとき・10分ごとだけ。形と判定は`src/infra/marks_protocol.py`
+- 秘密と個人情報は入れない。ローカルのパス・ファイルの中身・エラーの元の文は保存しない。`.env`・`secret`・`credential`・`.pem`・`.key`をパスのどこかに含むファイルとロックファイルは、launcherでもサーバーでも除く（サーバーは届いた値を信用せず検査し直す）。エラーは数字・16進・UUID・パス・URL・メール・引用符の中身・長いトークン・パスワード等の値を置き換えてから指紋にする（`src/services/mark_extraction.py`）。ARNはアカウント番号・リージョン・ID類を落として種類と名前だけにする
+- `CALM_SHARED_AWARENESS_EXCLUDE_REPOS`に挙げたリポジトリでは、repo・branch・fileの目印を出さない（launcherは送らず、サーバーは届いても消す）
+- `session_id`は台帳（`sessions`）の識別子。サブエージェントの分は親の行に付く。台帳の行より先に書かれることがあるので外部キーは張らない。`activity_id`は書いたときのそのセッションの`last_checkin_activity_id`
+- 書き込みは応答の外。ツール呼び出しの経路ではヘッダーを読んで前回と同じかをメモリで比べるだけで、解読・書き込み・ログからの抜き出しは台帳の別スレッド（`session_touch_middleware`の recorder）が後から行う（`src/middleware/session_marks_middleware.py`）
+- 同じヘッダーにある harness・host で、台帳の行の空いている列を埋める（別の機械のlauncherは登録が届かず、ツール呼び出しで作った行が空のままになるため。会話識別子のある行の harness は部分一意索引に使うので触らない）
+- 掃除（`session_marks_service.cleanup_stale_marks`、書き込みのついでに1時間に1回まで）: `error`・`resource`は7日書かれていないもの、`repo`・`branch`・`file`は終わった（または台帳に無い）セッションの7日書かれていないものを消す
+- `session_mark_counters`はランタイム（harness、分からなければ`unknown`）・日（UTC）ごとの数え上げで、黙って壊れていないかを見回り（`scripts/patrol.py`が`/api/shared-awareness/health`を呼び、`src/services/shared_awareness_health.py`が判定する）が読む。日ごとなので「直近24時間」は今日と昨日の行で見る。`marks_written`は書いた目印の数、`cwd_unavailable`はlauncherが作業フォルダを読めなかった回数（ヘッダーで送られる）、`cwd_read`は作業フォルダを読めたと報告した（`cwd_miss`が0の）ヘッダーの数（読めなかった回の割合を見る分母）、`header_rejected`は壊れた・大きすぎるヘッダー、`write_failed`は書き込みの失敗。突き合わせと知らせ（3.49）の分は、`matched_strong`・`matched_medium`（突き合わせのたびに、強い／中くらいの一致があった相手の数）、`notes_queued`（積んだ知らせ）、`notes_delivered`（届けた知らせ）、`match_failed`（突き合わせの失敗）、`deliver_failed`（届ける読み書きの失敗。応答はそのまま返す）。`jobs_dropped`は応答の外の仕事の列があふれて捨てた数。ランタイムは知らせの宛先の側
+
+関連 migration: 0116_add_session_marks, 0117_add_session_notes, 0118_session_mark_counters_add_cwd_read
+
+カラム一覧・インデックス: `db-schema-tables.md` の `session_marks`・`session_mark_counters` 節参照。
+
+### 3.49 session_notes
+
+同じものを触っている別のセッションの知らせ。セッションの目印（3.48）を生きている他のセッションの目印と突き合わせ、強い一致だけを宛先のセッションの知らせとして積み、宛先の次のツール呼び出しの応答の末尾で届ける（応答の形は`docs/spec/mcp-tools.md`の「共有意識の知らせ」）。ローカルとリモートのサーバーは別プロセスでDBだけを共有するので、積む側と届ける側が別のプロセスでも届くよう表に置く。
+
+一致の強さ（`src/services/peer_matching.py`）:
+
+| 強さ | 条件 | 扱い |
+|---|---|---|
+| 強 | 同じエラーの指紋（ありふれたものを除く）/ 同じ外部リソース / 同じリポジトリのファイル2件以上の重なり（よく触るファイルは数えない）/ 同じ作業にcheck_inしている | 知らせを積む |
+| 中 | 同じブランチ / 同じトピックか1段relatedなトピックの作業 / ファイルの重なりが1件だけ / ありふれたエラーの指紋 | check_inの名簿（`env.nearby_sessions`）の`reasons`・`relation`に出すだけ |
+| 弱 | 同じリポジトリだけ / 同じドメインタグだけ | 何もしない |
+
+- よく触るファイル: サーバーはリポジトリの中身を持たないので、直近30日にそのリポジトリの目印を持った別々のセッション（突き合わせている2つを除く）の2割以上でfileの目印に出たファイルで近似する。そのセッションが5未満なら近似しない。終わったセッションの目印は7日で消える（3.48）ので、実際に数えられるのは直近7日と生きているセッションの分
+- ありふれたエラー: 直近7日に3つ以上の作業（`session_marks.activity_id`）で出た指紋
+- 突き合わせない相手: 自分（サブエージェントは親の行にまとまる）、goalの条件の束縛でつながるorchの親子（名簿と同じ判定）、リモートのつなぎ直しで残った自分の古い行（自分も相手も接続IDの行で、同じ作業・ランタイム・機械）、終わった行、1時間以上動いて（ツール呼び出しもcheck_inも）いない行
+- いつ突き合わせるか: 目印が変わった（launcherのヘッダーが変わった・ログから目印を書いた）とき、check_in（`add_activity`のcheck_inも）の後だけ。どちらも応答の外で、セッション台帳の別スレッド（`session_touch_middleware`のrecorder）が走らせる。ツール呼び出しの経路では突き合わせない
+- 宛先は突き合わせたセッション（後から来た方）。急ぎの一致だけは、相手（言及される側）にも積む
+- 同じ2者の同じ目印では1回だけ: 2者は、作業・セッション・CLIの会話のどれかが同じなら同じとみなす。どちらの向きで積んだ知らせも数えるので、片方に知らせた重なりを、後からもう片方に知らせることはない（急ぎは両方に1回ずつ）。窓を開き直しても、check_inの前と後でも、別の作業へ移っても鳴り直さない。会話の識別子が台帳に無いランタイム（Codex）で開き直した窓は、check_inするまで前の行とつながらないので、同じ機械・同じランタイムの閉じた行をその窓の前の姿とみなす。fileの一致はリポジトリ単位（`fingerprint`はリポジトリ、`label`は件数と代表のファイル）なので、窓が同じというだけで黙るのは24時間まで（作業も同じ2者なら時間を問わない）。同じ作業へのcheck_inは`kind='activity'`。`pair_key`（自分側, 相手側, 目印の種類と指紋。それぞれ作業、無ければセッション）は、同時に積んだときに二重にしないための一意制約
+- 届け方（`src/middleware/session_notes_middleware.py`）: 宛先が次にCALMのツールを呼んだとき、急ぎ→古い順に、1回の応答に2件まで、1セッション1日（UTC）5件まで（急ぎは数の上限で捨てない）届けて`delivered_at`を書く。あふれた分は次の呼び出しへ回す。日の上限を超えた分と、24時間届かなかった分は`capped_at`を書いて届けない（その一致は名簿の`reasons`に出る）。相手が積んだ後に止まった・終わったときは「さっきまで動いていた」と書く。足すと応答の実用上限（`CALM_CHECKIN_HARD_MAX_CHARS`）を超えるときは次の応答へ回す。サブエージェントの呼び出しには載せない
+- ツール呼び出しの経路でするのは、未配達の知らせがある宛先の集合（プロセス内のメモリ）を見ることだけ。DBを読むのは宛先に積まれているときだけ。別のプロセスが積んだ知らせに気づくため、集合を持つ接続で`PRAGMA data_version`を最大1秒に1回だけ確かめ、変わっていれば集合を作り直す（起動後の最初の呼び出しでも作り直す）
+- 急ぎ: どちらかの作業、または目印のもとになったログ（突き合わせのきっかけになった、いま書いたログ）に`incident`・`outage`・`障害`のタグ（名前空間を問わない）がある強い一致は`urgent=1`にし、両方のセッションに1件ずつ積む。知らせの2行目で、どちらが対応を続けるかを相手のセッションと決める（`get_sessions`で見つけて直接か、相手の別名を宛先にした`board`のトピックで）・決めたことをログに残す、と伝える。サーバーは人の受け箱（ask）には積まない。人に聞くのは方針や人の望みが要るときだけで、知らせを受けたセッションが判断する。一度急ぎでなく知らせた組は、後からタグが付いても積み直さない。接続IDの無いリモートとの一致では、相手側には積めない（名指す行が無いため）。同じ作業に3つ目以降のセッションが加わったときは積まず、`check_in`の名簿（`env.nearby_sessions`）で気づく
+- 接続IDの無いリモート（`Mcp-Session-Id`もlauncherのヘッダーも無い呼び出し元）: 受け手を区別できず台帳に行も無いので、作業・日付ごとに1回だけ、その作業への`check_in`の応答で、その作業にcheck_inしていたセッションの目印と、同じ作業への同時check_inで決まる強い一致を最大2件渡す。渡した分は`recipient_session_id`がNULLの届けた行として残る（`pair_key`は`anon|a<作業>|<日付>|<n>`）
+- 接続IDの変わったリモート: 古い接続IDの行（`id_kind='ephemeral'`）が生きている判定から外れたら、同じ作業にcheck_inした新しい行へ、その作業宛ての未配達の知らせを引き継ぐ（`recipient_session_id`を書き換える）
+- 掃除: 積んでから30日を過ぎた行を、突き合わせのついでに1時間に1回まで消す（消えた組は積み直せる）
+
+関連 migration: 0117_add_session_notes
+
+カラム一覧・インデックス: `db-schema-tables.md` の `session_notes` 節参照。
 
 ### 3.53 asks の問いの型と答え方の列
 
