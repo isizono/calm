@@ -20,7 +20,7 @@ from src.infra.session_identity import (
     get_caller_session_id,
 )
 from src.middleware.response_head import prepend
-from src.services import near_decision_service, warning_service
+from src.services import conflict_service, near_decision_service, warning_service
 
 # リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
 # 止める指示を運ぶ hook が無い（hook は CALM_URL のとき止める指示を取りに行かない）
@@ -37,10 +37,29 @@ class WarningDeliveryMiddleware(Middleware):
         result = await call_next(context)
         try:
             hooks = HOOKS_CARRY_STOPS and get_bridge_session_id() is not None
-            deliver(get_caller_session_id(), result, hooks=hooks, called_at=called_at)
+            session_id = get_caller_session_id()
+            # 返事待ちの警告が一番上に来るよう、決着の行を先に置く
+            deliver_conflicts(session_id, result)
+            deliver(session_id, result, hooks=hooks, called_at=called_at)
         except Exception as e:
             print(f"warning_middleware.on_call_tool error: {e}", file=sys.stderr)
         return result
+
+
+def deliver_conflicts(session_id: str | None, result: Any) -> None:
+    """食い違いの結果の1行と、直していない分の促しを出す。失敗しても、続く返事待ちは出す。"""
+    if session_id is None or delivery_key(session_id) != session_id:
+        return
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            lines = conflict_service.take_lines(conn, session_id)
+            if conn.in_transaction:
+                conn.commit()
+    except Exception as e:  # noqa: BLE001
+        print(f"warning_middleware.deliver_conflicts error: {e}", file=sys.stderr)
+        return
+    if lines:
+        prepend(result, "conflict_text", "\n".join(lines))
 
 
 def deliver(session_id: str | None, result: Any, hooks: bool = True, called_at: float | None = None) -> None:

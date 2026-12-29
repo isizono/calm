@@ -2032,6 +2032,11 @@ paths:
                   type: string
                 reason:
                   type: string
+                against:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - warning_id
               - verdict

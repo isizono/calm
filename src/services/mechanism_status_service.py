@@ -355,6 +355,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
+        "conflict-nudges", "食い違うと返したまま直していない窓への促し", "server",
+        _table_counts("conflict_pairs", "nudged_session_id", "nudged_at", where="nudged_at IS NOT NULL"),
+    ),
+    Mechanism(
         "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
         _table_counts("warnings", "delivered_session_id", "delivered_at",
                       where="delivered_at IS NOT NULL AND near_decision_id IS NOT NULL", used="replied_at"),

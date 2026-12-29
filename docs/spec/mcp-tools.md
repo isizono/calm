@@ -44,7 +44,7 @@ last-synced-migration: 0077
   - `answer`は、人の言葉の控えがあればそれと照らし、結果がcreated要素の`quote_check`に付く。控えのある会話で`decided_by="human"`なのに無ければ`ITEM_ERROR`（4.1u）
   - どちらも同じitemのSAVEPOINTの中で書くので、itemがエラーならaskも書かれない。created要素に`judged_asks`（`[{ask_id, created}]`。`created`は新しく作ったか）が付く
   - 人に選んでもらった決定・人に委ねられて選んだ決定に付ける。似た問いの過去の判断（誰が選んだか、推奨を覆したか）を後から引くための記録になる
-  - 食い違うかもしれない作業（同じ線の終わっていない作業、`supersedes`の決定のトピックの作業、線の外で記録が近い作業3件まで。書いた窓の作業は除く）が見つかれば、created要素に`conflict_check`（`{state: "確かめ中", partners: [作業の題], note}`。`note`は書いた窓の返事が残っているときだけ付き、人が前の決定を置き換えた決定では付かない）が付き、返事の欄（warnings）を置く。返事待ちはその応答から先頭に出続け、`reply_warning`で返す。人の声の決定なら相手の作業にも欄を置き、相手の窓の次の呼び出しの先頭に出す
+  - 食い違うかもしれない作業（同じ線の終わっていない作業、`supersedes`の決定のトピックの作業、線の外で記録が近い作業3件まで。書いた窓の作業は除く）を探し、結果をcreated要素の`conflict_check.result`に「いた」「いなかった」「照らせなかった」の3通りで返す（4.1v）。見つかれば`conflict_check`に`{state: "確かめ中", partners: [作業の題], note}`も付き（`note`は書いた窓の返事が残っているときだけ付き、人が前の決定を置き換えた決定では付かない）、返事の欄（warnings）を置く。返事待ちはその応答から先頭に出続け、`reply_warning`で返す。人の声の決定なら相手の作業にも欄を置き、相手の窓の次の呼び出しの先頭に出す
   - 近い有効な決定があれば、created要素に`near_decisions`が付き、1件ずつ関係を返してもらう欄を置く（4.1t節）
   - `ask`の無いitemのcreated要素には`decided_by_missing`（誰が決めたかの印を求め、人の言葉なら印を付けて書き直し`supersedes`に入れるよう促す文）が付く。断らずに記録する
 
@@ -357,7 +357,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 ### 2.40 reply_warning
 
-食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `off_target` | `unverifiable` | `supersede` | `in_conversation`）・`reason`（1文、空不可）。書き直しもできる。`off_target`は、警告が関係ない作業に当たっていたときの返事で、関わる話だが両立する`compatible`と分けて外れとして数える。`supersede`は決定を書いた窓の欄だけで使える。`in_conversation`は、返事を書かずに前のターンで人に会話で答えた窓が付ける印で、判定ではない（付けられるのは警告が届いた窓だけ。届いていない警告・返事済みの欄には付けられない）。届いた警告に返さずにターンを終えた窓には、返事待ちの文がこの書き方も出す。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。近い決定との関係の欄（4.1t節）では`supersede`・`compatible`・`off_target`だけを受け、返り値の`other_replies`の代わりに、張った・外した印（`supersedes`・`pins_transferred`・`supersedes_removed`）を返す。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
+食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `off_target` | `unverifiable` | `supersede` | `in_conversation`）・`reason`（1文、空不可）・`against`（食い違う・置き換える相手の決定の番号。`conflict`と`supersede`で要る。相手の前提が決定に残っていなければ`0`。書いた時の`supersedes`があれば`supersede`では省ける）。書き直しもできる。`off_target`は、警告が関係ない作業に当たっていたときの返事で、関わる話だが両立する`compatible`と分けて外れとして数える。`supersede`は決定を書いた窓の欄だけで使える。`in_conversation`は、返事を書かずに前のターンで人に会話で答えた窓が付ける印で、判定ではない（付けられるのは警告が届いた窓だけ。届いていない警告・返事済みの欄には付けられない）。届いた警告に返さずにターンを終えた窓には、返事待ちの文がこの書き方も出す。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`で、食い違う・置き換えるなら組の扱い`conflict`（4.1v）が付く。近い決定との関係の欄（4.1t節）では`supersede`・`compatible`・`off_target`だけを受け、`against`は使わず、返り値の`other_replies`の代わりに、張った・外した印（`supersedes`・`pins_transferred`・`supersedes_removed`）を返す。`against`が無い・この警告の決定そのもの・無い決定・取り下げ済み・もう置き換わった決定（今の決定の題を返す）・人が決めた印の無い決定で、人が決めた決定か印の無い決定を置き換える`supersede`・不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
 
 返事待ちは、どのツールの応答でも先頭に置く（`pending_warnings`に警告の番号）。構造化された値のある応答では、Claude Codeが値だけを窓に見せるので、同じ文を値の先頭の`warnings_text`にも置く。窓が返事を書くべき警告は、check_in先の作業に宛てた人の声の決定の欄と、自分が書いた決定の欄。返事を書かないままターンを終えるとStop hookが、返事を書かないまま窓が閉じると台帳の閉じる処理が、`signal_events`に`custom:unanswered_warning`を積む（原因と窓の種類つき、1件につき1回）。
 
@@ -423,7 +423,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
 - 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
@@ -578,7 +578,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - 直近の作業: 窓が最後に`check_in`した時刻の新しい順に3件。状態、何時間前か、ほかに開いている窓があるかを添える。同じリポジトリ（worktreeは片付けた後でも本体に数える。リポジトリでなければ同じフォルダ）で開いた窓の作業に絞り、無ければ作業は出さない。窓の場所が分からないとき（Codexなど）だけ、場所を問わず出してそう書く
 - 人が決めたこと: 作業ごとに3件まで。作業に直接つないだ決定とその作業を止めていた問いの答えを先に、足りなければ作業の話題の決定で埋める。取り消し・置き換え済みは出さない
 - 題が近い作業が並んだときだけ、迷うなら題を並べて人に聞くよう一言添える
-- 開いた問い: `get_asks(order="importance")`と同じ順で3件まで（`CALM_ASK_SHOW_LIMIT`が小さければその件数、`CALM_ASK_RECEIVER=orchestrator`なら出さない）
+- 開いた問い: `get_asks(order="importance")`と同じ順で3件まで（食い違いの組について積んだ問いは除く。4.1v。`CALM_ASK_SHOW_LIMIT`が小さければその件数、`CALM_ASK_RECEIVER=orchestrator`なら出さない）
 - 拾い手の無い答え: 新しい順に3件と、引き取る手順。起きた窓か記録役が引き取って10分以内のものは除く
 - 出さないとき: サブエージェントと記録役の呼び出し。無人実行の窓には作業だけを出す。渡すものが何も無ければキー自体が無い
 - 渡したことは`session_handovers`に残し、サーバーが替わっても二度は出さない。`/clear`で会話が替わったときと、前に渡してから6時間を過ぎて会話を再開したときは出し直す。同じ会話の途中で起動器だけがつなぎ直されたときは出さない。足すと応答全体が`CALM_CHECKIN_HARD_MAX_CHARS`（既定32,000字）を超えるときは、本来の結果を優先して次の呼び出しに回す。失敗した呼び出しでは渡したことにせず、次の呼び出しで出す
@@ -688,6 +688,28 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - 止めた回数は`get_signals(kind="guard_block")`の`hook:stop:past_answer`と`hook:ask_recheck`で見る
 
 **別名で広げる**: `search`の語の一致・`find_answers`・`past_judgments`とこの照合は、登録済みの別名で語を広げて引く（`src/services/alias_words.py`）。別名は、対象の名前と別名（`set_subject`の`aliases`。聞き違い・書き間違いもここに足す）と、同じ意味に寄せたタグ（`update_tag`の`canonical`）。登録の無い似た語へは広げない。`find_answers`は、ありふれた言い方（4.1bの基準）へは広げない。2文字の別名も、3文字以上の言い方が登録されていれば語の一致で引ける。
+
+### 4.1v 食い違う決定の決着（conflict_check.result / conflict / conflict_text / rechecked_conflicts）
+
+食い違うと返った決定の組（この警告の決定と、`against`の決定）を1組1行で持ち、決着するまで追う（`src/services/conflict_service.py`、`db-schema.md` §3.56）。結果の3通り・問いの1件化・照らし直しは道具の中で動くので、hookの無いつなぎ方でも同じに効く。
+
+**相手探しの結果**（`add_decisions`の`created[].conflict_check`）: `result`は「いた」「いなかった」「照らせなかった」（埋め込みが作れない・探す途中で失敗した）。探し切れていないときは`later`にその理由が付く。相手を探せなかった決定と、近い作業が上限の3件より多く残った決定は覚えておき、次に`add_decisions`が呼ばれて埋め込みが作れた時に、古い順に3件まで照らし直す（1件につき5回・14日まで）。見つかれば応答に`rechecked_conflicts`（`[{decision, result, partners}]`）が付き、書いた窓（閉じていれば今の窓）と相手の作業に返事の欄を置く。外れが多くて1件に絞っているときは、残りを上限で切った分に数えない。
+
+**誰が決着させるか**（`reply_warning`の`conflict`への返り値`conflict`）:
+- 両方とも人が決めた決定（`ask.decided_by="human"`）: サーバーが受け箱へ問いを1件だけ積む（`ask: {ask_id, state: "filed"}`）。問いの説明には両方の決定と理由、それぞれの作業の事情を入れる。後から同じ組に返った返事は事情として足し（`state: "added"`）、前の返事を`earlier_replies`で返す。人がもう答えていれば積まずに答えを返す（`state: "answered"`）。積めなければ`state: "not_filed"`と理由
+- 片方がClaudeの判断: Claudeの決定の側が直す。人には聞かない
+- 両方ともClaudeの判断: 後から書いた側が直す。進む方向や本人の望みに関わる話だけ、窓が`add_ask`で1つ聞く
+- だれが決めたかの印が無い決定がある: 人が決めたものかもしれないので、Claudeの判断とは扱わない。相手がClaudeの判断ならClaudeの側が直す。相手が人の決定なら印の無い側、両方とも印が無ければ後から書いた側の窓が理由を読み、Claudeが決めたと分かったときだけ直す。分からなければ無効にせず、`add_ask`で人に1つ聞く
+
+問いは受け箱（`get_asks`・ask board・止めている作業の`check_in`）にだけ出す。別の窓の始まりに出す開いた問いの一覧（`handover`と`check_in`の未回答のask）からは除く。積んだ時刻と答えた時刻は`asks.first_seen_at`・`answered_at`に残る。
+
+**置き換える**: `supersede`は`against`の決定へ置き換えの印（`supersedes`）を張る。別の判定に書き直せば、この返事で張った印を外す。その置き換えを答えとして閉じた問いがあれば組から外し、また食い違うと返れば積み直す。`against`に人が決めた印があるか、印が無いとき（人が決めたかもしれない）は、この警告の決定に人が決めた印が無ければ張れない（4.1tと同じ）。
+
+**応答の先頭の行**（`conflict_text`とcontent。食い違いの返事待ちがあればその下）:
+- 📌 後から書いた窓が「食い違う」か「置き換える」と返したら、先に書いた側の作業に入っている窓へ結果を1回だけ出す。返事は求めず、止まっている窓も起こさない。どの窓に出したかを残す
+- ↪️ 直す側が直さないままターンを終えたら、次の呼び出しで1回促す（ターンの終わりが分からない窓には30分おき）。直す作業を止める問いを積んで人の答えを待っている間は出さない。両方とも人が決めた組では、問いが受け箱に無いときだけ、食い違うと返した窓に出す
+
+**決着**: どちらかの決定が置き換えか取り下げになる、問いに答えが付く、直す側（いなければ食い違うと返した窓の全員）が別の判定に書き直す、のどれか。人の決定で置き換わったなら、開いた問いはその決定を答えとして閉じる。近い決定との関係の欄（4.1t）で置き換えたときも同じ。人が決めた印の無い決定で置き換わっただけなら問いは残す。取り下げと書き直しでは問いも取り下げる。問いに答えた決定を書いたのに両方の決定がまだ有効なら、`created[].conflict_leftover`で置き換えの印を頼む。
 
 ### 4.1y 受け箱に入らなかった問い（lost_ask）
 

@@ -693,7 +693,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           activity_id?(省略時は開いている作業)}。確かめる条件をそのgoalに足す
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
+        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・quote_check・repeat_question（二度聞き）が付く。
         near_decisions（近い有効な決定）が付いたら、1件ずつreply_warningで関係を返す。
@@ -2681,18 +2681,25 @@ def roll_dice(sides: int = 10) -> dict:
 
 
 @mcp.tool()
-def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
+def reply_warning(warning_id: int, verdict: str, reason: str, against: int | None = None) -> dict:
     """食い違いの警告・近い決定との関係に返事を書く。書き方は返事待ちの文にある。"""
-    from src.services import warning_service
+    from src.services import conflict_service, warning_service
+    from src.services.condition_resolution import notify_answered_asks
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         try:
-            result = warning_service.reply(conn, warning_id, verdict, reason, get_caller_session_id())
+            # 同じ組に2つの窓が同時に返しても、問いが2件にならないようにする
+            conn.execute("BEGIN IMMEDIATE")
+            result = warning_service.reply(conn, warning_id, verdict, reason, get_caller_session_id(), against)
         except ValueError as e:
             return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
         except LookupError as e:
             return {"error": {"code": "NOT_FOUND", "message": str(e)}}
         conn.commit()
+    notify_answered_asks(result.pop("_notify", []))
+    filed = result.get("conflict", {}).get("ask", {})
+    if filed.get("state") == "filed":
+        conflict_service.embed_question(filed["ask_id"])
     return result
 
 

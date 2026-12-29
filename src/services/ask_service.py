@@ -1124,6 +1124,7 @@ def get_asks_with_conn(
     unbound_only: bool = False,
     order: str = "recent",
     origin: str | None = None,
+    skip_conflicts: bool = False,
 ) -> dict:
     """askを一覧・集計する（conn共有版）。呼び出し元のconnをそのまま使い、
     自前でget_connection()を呼ばない・commit/closeもしない（read-onlyのため
@@ -1155,6 +1156,8 @@ def get_asks_with_conn(
             最後に積まれた順で並べる
         origin: "inbox"（受け箱に積んだ問い）|"inline"（その場で決めて決定と一緒に残した判断）で絞る。
             Noneで両方。人の受け箱の一覧（ask board）が、その場で決めた判断を並べないために使う
+        skip_conflicts: Trueで、食い違いの組について積んだ問い（conflict_pairs）を除く。人の受け箱にだけ
+            出す問いなので、窓の始まりに差し込む一覧が使う（ツールには出さない）
 
     Returns:
         {"asks": [...], "total_count": int, "stats": {...}(include_stats時)}
@@ -1241,6 +1244,8 @@ def get_asks_with_conn(
         if origin is not None:
             where_parts.append("a.origin = ?")
             params.append(origin)
+        if skip_conflicts:
+            where_parts.append("a.id NOT IN (SELECT ask_id FROM conflict_pairs WHERE ask_id IS NOT NULL)")
         if ids:
             ids_placeholders = ",".join("?" * len(ids))
             where_parts.append(f"a.id IN ({ids_placeholders})")
