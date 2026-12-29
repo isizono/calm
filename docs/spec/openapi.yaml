@@ -167,6 +167,18 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                stakes:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                due_on:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -1001,8 +1013,10 @@ paths:
                   default: false
                   type: boolean
                 order:
-                  default: recent
-                  type: string
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               type: object
       responses:
         '200':

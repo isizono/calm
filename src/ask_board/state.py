@@ -78,6 +78,7 @@ class BoardState:
     deadline: float | None = None
     quit_armed: bool = False
     counts: dict[str, int | None] = field(default_factory=dict)
+    human_waiting: dict = field(default_factory=dict)
     message: tuple[str, str] | None = None
 
     # ---- 参照 ----
@@ -339,6 +340,14 @@ class BoardState:
 
     def view_label(self) -> str:
         return VIEW_LABELS[self.view]
+
+    def human_label(self) -> str:
+        """本人が答える件数（作業ボードと同じ数）。問いにしていない作業の条件があれば、その数を分けて添える。"""
+        if not self.human_waiting:
+            return ""
+        text = f"本人が答える {self.human_waiting['total']}件"
+        conditions = self.human_waiting.get("conditions")
+        return text + (f"（うち作業の条件{conditions}）" if conditions else "")
 
     def count_label(self, view: str) -> str:
         value = self.counts.get(view)

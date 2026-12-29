@@ -11,6 +11,7 @@ from src.services.activity_service import (
     get_active_domains_with_conn,
     get_pinned_active_activities_with_conn,
 )
+from src.services.ask_constants import minor_ask_sql
 
 _RECENT_CREATED_HOURS = 24
 _PIN_MARK = "\U0001f4cc"
@@ -192,7 +193,7 @@ def _classify_children(
                (
                    SELECT 1 FROM ask_blocks ab
                    JOIN asks ak ON ak.id = ab.ask_id
-                   WHERE ab.activity_id = a.id AND ak.status = 'open'
+                   WHERE ab.activity_id = a.id AND ak.status = 'open' AND NOT {minor_ask_sql("ak")}
                    LIMIT 1
                ) AS has_open_ask,
                ga.goal_id AS own_goal_id,

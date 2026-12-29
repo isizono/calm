@@ -50,6 +50,8 @@ class AskClient:
         """recoverはサーバーに届かなかったときに一度だけ呼ぶ（サーバーを起こす等）。
         Trueを返したら同じ問い合わせをもう一度だけ送る。"""
         self.base_url = base_url.rstrip("/")
+        # 最後に読んだ、本人が答える件数（一覧や件数の応答に付く。古いサーバーなら空のまま）
+        self.human_waiting: dict = {}
         self.timeout = timeout
         self.recover = recover
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -116,7 +118,8 @@ class AskClient:
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
         if view == VIEW_OPEN:
-            params = {"status": "open", "limit": _MAX_LIMIT}
+            # 人に聞くほどではない問いは並べず、大事な順にする
+            params = {"status": "open", "for_human": "true", "order": "importance", "limit": _MAX_LIMIT}
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
         elif view == VIEW_RECENT:
@@ -124,23 +127,24 @@ class AskClient:
             params = {"status": "null", "origin": "inbox", "limit": 50}
         else:
             raise ValueError(f"unknown view: {view}")
-        result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))
-        if view == VIEW_TRIAGE:
-            _check_triage_supported(result)
-        return result
+        return self._read_asks(view, params)
 
     def count(self, view: str) -> int:
         """表示ごとの件数（見出しの数字用）。一覧より軽い問い合わせにする。"""
         if view == VIEW_OPEN:
-            params = {"status": "open", "limit": 1}
+            params = {"status": "open", "for_human": "true", "limit": 1}
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": 1}
         else:
             raise ValueError(f"count is not supported for view: {view}")
+        return int(self._read_asks(view, params).get("total_count", 0))
+
+    def _read_asks(self, view: str, params: dict) -> dict:
         result = self._request("GET", "/api/asks?" + urllib.parse.urlencode(params))
         if view == VIEW_TRIAGE:
             _check_triage_supported(result)
-        return int(result.get("total_count", 0))
+        self.human_waiting = result.get("human_waiting") or self.human_waiting
+        return result
 
     def answer(self, ask_id: int, answer_body: str) -> dict:
         return self._request("POST", f"/api/asks/{int(ask_id)}/answer", {"answer_body": answer_body})

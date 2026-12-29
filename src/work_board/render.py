@@ -56,10 +56,12 @@ KIND_GLYPHS = {
     "ask": "◐",
     "human": "◐",
     "external": "◒",
+    "halted": "✕",
     "dep": "↳",
     "children": "↳",
     "close": "◆",
     "judge": "◆",
+    "settle": "◆",
     "stalled": "✕",
     "unstarted": "○",
     "live": "●",
@@ -136,8 +138,20 @@ def children_text(summary: dict | None, labels: dict[str, str]) -> str:
 
 
 def row_reason(item: dict, labels: dict[str, str]) -> str:
-    """一覧の行の右側に出す一言。止まっていればその理由、動いていれば最後のログ。"""
+    """一覧の行の右側に出す一言。止まっていればその理由、動いていれば最後のログ。
+
+    人の番の上の数件には並べた理由を、AIの番で人の待ちも残る作業にはその件数を頭に付ける。
+    """
     stop = item.get("stop") or {}
+    head = ""
+    if stop.get("order_reason"):
+        head = f"［{stop['order_reason']}］"
+    elif stop.get("human_waits"):
+        head = f"［人の待ち{stop['human_waits']['count']}件］"
+    return head + _plain_reason(item, stop, labels)
+
+
+def _plain_reason(item: dict, stop: dict, labels: dict[str, str]) -> str:
     if stop.get("kind") == "children":
         return children_text(item.get("children_summary"), labels) or stop.get("reason") or ""
     if stop.get("reason"):
@@ -173,7 +187,9 @@ def row_line(item: dict, row: Row, width: int, *, tree: bool, labels: dict[str, 
         line.append((shown, title_style))
         rest = room - text_width(shown)
     else:
-        title_room = max(min(text_width(title), room * 3 // 5), min(room, 10))
+        # 並べた理由のある行は、理由が読めるよう題名を少し詰める
+        share = 2 if stop.get("order_reason") else 3
+        title_room = max(min(text_width(title), room * share // 5), min(room, 10))
         shown = truncate(title, title_room)
         line.append((shown, title_style))
         rest = room - text_width(shown)
@@ -186,6 +202,15 @@ def row_line(item: dict, row: Row, width: int, *, tree: bool, labels: dict[str, 
         line.append((" " + tail_spark, LIVE if any(item.get("log_days") or []) else DIM))
     line.append((tail_age, DIM))
     return line
+
+
+def _holder_text(stop: dict) -> str:
+    """詳細欄の「持っている」。根っこの担い手が分かれていれば、それぞれの数を添える。"""
+    text = HOLDER_LABELS.get(stop.get("holder", "none"), "?")
+    split = stop.get("root_holders") or {}
+    if len(split) > 1:
+        text += "（根っこ: " + "・".join(f"{HOLDER_LABELS.get(h, h)}{n}" for h, n in split.items()) + "）"
+    return text
 
 
 def _section(out: list[Line], title: str, width: int) -> None:
@@ -280,7 +305,7 @@ def detail_lines(
     pr_states = pr_states or {}
     out: list[Line] = []
     stop = item.get("stop") or {}
-    holder = HOLDER_LABELS.get(stop.get("holder", "none"), "?")
+    holder = _holder_text(stop)
     style = stop_style(item)
     out.extend(wrap_segments([(item.get("title") or "", HEADING)], width, (f"#{item['id']} ", DIM)))
     meta = (
@@ -297,6 +322,14 @@ def detail_lines(
     out.append([(f"{glyph} {stop.get('label')}", style), (f"  持っている: {holder}", DIM)])
     if stop.get("reason"):
         out.extend(wrap_segments(parse_inline(stop["reason"]), width, ("  ", NORMAL)))
+    if stop.get("order_reason"):
+        out.extend(wrap_segments([(stop["order_reason"], DIM)], width, ("  ", NORMAL)))
+    if stop.get("human_waits"):
+        waits = stop["human_waits"]
+        more = f"  ほか{waits['count'] - 1}件" if waits["count"] > 1 else ""
+        out.extend(wrap_segments([(waits["first"] + more, HUMAN)], width, ("  人の待ち: ", HUMAN)))
+    if stop.get("stale_reason"):
+        out.extend(wrap_segments([(stop["stale_reason"], DIM)], width, ("  止まる前に書いた理由: ", DIM)))
     roots = stop.get("root_causes") or []
     if roots:
         more = (stop.get("root_cause_count") or len(roots)) - len(roots)

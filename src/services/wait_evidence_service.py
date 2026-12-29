@@ -49,7 +49,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from src.services.ask_constants import USER_RETURNED_REASON
+from src.services.ask_constants import USER_RETURNED_REASON, minor_ask_sql
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
 
@@ -1153,7 +1153,8 @@ def scan_open_waits(conn: sqlite3.Connection) -> list[dict]:
     """
     ask_ids = [
         r[0] for r in conn.execute(
-            f"SELECT k.id FROM asks k WHERE k.status = 'open' AND NOT {ask_bound_to_human_wait_sql('k')}"
+            f"SELECT k.id FROM asks k WHERE k.status = 'open' AND NOT {minor_ask_sql('k')}"
+            f" AND NOT {ask_bound_to_human_wait_sql('k')}"
         )
     ]
     condition_ids = [

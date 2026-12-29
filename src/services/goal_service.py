@@ -28,7 +28,7 @@ from typing import TypeGuard, cast
 from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
 from src.services import ask_service, wait_evidence_service
-from src.services.ask_constants import strip_auto_head
+from src.services.ask_constants import minor_ask_sql, strip_auto_head
 from src.services.condition_resolution import (
     UNCONFIRMED_HOW_TO_FIX,
     UNCONFIRMED_HUMAN_WHERE,
@@ -1655,7 +1655,7 @@ def _fetch_child_liveness(conn: sqlite3.Connection, activity_ids: list[int]) -> 
                (
                    SELECT ak.question FROM ask_blocks ab
                    JOIN asks ak ON ak.id = ab.ask_id
-                   WHERE ab.activity_id = a.id AND ak.status = 'open'
+                   WHERE ab.activity_id = a.id AND ak.status = 'open' AND NOT {minor_ask_sql("ak")}
                    ORDER BY ak.id LIMIT 1
                ) AS open_ask_question
         FROM activities a

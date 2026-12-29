@@ -42,10 +42,12 @@ ERROR = "error"
 
 # 止まり方の画面での並び（サーバーのKIND_LABELSと同じ順）。未知の種類は最後。
 KIND_ORDER = (
-    "ask", "human", "dep", "external", "close", "judge", "children",
+    "ask", "human", "dep", "external", "halted", "close", "judge", "settle", "children",
     "stalled", "unstarted", "live", "working", "idle", "resting", "done",
 )
-STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"})
+STUCK_KINDS = frozenset(
+    {"ask", "human", "dep", "external", "halted", "close", "judge", "settle", "children", "stalled", "unstarted"}
+)
 HOLDER_ORDER = ("human", "external", "claude", "none")
 HOLDER_LABELS = {"human": "人", "external": "外部", "claude": "Claude", "none": "なし"}
 STATUS_LABELS = {
@@ -108,9 +110,10 @@ def _age(item: dict) -> int:
 
 
 def stuck_sort_key(item: dict) -> tuple:
-    """人が持っているものを先に、同じ担い手なら止まり方の順、その中では長く止まっている順。"""
+    """人が持っているものを先に。人の番の中はサーバーが付けた大事な順（rank）、ほかは同じ担い手なら
+    止まり方の順、その中では長く止まっている順。"""
     stop = item.get("stop") or {}
-    return (_holder_rank(stop.get("holder", "none")), _kind_rank(stop.get("kind", "")), -_age(item), item["id"])
+    return (_holder_rank(stop.get("holder", "none")), stop.get("rank") or 0, _kind_rank(stop.get("kind", "")), -_age(item), item["id"])
 
 
 def all_sort_key(item: dict) -> tuple:
@@ -123,6 +126,8 @@ class BoardState:
     view: str = VIEW_STUCK
     items: dict[int, dict] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
+    # 本人が答える件数（サーバーが数える。askボード・全体の一覧と同じ数）。古いサーバーならNone
+    human_total: int | None = None
     rows: list[Row] = field(default_factory=list)
     index: int = 0
     selected_id: int | None = None
@@ -208,6 +213,7 @@ class BoardState:
     def set_board(self, board: dict) -> None:
         self.items = {item["id"]: item for item in board.get("activities", [])}
         self.counts = dict(board.get("counts") or {})
+        self.human_total = (board.get("human_waiting") or {}).get("total")
         self.kind_labels = dict(board.get("kind_labels") or {})
         self.progress = {}
         self.loaded = True

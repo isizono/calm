@@ -886,6 +886,17 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 
 カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
 
+### 3.59 asks の stakes / due_on
+問いの何が大事かと、任意の期限（`mcp-tools.md` §4.1z）。
+
+補足:
+- `stakes`は`irreversible`・`external`・`cost`・`design`・`taste`のJSON配列。値の検証はサービス層（`human_queue.parse_stakes`）で行い、列はJSONであることだけを確かめる
+- `'[]'`（どれにも当てはまらない）は人の番に出さず、Claudeがおすすめで決める。NULLは未分類で、人の番に出す。判定は`ask_constants.minor_ask_sql`の1か所
+- `due_on`は`YYYY-MM-DD`。NULLなら期限なし
+- 既存の行はどちらもNULLのまま
+
+関連 migration: 0138_add_ask_stakes_and_due
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。

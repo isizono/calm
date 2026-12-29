@@ -358,3 +358,20 @@ def test_tree_filter_shows_the_path_to_a_deep_match_and_checks_each_work_once(mo
     board.rebuild()
     assert _ids(board) == list(range(1, n + 1))
     assert sorted(calls) == list(range(1, n + 2))
+
+
+def test_human_turns_follow_the_server_order_even_when_others_waited_longer():
+    first, second, third = _item(1, "human", "human", hours=1), _item(2, "ask", "human", hours=90), _item(
+        3, "ask", "human", hours=5)
+    for rank, item in enumerate((first, third, second), start=1):
+        item["stop"]["rank"] = rank
+    board = _board(second, third, first, _item(4, "stalled", hours=200))
+
+    assert _ids(board) == [1, 3, 2, 4]
+
+
+def test_human_total_comes_from_the_server_and_is_absent_on_an_old_one():
+    board = _board(_item(1, "ask", "human"))
+    assert board.human_total is None
+    board.set_board({"activities": [], "human_waiting": {"total": 6}})
+    assert board.human_total == 6

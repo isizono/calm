@@ -1650,9 +1650,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
     - stalled: in_progressのまま12時間以上触られていないもの（hours_idle・session_endedつき、新しく止まった順）。
       止まった作業はここで拾い直す。誰の手で止まっているかはget_work_board
     - recently_done: days日以内の完了（更新日時で近似するので「今週の完了数」として語らない）
-    - awaiting_human: 人待ちの正本は未判定goalの人担当のopenな条件（goal_human_waiting と、作業は
-      閉じたがgoalが未判定のgoal_human_stale）。itemsは条件に束縛されないopen ask、回答済み未トリアージは
-      triage_pending_count/triage_pending_items（kind="meta"はlimitに関わらず含む）
+    - awaiting_human: human_waiting（本人が答える件数）、goalの人の条件（goal_human_waiting と、作業は
+      閉じたがgoalが未判定のgoal_human_stale）、items（条件に束縛されないopen ask）、回答済み未トリアージは
+      triage_pending_count/triage_pending_items
     - backlog: 残りの件数とstatus別・domain別内訳、stale_in_progress_count（stalledのtotal_countと同じ）
     countとtotal_countが違う節はlimitで切り詰め済み。各節の詳細はdocs/spec/mcp-tools.mdの2.36節。
 
@@ -1671,9 +1671,9 @@ def get_overview(days: int = 7, limit: int = 20) -> dict:
 def get_work_board(holder: str | None = None, include_all: bool = False, limit: int = 20) -> dict:
     """Choose: どの作業が誰の手で止まっているか（人の返事・作業待ちか）を知りたいとき（get work board）。
 
-    開いている作業の止まり方を読む。既定は止まっているものだけで、人が持つもの→外部→Claudeの順。各項目は
-    id・title・status・stop{kind, label, holder, reason, since, root_causes（根っこの作業。5件超はroot_cause_countに総数）}・
-    hours_since_touch、あればparents・children_summary・asks（止めているopen ask）。詳細はdocs/spec/mcp-tools.mdの2.38節。
+    既定は止まっているものだけで、人の番（大事な順。上の3件にorder_reason）→外部→Claude。Claudeの条件が残る間は
+    Claudeの番で、人の待ちはstop.human_waitsに添える。stop.kind="settle"はおすすめで決めて閉じる問い。
+    human_waitingは本人が答える件数（get_asks・get_overviewと同じ）。詳細はdocs/spec/mcp-tools.mdの2.38節。
 
     Args:
         holder: "human"|"claude"|"external"で絞る
@@ -1681,7 +1681,7 @@ def get_work_board(holder: str | None = None, include_all: bool = False, limit: 
         limit: 既定20、最大100
 
     Returns:
-        {generated_at, counts, stuck_by_holder, total_count, activities}
+        {generated_at, human_waiting, counts, stuck_by_holder, total_count, activities}
     """
     result = work_board_service.get_work_board_summary(holder=holder, include_all=include_all, limit=limit)
     filters = ["開いている作業" if include_all else "止まっている作業だけ"]
@@ -2916,38 +2916,38 @@ def add_ask(
     notify: bool = True,
     condition_ids: list[int] | None = None,
     recommended: str | None = None,
+    stakes: list[str] | None = None,
+    due_on: str | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
     離席中・セッション跨ぎでしか答えられない判断に限る（その場で答えられるなら聞いてdecisionにする）。
     question/contextは`ask-compose` skillで組み立てる（kind="meta"は`ask-distill`/`ask-watch`に従い直接呼ぶ）。
 
-    同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
-    （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    similar_asksで同型の問いに一貫した裁定が続いていれば、
-    `ask-distill` skillでメタaskの起票を検討する。
+    同じ問いがopenで既にあればoccurrence_countを+1する（blocksは追記、context・stakes・due_onは上書き）。
+    similar_asksで同型の問いに一貫した裁定が続いていれば、`ask-distill` skillでメタaskの起票を検討する。
 
     notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
 
     Args:
         question: 問い本文（空不可、500字以内）
         tags: タグ配列（必須。`domain:`タグを1つ以上含む）
-        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須、kind="meta"は省略可。
-            存在するactivityに限り、全てcompletedならエラー
+        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須、kind="meta"は省略可。全てcompletedならエラー
         kind: "ask"（既定）|"meta"（メタask）
         context: 背景（8000字以内）
-        choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
+        choices: 選択肢（最大3件、各100字以内）
         notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
         condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
             このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
         recommended: 推奨（choicesがあればそのどれか）
+        stakes: 当てはまるもの全部。"irreversible"（取り消せない）|"external"（外に出る）|"cost"（費用）|
+            "design"（設計）|"taste"（好み）。どれも無ければ[]で、人に出さず応答のnext_stepに従いrecommendedで決める
+        due_on: 期限（YYYY-MM-DD、任意）
 
     Returns:
         成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embedding不調時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
-        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint）
+        作成後の失敗は"id"も含み（askは作成済み）、同じquestionで再度add_askすればタグ解決が再試行される
     """
     return ask_service.add_ask(
         question,
@@ -2960,6 +2960,8 @@ def add_ask(
         notify=notify,
         condition_ids=condition_ids,
         recommended=recommended,
+        stakes=stakes,
+        due_on=due_on,
     )
 
 
@@ -2974,14 +2976,14 @@ def get_asks(
     limit: int = 20,
     offset: int = 0,
     include_stats: bool = False,
-    order: str = "recent",
+    order: str | None = None,
 ) -> dict:
     """add_askで記録されたaskを一覧・集計する（list/get asks）。
 
     Args:
         status: "open"（既定）|"answered"|"promoted"|"dismissed"|"withdrawn"。null（文字列"null"も可）で
             全status。triage_pending_only指定時は無視
-        blocking_activity_id: そのactivityをblockしているaskだけに絞る
+        blocking_activity_id: そのactivityを止めているaskだけ
         triage_pending_only: Trueでanswered かつ未トリアージのみ
         tags: AND条件のタグフィルタ（空配列はVALIDATION_ERROR）
         kind: "ask"|"meta"。null（文字列"null"も可）でフィルタなし
@@ -2989,21 +2991,20 @@ def get_asks(
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
         include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
-        order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
-            通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
-            ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
+        order: "importance"（人に見せる順。openの既定。上の3件にorder_reason）|"recent"（最後に積まれた順。
+            ほかの既定）。人に一度に見せるのは先頭からget_configのask_presentation.show_limit件、残りは件数だけ
 
     Returns:
-        成功時: {asks, total_count, stats?}。各askはid_raw・promoted_decision_id_raw（fingerprintは含まない）、
+        成功時: {asks, total_count, human_waiting?, stats?}。openの一覧は人に聞くほどではない問い（stakes=[]）を
+        除き（idsかblocking_activity_idなら出す）、本人が答える件数human_waitingを付ける。各askはid_raw・promoted_decision_id_raw、
         blocks [{id_raw, title, status}]、requesters（要求元session_idのリスト）、tags、choices（未指定はnull）、
         notify_wanted（0/1）、goal_conditions（このaskに結んだgoalの条件 [{condition_id_raw, goal_handle,
         state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
         open askにはobsolete_hint（見せる前に要否判断）。
-        失敗時: {"error": {"code": ..., "message": ...}}
 
-    既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
-    同じ回答が次のUserPromptSubmitでもう一度表示されることがある。
+    同じ回答が次のUserPromptSubmitでもう一度表示されることがある（通知済みの印は更新しない）。
     """
+    listing_open = not triage_pending_only and status == "open"
     result = ask_service.get_asks(
         status=status,
         blocking_activity_id=blocking_activity_id,
@@ -3014,7 +3015,8 @@ def get_asks(
         limit=limit,
         offset=offset,
         include_stats=include_stats,
-        order=order,
+        order=order or ("importance" if listing_open else "recent"),
+        for_human=listing_open and not ids and blocking_activity_id is None,
     )
     if "error" not in result:
         for ask in result.get("asks", []):
@@ -3316,6 +3318,15 @@ async def http_get_asks(request: Request) -> JSONResponse:
     origin = request.query_params.get("origin")
     if origin is not None:
         kwargs["origin"] = origin
+    order = request.query_params.get("order")
+    if order is not None:
+        kwargs["order"] = order
+    raw_for_human = request.query_params.get("for_human")
+    if raw_for_human is not None:
+        for_human = _parse_bool_param(raw_for_human)
+        if for_human is None:
+            return _validation_response("for_human must be true or false")
+        kwargs["for_human"] = for_human
     raw_triage = request.query_params.get("triage_pending_only")
     if raw_triage is not None:
         triage_pending_only = _parse_bool_param(raw_triage)

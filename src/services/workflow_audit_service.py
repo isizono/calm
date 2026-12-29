@@ -23,6 +23,7 @@ from src.middleware.arg_alias_middleware import is_known_alias
 from src.services.ask_constants import (
     AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
     AUTO_ASK_TAG,
+    minor_ask_sql,
 )
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
@@ -255,13 +256,15 @@ def _detect_human_wait_age(conn: sqlite3.Connection, window: _Window, _: _Baseli
     いった待ちが続いたままの操作では数え直さない。紐づく作業が無いgoalの条件も数える（get_overviewの
     goal_human_staleと同じ集合）。判定済みgoalの条件は closed_goal_leftover で数える。
     人待ちの正本は条件なので、人待ちの条件に束縛されたopenのaskは並べない（条件の行で数える）。
+    人に聞くほどではないask（minor_ask_sql）も並べない（Claudeがおすすめで決めて閉じる）。
     """
     rows = conn.execute(
         """
         SELECT 'ask' AS type, k.id AS id, k.question AS title, k.first_seen_at AS since,
                NULL AS goal_id
         FROM asks k
-        WHERE k.status = 'open' AND NOT """ + ask_bound_to_human_wait_sql("k") + """
+        WHERE k.status = 'open' AND NOT """ + minor_ask_sql("k") + """
+          AND NOT """ + ask_bound_to_human_wait_sql("k") + """
         UNION ALL
         SELECT 'goal_condition', gc.id, gc.statement, """ + HUMAN_WAIT_SINCE_SQL + """, g.id
         FROM goal_conditions gc
