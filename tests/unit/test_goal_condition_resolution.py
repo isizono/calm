@@ -233,7 +233,7 @@ class TestResolvesOnAddDecisions:
 
     def test_satisfied_condition_is_item_error_and_decision_not_created(self, temp_db):
         goal_id, (cond_id,) = _goal_with([HUMAN])
-        gs.update_goal(goal_id, changes=[{"op": "set", "id": cond_id, "state": "satisfied", "note": "口頭で回答"}])
+        add_decisions([{"topic_id": _topic(), "decision": "先に決めた", "reason": "合意", "resolves": [cond_id]}])
         before = _count("decisions")
         result = add_decisions(
             [{"topic_id": _topic(), "decision": "Aで行く", "reason": "合意", "resolves": [cond_id]}]

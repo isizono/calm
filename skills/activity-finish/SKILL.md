@@ -35,6 +35,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
      - `judge_goal(goal_id, verdict="failed", note=理由, judged_by="human")` で閉じる
      - 同じgoalに未完了の兄弟activityが残るなら、このactivityだけ `update_activity(status="completed", closed_by="user", closed_reason=...)`（goalは未判定のまま残る）
    - `judge_ready`（判定待ち）: 手元のgoalブロック（またはget_goalの応答）の`open_questions`に未決があれば畳むか1ターン聞く。そのうえで条件のうちsatisfiedが1件以上あれば `judge_goal(goal_id, verdict="achieved")`、0件なら `judge_goal(goal_id, verdict="failed", note=理由)` か条件を足す。`judged_by` は、goalに紐づく未完了activityがこの1件だけなら `"human"`（/afの起動自体をgoal全体の完了明言とみなす）、他にも未完了activityがあれば `"session"`
+   - `judge_goal` が `GOAL_HUMAN_ANSWER_UNCONFIRMED` を返したら、`unconfirmed_conditions` の条件を答えの記録に結んでから判定し直す（直し方は `message`。このためだけに人へ聞き直さない）
    - `closed`（判定済み）: `update_activity(status="completed")` だけを呼ぶ。`closed_by` は渡さない（サーバーが `closed_by="goal_judge"` を自動で書く）
 5. **完了記録の追記**: `description` の末尾に完了記録を追記する。日付に加えて、会話から自明な範囲で「何がどうなって終わったか」を一行添える（例: `\n\n## 完了\nYYYY-MM-DD ○○を実装しPRを作成して完了`）。自明でない場合はユーザーへの質問はせず日付のみ記載する
    - `update_activity(status="completed", ...)` で閉じた場合は、そのまま同じ呼び出しに `description` を含めてよい
@@ -58,6 +59,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 - 理由はclosed_reasonに書き、descriptionの先頭には書かない（descriptionの完了記録は手順5のとおり別に残してよい）
 - closed_reasonの中で他の記録を指すときは、内部の番号ではなくタイトルで書く
 - `"auto"` はサーバーの自動クローズ専用で、`update_activity` からは渡せない。goalの判定で閉じたもの（`"goal_judge"`）はサーバーが書くので渡さない
+- `human_answer`には、この作業で人が答えたこと・決めたことを書く（人の決定として残る。無ければ「無し」）。CALMのhookが無い接続では必須で、空なら閉じずに答えの無い問いが返る。hookのある環境で、答えをすでに決定として残していれば渡さない
 
 ## 中断する
 
@@ -82,6 +84,7 @@ description: 【必須】現在のアクティビティを完了にする、ま�
 
 2. **ブロッカーが人間の判断の場合の紐づけ**
    - 手順1で書いたブロッカーが人間の判断待ちなら、[ask-compose](../ask-compose/SKILL.md) skillでaskを起票し、同skillの「askは必ずgoalの人の条件に結ぶ」節のとおり対象アクティビティのgoalの人の条件に結ぶ（結び付けは `add_ask` が行う。既にある人の条件で待つならその条件を指定し、goalが無ければ作る。不要印のアクティビティは同節の扱いに従う）
+   - ブロッカーが人や外の手作業（マージ・審査・機械の操作など）なら、待ちの条件に `check`（`{"target": 見る対象, "done": 済んだ印}`）を付ける。`stop_reason` に書くなら `stop_check` に同じ形で渡す。次に開いた窓が、人に聞かずに済んだかを見て確かめられる
    - openの条件がそのまま再開条件になるため、これ以外に再開条件を別立てで書く必要はない
 
 3. **statusの変更**

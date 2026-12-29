@@ -2,7 +2,7 @@
 
 拾った指示は、人の言葉そのままを人の決定（ask.decided_by=human）として残し、その決定に宛先の
 作業の返事の欄（warnings の role='partner'、human_voice=1、human_words に人の言葉）を置く。
-届けるのは食い違いの警告と同じ道（CALMの呼び出しの応答の先頭）と、書き換えの道具の前の
+届けるのは食い違いの警告と同じ道（CALMの呼び出しの応答の先頭）と、書き換えの道具と読む道具の前の
 PreToolUse hook と Stop hook（hooks/stop_notice_hook.py）。意味の近さは使わず、宛先は
 止められた作業そのものに限る。
 
@@ -71,7 +71,7 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
         # 届いた後に人が同じ言葉をもう一度言ったら、新しい指示として届ける
         if conn.execute(
             "SELECT 1 FROM warnings WHERE activity_id = ? AND session_id = ? AND human_words = ? "
-            "AND delivered_at IS NULL AND replied_at IS NULL",
+            "AND delivered_at IS NULL AND replied_at IS NULL AND obsolete_at IS NULL",
             (activity_id, session_id, words),
         ).fetchone():
             return None

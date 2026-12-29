@@ -1,5 +1,5 @@
 """Stop hook: check_in中の作業を止めているaskに回答が来たか、掲示板に自分あての投稿が
-来たら、このセッションを起こす。
+来たか、作業に宛てた食い違いの警告が来たら、このセッションを起こす。
 
 ターンを終えたセッションが、check_in中の作業（完了していないもの）を止めている
 askの回答を裏で待つ（asyncRewake）。回答が来たaskについて、この作業で最後に
@@ -25,7 +25,15 @@ check_in中の作業にもその下の作業にも関係ないaskは、回答か
 
 掲示板は、自分が出した開いた問いへの返事と、自分の別名あての開いた問いを待つ。相手の窓が
 もう生きていなければ、その問いが出た（宛先なら宛先が最後にcheck_inした）作業で最後に
-ターンを終えた待機が引き取る。会話の記録の末尾4MBの同じ行に題と番号がもう出ている投稿では起きない。
+ターンを終えた待機が引き取る。会話の記録の末尾4MBの同じ行に題と番号がもう出ている投稿と、
+次の応答でもう届けた返事（src/services/board_delivery_service.py）では起きない。自分が出した問いが
+返事を待つ期限を過ぎたときも、集まった分で決めて閉じるために同じ条件で1回起きる。
+
+食い違いの警告（src/services/warning_service.py）は、人が決めた決定のもので、まだ誰も読んで
+いなければ、この作業で最後にターンを終えた待機が起きる。1件の警告で起こすのは1回だけで、
+起こした印はDBの警告の行に付ける（この待機がDBに書くのはこのときだけ）。人が数分以内に話しかけた
+窓・待機を張った後に人が話しかけた窓（ターンの途中）は起こさない。ほかの用で起きる周では
+取らず、起きた窓の次の呼び出しで届くのに任せる。
 
 check_in中の作業が完了していなければ、止めているaskがまだ無くても待つ（後から
 積まれたask・窓が閉じたときの自動askの回答も拾えるように）。check_in先は毎周
@@ -35,6 +43,7 @@ check_in中の作業が完了していなければ、止めているaskがまだ
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -58,7 +67,7 @@ from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 PICKUP_DAYS = 7
 START_GRACE_SECONDS = 3
 START_RETRIES = 5
@@ -101,6 +110,14 @@ _BOARD_TEMPLATE = (
     'get_by_ids(items=[{{"type": "log", "id": 投稿のlog番号}}]) で読んでください。'
     "返事を受け入れるなら、受け入れを書くadd_logsか決定のadd_decisionsに closes_questions=[問いのlog番号] を付けて閉じる。"
     "自分宛ての問いには、add_logsの reply_to=問いのlog番号 で返してください。"
+)
+
+
+_BOARD_DUE_TEMPLATE = (
+    "CALM: 掲示板に置いた問いが、返事を待つ期限を過ぎました。\n{questions}\n"
+    "待ち続けずに、集まった返事（get_by_ids で読む）で決めてください。返事が無ければ自分の見立てで決めます。"
+    "決めたことを書く add_decisions か add_logs に closes_questions=[問いのlog番号] を付けて閉じる。"
+    "人にしか決められないなら add_ask で受け箱へ積む。掲示板の説明に別の締め方があれば、それに従ってください。"
 )
 
 
@@ -353,18 +370,33 @@ class _BoardWindows:
         """宛先の窓が、この窓か、生きているか、最後にcheck_inした作業。"""
         holder = self.holders.get(asked_to)
         if holder is None:
+            from src.services import session_roster_service
+
+            # 別名の対応表に載らない窓（Codexなど）は台帳で見る。生きていれば、次の呼び出しで本人に届く
+            if session_roster_service.board_window(self._conn, asked_to) is not None:
+                return False, True, None
             # 窓が消えた後の別名は対応表から掃除されるので、この作業から作られる別名かで見る
             from src.services import session_registry_service
 
             title = self._conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()
             base = session_registry_service.derive_alias(title[0] if title else "", activity_id)
-            derived = re.fullmatch(re.escape(base) + r"(-\d+)?", asked_to)
+            derived = re.fullmatch(re.escape(base) + r"(@\w+)?(-\d+)?", asked_to)
             return False, False, activity_id if derived else None
         cli, alias_activity_id = holder
         if cli == cli_session_id:
             return True, True, None
         last = [a for c, a in self.ledger.values() if c == cli and a is not None]
         return False, cli in self.live_cli, last[-1] if last else alias_activity_id
+
+
+def _own_ids(conn: sqlite3.Connection, cli_session_id: str) -> set[str]:
+    """この窓の識別子。問いに残るのはbridge id、hookが受け取るのは会話id。再接続前のbridge idも自分のもの。"""
+    return {cli_session_id} | {
+        r[0]
+        for r in conn.execute(
+            "SELECT session_id FROM sessions WHERE cli_session_id = ?", (cli_session_id,)
+        ).fetchall()
+    }
 
 
 def _board_posts(
@@ -385,14 +417,14 @@ def _board_posts(
         )
         rows = conn.execute(
             f"""
-            SELECT p.id, p.title, q.log_id, ql.title, q.session_id, q.activity_id, q.asked_to, 1
+            SELECT p.id, p.title, q.log_id, ql.title, q.session_id, q.activity_id, q.asked_to, 1, r.session_id
               FROM board_replies r
               JOIN board_questions q ON q.log_id = r.question_log_id
               JOIN discussion_logs p ON p.id = r.log_id
               JOIN discussion_logs ql ON ql.id = q.log_id
-             WHERE {OPEN_QUESTION_SQL} AND {window}
+             WHERE {OPEN_QUESTION_SQL} AND {window} AND r.delivered_session_id IS NULL
             UNION ALL
-            SELECT p.id, p.title, q.log_id, p.title, q.session_id, q.activity_id, q.asked_to, 0
+            SELECT p.id, p.title, q.log_id, p.title, q.session_id, q.activity_id, q.asked_to, 0, NULL
               FROM board_questions q
               JOIN discussion_logs p ON p.id = q.log_id
              WHERE {OPEN_QUESTION_SQL} AND {window}
@@ -403,17 +435,13 @@ def _board_posts(
         rows = [r for r in rows if not skip(r[0])]
         if not rows:
             return []
-        # 問いに残るのはbridge id、hookが受け取るのは会話id。再接続前のbridge idも自分のもの
-        mine = {cli_session_id} | {
-            r[0]
-            for r in conn.execute(
-                "SELECT session_id FROM sessions WHERE cli_session_id = ?", (cli_session_id,)
-            ).fetchall()
-        }
+        mine = _own_ids(conn, cli_session_id)
         # 返事は自分の問いかこの作業で出た問いへのもの、問いは他の窓が誰かに宛てたもの
         relevant = []
         for row in rows:
-            asker, asked_from, asked_to, is_reply = row[4:]
+            asker, asked_from, asked_to, is_reply, author = row[4:]
+            if author in mine:
+                continue
             if is_reply:
                 if asker in mine or asked_from == activity_id:
                     relevant.append(row)
@@ -422,9 +450,8 @@ def _board_posts(
 
         windows = _BoardWindows(conn)
         posts = []
-        for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply in relevant:
+        for post_id, post_title, q_id, q_title, asker, asked_from, asked_to, is_reply, _ in relevant:
             if is_reply:
-                # 返事を誰が書いたかはDBに無いので除かない（自分で書いたものは会話の既読判定で外れる）
                 direct = asker in mine
                 alive, home = (True, None) if direct else windows.asker_window(asker, asked_from)
             else:
@@ -439,6 +466,65 @@ def _board_posts(
         return []
     finally:
         conn.close()
+
+
+def _overdue_questions(
+    db_path: str, cli_session_id: str, activity_id: int, stopped_at: float, now: float
+) -> list[dict]:
+    """返事を待つ期限を過ぎ、まだ誰にも知らせていない開いた問いのうち、この窓が出したものと、
+    この作業から出て、出した窓がもう生きていないもの。急がない用なので、人と話している窓は起こさない
+    （次の呼び出しの応答で届く）。"""
+    conn = _connect(db_path)
+    if conn is None:
+        return []
+    try:
+        from src.services import warning_service
+        from src.services.board_service import OPEN_QUESTION_SQL, REPLY_IDS_SQL
+
+        rows = conn.execute(
+            f"""
+            SELECT q.log_id, ql.title, q.session_id, q.activity_id, {REPLY_IDS_SQL}
+              FROM board_questions q
+              JOIN discussion_logs ql ON ql.id = q.log_id
+             WHERE q.reply_by <= datetime('now') AND q.reply_by >= datetime('now', '-{PICKUP_DAYS} days')
+               AND q.reply_by_told_at IS NULL AND {OPEN_QUESTION_SQL}
+             ORDER BY q.log_id
+            """
+        ).fetchall()
+        if not rows or warning_service.human_is_here(conn, cli_session_id, stopped_at, now):
+            return []
+        mine = _own_ids(conn, cli_session_id)
+        windows = _BoardWindows(conn)
+        out = []
+        for q_id, title, asker, asked_from, reply_ids in rows:
+            direct = asker in mine
+            if direct or (asked_from == activity_id and not windows.asker_window(asker, asked_from)[0]):
+                out.append({"id": q_id, "title": title, "direct": direct, "reply_ids": reply_ids})
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _decide_overdue(
+    db_path: str, activity_id: int, session_id: str, gen: str, now: float, stopped_at: float
+) -> list[str]:
+    """この窓が起きると決まった、期限を過ぎた問いの知らせ（引き取りの印は取り済み）。"""
+    woke = []
+    for q in _overdue_questions(db_path, session_id, activity_id, stopped_at, now):
+        try:
+            if not q["direct"]:
+                live = ask_wake.live_waiters([activity_id], now)
+                if not live or (live[0]["session_id"], live[0]["gen"]) != (session_id, gen):
+                    continue
+            if ask_wake.claim(q["id"], session_id, "board_due"):
+                suffix = "" if q["direct"] else "（問いを出した窓がもう無いので、同じ作業のこの窓が引き取る）"
+                replies = f"返事: log {q['reply_ids'].replace(',', '、')}" if q["reply_ids"] else "返事は無い"
+                woke.append(f"- 問い(log {q['id']})「{q['title']}」{suffix} {replies}")
+        except Exception:  # noqa: BLE001
+            continue
+    return woke
 
 
 def _in_transcript(path: str | None, post_id: int, title: str) -> bool:
@@ -508,6 +594,43 @@ def _decide_board(
         except Exception:  # noqa: BLE001
             continue
     return woke
+
+
+def _take_warnings(
+    db_path: str, activity_id: int, pickup_from: float, session_id: str, gen: str, now: float,
+    stopped_at: float, *, seen: set[int],
+) -> str | None:
+    """この窓が起きると決まった食い違いの警告の知らせ（起こした印は付け済み）。無ければNone。"""
+    from src.services import warning_service
+
+    conn = _connect(db_path)
+    if conn is None:
+        return None
+    try:
+        ids = warning_service.wakeable_ids(conn, session_id, activity_id, pickup_from)
+        if not ids or warning_service.human_is_here(conn, session_id, stopped_at, now):
+            return None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    # 1周おく。同じ作業で動いている窓が、次の道具で先に受け取るのを待つ
+    fresh = set(ids) - seen
+    seen |= fresh
+    if fresh:
+        return None
+    live = ask_wake.live_waiters([activity_id], now)
+    if not live or (live[0]["session_id"], live[0]["gen"]) != (session_id, gen):
+        return None
+
+    from src.db import get_connection
+
+    # 印を書けなければ例外のまま抜け、次の周でやり直す
+    with contextlib.closing(get_connection(load_vec=False)) as rw:
+        items = warning_service.take_for_wake(rw, session_id, activity_id, pickup_from)
+        text = warning_service.render_wake(items) if items else None
+        rw.commit()
+    return text
 
 
 def _blocks_of(db_path: str, ask_id: int) -> list[int]:
@@ -600,6 +723,8 @@ def wait_for_answers(
     line_pickup_from = ask_wake.pickup_since(start, kind="line")
     board_pickup_from = ask_wake.pickup_since(start, kind="board")
     idle_pickup_from = ask_wake.pickup_since(start, kind="idle")
+    warning_pickup_from = ask_wake.pickup_since(start, kind="warning")
+    warning_seen: set[int] = set()
     board_seen: set[int] = set()
     board_read: set[int] = set()
     _register(activity_id, session_id, gen, start)
@@ -674,7 +799,11 @@ def wait_for_answers(
             except Exception:
                 # 掲示板で失敗しても、askの待ち受けは続ける
                 board_woke = []
-            if woke or line_woke or idle_woke or board_woke:
+            try:
+                overdue_woke = _decide_overdue(db_path, activity_id, session_id, gen, t, stopped_at)
+            except Exception:  # noqa: BLE001
+                overdue_woke = []
+            if woke or line_woke or idle_woke or board_woke or overdue_woke:
                 # 引き取りの印はもう取った。知らせ済みの記録に失敗しても起きる
                 # （起きないと、印だけ残って誰もこの回答で起きなくなる）
                 ask_wake.mark_delivered_best_effort(state, woke + line_woke + idle_woke)
@@ -697,7 +826,20 @@ def wait_for_answers(
                     )
                 if board_woke:
                     parts.append(_BOARD_TEMPLATE.format(posts="\n".join(board_woke)))
+                if overdue_woke:
+                    parts.append(_BOARD_DUE_TEMPLATE.format(questions="\n".join(overdue_woke)))
                 sys.stderr.write("\n".join(parts) + "\n")
+                return 2
+            try:
+                warning_text = _take_warnings(
+                    db_path, activity_id, warning_pickup_from, session_id, gen, t, stopped_at,
+                    seen=warning_seen,
+                )
+            except Exception:  # noqa: BLE001
+                # 警告で失敗しても、ほかの待ち受けは続ける
+                warning_text = None
+            if warning_text:
+                sys.stderr.write(warning_text + "\n")
                 return 2
             if t - start > WAIT_LIMIT_SECONDS:
                 return 0

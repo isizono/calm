@@ -98,7 +98,7 @@ class TestNearbySessions:
         assert [e.get("relation") for e in result] == ["same_activity", "near_topic", "near_topic", None]
         assert result[0] == {
             "harness": "codex", "host": "linux-box", "activity_title": "my work",
-            "idle_min": 20, "relation": "same_activity", "activity_id_raw": mine,
+            "idle_min": 20, "alias": "my work@codex", "relation": "same_activity", "activity_id_raw": mine,
         }
         assert result[1]["idle_min"] == 1
         assert all("session_id" not in e for e in result)
@@ -226,7 +226,65 @@ class TestListSessions:
         }
         assert codex["updated_at"].endswith("Z") and codex["last_active_at"].endswith("Z")
         assert {k: remote[k] for k in ("name", "alias", "alias_source", "is_self", "id_kind", "cli_session_id")} == {
-            "name": None, "alias": None, "alias_source": None, "is_self": False,
+            "name": None, "alias": "First@remote", "alias_source": "derived", "is_self": False,
             "id_kind": "ephemeral", "cli_session_id": None,
         }
         assert remote["last_active_at"] < codex["last_active_at"]
+
+
+def _listed(alias_entries: dict | None = None) -> dict[str, dict]:
+    with contextlib.closing(get_connection()) as conn:
+        rows = session_roster_service.list_sessions(conn, "me", alias_entries)
+    assert [r["last_active_at"] or "" for r in rows] == sorted((r["last_active_at"] or "" for r in rows), reverse=True)
+    return {r["harness"]: r for r in rows}
+
+
+class TestLastActive:
+    def test_heartbeat_alone_does_not_make_an_unused_window_look_active(self, temp_db):
+        work = _activity("w", _topic("t"))
+        _session("unused", work, harness="claude_code", moved_seconds_ago=3 * 86400)
+        _session("used", work, harness="codex", moved_seconds_ago=600)
+        session_ledger_service.register("never", id_kind="bridge", harness="other", host="h", mode="interactive")
+        _sql("UPDATE sessions SET last_heartbeat_at = CURRENT_TIMESTAMP")
+
+        rows = _listed()
+
+        assert list(rows) == ["codex", "claude_code", "other"]
+        with contextlib.closing(get_connection()) as conn:
+            days_ago = conn.execute("SELECT strftime('%Y-%m-%dT%H:', 'now', '-3 days')").fetchone()[0]
+        assert rows["claude_code"]["last_active_at"].startswith(days_ago[:11])
+        assert rows["other"]["last_active_at"] is None
+
+
+class TestWindowAliases:
+    def test_window_outside_the_alias_file_gets_an_address_from_its_work(self, temp_db):
+        work = _activity("実装する", _topic("t"))
+        _session("claude", work, harness="claude_code")
+        _session("codex-1", work, harness="codex")
+        _session("remote", work, kind="ephemeral")
+        _session("idle", None, harness="idle")
+        _session("batch", work, harness="batch")
+        _sql("UPDATE sessions SET cli_session_id = 'cli-1' WHERE session_id = 'claude'")
+        _sql("UPDATE sessions SET mode = 'headless' WHERE session_id = 'batch'")
+
+        rows = _listed({"cli-1": {"name": "ws-a1", "alias": "実装する", "alias_source": "derived"}})
+
+        assert (rows["claude_code"]["name"], rows["claude_code"]["alias"]) == ("ws-a1", "実装する")
+        assert (rows["codex"]["name"], rows["codex"]["alias"], rows["codex"]["alias_source"]) == (
+            None, "実装する@codex", "derived")
+        assert rows[None]["alias"] == "実装する@remote"
+        assert rows["idle"]["alias"] is None and rows["batch"]["alias"] is None
+
+    def test_alias_is_the_same_in_check_in_and_leads_back_to_the_window(self, temp_db):
+        work = _activity("実装する", _topic("t"))
+        _session("codex-1", work, harness="codex", moved_seconds_ago=600)
+        _session("codex-2", work, harness="codex")
+
+        assert [e["alias"] for e in _nearby(work)] == ["実装する@codex-2", "実装する@codex"]
+        with contextlib.closing(get_connection()) as conn:
+            assert session_roster_service.board_window(conn, "実装する@codex") == ("codex-1", work)
+            assert session_roster_service.board_window(conn, "実装する@codex-2") == ("codex-2", work)
+            assert session_roster_service.board_window(conn, "実装する") is None
+        _sql("UPDATE sessions SET ended_at = CURRENT_TIMESTAMP, ended_reason = 'unregister'")
+        with contextlib.closing(get_connection()) as conn:
+            assert session_roster_service.board_window(conn, "実装する@codex") is None
