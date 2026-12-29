@@ -151,17 +151,18 @@ def test_a_commit_version_is_called_stale_only_after_it_has_been_gone_a_while(mo
     assert note.startswith("⚠") is warned
 
 
-@pytest.mark.parametrize("written", ["3876746", "3876746a", "git 3876746a", "3876746a46dc"])
-def test_a_commit_written_shorter_than_the_running_version_is_the_same_version(monkeypatch, written):
+@pytest.mark.parametrize("running", ["3876746a46dc", "git 3876746a"])
+@pytest.mark.parametrize("written", ["3876746", "3876746A", "git 3876746a", "3876746a46dc"])
+def test_a_commit_written_in_another_length_is_the_same_version(monkeypatch, written, running):
     replaced = (TODAY - timedelta(days=40)).isoformat()
-    monkeypatch.setattr(checkin_notices_service, "server_version", "3876746a46dc")
+    monkeypatch.setattr(checkin_notices_service, "server_version", running)
     mid = _material(validity={"versions": {"calm": written}})["material_id"]
     assert _note(mid) is None
 
     with contextlib.closing(get_connection()) as conn:
         conn.executemany(
             "INSERT INTO server_versions (version, started_at) VALUES (?, ?)",
-            [("3876746a46dc", "2026-10-06 00:00:00"), ("f595c8cf4e2e", f"{replaced} 00:00:00")],
+            [(running, "2026-10-06 00:00:00"), ("f595c8cf4e2e", f"{replaced} 00:00:00")],
         )
         conn.commit()
     monkeypatch.setattr(checkin_notices_service, "server_version", "f595c8cf4e2e")

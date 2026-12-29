@@ -265,7 +265,7 @@ def _bare(version: str) -> str:
 
 def _same_version(a: str, b: str) -> bool:
     """commitの番号は、人が書くときとサーバーの版とで長さが違う（8桁と12桁など）ので、短い方に合わせて比べる。"""
-    a, b = _bare(a), _bare(b)
+    a, b = _bare(a).lower(), _bare(b).lower()
     if a == b:
         return True
     return bool(_COMMIT.fullmatch(a) and _COMMIT.fullmatch(b)) and (a.startswith(b) or b.startswith(a))
