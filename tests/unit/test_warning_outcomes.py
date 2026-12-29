@@ -405,3 +405,24 @@ def test_human_stop_still_reaches_the_window_when_its_decision_is_rewritten(line
 
     retract("decision", [did])
     assert pending() == []
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex"])
+@pytest.mark.parametrize("how", ["unregister", "idle"])
+def test_warnings_left_unanswered_are_counted_however_the_window_closes(line, how, harness):
+    _sql("UPDATE sessions SET harness = ? WHERE session_id = 'win-b'", harness)
+    did = _decide(line)["decision_id"]
+    _call("win-b")
+
+    if how == "unregister":
+        session_ledger_service.mark_ended("win-b", "unregister")
+    else:
+        _sql(
+            "UPDATE sessions SET last_tool_call_at = NULL, last_heartbeat_at = "
+            "CASE session_id WHEN 'win-b' THEN datetime('now', '-2 hours') ELSE CURRENT_TIMESTAMP END"
+        )
+        session_ledger_service.close_idle_sessions()
+
+    assert _partner(did, "missed_at") is not None
+    # Codexは窓の終わりを知らせないので、期限で閉じた分は見逃しに数えない
+    assert len(_missed_signals()) == (0 if (how, harness) == ("idle", "codex") else 1)

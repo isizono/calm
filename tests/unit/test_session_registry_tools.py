@@ -100,10 +100,17 @@ class TestGetSessions:
                 bridge_session_id=bridge, activity_id=aid, activity_title=title, activity_status="pending"
             )
         conn = get_connection()
-        conn.execute("UPDATE sessions SET last_checkin_at = datetime('now', '-60 seconds') WHERE session_id = 'bridge-a'")
+        for sid, ago in (("bridge-b", 0), ("bridge-a", 60)):
+            conn.execute(
+                "UPDATE sessions SET last_checkin_at = datetime('now', ?) WHERE session_id = ?", (f"-{ago} seconds", sid)
+            )
         conn.commit()
         conn.close()
         session_ledger_service.touch_tool_calls([("mcp-remote", "ephemeral")])
+        conn = get_connection()
+        conn.execute("UPDATE sessions SET last_tool_call_at = datetime('now', '-90 seconds') WHERE session_id = 'mcp-remote'")
+        conn.commit()
+        conn.close()
         _set_caller(monkeypatch, "bridge-b")
 
         result = main_module.get_sessions()

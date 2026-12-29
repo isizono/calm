@@ -783,7 +783,8 @@ def _build_nearby_sessions(activity_id: int | None) -> list[dict]:
     conn = get_connection(load_vec=False)
     try:
         return session_roster_service.nearby_sessions(
-            conn, activity_id, session_identity.get_caller_session_id()
+            conn, activity_id, session_identity.get_caller_session_id(),
+            alias_entries=session_roster_service.read_alias_entries(),
         )
     finally:
         conn.close()

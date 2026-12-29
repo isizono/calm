@@ -18,6 +18,7 @@ user-invocable: false
 
 - 相手が今生きていない、または往復が1回で済まない意見募集: `board`スキルの担当（掲示板トピックを立てる）
 - 単なる作業報告・進捗共有
+- `get_sessions`の行に`name`が無い相手（Codexなど）: SendMessageでは届かない。`board`スキルで、その行の`alias`を`question_to`にした問いを置く
 
 ## 担当範囲を確かめる
 
