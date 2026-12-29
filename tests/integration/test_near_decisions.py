@@ -63,6 +63,9 @@ def _old(topic: int, text: str, **extra) -> int:
     return _write(topic, text, offer=False, **extra)[0]["decision_id"]
 
 
+CLAUDE = {"decided_by": "claude", "question": "どうする？", "chosen": "この形"}
+
+
 def _reply(warning_id: int, verdict: str, session: str | None = "win") -> dict:
     with contextlib.closing(get_connection()) as conn:
         out = warning_service.reply(conn, warning_id, verdict, "理由", session)
@@ -125,7 +128,7 @@ def test_decisions_written_together_and_declared_replacements_are_not_asked():
 
 def test_replying_supersede_marks_only_that_decision_and_stops_asking():
     topic = _topic()
-    a, b = _old(topic, "やり方A"), _old(topic, "やり方B")
+    a, b = _old(topic, "やり方A", ask=CLAUDE), _old(topic, "やり方B", ask=CLAUDE)
     (created,) = _write(topic, "やり方C")
     slot = {c["decision_id"]: c["warning_id"] for c in created["near_decisions"]["candidates"]}
 
@@ -140,7 +143,7 @@ def test_replying_supersede_marks_only_that_decision_and_stops_asking():
 
 def test_rewriting_the_reply_removes_the_mark():
     topic = _topic()
-    old = _old(topic, "前")
+    old = _old(topic, "前", ask=CLAUDE)
     (created,) = _write(topic, "後")
     wid = created["near_decisions"]["candidates"][0]["warning_id"]
     _reply(wid, "supersede")
@@ -263,7 +266,7 @@ def test_unidentified_window_gets_everything_in_the_write_response_and_can_reply
     monkeypatch.setattr("src.main.get_caller_session_id", lambda: None)
     monkeypatch.setattr(warning_middleware, "get_caller_session_id", lambda: None)
     topic = _topic()
-    old = _old(topic, "前")
+    old = _old(topic, "前", ask=CLAUDE)
 
     created = _call("add_decisions", {"items": [{"topic_id": topic, "decision": "後", "reason": "r"}]})["created"][0]
     near = created["near_decisions"]
@@ -382,3 +385,27 @@ def test_unidentified_batch_explains_how_to_reply_once():
 
     assert ["返し方:" in n for n in notes] == [True, False]
     assert all("reply_warning(warning_id=" in n for n in notes)
+
+
+def test_decision_with_no_mark_is_not_replaced_by_a_reply_alone():
+    topic = _topic()
+    old = _old(topic, "印の無い形")
+
+    (created,) = _write(topic, "Claudeの決めた形")
+    wid = created["near_decisions"]["candidates"][0]["warning_id"]
+    assert "「印の無い形」（だれが決めたか印なし・" in _head()
+    with pytest.raises(ValueError, match=r"印が無く.*add_relation"):
+        _reply(wid, "supersede")
+    assert not _replaced(created["decision_id"], old)
+
+    add_relation("decision", created["decision_id"], [{"type": "decision", "ids": [old]}], relation_type="supersedes")
+    assert _replaced(created["decision_id"], old)
+
+
+def test_decision_with_no_mark_is_replaced_by_a_human_decision():
+    topic = _topic()
+    old = _old(topic, "印の無い形")
+
+    (by_human,) = _write(topic, "人が変えた形", ask=HUMAN)
+
+    assert _reply(by_human["near_decisions"]["candidates"][0]["warning_id"], "supersede")["supersedes"] == [old]
