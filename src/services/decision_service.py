@@ -551,6 +551,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                         (c["decision_id"],),
                     ).fetchone():
                         c["conflict_check"]["note"] = "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
+                    elif targets := warning_service.unreachable_partners(conn, c["decision_id"]):
+                        # 返事待ちの文が出ないので、起こせない相手の分はここで頼む
+                        c["conflict_check"]["unreachable"] = warning_service.render_unreachable(targets)
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
             # （decision_id/precedent/precedent_warnings/propagation/

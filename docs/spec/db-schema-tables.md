@@ -2401,6 +2401,10 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | asked_human_at | TIMESTAMP | YES | `NULL` | — |
 | asked_human_text | TEXT | YES | `NULL` | — |
 | human_words | TEXT | YES | `NULL` | — |
+| woken_at | TIMESTAMP | YES | `NULL` | — |
+| woken_session_id | TEXT | YES | `NULL` | — |
+| unreachable_reason | TEXT | YES | `NULL` | — |
+| answered_in_conversation_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_warnings_decision` ON `warnings`(decision_id)
@@ -2426,7 +2430,7 @@ CREATE TABLE warnings (
     delivered_session_id TEXT,
     missed_at            TIMESTAMP,
     missed_cause         TEXT,
-    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL,
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))
