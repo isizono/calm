@@ -18,12 +18,13 @@ def test_past_auto_closes_are_copied_and_open_ones_count_as_reopened():
         with closing(sqlite3.connect(db_path)) as conn:
             conn.executemany(
                 "INSERT INTO activities (id, title, description, status, closed_by, closed_reason, closed_at, updated_at) "
-                "VALUES (?, 't', 'd', ?, ?, ?, '2026-12-01 00:00:00', '2026-12-05 00:00:00')",
+                "VALUES (?, 't', 'd', ?, ?, ?, ?, '2026-12-05 00:00:00')",
                 [
-                    (1, "completed", "auto", _ONEOFF),
-                    (2, "in_progress", "auto", _STALE),
-                    (3, "completed", "auto", "子が全部閉じたので閉じた"),
-                    (4, "completed", "claude", "済んだ"),
+                    (1, "completed", "auto", _ONEOFF, "2026-12-01 00:00:00"),
+                    (2, "in_progress", "auto", _STALE, "2026-12-01 00:00:00"),
+                    (3, "completed", "auto", "子が全部閉じたので閉じた", "2026-12-01 00:00:00"),
+                    (4, "completed", "claude", "済んだ", "2026-12-01 00:00:00"),
+                    (5, "pending", None, None, None),
                 ],
             )
             conn.commit()
@@ -35,8 +36,10 @@ def test_past_auto_closes_are_copied_and_open_ones_count_as_reopened():
         with closing(sqlite3.connect(db_path)) as conn:
             closes = conn.execute("SELECT activity_id, kind, status, closed_at, reopened_at FROM auto_closes ORDER BY id").fetchall()
             resumed = conn.execute("SELECT id, resumed_at FROM activities ORDER BY id").fetchall()
+            floors = conn.execute("SELECT id, idle_floor_at FROM activities WHERE idle_floor_at IS NOT NULL ORDER BY id").fetchall()
     assert closes == [
         (1, "oneoff", "completed", "2026-12-01 00:00:00", None),
         (2, "unknown", "shelved", "2026-12-01 00:00:00", "2026-12-05 00:00:00"),
     ]
-    assert resumed == [(1, None), (2, "2026-12-05 00:00:00"), (3, None), (4, None)]
+    assert resumed == [(1, None), (2, "2026-12-05 00:00:00"), (3, None), (4, None), (5, None)]
+    assert floors == [(2, "2026-12-05 00:00:00"), (5, "2026-12-05 00:00:00")]

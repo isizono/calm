@@ -659,6 +659,29 @@ def test_rewriting_the_row_does_not_rewind_the_clock_but_delays_the_close(conn):
         assert [c["idle_days"] for c in _candidates(conn)] == found
 
 
+def test_work_open_before_the_change_keeps_the_days_since_its_last_touch(conn):
+    """測り方が変わる前に行を触って延びていた作業は、変わった直後には閉じず、前と同じ日に閉じる。"""
+    target = _activity()
+    _age(target, updated=_ago(days=40))
+    for floor, found in ((DAYS - 1, []), (DAYS, [target])):
+        conn.execute("UPDATE activities SET updated_at = ?, idle_floor_at = ? WHERE id = ?", (*[_ago(days=floor)] * 2, target))
+        conn.commit()
+        assert _candidate_ids(conn) == found
+
+
+@pytest.mark.parametrize(("source", "days", "closes"), [("worker", DAYS - 1, False), ("worker", DAYS, True), ("patrol", 1, True)])
+def test_a_reason_the_worker_wrote_keeps_the_work_open(conn, source, days, closes):
+    """「まだ要る」と止まっているわけを書いた作業は、閾値の日数は閉じない。見回りの書いたわけでは延びない。"""
+    target = _activity()
+    _age(target, updated=_ago(days=40))
+    conn.execute(
+        "UPDATE activities SET stop_reason = '春を待つ', stop_holder = 'human', stop_reason_source = ?, stop_reason_at = ? WHERE id = ?",
+        (source, _ago(days=days), target),
+    )
+    conn.commit()
+    assert bool(_candidate_ids(conn)) is closes
+
+
 def test_a_record_written_for_the_work_is_progress(conn):
     target = _activity()
     _log_for(target)

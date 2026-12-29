@@ -29,9 +29,9 @@ def _stale_oneoff(title: str, days: int = 20) -> int:
     ]
     assert "error" not in update_activity(activity_id, status="in_progress")
     _execute(
-        "UPDATE activities SET updated_at = datetime('now', ?1), created_at = datetime('now', ?1), "
-        "resumed_at = NULL WHERE id = ?2",
-        (f"-{days} days", activity_id),
+        "UPDATE activities SET updated_at = datetime('now', ?), created_at = datetime('now', ?), "
+        "resumed_at = NULL WHERE id = ?",
+        (f"-{days} days", f"-{days} days", activity_id),
     )
     return activity_id
 
@@ -146,9 +146,9 @@ def _stale_work(title: str, days: int = 40, status: str = "pending") -> int:
     if status != "pending":
         assert "error" not in update_activity(activity_id, status=status)
     _execute(
-        "UPDATE activities SET updated_at = datetime('now', ?1), created_at = datetime('now', ?1), "
-        "resumed_at = NULL WHERE id = ?2",
-        (f"-{days} days", activity_id),
+        "UPDATE activities SET updated_at = datetime('now', ?), created_at = datetime('now', ?), "
+        "resumed_at = NULL WHERE id = ?",
+        (f"-{days} days", f"-{days} days", activity_id),
     )
     return activity_id
 
@@ -170,9 +170,9 @@ def _project_work(title: str, days: int, domain: str = "shop") -> int:
         title, "d", [f"domain:{domain}", "intent:fix"], check_in=False
     )["activity_id"]
     _execute(
-        "UPDATE activities SET updated_at = datetime('now', ?1), created_at = datetime('now', ?1), "
-        "resumed_at = NULL WHERE id = ?2",
-        (f"-{days} days", activity_id),
+        "UPDATE activities SET updated_at = datetime('now', ?), created_at = datetime('now', ?), "
+        "resumed_at = NULL WHERE id = ?",
+        (f"-{days} days", f"-{days} days", activity_id),
     )
     return activity_id
 

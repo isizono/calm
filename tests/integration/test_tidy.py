@@ -229,7 +229,7 @@ def test_stalled_work_that_cannot_close_itself_is_a_candidate(monkeypatch):
     touched = _work("説明だけ直した作業", 90)
     _run("UPDATE activities SET updated_at = datetime('now', '-1 day') WHERE id = ?", touched)
     text = _open()
-    assert "90日仕事が進んでいない（題や説明は最近直されている" in text and "残す作業" not in text
+    assert "90日仕事が進んでいない（題や説明が直されたか" in text and "残す作業" not in text
     assert _handouts() == [("close", touched, None)]
     assert _call("get_mechanism_status", name="auto-close")["mechanisms"][0]["kept_domains_stalled"] == {"calm": 1}
     assert "error" not in _call("update_activity", activity_id=touched, status="shelved", stop_reason="春", stop_holder="claude")

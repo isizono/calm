@@ -37,6 +37,7 @@
 | stop_check_seen | TEXT | YES | `NULL` | — |
 | stop_checked_at | TIMESTAMP | YES | `NULL` | — |
 | resumed_at | TIMESTAMP | YES | `NULL` | — |
+| idle_floor_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -56,7 +57,7 @@ CREATE TABLE "activities" (
     CHECK (closed_by IS NULL
            OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
     CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
-    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL, resumed_at TIMESTAMP DEFAULT NULL)
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL, resumed_at TIMESTAMP DEFAULT NULL, idle_floor_at TIMESTAMP DEFAULT NULL)
 ```
 
 </details>

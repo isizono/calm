@@ -11,7 +11,9 @@ staleとprojectは、CALM_AUTOCLOSE_KEEP_DOMAINSに挙げたdomainの作業を�
 
 動きの無い日数は、仕事が進んだ時刻（PROGRESS_SQL）から数える。説明・題・タグの書き直しや関連の整理では
 巻き戻らない。ただし行がTOUCH_GRACE_DAYS日以内に触られた作業は、進んでいなくても閉じず、
-窓に見てもらう（tidy_service）。閉じた1回ごとにauto_closesへ1行残し、入り直されたらそこに時刻を書く。
+窓に見てもらう（tidy_service）。作業者が止まっているわけを書いてから閾値の日数がたっていない作業と、
+進みで測る前から開いていて、行を触った時刻（idle_floor_at）から閾値の日数がたっていない作業も閉じない。
+閉じた1回ごとにauto_closesへ1行残し、入り直されたらそこに時刻を書く。
 
 どちらも判定（find_*、読み取りのみ）と、閉じる処理（close_*）を分ける。判定は保守的で、
 閉じてよいと言い切れないものは閉じない。未判定のgoalには触れない（goalの判定は
@@ -44,6 +46,11 @@ _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
 # 行がこの日数以内に触られた作業は、仕事が進んでいなくても自動では閉じない（閾値がこれより短ければ閾値）
 TOUCH_GRACE_DAYS = 7
+
+# 進んでいなくても自動では閉じない印が、閾値の日数以内に無い（引数は閾値の時刻を2回）。見回り（patrol）が書いた
+# わけは、溜まった作業に一括で付くので数えない
+_NOT_HELD = """COALESCE(a.idle_floor_at, '') <= ?
+              AND NOT (COALESCE(a.stop_reason_source, '') = 'worker' AND COALESCE(a.stop_reason_at, '') > ?)"""
 
 # 仕事が進んだ時刻（activitiesを a の名で引く文に埋める）。起票・開始や再開・窓の動き・結んだ記録の作成・
 # 止めていた問いへの答え・goalの条件の充足のうち一番新しいもの
@@ -378,10 +385,10 @@ def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> l
         f"""
         SELECT id, title, progress_at FROM (
             SELECT a.id, a.title, {PROGRESS_SQL} AS progress_at FROM activities a
-            WHERE {clause} AND {_LAST_TOUCH} <= ? AND a.created_at <= ?
+            WHERE {clause} AND {_LAST_TOUCH} <= ? AND a.created_at <= ? AND {_NOT_HELD}
         ) WHERE progress_at <= ? ORDER BY id
         """,
-        (*status_params, _touch_cutoff(now, days), before, before),
+        (*status_params, _touch_cutoff(now, days), before, before, before, before),
     ).fetchall()
     if not stale:
         return []

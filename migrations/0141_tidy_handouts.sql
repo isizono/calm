@@ -10,11 +10,14 @@
 -- 変更内容（列と表の追加。既存の列は書き換えない）:
 --   - activities.resumed_at: 作業を始めた・閉じた作業を動かし直した時刻。前からある行は、自動で閉じた後に
 --     開いているものだけ updated_at を入れ、ほかはNULL
+--   - activities.idle_floor_at: 自動で閉じるまでの日数を、これより前からは数えない時刻。いま開いている行に updated_at を
+--     入れ、新しい行はNULL。測り方が変わった直後に、行を触ったことで延びていた作業がまとめて閉じないようにする
 --   - auto_closes: サーバーが動きの無さで閉じた1回につき1行。reopened_at は誰かが入り直した時刻。
 --     これまでに閉じた分は、行に残っている最後の1回だけを写す（入り直した時刻は残っていないので updated_at）
 --   - tidy_handouts: 作業を開いた窓に渡した片付け1件。outcome はその後にどうなったか
 
 ALTER TABLE activities ADD COLUMN resumed_at TIMESTAMP DEFAULT NULL;
+ALTER TABLE activities ADD COLUMN idle_floor_at TIMESTAMP DEFAULT NULL;
 
 CREATE TABLE auto_closes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,6 +42,8 @@ ORDER BY closed_at, id;
 
 UPDATE activities SET resumed_at = updated_at
 WHERE closed_by = 'auto' AND status IN ('pending', 'in_progress', 'snoozed');
+
+UPDATE activities SET idle_floor_at = updated_at WHERE status IN ('pending', 'in_progress', 'snoozed');
 
 CREATE TABLE tidy_handouts (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

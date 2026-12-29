@@ -357,7 +357,7 @@ def _closes(conn: sqlite3.Connection, now: datetime, exclude_id: int | None) -> 
         ).fetchone():
             continue
         idle = days_since(now, row["progress_at"])
-        why = "・".join(_BLOCKER_LABELS[b] for b in blockers) or "題や説明は最近直されている"
+        why = "・".join(_BLOCKER_LABELS[b] for b in blockers) or "題や説明が直されたか、止まっているわけが書かれてから日が浅い"
         yield Item("close", row["id"], idle, (
             f"{idle}日仕事が進んでいない（{why}ので、自動では閉じていない）。\n- {format_readable_id(row['id'], row['title'])}\n"
             f'記録と実物を見て、済んでいれば update_activity({row["id"]}, status="completed", closed_by="claude", closed_reason=見たもの)。'
