@@ -2317,6 +2317,44 @@ CREATE TABLE skill_cards (
 
 </details>
 
+### stop_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| warning_id | INTEGER | NO | — | PK |
+| remote | INTEGER | NO | `0` | — |
+| spread | INTEGER | NO | `1` | — |
+| quote | TEXT | YES | — | — |
+| scope | TEXT | YES | — | — |
+| update_kind | TEXT | YES | — | — |
+| update_words | TEXT | YES | — | — |
+| update_at | TIMESTAMP | YES | — | — |
+| update_seen_at | TIMESTAMP | YES | — | — |
+| reply_seen_at | TIMESTAMP | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE stop_notices (
+    warning_id     INTEGER PRIMARY KEY REFERENCES warnings(id) ON DELETE CASCADE,
+    remote         INTEGER NOT NULL DEFAULT 0 CHECK (remote IN (0, 1)),
+    spread         INTEGER NOT NULL DEFAULT 1 CHECK (spread IN (0, 1)),
+    quote          TEXT,
+    scope          TEXT,
+    update_kind    TEXT CHECK (update_kind IS NULL OR update_kind IN ('narrowed', 'changed', 'withdrawn', 'resumed')),
+    update_words   TEXT,
+    update_at      TIMESTAMP,
+    update_seen_at TIMESTAMP,
+    reply_seen_at  TIMESTAMP,
+    CHECK ((quote IS NULL) = (scope IS NULL)),
+    CHECK ((update_kind IS NULL) = (update_at IS NULL))
+)
+```
+
+</details>
+
 ### subject_aliases
 
 | カラム名 | 型 | NULL | デフォルト | PK |

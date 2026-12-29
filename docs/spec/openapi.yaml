@@ -2720,6 +2720,12 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                stop_quote:
+                  default: ''
+                  type: string
+                stop_scope:
+                  default: ''
+                  type: string
               required:
               - activity_id
               type: object

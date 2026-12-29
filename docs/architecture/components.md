@@ -200,7 +200,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
-| `hooks/stop_notice_hook.py` | PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。リモート接続では何もしない |
+| `hooks/stop_notice_hook.py` | SubagentStart・SubagentStop（Claude Codeのみ）、PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。手伝い役（サブエージェント）の道具の前では、親の窓に届けた印を付けずに手伝い役ごとに1回見せ、SubagentStartで手伝い役が動いている印を付け、SubagentStopで消す。範囲が別の範囲か全部に変わった知らせは止める指示として拒否して見せ、範囲を絞った・取り下げた・再開した知らせと相手の返事は、拒否せず文脈として見せる。リモート接続では何もしない |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
@@ -266,7 +266,8 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
                        → 状態クリア / compact時の立ち位置表示（Codexは常時の振る舞いの全文と他の題の一覧も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
                        → ask_recheck_hook（AskUserQuestion限定）→ 人が前に答えた問いなら1回だけblock
-                       → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる）
+                       → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる。手伝い役には別に1回）
+SubagentStart / Stop  → stop_notice_hook → 手伝い役が動いている印を付ける / 消す
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
 Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは次の節の一覧にあるものだけ。終わり際のチェックインは、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）

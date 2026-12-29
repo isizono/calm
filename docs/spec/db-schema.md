@@ -786,6 +786,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 - `off_target`は、返事が「当たっていない」（関係ない作業に当たった警告）の印。`verdict`は`compatible`のまま持つので、両立するかだけを見る読み手は変えなくてよい
 - `match_kind`は、相手の欄を見つけた条件: `line`（同じ線の作業）・`superseded`（置き換える決定の作業）・`near`（記録の近さ）。人の指示で止めた行と、この列を足す前の行はNULL
+- 人の止める知らせ（`human_words`のある行）では、書いた窓の欄は止めた窓の欄で、返事の代わりに止める範囲を求める。範囲・続き・返事を見せた印は`stop_notices`（3.57節）に持つ。知らせが取り下げられるか人が再開すると、届いていて返事の無い行にサーバーが`answered_in_conversation_at`を付ける（このとき`replied_session_id`はNULL）
 - `window_kind`は、書いた・届いた・返した・閉じた窓のうち最後に分かったものの種類: `claude_code`・`headless`・`codex`・`remote`（リモートサーバーに起動器でつないだ窓）・`unlisted`（`sessions`に無い窓）・`unidentified`（窓の識別が無い呼び出し）・`other`。まだ誰にも届いていない相手の欄はNULL
 - `last_shown_at`は返事待ちを最後に見せた時刻（1分に1回まで書く）。`read_at`は、届いた後にその窓が始めたCALMの呼び出しがあった時刻（読まれた印）。どちらも無返事の結末を分けるために使う
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
@@ -979,6 +980,24 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0134_conflict_pairs
 
 カラム一覧・インデックス: `db-schema-tables.md` の `conflict_pairs`・`conflict_replies`・`conflict_rechecks` 節参照。
+
+### 3.57 stop_notices
+
+人の止める知らせの行（`warnings`の`human_words`のある行）1件につき1行の付け足し。止めた窓の欄（`role='writer'`）と、宛先の作業ごとの欄（`role='partner'`）の両方に置く。動きは`mcp-tools.md`の4.1w節。
+
+補足:
+- `remote`は、人の発言の控えが無い窓が伝えた言葉の印。そのとき`warnings.human_words`は発言の全文ではなく、その窓が返した一節
+- `spread`は、下の作業と手伝い役にも届ける知らせか。0なら止めた作業に入っている別の窓だけに届けていて、範囲が返ると1になる
+- `quote`・`scope`は止めた窓が返した一節と範囲。両方NULLならまだ返っていない（全部が止まる）。同じ決定の行はすべて同じ値を持つ
+- `update_*`は、知らせを読んだ窓に伝える続き: `narrowed`（範囲を絞った）・`changed`（前に読んだ範囲が別の範囲か全部に変わった。止める指示として見せる）・`withdrawn`（取り下げた）・`resumed`（人が再開した。`update_words`に人の言葉）。1行に1つだけ持ち、新しい続きが前の続きを上書きする。`update_seen_at`は相手の窓に見せた時刻。止めた窓の欄の`update_kind`は、知らせがもう効いていない印として使う
+- `reply_seen_at`は、相手の返事（`warnings.reason`）を止めた窓に見せた時刻。返事を書き直すとNULLに戻る
+- 取り下げ・再開のとき、まだ誰も読んでいない相手の欄は`warnings`ごと消す。読まれた後で返事の無い欄には`answered_in_conversation_at`を付け、以後は返事を求めず、返さなかったとも数えない。取り下げでは、サーバーが残した決定も取り消す
+- 手伝い役（サブエージェント）に見せた印はここに持たない（hookの状態ファイルに、手伝い役ごとに持つ）
+- この表を足す前からある止める知らせには行が無い。範囲も続きも運ばない
+
+関連 migration: 0135_stop_notices
+
+カラム一覧・インデックス: `db-schema-tables.md` の `stop_notices` 節参照。
 
 ## 4. 関係メカニズム
 
