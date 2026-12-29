@@ -18,8 +18,9 @@
 --     - request_delivered_at / request_delivered_session_id: 頼みを届けた時刻と窓
 --   board_replies
 --     - session_id: 返事を書いた窓（分からなければNULL）。自分の書いた返事を自分に届けないために使う
---     - delivered_at / delivered_session_id: 返事を届けた時刻と窓
+--     - delivered_at / delivered_session_id: 返事を届けた時刻と窓（窓を見分けられない接続に届けたら空文字）
 --   既にある返事には届けた時刻を入れる（変更の前の返事を、まとめて届けないため）。
+--   窓はNULLのままにし、返事で待っている窓を起こす動きと記録役の引き取りは、前の返事でも続ける。
 
 ALTER TABLE board_questions ADD COLUMN reply_by TIMESTAMP;
 ALTER TABLE board_questions ADD COLUMN reply_by_told_at TIMESTAMP;

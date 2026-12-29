@@ -417,7 +417,7 @@ def _board_posts(
               JOIN board_questions q ON q.log_id = r.question_log_id
               JOIN discussion_logs p ON p.id = r.log_id
               JOIN discussion_logs ql ON ql.id = q.log_id
-             WHERE {OPEN_QUESTION_SQL} AND {window} AND r.delivered_at IS NULL
+             WHERE {OPEN_QUESTION_SQL} AND {window} AND r.delivered_session_id IS NULL
             UNION ALL
             SELECT p.id, p.title, q.log_id, p.title, q.session_id, q.activity_id, q.asked_to, 0, NULL
               FROM board_questions q

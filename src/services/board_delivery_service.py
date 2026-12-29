@@ -38,6 +38,8 @@ _ROUTES_MAX = 2
 _REPLY_DAYS = 7
 _EXCERPT_CHARS = 400
 _TITLE_CHARS = 80
+# 窓を見分けられない接続に届けたときの、届けた窓の値（NULLは、どの窓にもまだ届けていない印）
+_UNIDENTIFIED = ""
 
 # 宛先に選んだ理由（routed_match）と、頼みに添える言葉
 MATCH_REASONS = {
@@ -204,11 +206,26 @@ def _near_activities(question_id: int) -> list[int]:
     ]
 
 
+def _in_same_domain(conn: sqlite3.Connection, activity_ids: list[int], topic_id: int | None) -> list[int]:
+    """話題とdomainタグが重なる作業だけを、順を保って残す。"""
+    shared = {
+        r["activity_id"]
+        for r in conn.execute(
+            "SELECT DISTINCT at.activity_id FROM activity_tags at JOIN topic_tags tt ON tt.tag_id = at.tag_id "
+            "JOIN tags t ON t.id = at.tag_id "
+            f"WHERE t.namespace = 'domain' AND tt.topic_id = ? AND at.activity_id IN ({_marks(activity_ids)})",
+            (topic_id, *activity_ids),
+        )
+    }
+    return [i for i in activity_ids if i in shared]
+
+
 def choose_answerer(conn: sqlite3.Connection, question: sqlite3.Row) -> tuple[int, str] | None:
     """問いに答えを頼む作業1つと、選んだ理由。
 
     つながりの強い順（名指し・同じ作業・同じ流れ・同じ話題・内容の近さ）に見て、開いている窓の
     ある作業を先に選ぶ。無ければ、これから窓が入るかもしれない作業のうち最もつながりの強いもの。
+    内容の近さだけで選ぶのは同じdomainの作業に限る（別のプロジェクトの窓に、問いの本文を出さない）。
     """
     asker_talk = conn.execute(
         "SELECT cli_session_id FROM sessions WHERE session_id = ?", (question["session_id"],)
@@ -230,13 +247,16 @@ def choose_answerer(conn: sqlite3.Connection, question: sqlite3.Row) -> tuple[in
         "AND target_type = 'topic' AND relation_type = 'belongs_to'",
         (question["log_id"],),
     ).fetchone()
+    topic_id = topic["target_id"] if topic else None
     called = _called_activity(conn, question["asked_to"])
+    # 問いを出した窓がもう無ければ、同じ作業の窓は返事を受け取って締める側になる
+    asker_gone = _asker_is_gone(conn, question["session_id"], _live_windows(conn))
     tiers = (
         ("called", lambda: [called] if called else []),
-        ("same", lambda: [home] if home in live else []),
+        ("same", lambda: [home] if home in live and not asker_gone else []),
         ("line", lambda: get_line_activity_ids(conn, home) if home else []),
-        ("topic", lambda: [r["id"] for r in board_service.open_activities_near_topic(conn, topic[0])] if topic else []),
-        ("near", lambda: _near_activities(question["log_id"])),
+        ("topic", lambda: [r["id"] for r in board_service.open_activities_near_topic(conn, topic_id)] if topic_id else []),
+        ("near", lambda: _in_same_domain(conn, _near_activities(question["log_id"]), topic_id)),
     )
     fallback: tuple[int, str] | None = None
     for match, candidates in tiers:
@@ -273,8 +293,9 @@ def route_waiting_questions(conn: sqlite3.Connection) -> bool:
              ORDER BY q.log_id LIMIT {_ROUTES_MAX}""",
         (wait, wait),
     ).fetchall()
-    for row in rows:
-        target = choose_answerer(conn, row)
+    # 近さの検索の間ほかの書き込みを待たせないよう、選び終えてから書く
+    chosen = [(row, choose_answerer(conn, row)) for row in rows]
+    for row, target in chosen:
         conn.execute(
             "UPDATE board_questions SET routed_activity_id = ?, routed_match = ?, routed_at = CURRENT_TIMESTAMP "
             "WHERE log_id = ?",
@@ -287,7 +308,7 @@ def _requests_for(conn: sqlite3.Connection, caller: _Caller) -> list[dict]:
     if caller.activity_id is None:
         return []
     rows = conn.execute(
-        f"""SELECT q.log_id, ql.title, ql.content, q.routed_match, q.session_id AS asker,
+        f"""SELECT q.log_id, ql.title, ql.content, q.routed_match, q.session_id AS asker, q.activity_id,
                    CAST((julianday('now') - julianday(ql.created_at)) * 1440 AS INTEGER) AS minutes,
                    (SELECT target_id FROM relations WHERE source_type = 'log' AND source_id = q.log_id
                      AND target_type = 'topic' AND relation_type = 'belongs_to') AS topic_id
@@ -297,7 +318,15 @@ def _requests_for(conn: sqlite3.Connection, caller: _Caller) -> list[dict]:
              ORDER BY q.log_id""",
         (caller.activity_id,),
     ).fetchall()
-    return [dict(r) for r in rows if r["asker"] not in caller.own_ids]
+    requests = [dict(r) for r in rows if r["asker"] not in caller.own_ids]
+    if any(r["activity_id"] == caller.activity_id for r in requests):
+        # 問いを出した窓がもう無い作業では、この窓が締める側。自分の側の問いに答えを頼まない
+        live = _live_windows(conn)
+        requests = [
+            r for r in requests
+            if r["activity_id"] != caller.activity_id or not _asker_is_gone(conn, r["asker"], live)
+        ]
+    return requests
 
 
 # ---- 載せる文 ----
@@ -381,7 +410,7 @@ def take_notice(conn: sqlite3.Connection, session_id: str | None, opened_activit
         conn, caller, _undelivered_replies(conn, caller, takes_over), REPLIES_MAX,
         "UPDATE board_replies SET delivered_at = CURRENT_TIMESTAMP, delivered_session_id = ? "
         "WHERE delivered_at IS NULL AND log_id = ?",
-        (session_id,), "board",
+        (session_id or _UNIDENTIFIED,), "board",
     )
     due = _take(
         conn, caller, _overdue_questions(conn, caller, takes_over), DUE_MAX,
@@ -392,7 +421,7 @@ def take_notice(conn: sqlite3.Connection, session_id: str | None, opened_activit
         conn, caller, requests, REQUESTS_MAX,
         "UPDATE board_questions SET request_delivered_at = CURRENT_TIMESTAMP, request_delivered_session_id = ? "
         "WHERE request_delivered_at IS NULL AND log_id = ?",
-        (session_id,), None,
+        (session_id or _UNIDENTIFIED,), None,
     )
     if not (replies or due or requests):
         return None

@@ -164,7 +164,7 @@ def _unsettled(conn, pickup_from: float) -> list[tuple[str, int, float]]:
           FROM board_replies r
           JOIN board_questions q ON q.log_id = r.question_log_id
           JOIN discussion_logs p ON p.id = r.log_id
-         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL AND r.delivered_at IS NULL
+         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL AND r.delivered_session_id IS NULL
            AND p.created_at >= {since} AND p.created_at >= datetime(?, 'unixepoch')
          ORDER BY p.id
         """,

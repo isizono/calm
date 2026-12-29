@@ -833,6 +833,20 @@ class TestBoardWake:
 
         assert _wait(A, reply_then_call) == (0, "")
 
+    def test_reply_marked_by_the_upgrade_still_wakes_the_asker(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+
+        def reply_before_the_upgrade():
+            r = _post(topic, None, "[b] 返事", reply_to=q)
+            conn = get_connection()
+            conn.execute("UPDATE board_replies SET delivered_at = CURRENT_TIMESTAMP WHERE log_id = ?", (r,))
+            conn.commit()
+            conn.close()
+
+        assert _wait(A, reply_before_the_upgrade)[0] == 2
+
     def test_question_past_its_deadline_wakes_the_asker_once(self, clis):
         act, topic = _activity(), _board()
         me = _window(clis, A, act)

@@ -213,6 +213,8 @@ def test_connection_without_identity_receives_when_it_opens_the_work(window, sce
 
     assert call(window, None) is None
     assert "右" in call(window, None, "check_in", {"activity_id": scene["home"]})
+    # 見分けられない接続に届いた分も、届いた数に入る
+    assert sql("SELECT delivered_session_id FROM board_replies")[0][0] == ""
     assert call(window, None, "check_in", {"activity_id": scene["home"]}) is None
 
 
@@ -303,6 +305,33 @@ def test_question_close_in_content_is_asked_when_nothing_is_linked(window, scene
 
     assert call(window, "far") is None
     assert delivery.MATCH_REASONS["near"] in call(window, "other")
+
+
+def test_question_text_is_not_pushed_to_another_project_by_content_alone(window, scene):
+    other_project = add_activity(
+        title="別のプロジェクト", description="説明", tags=["domain:bakery", "intent:discuss"], check_in=False
+    )["activity_id"]
+    entered("outsider", other_project)
+    q = post(scene["board"], "asker", "どっち？", question_to="なし")
+    _vector("log", q, 1.0)
+    _vector("activity", other_project, 1.0)
+    aged(q, 60)
+
+    assert call(window, "outsider") is None
+    assert sql("SELECT routed_at IS NOT NULL, routed_activity_id FROM board_questions")[0][:] == (1, None)
+
+
+@pytest.mark.parametrize("asker", ["asker", None])
+def test_window_that_took_over_the_question_is_not_asked_to_answer_it(window, scene, asker):
+    add_relation("topic", scene["origin"], [{"type": "activity", "ids": [scene["home"]]}])
+    entered("successor", scene["home"])
+    call(window, None, "check_in", {"activity_id": scene["home"]})
+    q = post(scene["board"], asker, "どっち？", question_to="なし")
+    ended("asker")
+    aged(q, 60)
+
+    assert call(window, "successor") is None
+    assert call(window, None, "check_in", {"activity_id": scene["home"]}) is None
 
 
 def test_called_window_is_asked_first(window, scene, tmp_path):
