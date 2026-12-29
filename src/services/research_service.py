@@ -119,7 +119,7 @@ def missing_evidence_text(material_id: int, content: str) -> str | None:
         what = (
             "結論ごとの見た元と確かめ方の行がありません（資料は保存できています）。あとで読む窓が、信じるか"
             f"調べ直すかを決められません。update_material(material_id={material_id}, mode=\"append\") で、"
-            f"次の形の行を足してください。\n{_FORMAT}"
+            f"次の形の行を足してください（見出しに # や ** を付けると読み取れません）。\n{_FORMAT}"
         )
     else:
         short = [(line["raw"], missing) for line in lines if (missing := evidence_missing(line))]
@@ -129,7 +129,8 @@ def missing_evidence_text(material_id: int, content: str) -> str | None:
         more = f"\nほか{len(short) - 5}行" if len(short) > 5 else ""
         what = (
             f"検証の行に欠けている物があります（資料は保存できています）。\n{listed}{more}\n"
-            f"行を次の形に直し、本文の全体を update_material(material_id={material_id}, content=…) に渡してください。\n{_FORMAT}"
+            f"行を次の形に直し、本文の全体を update_material(material_id={material_id}, content=…) に渡してください"
+            f"（渡した文で置き換わるので、全体が手元に無ければ get_material で読んでから）。\n{_FORMAT}"
         )
     return (
         f"{head}{what}\n"

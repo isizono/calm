@@ -178,6 +178,31 @@ class TestLines:
         assert evidence_missing(line) == ["見た日"]
 
 
+    @pytest.mark.parametrize(("line", "expected"), [
+        # 記事の公開日やURLの中の日付、結論の中の日付は見た日ではない
+        ("X / https://b.example/2020-01-05/post / 記事の主張 / 2026-12-01", ("claim", "2026-12-01", [])),
+        ("X / https://b.example/2020-01-05/post / 記事の主張", ("claim", None, ["見た日"])),
+        ("X / 記事A（2024-03-01公開） / 記事の主張", ("claim", None, ["見た日"])),
+        ("X / 2024-03-01の記事 / 記事の主張 / 2026-12-01", ("claim", "2026-12-01", [])),
+        ("X / 2024-03-01に公開された記事 / 記事の主張", ("claim", None, ["見た日"])),
+        ("X / 記事A / 記事の主張（2026-12-01）", ("claim", "2026-12-01", [])),
+        # 見た元が確かめ方に似た語でも取り違えない
+        ("X / 試した人のブログ / 記事の主張 / 2026-12-01", ("claim", "2026-12-01", [])),
+        ("X / 公式の記載 / 試した / 2026-12-01", ("tried", "2026-12-01", [])),
+        ("X / 手元 / **試した** / 2026-12-01", ("tried", "2026-12-01", [])),
+        # 型をそのまま写した行と、確かめ直す日の「なし」
+        ("X / 記事A / 試した か 記事の主張 / 2026-12-01", (None, "2026-12-01", ["試したか記事の主張か"])),
+        ("X / 試した / 2026-12-01 / 確かめ直す日 なし", ("tried", "2026-12-01", ["見た元"])),
+    ])
+    def test_reads_each_field_for_what_it_is(self, line, expected):
+        (got,) = parse_evidence(f"検証:\n- {line}")
+        assert (got["basis"], got["date"], evidence_missing(got)) == expected
+
+    def test_a_free_line_keeps_its_date(self):
+        (got,) = parse_evidence("検証: 実機で起動 / 1355637 2026-12-01")
+        assert got["date"] == "2026-12-01"
+
+
 class TestAge:
     def test_age_line(self):
         assert research_service.age_line(GOOD, date(2026, 12, 29)) == (
