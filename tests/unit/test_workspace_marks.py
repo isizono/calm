@@ -9,11 +9,13 @@ import json
 from src.infra.cli_session import CLAUDE_SESSIONS_DIR_ENV
 from src.infra.marks_protocol import decode_header
 from src.infra.workspace_marks import (
+    MIN_SEND_INTERVAL_SEC,
     RESEND_INTERVAL_SEC,
     ConversationFolders,
     WorkspaceMarks,
     collect_git_marks,
 )
+from src.middleware.session_marks_middleware import MIN_APPLY_INTERVAL_SEC
 
 
 class _Clock:
@@ -118,6 +120,27 @@ class TestWhenToSend:
         assert marks.header_for_tool_call() is None
         clock.now += 20
         assert decode_header(marks.header_for_tool_call())["branch"] == "feature-x"
+
+    def test_change_right_after_a_send_waits_until_the_server_can_write_it(self):
+        clock = _Clock()
+        outputs = dict(_REPO_OUTPUTS)
+        marks = _marks(clock, outputs=outputs)
+        marks.start()
+        clock.now += 14
+        assert decode_header(marks.header_for_tool_call())["branch"] == "shared-awareness"
+
+        # 集め直しは済んだが、前に送ってから3秒。今送るとサーバーに捨てられる
+        outputs[("rev-parse", "--abbrev-ref", "HEAD")] = "feature-x\n"
+        clock.now += 3
+        assert marks.header_for_tool_call() is None
+
+        clock.now += MIN_SEND_INTERVAL_SEC - 3
+        assert decode_header(marks.header_for_tool_call())["branch"] == "feature-x"
+
+    def test_send_interval_is_longer_than_the_servers_write_interval(self):
+        assert MIN_SEND_INTERVAL_SEC > MIN_APPLY_INTERVAL_SEC, (
+            "サーバーの書く間隔を延ばしたら、launcherの MIN_SEND_INTERVAL_SEC もそれより長くする"
+        )
 
     def test_resends_after_interval_and_after_reconnect(self):
         clock = _Clock()
