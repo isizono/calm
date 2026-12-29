@@ -68,7 +68,8 @@ _CUES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
 
 _ROUTE = (
     'context の route は A=記録に無かった（引いても出ない）、B=記録はあったがこの窓に届いていなかった、'
-    'C=届く所にあったのに見なかった。迷ったら search で前の答えを引いてから決める'
+    'C=届く所にあったのに見なかった。search で前の答えを引いてから決める。'
+    'refs には前の答えの記録を入れる（B・C では必須。A では要らず、detail に人の答えを書く）'
 )
 
 _BODY = {
@@ -76,7 +77,7 @@ _BODY = {
         "人の今の発言は、一度答えたことをもう一度言わされた合図（二度聞き）です。"
         "言わせたのがこの窓でも前の窓でも、聞き返しの台帳に1件積みます: "
         'report_signal(kind="precedent_miss", summary="二度聞き: <人にもう一度言わせた事柄を1行>", '
-        'detail="<人がもう一度言った中身の要点。前に答えた記録が分かればその題>", '
+        'detail="<人がもう一度言った答えの要点>", refs=[{"type": "decision", "id": <前の答え>}], '
         'context={"route": "A"|"B"|"C", "type": "answer"|"fact"|"instruction"|"lesson", '
         '"in_line": true|false})。' + _ROUTE + "。"
     ),
@@ -89,6 +90,7 @@ _BODY = {
         "人の今の発言は、食い違いを人が先に見つけたという合図です。"
         '台帳に1件積みます: report_signal(kind="custom:human_found_conflict", '
         'summary="人が先に見つけた食い違い: <何と何が食い違うかを1行>", detail="<人の言った要点>", '
+        'refs=[<食い違う両方の記録>], '
         'context={"route": "A"|"B"|"C"})。' + _ROUTE + "。"
     ),
 }

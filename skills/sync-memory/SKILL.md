@@ -334,7 +334,7 @@ description: "「sync-memory改善」トピックで議論中。決定事項の�
 3. 個別の `search` 呼び出しは発生しない（手順2に集約済み）
 4. 候補ごとの `candidate.degraded`（内部で行われた `search` バッチ呼び出しの `degraded` を候補単位に反映したもの）で `degraded=true` のときは判定を保守側に倒す（該当候補についてはprecedent_miss記録を行わない。skipした事実は完了報告に一行残す）
 5. 候補ごとの `top_hits`（閾値は本ステップ末尾の実装ノート参照。`detect_reask_candidates`が内部で閾値判定済み）を「高類似ヒット」として扱う。高類似ヒットが1件もない候補は判定・記録の対象外とする。高類似ヒットがある候補についてのみ、Claudeが「この既存記録があれば、この聞き返しはそもそも不要だったか」を判定する。この判定はClaudeの主観判断であり、同じ候補・同じ既存記録でも判定がぶれうる
-6. yes判定のみ `report_signal(kind="precedent_miss", summary=..., detail=..., refs=[高類似ヒットの各id], context={"missed_ids": [...]})` を呼ぶ。summaryのフォーマットは下記参照（dedup fingerprintの安定性のため決定論的な文字列に固定する）
+6. yes判定のみ `report_signal(kind="precedent_miss", summary=..., detail=..., refs=[高類似ヒットの各id], context={"route": "B"|"C"})` を呼ぶ。`route` は原因で、この会話の検索・取得の結果にその記録が出ていたなら `C`（見なかった）、出ていなければ `B`（届いていなかった）。summaryのフォーマットは下記参照（dedup fingerprintの安定性のため決定論的な文字列に固定する）
 7. 判定ログ（候補text・ヒットid・判定結果）は本ステップ内では保存しない（signal_events側のcontextに集約される）
 
 **記録で答えられない性質の候補は除外する:**

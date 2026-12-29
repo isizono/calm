@@ -429,6 +429,7 @@ def update_signal(
     status: str,
     promoted_type: str | None = None,
     promoted_id: int | None = None,
+    fix: str | None = None,
 ) -> dict:
     """シグナルのトリアージ状態を遷移する。
 
@@ -445,6 +446,9 @@ def update_signal(
         status: 遷移先status（new/triaged/promoted/dismissed）
         promoted_type: 昇格先エンティティ種別（'topic'|'activity'|'decision'|'log'|'material'）
         promoted_id: 昇格先エンティティID
+        fix: 二度聞き・人が先に見つけた食い違いを直して閉じるとき、何をどう直したか。
+            原因の付いた行では、記録に無かったなら人の決定への昇格、ほかは fix が無いと閉じられない
+            （repeat_question_service.check_close）
 
     Returns:
         {"signal": {...}}（更新後の行。get_signalsと同様idをid_rawへ退避し
@@ -481,7 +485,7 @@ def update_signal(
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT id, status, fingerprint FROM signal_events WHERE id = ?", (signal_id,)
+            "SELECT * FROM signal_events WHERE id = ?", (signal_id,)
         ).fetchone()
         if row is None:
             return {
@@ -509,6 +513,12 @@ def update_signal(
                     }
                 }
 
+        # 循環import回避（repeat_question_service はこのモジュールに積む）
+        from src.services import repeat_question_service
+
+        if short := repeat_question_service.check_close(conn, row, status, (promoted_type, promoted_id), fix):
+            return {"error": {"code": "VALIDATION_ERROR", "message": short}}
+
         if promoted_type is not None:
             table = PROMOTED_ENTITY_TABLE[promoted_type]
             exists = conn.execute(
@@ -533,6 +543,11 @@ def update_signal(
             conn.execute(
                 "UPDATE signal_events SET status = ? WHERE id = ?",
                 (status, signal_id),
+            )
+        if row["kind"] in repeat_question_service.REPEAT_KINDS and status in ("triaged", "promoted"):
+            conn.execute(
+                "UPDATE signal_events SET context = ? WHERE id = ?",
+                (repeat_question_service.close_context(row["context"], fix), signal_id),
             )
         conn.commit()
 
