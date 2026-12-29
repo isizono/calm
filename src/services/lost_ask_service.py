@@ -179,7 +179,8 @@ def _fix_lines(conn: sqlite3.Connection, row: sqlite3.Row) -> list[str]:
 def _block_fixes(conn: sqlite3.Connection, args: dict, activity_ids: list[int]) -> list[str]:
     if args.get("kind") == "meta" and not args.get("blocks"):
         return []
-    given = args.get("blocks") if isinstance(args.get("blocks"), list) else []
+    blocks = args.get("blocks")
+    given = blocks if isinstance(blocks, list) else []
     existing = _existing_activities(conn, given)
     missing = [b for b in given if b not in existing]
     remove = f"blocksの{missing}は作業のidではないので外す。" if missing else ""
