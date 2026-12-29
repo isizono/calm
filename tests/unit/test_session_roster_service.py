@@ -115,6 +115,18 @@ class TestNearbySessions:
 
         assert sorted(((e["harness"] or ""), (e["host"] or "")) for e in result) == [("", ""), ("codex", "h1")]
 
+    def test_remote_caller_does_not_see_its_own_old_reconnect_row(self, temp_db):
+        """リモートのつなぎ直しで残った自分の古い行は、近くのセッションに出さない。"""
+        topic = _topic("t")
+        mine = _activity("mine", topic)
+        _session("old-conn", mine, kind="ephemeral", harness="claude_code", host="mac", moved_seconds_ago=300)
+        _session("other-machine", mine, kind="ephemeral", harness="claude_code", host="linux", moved_seconds_ago=60)
+        _session("me", mine, kind="ephemeral", harness="claude_code", host="mac")
+
+        result = _nearby(mine)
+
+        assert [(e["host"], e["idle_min"]) for e in result] == [("linux", 1)]
+
     def test_excludes_self_ended_and_idle_sessions(self, temp_db):
         topic = _topic("t")
         mine = _activity("mine", topic)

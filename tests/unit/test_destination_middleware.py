@@ -613,7 +613,7 @@ class TestGoalPathOnly:
         """boardタグ付きトピックへの投稿は、そこで作業中の生きたセッションがいても応答を変えず、何も残さない。"""
         board_topic_id = _make_board_topic("Design Discussion")
         _seed_alive("other", _make_board_activity(board_topic_id, "Design Discussion Activity"))
-        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください"}])
+        log_result = add_logs([{"topic_id": board_topic_id, "content": "[self] 意見ください", "notice": True}])
         assert not log_result["errors"], log_result
         tool_result = ToolResult(structured_content=log_result)
         before = copy.deepcopy(tool_result.structured_content)

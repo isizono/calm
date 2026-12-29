@@ -262,6 +262,17 @@ def test_window_closing_counts_its_unanswered_warnings(line):
     assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
 
 
+def test_idle_remote_window_closed_by_the_sweep_counts_its_unanswered_warnings(line):
+    # 心拍の無い接続の行はunregisterが来ず、動きの無い行を閉じる掃除だけが閉じる
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+    _sql("UPDATE sessions SET last_tool_call_at = datetime('now', '-61 minutes') WHERE session_id = 'win-b'")
+    _sql("UPDATE sessions SET last_tool_call_at = CURRENT_TIMESTAMP WHERE session_id = 'win-a'")
+
+    assert session_ledger_service.close_idle_sessions() == 1
+
+    assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
+
+
 def test_window_closing_counts_even_if_a_killed_window_row_on_the_same_work_is_left_open(line):
     # 前に殺された窓の行は、心拍が途絶えたまま ended_at が空で残る。生きていないので作業宛ての分を預けない
     _session("win-b-killed", line["b"])

@@ -4,6 +4,8 @@
 実DB(temp_db)で確かめる。時刻は注入した時計で進める。
 """
 import asyncio
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -67,6 +69,15 @@ def _backdate_tool_call(session_id: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def _wait_until(condition) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def _call(middleware: SessionTouchMiddleware) -> str:
@@ -160,6 +171,32 @@ class TestBackgroundWriter:
                 break
             asyncio.run(asyncio.sleep(0.02))
         assert _rows() == [("bg-1", "ephemeral", 1)]
+
+    def test_loop_survives_an_unexpected_failure(self, temp_db, monkeypatch):
+        """掃除が想定外の例外で落ちても、別スレッドは生きていて次の書き込みを済ませる。"""
+        recorder = ToolCallTouchRecorder()
+        failures = []
+
+        def sweep_once_broken():
+            if not failures:
+                failures.append(1)
+                raise RuntimeError("unexpected")
+
+        monkeypatch.setattr(recorder, "_maybe_sweep", sweep_once_broken)
+        recorder.note("first", "bridge")
+        assert _wait_until(lambda: failures)
+        recorder.note("second", "bridge")
+        assert _wait_until(lambda: len(_rows()) == 2)
+
+    def test_dead_thread_is_restarted_on_next_write(self, temp_db):
+        recorder = ToolCallTouchRecorder()
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        recorder._thread = dead
+        recorder.note("s1", "bridge")
+        assert _wait_until(_rows)
+        assert recorder._thread is not dead
 
 
 class TestMiddleware:

@@ -6,7 +6,7 @@ register/mark_ended/record_checkinのDB書き込み契約のみを実DB(temp_db)
 import threading
 
 from src.db import get_connection
-from src.services import session_ledger_service
+from src.services import ask_handover_service, session_ledger_service
 
 
 def _fetch_row(session_id: str) -> dict:
@@ -668,6 +668,22 @@ class TestCloseIdleSessions:
         session_ledger_service.touch_tool_calls([("r1", "ephemeral")])
 
         assert _fetch_row("r1")["ended_at"] is None
+
+
+class TestLiveSessionRows:
+    def test_remote_row_is_live_only_until_the_idle_timeout(self, temp_db):
+        """心拍の無い行は、閉じる掃除がまだ走っていなくても、最後のツール呼び出しから1時間で生きた窓に数えない。"""
+        session_ledger_service.touch_tool_calls([("quiet", "ephemeral"), ("busy", "ephemeral")])
+        _backdate("quiet", "last_tool_call_at", 3700)
+        _backdate("busy", "last_tool_call_at", 3000)
+
+        conn = get_connection()
+        try:
+            live = {row["session_id"] for row in ask_handover_service.live_session_rows(conn)}
+        finally:
+            conn.close()
+
+        assert live == {"busy"}
 
 
 class TestRecordCheckinCreatesRow:

@@ -57,6 +57,27 @@ class TestGetCallerLedgerIdentity:
         monkeypatch.setattr(session_identity, "_ephemeral_session_id", lambda: "ephemeral-session-id")
         assert session_identity.get_caller_ledger_identity() is None
 
+    def test_resolved_once_per_request(self, monkeypatch):
+        """1回のツール呼び出しで何度呼ばれても、ヘッダーを読むのはリクエストごとに1回。"""
+        calls = []
+
+        def counting_headers(include_all=False, include=None):
+            calls.append(1)
+            return {session_identity.BRIDGE_SESSION_HEADER: "bridge-1"}
+
+        monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
+        monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", counting_headers)
+        first, second = type("Req", (), {"scope": {}})(), type("Req", (), {"scope": {}})()
+        current = [first]
+        monkeypatch.setattr("fastmcp.server.dependencies.get_http_request", lambda: current[0])
+
+        assert session_identity.get_caller_ledger_identity() == ("bridge-1", "bridge")
+        assert session_identity.get_caller_ledger_identity() == ("bridge-1", "bridge")
+        assert len(calls) == 1
+        current[0] = second  # 次のリクエストでは読み直す
+        assert session_identity.get_caller_ledger_identity() == ("bridge-1", "bridge")
+        assert len(calls) == 2
+
 
 class TestGetCallerSessionId:
     def test_returns_header_value_when_present(self, monkeypatch):
