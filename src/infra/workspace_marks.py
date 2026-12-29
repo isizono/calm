@@ -18,7 +18,8 @@ launcher自身の作業フォルダはプラグインのルートなので使わ
 
 集めるのは別スレッドで、ツール呼び出しを送るときに（間引いて）頼む。送るのは中身が
 変わったとき、接続し直したとき、前に送ってから RESEND_INTERVAL_SEC 経ったとき
-（サーバーの再起動で覚えていた値が失われても戻るように）だけ。
+（サーバーの再起動で覚えていた値が失われても戻るように）だけ。接続し直したときのほかは、
+前に送ってから MIN_SEND_INTERVAL_SEC 空ける。
 """
 from __future__ import annotations
 
@@ -48,6 +49,9 @@ _NO_WINDOW_FLAGS = 0x08000000 if sys.platform == "win32" else 0
 REFRESH_INTERVAL_SEC = 15.0
 # 中身が変わらなくても送り直す間隔
 RESEND_INTERVAL_SEC = 600.0
+# 前に送ってから次を送るまでの間隔の下限。サーバーは同じ窓の目印を10秒に1回しか書かず、間に届いた分は
+# 捨てるので、それより長く空ける（短いと、捨てられた変化を「送った」と覚えて RESEND_INTERVAL_SEC まで送らない）
+MIN_SEND_INTERVAL_SEC = 15.0
 
 GitRunner = Callable[[str, list[str]], str | None]
 
@@ -299,6 +303,12 @@ class WorkspaceMarks:
         self._request_refresh(now)
         with self._lock:
             if self._current is None:
+                return None
+            if (
+                self._last_sent is not None
+                and self._last_sent_at is not None
+                and now - self._last_sent_at < MIN_SEND_INTERVAL_SEC
+            ):
                 return None
             payload = {**self._current, "cwd_miss": self._cwd_miss}
             if self._cwd_miss > 0:
