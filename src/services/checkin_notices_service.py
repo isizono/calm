@@ -695,6 +695,9 @@ def _mark_shown(key: str | None) -> None:
 # 呼び出し元の特定とは別に、手元のサーバーの起動処理だけが真にする
 heal_habit_projection = False
 
+# 動いているサーバーの版。起動の処理が入れる（起動しない呼び出しではNoneのまま、応答に出さない）
+server_version: str | None = None
+
 
 def _heal_habit_projection(conn) -> None:
     try:
@@ -759,8 +762,10 @@ def _health_warning() -> str | None:
 
 
 def attach_checkin_extras(result: dict) -> None:
-    """check_inの成功応答のenvに alerts・dashboard・notices を足す（in-place）。"""
+    """check_inの成功応答のenvに server_version・alerts・dashboard・notices を足す（in-place）。"""
     env = result.setdefault("env", {})
+    if server_version is not None:
+        env["server_version"] = server_version
     try:
         warning = _health_warning()
         if warning:
