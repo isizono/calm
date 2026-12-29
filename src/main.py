@@ -56,6 +56,7 @@ from src.services import (
     import_bundle_service,
     instance_service,
     material_service,
+    mechanism_status_service,
     overview_service,
     pin_service,
     precedent_pull_service,
@@ -483,11 +484,6 @@ from src.middleware.arg_alias_middleware import ArgAliasMiddleware  # noqa: E402
 
 mcp.add_middleware(ArgAliasMiddleware())
 
-# check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
-from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
-
-mcp.add_middleware(DeltaNotificationMiddleware())
-
 # 食い違いの警告の返事待ちを、応答の先頭に置く middleware を登録する
 from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa: E402
 
@@ -508,6 +504,19 @@ mcp.add_middleware(RuleBaselineMiddleware(guide_for))
 from src.middleware.handover_middleware import SessionHandoverMiddleware  # noqa: E402
 
 mcp.add_middleware(SessionHandoverMiddleware())
+
+# 手入れする仕組みがあるとき、作業を開いた応答と新着の先頭に1行だけ置く middleware を登録する
+# （新着が付いたかを見るので、新着を注入する middleware の外側に置く）
+from src.middleware.mechanism_notice_middleware import (  # noqa: E402
+    MechanismNoticeMiddleware,
+)
+
+mcp.add_middleware(MechanismNoticeMiddleware())
+
+# check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
+from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
+
+mcp.add_middleware(DeltaNotificationMiddleware())
 
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
@@ -1601,9 +1610,7 @@ def get_goal(
     ときに使う。読み取り専用(check_inと違いactivityのstatusを変えない)。labelが
     judge_ready(判定待ち)のときは、判定待ちの未決(open_questions)も返す。
 
-    委譲先に作業を任せた側が、自己申告に頼らず「記録したか」を確かめたいときは
-    logs_since_createdを見る。委譲先のセッション自身が経緯をadd_logsで書いていれば、
-    このgoal作成後の件数としてここに現れる。
+    任せた作業が記録されたかは、自己申告でなくlogs_since_createdで確かめる。
 
     Args:
         goal_id: goalを直接指す(3つのうちちょうど1つを指定する)
@@ -2589,18 +2596,14 @@ def get_timeline(
 
 @mcp.tool()
 def get_config(env_kind: str | None = "user") -> dict:
-    """現在の設定値・環境変数を返す（get config settings）。スキルが環境変数ベースの設定を参照するために使用する。
+    """現在の設定値・環境変数を返す（get config settings）。
 
     env_varsはcalmが読む環境変数の台帳（src/config_registry.py）と現在値
     （name/kind/default/description/value。valueは未設定ならnull）。env_kindで種類を絞る
     （user=利用者が調整する値、既定。internal/emergency/session/beta/ci、"all"で全種類）。
 
-    read_tool_limitsはtool呼び出し前にレスポンスサイズを見積もるための既定上限一覧。
-    search/get_logs/get_decisions/get_timelineの上限は各serviceにハードコードされており
-    環境変数では変更できない（precedent_budget_charsのみCALM_PRECEDENT_BUDGET_CHARSで変更可）。
-    budget_defaultsはbudget_serviceが把握する予算関連の既定値一覧（同じくsrc.configから読む）。
-    recency_decay_rate/precedent_budget_chars（トップレベル）はbudget_defaultsと同じ値を指す
-    後方互換フィールドで、定義元はbudget_service.BUDGET_DEFAULTS（重複ハードコードを避ける）。
+    read_tool_limitsはtool呼び出し前にレスポンスサイズを見積もるための既定上限一覧
+    （環境変数で変えられるのはprecedent_budget_charsだけ）。budget_defaultsは予算関連の既定値一覧。
 
     instance_idはexport/importバンドルの複合キー発行に使うインスタンス識別子。未設定なら
     null（skillがこれを見てset_instance_identityを促す判断材料にする）。
@@ -2609,7 +2612,6 @@ def get_config(env_kind: str | None = "user") -> dict:
     receiverは受け手（auto=オーケストレーターがいればそこが人に出し、いなければ受け箱、
     orchestrator=オーケストレーターだけが出す、inbox=受け箱だけが出しオーケストレーターは出さない）、
     show_limitは一度に見せる件数（get_asksのorder="importance"の先頭から。残りは件数だけ）。
-    どちらも不正な値は既定（auto・3）に読み替えた後の値。
     """
     from src import config
     if env_kind not in (None, "all", *config_registry.KINDS):
@@ -2834,6 +2836,20 @@ def audit_workflow(
     return workflow_audit_service.audit_workflow(
         days=days, detectors=detectors, record=record, session_id=get_caller_session_id()
     )
+
+
+@mcp.tool()
+def get_mechanism_status(name: str | None = None, days: int = mechanism_status_service.DEFAULT_DAYS) -> dict:
+    """Choose: CALMの仕組み（教訓の配達・警告・自動クローズ等）が動いているか、0件なのは壊れているのか・切ってあるのかを確かめたいとき（get mechanism status）。
+
+    仕組みごとの有効・到達可否・最後に動いた時・届いた数・使われた数・0件の訳（zero_reason）と、
+    手入れする物（upkeep）を返す。外すか直すかの前に引く。読み方はdocs/spec/mcp-tools.mdの2.45。
+
+    Args:
+        name: 1つに絞る。"lessons"なら教訓1件ごとの結末も返す
+        days: 数える期間（1〜180）
+    """
+    return mechanism_status_service.get_status(name, days)
 
 
 @mcp.tool()

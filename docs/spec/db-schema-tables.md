@@ -792,6 +792,14 @@ CREATE TABLE feedback_bootstrap_seen (
 | deleted_at | TIMESTAMP | YES | — | — |
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_delivered_at | TIMESTAMP | YES | — | — |
+| delivered_human | INTEGER | NO | `0` | — |
+| delivered_automatic | INTEGER | NO | `0` | — |
+| outcome_stopped | INTEGER | NO | `0` | — |
+| outcome_fixed | INTEGER | NO | `0` | — |
+| outcome_unchanged | INTEGER | NO | `0` | — |
+| reviewed_delivered | INTEGER | NO | `0` | — |
+| reviewed_overridden | INTEGER | NO | `0` | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -813,7 +821,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))
@@ -869,6 +877,35 @@ CREATE TABLE feedback_notes (
     kind        TEXT NOT NULL CHECK (kind IN ('stumble', 'note')),
     body        TEXT NOT NULL CHECK (LENGTH(body) <= 500 AND LENGTH(TRIM(body)) > 0),
     created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### feedback_outcome_waits
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| entry_id | INTEGER | NO | — | PK |
+| fingerprint | TEXT | NO | — | — |
+| target | TEXT | NO | — | — |
+| later_calls | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE feedback_outcome_waits (
+    session_id    TEXT NOT NULL,
+    entry_id      INTEGER NOT NULL REFERENCES feedback_entries(id),
+    fingerprint   TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    later_calls   INTEGER NOT NULL DEFAULT 0,
+    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, entry_id)
 )
 ```
 
@@ -1328,6 +1365,26 @@ CREATE TABLE materials (
     content TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now'))
 , source TEXT NOT NULL DEFAULT 'unknown', updated_at TIMESTAMP, retracted_at TIMESTAMP NULL)
+```
+
+</details>
+
+### mechanism_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| item | TEXT | NO | — | PK |
+| shown_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE mechanism_notices (
+    item      TEXT PRIMARY KEY,
+    shown_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
 ```
 
 </details>
