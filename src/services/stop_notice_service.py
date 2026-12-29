@@ -344,7 +344,7 @@ def capture(
         remote = not words and hookless
         if not words and not remote:
             return None
-        said_stop = bool(words) and any(w in words for w in STOP_WORDS)
+        said_stop = words is not None and any(w in words for w in STOP_WORDS)
         # 状態を変えずに説明だけ書き換えたときは、人の言葉が止める語に当たるときだけ届ける
         if not stopped and not scope and not said_stop:
             return None
@@ -462,11 +462,11 @@ def capture(
         if scope:
             _narrow(conn, {"decision_id": decision_id}, quote, scope)
         conn.commit()
-    whom = [f"作業{_names([activity_title if a == activity_id else below[a][0] for a in targets])}の窓"] if targets else []
+    reached_by = [f"作業{_names([activity_title if a == activity_id else below[a][0] for a in targets])}の窓"] if targets else []
     if agents:
-        whom.append("この窓の手伝い役")
+        reached_by.append("この窓の手伝い役")
     note = (
-        f"人の言葉を人の決定として残し、{'と'.join(whom)}に、次に書き換える前か、読んでいる間の数分おきの確かめで届けます。"
+        f"人の言葉を人の決定として残し、{'と'.join(reached_by)}に、次に書き換える前か、読んでいる間の数分おきの確かめで届けます。"
         "同じ指示の決定を重ねて書かなくてよい"
     )
     if missing:
