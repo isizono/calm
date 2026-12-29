@@ -426,8 +426,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 - 各件は`{harness, host, cwd, last_active_min, unrecorded?}`に、`live`では宛先の`name`・`alias`、`ended`では`ended_how`が付く。値の分からないキーは省く
 - `live`: 生きているセッション。このactivityへ新しく入ったcheck_inにだけ出す（入り直しでは繰り返さない）。`name`は、呼び出し元と相手が同じ機械のClaude Codeのときだけ付く。`guide`は、`name`のある相手にはSendMessage、無い相手には掲示板で分担を決めるよう案内する。台帳は後から入るのを断らない
-- `ended`: 終わったセッション。`ended_how`は`closed`（閉じた）か`lost`（心拍が途切れた・プロセスが無い・別の世代に替わった）。新しく入ったcheck_inでは最後に終わった1件と、`unrecorded`のあるものを出す。入り直しでは`unrecorded`のあるものだけを、記録が書かれるまで出す
-- 生死はセッション台帳から導く（`env.nearby_sessions`と同じ規則。サーバーと同じ機械の行は、CLIのプロセスが無ければ心拍の期限を待たずに終わったとみなす）。生きているセッションを終わったと見誤ることがあるので、`lost`には`guide`でそう添える
+- `ended`: 終わったセッション。`ended_how`は`closed`（閉じた・サーバーと同じ機械のCLIのプロセスが無い）か`lost`（つながりが切れただけで、生きていることもある）。新しく入ったcheck_inでは最後に終わった1件と、`unrecorded`のあるものを出す。入り直しでは`unrecorded`のあるものだけを、記録が書かれるまで出す
+- 生死はセッション台帳から導く（`env.nearby_sessions`と同じ規則。サーバーと同じ機械の行は、CLIのプロセスが無ければ心拍の期限を待たずに終わったとみなす）。つなぎ直しや再開で台帳の行が替わった会話は1つにまとめ、生きている行があれば`live`に出す。生きているセッションを終わったと見誤ることがあるので、`lost`には`guide`で、書き換える前に今も動いていないかを見るよう添える
 - `unrecorded`: `{writes, last_write_min, files?, more_files?}`。`writes`は最後の記録の後の書き換えの回数（少なくとも。落ちたセッションでは最後の数回が入らないことがある）、`files`は触ったファイル5件まで（`cwd`の下なら相対パス）。書き換えの道具の前のhookが数えるので、hookの動かない接続（リモート接続・Codex）のセッションの分は無く、シェルでの書き換えは`sed -i`などその場の書き換えだけを数える
 - `unrecorded`は、`add_logs`・`add_decisions`・`add_material`・`update_material`か、`description`を渡した`update_activity`が成功すると消えて、数え直しになる。そのセッション自身の記録のほか、終わったセッションの分は、その後にこのactivityへ入ったセッションの記録でも消える
 - `moved_on`は、今は別のactivityに入っているセッション（`unrecorded`を残したときだけ出る）。`maybe_self`は、リモート接続のつなぎ直しで残った呼び出し元自身の古い接続かもしれない行。呼び出し元と同じ会話の行は出さない

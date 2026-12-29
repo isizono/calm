@@ -6,10 +6,12 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 from fastmcp import Client
@@ -181,6 +183,27 @@ def test_parallel_hooks_lose_no_write(activity, monkeypatch, tmp_path):
     assert [s["write_count"] for s in _spans()] == [6]
 
 
+def test_busy_database_delays_a_write_only_briefly(activity, monkeypatch, temp_db):
+    _window("a", activity)
+    with contextlib.closing(sqlite3.connect(temp_db)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        for _ in range(3):
+            assert _edit(monkeypatch, "a").strip() in ("", "{}")
+        elapsed = time.monotonic() - started
+        blocker.rollback()
+    assert elapsed < 2
+
+
+def test_row_made_by_a_parallel_hook_is_reused(activity, monkeypatch):
+    _window("a", activity)
+    _edit(monkeypatch, "a")
+    HookState("cli-a").set_write_tally({"activity_id": activity, "row_id": None, "pending": 4, "files": [], "copied_at": 0})
+
+    _edit(monkeypatch, "a")
+    assert [s["write_count"] for s in _spans()] == [6]
+
+
 # ---- 記録したら数え直す ----
 
 
@@ -226,7 +249,7 @@ def test_successor_sees_the_dead_window_and_its_unrecorded_writes_until_it_recor
         [entry] = shown["ended"]
         assert (entry["ended_how"], entry["host"], entry["last_active_min"]) == ("lost", "mac", 10)
         assert entry["unrecorded"] == {"writes": 2, "last_write_min": 0, "files": ["/other/b.py", "src/a.py"]}
-        assert "待たずに続けてよい" in shown["guide"] and "gitの差分" in shown["guide"]
+        assert "生きていることもある" in shown["guide"] and "gitの差分" in shown["guide"]
 
     _call(monkeypatch, "b", "add_logs", _log_args())
     assert [s["closed_by"] for s in _spans()] == ["successor"]
@@ -273,7 +296,7 @@ def test_killed_cli_on_this_machine_is_ended_before_the_heartbeat_expires(activi
     _window("a", activity, host=socket.gethostname(), cli_pid=gone.pid)
     _window("b")
 
-    assert [e["ended_how"] for e in _previous(activity, "b")["ended"]] == ["lost"]
+    assert [e["ended_how"] for e in _previous(activity, "b")["ended"]] == ["closed"]
 
 
 def test_own_conversation_is_not_a_previous_window(activity, monkeypatch):
@@ -324,3 +347,59 @@ def test_failure_does_not_break_check_in(activity, monkeypatch):
     monkeypatch.setattr(previous_window_service, "build", boom)
     _window("b")
     assert _previous(activity, "b") is None
+
+
+def _reconnect(name: str, new: str):
+    """/mcp の再接続や起動器の入れ替わり。同じ会話に、作業をまだ持たない新しい行が立つ。"""
+    _end(name, "superseded")
+    _window(new, cli_session_id=f"cli-{name}")
+
+
+def test_reconnected_live_window_is_not_shown_as_ended(activity):
+    _window("a", activity)
+    _reconnect("a", "a2")
+    _window("b")
+
+    shown = _previous(activity, "b")
+    assert len(shown["live"]) == 1 and "ended" not in shown
+
+
+def test_reconnected_window_that_moved_on_is_not_a_previous_window(activity):
+    other = add_activity("別の作業", "d", ["domain:test"], check_in=False)["activity_id"]
+    _window("a", activity, minutes_ago=5)
+    _reconnect("a", "a2")
+    session_ledger_service.record_checkin("a2", other)
+    _window("b")
+
+    assert _previous(activity, "b") is None
+
+
+def test_reconnected_window_keeps_counting_and_its_record_closes_the_count(activity, monkeypatch):
+    _window("a", activity)
+    _reconnect("a", "a2")
+
+    _edit(monkeypatch, "a")
+    assert [(s["activity_id"], s["write_count"]) for s in _spans()] == [(activity, 1)]
+    _call(monkeypatch, "a2", "add_logs", _log_args())
+    assert [s["closed_by"] for s in _spans()] == ["self"]
+
+
+def test_closed_connection_of_a_running_cli_is_not_declared_over(activity):
+    """起動器だけが落ちてCLIが動いている窓は、閉じたと言い切らない。"""
+    _window("a", activity, host=socket.gethostname(), cli_pid=os.getpid())
+    _end("a", "unregister")
+    _window("b")
+
+    shown = _previous(activity, "b")
+    assert shown["ended"][0]["ended_how"] == "lost"
+    assert "生きていることもある" in shown["guide"] and "closed" not in shown["guide"]
+
+
+def test_only_moved_on_live_window_does_not_ask_to_split_the_work(activity, monkeypatch):
+    other = add_activity("別の作業", "d", ["domain:test"], check_in=False)["activity_id"]
+    _window("a", activity)
+    _edit(monkeypatch, "a")
+    session_ledger_service.record_checkin("a", other)
+    _window("b")
+
+    assert "どちらがどこまで" not in _previous(activity, "b")["guide"]

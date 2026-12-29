@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import socket
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import PurePath
@@ -35,8 +36,11 @@ _TALK_MIXED = (
 )
 _MAYBE_SELF_GUIDE = "maybe_selfの行は、自分のつなぎ直しで残った古い接続かもしれない。心当たりがあれば無視する。"
 _MOVED_ON_GUIDE = "moved_onの窓は、今は別の作業に入っている。"
-_ENDED_GUIDE = "endedの窓は終わっている。「作業中」の印が残っていても待たずに続けてよい。"
-_LOST_GUIDE = "ended_howがlostの窓は、心拍が途切れたことから終わったとみなしただけで、生きていることもある。"
+_CLOSED_GUIDE = "ended_howがclosedの窓は終わっている。「作業中」の印が残っていても待たずに続けてよい。"
+_LOST_GUIDE = (
+    "ended_howがlostの窓は、つながりが切れたことから終わったとみなしただけで、生きていることもある。書き換える前に、"
+    "そのcwdのファイルが今も変わり続けていないかを見て、変わっていなければ待たずに続けてよい。"
+)
 _UNRECORDED_GUIDE = (
     "unrecordedは、その窓が最後の記録の後にファイルを書き換えた回数（少なくとも）と触ったファイルで、記録には無い。"
     "endedの窓の分は、続ける前にgitの差分とファイルの中身でどこまで済んだかを確かめ、分かったことをadd_logsで残す"
@@ -76,26 +80,46 @@ def _unrecorded(row: sqlite3.Row | None, cwd: str | None) -> dict | None:
     })
 
 
-def _windows(conn: sqlite3.Connection, activity_id: int) -> list[sqlite3.Row]:
-    """この作業に最後に入った窓と、この作業に記録の無い書き換えを残した窓。動いたのが新しい順。"""
-    return conn.execute(
+def _windows(conn: sqlite3.Connection, activity_id: int) -> list[tuple[sqlite3.Row, bool, bool]]:
+    """この作業に最後に入った窓と、この作業に記録の無い書き換えを残した窓。(行, 生きているか, 今もこの作業か)。
+
+    生きている窓が先、その中は動いたのが新しい順。つなぎ直しや再開では同じ会話に新しい行が立ち、その行は
+    check_in し直すまで作業を持たないので、会話ごとに1つにまとめ、生死は生きている行で、作業は最後の
+    check_in で見る。
+    """
+    rows = conn.execute(
         f"""
         SELECT s.session_id, s.id_kind, s.harness, s.host, s.cwd, s.cli_session_id, s.cli_pid, s.ended_reason,
-               s.last_checkin_activity_id AS activity_id,
+               s.last_checkin_activity_id AS activity_id, s.last_checkin_at,
                {session_ledger_service.live_condition_sql('s')} AS live,
                MAX({session_ledger_service.last_active_sql('s')}, COALESCE(s.last_checkin_at, '')) AS last_active_at
           FROM sessions s
          WHERE s.last_checkin_activity_id = :a
             OR s.cli_session_id IN (
-               SELECT cli_session_id FROM unrecorded_writes WHERE activity_id = :a AND closed_at IS NULL)
+               SELECT cli_session_id FROM sessions WHERE last_checkin_activity_id = :a
+               UNION SELECT cli_session_id FROM unrecorded_writes WHERE activity_id = :a AND closed_at IS NULL)
          ORDER BY live DESC, last_active_at DESC, s.session_id
         """,
         {"a": activity_id},
     ).fetchall()
+    conversations: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        conversations.setdefault(row["cli_session_id"] or f"row:{row['session_id']}", []).append(row)
+    windows = []
+    for group in conversations.values():
+        latest = max(group, key=lambda r: (r["activity_id"] is not None, r["last_checkin_at"] or ""))
+        live = bool(group[0]["live"]) and not session_ledger_service._cli_dead_here(group[0]["cli_pid"], group[0]["host"])
+        windows.append((group[0], live, latest["activity_id"] == activity_id))
+    return windows
 
 
-def _is_live(row: sqlite3.Row) -> bool:
-    return bool(row["live"]) and not session_ledger_service._cli_dead_here(row["cli_pid"], row["host"])
+def _ended_how(row: sqlite3.Row) -> str:
+    """closed は終わったと分かる窓、lost はつながりが切れただけで、生きていることもある窓。"""
+    if session_ledger_service._cli_dead_here(row["cli_pid"], row["host"]):
+        return "closed"
+    # 起動器だけが終わり、同じマシンのCLIがまだ動いていることがある
+    cli_running = isinstance(row["cli_pid"], int) and row["host"] == socket.gethostname()
+    return "closed" if row["ended_reason"] == "unregister" and not cli_running else "lost"
 
 
 def _open_writes(conn: sqlite3.Connection, activity_id: int) -> dict[str, sqlite3.Row]:
@@ -130,15 +154,13 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
         writes.pop(my_cli, None)
     live: list[tuple[sqlite3.Row, dict]] = []
     ended: list[dict] = []
-    seen: set[str] = set()
-    for row in _windows(conn, activity_id):
+    for row, is_live, here in _windows(conn, activity_id):
         cli = row["cli_session_id"]
-        if row["session_id"] == session_id or (cli is not None and (cli == my_cli or cli in seen)):
+        if row["session_id"] == session_id or (cli is not None and cli == my_cli):
             continue
-        if cli is not None:
-            seen.add(cli)
-        here = row["activity_id"] == activity_id
         unrecorded = _unrecorded(writes.pop(cli, None), row["cwd"])
+        if not here and unrecorded is None:
+            continue
         entry = _drop_none({
             "harness": row["harness"],
             "host": row["host"],
@@ -148,30 +170,34 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
             "moved_on": None if here else True,
             "unrecorded": unrecorded,
         })
-        if _is_live(row):
-            # 別の作業へ移った窓は、記録の無い書き換えを残したときだけ出す
-            if entering and len(live) < LIVE_MAX:
+        if is_live:
+            if entering:
                 live.append((row, entry))
         elif unrecorded or (entering and not ended):
-            entry["ended_how"] = "closed" if row["ended_reason"] == "unregister" else "lost"
+            entry["ended_how"] = _ended_how(row)
             ended.append(entry)
     # /clear した会話など、台帳の行がもう別の会話を指している分
     ended += [{"ended_how": "closed", "unrecorded": _unrecorded(row, None)} for row in writes.values()]
     if any("unrecorded" in e for e in ended):
         ended.sort(key=lambda e: "unrecorded" not in e)
     ended = ended[:ENDED_MAX]
+    live.sort(key=lambda w: "moved_on" in w[1])
+    live = live[:LIVE_MAX]
     if not live and not ended:
         return None
 
     can_send = me is not None and me["harness"] == session_identity.HARNESS_CLAUDE_CODE
-    named = _add_names(live) if can_send else 0
+    if can_send:
+        _add_names(live)
     entries = [e for _, e in live] + ended
     guide = []
-    if live:
-        talk = _TALK_BOARD if not named else _TALK_SEND if named == len(live) else _TALK_MIXED
+    working_here = [e for _, e in live if "moved_on" not in e]
+    if working_here:
+        named = sum("name" in e for e in working_here)
+        talk = _TALK_BOARD if not named else _TALK_SEND if named == len(working_here) else _TALK_MIXED
         guide.append(_LIVE_GUIDE.format(talk=talk))
-    if ended:
-        guide.append(_ENDED_GUIDE)
+    if any(e.get("ended_how") == "closed" for e in ended):
+        guide.append(_CLOSED_GUIDE)
     if any(e.get("ended_how") == "lost" for e in ended):
         guide.append(_LOST_GUIDE)
     if any("moved_on" in e for e in entries):
@@ -185,24 +211,21 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
     return _drop_none({"live": [e for _, e in live] or None, "ended": ended or None, "guide": "".join(guide)})
 
 
-def _add_names(live: list[tuple[sqlite3.Row, dict]]) -> int:
-    """SendMessage の宛先に使える名前を足し、足せた数を返す。名前は同じマシンのClaude Codeの窓にだけある。"""
+def _add_names(live: list[tuple[sqlite3.Row, dict]]) -> None:
+    """SendMessage の宛先に使える名前を足す。名前は同じマシンのClaude Codeの窓にだけある。"""
     if not live:
-        return 0
+        return
     try:
         from src.services import session_registry_service
 
         aliases = session_registry_service.live_alias_entries()
     except Exception:
         logger.debug("session alias registry unreadable", exc_info=True)
-        return 0
-    named = 0
+        return
     for row, entry in live:
         alias = aliases.get(row["cli_session_id"]) or {}
         if alias.get("name"):
             entry.update(_drop_none({"name": alias["name"], "alias": alias.get("alias")}))
-            named += 1
-    return named
 
 
 def close_unrecorded(session_id: str | None) -> None:
@@ -218,12 +241,19 @@ def close_unrecorded(session_id: str | None) -> None:
             "SELECT cli_session_id, last_checkin_activity_id AS activity_id, last_checkin_at FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
+        if me is not None and me["activity_id"] is None and me["cli_session_id"] is not None:
+            # つなぎ直した窓の行は、check_in し直すまで作業を持たない。同じ会話の最後の check_in で見る
+            me = conn.execute(
+                "SELECT cli_session_id, last_checkin_activity_id AS activity_id, last_checkin_at FROM sessions "
+                "WHERE cli_session_id = ? AND last_checkin_activity_id IS NOT NULL ORDER BY last_checkin_at DESC LIMIT 1",
+                (me["cli_session_id"],),
+            ).fetchone()
         if me is None or me["activity_id"] is None:
             return
         writes = _open_writes(conn, me["activity_id"])
         if not writes:
             return
-        alive = {r["cli_session_id"] for r in _windows(conn, me["activity_id"]) if _is_live(r)}
+        alive = {r["cli_session_id"] for r, is_live, _ in _windows(conn, me["activity_id"]) if is_live}
         closing = [
             ("self" if cli == me["cli_session_id"] else "successor", row["id"])
             for cli, row in writes.items()

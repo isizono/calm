@@ -27,7 +27,9 @@ from hooks.remote_mode import is_remote_connection
 COPY_EVERY = 5
 COPY_INTERVAL_SEC = 60
 FILES_MAX = 20
-_BUSY_TIMEOUT_SEC = 1
+# 書き換えの道具は hook が終わるまで待つので、DBが混んでいれば長く待たずに手元へ残す
+_BUSY_TIMEOUT_SEC = 0.2
+_FLUSH_TIMEOUT_SEC = 1
 
 
 def count(data: dict) -> None:
@@ -48,6 +50,8 @@ def count(data: dict) -> None:
         if activity_id is None:
             return
         tally = state.get_write_tally()
+        if tally and tally["activity_id"] == activity_id and tally["row_id"] is None:
+            tally["row_id"] = open_id  # 並んだ hook が先に行を作っていれば、そこへ足す
         if tally and (tally["activity_id"] != activity_id or tally["row_id"] != open_id):
             # 作業を移った・記録で行が閉じた。写していない分を元の行に足してから、数え直す
             _copy(session_id, tally)
@@ -71,12 +75,15 @@ def flush(session_id: str | None) -> None:
     with state.write_tally_lock():
         tally = state.get_write_tally()
         if tally and tally["pending"]:
-            _copy(session_id, tally)
+            _copy(session_id, tally, _FLUSH_TIMEOUT_SEC)
             state.set_write_tally(tally)
 
 
 def _current(session_id: str) -> tuple[int | None, int | None]:
-    """(この会話が入っている作業, その作業の開いている行)。分からなければNone。"""
+    """(この会話が入っている作業, その作業の開いている行)。分からなければNone。
+
+    つなぎ直した会話の新しい行は check_in し直すまで作業を持たないので、同じ会話の最後の check_in で見る。
+    """
     db = resolve_db_path()
     if not os.path.exists(db):
         return None, None
@@ -87,19 +94,21 @@ def _current(session_id: str) -> tuple[int | None, int | None]:
               FROM sessions s
               LEFT JOIN unrecorded_writes w ON w.cli_session_id = s.cli_session_id
                    AND w.activity_id = s.last_checkin_activity_id AND w.closed_at IS NULL
-             WHERE s.cli_session_id = ? AND s.ended_at IS NULL
+             WHERE s.cli_session_id = ? AND s.last_checkin_activity_id IS NOT NULL
+             ORDER BY s.last_checkin_at DESC LIMIT 1
             """,
             (session_id,),
         ).fetchone()
     return (row[0], row[1]) if row else (None, None)
 
 
-def _copy(session_id: str, tally: dict) -> None:
+def _copy(session_id: str, tally: dict, timeout: float | None = None) -> None:
     """たまった分をDBの行に足す。行が無ければ作る。書けなければ手元に残し、次の機会に写す。"""
     if not tally["pending"]:
         return
+    timeout = _BUSY_TIMEOUT_SEC if timeout is None else timeout
     try:
-        with contextlib.closing(sqlite3.connect(resolve_db_path(), timeout=_BUSY_TIMEOUT_SEC)) as conn, conn:
+        with contextlib.closing(sqlite3.connect(resolve_db_path(), timeout=timeout)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row_id = tally["row_id"]
             if row_id is None:
