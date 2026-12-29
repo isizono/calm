@@ -29,6 +29,8 @@ from src.env_compat import env_get
 from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
+    current_agent_id,
+    get_bridge_session_id,
     get_caller_session_id,
     is_record_only_caller,
     is_unidentified_http_caller,
@@ -57,6 +59,7 @@ from src.services import (
     habit_projection,
     habit_service,
     human_voice,
+    human_words_service,
     import_bundle_service,
     instance_service,
     lost_ask_service,
@@ -454,6 +457,7 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
             rule_update_service.prune(conn)
             session_handover_service.prune(conn)
+            human_words_service.prune(conn)
             conn.commit()
     except Exception:
         logger.exception("failed to prune old rule versions and handovers")
@@ -534,6 +538,11 @@ mcp.add_middleware(SessionHandoverMiddleware())
 
 # 受け箱に入らなかった問いを、人待ちにした応答・同じ窓の次の応答・その作業を開いた応答の先頭に置く
 mcp.add_middleware(LostAskNoticeMiddleware())
+
+# まだ記録に結ばれていない人の言葉を、作業を開いた応答と次の応答の先頭に置く middleware を登録する
+from src.middleware.human_words_middleware import HumanWordsMiddleware  # noqa: E402
+
+mcp.add_middleware(HumanWordsMiddleware())
 
 # 手入れする仕組みがあるとき、作業を開いた応答と新着の先頭に1行だけ置く middleware を登録する
 # （新着が付いたかを見るので、新着を注入する middleware の外側に置く）
@@ -662,9 +671,9 @@ def add_logs(items: list[dict]) -> dict:
 def add_decisions(items: list[dict], ctx: Context) -> dict:
     """ユーザーと合意した決定事項を一括記録する（record/add decisions、最大10件）。
 
-    呼び出し前に decision-record skill の判断ガイドを通すこと。
+    先に decision-record skill の判断ガイドを通す。
 
-    items: 決定事項の配列。各要素は
+    items: 各要素は
         - topic_id (int, 必須)
         - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
@@ -676,7 +685,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen, answer=人の言葉そのまま}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
+          recommended, chosen, answer=人の言葉そのまま（humanなら付ける）}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
@@ -686,7 +695,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
-        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・repeat_question（二度聞き）が付く。
+        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・quote_check・repeat_question（二度聞き）が付く。
         near_decisions（近い有効な決定）が付いたら、1件ずつreply_warningで関係を返す。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
@@ -694,7 +703,10 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         return refused
     caller = get_caller_session_id()
     # 記録だけの呼び出しは reply_warning を使えないので、関係を返す欄を置かない
-    result = decision_service.add_decisions(items, caller_session_id=caller, ask_relations=not is_record_only_caller())
+    result = decision_service.add_decisions(
+        items, caller_session_id=caller, ask_relations=not is_record_only_caller(),
+        require_words=current_agent_id() is None and not is_record_only_caller(),
+    )
     if "error" not in result:
         if result["created"] and first_write_service.is_first(caller):
             result = first_write_service.attach(
@@ -2521,12 +2533,13 @@ def set_subject(
     handle: 一意の短い名前（英小文字・数字・-）。未登録なら新規作成でkind必須（machine/repo）
     tag: 対応づける既存タグ（例 "domain:calm"）。その作業のcheck_inに出る。description/anchor/tagは""で空にする
     aliases: 別名（聞き違いも）。"Linux機" か {"alias", "auto_link"}。3文字以上は既定で自動リンク対象
-    facts: [{"key", "value", "verified"?, "source"?: {"type", "id"}}]。keyごとに現行は1件。値が変われば置き換え（履歴は残る）、同じ値ならverified=Trueのときだけ確認日時を進める、value=nullで取り下げ。IP・GPU・入っている道具など環境の事実はタグnotesでなくここに置く
+    facts: [{"key", "value", "verified"?, "quote"?: 人が教えた言葉の原文, "source"?: {"type", "id"}}]。keyごとに現行は1件。値が変われば置き換え（履歴は残る）、同じ値ならverified=Trueのときだけ確認日時を進める、value=nullで取り下げ。IP・GPU・入っている道具など環境の事実はここに置く
     verified_by: verified=Trueの事実を誰が確かめたか
     link/unlink: この対象についての記録とのつながり。[{"type": "activity"|"decision"|"log"|"material", "id": int}]
     """
     return subject_service.set_subject(
-        handle, kind, name, description, anchor, tag, aliases, remove_aliases, facts, verified_by, link, unlink
+        handle, kind, name, description, anchor, tag, aliases, remove_aliases, facts, verified_by, link, unlink,
+        caller_session_id=get_caller_session_id(),
     )
 
 
@@ -2903,19 +2916,21 @@ def get_mechanism_status(name: str | None = None, days: int = mechanism_status_s
 def find_answers(question: str, ask_type: str | None = None) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
-    質問の文から、答えになりそうな決定・資材・ログ・活動を最大5件（人が答えた決定が先、ほかは新しい順）と、
+    質問の文から、答えになりそうな記録を最大5件（人が答えた決定が先、ほかは新しい順）と、
     同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
-    語の一致で決定論的に引く。答えが分かれば聞かずに進める。ask_type（add_ask参照）を渡すと、その型を人に聞くか（ask_line）も返す。
+    語の一致で引く。答えが分かれば聞かずに進める。ask_type（add_ask参照）を渡すと、その型を人に聞くか（ask_line）も返す。
 
     Returns:
         {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
-        not_checked?, ask_line?}
+        unrecorded_words?（人が言って未記録）, not_checked?, ask_line?}
     """
     if (type_error := ask_lines.check_type(ask_type)) is not None:
         return type_error
     conn = get_connection()
     try:
-        result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        result = coverage_line.for_find_answers(wait_evidence_service.find_answers(
+            conn, question, unrecorded_words=human_words_service.is_local_window(get_bridge_session_id())
+        ))
         if ask_type is not None:
             result["ask_line"] = ask_lines.preview(conn, ask_type)
         first_write_service.settle(get_caller_session_id())

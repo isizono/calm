@@ -282,6 +282,12 @@ def _skill_card_switch(conn: sqlite3.Connection) -> tuple[bool, str]:
     return beta.is_enabled("skill-cards") or ran, "CALM_BETA に skill-cards"
 
 
+def _human_words_switch(conn: sqlite3.Connection) -> tuple[bool, str]:
+    # 手順カードと同じく、控えるhookは窓の環境を見る
+    ran = _count_since(conn, "human_words", "said_at", _since(HOOK_SILENT_DAYS)) > 0
+    return beta.is_enabled("human-words") or ran, "CALM_BETA に human-words"
+
+
 def _with_occasions(
     measure: Callable[[sqlite3.Connection, str], Counts], table: str, at: str, where: str
 ) -> Callable[[sqlite3.Connection, str], Counts]:
@@ -333,6 +339,13 @@ _INBOX_ASK = "kind = 'ask' AND origin = 'inbox'"
 MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism("lessons", "教訓の配達", "hook", _lessons, _feedback_switch),
     Mechanism("skill-cards", "手順カードの配達", "hook", _skill_cards, _skill_card_switch),
+    Mechanism(
+        # 控えの行は30日で消えるので、数は最大30日分。届いた数は、確かめの行か次の窓で見せた言葉
+        "human-words", "記録に結ばれていない人の言葉の確かめ", "hook",
+        _table_counts("human_words", "cli_session_id", "said_at",
+                      where="(nudged_at IS NOT NULL OR shown_count > 0)", used="settled_at"),
+        _human_words_switch,
+    ),
     Mechanism(
         "warnings", "決定の食い違いの警告", "server",
         _with_occasions(

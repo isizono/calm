@@ -14,7 +14,7 @@
 
 ## 1. SessionStart hook
 
-`source == "compact"` のときだけ、check-in中のアクティビティの題名・状態・goalのlabelと次の一手、transcript pathを出す（check-inが無ければtranscript pathだけ）。Claude Codeでは、それ以外のsourceは何も出さない。
+`source == "compact"` のときだけ、check-in中のアクティビティの題名・状態・goalのlabelと次の一手、人が言ってまだ記録に結ばれていない言葉（ベータ機能`human-words`、最大5件）、transcript pathを出す（check-inが無ければtranscript pathだけ）。Claude Codeでは、それ以外のsourceは何も出さない。
 
 Codexは`~/.claude/rules`を読まないため、どのsourceでも常時の振る舞いの全文（予算による打ち切りなし）を出し、それ以外の振る舞いは題の一覧を出す（9,000バイトを超えるときは件数だけ）。compactではこの後ろに上の立ち位置の表示が続く。一覧・askなどcheck_inの応答に添えるものは出さない。リモート接続（`CALM_URL`）では手元のDBを開かず、振る舞いはinstructionsに入る分だけが届く。
 

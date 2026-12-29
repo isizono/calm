@@ -930,6 +930,23 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
 
+### 3.55 human_words / human_word_links
+
+人の発言の控えと、記録がどの言葉を引用したか（`src/services/human_words_service.py`、`mcp-tools.md` §4.1u）。
+
+補足:
+- `human_words`は人の発言1件につき1行。書くのは手元のhook（ベータ機能`human-words`を有効にした窓だけ）。`cli_session_id`は会話の識別子
+- `body`は原文の先頭4,000字。鍵やパスワードらしい部分は伏せてある。`settled_at`（記録に結ばれた時刻）から1日たつと空文字にする
+- `asked`は直前にClaudeが聞いていたこと。問いへの答えでなければNULL。`has_fact`は名前・値・状態を言っているか
+- `activity_id`は控えたときにcheck_inしていた作業。まだ無ければNULLで、読むときに台帳の`last_checkin_activity_id`で補う
+- `human_word_links.owner_id`は`owner_type`が指す表（`decisions`・`subject_facts`）の行。控えの行が消えると`word_id`はNULLになり、`quote`は残る
+- `sessions.last_human_prompt`（最後の1件だけ）は、別の窓へ届ける止める指示のためのもので、これとは別に残る
+- どちらもエクスポート/インポートでは運ばない
+
+関連 migration: 0133_add_human_words
+
+カラム一覧・インデックス: `db-schema-tables.md` の `human_words`・`human_word_links` 節参照。
+
 ### 3.58 lost_asks
 
 受け箱に入らなかった問いの控え（`mcp-tools.md` §4.1y）。`kind`は`refused`（断られた`add_ask`）か`unasked_wait`（問いの無い人待ち）。

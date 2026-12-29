@@ -1261,6 +1261,80 @@ CREATE TABLE hint_cooldowns (
 
 </details>
 
+### human_word_links
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| word_id | INTEGER | YES | `NULL` | — |
+| owner_type | TEXT | NO | — | — |
+| owner_id | INTEGER | NO | — | — |
+| quote | TEXT | NO | — | — |
+| state | TEXT | NO | — | — |
+| bulk | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_human_word_links_word` ON `human_word_links`(word_id)
+- `idx_human_word_links_owner` ON `human_word_links`(owner_type, owner_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE human_word_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    word_id INTEGER DEFAULT NULL REFERENCES human_words (id) ON DELETE SET NULL,
+    owner_type TEXT NOT NULL CHECK (owner_type IN ('decision', 'subject_fact')),
+    owner_id INTEGER NOT NULL,
+    quote TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('verified', 'not_found', 'unverified')),
+    bulk INTEGER NOT NULL DEFAULT 0 CHECK (bulk IN (0, 1)),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### human_words
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | `NULL` | — |
+| cwd | TEXT | YES | `NULL` | — |
+| said_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| body | TEXT | NO | — | — |
+| asked | TEXT | YES | `NULL` | — |
+| has_fact | INTEGER | NO | `0` | — |
+| nudged_at | TIMESTAMP | YES | `NULL` | — |
+| shown_count | INTEGER | NO | `0` | — |
+| settled_at | TIMESTAMP | YES | `NULL` | — |
+
+インデックス:
+- `idx_human_words_open` ON `human_words`(said_at)
+- `idx_human_words_session` ON `human_words`(cli_session_id, id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE human_words (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    activity_id INTEGER DEFAULT NULL,
+    cwd TEXT DEFAULT NULL,
+    said_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    body TEXT NOT NULL,
+    asked TEXT DEFAULT NULL,
+    has_fact INTEGER NOT NULL DEFAULT 0 CHECK (has_fact IN (0, 1)),
+    nudged_at TIMESTAMP DEFAULT NULL,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    settled_at TIMESTAMP DEFAULT NULL
+)
+```
+
+</details>
+
 ### import_provenance
 
 | カラム名 | 型 | NULL | デフォルト | PK |

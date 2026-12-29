@@ -52,7 +52,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from src.services import check_target
+from src.services import check_target, human_words_service
 from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
@@ -836,7 +836,9 @@ _ANSWER_TYPES = ("decision", "material", "log", "activity")
 _EXCERPT_CHARS = 160
 
 
-def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS) -> dict:
+def find_answers(
+    conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS, *, unrecorded_words: bool = False
+) -> dict:
     """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を返す。
 
     並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。
@@ -848,12 +850,19 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
     Returns:
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
-        excerpt}], "total_count": 件数で切る前の数}。見つからなければ records は空。照合できなかったときは not_checked が付く。
+        excerpt}], "total_count": 件数で切る前の数}。unrecorded_words=True のときは、人の言葉の控えに、記録に結ばれていないまま
+        同じ語を含むものがあれば unrecorded_words [{said_at, words, matched, asked?}] と読み方も付く。見つからなければ records は空。照合できなかったときは not_checked が付く。
     """
     index = _index_for(conn)
     plan = _question_plan(index, question)
     result: dict = {"concepts": plan.own, "records": [], "total_count": 0}
     _attach_past_judgments(conn, index, plan, question, result)
+    words = human_words_service.matching(
+        conn, {c: _forms(c) for c in plan.own}, plan.rare, min(_MIN_MATCHED, len(plan.own))
+    ) if unrecorded_words else []
+    if words:
+        result["unrecorded_words"] = words
+        result["unrecorded_words_hint"] = human_words_service.WORDS_HINT
     if index.total == 0:
         return result
     if not plan.rare:
@@ -925,7 +934,8 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
     決定の行は type が "decision" の行（all_decisions=True なら全部の行）。置き換え済みの決定には
     答え（human_answer）を足さず、superseded_by（置き換えを辿った先の現行の決定の id と題。
     行に superseded_by が既にあればそのまま）を足す。答えは、その決定に結ばれた誰が選んだかが
-    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
+    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。元の言葉の引用があれば、
+    控えに無い・まとめて了承したという印と一緒に後ろへ付ける。
     """
     by_id: dict[int, list[dict]] = {}
     for r in rows:
@@ -939,11 +949,15 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
         for r in by_id.pop(decision_id):
             r.setdefault("superseded_by", head)
     found = _human_answer_rows(conn, list(by_id))
+    quotes = human_words_service.quotes_of(conn, [row["decision_id"] for row in found])
     for row in found:
         answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
         line = _short(_strip_work_head(_question_line(row["question"])))
         for r in by_id[row["decision_id"]]:
             r["human_answer"] = f"人が答えた: {line} → {answer[:_ANSWER_CHARS]}"
+            # 答えそのものが元の言葉なら、同じ文を2度並べない
+            if (quote := quotes.get(row["decision_id"])) and quote != f"元の言葉「{answer}」":
+                r["human_answer"] += f" ／ {quote}"
     return bool(found)
 
 
