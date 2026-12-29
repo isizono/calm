@@ -78,8 +78,8 @@ from datetime import UTC, datetime
 from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
 from src.services import human_queue
-from src.services.ask_handover_service import live_session_rows
 from src.services.ask_constants import strip_auto_head
+from src.services.ask_handover_service import live_session_rows
 from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
