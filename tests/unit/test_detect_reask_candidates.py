@@ -599,3 +599,42 @@ class TestLoadDict:
         assert exit_code == 0
         result = json.loads(out_path.read_text(encoding="utf-8").splitlines()[0])
         assert result["excluded_reason"] == "custom"
+
+
+def _assistant_text(text: str) -> dict:
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+class TestTextQuestions:
+    def test_question_in_text_is_paired_with_next_reply(self, make_transcript):
+        path = make_transcript([
+            _assistant_text("書き出しを足しました。\n\n決めてほしいこと: 区切り文字は何にするか\nA: カンマ"),
+            _user_text("セミコロン"),
+        ])
+        candidates = extract_candidates(path)
+
+        assert [(c["kind"], c["text"], c["reply"]) for c in candidates] == [
+            ("text_question", "決めてほしいこと: 区切り文字は何にするか", "セミコロン")
+        ]
+
+    def test_question_without_reply_or_in_code_is_ignored(self, make_transcript):
+        path = make_transcript([
+            _assistant_text("```\n保存しますか？\n```\n直しました。"),
+            _user_text("了解"),
+            _assistant_text("保存先はどこにしますか？"),
+        ])
+        assert extract_candidates(path) == []
+
+    def test_complaint_carries_the_question_it_answers(self, make_transcript):
+        path = make_transcript([_assistant_text("保存先はどこにしますか？"), _user_text("保存先は昨日答えたでしょ")])
+        candidates = extract_candidates(path)
+
+        assert candidates[0]["kind"] == "user_correction"
+        assert candidates[0]["asked"] == ["保存先はどこにしますか？"]
+
+    def test_complaint_after_many_questions_is_not_cut_off(self, make_transcript):
+        entries = [_assistant_ask([{"question": f"設定{i}の値は?"}]) for i in range(10)]
+        path = make_transcript([*entries, _user_text("何度も答えさせないで")])
+        kinds = [c["kind"] for c in extract_candidates(path, max_candidates=3)]
+
+        assert kinds == ["ask", "ask", "ask", "user_correction"]

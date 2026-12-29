@@ -972,18 +972,18 @@ def detect_reask_candidates(
 ) -> dict:
     """
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
-    transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
+    transcript全文から聞き返し候補（人への質問・二度言わされた訴えの発話）を抽出し、
     除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。要否の判定はsync-memoryのステップ5が行う。
 
     Args:
         transcript_path: コンテキストにある「このセッションのtranscript path」の値
         max_candidates: 抽出段階の上限件数（デフォルト50）
-        search_top_n: search実行対象とする候補の上限件数（excluded_reason付きを除いた先頭N件、デフォルト8）
+        search_top_n: searchする候補の上限件数（はっきりした訴えは上限の外、デフォルト8）
         search_limit: 候補1件あたりのsearch呼び出しのlimit（デフォルト10）
         score_threshold: candidates[].top_hitsに残す最小final_score（デフォルト0.4）
 
     Returns:
-        candidates: [{"kind", "turn", "text", "context_snippet", "options"?, "excluded_reason"?
+        candidates: [{"kind", "turn", "text", "context_snippet", "options"?, "asked"?, "reply"?, "excluded_reason"?
             （search対象に残ったものには付かない）, "degraded", "top_hits": [{"type","id","score","title"}],
             "search_error"?（search呼び出しがエラーを返した場合のみ付与。{"code","message"}）}, ...]
             excluded_reason付き候補、search_top_nを超えた候補は含まない

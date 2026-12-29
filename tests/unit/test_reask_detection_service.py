@@ -150,3 +150,22 @@ def test_max_candidates_limits_extraction(temp_db):
         result = reask_detection_service.detect_reask_candidates(path, max_candidates=2, search_top_n=10)
 
     assert result["total_extracted"] == 2
+
+
+def test_clear_complaints_are_searched_before_questions_with_what_was_asked(temp_db, monkeypatch):
+    """質問が多くても、はっきりした訴えを先に、直前に聞いていた質問の文と合わせて引く。"""
+    from src.services import search_service
+
+    queries: list[str] = []
+    monkeypatch.setattr(search_service, "search", lambda q, **kw: queries.append(q) or {"results": []})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = _write_transcript(tmpdir, [
+            *(_ask_entry(f"設定{i}の値は?") for i in range(4)),
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "保存先はどこにしますか？"}]}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "保存先は昨日答えたでしょ"}]}},
+        ])
+        result = reask_detection_service.detect_reask_candidates(path, search_top_n=2)
+
+    assert queries == ["保存先はどこにしますか？ 保存先は昨日答えたでしょ", "設定0の値は?"]
+    assert result["candidates"][0]["kind"] == "user_correction"
+    assert result["truncated_count"] == 4

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""transcript JSONLからAskUserQuestion呼び出しとユーザー訂正発話を抽出し、候補jsonlを吐くCLI。
+"""transcript JSONLから、人への質問とその答え・二度言わされた訴えの発話を抽出し、候補jsonlを吐くCLI。
 
 DB非依存。sqlite・embeddingサーバー等の外部リソースには一切触らない。行ストリーム
 （`for line in f`）で読み進めるため、巨大なtranscriptでも定数メモリで完走する。
@@ -14,7 +14,11 @@ Claude Code の transcript と Codex の rollout の両方を読める（行の�
 出力（--out省略時はstdout）は1行1候補のJSONL:
     {"kind": "ask", "turn": 12, "text": "...", "options": [...], "context_snippet": "..."}
     {"kind": "user_correction", "turn": 23, "text": "...", "context_snippet": "..."}
+    {"kind": "text_question", "turn": 31, "text": "...", "reply": "...", "context_snippet": "..."}
     {"kind": "ask", "turn": 8, "text": "...", "context_snippet": "...", "excluded_reason": "opinion_request"}
+
+text_question は、本文に書いた質問（「？」「〜か。」で終わる行、「決めてほしいこと:」の行）のうち、
+人が次に返事をしたもの。user_correction には、直前に本文で聞いていた質問があれば asked に付ける。
 """
 from __future__ import annotations
 
@@ -22,12 +26,14 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from hooks.breach_cue import REPEAT_SCAN_PATTERNS  # noqa: E402
 from hooks.hook_transcript import is_user_message  # noqa: E402
 from src.harness import ClaudeCodeHarness, CodexHarness  # noqa: E402
 from src.harness.interface import TranscriptEntry  # noqa: E402
@@ -35,7 +41,13 @@ from src.harness.interface import TranscriptEntry  # noqa: E402
 DEFAULT_MAX_CANDIDATES = 50
 CONTEXT_SNIPPET_MAX_CHARS = 200
 
+# 本文に書いた質問の行。1回の応答から拾うのは末尾の数行だけ（依頼は応答の最後に置かれる）
+_QUESTION_LINE = re.compile(r"決めてほしいこと\s*[：:]\s*\S|[？?]\s*[)）」]?\s*$|(?:です|ます|でしょう|ません)か[。.]?\s*$")
+_QUESTION_LINES_MAX = 3
+REPLY_MAX_CHARS = 300
+
 # 訂正発話の初期辞書。skills/audit/SKILL.md の T-B1〜T-B3 発話例を初期セットとして流用する。
+# これに、人の発話の合図の型と緩い型（hooks/breach_cue）を足したものを組み込み既定にする
 _CORRECTION_PHRASES = [
     r"これ前に決めなかったっけ",
     r"また同じ話してる",
@@ -44,7 +56,7 @@ _CORRECTION_PHRASES = [
     r"グルグル回ってない",
     r"ちゃんと過去の議論を踏まえてる",
 ]
-DEFAULT_CORRECTION_PATTERNS = [re.compile(p) for p in _CORRECTION_PHRASES]
+DEFAULT_CORRECTION_PATTERNS = [*(re.compile(p) for p in _CORRECTION_PHRASES), *REPEAT_SCAN_PATTERNS]
 
 # 除外辞書。抽出時点で質問文がこれらのパターンに合致する場合、excluded_reasonを付与する。
 # 3系統: opinion_request（Claudeへの意見・選好要求）/ user_preference_request（ユーザー自身の
@@ -171,21 +183,18 @@ def _extract_user_text(entry: TranscriptEntry) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _extract_correction_candidate(
-    entry: TranscriptEntry, turn: int, correction_patterns: list[re.Pattern]
-) -> dict | None:
-    text = _extract_user_text(entry)
-    if not text.strip():
+def _extract_correction_candidate(text: str, turn: int, correction_patterns: list[re.Pattern]) -> dict | None:
+    if not text.strip() or not any(p.search(text) for p in correction_patterns):
         return None
-    for pattern in correction_patterns:
-        if pattern.search(text):
-            return {
-                "kind": "user_correction",
-                "turn": turn,
-                "text": text,
-                "context_snippet": text,
-            }
-    return None
+    return {"kind": "user_correction", "turn": turn, "text": text, "context_snippet": text}
+
+
+def _question_lines(entry: TranscriptEntry) -> tuple[list[str], str]:
+    """assistantエントリの本文に書かれた質問の行（末尾の数行）と、本文の終わりの抜粋。コードブロックの中は見ない。"""
+    text = "\n".join(b.get("text", "") for b in entry.content if isinstance(b, dict) and b.get("type") == "text")
+    text = re.sub(r"```.*?(?:```|\Z)", "", text, flags=re.DOTALL)
+    lines = [ln.strip().lstrip("-*・> ").strip() for ln in text.splitlines()]
+    return [ln for ln in lines if _QUESTION_LINE.search(ln)][-_QUESTION_LINES_MAX:], text[-CONTEXT_SNIPPET_MAX_CHARS:]
 
 
 def extract_candidates(
@@ -198,9 +207,10 @@ def extract_candidates(
 
     turnはエントリの通し番号（0始まり、JSONオブジェクトとして読めた行のみカウント）。
     同一(kind, 正規化text)の重複候補は先に見つかった方を残して1件に畳む。
-    max_candidatesは除外辞書に当たらない候補の上限で、除外候補（excluded_reason付き）は
-    数えない。除外候補も別にmax_candidates件までしか保持しない。除外辞書に当たらない
-    候補がmax_candidates件に達した時点でファイル読み取りを打ち切る（定数メモリの担保）。
+    max_candidatesは種類（kind）ごとの、除外辞書に当たらない候補の上限で、除外候補
+    （excluded_reason付き）は数えない。除外候補も別に種類ごとにmax_candidates件までしか保持しない
+    （定数メモリの担保）。上限に達しても最後まで読む。質問の多い長い会話で、後ろの方の
+    「前にも言った」を落とさないため。
     """
     correction_patterns = correction_patterns if correction_patterns is not None else DEFAULT_CORRECTION_PATTERNS
     exclusion_rules = exclusion_rules if exclusion_rules is not None else DEFAULT_EXCLUSION_RULES
@@ -208,28 +218,24 @@ def extract_candidates(
     candidates: list[dict] = []
     seen: set[tuple[str, str]] = set()
     turn = 0
-    eligible_count = 0
-    excluded_count = 0
+    counts: Counter[tuple[str, bool]] = Counter()
+    # 直近の応答の本文で聞いた質問。人の次の返事と組にする
+    asked: list[str] = []
+    asked_snippet = ""
 
     def _try_add(candidate: dict) -> None:
-        nonlocal eligible_count, excluded_count
-        is_excluded = "excluded_reason" in candidate
-        if (excluded_count if is_excluded else eligible_count) >= max_candidates:
+        bucket = (candidate["kind"], "excluded_reason" in candidate)
+        if counts[bucket] >= max_candidates:
             return
         key = (candidate["kind"], _normalize_text(candidate["text"]))
         if key in seen:
             return
         seen.add(key)
         candidates.append(candidate)
-        if is_excluded:
-            excluded_count += 1
-        else:
-            eligible_count += 1
+        counts[bucket] += 1
 
     with open(transcript_path, encoding="utf-8") as f:
         for line in f:
-            if eligible_count >= max_candidates:
-                break
             line = line.strip()
             if not line:
                 continue
@@ -244,10 +250,24 @@ def extract_candidates(
             if normalized.kind == "assistant":
                 for candidate in _extract_ask_candidates(normalized, turn, exclusion_rules):
                     _try_add(candidate)
-            elif is_user_message(normalized):
-                correction = _extract_correction_candidate(normalized, turn, correction_patterns)
+                lines, snippet = _question_lines(normalized)
+                if snippet.strip():
+                    asked, asked_snippet = lines, snippet
+            elif is_user_message(normalized) and (reply := _extract_user_text(normalized)).strip():
+                correction = _extract_correction_candidate(reply, turn, correction_patterns)
                 if correction is not None:
+                    if asked:
+                        correction["asked"] = asked
                     _try_add(correction)
+                for line in asked:
+                    question = {
+                        "kind": "text_question", "turn": turn, "text": line,
+                        "reply": reply[:REPLY_MAX_CHARS], "context_snippet": asked_snippet,
+                    }
+                    if reason := _match_exclusion(line, exclusion_rules):
+                        question["excluded_reason"] = reason
+                    _try_add(question)
+                asked = []
 
             turn += 1
 
