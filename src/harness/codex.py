@@ -288,7 +288,7 @@ class CodexHarness(ClaudeCodeHarness):
             return TranscriptEntry(
                 kind="assistant", content=_text_blocks(item.get("content")), raw=raw
             )
-        to_content = _CALL_CONTENT_BY_ITEM_TYPE.get(item_type)
+        to_content = _CALL_CONTENT_BY_ITEM_TYPE.get(str(item_type))
         content = to_content(item) if to_content else []
         return TranscriptEntry(kind="assistant", content=content, raw=raw) if content else other
 
