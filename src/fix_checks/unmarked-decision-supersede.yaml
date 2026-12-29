@@ -1,0 +1,3 @@
+fixes: 誰が決めたかの印が無い古い決定を、「置き換える」の返事1つで無効にできたのを直した
+trace: 印の無い古い決定への reply_warning(verdict="supersede") が、VALIDATION_ERROR で置き換え方を返す
+try: 決定を書いて near_decisions が出たら、候補の行に「だれが決めたか印なし」が添わるかを見る（置き換えは試さない）
