@@ -1,6 +1,8 @@
 -- Migration 0129: 掲示板の問いに返事を待つ期限と答えを頼んだ先を、返事に届けた印を持たせる
 --
 -- depends: 0111_add_board_questions
+-- destructive: board_replies の全行を WHERE 無しで UPDATE するが、書くのはこの migration で足した列
+--   （delivered_at）だけで、既にある値は変えない
 --
 -- 背景:
 --   返事が付いたことは、問いを置いた窓が作業を開き直すか、題だけの新着の知らせに気づくかしないと
