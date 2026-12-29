@@ -35,6 +35,7 @@ def _remote_server(monkeypatch):
     monkeypatch.setenv("GITHUB_CLIENT_SECRET", "secret")
     monkeypatch.setenv("CALM_BASE_URL", "http://localhost:9")
     monkeypatch.setattr(main, "_remote_servers", [])
+    # create_remote_serverがこの値を書き換える。先に今の値をmonkeypatchへ預け、テストの後に戻させる
     monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", warning_middleware.HOOKS_CARRY_STOPS)
     return create_remote_server()
 
@@ -52,21 +53,24 @@ def _guide(remote: bool, hookless: bool) -> str:
     return main.build_instructions_with_habits(_HABITS, remote=remote, hookless=hookless)
 
 
+# 文はテストの中で組み立てる（引数に文を置くと、組み立ての失敗が収集エラーになる）
 @pytest.mark.parametrize(
-    ("remote", "guide"),
+    ("remote", "build_guide"),
     [
-        pytest.param(False, _guide(False, False), id="local-launcher"),
-        pytest.param(False, launcher.CODEX_INSTRUCTIONS, id="local-codex"),
-        pytest.param(False, _guide(False, True), id="local-hookless"),
-        pytest.param(True, _guide(True, False), id="remote-launcher"),
-        pytest.param(True, _guide(True, True), id="remote-hookless"),
+        pytest.param(False, lambda: _guide(False, False), id="local-launcher"),
+        # 短い版は、launcherが手元のサーバーにつないだときにだけ差し込む。リモートにつないだ
+        # Codexにはリモート向けの版（remote-launcher）がそのまま届く
+        pytest.param(False, lambda: launcher.CODEX_INSTRUCTIONS, id="local-codex"),
+        pytest.param(False, lambda: _guide(False, True), id="local-hookless"),
+        pytest.param(True, lambda: _guide(True, False), id="remote-launcher"),
+        pytest.param(True, lambda: _guide(True, True), id="remote-hookless"),
     ],
 )
-def test_every_tool_named_in_the_guide_is_callable_on_that_connection(remote, guide, monkeypatch):
+def test_every_tool_named_in_the_guide_is_callable_on_that_connection(remote, build_guide, monkeypatch):
     tools = _tools(_remote_server(monkeypatch) if remote else main.mcp)
     arguments = set().union(*tools.values())
 
-    unknown = _names(guide) - set(tools) - arguments
+    unknown = _names(build_guide()) - set(tools) - arguments
 
     assert not unknown, f"利用ガイドにあるが、この接続で呼べない名前: {sorted(unknown)}"
 
