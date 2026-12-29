@@ -97,7 +97,7 @@ def test_scoped_windows_do_not_take_the_notice(conn, activity, tmp_path):
     assert "1件" in _notice(conn, session="s1")
 
 
-@pytest.mark.parametrize("result", ["worked", "not_working"])
+@pytest.mark.parametrize("result", ["worked", "not_working", "not_applicable"])
 def test_a_checked_fix_does_not_come_back(conn, activity, tmp_path, result):
     _start(conn, _ship(tmp_path, "a"), "v1")
     out = fix_check_service.record_result(conn, "a", result, "応答に跡があるか見た", "s1", NOW)
@@ -116,9 +116,10 @@ def test_a_fix_that_cannot_be_checked_yet_comes_back_14_days_later_with_the_reas
     _start(conn, _ship(tmp_path, "a"), "v1")
     later = NOW + 10 * DAY
     fix_check_service.record_result(conn, "a", "not_yet", "Windowsでしか試せない", "s1", later)
-    assert _notice(conn, later + 13 * DAY) == ""
+    assert _notice(conn, later + 13 * DAY) == "" and _names(conn, later + 13 * DAY) == []
+    assert fix_check_service.summary(conn, later + 13 * DAY) is None
     assert "1件" in _notice(conn, later + 14 * DAY)
-    assert fix_check_service.list_open(conn, later)["checks"][0]["last_note"] == "Windowsでしか試せない"
+    assert fix_check_service.list_open(conn, later + 14 * DAY)["checks"][0]["last_note"] == "Windowsでしか試せない"
 
 
 def test_fixes_missing_from_the_running_version_are_not_asked_about(conn, activity, tmp_path):
@@ -164,7 +165,7 @@ def test_from_check_in_to_a_recorded_result(conn, activity, tmp_path):
     _start(conn, _ship(tmp_path, *(f"f{i:02}" for i in range(11))), "v1", datetime.now(UTC))
     assert "直しが11件" in main.check_in(activity)["env"]["notices"]
     listed = main.check_fixes()
-    assert listed["total_count"] == 11 and len(listed["checks"]) == 10
+    assert listed["total_count"] == 11 and len(listed["checks"]) == 3
     assert next(iter(listed)) == "coverage_line"
     first = listed["checks"][0]
     assert (first["fixes"], first["trace"], first["try"]) == ("f00を直した", "跡", "試す")
@@ -203,6 +204,9 @@ def test_checkout_updated_after_startup_is_noticed(conn, activity, tmp_path, mon
     monkeypatch.setattr(checkin_notices_service, "server_version", "git abc")
     monkeypatch.setattr(checkin_notices_service, "_PROJECT_ROOT", root)
     monkeypatch.setattr(checkin_notices_service, "resolve_installed_plugin_root", lambda _root: None)
+    assert checkin_notices_service._build_version_check_section(None) == ""
+    folder = root / fix_check_service.CHECKS_DIR
+    (folder / "broken.yaml").write_text("fixes: だけ\n", encoding="utf-8")
     assert checkin_notices_service._build_version_check_section(None) == ""
     _ship(tmp_path, "b")
     assert "直し1件がまだ動いていない" in checkin_notices_service._build_version_check_section(None)

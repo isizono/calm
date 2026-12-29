@@ -262,7 +262,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
 - `awaiting_human`: 人待ちの正本はgoalの人の条件なので、openのaskのうち人待ちの条件に束縛されていないもの（メタask・goalの無い作業のask）だけを`items`に返す。条件に束縛されたaskの待ちは、条件として下の`goal_human_*`に出し、項目に答えるためのaskのid（`ask.id_raw`）を添える。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件（回答済みで振り分け前のaskに束縛されたものは、答えが出ていて振り分けを待つだけなので除く。そのaskは`triage_pending_items`に出る）を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件を作った時刻から。満たしてから開き直した条件は最後に満たした時刻から。askを結ぶ・noteを直すといった操作では数え直さない）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。同じ待ちを`items`のaskと二度数えない（上のとおり、条件に束縛されたaskは`items`に出さない）。
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
-- `fix_checks`: 動いている版に入った、動いたか確かめていない直しの件数（`open_count`、うち14日を過ぎたものと見直し日を過ぎた試しの機能は`overdue_count`）と次の手（`next`）。0件ならキーごと無い。読むだけで、check_inで知らせる番は進めない
+- `fix_checks`: 動いている版に入った、動いたか確かめる番の直しの件数（`open_count`、うち14日を過ぎたものと見直し日を過ぎた試しの機能は`overdue_count`）と次の手（`next`）。0件ならキーごと無い。読むだけで、check_inで知らせる番は進めない
 
 `working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らない、条件に束縛されていないopen askの件数なので`count`と一致しないことがある。
 
@@ -349,8 +349,8 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 動いている版に入った直しが、この利用者の手元で動いたかを確かめる。直しのPRが足した`src/fix_checks/<名前>.yaml`（`fixes`＝何が直るか・`trace`＝どの記録や応答が動いた跡か・`try`＝試し方）を版に同梱して配り、サーバーが起動時に、初めて見る名前を台帳（`fix_checks`）へ載せる。
 
 - **知らせ**: 番の来ているものがあると、最初のcheck_inの`env.notices`に件数を1行で出す。新しく入った直しは1つの窓に1回だけ、結果が残らないまま14日たったものは、残るまで1日1回。サブエージェントとheadlessの窓には出さない。`get_overview`の`fix_checks`にも件数が出る。hookは使わないので、リモート接続でもCodexでも同じに届く
-- **一覧**（引数なし）: `{coverage_line, running_version, checks: [{name, fixes, trace, try, version, since, overdue, last_note?}], total_count, how}`。古い順に10件まで。`version`・`since`は、その直しが初めて動いた版と時刻。動いている版に同梱されていないものは出さない
-- **結果**（`name`・`result`・`note`）: `worked`（跡があった・試して動いた）で閉じる。`not_working`（動いていなかった）で閉じ、`friction`のシグナルを積んで番号を`signal_id`で返す。`not_yet`（いま確かめられない）は開いたままにし、14日後にまた知らせる。`note`（見た記録や応答、確かめられない訳）は必須。閉じたものも書き直せる。返り値は`{name, result, remaining, signal_id?}`。引数の不足・不正は`VALIDATION_ERROR`、動いている版に無い名前は`NOT_FOUND`
+- **一覧**（引数なし）: `{coverage_line, running_version, checks: [{name, fixes, trace, try, version, since, overdue, last_note?}], total_count, how}`。古い順に3件までで、1つの窓が確かめるのはその分だけ。残りは次に知らせを受けた窓に回る。`not_yet`と残したものは14日たつまで出さない。`version`・`since`は、その直しが初めて動いた版と時刻。動いている版に同梱されていないものは出さない
+- **結果**（`name`・`result`・`note`）: `worked`（跡があった・試して動いた）で閉じる。`not_working`（動いていなかった）で閉じ、`friction`のシグナルを積んで番号を`signal_id`で返す。`not_applicable`（OSや使う道具が違い、この利用者には関係ない）で閉じる。`not_yet`（いま確かめられない）は開いたままにし、14日後にまた知らせる。`note`（見た記録や応答、確かめられない訳）は必須。閉じたものも書き直せる。返り値は`{name, result, remaining, signal_id?}`。引数の不足・不正は`VALIDATION_ERROR`、動いている版に無い名前は`NOT_FOUND`
 - **試しの機能**: `CALM_BETA`で有効にしている機能が見直し日（`src/beta.py`の`BETA_REVIEW_ON`）を過ぎると、`beta:<機能名>:<日付>`の名前で同じ一覧に入る。日付が延びれば、次の日付でまた出る
 - **入れたばかりの利用者**: 作業が1件も無いDBでの初めての起動では、直る前の版を使っていないので、同梱済みの直しを対象にしない（`baseline`）
 

@@ -587,6 +587,7 @@ paths:
                   - enum:
                     - worked
                     - not_working
+                    - not_applicable
                     - not_yet
                     type: string
                   - type: 'null'

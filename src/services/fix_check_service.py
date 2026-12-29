@@ -28,8 +28,9 @@ FIELDS = ("fixes", "trace", "try")
 
 OVERDUE_DAYS = 14
 _REMIND_DAYS = 1
-LIST_LIMIT = 10
-RESULTS = ("worked", "not_working", "not_yet")
+# 1つの窓に一度に確かめさせる数。版をまとめて上げた利用者の窓に、頼まれた仕事を押しのけるほど渡さない
+LIST_LIMIT = 3
+RESULTS = ("worked", "not_working", "not_applicable", "not_yet")
 
 _BETA_PREFIX = "beta:"
 
@@ -43,10 +44,10 @@ def bundled_names(root: Path) -> set[str]:
     return {p.stem for p in (root / CHECKS_DIR).glob("*.yaml")}
 
 
-def read_bundle(root: Path) -> dict[str, dict[str, str]]:
-    """rootに同梱された直しを名前順に読む。読めないファイルは飛ばす（起動とcheck_inを止めない）。"""
+def read_bundle(root: Path, skip=frozenset()) -> dict[str, dict[str, str]]:
+    """rootに同梱された直しを、skipの名前を除いて名前順に読む。読めないファイルは飛ばす（起動とcheck_inを止めない）。"""
     bundle: dict[str, dict[str, str]] = {}
-    for name in sorted(bundled_names(root)):
+    for name in sorted(bundled_names(root) - skip):
         try:
             data = yaml.safe_load((root / CHECKS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
             bundle[name] = {key: str(data[key]).strip() for key in FIELDS}
@@ -56,8 +57,11 @@ def read_bundle(root: Path) -> dict[str, dict[str, str]]:
 
 
 def not_running_count(root: Path) -> int:
-    """rootにある版の直しのうち、動いているサーバーにまだ入っていないものの数。"""
-    return len(bundled_names(root) - _bundled.keys())
+    """rootにある版の直しのうち、動いているサーバーにまだ入っていないものの数。
+
+    読めないファイルは起動し直しても入らないので数えない。
+    """
+    return len(read_bundle(root, skip=_bundled.keys()))
 
 
 def _ts(moment: datetime) -> str:
@@ -120,8 +124,13 @@ def _items(conn: sqlite3.Connection, now: datetime) -> dict[str, dict[str, str]]
     return {**_bundled, **betas}
 
 
-def _open_rows(conn: sqlite3.Connection, items: dict) -> list[sqlite3.Row]:
-    rows = conn.execute("SELECT * FROM fix_checks WHERE status = 'open' ORDER BY first_seen_at, name").fetchall()
+def _open_rows(conn: sqlite3.Connection, items: dict, now: datetime) -> list[sqlite3.Row]:
+    """確かめる番のもの。「まだ確かめられない」と残してから14日たたないものは入れない。"""
+    rows = conn.execute(
+        "SELECT * FROM fix_checks WHERE status = 'open' AND (checked_at IS NULL OR checked_at <= ?)"
+        " ORDER BY first_seen_at, name",
+        (_ts(now - timedelta(days=OVERDUE_DAYS)),),
+    ).fetchall()
     return [row for row in rows if row["name"] in items]
 
 
@@ -135,7 +144,10 @@ def _is_beta(row: sqlite3.Row) -> bool:
 
 # ---- 作業を開いた応答に出す ----
 
-_ASK = "頼まれた仕事の区切りで check_fixes() を引き、跡を照らすか1回試して結果を残す（人には聞かない）"
+_ASK = (
+    f"頼まれた仕事の区切りで check_fixes() を1回引き、返った分（{LIST_LIMIT}件まで）だけ、"
+    "跡を照らすか1回試して結果を残す（人には聞かない）"
+)
 
 
 def claim_notice(conn: sqlite3.Connection, session_id: str | None, now: datetime | None = None) -> str:
@@ -149,7 +161,7 @@ def claim_notice(conn: sqlite3.Connection, session_id: str | None, now: datetime
         return ""
     items = _items(conn, now)
     taken = []
-    for row in _open_rows(conn, items):
+    for row in _open_rows(conn, items, now):
         if row["notify_at"] > _ts(now):
             continue
         if _is_beta(row) or _overdue(row, now):
@@ -183,7 +195,7 @@ def claim_notice(conn: sqlite3.Connection, session_id: str | None, now: datetime
 def summary(conn: sqlite3.Connection, now: datetime | None = None) -> dict | None:
     """全体の概況に載せる件数。読むだけで、知らせる番は進めない。確かめるものが無ければNone。"""
     now = now or datetime.now(UTC)
-    rows = _open_rows(conn, {**_bundled, **_due_betas(now.date())})
+    rows = _open_rows(conn, {**_bundled, **_due_betas(now.date())}, now)
     if not rows:
         return None
     return {
@@ -197,16 +209,17 @@ def summary(conn: sqlite3.Connection, now: datetime | None = None) -> dict | Non
 
 _HOW = (
     "1件ずつ、traceの跡がsince以降の記録や応答にあるかを照らす。無ければtryを1回だけ行う。"
-    'check_fixes(name, "worked"|"not_working"|"not_yet", note) で、見たものをnoteに書いて残す。'
-    f"not_yetはいま確かめられないもので、{OVERDUE_DAYS}日後にまた出る"
+    'check_fixes(name, "worked"|"not_working"|"not_applicable"|"not_yet", note) で、見たものをnoteに書いて残す。'
+    "not_applicableは、OSや使う道具が違ってこの利用者には関係ないもの（もう出ない）。"
+    f"not_yetはいま確かめられないもので、{OVERDUE_DAYS}日後にまた出る。残りがあっても、この窓で確かめるのはここに返った分まで"
 )
 
 
 def list_open(conn: sqlite3.Connection, now: datetime | None = None) -> dict:
-    """確かめが済んでいないものを古い順に返す。commitは呼び出し側。"""
+    """確かめる番のものを古い順にLIST_LIMIT件まで返す。commitは呼び出し側。"""
     now = now or datetime.now(UTC)
     items = _items(conn, now)
-    rows = _open_rows(conn, items)
+    rows = _open_rows(conn, items, now)
     checks = []
     for row in rows[:LIST_LIMIT]:
         check = {
@@ -234,7 +247,7 @@ def record_result(
     if result not in RESULTS:
         raise ValueError(f"result は {'・'.join(RESULTS)} のどれか: {result!r}")
     if not note or not note.strip():
-        raise ValueError("note に、どの記録・応答を見たか（not_yet なら確かめられない訳）を1文で書く")
+        raise ValueError("note に、どの記録・応答を見たか（not_applicable・not_yet なら、その訳）を1文で書く")
     note = note.strip()
     items = _items(conn, now)
     row = conn.execute("SELECT * FROM fix_checks WHERE name = ?", (name,)).fetchone()
@@ -246,7 +259,7 @@ def record_result(
         "UPDATE fix_checks SET status = ?, notify_at = ?, note = ?, checked_at = ?, checked_by = ? WHERE name = ?",
         (status, notify_at, note, _ts(now), session_id, name),
     )
-    out = {"name": name, "result": result, "remaining": len(_open_rows(conn, items))}
+    out = {"name": name, "result": result, "remaining": len(_open_rows(conn, items, now))}
     if result == "not_working":
         out["signal_id"] = signal_service.record_signal(
             "friction", f"入った直しが動いていない: {items[name]['fixes']}"[:200],

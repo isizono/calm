@@ -2653,7 +2653,7 @@ def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
 @mcp.tool()
 def check_fixes(
     name: str | None = None,
-    result: Literal["worked", "not_working", "not_yet"] | None = None,
+    result: Literal["worked", "not_working", "not_applicable", "not_yet"] | None = None,
     note: str | None = None,
 ) -> dict:
     """Choose: check_inやget_overviewに、動いたか確かめる直しの件数が出たとき（check shipped fixes）。
@@ -2665,8 +2665,8 @@ def check_fixes(
             listed = fix_check_service.list_open(conn)
             conn.commit()
             return coverage_line.for_list(
-                listed, "checks", filters=["確かめが済んでいないものだけ"],
-                next_page="結果を残すと続きが出る", zero_step=None,
+                listed, "checks", filters=["確かめる番のものだけ"],
+                next_page="残りは次に知らせを受けた窓が確かめる", zero_step=None,
             )
         if name is None:
             return {"error": {"code": "VALIDATION_ERROR", "message": "結果を残すには name も渡す"}}

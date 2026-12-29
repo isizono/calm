@@ -23,7 +23,7 @@ CREATE TABLE fix_checks (
     version TEXT NOT NULL,
     first_seen_at TIMESTAMP NOT NULL,
     status TEXT NOT NULL DEFAULT 'open'
-        CHECK (status IN ('open', 'worked', 'not_working', 'baseline')),
+        CHECK (status IN ('open', 'worked', 'not_working', 'not_applicable', 'baseline')),
     notify_at TIMESTAMP NOT NULL,
     note TEXT,
     checked_at TIMESTAMP,
