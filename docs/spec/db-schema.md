@@ -773,7 +773,11 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `asked_human_*`は、返事の無いままターンを終えた窓が最後の出力で人に頼みを出していた時刻と頼みの本文（届いていた警告だけ）。頼みが警告の中身に触れていれば（文字の並びの重なりで見る）`missed_*`を付けず台帳にも積まない。触れていなければ`missed_cause='asked_unrelated'`で数える。台帳の行の`context.fault`は、届いていた警告なら`silent`、届く前なら`undelivered`
 - 人が前の決定を置き換えると書いた決定（人の声＋`supersedes`）では、書いた窓の欄を最初から`verdict='supersede'`で置く
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice
+- `woken_*`は、この警告で待機中の窓を起こした時刻と窓（1件につき1回）。起こした結果は同じ行で分かる（`replied_at`があれば返事が来た、`answered_in_conversation_at`があれば会話で答えた、`asked_human_at`があれば人に問うた、`missed_at`が`woken_at`以後なら返さずに終えた）。起こした数と結果は`SELECT COUNT(*), COUNT(replied_at), COUNT(answered_in_conversation_at), COUNT(asked_human_at) FROM warnings WHERE woken_at IS NOT NULL`で数える
+- `unreachable_reason`は、人の声の決定を書いた時点で、相手の作業に止まっていても起こせる窓が無かった理由: `no_window`（入った窓が無い）・`window_closed`（閉じた）・`headless`（無人実行の窓）・`no_hook`（hookの無いつなぎ方かCodexの窓）・`waiter_expired`（待機の上限を過ぎて使われていない窓）・`not_waiting`（待機しておらず、10分以上使われていない窓。中断で止まったか、長い処理の途中）。起こせる窓が1つでもあればNULL。生きた窓がいない3つの場合は`missed_cause='no_live_window'`も付く
+- `answered_in_conversation_at`は、返事の道具を使わずに人との会話で答えた窓が、後の呼び出しで付けた印。付けられるのは警告が届いた窓だけ。`verdict`・`replied_at`は空のままで、伝えたことは`reason`、付けた窓は`replied_session_id`に持つ。以後は返事待ちに出さない
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -792,6 +796,36 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 関連 migration: 0111_add_board_questions
 
 カラム一覧・インデックス: `db-schema-tables.md` の `board_questions`・`board_replies` 節参照。
+
+### 3.43 rule_versions / session_rules
+
+配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
+
+補足:
+- `rule_versions`は文をそのまま持つ。ハッシュだけでは、サーバーが替わった後に変わった行を出せない
+- 版は文が変わるたびに1つ上がる。前の文に戻しても上がる
+- `name`は、利用ガイドなら配り先の種類（`local`・`local-codex`・`remote`と、起動器を通らない接続の`local-hookless`・`remote-hookless`）。1つのDBを手元とリモートのサーバーが一緒に使っても、互いの文の違いを書き換えと取り違えないため。タグの注意書きならタグ、常時の振る舞いなら空文字
+- 注意書きの版は、いずれかのセッションに全文を渡した文だけが残る
+- `session_rules`には`sessions`への外部キーを張らない。台帳への登録ができなかったセッションにも渡した版を残すため
+- サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行と、どのセッションからも引かれない版を消す。最新と1つ前の版は残す
+
+関連 migration: 0112_add_rule_versions
+
+カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
+
+### 3.44 close_answers
+
+hookの無い接続が作業を閉じたときの、人の答えの欄（`human_answer`）の使われ方。閉じる呼び出し1回につき1行で、いつも「無し」と書かれる・閉じられなくなる、といった形で欄が働かなくなっていないかを数えるために持つ（数え方は`mcp-tools.md` §4.1j）。
+
+補足:
+- `outcome`は`answered`（答えを書いて閉じた）・`none`（「無し」と書いて閉じた）・`refused`（欄が空で断った）
+- 答えの中身は持たない（人の決定か、作業の説明に残す）。`activity_id`は答えを残した作業、断ったときは残すはずだった作業
+- launcherを通る接続の呼び出しは数えない
+- エクスポート/インポートでは運ばない
+
+関連 migration: 0115_add_close_answers
+
+カラム一覧・インデックス: `db-schema-tables.md` の `close_answers` 節参照。
 
 ## 4. 関係メカニズム
 

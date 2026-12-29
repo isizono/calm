@@ -8,6 +8,7 @@ report_signal(kind="precedent_miss")の呼び出しは、本サービスの範�
 """
 from pathlib import Path
 
+from hooks.breach_cue import is_repeat_complaint
 from scripts.detect_reask_candidates import extract_candidates
 from src.services import search_service
 
@@ -29,8 +30,9 @@ def detect_reask_candidates(
 
     Args:
         transcript_path: transcript JSONLのパス（`~`展開に対応）
-        max_candidates: 抽出段階の上限件数。excluded_reason付きの候補は数えない
-        search_top_n: search実行対象とする候補の上限件数（excluded_reason付きを除いた後の先頭N件）
+        max_candidates: 抽出段階の、種類ごとの上限件数。excluded_reason付きの候補は数えない
+        search_top_n: search実行対象とする候補の上限件数。人が二度言わされたとはっきり訴えた発話は
+            上限にかかわらず全部引き、ほかの発話・質問は残りの枠だけ引く
         search_limit: 候補1件あたりのsearch呼び出しのlimit
         score_threshold: `candidates[].top_hits` に残す最小final_score
         caller_session_id: search呼び出しのtelemetry相関キー
@@ -65,14 +67,26 @@ def detect_reask_candidates(
     eligible = [c for c in all_candidates if "excluded_reason" not in c]
     excluded_count = total_extracted - len(eligible)
 
-    to_search = eligible[:search_top_n]
+    # はっきり訴えた発話（合図の型に当たるもの）は全部引き、残りの枠で緩い型の発話・質問の順に引く
+    clear: list[dict] = []
+    loose: list[dict] = []
+    questions: list[dict] = []
+    for c in eligible:
+        if c["kind"] != "user_correction":
+            questions.append(c)
+        else:
+            (clear if is_repeat_complaint(c["text"]) else loose).append(c)
+    rest = loose + questions
+    to_search = clear + rest[: max(0, search_top_n - len(clear))]
     truncated_count = len(eligible) - len(to_search)
 
     degraded_any = False
     results: list[dict] = []
     for candidate in to_search:
+        # 「前にも言った」だけの発話では引けないので、直前に聞いていた質問の文も合わせて引く
+        query = " ".join([*candidate.get("asked", []), candidate["text"]])
         search_result = search_service.search(
-            candidate["text"], limit=search_limit, caller_session_id=caller_session_id,
+            query, limit=search_limit, caller_session_id=caller_session_id,
         )
         entry = dict(candidate)
         if "error" in search_result:

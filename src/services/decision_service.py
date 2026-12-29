@@ -7,6 +7,7 @@ from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
     human_voice,
+    own_rule_writes,
     subject_service,
     wait_evidence_service,
     warning_service,
@@ -213,6 +214,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
     inline_ask_ids: list[int] = []
     habit_propagated = False
     propagation_failures = []
+    rule_writes: list[own_rule_writes.RuleWrite] = []
 
     conn = get_connection()
     try:
@@ -381,7 +383,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                             p_tag = propagate_to.get("tag")
                             if not p_tag:
                                 raise ValueError("propagate_to.tag is required when type is 'tag_note'")
-                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content)
+                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content, rule_writes)
                             propagation_result = {"status": "ok", "type": "tag_note", "id": p_id}
                         conn.execute(f"RELEASE SAVEPOINT propagate_{i}")
                     except Exception as e:
@@ -452,6 +454,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
+        own_rule_writes.note(*rule_writes)
         notify_answered_asks(notify_asks)
         # その場で決めた判断のaskに問いのembeddingを足す（失敗してもdecisionの記録は成功のまま）
         try:
@@ -525,6 +528,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             # 食い違うかもしれない作業を探し、返事の欄を置く（失敗しても決定の記録は成功のまま）
             for c, rec in zip(created, related_records_items, strict=True):
                 is_human, supersedes_ids = c.pop("_human_voice"), c.pop("_supersedes")
+                if is_human:
+                    from src.services import repeat_question_service
+                    repeat_question_service.attach_from_answer(conn, c, c["decision_id"], caller_session_id)
                 if not open_warnings:
                     continue
                 try:
@@ -545,6 +551,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                         (c["decision_id"],),
                     ).fetchone():
                         c["conflict_check"]["note"] = "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
+                    elif targets := warning_service.unreachable_partners(conn, c["decision_id"]):
+                        # 返事待ちの文が出ないので、起こせない相手の分はここで頼む
+                        c["conflict_check"]["unreachable"] = warning_service.render_unreachable(targets)
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
             # （decision_id/precedent/precedent_warnings/propagation/

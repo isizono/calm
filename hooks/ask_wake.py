@@ -34,6 +34,8 @@ import filelock
 from hooks.hook_state import HookState
 
 POLL_INTERVAL_SECONDS = 15
+# Stopで張る待機が続く長さの上限（hooks.jsonのtimeoutより先に自分から終わる）
+WAIT_LIMIT_SECONDS = 86400 - 300
 # 回答・振り分けを見てから判定するまでの間。そのセッション自身がresolve_askで処理した
 # なら、この間にPostToolUse（hooks/ask_self_action_hook.py）が知らせ済み・印を付ける
 SELF_ACTION_GRACE_SECONDS = 5

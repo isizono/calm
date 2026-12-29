@@ -886,6 +886,7 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    before_close: Callable[[sqlite3.Connection, list[int]], dict | None] | None = None,
 ) -> dict:
     """
     アクティビティを更新する（ステータス、タイトル、説明、タグを変更可能）
@@ -917,6 +918,8 @@ def update_activity(
             書いた主体はworker（作業者）として残す。これだけを渡したときはupdated_atを
             変えず、snoozedも復活させない（set_stop_reason）
         stop_holder: stop_reasonと一緒に、誰の手にあるか（"human"|"claude"|"external"）
+        before_close: 未完了からcompletedにする直前に、接続と閉じる作業のidの列で呼ぶ。
+            エラーのdictを返したら、何も書かずにそれを返す
 
     Returns:
         更新されたアクティビティ情報。既にcompletedのactivityへstatus="completed"を
@@ -1077,6 +1080,9 @@ def update_activity(
         # （closed_*は「最後に閉じたときの記録」であり、その遷移では閉じ直して
         # いないため）。
         is_completing = status == "completed" and old_status != "completed"
+        if is_completing and before_close is not None and (refused := before_close(conn, [activity_id])):
+            conn.rollback()
+            return refused
         # 既にcompletedのactivityへstatus="completed"を再度指定し、かつ
         # closed_by/closed_reasonも渡された場合、その値は書き換わらない
         # （is_completingがFalseのため）。呼び出し側が「書き込まれた」と

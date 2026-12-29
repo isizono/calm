@@ -38,6 +38,7 @@ from src.services import (
     breach_service,
     goal_service,
     hint_service,
+    repeat_question_service,
     response_budget,
     session_ledger_service,
     subject_service,
@@ -750,6 +751,7 @@ def collect_and_assemble(
 
         control = _drop_empty(
             {
+                "repeat_questions": repeat_question_service.unfixed_for_activity(conn, activity_id, session_id),
                 "goal": goal_block,
                 "title_check": _TITLE_CHECK_GUIDE if ask_title_check else None,
                 "new_logs": static["new_logs"],
