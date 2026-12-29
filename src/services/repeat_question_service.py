@@ -351,13 +351,19 @@ def check_close(
     return f"原因が「{CAUSES[route]}」なので、何をどう直したかを fix に1文で書いて閉じる"
 
 
-def close_context(raw: str | None, fix: str | None) -> str:
-    """閉じるときに、直し方と閉じた時刻を context に残した JSON。"""
+def close_context(row: sqlite3.Row, fix: str | None) -> str:
+    """閉じるときに、直し方と閉じた時刻を context に残した JSON。
+
+    閉じ済みの行の状態だけを変えるときは、直した時刻を保つ。新しい直し方があれば時刻も改める。
+    """
     from datetime import UTC, datetime
 
-    ctx = _load(raw)
-    if fix and fix.strip():
-        ctx["fix"] = fix.strip()
+    ctx = _load(row["context"])
+    new_fix = fix.strip() if fix else ""
+    if new_fix and new_fix != ctx.get("fix"):
+        ctx["fix"] = new_fix
+    elif row["status"] in ("triaged", "promoted") and ctx.get("closed_at"):
+        return json.dumps(ctx, ensure_ascii=False)
     ctx["closed_at"] = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
     return json.dumps(ctx, ensure_ascii=False)
 
