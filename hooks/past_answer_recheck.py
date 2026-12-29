@@ -14,6 +14,7 @@ from pathlib import Path
 from hooks.absent_ask_hook import extract_request
 from hooks.hook_db_path import resolve_db_path
 from hooks.hook_state import HookState
+from hooks.hook_transcript import extract_last_activity_id
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_guard_block
 from src.harness import Harness
@@ -30,23 +31,33 @@ def recheck_message(state: HookState, harness: Harness, data: dict) -> str | Non
     from src.services.past_answer_check_service import change_offers_in, questions_in
 
     request = extract_request(message)
-    return _recheck(
+    reason = _recheck(
         state, "hook:stop:past_answer",
         questions=questions_in(request) if request else [], offers=change_offers_in(message),
+        activity_id=state.get_checked_in_activity(),
     )
+    # 書き直した返事に依頼が無ければ、止めた依頼を受け箱へ回さない（absent_ask_hook.py が読む）
+    state.set_rechecked_request(request if reason else None)
+    return reason
 
 
-def recheck_questions(state: HookState, questions: list[str]) -> str | None:
+def recheck_questions(
+    state: HookState, questions: list[str], harness: Harness, transcript_path: str | None
+) -> str | None:
     """質問の道具に渡された問いを照らす。"""
     from src.services.past_answer_check_service import questions_in
 
+    # 状態ファイルの作業は返事の終わりにしか更新されないので、この番で開いた作業は会話の記録から読む
+    entries = harness.read_transcript_entries(transcript_path) if transcript_path else []
     return _recheck(
-        state, "hook:ask_recheck", questions=[q for text in questions for q in questions_in(text)], offers=[], tool=True
+        state, "hook:ask_recheck", questions=[q for text in questions for q in questions_in(text)], offers=[], tool=True,
+        activity_id=extract_last_activity_id(entries) or state.get_checked_in_activity(),
     )
 
 
 def _recheck(
-    state: HookState, source: str, *, questions: list[str], offers: list[str], tool: bool = False
+    state: HookState, source: str, *, questions: list[str], offers: list[str], activity_id: int | None,
+    tool: bool = False,
 ) -> str | None:
     db = resolve_db_path()
     # リモート接続では、この機械のDBは別の記録なので見ない
@@ -58,7 +69,7 @@ def _recheck(
         conn.row_factory = sqlite3.Row
         found = find_past_answers(
             conn, questions=questions, offers=offers,
-            activity_id=state.get_checked_in_activity(), skip=state.get_rechecked_ask_ids(),
+            activity_id=activity_id, skip=state.get_rechecked_ask_ids(),
         )
     if not found:
         return None

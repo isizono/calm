@@ -154,6 +154,38 @@ def test_permission_is_reused_only_when_refused(temp_db, answer, found):
     assert bool(_find("Linux機で集計ジョブを回してもよいですか")) is found
 
 
+@pytest.mark.parametrize(("question", "answer"), [
+    ("テスト環境のデータベースを削除しますか", "はい"),
+    ("テスト環境のデータベースを削除しますか", "はい、残さないで"),
+    ("テスト環境のサーバーを止めますか", "止めて"),
+    ("本番へのデプロイはどうしますか", "進めて"),
+    ("リリースタグを切ることの可否", "OK"),
+    ("集計レポートの宛名を直しますか", "はい"),
+])
+def test_earlier_consent_to_an_action_is_not_reused(temp_db, question, answer):
+    """前の許しを「この答えのとおりに進め」と返すと、許していない今回の分まで実行してしまう。"""
+    _decide(question, answer)
+    assert _find(question) == []
+
+
+@pytest.mark.parametrize("question", ["このPRをマージしてよいか", "この画面の背景の色は何にするか"])
+def test_question_pointing_at_something_unnamed_is_not_found(temp_db, question):
+    _decide(question, "まだだめ")
+    assert _find(question) == []
+
+
+@pytest.mark.parametrize("answer", ["あとで決める", "まだ決めてない", "保留"])
+def test_undecided_answer_is_not_found(temp_db, answer):
+    _decide(chosen="タブ")
+    _decide(chosen=answer)
+    assert _find() == []
+
+
+def test_request_for_work_is_not_a_question(temp_db):
+    _decide("GitHubのトークンを更新してください", "やった")
+    assert pac.questions_in("GitHubのトークンを更新してください") == []
+
+
 def test_alias_and_misheard_name_count_as_the_same_word(temp_db):
     set_subject("linux-desktop", kind="machine", name="Linuxデスクトップ", aliases=["Linux機", "リナックス木"])
     _decide("Linux機の電源設定は何にするか", "常時オン")
@@ -186,6 +218,8 @@ def test_change_offer_on_a_human_answer_is_found(temp_db, closing):
 @pytest.mark.parametrize("closing", [
     "CSVの区切り文字は前に聞いたとおりタブにしました。",
     "見出しの色は青にしました。変えたければ言ってください。",
+    "CSVの区切り文字はタブです。手順が必要なら教えてください。",
+    "CSVの区切り文字はタブです。必要なら手順も書くので言ってください。",
 ])
 def test_plain_report_and_claudes_own_choice_are_not_found(temp_db, closing):
     _decide()
@@ -202,6 +236,59 @@ def test_stop_blocks_once_and_shows_the_answer(hooks):
     assert hooks.stop(_message()) is None
     # 止めた次の回は上限で通るので、さらに次でも止まらないことまで見る
     assert hooks.stop(_message()) is None
+
+
+def test_many_answers_in_one_reply_are_marked_at_once(hooks):
+    questions = [f"売上レポートの{x}は何にするか" for x in ("区切り文字", "見出し書式", "保存場所", "配布時刻", "印刷用紙", "印刷余白")]
+    for q in questions:
+        _decide(q, f"値{q[7:9]}")
+    message = "直しました。\n\n## 依頼\n" + "\n".join(f"決めてほしいこと{i}: {q}" for i, q in enumerate(questions))
+    assert "ほかの1件" in hooks.stop(message)
+    assert [hooks.stop(message) for _ in range(4)] == [None] * 4
+
+
+def test_activity_opened_in_this_turn_decides_the_domain(hooks):
+    """この番で作業を開いたばかりでも、別の分野の答えでは止めない。"""
+    _decide(tag="domain:other")
+    here = add_activity(title="[作業] 集計", description="d", tags=["domain:test"], check_in=False)["activity_id"]
+    entries = [
+        {"type": "user", "message": {"role": "user", "content": "やって"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "u1", "name": "mcp__calm__check_in", "input": {"activity_id": here}}]}},
+    ]
+    hooks.transcript.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    assert hooks.ask(AGAIN, transcript_path=str(hooks.transcript)) is None
+    assert hooks.stop(_message()) is None
+
+
+def test_domain_is_shown_when_the_current_work_is_unknown(hooks):
+    _decide(tag="domain:other")
+    assert "（分野: other）" in hooks.stop(_message())
+
+
+@pytest.mark.parametrize(("second", "waits"), [("前に聞いたとおりタブにしました。", False), (None, True)])
+def test_stopped_request_is_not_carried_to_the_inbox(hooks, monkeypatch, second, waits):
+    """止めて書き直した返事に依頼が無ければ、裏で待つhookは止めた依頼を受け箱へ積まない。"""
+    from hooks import absent_ask_hook
+    from hooks.hook_state import HookState
+
+    monkeypatch.setenv("CALM_BETA", "absent-ask")
+    monkeypatch.setenv("CALM_ABSENT_ASK_MINUTES", "10")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
+    monkeypatch.setattr(absent_ask_hook, "_wait", lambda *_a, **_k: 0)
+
+    def absent(message):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "cli-a", "last_assistant_message": message})))
+        absent_ask_hook.main()
+        return HookState("cli-a").get_absent_ask_pending()
+
+    _decide()
+    assert hooks.stop(_message()) and absent(_message())
+    reply = second or _message()
+    assert hooks.stop(reply) is None
+    assert bool(absent(reply)) is waits
+    # 出し直した依頼は、裏の作業の報告をはさんでもいつもどおり引き継ぐ
+    assert bool(absent("裏の作業が終わりました。")) is waits
 
 
 def test_stop_passes_without_request_or_past_answer(hooks):

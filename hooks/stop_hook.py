@@ -87,6 +87,14 @@ def main() -> None:
         approve_message = ""
         if not may_block:
             state.reset_block_count()
+            # 止められた依頼をそのまま出し直したなら、いつもの依頼として待つ（hooks/past_answer_recheck.py）
+            try:
+                from hooks.absent_ask_hook import extract_request
+
+                if extract_request(data.get("last_assistant_message")):
+                    state.set_rechecked_request(None)
+            except Exception as e:
+                print(f"stop_hook.py rechecked request error: {e!r}", file=sys.stderr)
             approve_message = f"ブロック上限（{_BLOCK_LIMIT}回）に達しました。強制的に通します。"
 
         # 2.5 この窓の作業に届いた人の止める指示と相手宛ての警告が、まだ届いていなければ1回だけ見せる
@@ -141,6 +149,14 @@ def main() -> None:
         # 4. events.jsonl全読み
         all_events = state.read_events()
 
+        has_checkin = any(
+            e["e"] == "tool" and e.get("name") in _CHECKIN_TOOLS
+            for e in all_events
+        )
+        if has_checkin:
+            # activity_idを抽出して保存。4.5が今の作業の分野を見るので、その前に済ませる
+            _update_checked_in_activity(state, all_events, transcript_path, harness)
+
         # 4.5 人に出している問いに、人の前の答えがあるか。問いを組み立てるskillの途中でも見る
         past_answers = None
         if may_block and not is_recorder_cwd(data.get("cwd")):
@@ -162,14 +178,6 @@ def main() -> None:
             return
 
         # 6. check-in判定
-        has_checkin = any(
-            e["e"] == "tool" and e.get("name") in _CHECKIN_TOOLS
-            for e in all_events
-        )
-        if has_checkin:
-            # activity_idを抽出して保存
-            _update_checked_in_activity(state, all_events, transcript_path, harness)
-
         reason = _closing_checkin_reason(
             state, all_events, current_turn,
             has_checkin=has_checkin,

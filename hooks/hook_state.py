@@ -439,6 +439,18 @@ class HookState:
                 merged = sorted(self.get_rechecked_ask_ids() | set(ask_ids))
                 self._write(self._path("rechecked_ask_ids"), "\n".join(str(a) for a in merged))
 
+    # rechecked_request: 人の前の答えがあるので直前のStopが止めた依頼の文。書き直した返事に依頼が無いとき、
+    # absent_ask_hook が止めた依頼を引き継いで受け箱へ積まないために使う
+
+    def get_rechecked_request(self) -> str | None:
+        return self._read_str(self._path("rechecked_request"))
+
+    def set_rechecked_request(self, request: str | None) -> None:
+        if request and request.strip():
+            self._write(self._path("rechecked_request"), request)
+        else:
+            self._delete(self._path("rechecked_request"))
+
     def get_reminded_open_ask_ids(self) -> set[int]:
         try:
             content = self._path("reminded_open_ask_ids").read_text(encoding="utf-8")
