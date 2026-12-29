@@ -52,8 +52,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from src.services.alias_words import AliasWords, mentions_any
 from src.services import check_target
+from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
