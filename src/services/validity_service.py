@@ -319,8 +319,8 @@ def _until_cue(text: str, today: date) -> str | None:
     for match in _DAY_UNTIL.finditer(text):
         if today.day <= int(match[1]) <= 31:
             return match[0]
-    match = _WORD_UNTIL.search(text) or _PASSING.search(text)
-    return match[0] if match else None
+    worded = _WORD_UNTIL.search(text) or _PASSING.search(text)
+    return worded[0] if worded else None
 
 
 def _cues(record_type: str, title: str, text: str, source: str, today: date) -> list[str]:
