@@ -12,10 +12,10 @@ from typing import Any
 
 import mcp.types as mt
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from mcp.types import TextContent
 
 from src.db import get_connection
 from src.infra.session_identity import current_agent_id, get_bridge_session_id
+from src.middleware.response_head import prepend
 from src.services import own_rule_writes, rule_update_service
 from src.services.rule_update_service import Change, GuideFor
 
@@ -88,13 +88,6 @@ def _tag_notes_in(result: Any) -> list[dict]:
 
 
 def attach(result: Any, changes: list[Change]) -> None:
-    """応答の先頭に置く。構造化された値だけを窓に見せるクライアントがあるので、値の最初のキーにも入れる。"""
     if not changes:
         return
-    text = rule_update_service.render(changes)
-    result.content.insert(0, TextContent(type="text", text=text))
-    structured = result.structured_content
-    if structured is not None:
-        rest = {k: v for k, v in structured.items() if k != rule_update_service.NOTICE_KEY}
-        structured.clear()
-        structured.update({rule_update_service.NOTICE_KEY: text, **rest})
+    prepend(result, rule_update_service.NOTICE_KEY, rule_update_service.render(changes))
