@@ -150,6 +150,7 @@ graph TB
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
+- `src/handling_table.py`: 窓を起こす・仕事を渡す・終える条件の表と、待つ時間などの数。手元のhookとサーバーが数をここから読む。`src/services/handling_table_service.py`が`get_handling_table`で返し、`src/middleware/connection_limits_middleware.py`が窓の最初の応答に、つなぎ方で動かない働きを1行置く。hook・起こし役を作る・直すときは、先にこの表を引き、変えたら表の行も直す（登録と食い違えば`tests/unit/test_handling_table.py`が落ちる）
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
 - `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる

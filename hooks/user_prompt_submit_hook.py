@@ -228,9 +228,16 @@ def main() -> None:
             # 窓が別の窓の作業を止めたとき、人の言葉としてその窓へ届けるのに使う
             if not data.get("agent_type") and not is_recorder_cwd(data.get("cwd")) and not is_remote_connection():
                 try:
-                    from src.services.session_ledger_service import record_human_prompt
+                    from src.services.session_ledger_service import (
+                        record_human_prompt,
+                        record_human_turn_of_window,
+                    )
 
                     record_human_prompt(session_id, data.get("prompt"))
+                    if isinstance(harness, CodexHarness):
+                        # Codexの行は会話の識別子を持たないので、起動器の識別子で時刻だけを残す
+                        # （hookが動いた跡として、動かない働きの1行を出すかの判断に使う）
+                        record_human_turn_of_window(harness.resolve_session_identity())
                 except Exception as e:
                     print(f"user_prompt_submit_hook.py record_human_prompt error: {e!r}", file=sys.stderr)
         elif not data.get("agent_type"):

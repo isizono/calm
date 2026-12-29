@@ -33,27 +33,29 @@ from pathlib import Path
 import filelock
 
 from hooks.hook_state import HookState
+from src.handling_table import amount
 
-POLL_INTERVAL_SECONDS = 15
+# 待つ長さは、起こす・渡す・終える条件の表（src/handling_table.py）と同じ値を使う
+POLL_INTERVAL_SECONDS = amount("wake_poll_seconds")
 # Stopで張る待機が続く長さの上限（hooks.jsonのtimeoutより先に自分から終わる）
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = amount("wait_limit_seconds")
 # 回答・振り分けを見てから判定するまでの間。そのセッション自身がresolve_askで処理した
 # なら、この間にPostToolUse（hooks/ask_self_action_hook.py）が知らせ済み・印を付ける
 SELF_ACTION_GRACE_SECONDS = 5
 # 生存の印がこれより古い待機は、落ちたとみなして名簿から外す
 BEAT_STALE_SECONDS = POLL_INTERVAL_SECONDS * 4
 # 質問したセッションが作業の待機に譲る上限。過ぎても誰も引き取らなければ自分が起きる
-YIELD_LIMIT_SECONDS = POLL_INTERVAL_SECONDS * 4
+YIELD_LIMIT_SECONDS = amount("asker_yield_seconds")
 # 統合の作業（止めている作業を子・孫に持つ作業）の待機が、止めている作業の待機と
 # 質問したセッションに先を譲る時間（回答からの経過）。どちらも居なければその後に引き取る
-LINE_GRACE_SECONDS = YIELD_LIMIT_SECONDS * 2 + POLL_INTERVAL_SECONDS
+LINE_GRACE_SECONDS = amount("parent_grace_seconds")
 # 止めている作業の待機が生きていても、回答からこの間誰も引き取らなければ統合の作業の待機が引き取る
-LINE_STUCK_SECONDS = LINE_GRACE_SECONDS * 4
+LINE_STUCK_SECONDS = amount("parent_stuck_seconds")
 # どの窓も引き取らない回答を、作業に関係なく待っている窓が引き取るまでの時間（回答からの経過）
-IDLE_GRACE_SECONDS = 300
+IDLE_GRACE_SECONDS = amount("any_window_seconds")
 # 上で引き取った窓が振り分けないままこの時間たち、また待っていれば、印を戻して別の窓に回す
 # （裏に任せた処理が終わる前に戻さないための余裕）
-IDLE_RETURN_SECONDS = 600
+IDLE_RETURN_SECONDS = amount("give_back_seconds")
 # 引き取りの印を残す期間（これより古い印は掃除する）
 CLAIM_KEEP_SECONDS = 14 * 86400
 

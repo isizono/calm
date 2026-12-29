@@ -388,6 +388,16 @@ def record_human_prompt(cli_session_id: str | None, prompt: str | None = None) -
     )
 
 
+def record_human_turn_of_window(session_id: str | None) -> None:
+    """人の発話の時刻だけを、起動器の識別子の行に書く（hookから呼ぶ）。会話の識別子を台帳に持たない窓（Codex）で使う。"""
+    if not session_id:
+        return
+    _update_hook_ledger(
+        "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP WHERE session_id = ? AND ended_at IS NULL",
+        (session_id,),
+    )
+
+
 def clear_human_prompt(cli_session_id: str | None) -> None:
     """人でないターンが始まったら本文を消す（今のターンが人の発話で始まったかの印を降ろす）。"""
     if not cli_session_id:

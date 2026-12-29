@@ -23,6 +23,7 @@ import sqlite3
 import time
 
 from src import config
+from src.handling_table import amount
 from src.services import signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
@@ -36,9 +37,9 @@ IN_CONVERSATION = "in_conversation"
 OFF_TARGET = "off_target"
 _ACCEPTED = (*VERDICTS, OFF_TARGET, IN_CONVERSATION)
 # 人が話しかけてからこの間は、その窓を警告で起こさない（次の発話か次の呼び出しで届く）
-HUMAN_RECENT_SECONDS = 300
+HUMAN_RECENT_SECONDS = amount("human_recent_seconds")
 # これより古い警告では起こさない
-WAKE_DAYS = 7
+WAKE_DAYS = amount("pickup_days")
 # 待機していない窓がこれだけ使われていなければ、ターンの途中ではなく中断などで止まったとみなす
 # （道具1回の実行はふつうこれより短い）
 QUIET_SECONDS = 600

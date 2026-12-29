@@ -48,13 +48,13 @@ from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 
-POLL_INTERVAL_SECONDS = 15
+POLL_INTERVAL_SECONDS = ask_wake.POLL_INTERVAL_SECONDS
 
 # 24時間のtimeout指定(hooks.json)が受理されることは実測したが、上限到達時の
 # 挙動は未確認なので自分から先に終わる。壁時計(time.time)で開始時刻から
 # 測る: monotonicはスリープ中に進まない環境があり、Claude Code側の計時が
 # スリープを含む場合にmonotonicで測ると先にkillされうるため。
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 
 # filelockはWindowsでは解放時にロックファイルを消さない（POSIXは消す）ため、
 # 掃除しないと待機のたびに1ファイルずつ増え続ける環境がある。ロック取得のたびに

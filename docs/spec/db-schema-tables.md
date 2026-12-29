@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0132）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0144）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1616,7 +1616,7 @@ CREATE VIEW relations_view AS
 
 ```sql
 CREATE TABLE rule_versions (
-    kind TEXT NOT NULL CHECK (kind IN ('guide', 'habits', 'tag_notes')),
+    kind TEXT NOT NULL CHECK (kind IN ('guide', 'habits', 'tag_notes', 'handling', 'limits')),
     name TEXT NOT NULL,
     version INTEGER NOT NULL,
     body TEXT NOT NULL,

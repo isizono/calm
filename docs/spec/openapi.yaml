@@ -1286,6 +1286,33 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_handling_table:
+    post:
+      tags:
+      - misc
+      summary: 'Choose: 窓を起こす・渡す・終える条件を知りたいとき（get handling table）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                phase:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/get_logs:
     post:
       tags:

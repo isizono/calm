@@ -124,6 +124,7 @@ uv run python scripts/lint_doc_cochange.py --base origin/main --head HEAD
 - CI がすべて通っていることを確認してからレビューを依頼してください。初めて PR を出すときは、メンテナーが CI の実行を承認するまで CI が走りません
 - テストを消すときは、PR 本文に `[test-removal: 理由]` で始まる行を入れてください。CI がテスト関数の消失を検査しています。本文を直すと CI が再実行されます
 - MCP ツールか hook を足すときは、PR 本文の「呼ばれ方」の欄をすべて埋めてください。足しただけで誰にも呼ばれない道具を防ぐためのもので、増えているのに空の欄があると CI（`scripts/check_call_path.py`）が落ちます。CI が見るのは空かどうかだけなので、分からない欄は「分からない」と理由を添えて書いて構いません。足していなければ、この節は消してください
+- 窓を起こす・仕事を渡す・終えるhookや起こし役を足す・変えるときは、先に `get_handling_table`（正は `src/handling_table.py`）で今の条件を読み、同じ PR で表の行も直してください。hook の登録と表が食い違うと `tests/unit/test_handling_table.py` が落ちます。待つ時間などの数は、表の `VALUES` だけに書きます
 - 不具合を直す PR（題が `fix:` で、`src/`・`hooks/`・`skills/` を変えるもの）では、`src/fix_checks/<英語の名前>.yaml` を1つ足してください。直しは版に入っても、使っている人の手元で動いたとは限りません。CALM はこのファイルを版に同梱し、版が変わった後に作業を開いた Claude に渡して、動いた跡を確かめさせます。無いと CI（`scripts/check_fix_check.py`）が落ちます。手元の記録や応答では確かめられない直しなら、代わりに PR 本文へ `[no-fix-check: 理由]` の行を書いてください。書くのは次の3項目で、読むのはその PR を知らない Claude です
 
   ```yaml

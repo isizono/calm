@@ -639,7 +639,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。現在の書き込み経路(`/session/register`)は起動器が自身のUUIDを送る前提のため常に`bridge`になる。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(60秒スロットル)をそれぞれ別経路で更新する
-- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
+- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う。Codexの行は会話識別子を持たないので、同じhookが起動器の識別子で書く。hookが動いた跡としても見る（`src/services/handling_table_service.py`）
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
 
 関連 migration: 0078_add_sessions, 0086_sessions_add_stale_on_startup_reason, 0106_sessions_last_human_prompt_at
@@ -818,7 +818,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 ### 3.43 rule_versions / session_rules
 
-配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
+配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き・起こす/渡す/終える条件の表）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
 
 補足:
 - `rule_versions`は文をそのまま持つ。ハッシュだけでは、サーバーが替わった後に変わった行を出せない
@@ -827,8 +827,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 注意書きの版は、いずれかのセッションに全文を渡した文だけが残る
 - `session_rules`には`sessions`への外部キーを張らない。台帳への登録ができなかったセッションにも渡した版を残すため
 - サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行と、どのセッションからも引かれない版を消す。最新と1つ前の版は残す
+- `kind='handling'`は`get_handling_table`の表で、読んだセッションにだけ`session_rules`の行がある。`kind='limits'`は、つなぎ方で動かない働きの1行を出した印（`name`はつなぎ方、文は出した1行。出す物が無かったら空文字）。この2つは、つなぎ直しても消さない
 
-関連 migration: 0112_add_rule_versions
+関連 migration: 0112_add_rule_versions / 0144_rule_versions_handling_table（kindの値handling・limitsを追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
 

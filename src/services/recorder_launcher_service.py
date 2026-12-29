@@ -65,7 +65,7 @@ MCP_TOOL_PREFIX = "mcp__calm__"
 # 期待値と突き合わせている。
 _ALLOWED_GET_TOOLS = (
     "get_activities", "get_asks", "get_by_ids", "get_config", "get_decisions",
-    "get_feedback_entries", "get_goal", "get_habits", "get_logs", "get_map",
+    "get_feedback_entries", "get_goal", "get_habits", "get_handling_table", "get_logs", "get_map",
     "get_material", "get_mechanism_status", "get_overview", "get_sessions", "get_signals", "get_skill_cards",
     "get_subject", "get_timeline", "get_topics", "get_work_board",
 )

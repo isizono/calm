@@ -40,11 +40,12 @@ from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.hook_state import HookState  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from src.env_compat import env_get  # noqa: E402
+from src.handling_table import amount  # noqa: E402
 from src.harness import CodexHarness, select_harness  # noqa: E402
 
 # 間を空けて確かめる、読むだけの道具（hooks/hooks.json の matcher と揃える）
 _PACED_TOOLS = frozenset({"Read", "Grep", "Glob", "WebFetch", "WebSearch"})
-_PACE_SEC = 180
+_PACE_SEC = amount("stop_pace_seconds")
 
 _UNDELIVERED = (
     # 作業に宛てた行
