@@ -27,6 +27,9 @@ _CALM = "calm"
 _CALM_NAMES = frozenset({"calm", "cc-memory"})
 _TEXT_MAX = 60
 _VERSIONS_MAX = 5
+# 番号で新旧を比べられないCALMの版（commitの番号）は、動かなくなってからこの日数で古いとみなす。
+# commitの版は更新のたびに変わるので、違うだけで古いとすると、書いた翌日には全部に⚠が付く
+_COMMIT_STALE_DAYS = 30
 
 
 # ---- 書く ----
@@ -221,9 +224,10 @@ def _note(conn: sqlite3.Connection, values: dict, today: date | None = None) -> 
             stale = True
             parts.append(f"終わりの日 {until} を{days}日過ぎている")
     versions = values.get("versions") or {}
-    if (written := versions.get(_CALM)) and (changed := _calm_changed(conn, written)):
-        stale = True
-        parts.append(changed)
+    if (written := versions.get(_CALM)) and (changed := _calm_changed(conn, written, today)):
+        text, old = changed
+        stale = stale or old
+        parts.append(text)
     if others := "・".join(f"{name} {version}" for name, version in versions.items() if name != _CALM):
         parts.append(f"{others} での話（今の版は比べていない）")
     if told_by := values.get("told_by"):
@@ -246,10 +250,12 @@ def _note(conn: sqlite3.Connection, values: dict, today: date | None = None) -> 
 def _running_version(conn: sqlite3.Connection) -> str | None:
     from src.services import checkin_notices_service
 
-    if checkin_notices_service.server_version:
-        return checkin_notices_service.server_version
-    row = conn.execute("SELECT version FROM server_versions ORDER BY id DESC LIMIT 1").fetchone()
-    return row[0] if row else None
+    version = checkin_notices_service.server_version
+    if not version:
+        row = conn.execute("SELECT version FROM server_versions ORDER BY id DESC LIMIT 1").fetchone()
+        version = row[0] if row else None
+    # 起動時にgitを読めなかった印（server_version.running_version）は版ではない
+    return None if version is None or "不明" in version else version
 
 
 def _bare(version: str) -> str:
@@ -261,24 +267,25 @@ def _numbers(version: str) -> tuple[int, ...] | None:
     return tuple(int(n) for n in match[1].split(".")) if match else None
 
 
-def _calm_changed(conn: sqlite3.Connection, written: str) -> str | None:
-    """書いたときのCALMの版が、いま動いている版と違えば、その説明。"""
+def _calm_changed(conn: sqlite3.Connection, written: str, today: date) -> tuple[str, bool] | None:
+    """書いたときのCALMの版が、いま動いている版と違えば、その説明と、古いとみなすか。"""
     running = _running_version(conn)
     if running is None or _bare(written) == _bare(running):
         return None
     old, new = _numbers(_bare(written)), _numbers(_bare(running))
+    comparable = bool(old and new)
     if old and new and old >= new:
         return None
-    started = [
-        (_bare(row["version"]), row["started_at"])
-        for row in conn.execute("SELECT version, started_at FROM server_versions ORDER BY id")
-    ]
-    replaced_at = None
-    for (version, _), (_, next_at) in zip(started, started[1:], strict=False):
-        if version == _bare(written):
-            replaced_at = next_at[:10]
+    # server_versions は版が切り替わるたびの行なので、次の行の始まりが、その版の終わり
+    row = conn.execute(
+        "SELECT started_at FROM server_versions WHERE id > "
+        "(SELECT MAX(id) FROM server_versions WHERE version IN (?, ?)) ORDER BY id LIMIT 1",
+        (_bare(written), f"git {_bare(written)}"),
+    ).fetchone()
+    replaced_at = row[0][:10] if row else None
     until = f"（{replaced_at} まで動いていた版）" if replaced_at else ""
-    return f"CALM {written}{until}での話で、今は {running}"
+    long_gone = replaced_at is not None and (today - date.fromisoformat(replaced_at)).days >= _COMMIT_STALE_DAYS
+    return f"CALM {written}{until}での話で、今は {running}", comparable or long_gone
 
 
 # ---- 書いたときに頼む ----
@@ -288,7 +295,7 @@ _MD = r"(?P<m>\d{1,2})[/月](?P<d>\d{1,2})日?"
 _AROUND = r"(?:\s*[（(][月火水木金土日][)）])?\s*(?:ごろ|頃)?"
 # 「12/20までに」は仕事の締め切りで、書いた事実の終わりではないので拾わない
 _UNTIL = r"まで(?!に)"
-_DATED_UNTIL = tuple(re.compile(rf"(?<![\d/.-]){p}{_AROUND}{_UNTIL}") for p in (_YMD, _MD))
+_DATED_UNTIL = tuple(re.compile(rf"(?<![\d/.年-]){p}{_AROUND}{_UNTIL}") for p in (_YMD, _MD))
 _DAY_UNTIL = re.compile(rf"(?<![\d/月-])(\d{{1,2}})日{_AROUND}{_UNTIL}")
 _WORD_UNTIL = re.compile(
     rf"(?:明日|今週(?:末|いっぱい)?|来週(?:末|いっぱい)?|"

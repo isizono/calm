@@ -133,6 +133,33 @@ def test_calm_version_is_compared_with_the_running_one(monkeypatch):
     assert "今は git next222" in _note(now["material_id"])
 
 
+@pytest.mark.parametrize(("days", "warned"), [(1, False), (29, False), (30, True)])
+def test_a_commit_version_is_called_stale_only_after_it_has_been_gone_a_while(monkeypatch, days, warned):
+    mid = _material(validity={"versions": {"calm": "current"}})["material_id"]
+    replaced = (TODAY - timedelta(days=days)).isoformat()
+    with contextlib.closing(get_connection()) as conn:
+        conn.executemany(
+            "INSERT INTO server_versions (version, started_at) VALUES (?, ?)",
+            [("git next222", f"{replaced} 00:00:00"), ("git last333", f"{TODAY.isoformat()} 00:00:00")],
+        )
+        conn.commit()
+    monkeypatch.setattr(checkin_notices_service, "server_version", "git last333")
+
+    note = _note(mid)
+
+    assert f"{replaced} まで動いていた版" in note and "今は git last333" in note
+    assert note.startswith("⚠") is warned
+
+
+def test_unreadable_running_version_is_not_taken_for_a_version(monkeypatch):
+    mid = _material(validity={"versions": {"calm": "current"}})["material_id"]
+    monkeypatch.setattr(checkin_notices_service, "server_version", "git（番号は不明）")
+
+    assert _note(mid) is None
+    refused = _call("set_validity", entity_type="material", entity_id=mid, versions={"calm": "current"})
+    assert refused["error"]["code"] == "VALIDATION_ERROR"
+
+
 @pytest.mark.parametrize(("written", "noted"), [("1.9.0", True), ("1.12.0", False), ("1.13.0", False)])
 def test_numbered_versions_are_compared_as_numbers(monkeypatch, written, noted):
     monkeypatch.setattr(checkin_notices_service, "server_version", "1.12.0")
@@ -228,6 +255,12 @@ def test_updating_a_stale_material_offers_to_fix_the_fields():
     assert "validity_note" not in _call("update_material", material_id=mid, title="新しい題")
 
 
+def test_updating_only_the_body_still_looks_at_the_title():
+    mid = _material("接続の手順", validity=None)["material_id"]
+
+    assert "手順" in _call("update_material", material_id=mid, content="つなぐ")["validity_request"]
+
+
 @pytest.mark.parametrize(("record", "asked"), [
     ({"type": "log", "text": "16日ごろまで止まる"}, True),
     ({"type": "log", "text": "12/20まで借りている"}, True),
@@ -235,6 +268,8 @@ def test_updating_a_stale_material_offers_to_fix_the_fields():
     ({"type": "log", "text": "12/20までに終わらせる"}, False),
     ({"type": "log", "text": "12/1まで調べた"}, False),
     ({"type": "log", "text": "2026-08-10まで使っていた"}, False),
+    ({"type": "log", "text": "2026年3月1日まで使っていた"}, False),
+    ({"type": "log", "text": "2025年12月20日まで使っていた"}, False),
     ({"type": "log", "text": "9日まで動いていた"}, False),
     ({"type": "decision", "text": "復旧するまで別の機械を使う"}, True),
     ({"type": "log", "text": "田中さんによると、この設定は効かない"}, True),

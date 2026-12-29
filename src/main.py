@@ -1851,14 +1851,16 @@ def update_material(
     if "error" not in result and content is not None:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
             saved = validity_service.get_with_conn(conn, "material", material_id)
+            row = conn.execute("SELECT title, source FROM materials WHERE id = ?", (material_id,)).fetchone()
+        # 題と出自は渡されないことが多いので、残っている物で見る
         written = {
-            "type": "material", "id_raw": material_id, "title": title, "text": content, "source": source,
+            "type": "material", "id_raw": material_id, "title": row["title"], "text": content, "source": row["source"],
         }
         _ask_validity(result, [(written, saved)])
         # 本文を直しても欄は前のまま残るので、過ぎた日・古い版なら付け直せるよう見せる
-        row = {"id_raw": material_id}
-        _note_validity([row], "material")
-        if note := row.get(validity_service.NOTE_KEY):
+        shown = {"id_raw": material_id}
+        _note_validity([shown], "material")
+        if note := shown.get(validity_service.NOTE_KEY):
             result[validity_service.NOTE_KEY] = f"{note}（本文を直して今の話になったなら、set_validity で欄も直す）"
     return result
 
