@@ -21,6 +21,29 @@ logger = logging.getLogger(__name__)
 # 届けば復活させる(register参照)。unregister・supersededは事実で閉じたので戻さない。
 _REVIVABLE_REASONS = frozenset({"stale_on_startup", "ttl"})
 
+# heartbeatもツール呼び出しもこの秒数無い行は動いていないとみなす（生きている判定の窓・
+# close_idle_sessionsでttlとして閉じる境目）。heartbeatを送らない接続（リモート）は
+# ツールを呼ばない間も生きているため、launcherの心拍のTTLより長くとる。
+IDLE_TIMEOUT_SEC = 3600
+
+
+def last_active_sql(alias: str = "") -> str:
+    """最後に動いた時刻の式: heartbeatと最後のツール呼び出しの新しい方（どちらも無ければ空文字）。
+
+    列はどちらもCURRENT_TIMESTAMPの形式なので文字列の大小で比べられる。
+    """
+    p = f"{alias}." if alias else ""
+    return f"MAX(COALESCE({p}last_heartbeat_at, ''), COALESCE({p}last_tool_call_at, ''))"
+
+
+def live_condition_sql(alias: str = "") -> str:
+    """生きている行の条件（終わっておらず、最後に動いてからIDLE_TIMEOUT_SEC以内）。"""
+    p = f"{alias}." if alias else ""
+    return (
+        f"{p}ended_at IS NULL AND {last_active_sql(alias)} "
+        f">= datetime('now', '-{IDLE_TIMEOUT_SEC} seconds')"
+    )
+
 
 def register(
     session_id: str,
@@ -199,9 +222,13 @@ def mark_ended(session_id: str, reason: Literal["unregister", "ttl", "stale_on_s
         raise
     finally:
         conn.close()
+    _count_unanswered_safely(session_id, expired=reason != "unregister")
+
+
+def _count_unanswered_safely(session_id: str, *, expired: bool) -> None:
     try:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
-            count_on_close(conn, session_id, expired=reason != "unregister")
+            count_on_close(conn, session_id, expired=expired)
             conn.commit()
     except Exception:
         logger.warning("count unanswered warnings on session close failed", exc_info=True)
@@ -270,7 +297,11 @@ def close_stale_sessions(liveness_timeout_sec: float) -> int:
 
     まだ生きていて、たまたまheartbeatがTTLを超えて途絶した直後の行も対象に
     なりうる。この場合も、以後そのlauncherからheartbeat（register()）が届いた
-    時点で行は復活する（ended_at/ended_reasonがNULLに戻る）。
+    時点で行は復活する（ended_at/ended_reasonがNULLに戻る）。ツール呼び出し
+    （touch_tool_calls）でも同じく復活する。
+
+    heartbeatを送らない接続（リモートの行）は最後のツール呼び出しで見る。
+    IDLE_TIMEOUT_SEC以内にツールを呼んでいれば閉じない。
 
     Returns:
         閉じた行数。
@@ -286,8 +317,9 @@ def close_stale_sessions(liveness_timeout_sec: float) -> int:
             SET ended_at = CURRENT_TIMESTAMP, ended_reason = 'stale_on_startup'
             WHERE ended_at IS NULL
               AND (last_heartbeat_at IS NULL OR last_heartbeat_at < datetime('now', ?))
+              AND (last_tool_call_at IS NULL OR last_tool_call_at < datetime('now', ?))
             """,
-            (f"-{liveness_timeout_sec} seconds",),
+            (f"-{liveness_timeout_sec} seconds", f"-{IDLE_TIMEOUT_SEC} seconds"),
         )
         conn.commit()
         return cursor.rowcount
@@ -298,22 +330,87 @@ def close_stale_sessions(liveness_timeout_sec: float) -> int:
         conn.close()
 
 
-def record_checkin(session_id: str | None, activity_id: int) -> None:
+def record_checkin(
+    session_id: str | None,
+    activity_id: int,
+    *,
+    id_kind: Literal["bridge", "ephemeral"] | None = None,
+) -> None:
     """check_in時にlast_checkin_activity_id/last_checkin_atを書く。
 
-    session_idがNone、または対応する行が無い場合は何もしない。
+    session_idがNoneなら何もしない。対応する行が無いとき、id_kindが分かれば
+    （台帳に載せる呼び出し元なら）その場で行を作る。ツール呼び出しによる行の作成
+    （touch_tool_calls）は応答の外で遅れて走るため、最初の呼び出しがcheck_inだと
+    まだ行が無いことがある。id_kindがNoneなら従来どおり何もしない。
     """
     if session_id is None:
         return
     conn = get_connection(load_vec=False)
     try:
-        conn.execute(
+        if id_kind is None:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET last_checkin_activity_id = ?, last_checkin_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                """,
+                (activity_id, session_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, id_kind, mode, last_tool_call_at,
+                    last_checkin_activity_id, last_checkin_at
+                ) VALUES (?, ?, 'interactive', CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    last_checkin_activity_id = excluded.last_checkin_activity_id,
+                    last_checkin_at = excluded.last_checkin_at
+                """,
+                (session_id, id_kind, activity_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def touch_tool_calls(entries: list[tuple[str, Literal["bridge", "ephemeral"]]]) -> None:
+    """ツールを呼んだセッションの last_tool_call_at を今にする（まとめて1トランザクション）。
+
+    行が無ければ作る（harness・host・cwdはNULLのまま。launcherの登録が後から来れば
+    register()が埋める）。推測で閉じた行(ttl・stale_on_startup)は生き返らせる。
+    ただし同じharness・同じ会話識別子の別の行が生きているなら、そちらが新しい世代
+    なので閉じたままにする（部分一意索引 idx_sessions_cli_live を破らないため）。
+    unregister・supersededで閉じた行は戻さず、何も書かない。
+
+    サブエージェントの呼び出しは親の識別子で呼ばれる（別行を作らない）。
+    """
+    if not entries:
+        return
+    conn = get_connection(load_vec=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
             """
-            UPDATE sessions
-            SET last_checkin_activity_id = ?, last_checkin_at = CURRENT_TIMESTAMP
-            WHERE session_id = ?
+            INSERT INTO sessions (session_id, id_kind, mode, last_tool_call_at)
+            VALUES (?, ?, 'interactive', CURRENT_TIMESTAMP)
+            ON CONFLICT(session_id) DO UPDATE SET
+                last_tool_call_at = excluded.last_tool_call_at,
+                ended_at = NULL,
+                ended_reason = NULL
+            WHERE sessions.ended_at IS NULL
+               OR (sessions.ended_reason IN ('ttl', 'stale_on_startup')
+                   AND (sessions.cli_session_id IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM sessions AS other
+                       WHERE other.cli_session_id = sessions.cli_session_id
+                         AND other.harness IS sessions.harness
+                         AND other.session_id != sessions.session_id
+                         AND other.ended_at IS NULL)))
             """,
-            (activity_id, session_id),
+            entries,
         )
         conn.commit()
     except Exception:
@@ -323,34 +420,38 @@ def record_checkin(session_id: str | None, activity_id: int) -> None:
         conn.close()
 
 
-# last_tool_call_at を書く間隔の下限（秒）。全ツール呼び出しで毎回書くと書き込みが
-# 他の書き込みとロックを取り合うので、セッションごとにこの間隔で間引く
-_TOUCH_INTERVAL_SEC = 60.0
-_last_touch: dict[str, float] = {}
+def close_idle_sessions(idle_timeout_sec: float = IDLE_TIMEOUT_SEC) -> int:
+    """heartbeatもツール呼び出しもidle_timeout_sec無い、終わっていない行をttlで閉じる。
 
+    launcher由来の行はSessionManagerのliveness reaperがheartbeatの途絶で閉じるが、
+    heartbeatを送らない接続（リモート・別の機械のlauncher）の行は誰も閉じないため、
+    ツール呼び出しの書き込みのついでに低頻度で走らせる。閉じた行も、同じ識別子で
+    ツールを呼ぶかheartbeatが届けば生き返る。
 
-def touch_tool_call(session_id: str | None, now: float | None = None) -> None:
-    """窓がCALMに触れた時刻（last_tool_call_at）を書く。間引き・失敗の握りつぶし込み。"""
-    import time
-
-    if session_id is None:
-        return
-    now = time.monotonic() if now is None else now
-    last = _last_touch.get(session_id)
-    if last is not None and now - last < _TOUCH_INTERVAL_SEC:
-        return
-    _last_touch[session_id] = now
+    Returns:
+        閉じた行数。
+    """
+    conn = get_connection(load_vec=False)
     try:
-        conn = get_connection(load_vec=False)
-        try:
-            conn.execute(
-                "UPDATE sessions SET last_tool_call_at = CURRENT_TIMESTAMP WHERE session_id = ?", (session_id,)
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        cursor = conn.execute(
+            f"""
+            UPDATE sessions
+            SET ended_at = CURRENT_TIMESTAMP, ended_reason = 'ttl'
+            WHERE ended_at IS NULL AND {last_active_sql()} < datetime('now', ?)
+            RETURNING session_id
+            """,
+            (f"-{idle_timeout_sec} seconds",),
+        )
+        closed = [row["session_id"] for row in cursor.fetchall()]
+        conn.commit()
     except Exception:
-        _last_touch.pop(session_id, None)
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    for session_id in closed:
+        _count_unanswered_safely(session_id, expired=True)
+    return len(closed)
 
 
 # 台帳に残す人の発話の本文の上限（字）。止める指示として別の窓に見せる分だけあればよい

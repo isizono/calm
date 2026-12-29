@@ -167,6 +167,61 @@ def get_caller_session_id() -> str | None:
     return None
 
 
+def get_caller_ledger_identity() -> tuple[str, str] | None:
+    """セッション台帳(sessions)の行に使う呼び出し元の識別子と、その種類(id_kind)。
+
+    launcherのヘッダがあれば (それ, 'bridge')、無ければ従来の初期化で張った
+    接続の Mcp-Session-Id で (それ, 'ephemeral') を返す。どちらも無い、または
+    HTTPリクエストの外（stdio・メモリ内の接続・テスト）なら None（台帳に載せない）。
+    識別子の値は get_caller_session_id() と同じ（台帳の行をそれで引けるように）。
+
+    1回のツール呼び出しの中で複数の middleware が呼ぶので、解決した結果はそのHTTP
+    リクエストの scope に覚えておき、2回目からはヘッダーを読み直さない。
+    """
+    if not _in_http_request():
+        return None
+    scope = _current_request_scope()
+    if scope is not None:
+        cached = scope.get(_LEDGER_IDENTITY_SCOPE_KEY, _UNRESOLVED)
+        if cached is not _UNRESOLVED:
+            return cached
+    identity = _resolve_ledger_identity()
+    if scope is not None:
+        scope[_LEDGER_IDENTITY_SCOPE_KEY] = identity
+    return identity
+
+
+# get_caller_ledger_identity の結果を覚えておく、HTTPリクエストの scope のキー
+_LEDGER_IDENTITY_SCOPE_KEY = "calm.ledger_identity"
+_UNRESOLVED = object()
+
+
+def _current_request_scope() -> dict | None:
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        scope = get_http_request().scope
+    except Exception:
+        return None
+    return scope if isinstance(scope, dict) else None
+
+
+def _resolve_ledger_identity() -> tuple[str, str] | None:
+    bridge_id = get_bridge_session_id()
+    if bridge_id:
+        return bridge_id, "bridge"
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers(include={MCP_SESSION_HEADER})
+    except Exception:
+        return None
+    negotiated = headers.get(MCP_SESSION_HEADER)
+    if isinstance(negotiated, str) and negotiated.strip():
+        return negotiated.strip(), "ephemeral"
+    return None
+
+
 def get_bridge_session_id() -> str | None:
     """launcherがヘッダで送る識別子。ヘッダを送らない呼び出し元ならNone。"""
     try:

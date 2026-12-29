@@ -170,8 +170,11 @@ def live_session_rows(conn: sqlite3.Connection) -> list:
     """生きているセッションの (session_id, last_checkin_activity_id, mode)。
 
     閉じていないセッションのうち、起動器の心拍が途絶えたまま台帳の失効が追いついて
-    いないものは除く。心拍の無いつなぎ方（リモート接続）は台帳が閉じるまで生きているとみなす。
+    いないものは除く。心拍の無いつなぎ方（リモート接続）は、最後のツール呼び出しから台帳の
+    失効（IDLE_TIMEOUT_SEC）までは生きているとみなす（閉じる掃除は次のツール呼び出しまで走らない）。
     """
+    from src.services.session_ledger_service import IDLE_TIMEOUT_SEC
+
     timeout = read_liveness_timeout_sec()
     beat_cutoff = f"-{int(timeout)} seconds" if timeout > 0 else None
     return conn.execute(
@@ -179,8 +182,9 @@ def live_session_rows(conn: sqlite3.Connection) -> list:
         SELECT session_id, last_checkin_activity_id, mode FROM sessions
          WHERE ended_at IS NULL
            AND (? IS NULL OR last_heartbeat_at IS NULL OR last_heartbeat_at > datetime('now', ?))
+           AND (last_heartbeat_at IS NOT NULL OR last_tool_call_at IS NULL OR last_tool_call_at >= datetime('now', ?))
         """,
-        (beat_cutoff, beat_cutoff),
+        (beat_cutoff, beat_cutoff, f"-{IDLE_TIMEOUT_SEC} seconds"),
     ).fetchall()
 
 

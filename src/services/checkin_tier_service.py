@@ -19,6 +19,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable
+from typing import Literal, cast
 
 from src.config import (
     ASK_ORPHAN_GRACE_SEC,
@@ -819,7 +820,17 @@ def collect_and_assemble(
                 _advance_last_read_log(conn, activity_id, read_up_to)
 
         try:
-            session_ledger_service.record_checkin(bridge_id, activity_id)
+            # 台帳に載せる呼び出し元（launcherのヘッダかMcp-Session-Idがある）なら、
+            # まだ行が無くても作って書く（最初の呼び出しがcheck_inのとき）
+            ledger_identity = session_identity.get_caller_ledger_identity() if bridge_id else None
+            session_ledger_service.record_checkin(
+                bridge_id,
+                activity_id,
+                id_kind=cast(
+                    Literal["bridge", "ephemeral"] | None,
+                    ledger_identity[1] if ledger_identity and ledger_identity[0] == bridge_id else None,
+                ),
+            )
         except Exception:
             logger.debug("session ledger check-in record failed", exc_info=True)
 
