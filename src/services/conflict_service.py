@@ -1,8 +1,9 @@
 """食い違う決定の組を、決着するまで持つ。
 
 警告（warning_service）に「食い違う」か「置き換える」と返った時に、その警告の決定と、返事に添えた相手の決定の
-組を1行置く。両方とも人が決めた組は、人の受け箱に問いを1件だけ積み、後からの返事は事情として足す。どちらかが
-Claudeの判断の組は、直す側の作業の窓に、直し終えるまで次の呼び出しで促す。後から書いた側が返した時は、先に書いた
+組を1行置く。両方とも人が決めた印のある組は、人の受け箱に問いを1件だけ積み、後からの返事は事情として足す。
+それ以外の組は、直す側の作業の窓に、直し終えるまで次の呼び出しで促す。だれが決めたかの印が無い決定は
+「分からない」で、Claudeの判断とは扱わない（印を付ける前の決定には人の決定が混じる）。後から書いた側が返した時は、先に書いた
 側の作業へ結果を1行届ける。人への問いは受け箱にだけ置き、窓の応答には並べない。
 
 決着したか（どちらかの決定が置き換えか取り下げになった・問いに答えが付いた）は列に持たず、その場で決定と問いから導く。
@@ -14,6 +15,7 @@ import sqlite3
 
 from src.services import warning_service
 from src.services.breach_service import activity_for_session
+from src.services.near_decision_service import decided_by, may_replace
 from src.services.tag_service import get_effective_tags_batch_by_ids
 
 logger = logging.getLogger(__name__)
@@ -46,10 +48,8 @@ def _title(conn: sqlite3.Connection, decision_id: int) -> str:
 
 
 def is_human(conn: sqlite3.Connection, decision_id: int) -> bool:
-    """人が決めた印（add_decisions の ask の decided_by）のある決定か。"""
-    return conn.execute(
-        "SELECT 1 FROM asks WHERE promoted_decision_id = ? AND decided_by = 'human' LIMIT 1", (decision_id,)
-    ).fetchone() is not None
+    """人が決めた印（add_decisions の ask の decided_by）のある決定か。印が無ければ False だが、Claudeの判断とは限らない。"""
+    return decided_by(conn, decision_id) == "human"
 
 
 def _replaced_by(conn: sqlite3.Connection, decision_id: int) -> list[int]:
@@ -83,12 +83,16 @@ def _both_human(conn: sqlite3.Connection, pair: sqlite3.Row) -> bool:
     return is_human(conn, pair["earlier_decision_id"]) and is_human(conn, pair["later_decision_id"])
 
 
+# 食い違ったときに譲る順。印の無い決定は人が決めたものかもしれないので、Claudeの判断が先に譲る
+_YIELDS = {"claude": 0, None: 1, "human": 2}
+
+
 def _fixing_side(conn: sqlite3.Connection, pair: sqlite3.Row) -> str | None:
-    """直す側（"earlier" / "later"）。両方とも人が決めた組は人が決めるので None。"""
-    earlier, later = is_human(conn, pair["earlier_decision_id"]), is_human(conn, pair["later_decision_id"])
-    if earlier and later:
+    """決着させる側（"earlier" / "later"）。両方とも人が決めた組は人が決めるので None。"""
+    earlier, later = decided_by(conn, pair["earlier_decision_id"]), decided_by(conn, pair["later_decision_id"])
+    if earlier == later == "human":
         return None
-    return "earlier" if later else "later"
+    return "earlier" if _YIELDS[earlier] < _YIELDS[later] else "later"
 
 
 def _is_open(conn: sqlite3.Connection, pair: sqlite3.Row) -> bool:
@@ -149,10 +153,19 @@ def check_against(
             f"against の決定 {against} はもう決定 {newer[0]}「{_title(conn, newer[0])}」に置き換わっている。"
             "それを読んで返し直す"
         )
-    if verdict == "supersede" and is_human(conn, against) and not (human_voice or is_human(conn, decision_id)):
+    if (
+        verdict == "supersede" and decision_id not in _replaced_by(conn, against)
+        and not may_replace(conn, decision_id, against, human_voice=human_voice)
+    ):
+        rewrite = '人が変えると言ったのなら、ask={"decided_by": "human", ...} を付けて決定を書き直す'
+        if is_human(conn, against):
+            raise ValueError(
+                "相手は人が決めた決定で、この決定には人が決めた印が無いので置き換えられない。"
+                f"conflict で返し、この決定を直して合わせる。{rewrite}"
+            )
         raise ValueError(
-            "相手は人が決めた決定で、この決定には人が決めた印が無いので置き換えられない。conflict で返し、この決定を直して合わせる。"
-            '人が変えると言ったのなら、ask={"decided_by": "human", ...} を付けて決定を書き直す'
+            "相手はだれが決めたかの印が無く、人が決めたものかもしれないので、この返事では置き換えられない。"
+            f"conflict で返し、出てくる直し方に従う。{rewrite}"
         )
     return [against]
 
@@ -181,11 +194,11 @@ def record_reply(
         got = _record_one(conn, warning_id, role, decision_id, activity_id, other, verdict, reason, session_id)
         out = got or out
     if out is None and unrecorded:
-        human = is_human(conn, decision_id)
+        maybe_human = decided_by(conn, decision_id) != "claude"
         return {"next": (
             f"{'相手' if role == 'writer' else 'この作業'}の前提が決定に残っていないので、食い違いを追えません。"
             + ("前提も人が決めたことなら、add_decisions で人が決めた印を付けて残し、その番号を against に入れて返し直します。"
-               "Claudeの判断なら、決まったことに合わせて直します。" if human
+               "Claudeの判断なら、決まったことに合わせて直します。" if maybe_human
                else "段取りの話なら後から書いた側が直して合わせます。")
             + "人には会話で聞きません"
         )}
@@ -206,6 +219,7 @@ def _forget_changed(conn: sqlite3.Connection, warning_id: int, verdict: str, aga
         other = r["earlier_decision_id"] if r["written"] == r["later_decision_id"] else r["later_decision_id"]
         if r["linked"] and not (verdict == "supersede" and other in against):
             relation_service.unsupersede_decisions_with_conn(conn, r["written"], [other])
+            forget_settled(conn, r["written"], other)
             conn.execute(
                 "UPDATE conflict_replies SET linked = 0 WHERE pair_id = ? AND warning_id = ?", (r["pair_id"], warning_id)
             )
@@ -216,6 +230,18 @@ def _forget_changed(conn: sqlite3.Connection, warning_id: int, verdict: str, aga
             (verdict, r["pair_id"], warning_id),
         )
         _align_if_done(conn, r["pair_id"], warning_id)
+
+
+def forget_settled(conn: sqlite3.Connection, decision_id: int, other: int) -> None:
+    """「置き換える」の返事を取り消したとき、その置き換えを答えとして閉じた問いを組から外す（commit は呼び出し元）。
+
+    人が問いに答えたわけではないので、「もう答えている」と返さず、まだ食い違うなら積み直せるようにする。
+    """
+    conn.execute(
+        "UPDATE conflict_pairs SET ask_id = NULL WHERE earlier_decision_id = ? AND later_decision_id = ? AND ask_id IN ("
+        "SELECT id FROM asks WHERE status = 'promoted' AND promoted_decision_id = ? AND answer_body LIKE '答えは決定「%')",
+        (min(decision_id, other), max(decision_id, other), decision_id),
+    )
 
 
 def _record_one(
@@ -286,7 +312,9 @@ def _record_one(
 
 def _writer_activity(conn: sqlite3.Connection, decision_id: int) -> int | None:
     row = conn.execute(
-        "SELECT activity_id FROM warnings WHERE decision_id = ? AND role = 'writer' ORDER BY id LIMIT 1", (decision_id,)
+        "SELECT activity_id FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL "
+        "ORDER BY id LIMIT 1",
+        (decision_id,),
     ).fetchone()
     return row[0] if row else None
 
@@ -444,7 +472,7 @@ def question_lines(conn: sqlite3.Connection, decision_id: int) -> list[str]:
 def close_questions(conn: sqlite3.Connection, decision_ids: list[int]) -> list[int]:
     """決定が置き換え・取り下げになった組の、開いた問いを片づける。答えを知らせるべき問いの番号を返す（commit は呼び出し元）。
 
-    人の決定で置き換わったなら、その決定を答えとして閉じる。Claudeの決定で置き換わっただけなら、人の問いは残す。
+    人の決定で置き換わったなら、その決定を答えとして閉じる。人の印の無い決定で置き換わっただけなら、人の問いは残す。
     """
     from src.services import ask_service
 
@@ -501,18 +529,26 @@ def _how_to_fix(conn: sqlite3.Connection, pair: sqlite3.Row, mine: int) -> str:
     fixing = pair[f"{side}_decision_id"]
     other = pair["later_decision_id"] if side == "earlier" else pair["earlier_decision_id"]
     if fixing != mine:
-        return f"直すのは決定 {fixing}「{_title(conn, fixing)}」の側です。その作業の窓に促しが届きます。人には聞きません"
+        return f"直すのは決定 {fixing}「{_title(conn, fixing)}」の側です。その作業の窓に促しが届きます。この窓からは人に聞きません"
+    if decided_by(conn, fixing) is None:
+        return (
+            f"決定 {fixing}「{_title(conn, fixing)}」は決定 {other}「{_title(conn, other)}」と食い違いますが、"
+            "だれが決めたかの印が無く、人が決めたものかもしれません。get_by_ids で理由を読み、Claudeが決めたと分かったときだけ、"
+            f"直した決定を add_decisions で supersedes=[{fixing}] を付けて書きます。人が決めたか分からなければ、無効にせず "
+            "add_ask でどちらに合わせるかを人に1つ聞き、答えを人が決めた印を付けて残します"
+        )
     text = (
         f"決定 {fixing}「{_title(conn, fixing)}」を直して、決定 {other}「{_title(conn, other)}」に合わせます。"
         f"直した決定を add_decisions で supersedes=[{fixing}] を付けて書くか、要らなくなったなら retract で取り下げます"
     )
-    if not is_human(conn, other):
+    if decided_by(conn, other) == "claude":
         text += "。どちらもClaudeの判断なので段取りの話は聞かずに決め、進む方向や本人の望みに関わる話だけ add_ask で人に1つ聞きます"
     return text
 
 
 def _notice_line(conn: sqlite3.Connection, pair: sqlite3.Row) -> str:
     early, late = _title(conn, pair["earlier_decision_id"]), _title(conn, pair["later_decision_id"])
+    early_by = decided_by(conn, pair["earlier_decision_id"])
     head = f"📌 [食い違いの確かめの結果] 後から決めた「{late}」の窓が、この作業の決定「{early}」"
     if pair["notice_verdict"] == "supersede":
         body = f"{head}を「置き換える」と返しました（{_short(pair['notice_reason'], _REASON)}）。今の決定は「{late}」です"
@@ -520,7 +556,8 @@ def _notice_line(conn: sqlite3.Connection, pair: sqlite3.Row) -> str:
         body = f"{head}と「食い違う」と返しました（{_short(pair['notice_reason'], _REASON)}）。" + {
             None: "人が決めることなので、ここでは聞きません",
             "later": "直すのは後から書いた側です",
-            "earlier": f"「{early}」はClaudeの判断なので、この作業の側を合わせます",
+            "earlier": f"「{early}」はClaudeの判断なので、この作業の側を合わせます" if early_by == "claude"
+            else f"「{early}」にはだれが決めたかの印が無いので、人が決めたものかをこの作業の側で確かめます",
         }[_fixing_side(conn, pair)]
     return f"{body}（読む: get_by_ids で決定 {pair['later_decision_id']}）。返事は要りません。"
 
@@ -531,7 +568,7 @@ def _own_warning(conn: sqlite3.Connection, pair: sqlite3.Row, session_id: str, a
         (pair["later_decision_id"], pair["earlier_decision_id"]), (pair["earlier_decision_id"], pair["later_decision_id"])
     ):
         row = conn.execute(
-            "SELECT id FROM warnings WHERE decision_id = ? AND human_words IS NULL AND ((role = 'writer' AND session_id = ?) "
+            "SELECT id FROM warnings WHERE decision_id = ? AND near_decision_id IS NULL AND human_words IS NULL AND ((role = 'writer' AND session_id = ?) "
             "OR (role = 'partner' AND human_voice = 1 AND activity_id = ?)) ORDER BY id DESC LIMIT 1",
             (did, session_id, activity_id),
         ).fetchone()

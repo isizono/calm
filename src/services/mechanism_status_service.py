@@ -336,7 +336,7 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "warnings", "決定の食い違いの警告", "server",
         _with_occasions(
-            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL",
+            _table_counts("warnings", "delivered_session_id", "delivered_at", where="delivered_at IS NOT NULL AND near_decision_id IS NULL",
                           used="replied_at"),
             "warnings", "created_at", _WARNING_DUE,
         ),
@@ -344,6 +344,11 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "conflict-nudges", "食い違うと返したまま直していない窓への促し", "server",
         _table_counts("conflict_pairs", "nudged_session_id", "nudged_at", where="nudged_at IS NOT NULL"),
+    ),
+    Mechanism(
+        "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
+        _table_counts("warnings", "delivered_session_id", "delivered_at",
+                      where="delivered_at IS NOT NULL AND near_decision_id IS NOT NULL", used="replied_at"),
     ),
     Mechanism(
         "asks", "人への問い", "server",
@@ -373,6 +378,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
             "session_id", "created_at", used="closed_at",
         ),
     ),
+    Mechanism(
+        "board-replies", "掲示板の返事を問いの窓へ届ける", "server",
+        _table_counts(
+            "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
+        ),
+    ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
     Mechanism(
         "search", "検索", "server",
@@ -394,6 +405,7 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism("new-records", "関連する話題の新着", "server"),
     Mechanism("rule-updates", "書き換わった決まりの知らせ", "server"),
     Mechanism("preblock", "危ない書き方を実行前に止める", "hook"),
+    Mechanism("past-answers", "人が前に答えた問いを出す前に止める", "hook"),
     Mechanism("answer-wake", "人の答えで待っている窓を起こす", "claude_code"),
     Mechanism(
         "unattended-pickup", "片づいていない答えを無人で記録する", "server",

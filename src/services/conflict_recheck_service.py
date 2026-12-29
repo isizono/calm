@@ -111,7 +111,7 @@ def _recheck(
         return []
     own = conn.execute(
         "SELECT id, activity_id, session_id, replied_at, verdict FROM warnings WHERE decision_id = ? AND role = 'writer' "
-        "ORDER BY id DESC LIMIT 1",
+        "AND near_decision_id IS NULL ORDER BY id DESC LIMIT 1",
         (decision_id,),
     ).fetchone()
     writer_activity = own["activity_id"] if own else activity_for_session(conn, writer)

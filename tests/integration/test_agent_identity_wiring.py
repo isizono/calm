@@ -172,6 +172,7 @@ async def test_add_ask_from_a_subagent_keeps_the_parents_requester(scope, bridge
                 "question": "統合テストの問い",
                 "tags": ["domain:test"],
                 "blocks": [scope["parent_activity"]],
+                "ask_type": "merge",
                 "notify": False,
             },
             agent=SUBAGENT,

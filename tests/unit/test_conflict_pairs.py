@@ -61,24 +61,27 @@ def line(temp_db):
     return {**acts, "topic": add_topic(title="todo", description="d", tags=["domain:test"])["topic_id"]}
 
 
-def _decide(line, text: str, session: str, by: str = "human", **extra) -> dict:
+def _decide(line, text: str, session: str, by: str | None = "human", **extra) -> dict:
+    """by=None は、誰が決めたかの印の無い決定。"""
     item = {
         "topic_id": line["topic"], "title": text, "decision": text, "reason": f"{text}の理由",
         "ask": {"decided_by": by, "question": f"{text}？", "chosen": text}, **extra,
     }
+    if by is None:
+        del item["ask"]
     result = add_decisions([item], caller_session_id=session)
     assert not result.get("errors", result), result
     return result["created"][0]
 
 
-def _pair(line, old_by: str = "human", new_by: str = "human") -> tuple[int, int]:
+def _pair(line, old_by: str | None = "human", new_by: str | None = "human") -> tuple[int, int]:
     """窓Bが先に「3項目だけ読む」を、窓Aが後に「priorityを足す」を決めた。"""
     old = _decide(line, "3項目だけ読む", "win-b", old_by)["decision_id"]
     return old, _decide(line, "priorityを足す", "win-a", new_by)["decision_id"]
 
 
 def _warning(did: int, activity: int | None = None) -> int:
-    where = "role = 'writer'" if activity is None else f"role = 'partner' AND activity_id = {activity}"
+    where = "role = 'writer' AND near_decision_id IS NULL" if activity is None else f"role = 'partner' AND activity_id = {activity}"
     return _sql(f"SELECT id FROM warnings WHERE decision_id = ? AND {where} ORDER BY id DESC", did)[0][0]
 
 
@@ -370,6 +373,141 @@ def test_claude_decision_cannot_replace_a_human_one(line):
         _reply(_warning(new), "supersede", "win-a", old)
 
 
+# ---- 誰が決めたかの印が無い決定 ----
+
+
+REPLACED = "SELECT source_id, target_id FROM decision_supersedes WHERE kind = 'replaces'"
+
+
+@pytest.mark.parametrize("new_by", ["claude", None])
+@pytest.mark.parametrize("old_by", ["human", None])
+def test_reply_alone_never_retires_a_decision_the_human_may_have_made(line, old_by, new_by):
+    old, new = _pair(line, old_by, new_by)
+    wid = _warning(new)
+
+    with pytest.raises(ValueError, match="人が決めた"):
+        _reply(wid, "supersede", "win-a", old)
+
+    assert _sql(REPLACED) == []
+    assert _sql("SELECT replied_at FROM warnings WHERE id = ?", wid)[0][0] is None
+
+
+def test_human_decision_can_replace_an_unmarked_one(line):
+    old, new = _pair(line, None, "human")
+    _reply(_warning(new), "supersede", "win-a", old)
+    assert [tuple(r) for r in _sql(REPLACED)] == [(new, old)]
+
+
+def test_unmarked_side_is_checked_before_it_is_retired_and_not_called_claudes(line):
+    old, new = _pair(line, None, "human")
+
+    text = _reply(_warning(new, line["b"]), "conflict", "win-b", old)["conflict"]["next"]
+
+    assert "だれが決めたかの印が無く" in text and "add_ask" in text and "無効にせず" in text
+    assert _asks() == [] and _sql(REPLACED) == []
+    _end_turn("win-b")
+    assert "だれが決めたかの印が無く" in _lines("win-b")
+
+
+def test_result_line_does_not_call_an_unmarked_decision_claudes(line):
+    old, new = _pair(line, None, "human")
+    _reply(_warning(new), "conflict", "win-a", old)
+
+    text = _lines("win-b")
+
+    assert "だれが決めたかの印が無い" in text and "Claudeの判断" not in text
+
+
+@pytest.mark.parametrize("old_by, new_by, fixing", [
+    ("claude", None, "old"), (None, "claude", "new"), (None, None, "new"), ("human", None, "new"), (None, "human", "old"),
+])
+def test_claude_yields_to_unmarked_and_unmarked_yields_to_human(line, old_by, new_by, fixing):
+    old, new = _pair(line, old_by, new_by)
+
+    text = _reply(_warning(new), "conflict", "win-a", old)["conflict"]["next"]
+
+    assert f"決定 {old if fixing == 'old' else new}「" in text
+    assert "どちらもClaudeの判断" not in text
+
+
+# ---- 近い決定との関係の欄と混ぜない ----
+
+
+def _near_slot(new: int, old: int, session: str) -> int:
+    _sql("INSERT INTO warnings (decision_id, near_decision_id, role, session_id, human_voice) VALUES (?, ?, 'writer', ?, 1)", new, old, session)
+    return _sql("SELECT MAX(id) FROM warnings")[0][0]
+
+
+def test_near_slot_needs_no_against_and_opens_no_pair(line):
+    old, new = _pair(line)
+    slot = _near_slot(new, old, "win-a")
+
+    assert _reply(slot, "compatible", "win-a") == {"warning_id": slot, "verdict": "compatible"}
+
+    assert _sql("SELECT COUNT(*) FROM conflict_pairs")[0][0] == 0
+
+
+def test_nudge_points_at_the_conflict_warning_not_the_near_slot(line):
+    old, new = _pair(line, "claude", "claude")
+    wid = _warning(new)
+    slot = _near_slot(new, old, "win-a")
+    _reply(wid, "conflict", "win-a", old)
+    _end_turn("win-a")
+
+    text = _lines("win-a")
+
+    assert f"warning_id={wid}," in text and f"warning_id={slot}," not in text
+
+
+def test_near_slot_does_not_hide_the_writers_activity(line):
+    """作業の分からない近い決定の欄が先にあっても、書いた窓の作業は食い違いの欄から取る。"""
+    old, new = _pair(line, "claude", "claude")
+    _sql(
+        "INSERT INTO warnings (id, decision_id, near_decision_id, role, session_id, human_voice) VALUES (-1, ?, ?, 'writer', 'win-a', 0)",
+        new, old,
+    )
+    with contextlib.closing(get_connection()) as conn:
+        assert conflict_service._writer_activity(conn, new) == line["a"]
+
+
+def test_near_slot_reply_is_not_counted_as_the_writers_answer(line):
+    old, new = _pair(line)
+    _sql("UPDATE warnings SET match_kind = 'near' WHERE role = 'partner' AND decision_id = ?", new)
+    _reply(_warning(new), "off_target", "win-a")
+    _reply(_near_slot(new, old, "win-a"), "compatible", "win-a")
+
+    with contextlib.closing(get_connection()) as conn:
+        off, judged = warning_service._off_target_counts(conn)["near"]
+    assert off == judged > 0
+
+
+def test_near_slot_supersede_settles_the_open_question(line):
+    old, new = _pair(line)
+    ask_id = _reply(_warning(new), "conflict", "win-a", old)["conflict"]["ask"]["ask_id"]
+
+    out = _reply(_near_slot(new, old, "win-a"), "supersede", "win-a")
+
+    assert out["supersedes"] == [old] and out["_notify"] == [ask_id]
+    assert tuple(_sql("SELECT status, promoted_decision_id FROM asks WHERE id = ?", ask_id)[0]) == ("promoted", new)
+
+
+@pytest.mark.parametrize("by_near_slot", [True, False])
+def test_taking_back_the_replacement_lets_the_human_be_asked_again(line, by_near_slot):
+    old, new = _pair(line)
+    wid = _warning(new)
+    first = _reply(wid, "conflict", "win-a", old)["conflict"]["ask"]["ask_id"]
+    slot = _near_slot(new, old, "win-a") if by_near_slot else wid
+    _reply(slot, "supersede", "win-a", None if by_near_slot else old)
+    assert _asks() == []
+    if by_near_slot:
+        _reply(slot, "compatible", "win-a")
+
+    again = _reply(wid, "conflict", "win-a", old)["conflict"]["ask"]
+
+    assert again["state"] == "filed" and again["ask_id"] != first
+    assert len(_asks()) == 1
+
+
 # ---- 相手探しの3通りと照らし直し ----
 
 
@@ -435,6 +573,7 @@ def test_unsearched_decision_is_checked_when_the_next_one_is_written(temp_db, ne
     with contextlib.closing(get_connection()) as conn:
         assert missed in {i["decision_id"] for i in warning_service.pending_for_session(conn, "solo")}
         assert missed in {i["decision_id"] for i in warning_service.pending_for_session(conn, "near")}
+        assert "前に書かれた決定「x」" in warning_service.render(warning_service.pending_for_session(conn, "solo"))
     assert _sql("SELECT rechecked FROM warnings WHERE decision_id = ? AND role = 'writer'", missed)[0][0] == 1
     assert _sql("SELECT COUNT(*) FROM conflict_rechecks")[0][0] == 0
 
