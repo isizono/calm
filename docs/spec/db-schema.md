@@ -773,8 +773,8 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 人が前の決定を置き換えると書いた決定（人の声＋`supersedes`）では、書いた窓の欄を最初から`verdict='supersede'`で置く
 
 - `woken_*`は、この警告で待機中の窓を起こした時刻と窓（1件につき1回）。起こした結果は同じ行で分かる（`replied_at`があれば返事が来た、`answered_in_conversation_at`があれば会話で答えた、`asked_human_at`があれば人に問うた、`missed_at`が`woken_at`以後なら返さずに終えた）。起こした数と結果は`SELECT COUNT(*), COUNT(replied_at), COUNT(answered_in_conversation_at), COUNT(asked_human_at) FROM warnings WHERE woken_at IS NOT NULL`で数える
-- `unreachable_reason`は、人の声の決定を書いた時点で、相手の作業に止まっていても起こせる窓が無かった理由: `no_window`（入った窓が無い）・`window_closed`（閉じた）・`headless`（無人実行の窓）・`no_hook`（hookの無いつなぎ方かCodexの窓）・`waiter_expired`（待機の上限を過ぎて使われていない窓）。起こせる窓が1つでもあればNULL。生きた窓がいない3つの場合は`missed_cause='no_live_window'`も付く
-- `answered_in_conversation_at`は、返事の道具を使わずに人との会話で答えた窓が、後の呼び出しで付けた印。`verdict`・`replied_at`は空のままで、伝えたことは`reason`に持つ。以後は返事待ちに出さない
+- `unreachable_reason`は、人の声の決定を書いた時点で、相手の作業に止まっていても起こせる窓が無かった理由: `no_window`（入った窓が無い）・`window_closed`（閉じた）・`headless`（無人実行の窓）・`no_hook`（hookの無いつなぎ方かCodexの窓）・`waiter_expired`（待機の上限を過ぎて使われていない窓）・`not_waiting`（待機しておらず、10分以上使われていない窓。中断で止まったか、長い処理の途中）。起こせる窓が1つでもあればNULL。生きた窓がいない3つの場合は`missed_cause='no_live_window'`も付く
+- `answered_in_conversation_at`は、返事の道具を使わずに人との会話で答えた窓が、後の呼び出しで付けた印。付けられるのは警告が届いた窓だけ。`verdict`・`replied_at`は空のままで、伝えたことは`reason`、付けた窓は`replied_session_id`に持つ。以後は返事待ちに出さない
 
 関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake
 

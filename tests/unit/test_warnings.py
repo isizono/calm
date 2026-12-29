@@ -6,6 +6,8 @@
 """
 import contextlib
 import json
+import os
+import time
 
 import pytest
 from fastmcp.tools import ToolResult
@@ -26,6 +28,8 @@ def _auto(disable_embedding, monkeypatch, tmp_path):
     # リモートサーバーを組み立てるテストが同じプロセスで先に走ると、この印が False のまま残る
     monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", True)
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path)
+    # 会話の記録を実機の ~/.claude から読まない
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
 
 
 def _sql(query: str, *params):
@@ -321,19 +325,25 @@ def _reach(decision_id: int) -> dict[int, str | None]:
     )
 
 
+def _unreachable(decision_id: int) -> list[dict]:
+    with contextlib.closing(get_connection()) as conn:
+        return warning_service.unreachable_partners(conn, decision_id)
+
+
 def test_writer_is_asked_to_check_the_partner_nobody_can_wake(line):
     did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
 
     assert _reach(did) == {line["root"]: "no_window", line["b"]: None}
-    text = _deliver("win-a").content[0].text
-    unreachable = next(ln for ln in text.split("\n") if "起こせない相手:" in ln)
-    assert "「統合」（入った窓が無い）" in unreachable
-    assert "「summaryを作る」" not in unreachable
-    assert f"add_relation で作業 {line['root']} に結ぶ" in unreachable
+    assert _unreachable(did) == [
+        {"activity_id": line["root"], "title": "統合", "reason": "no_window", "topic_id": None}
+    ]
+    # 書いた窓の返事待ちの文に、書き置きの道具つきで載る
+    assert "add_relation" in _deliver("win-a").content[0].text
     # 相手に届いたら、代わりに確かめてもらう頼みは消える
     _session("win-root", line["root"])
     _deliver("win-root")
-    assert "起こせない相手:" not in _deliver("win-a").content[0].text
+    assert _unreachable(did) == []
+    assert "add_relation" not in _deliver("win-a").content[0].text
 
 
 def test_unreachable_partner_note_points_to_the_topic_of_its_activity(line):
@@ -346,7 +356,9 @@ def test_unreachable_partner_note_points_to_the_topic_of_its_activity(line):
     created = _decide(line["topic"], "tasks.json に priority を足す", "win-a", supersedes=[old])
 
     # 書いた窓の返事は済んでいて返事待ちが出ないので、書き込みの応答で頼む
-    assert f"「tasks.json の形を守る」は add_logs の topic_id={old_topic}" in created["conflict_check"]["unreachable"]
+    targets = {t["title"]: t["topic_id"] for t in _unreachable(created["decision_id"])}
+    assert targets["tasks.json の形を守る"] == old_topic
+    assert f"topic_id={old_topic}" in created["conflict_check"]["unreachable"]
 
 
 @pytest.mark.parametrize(
@@ -358,6 +370,8 @@ def test_unreachable_partner_note_points_to_the_topic_of_its_activity(line):
         ("harness = 'codex'", "no_hook"),
         ("id_kind = 'ephemeral'", "no_hook"),
         ("last_human_prompt_at = datetime('now', '-2 days')", "waiter_expired"),
+        ("last_human_prompt_at = datetime('now', '-20 minutes')", "not_waiting"),
+        ("last_human_prompt_at = datetime('now', '-2 minutes')", None),
         ("last_human_prompt_at = datetime('now', '-2 days'), last_tool_call_at = CURRENT_TIMESTAMP", None),
     ],
 )
@@ -377,13 +391,62 @@ def test_on_a_remote_server_no_window_can_be_woken(line, monkeypatch):
     assert _reach(did)[line["b"]] == "no_hook"
 
 
-def test_one_wakeable_window_is_enough(line):
-    _session("win-b-codex", line["b"])
-    _sql("UPDATE sessions SET harness = 'codex' WHERE session_id = 'win-b-codex'")
+def _stop(cli: str, activity: int, ago: float) -> None:
+    """ago 秒前にターンを終えて待機を張り、いまも待機が生きている状態にする。"""
+    from hooks import ask_wake
+
+    now = time.time()
+    ask_wake.register_waiter(activity, cli, "g", now - ago)
+    assert ask_wake.beat(activity, cli, "g", now, now - ago)
+
+
+def test_quiet_window_with_a_live_waiter_can_be_woken(line):
+    _sql("UPDATE sessions SET last_human_prompt_at = datetime('now', '-3 hours') WHERE session_id = 'win-b'")
+    _stop("cli-b", line["b"], ago=2 * 3600)
 
     did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
 
     assert _reach(did)[line["b"]] is None
+
+
+def test_waiter_left_from_before_an_interrupted_turn_does_not_count(line):
+    # 待機を張った後に人が話しかけ、そのターンが中断された。待機は残っているが、窓は起きない
+    _stop("cli-b", line["b"], ago=2 * 3600)
+    _sql("UPDATE sessions SET last_human_prompt_at = datetime('now', '-1 hours') WHERE session_id = 'win-b'")
+
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+
+    assert [t["reason"] for t in _unreachable(did) if t["activity_id"] == line["b"]] == ["not_waiting"]
+
+
+def test_window_still_writing_its_transcript_is_in_the_middle_of_a_turn(line, tmp_path):
+    _sql("UPDATE sessions SET last_human_prompt_at = datetime('now', '-1 hours') WHERE session_id = 'win-b'")
+    transcript = tmp_path / ".claude" / "projects" / "p" / "cli-b.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n", encoding="utf-8")
+
+    writing = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    os.utime(transcript, (time.time() - 1800,) * 2)
+    silent = _decide(line["topic"], "tasks.json に owner を足す", "win-a")["decision_id"]
+
+    assert (_reach(writing)[line["b"]], _reach(silent)[line["b"]]) == (None, "not_waiting")
+
+
+@pytest.mark.parametrize("wakeable_first", [True, False])
+@pytest.mark.parametrize("state", ["waiting", "in_turn"])
+def test_one_reachable_window_is_enough_in_any_order(line, state, wakeable_first):
+    if state == "waiting":
+        _sql("UPDATE sessions SET last_human_prompt_at = datetime('now', '-3 hours') WHERE session_id = 'win-b'")
+        _stop("cli-b", line["b"], ago=2 * 3600)
+    else:
+        _sql("UPDATE sessions SET last_human_prompt_at = datetime('now', '-1 minutes') WHERE session_id = 'win-b'")
+    _session("win-b-codex", line["b"])
+    _sql("UPDATE sessions SET harness = 'codex' WHERE session_id = 'win-b-codex'")
+
+    ids = ["win-b", "win-b-codex"] if wakeable_first else ["win-b-codex", "win-b"]
+    with contextlib.closing(get_connection()) as conn:
+        assert warning_service._why_unreachable(conn, line["b"], ids, "win-a") is None
+        assert warning_service._why_unreachable(conn, line["b"], ["win-b-codex"], "win-a") == "no_hook"
 
 
 def test_decision_without_human_voice_has_no_unreachable_partner(line):
@@ -408,9 +471,25 @@ def test_window_that_only_told_the_human_can_mark_it_in_one_call(line):
         conn.commit()
 
     assert not _has_warning(_deliver("win-b"))
-    row = _sql("SELECT verdict, replied_at, answered_in_conversation_at IS NOT NULL FROM warnings WHERE id = ?", wid)[0]
-    assert tuple(row) == (None, None, 1)
-    assert "「人との会話で答えた」（列が増えても影響しないと伝えた）" in _deliver("win-a").content[0].text
+    row = _sql(
+        "SELECT verdict, replied_at, answered_in_conversation_at IS NOT NULL, replied_session_id FROM warnings WHERE id = ?",
+        wid,
+    )[0]
+    assert tuple(row) == (None, None, 1, "win-b")
+    assert "列が増えても影響しないと伝えた" in _deliver("win-a").content[0].text
+
+
+def test_only_the_window_that_got_the_warning_can_mark_the_conversation(line):
+    did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
+    wid = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
+    _session("win-b2", line["b"])
+    _deliver("win-b")
+
+    with contextlib.closing(get_connection()) as conn:
+        with pytest.raises(ValueError):
+            warning_service.reply(conn, wid, "in_conversation", "伝えた", "win-b2")
+        # 返事なら、同じ作業のほかの窓も書ける
+        assert warning_service.reply(conn, wid, "compatible", "影響しない", "win-b2")["verdict"] == "compatible"
 
 
 def test_conversation_mark_does_not_overwrite_a_reply(line):

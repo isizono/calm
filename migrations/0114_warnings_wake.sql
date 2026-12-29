@@ -13,7 +13,7 @@
 --   - woken_at / woken_session_id: この警告で待機中の窓を起こした時刻と窓（1件につき1回）
 --   - unreachable_reason: 決定を書いた時点で、相手の作業に起こせる窓が無かった理由
 --   - answered_in_conversation_at: 窓が「人との会話で答えた」と印を付けた時刻。返事
---     （verdict・replied_at）は空のままで、伝えたことは reason に持つ
+--     （verdict・replied_at）は空のままで、伝えたことは reason、付けた窓は replied_session_id に持つ
 
 ALTER TABLE warnings ADD COLUMN woken_at TIMESTAMP DEFAULT NULL;
 ALTER TABLE warnings ADD COLUMN woken_session_id TEXT DEFAULT NULL;

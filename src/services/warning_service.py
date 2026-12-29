@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
 import time
@@ -25,6 +26,9 @@ IN_CONVERSATION = "in_conversation"
 HUMAN_RECENT_SECONDS = 300
 # これより古い警告では起こさない
 WAKE_DAYS = 7
+# 待機していない窓がこれだけ使われていなければ、ターンの途中ではなく中断などで止まったとみなす
+# （道具1回の実行はふつうこれより短い）
+QUIET_SECONDS = 600
 OUTSIDE_LINE_LIMIT = 3
 UNANSWERED_KIND = "custom:unanswered_warning"
 _ASKED_TEXT_LIMIT = 2000
@@ -44,6 +48,7 @@ UNREACHABLE_LABEL = {
     "headless": "人のいない裏の窓で、止まったら起こせない",
     "no_hook": "起こす仕組みの無いつなぎ方の窓",
     "waiter_expired": "止まってから長く、待機の期限が切れた窓",
+    "not_waiting": "待機していない窓で、中断で止まったか、長い処理の途中",
 }
 
 # 届いたのに返事の道具を使わずターンを終えたと数えた原因
@@ -135,8 +140,17 @@ def find_partners(
     return partners
 
 
-def _seconds_since_use(conn: sqlite3.Connection, session_id: str) -> float | None:
-    """窓が最後に使われてからの秒数（人の発話・CALMの呼び出し・check_in の新しいもの）。分からなければ None。"""
+def _seconds_since_use(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None) -> float | None:
+    """窓が最後に使われてからの秒数。分からなければ None。
+
+    人の発話・CALMの呼び出し・check_in・会話の記録への書き込みのうち新しいもの。会話の記録は、
+    CALMを呼ばずに長く作業しているターンを、止まった窓と取り違えないために見る。
+    """
+    from src.services.recorder_launcher_service import (
+        RecorderLaunchError,
+        resolve_main_transcript,
+    )
+
     row = conn.execute(
         """
         SELECT CAST(strftime('%s', 'now') AS INTEGER) - MAX(
@@ -148,7 +162,27 @@ def _seconds_since_use(conn: sqlite3.Connection, session_id: str) -> float | Non
         """,
         (session_id,),
     ).fetchone()
-    return float(row[0]) if row and row[1] is not None else None
+    if row is None or row[1] is None:
+        return None
+    idle = float(row[0])
+    if cli_session_id:
+        with contextlib.suppress(OSError, RecorderLaunchError):
+            idle = min(idle, time.time() - resolve_main_transcript(cli_session_id, None).stat().st_mtime)
+    return idle
+
+
+def _is_waiting(conn: sqlite3.Connection, activity_id: int, cli_session_id: str | None) -> bool:
+    """この窓の待機が、警告で起きられる状態か。
+
+    待機を張った後に人が話しかけていれば、待機は次の Stop まで残るが窓は起きない（human_is_here）。
+    そのターンが中断されると次の Stop は来ないので、待機しているとは数えない。
+    """
+    from hooks import ask_wake
+
+    return any(
+        w.get("session_id") == cli_session_id and not _spoke_after(conn, cli_session_id, float(w.get("stopped_at", 0)))
+        for w in ask_wake.live_waiters([activity_id], time.time())
+    )
 
 
 def _why_unreachable(conn: sqlite3.Connection, activity_id: int, live_ids: list[str], writer_session_id: str | None) -> str | None:
@@ -177,11 +211,12 @@ def _why_unreachable(conn: sqlite3.Connection, activity_id: int, live_ids: list[
             reasons.append("headless")
         else:
             # 待機が無いだけなら、ターンの途中かもしれない（その窓には次の道具か Stop で届く）
-            idle = _seconds_since_use(conn, sid)
-            waiting = any(w.get("session_id") == cli for w in ask_wake.live_waiters([activity_id], time.time()))
-            if waiting or idle is None or idle < ask_wake.WAIT_LIMIT_SECONDS:
+            if _is_waiting(conn, activity_id, cli):
                 return None
-            reasons.append("waiter_expired")
+            idle = _seconds_since_use(conn, sid, cli)
+            if idle is None or idle < QUIET_SECONDS:
+                return None
+            reasons.append("waiter_expired" if idle >= ask_wake.WAIT_LIMIT_SECONDS else "not_waiting")
     return reasons[0]
 
 
@@ -231,7 +266,10 @@ def open_for_decision(
 
 
 def unreachable_partners(conn: sqlite3.Connection, decision_id: int) -> list[dict]:
-    """決定の相手のうち、起こせる窓が無く、まだ誰にも届いていない作業。topic_id は書き置きの置き場。"""
+    """決定の相手のうち、起こせる窓が無く、まだ誰にも届いていない作業。
+
+    reason は UNREACHABLE_LABEL の鍵、topic_id は書き置きの置き場。
+    """
     rows = conn.execute(
         """
         SELECT a.id, a.title, w.unreachable_reason,
@@ -246,20 +284,20 @@ def unreachable_partners(conn: sqlite3.Connection, decision_id: int) -> list[dic
         (decision_id,),
     ).fetchall()
     return [
-        {"activity_id": r[0], "title": r[1], "reason": UNREACHABLE_LABEL[r[2]], "topic_id": r[3]} for r in rows
+        {"activity_id": r[0], "title": r[1], "reason": r[2], "topic_id": r[3]} for r in rows
     ]
 
 
 def render_unreachable(targets: list[dict]) -> str:
     """起こせない相手を、書いた窓に代わりに確かめてもらう文。"""
-    names = "、".join(f'「{t["title"]}」（{t["reason"]}）' for t in targets)
+    names = "、".join(f'「{t["title"]}」（{UNREACHABLE_LABEL[t["reason"]]}）' for t in targets)
     notes = "、".join(
         f'「{t["title"]}」は add_logs の topic_id={t["topic_id"]}' if t["topic_id"] is not None
         else f'「{t["title"]}」は add_logs で書いて add_relation で作業 {t["activity_id"]} に結ぶ'
         for t in targets
     )
     return (
-        f"起こせない相手: {names}。この警告は相手にすぐには届きません。相手の決定と理由をあなたが読んで確かめ、"
+        f"起こせない相手: {names}。この警告は、相手にすぐ届くとは限りません。相手の決定と理由をあなたが読んで確かめ、"
         f"分かったことを相手の作業に書き置きしてください（{notes}）"
     )
 
@@ -421,13 +459,23 @@ def _own_ids(conn: sqlite3.Connection, cli_session_id: str) -> list[str]:
     ]
 
 
-def human_is_here(conn: sqlite3.Connection, cli_session_id: str, stopped_at: float, now: float) -> bool:
-    """人がこの窓にいるか。数分以内に話しかけたか、待機を張った後に話しかけた（いまターンの途中）。"""
+def _last_spoken(conn: sqlite3.Connection, cli_session_id: str | None) -> int | None:
+    """人がこの会話に最後に話しかけた時刻（epoch秒）。"""
     row = conn.execute(
         "SELECT MAX(CAST(strftime('%s', last_human_prompt_at) AS INTEGER)) FROM sessions WHERE cli_session_id = ?",
         (cli_session_id,),
     ).fetchone()
-    last = row[0] if row else None
+    return row[0] if row else None
+
+
+def _spoke_after(conn: sqlite3.Connection, cli_session_id: str | None, stopped_at: float) -> bool:
+    last = _last_spoken(conn, cli_session_id)
+    return last is not None and last > stopped_at
+
+
+def human_is_here(conn: sqlite3.Connection, cli_session_id: str, stopped_at: float, now: float) -> bool:
+    """人がこの窓にいるか。数分以内に話しかけたか、待機を張った後に話しかけた（いまターンの途中）。"""
+    last = _last_spoken(conn, cli_session_id)
     return last is not None and (last > stopped_at or now - last < HUMAN_RECENT_SECONDS)
 
 
@@ -503,7 +551,8 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
     if not reason or not reason.strip():
         raise ValueError("reason に1文を書く")
     row = conn.execute(
-        "SELECT role, decision_id, session_id, activity_id, delivered_at, replied_at FROM warnings WHERE id = ?",
+        "SELECT role, decision_id, session_id, activity_id, delivered_at, replied_at, delivered_session_id, "
+        "woken_session_id FROM warnings WHERE id = ?",
         (warning_id,),
     ).fetchone()
     if row is None:
@@ -525,9 +574,12 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
             raise ValueError("この欄にはもう返事がある")
         if row[4] is None:
             raise ValueError("まだ届いていない警告に、会話で答えた印は付けられない")
+        if session_id is not None and session_id not in (row[6], row[7]):
+            raise ValueError("会話で答えた印を付けられるのは、この警告が届いた窓だけ")
         conn.execute(
-            "UPDATE warnings SET answered_in_conversation_at = CURRENT_TIMESTAMP, reason = ? WHERE id = ?",
-            (reason.strip(), warning_id),
+            "UPDATE warnings SET answered_in_conversation_at = CURRENT_TIMESTAMP, reason = ?, replied_session_id = ? "
+            "WHERE id = ?",
+            (reason.strip(), session_id, warning_id),
         )
     else:
         conn.execute(
@@ -662,8 +714,6 @@ def count_unanswered(
 
 def count_unanswered_for_cli(cli_session_id: str, activity_id: int | None, request: str | None = None) -> int:
     """Stop hookから呼ぶ。会話識別子から台帳のセッションを引いて count_unanswered する。"""
-    import contextlib
-
     from src.db import get_connection
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:

@@ -7,6 +7,7 @@
 import contextlib
 import io
 import json
+import re
 import time
 from unittest.mock import patch
 
@@ -109,7 +110,8 @@ def test_contradicting_decision_wakes_the_stopped_window_once(scene):
     row = _row(made[0], scene["b"])
     assert "「一覧に列を1つ足す」" in text
     assert f"reply_warning(warning_id={row['id']}" in text
-    assert "続きは始めません" in text
+    # 頼む道具は、読むものと返事だけ（作業を進める・書き換える道具を挙げない）
+    assert set(re.findall(r"\b([a-z]+(?:_[a-z]+)+)\(", text)) == {"get_by_ids", "reply_warning"}
     assert row["woken_session_id"] == row["delivered_session_id"] == "win-b"
     # 返さずに終えてまた待っても、同じ警告では起きない
     warning_service.count_unanswered_for_cli("cli-b", scene["b"])
@@ -268,14 +270,15 @@ def test_next_human_prompt_shows_the_undelivered_warning_first_and_once(scene):
     did = _decide(scene)
 
     relayed = _speak("cli-b", "<task-notification>終わり</task-notification>")
-    assert "確かめ中の決定" not in relayed
+    assert "reply_warning(" not in relayed
     assert _row(did, scene["b"])["delivered_at"] is None
 
     ask_id2 = add_ask("Bでいい？", blocks=[scene["b"]], tags=["domain:test"])["id"]
     HookState("cli-b").add_tracked_ask_ids([ask_id2])
     answer_ask(ask_id2, "B")
     first = _speak("cli-b", "おはよう。続きをやろう")
-    assert first.startswith("<system-reminder>⚠️ [確かめ中の決定]")
-    assert first.index("確かめ中の決定") < first.index("askの回答が届いています")
+    warning_at = first.index(f"reply_warning(warning_id={_row(did, scene['b'])['id']}")
+    # 警告は最初の知らせの中にあり、回答の知らせはその後
+    assert warning_at < first.index("</system-reminder>") < first.index("Bでいい？")
     assert _row(did, scene["b"])["delivered_session_id"] == "win-b"
-    assert "確かめ中の決定" not in _speak("cli-b", "次は？")
+    assert "reply_warning(" not in _speak("cli-b", "次は？")
