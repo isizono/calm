@@ -15,7 +15,7 @@ import logging
 import sqlite3
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_notify, search_service
+from src.services import ask_notify, human_words_service, search_service
 from src.services.ask_constants import (
     RESOLVES_CLOSED_MARK,
     SUPERSEDED_REASON,
@@ -1526,14 +1526,14 @@ def settle_with_decision(
 # add_decisions の item に書いた判断（ask）
 # ========================================
 
-_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by"})
+_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by", "quote"})
 
 
 def parse_decision_judgment(value: object) -> dict | None:
     """add_decisions の item の ask（その決定で答えた判断）を検証して正規化する。
 
     受け付けるキー: decided_by（必須、"human"|"claude"）、question、context、choices、
-    recommended、chosen。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
+    recommended、chosen、quote（人の言葉そのもの。human_words_serviceが控えと照らす）。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
     （呼び出し側が item ごと巻き戻す）。question が要るかどうかは、resolves が ask に結んだ
     条件を閉じるかで決まるので、record_decision_judgment_with_conn で確かめる。
     """
@@ -1577,6 +1577,7 @@ def parse_decision_judgment(value: object) -> dict | None:
         if isinstance(text, dict):
             raise ValueError(f"ask.{text['error']['message']}")
         judged[field] = text
+    judged["quote"] = human_words_service.parse_quote(value.get("quote"), "ask.quote")
     return judged
 
 

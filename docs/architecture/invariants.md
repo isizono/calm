@@ -88,3 +88,4 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 | 19b | `src/services/rule_update_service.py` の `prune` | 終わったセッションに渡した決まりの版（`session_rules`）と、もう比べる相手のいない古い版（`rule_versions`）を消す | サーバーの起動時（1回）。渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）もの | 戻らない | 無い |
 | 19c | `src/services/session_handover_service.py` の `prune` | 終わったセッションに引き継ぎを渡した印（`session_handovers`）を消す | サーバーの起動時（1回）。渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）もの | 戻らない | 無い |
 | 19d | `src/services/fix_check_service.py` の `claim_notice` | 確かめの済んでいない直し（`fix_checks`）を次に知らせる時刻（`notify_at`）を先へ送る。受け取った窓が確かめないまま閉じても、14日後（過ぎていれば翌日）まで出ない | 件数を知らせた最初のcheck_in | 戻さない（時刻が来ればまた出る。一覧の`check_fixes`には出続ける） | 無い |
+| 19e | `src/services/human_words_service.py` の `prune` | 人の発言の控え（`human_words`）を消す。記録に結ばれた発言は1日後に本文だけを空にする | 発言を控えるときと、サーバーの起動時。発言から30日 | 戻らない（引用は `human_word_links` に残る） | 無い |

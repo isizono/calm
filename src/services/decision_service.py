@@ -7,6 +7,7 @@ from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
     human_voice,
+    human_words_service,
     own_rule_writes,
     subject_service,
     wait_evidence_service,
@@ -115,7 +116,13 @@ _ITEM_KEYS = (
 )
 
 
-def add_decisions(items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True) -> dict:
+def add_decisions(
+    items: list[dict],
+    caller_session_id: str | None = None,
+    *,
+    open_warnings: bool = True,
+    require_quote: bool = False,
+) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
 
@@ -148,7 +155,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
               recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
-              created要素に judged_asks [{ask_id, created}] が付く
+              created要素に judged_asks [{ask_id, created}] が付く。quoteは人の言葉そのもの（一部でよい）で、
+              人の言葉の控えと照らし、合えばその発言を結ばれたものにする。created要素に
+              quote_check {state: verified|not_found|unverified, bulk?, note?} が付く
             - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
               結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
               （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
@@ -162,6 +171,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
             （呼び出し側が宛先を決めて欄を置くとき）
+        require_quote: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
+            quoteが無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -218,6 +229,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
 
     conn = get_connection()
     try:
+        conversation = human_words_service.caller_conversation(conn, caller_session_id)
         for i, item in enumerate(items):
             conn.execute(f"SAVEPOINT item_{i}")
             try:
@@ -236,6 +248,14 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                 closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
+
+                quote = judgment["quote"] if judgment else None
+                if (
+                    require_quote and judgment and quote is None and judgment["decided_by"] == "human"
+                    and not resolves and not answers_asks
+                    and (refused := human_words_service.missing_quote(conn, conversation))
+                ):
+                    raise ValueError(refused)
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -361,6 +381,11 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                     if judgment else []
                 )
 
+                # 人の言葉を控えと照らし、合えばその発言を結ばれたものにする
+                quote_check = (
+                    human_words_service.bind(conn, conversation, "decision", decision_id, quote) if quote else None
+                )
+
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
                 )
@@ -439,6 +464,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                     created_item["judged_asks"] = judged_asks
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
+                if quote_check:
+                    created_item["quote_check"] = quote_check
                 if item.get("ask") is None:
                     created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)

@@ -188,10 +188,11 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
-| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置とtranscript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
+| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置・記録に結ばれていない人の言葉・transcript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
-| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
+| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入。人の発話の控えと、結ばれていない言葉の1行の確かめ（`hooks/human_words_hook.py`、ベータ機能`human-words`） |
+| `hooks/human_words_hook.py` | PostToolUse（Claude Codeの`AskUserQuestion`） | 選択肢の画面で人が選んだ答えを、問いと一緒に控える（ベータ機能`human-words`を有効にしたときだけ） |
 | `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |

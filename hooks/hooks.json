@@ -215,6 +215,16 @@
         ]
       },
       {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "-q", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/human_words_hook.py"]
+          }
+        ]
+      },
+      {
         "matcher": "mcp__.*calm__add_ask",
         "hooks": [
           {
