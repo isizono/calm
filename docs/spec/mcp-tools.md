@@ -332,9 +332,19 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 ### 2.40 reply_warning
 
-食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `unverifiable` | `supersede` | `in_conversation`）・`reason`（1文、空不可）。書き直しもできる。`supersede`は決定を書いた窓の欄だけで使える。`in_conversation`は、返事を書かずに前のターンで人に会話で答えた窓が付ける印で、判定ではない（付けられるのは警告が届いた窓だけ。届いていない警告・返事済みの欄には付けられない）。届いた警告に返さずにターンを終えた窓には、返事待ちの文がこの書き方も出す。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
+食い違いの警告に返事を書く。引数は`warning_id`・`verdict`（`conflict` | `compatible` | `off_target` | `unverifiable` | `supersede` | `in_conversation`）・`reason`（1文、空不可）。書き直しもできる。`off_target`は、警告が関係ない作業に当たっていたときの返事で、関わる話だが両立する`compatible`と分けて外れとして数える。`supersede`は決定を書いた窓の欄だけで使える。`in_conversation`は、返事を書かずに前のターンで人に会話で答えた窓が付ける印で、判定ではない（付けられるのは警告が届いた窓だけ。届いていない警告・返事済みの欄には付けられない）。届いた警告に返さずにターンを終えた窓には、返事待ちの文がこの書き方も出す。返り値は`{warning_id, verdict, other_replies: [{from, verdict, reason}]}`。不正なverdict・空のreason・相手の欄でのsupersede・欄の宛先でない窓からの返事（書いた窓の欄は書いた窓だけ、相手の欄はその作業にcheck_inしている窓だけ。呼び出し元が分からないときは確かめない）は`VALIDATION_ERROR`、無いidは`NOT_FOUND`。
 
-返事待ちは、どのツールの応答でも先頭に置く（`pending_warnings`に警告の番号）。構造化された値のある応答では、Claude Codeが値だけを窓に見せるので、同じ文を値の先頭の`warnings_text`にも置く。窓が返事を書くべき警告は、check_in先の作業に宛てた人の声の決定の欄と、自分が書いた決定の欄。返事を書かないままターンを終えるとStop hookが、返事を書かないまま窓が閉じると台帳の閉じる処理が、`signal_events`に`custom:unanswered_warning`を積む（原因つき、1件につき1回）。
+返事待ちは、どのツールの応答でも先頭に置く（`pending_warnings`に警告の番号）。構造化された値のある応答では、Claude Codeが値だけを窓に見せるので、同じ文を値の先頭の`warnings_text`にも置く。窓が返事を書くべき警告は、check_in先の作業に宛てた人の声の決定の欄と、自分が書いた決定の欄。返事を書かないままターンを終えるとStop hookが、返事を書かないまま窓が閉じると台帳の閉じる処理が、`signal_events`に`custom:unanswered_warning`を積む（原因と窓の種類つき、1件につき1回）。
+
+返らなかった警告は、直す先が決まるように結末を分ける:
+- **当たっていない**: `off_target`の返事。記録の近さだけで見つけた相手（3件まで）は、直近30日に判定が10件以上付いて外れが半分以上なら、いちばん近い1件に絞る。割合が下がれば戻る。同じ線の作業と置き換える決定の作業は絞らない
+- **用済み**: 返事の無いまま、元の決定が取り下げられたか置き換えられた。以後は返事を求めない。数えた後でも、積んだ`custom:unanswered_warning`を`dismissed`にして見逃しから外す（同じ文の別の警告も畳まれた行は残す）。取り下げや置き換えが戻れば元に戻る。人の止める指示は、決定が置き換えられただけなら用済みにせず届ける
+- **返事不明**: 返さなかったのか、返しようが無かったのかを見分けられない。窓の識別が無い呼び出しで書いた決定の欄（書いた時点で）・台帳に無い窓の欄（最後に見せてから24時間後）・窓の終わりのhookが無いCodexの窓が心拍の期限で閉じた分。`signal_events`には積まない。後から返事が来れば返事として数える
+- **読まれた印なし**: 届いた後に、その窓からの呼び出しもターンの終わりも来ないまま閉じた。`signal_events`には`context.fault='unread'`で積む
+
+窓の識別が無い呼び出しには応答の先頭の返事待ちを出せないので、返事待ちの文は書いた応答の`conflict_check.note`に1回だけ入れる。
+
+結末の内訳は`get_signals(include_stats=True)`の`stats.warning_outcomes`で返す（直近30日。警告が無ければキーごと無い）: `{days, by_window: {窓の種類: {結末: 件数, miss_rate?}}, undelivered_by_reason?, off_target_by_match?: {条件: {off_target, judged, rate}}, near_limit}`。`miss_rate`の分母は返事が返ったものと見逃しだけで、返事不明・用済み・届かなかった・読まれた印なしは入れない。`miss_rate`の高い窓の種類は届け方を、`rate`の高い条件は相手の探し方を直す材料にする。
 
 止まっている窓には次の道で届く:
 - **待機中の窓を起こす**（Claude Codeの`hooks/ask_waiter_hook.py`）: 人の声の決定の警告がまだ誰にも読まれていなければ、宛先の作業で最後にターンを終えた窓を1つだけ、警告1件につき1回起こす。起こす文は、警告を確かめて返事を書くことだけを頼み、待っていた作業の続きをさせない。人が5分以内に話しかけた窓とターンの途中の窓は起こさない。直近7日の警告が対象で、この仕組みを入れる前の警告では起こさない

@@ -71,7 +71,7 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
         # 届いた後に人が同じ言葉をもう一度言ったら、新しい指示として届ける
         if conn.execute(
             "SELECT 1 FROM warnings WHERE activity_id = ? AND session_id = ? AND human_words = ? "
-            "AND delivered_at IS NULL AND replied_at IS NULL",
+            "AND delivered_at IS NULL AND replied_at IS NULL AND obsolete_at IS NULL",
             (activity_id, session_id, words),
         ).fetchone():
             return None

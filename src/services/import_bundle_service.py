@@ -1107,6 +1107,11 @@ def _apply_new_entity_retract_state_with_conn(
     table = TYPE_TO_TABLE[etype]
     conn.execute(f"UPDATE {table} SET retracted_at = ? WHERE id = ?", (now, local_id))
     _delete_search_index_entry(conn, etype, local_id)
+    if etype == "decision":
+        from src.services import warning_service
+
+        # 置き換えの印は先に張ってある。取り下げ済みの決定による置き換えで、手元の警告を用済みのままにしない
+        warning_service.refresh_after_retract(conn, [local_id])
 
 
 def _upsert_provenance_with_conn(

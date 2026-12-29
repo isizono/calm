@@ -131,6 +131,7 @@ snoozedの実態確認も同様に`check_in`を避けるが、`get_activities`�
    - 既知の問題で対応不要、または様子見でよいもの: `update_signal(signal_id, status="dismissed")`
    - 記録・対応に値する実害: 対応する decision/activity/log/material を既存の手段（decision-record/activity-start/recording skill等）で先に作成し、そのidで`update_signal(signal_id, status="promoted", promoted_type=..., promoted_id=...)`を呼んで紐付ける（`update_signal`自体はエンティティを作らない）
 4. 全件を判定しない。手順3の目安に達したら残りは次回に残してよい
+5. 同じ応答の`stats.warning_outcomes`があれば、食い違いの警告の直す先を見る。`by_window`で`miss_rate`が高い窓の種類（返事が10件以上あるもの）は警告の届け方に、`off_target_by_match`で`rate`が高い条件は相手の探し方に問題がある。該当すれば、その種類・条件と数を`report_signal(kind="friction")`で1件残す。`unknown`・`obsolete`は見逃しではないので、割合の判断に使わない
 
 ## 自律度ルール
 

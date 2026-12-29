@@ -550,7 +550,12 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                         "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND replied_at IS NULL",
                         (c["decision_id"],),
                     ).fetchone():
-                        c["conflict_check"]["note"] = "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
+                        # 窓の識別が無い接続には次からの応答で届けられないので、返事待ちの文をここに置く
+                        c["conflict_check"]["note"] = (
+                            warning_service.unidentified_ask(conn, c["decision_id"])
+                            if caller_session_id is None
+                            else "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
+                        )
                     elif targets := warning_service.unreachable_partners(conn, c["decision_id"]):
                         # 返事待ちの文が出ないので、起こせない相手の分はここで頼む
                         c["conflict_check"]["unreachable"] = warning_service.render_unreachable(targets)
