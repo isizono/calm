@@ -117,7 +117,9 @@ def create_remote_server() -> FastMCP:
     from src.middleware.hookless_instructions_middleware import (
         HooklessInstructionsMiddleware,
     )
+    from src.middleware.rule_update_middleware import RuleBaselineMiddleware
 
+    remote.add_middleware(RuleBaselineMiddleware(calm_main.guide_for))
     remote.add_middleware(
         HooklessInstructionsMiddleware(
             lambda: calm_main.build_instructions_with_habits(calm_main._always_habits, remote=True, hookless=True)

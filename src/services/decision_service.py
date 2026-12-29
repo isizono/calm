@@ -7,6 +7,7 @@ from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
     human_voice,
+    own_rule_writes,
     subject_service,
     wait_evidence_service,
     warning_service,
@@ -213,6 +214,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
     inline_ask_ids: list[int] = []
     habit_propagated = False
     propagation_failures = []
+    rule_writes: list[own_rule_writes.RuleWrite] = []
 
     conn = get_connection()
     try:
@@ -381,7 +383,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                             p_tag = propagate_to.get("tag")
                             if not p_tag:
                                 raise ValueError("propagate_to.tag is required when type is 'tag_note'")
-                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content)
+                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content, rule_writes)
                             propagation_result = {"status": "ok", "type": "tag_note", "id": p_id}
                         conn.execute(f"RELEASE SAVEPOINT propagate_{i}")
                     except Exception as e:
@@ -452,6 +454,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
+        own_rule_writes.note(*rule_writes)
         notify_answered_asks(notify_asks)
         # その場で決めた判断のaskに問いのembeddingを足す（失敗してもdecisionの記録は成功のまま）
         try:

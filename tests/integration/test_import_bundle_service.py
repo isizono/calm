@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from src.db import get_connection, init_database
-from src.services import import_bundle_service
+from src.services import import_bundle_service, own_rule_writes
 from src.services.activity_service import add_activity, update_activity
 from src.services.export_bundle_service import export_bundle
 from src.services.import_bundle_service import import_bundle
@@ -970,7 +970,8 @@ class TestApplyTags:
         finally:
             conn.close()
 
-        result = import_bundle(bundle["path"], mode="apply")
+        with own_rule_writes.collect() as own_writes:
+            result = import_bundle(bundle["path"], mode="apply")
         assert "error" not in result
 
         conn = get_connection(load_vec=False)
@@ -983,6 +984,9 @@ class TestApplyTags:
             conn.close()
         assert row["notes"] == "incoming line one\n\nincoming line two"
         assert row["notes_updated_at"] is not None
+        # 取り込んだ窓に自分の行を送り返さないための控え
+        assert own_writes == [own_rule_writes.RuleWrite(
+            "tag_notes", "domain:shared-tag", "incoming line one", "incoming line one\n\nincoming line two")]
 
     def test_apply_tag_renames_resolution_redirects_to_local_tag(self, dbs, mock_embedding_server):
         db_a, db_b = dbs
