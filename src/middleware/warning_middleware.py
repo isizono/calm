@@ -11,7 +11,6 @@ from typing import Any
 
 import mcp.types as mt
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from mcp.types import TextContent
 
 from src.db import get_connection
 from src.infra.session_identity import (
@@ -19,6 +18,7 @@ from src.infra.session_identity import (
     get_bridge_session_id,
     get_caller_session_id,
 )
+from src.middleware.response_head import prepend
 from src.services import warning_service
 
 # リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
@@ -54,12 +54,6 @@ def deliver(session_id: str | None, result: Any, hooks: bool = True) -> None:
             return
         warning_service.mark_items_delivered(conn, items, session_id)
         conn.commit()
-    text = warning_service.render(items)
-    result.content.insert(0, TextContent(type="text", text=text))
+    prepend(result, "warnings_text", warning_service.render(items))
     if result.structured_content is not None:
-        # 構造化された値のある応答では、Claude Code は値だけを窓に見せて content の文を捨てる。
-        # 届けた印を付けた以上、文は値の先頭にも置く
-        rest = {k: v for k, v in result.structured_content.items() if k != "warnings_text"}
-        result.structured_content.clear()
-        result.structured_content.update({"warnings_text": text, **rest})
         result.structured_content["pending_warnings"] = [i["warning_id"] for i in items if "warning_id" in i]
