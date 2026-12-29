@@ -138,7 +138,9 @@ class TestWhenToSend:
         assert decode_header(marks.header_for_tool_call())["branch"] == "feature-x"
 
     def test_send_interval_is_longer_than_the_servers_write_interval(self):
-        assert MIN_SEND_INTERVAL_SEC > MIN_APPLY_INTERVAL_SEC
+        assert MIN_SEND_INTERVAL_SEC > MIN_APPLY_INTERVAL_SEC, (
+            "サーバーの書く間隔を延ばしたら、launcherの MIN_SEND_INTERVAL_SEC もそれより長くする"
+        )
 
     def test_resends_after_interval_and_after_reconnect(self):
         clock = _Clock()
