@@ -10,8 +10,9 @@
 
 決まり:
 
-- 同じ組（自分の作業・相手の作業・目印の種類と指紋。作業が無ければセッションで代用）では
-  1回だけ積む（pair_key の一意制約）。接続IDが変わっても作業が同じなら鳴り直さない
+- 同じ2者の同じ目印では1回だけ積む（_already_told）。2者は、作業・セッション・CLIの会話のどれかが
+  同じなら同じとみなす。窓を開き直しても、check_inする前と後でも、別の作業へ移っても鳴り直さず、
+  片方に知らせた重なりを、後からもう片方にも知らせることもない（急ぎは両方に1回ずつ）
 - 1回の応答に PER_RESPONSE_MAX 件、1セッション1日（UTC）PER_DAY_MAX 件まで届ける（急ぎを除く）。
   あふれた分は次の呼び出しへ回し、日の上限を超えた分は capped にして届けない
   （その一致は check_in の名簿 nearby_sessions の reasons に出る）
@@ -37,7 +38,8 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from src.db import get_connection, get_db_path
@@ -172,6 +174,87 @@ def pair_key(
     return f"{_ref(self_activity, self_session)}|{_ref(peer_activity, peer_session)}|{match.kind}|{match.fingerprint}"
 
 
+@dataclass(frozen=True)
+class _Party:
+    """重なりの片側。harness・host・closed は、開き直した窓の前の姿かを見るのに使う。"""
+
+    session_id: str
+    activity_id: int | None
+    cli_session_id: str | None
+    harness: str | None
+    host: str | None
+    closed: bool
+
+
+def _party(conn: sqlite3.Connection, session_id: str, activity_id: int | None) -> _Party:
+    row = conn.execute(
+        "SELECT cli_session_id, harness, host, ended_at FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if row is None:
+        return _Party(session_id, activity_id, None, None, None, True)
+    return _Party(
+        session_id, activity_id, row["cli_session_id"], row["harness"], row["host"], row["ended_at"] is not None
+    )
+
+
+def _same_window(now: _Party, before: _Party) -> bool:
+    if now.session_id == before.session_id:
+        return True
+    if now.cli_session_id is not None and before.cli_session_id is not None:
+        return now.cli_session_id == before.cli_session_id
+    # 会話の識別子が無いランタイム（Codex）で開き直した窓は、check_inするまで前の行とつながらない。
+    # 同じ機械・同じランタイムの閉じた行は、その窓の前の姿とみなす
+    return (
+        now.activity_id is None and before.closed and now.harness is not None
+        and (now.harness, now.host) == (before.harness, before.host)
+    )
+
+
+def _same_party(now: _Party, before: _Party, *, by_window: bool) -> bool:
+    if now.activity_id is not None and now.activity_id == before.activity_id:
+        return True
+    return by_window and _same_window(now, before)
+
+
+# file の指紋はリポジトリなので、同じ2つの窓でも日が変わって別の作業に移れば、別のファイルの
+# 重なりのことが多い。窓が同じというだけで黙るのはこの時間まで（作業も同じ2者なら時間を問わない）
+FILE_SAME_WINDOW_HOURS = 24
+
+
+@dataclass(frozen=True)
+class _Told:
+    recipient: _Party
+    peer: _Party
+    recent: bool
+
+
+def _told(conn: sqlite3.Connection, match: Match) -> list[_Told]:
+    """この目印でこれまでに積んだ知らせ（宛先の分からない、接続IDの無いリモートの分は除く）。"""
+    rows = conn.execute(
+        "SELECT recipient_session_id, recipient_activity_id, peer_session_id, peer_activity_id, "
+        "created_at >= datetime('now', ?) AS recent FROM session_notes "
+        "WHERE kind = ? AND fingerprint = ? AND recipient_session_id IS NOT NULL",
+        (f"-{FILE_SAME_WINDOW_HOURS} hours", match.kind, match.fingerprint[:600]),
+    ).fetchall()
+    return [
+        _Told(
+            _party(conn, r["recipient_session_id"], r["recipient_activity_id"]),
+            _party(conn, r["peer_session_id"], r["peer_activity_id"]),
+            bool(r["recent"]),
+        )
+        for r in rows
+    ]
+
+
+def _already_told(told: list[_Told], kind: str, recipient: _Party, peer: _Party) -> bool:
+    """同じ2者の知らせを、この向き（recipient 宛て）でもう積んだか。"""
+    for t in told:
+        by_window = kind != "file" or t.recent
+        if _same_party(recipient, t.recipient, by_window=by_window) and _same_party(peer, t.peer, by_window=by_window):
+            return True
+    return False
+
+
 def _session_row(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT s.harness, s.last_checkin_activity_id AS activity_id, s.ended_at, a.title AS activity_title "
@@ -273,7 +356,7 @@ def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[s
     error・resource の指紋（その目印での一致を急ぎにする）。
 
     急ぎの一致は相手宛てにも積む（誰が続けるかを2者で決めるには、両方が知っている必要がある）。
-    急ぎでない一致は、突き合わせたセッション（後から来た方）にだけ積む。
+    急ぎでない一致は、突き合わせたセッション（後から来た方）にだけ積み、相手へは後からも積まない。
 
     新しく積むものが無ければ書き込みのトランザクションを開かない。
 
@@ -290,39 +373,46 @@ def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[s
         activity_id = row["activity_id"]
         peers = peer_matching.match_peers(conn, self_session_id=session_id, self_activity_id=activity_id)
         _count_matches(row["harness"], peers)
-        candidates = {
-            pair_key(activity_id, session_id, peer.activity_id, peer.session_id, match): (peer, match)
-            for peer in peers
-            for match in peer.strong
-        }
-        if candidates:
-            keys = list(candidates)
-            seen = {
-                r[0]
-                for r in conn.execute(
-                    f"SELECT pair_key FROM session_notes WHERE pair_key IN ({','.join('?' * len(keys))})", keys
+        me = _party(conn, session_id, activity_id)
+        candidates = [
+            (peer, match, _party(conn, peer.session_id, peer.activity_id)) for peer in peers for match in peer.strong
+        ]
+        urgent_acts = peer_matching.urgent_activities(
+            conn, {i for i in (activity_id, *(p.activity_id for p, _, _ in candidates)) if i is not None}
+        )
+
+        def wanted() -> Iterator[tuple[Peer, Match, bool, bool, bool]]:
+            """まだ知らせていない一致と、(急ぎか, 自分宛てに積むか, 相手宛てに積むか)。"""
+            for peer, match, other in candidates:
+                urgent = (
+                    activity_id in urgent_acts
+                    or peer.activity_id in urgent_acts
+                    or (match.kind in ("error", "resource") and match.fingerprint in urgent_fingerprints)
                 )
-            }
-            candidates = {k: v for k, v in candidates.items() if k not in seen}
-        if not candidates:
+                told = _told(conn, match)
+                to_me = _already_told(told, match.kind, me, other)
+                to_peer = _already_told(told, match.kind, other, me)
+                if urgent:
+                    to_self, to_other = not to_me, not to_peer
+                else:
+                    to_self, to_other = not (to_me or to_peer), False
+                if to_self or to_other:
+                    yield peer, match, urgent, to_self, to_other
+
+        if next(wanted(), None) is None:
             if _counts_due():
                 _flush_counts(conn)
                 conn.commit()
             return 0
-        urgent_acts = peer_matching.urgent_activities(
-            conn,
-            {i for i in (activity_id, *(p.activity_id for p, _ in candidates.values())) if i is not None},
-        )
+        # 別のプロセスのサーバーが同じ重なりを同時に積むことがあるので、書き込みのロックを取ってから見直す
         conn.execute("BEGIN IMMEDIATE")
-        for key, (peer, match) in candidates.items():
-            urgent = (
-                activity_id in urgent_acts
-                or peer.activity_id in urgent_acts
-                or (match.kind in ("error", "resource") and match.fingerprint in urgent_fingerprints)
-            )
-            if _insert_note(conn, key, (session_id, activity_id), (peer.session_id, peer.activity_id), match, urgent):
+        for peer, match, urgent, to_self, to_other in wanted():
+            key = pair_key(activity_id, session_id, peer.activity_id, peer.session_id, match)
+            if to_self and _insert_note(
+                conn, key, (session_id, activity_id), (peer.session_id, peer.activity_id), match, urgent
+            ):
                 queued.append((session_id, row["harness"]))
-            if urgent:
+            if to_other:
                 back_key = pair_key(peer.activity_id, peer.session_id, activity_id, session_id, match)
                 if back_key == key:  # 同じ作業にいる2つは作業で数えると鍵が同じになる
                     back_key = f"{key}|{_ref(None, peer.session_id)}"
@@ -385,7 +475,8 @@ def _what(match: Match) -> str:
 # 急ぎの知らせの2行目。どちらが続けるかはセッション同士で決める
 _URGENT_ACTIVE = (
     "どちらが対応を続けるかは相手のセッションと決める。get_sessionsで相手の行を見つけて直接話し"
-    "（SendMessage）、使えない・届かないならboardのトピックで話して、決めたことをログに残す。"
+    "（SendMessage）、使えない（相手がCodexなど）・届かないなら、その行の別名を宛先にしてboardのトピックで"
+    "話して、決めたことをログに残す。"
     "人に聞くのは、方針や人の望みが要るときだけ。"
 )
 _URGENT_STOPPED = (

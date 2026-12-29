@@ -112,6 +112,11 @@ def _is_file_write(block: dict) -> bool:
     return block.get("name") in _FILE_WRITE_TOOLS and not _is_claude_dir_write(block)
 
 
+def is_file_write(tool_name: object, tool_input: object) -> bool:
+    """hook入力の道具の名前と引数が、作業の成果物になるファイルを書き換える呼び出しか。"""
+    return _is_file_write({"name": tool_name, "input": tool_input})
+
+
 def _is_claude_dir_write(block: dict) -> bool:
     """書き込み先が`.claude`ディレクトリの下（auto-memory・計画・設定）か。
 

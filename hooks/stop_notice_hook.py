@@ -22,6 +22,8 @@ UserPromptSubmit hook も、止まっている間に届いた分を、人が次�
 Codex にも登録している（.codex/hooks.json）。Codex は読むのも書くのもシェル（名前は Bash）か apply_patch
 なので、区別せず毎回見る。Codex の rollout には message.id が無く、同じ応答の呼び出しを見分けられないので、
 止める指示で拒否するのは最初の1回だけにする。
+
+書き換えの呼び出しなら、そのファイルのあるgitの作業ツリーも控える（hooks/touched_folders.py）。
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ _PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from hooks import touched_folders  # noqa: E402
 from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.hook_state import HookState  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
@@ -219,17 +222,27 @@ def _due(state: HookState, tool_name: str | None) -> bool:
     return True
 
 
+def _note_folder(data: dict) -> None:
+    """書き換える場所を控える（launcherが目印にする）。控えられなくても、止める指示は届ける。"""
+    try:
+        touched_folders.note(data)
+    except Exception as e:
+        print(f"stop_notice_hook.py folder error: {e!r}", file=sys.stderr)
+
+
 def main() -> None:
     harness = select_harness(hook_event_name="PreToolUse")
     try:
         data = harness.read_hook_input()
+        if os.environ.get("HOOK_STATE_DIR"):
+            HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
+        if data:
+            _note_folder(data)
         # サブエージェントの道具では出さない（宛先は作業に入っている親の窓）
         if not data or data.get("agent_type"):
             harness.emit_empty()
             return
         cli_session_id = data.get("session_id")
-        if os.environ.get("HOOK_STATE_DIR"):
-            HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
         state = HookState(cli_session_id) if cli_session_id else None
         if state and not _due(state, data.get("tool_name")):
             harness.emit_empty()

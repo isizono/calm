@@ -7,10 +7,12 @@ launcher（送る側）とサーバー（受ける側）の両方が使う。サ
 ヘッダーの値は、JSONをUTF-8にしてbase64url（末尾の=を落とす）にしたもの:
 
     {"v": 1, "harness": "claude_code", "host": "...", "repo": "owner/name",
-     "branch": "...", "files": ["src/a.py", ...], "cwd_miss": 0}
+     "branch": "...", "files": ["src/a.py", ...], "others": [{"repo", "branch", "files"}, ...],
+     "cwd_miss": 0}
 
 - repo は origin の owner/name だけ（ローカルのパスは送らない）。取れなければ null
 - files はリポジトリからの相対パス（中身は送らない）。秘密らしい名前とロックファイルは除く
+- others は、ほかにも書き換えている作業ツリーがあるときの、その分（MAX_OTHERS 件まで）
 - cwd_miss は、前にヘッダーを送ってから作業フォルダを読めなかった回数（サーバーが数える）
 """
 from __future__ import annotations
@@ -28,6 +30,8 @@ PROTOCOL_VERSION = 1
 # ヘッダーの値の長さの上限（base64url後の文字数）。超えたらサーバーは読まずに捨てる
 MAX_HEADER_CHARS = 8192
 MAX_FILES = 50
+# 1つ目のほかに送る作業ツリーの数
+MAX_OTHERS = 4
 MAX_PATH_CHARS = 300
 MAX_BRANCH_CHARS = 200
 MAX_HOST_CHARS = 253
@@ -180,15 +184,31 @@ def is_repo_excluded(repo: str | None, excluded: frozenset[str]) -> bool:
     return bool(repo) and repo.lower() in excluded  # type: ignore[union-attr]
 
 
+def _sanitize_tree(tree: dict) -> dict:
+    """作業ツリー1つ分の repo・branch・files を、送ってよい値だけにする。"""
+    repo = normalize_repo(tree.get("repo"))
+    branch, files = tree.get("branch"), tree.get("files")
+    return {
+        "repo": repo,
+        "branch": branch if repo and is_valid_branch(branch) else None,
+        "files": filter_paths(files) if repo and isinstance(files, list) else [],
+    }
+
+
+def trees_of(payload: dict) -> list[dict]:
+    """中身にある作業ツリー（{repo, branch, files}）の並び。repoの無いものは除く。"""
+    first = {k: payload.get(k) for k in ("repo", "branch", "files")}
+    return [t for t in (first, *payload.get("others", [])) if t["repo"]]
+
+
 def sanitize_payload(payload: object) -> dict | None:
     """届いた（または送る前の）中身を、送ってよい値だけにして返す。形が違えば None。"""
     if not isinstance(payload, dict) or payload.get("v") != PROTOCOL_VERSION:
         return None
     harness = payload.get("harness")
     host = payload.get("host")
-    repo = normalize_repo(payload.get("repo"))
-    branch = payload.get("branch")
-    files = payload.get("files")
+    others = payload.get("others")
+    trees = [_sanitize_tree(t) for t in others if isinstance(t, dict)] if isinstance(others, list) else []
     cwd_miss = payload.get("cwd_miss", 0)
     if not isinstance(cwd_miss, int) or isinstance(cwd_miss, bool):
         cwd_miss = 0
@@ -198,26 +218,25 @@ def sanitize_payload(payload: object) -> dict | None:
         "host": host
         if isinstance(host, str) and len(host) <= MAX_HOST_CHARS and _HOST_RE.match(host)
         else None,
-        "repo": repo,
-        "branch": branch if repo and is_valid_branch(branch) else None,
-        "files": filter_paths(files) if repo and isinstance(files, list) else [],
+        **_sanitize_tree(payload),
+        "others": [t for t in trees if t["repo"]][:MAX_OTHERS],
         "cwd_miss": max(0, min(cwd_miss, MAX_CWD_MISS)),
     }
 
 
 def encode_header(payload: dict) -> str | None:
-    """中身をヘッダーの値にする。上限を超えるならファイルを後ろから減らして収める。"""
-    body = dict(payload)
-    files = list(body.get("files") or [])
+    """中身をヘッダーの値にする。上限を超えるなら、ファイルの多い作業ツリーから後ろを減らして収める。"""
+    body = {**payload, "others": [dict(t) for t in payload.get("others") or []]}
     while True:
-        body["files"] = files
         raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         value = base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
         if len(value) <= MAX_HEADER_CHARS:
             return value
+        longest = max((body, *body["others"]), key=lambda t: len(t.get("files") or []))
+        files = longest.get("files") or []
         if not files:
             return None
-        files = files[: max(0, len(files) // 2)] if len(files) > 8 else files[:-1]
+        longest["files"] = files[: len(files) // 2] if len(files) > 8 else files[:-1]
 
 
 def decode_header(value: str | None) -> dict | None:

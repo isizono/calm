@@ -513,7 +513,7 @@ def _current_harness_name() -> str:
     return name
 
 
-# 起動元のエージェントCLIの作業フォルダから集める目印（src/infra/workspace_marks.py）。
+# 起動元のエージェントCLIが触っている作業ツリーから集める目印（src/infra/workspace_marks.py）。
 # ツール呼び出しに X-Calm-Marks ヘッダーで添える。
 _workspace_marks: WorkspaceMarks | None = None
 
@@ -525,10 +525,13 @@ def _get_workspace_marks() -> WorkspaceMarks:
     return _workspace_marks
 
 
-def _marks_header_for_tool_call() -> str | None:
+def _marks_header_for_tool_call(params: object = None) -> str | None:
     """このツール呼び出しに添える目印ヘッダーの値。添えないとき・失敗したときは None。"""
     try:
-        return _get_workspace_marks().header_for_tool_call()
+        marks = _get_workspace_marks()
+        if isinstance(params, dict):
+            marks.note_call_meta(params.get("_meta"))
+        return marks.header_for_tool_call()
     except Exception:
         logger.debug("workspace marks header skipped", exc_info=True)
         return None
@@ -960,7 +963,7 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                                 state.protocol_version = None
                             elif message.method == "tools/call":
                                 # 目印は変わったとき等だけ添える（サーバーはツール呼び出しで読む）
-                                marks_value = _marks_header_for_tool_call()
+                                marks_value = _marks_header_for_tool_call(message.params)
                                 if marks_value:
                                     extra_headers[MARKS_HEADER] = marks_value
                         if state.protocol_version and not is_initialize:

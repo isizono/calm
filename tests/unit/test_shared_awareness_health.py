@@ -56,6 +56,12 @@ class TestNoMarks:
 
         assert _alarms() == [("codex", "no_marks")]
 
+    def test_windows_outside_git_are_not_reported_while_headers_arrive(self, db):
+        _session("cc", "claude_code")
+        _counter("claude_code", "cwd_read", 1)
+
+        assert _alarms() == []
+
     def test_remote_session_without_launcher_is_not_expected_to_write_marks(self, db):
         _session("remote", None, id_kind="ephemeral")
         _session("remote-cc", "claude_code", id_kind="ephemeral")

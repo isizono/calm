@@ -278,6 +278,22 @@ class HookState:
     def set_warning_checked_at(self, at: float) -> None:
         self._write(self._path("warning_checked_at"), str(int(at)))
 
+    # touched_folders: この会話がファイルを書き換えたgitの作業ツリー → 最後に書き換えた時刻（epoch秒）
+    # （hooks/touched_folders.py が書き、launcherが読む）
+
+    def get_touched_folders(self) -> dict[str, int]:
+        raw = self._read_str(self._path("touched_folders"))
+        try:
+            value = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        return {k: v for k, v in value.items() if isinstance(v, int)}
+
+    def set_touched_folders(self, folders: dict[str, int]) -> None:
+        self._write(self._path("touched_folders"), json.dumps(folders, ensure_ascii=False))
+
     # last_request: 直前の応答で人に頼んだこと（依頼欄の本文）。Stopが書き、次の人の発話が
     # 「Bでいいよ」のように短いとき、何への返事かを知るのに使う
 
@@ -668,7 +684,7 @@ class HookState:
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
-        "returned_asks", "last_request", "rechecked_ask_ids",
+        "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -679,7 +695,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids",
+        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders",
     })
 
     @classmethod

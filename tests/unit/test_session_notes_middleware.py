@@ -12,6 +12,7 @@ import pytest
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
+from src.config import CHECKIN_HARD_MAX_CHARS
 from src.db import get_connection
 from src.infra import session_identity
 from src.middleware.session_notes_middleware import (
@@ -101,6 +102,18 @@ def test_subagent_call_carries_no_note_and_parent_call_does(temp_db, monkeypatch
     assert parent.structured_content[STRUCTURED_KEY][0]["activity_title"] == "B"
     # 1回だけ
     assert [c.text for c in _call(middleware).content] == ["ok"]
+
+
+def test_note_waits_when_the_response_has_no_room_for_it(temp_db, monkeypatch, index):
+    _session("me", _activity("A"), "claude_code")
+    _session("peer", _activity("B"), "codex")
+    assert session_notes_service.match_and_queue("me") == 1
+    _request(monkeypatch, {"x-calm-bridge-session-id": "me"})
+    middleware = SessionNotesMiddleware(ToolCallTouchRecorder(background=False), index)
+
+    big = _call(middleware, structured={"body": "あ" * (CHECKIN_HARD_MAX_CHARS - 100)})
+    assert STRUCTURED_KEY not in big.structured_content
+    assert STRUCTURED_KEY in _call(middleware).structured_content
 
 
 def test_checkin_queues_matching_off_the_call_path(temp_db, monkeypatch, index):

@@ -27,6 +27,7 @@ def _payload(**over):
         "repo": "isizono/calm",
         "branch": "patrol-quick-probe",
         "files": ["src/work_board/patrol.py"],
+        "others": [],
         "cwd_miss": 0,
     }
     base.update(over)
@@ -163,6 +164,23 @@ class TestHeaderCodec:
     def test_files_and_branch_are_dropped_without_a_repo(self):
         clean = sanitize_payload(_payload(repo="/home/alice/proj"))
         assert (clean["repo"], clean["branch"], clean["files"]) == (None, None, [])
+
+    def test_other_worktrees_are_rechecked_like_the_first(self):
+        others = [
+            {"repo": "me/oops", "branch": "~/x", "files": [".env", "b.py"]},
+            {"repo": "/home/alice/proj", "branch": "main", "files": ["c.py"]}, "text",
+        ]
+        clean = decode_header(encode_header(_payload(others=[o for o in others if isinstance(o, dict)])))
+        assert clean["others"] == [{"repo": "me/oops", "branch": None, "files": ["b.py"]}]
+        assert sanitize_payload(_payload(others=others)) == clean
+        assert sanitize_payload(_payload(others="text"))["others"] == []
+
+    def test_encode_trims_the_worktree_with_the_most_files(self):
+        many = [f"src/{'d' * 250}/{i}.py" for i in range(MAX_FILES)]
+        value = encode_header(_payload(files=["src/a.py"], others=[{"repo": "me/oops", "branch": "b", "files": many}]))
+        decoded = decode_header(value)
+        assert decoded["files"] == ["src/a.py"]
+        assert 0 < len(decoded["others"][0]["files"]) < MAX_FILES
 
     def test_encode_trims_files_to_fit_the_limit(self):
         files = [f"src/{'d' * 250}/{i}.py" for i in range(MAX_FILES)]

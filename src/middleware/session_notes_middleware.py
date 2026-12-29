@@ -28,7 +28,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.types import TextContent
 
 from src.infra import session_identity
-from src.middleware import session_touch_middleware
+from src.middleware import response_head, session_touch_middleware
 from src.middleware.session_touch_middleware import ToolCallTouchRecorder
 from src.services import session_marks_service, session_notes_service
 from src.services.checkin_queries import checkin_scope
@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 _CHECKIN_TOOLS: dict[str, str | None] = {"check_in": None, "add_activity": "check_in_result"}
 
 STRUCTURED_KEY = "shared_awareness"
+# 1回の応答に載せる知らせ（2件、content と structured_content の分）のために空けておく字数
+NOTES_ROOM_CHARS = 2000
 
 
 def _checkin_activity(tool_name: str, result: Any) -> int | None:
@@ -126,7 +128,8 @@ class SessionNotesMiddleware(Middleware):
             return None
         if activity_id is not None:
             self._get_recorder().submit(lambda: session_notes_service.on_checkin(session_id))
-        if self._get_index().has(session_id):
+        # 実用上限を超えた応答はファイルへ逃がされて知らせが読まれないので、入らないときは次の応答へ回す
+        if self._get_index().has(session_id) and response_head.fits(result, " " * NOTES_ROOM_CHARS):
             return lambda: session_notes_service.deliver(session_id)
         return None
 

@@ -129,6 +129,79 @@ class TestQueueAndDeliver:
         _resource("new-conn", "prod-db")
         assert session_notes_service.match_and_queue("new-conn") == 0
 
+    def test_the_first_window_is_not_told_later_about_an_overlap_the_other_was_told(self, temp_db):
+        _session("first", _activity("A"))
+        _session("second", _activity("B"))
+        _resource("first", "prod-db")
+        _resource("second", "prod-db")
+        assert session_notes_service.match_and_queue("second") == 1
+        assert session_notes_service.match_and_queue("first") == 0
+
+    def test_checking_in_after_the_note_does_not_ring_again(self, temp_db):
+        _session("me", None)
+        _session("peer", _activity("B"))
+        _resource("me", "prod-db")
+        _resource("peer", "prod-db")
+        assert session_notes_service.match_and_queue("me") == 1
+        session_ledger_service.record_checkin("me", _activity("A"))
+        assert session_notes_service.match_and_queue("me") == 0
+        assert session_notes_service.match_and_queue("peer") == 0
+
+    def test_moving_to_another_activity_does_not_ring_again_for_the_same_thing(self, temp_db):
+        _session("me", _activity("A"))
+        _session("peer", _activity("B"))
+        _resource("me", "prod-db")
+        _resource("peer", "prod-db")
+        assert session_notes_service.match_and_queue("me") == 1
+        session_ledger_service.record_checkin("me", _activity("C"))
+        session_ledger_service.record_checkin("peer", _activity("D"))
+        assert session_notes_service.match_and_queue("me") == 0
+        # 別のものの重なりは知らせる
+        _resource("me", "staging-db")
+        _resource("peer", "staging-db")
+        assert session_notes_service.match_and_queue("me") == 1
+
+    def test_same_windows_overlapping_in_the_repo_on_another_day_and_activity_ring_again(self, temp_db):
+        _session("me", _activity("A"))
+        _session("peer", _activity("B"))
+        _files("me", "src/a.py", "src/b.py")
+        _files("peer", "src/a.py", "src/b.py")
+        assert session_notes_service.match_and_queue("me") == 1
+        session_ledger_service.record_checkin("me", _activity("C"))
+        assert session_notes_service.match_and_queue("me") == 0
+        _sql("UPDATE session_notes SET created_at = datetime('now', '-25 hours')")
+        assert session_notes_service.match_and_queue("me") == 1
+
+    def test_reopened_codex_window_is_not_told_again_before_it_checks_in(self, temp_db):
+        _session("codex-1", _activity("A"), harness="codex")
+        _session("peer", _activity("B"))
+        _resource("codex-1", "prod-db")
+        _resource("peer", "prod-db")
+        assert session_notes_service.match_and_queue("codex-1") == 1
+        session_ledger_service.mark_ended("codex-1", "unregister")
+        _session("codex-2", None, harness="codex")
+        _resource("codex-2", "prod-db")
+        assert session_notes_service.match_and_queue("codex-2") == 0
+        assert session_notes_service.match_and_queue("peer") == 0
+        session_ledger_service.mark_ended("codex-2", "unregister")
+        # 別の機械の窓は、別の窓として知らせる
+        _session("codex-3", None, harness="codex", host="another-box")
+        _resource("codex-3", "prod-db")
+        assert session_notes_service.match_and_queue("codex-3") == 1
+
+    def test_reopened_claude_conversation_is_not_told_again(self, temp_db):
+        _session("cc-1", _activity("A"))
+        _session("peer", _activity("B"))
+        for sid in ("cc-1", "peer"):
+            _resource(sid, "prod-db")
+        _sql("UPDATE sessions SET cli_session_id = 'conv' WHERE session_id = 'cc-1'")
+        assert session_notes_service.match_and_queue("cc-1") == 1
+        session_ledger_service.mark_ended("cc-1", "unregister")
+        _session("cc-2", _activity("C"))
+        _sql("UPDATE sessions SET cli_session_id = 'conv' WHERE session_id = 'cc-2'")
+        _resource("cc-2", "prod-db")
+        assert session_notes_service.match_and_queue("cc-2") == 0
+
     def test_two_per_response_and_five_per_day(self, temp_db):
         mine = _activity("mine")
         _session("me", mine)

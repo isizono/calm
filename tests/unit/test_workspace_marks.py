@@ -4,9 +4,13 @@ git（外部境界）は呼び出しの引数に応じて決まった出力を�
 集めた値と「いつヘッダーを添えるか」の判断を確かめる。実際のgitで集める
 ところは tests/e2e/test_workspace_marks_git.py。
 """
+import json
+
+from src.infra.cli_session import CLAUDE_SESSIONS_DIR_ENV
 from src.infra.marks_protocol import decode_header
 from src.infra.workspace_marks import (
     RESEND_INTERVAL_SEC,
+    ConversationFolders,
     WorkspaceMarks,
     collect_git_marks,
 )
@@ -97,6 +101,7 @@ class TestWhenToSend:
             "v": 1, "harness": "claude_code", "host": "devbox", "repo": "isizono/calm",
             "branch": "shared-awareness",
             "files": ["src/main.py", "notes/new.md", "src/renamed.py", "docs/spec/db-schema.md"],
+            "others": [],
             "cwd_miss": 0,
         }
         clock.now += 30
@@ -151,3 +156,87 @@ class TestWhenToSend:
         marks = _marks(clock, excluded=frozenset({"isizono/calm"}))
         decoded = decode_header(marks.header_for_tool_call())
         assert (decoded["repo"], decoded["branch"], decoded["files"]) == (None, None, [])
+
+
+def _git_by_folder(repos: dict[str, tuple[str, str, str]]):
+    """フォルダ → (origin の owner/name, ブランチ, 変更中のファイル) を答える偽のgit。ほかはgitの外。"""
+    def run(cwd, args):
+        if cwd not in repos:
+            return None
+        name, branch, changed = repos[cwd]
+        return {
+            ("rev-parse", "--show-toplevel"): f"{cwd}\n",
+            ("config", "--get", "remote.origin.url"): f"git@github.com:{name}.git\n",
+            ("rev-parse", "--abbrev-ref", "HEAD"): f"{branch}\n",
+            ("status", "--porcelain=v1", "-z", "--untracked-files=all"): f" M {changed}\0" if changed else "",
+        }.get(tuple(args))
+
+    return run
+
+
+def _marks_with_conversation(git, conversation, *, cwd="/home/alice", excluded=frozenset()):
+    return WorkspaceMarks(
+        harness=lambda: "claude_code", host=lambda: "devbox", agent_pid=lambda: 4242,
+        agent_cwd=lambda pid: cwd, conversation=conversation, git=git,
+        excluded_repos=lambda: excluded, clock=_Clock(), background=False,
+    )
+
+
+class TestConversationFolders:
+    def test_window_opened_outside_git_sends_the_worktrees_it_wrote_to(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(CLAUDE_SESSIONS_DIR_ENV, str(tmp_path))
+        (tmp_path / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": "conv-1"}))
+        asked = []
+
+        def touched(conversation_id):
+            asked.append(conversation_id)
+            return ["/w/calm-x", "/w/oops"]
+
+        git = _git_by_folder({"/w/calm-x": ("isizono/calm", "x", "src/a.py"), "/w/oops": ("me/oops", "main", "b.py")})
+        decoded = decode_header(_marks_with_conversation(git, ConversationFolders(touched)).header_for_tool_call())
+        assert asked == ["conv-1"]
+        assert (decoded["repo"], decoded["branch"], decoded["files"]) == ("isizono/calm", "x", ["src/a.py"])
+        assert decoded["others"] == [{"repo": "me/oops", "branch": "main", "files": ["b.py"]}]
+        assert decoded["cwd_miss"] == 0
+        assert "/w/" not in json.dumps(decoded)
+
+    def test_own_folder_comes_first_and_excluded_repos_are_dropped(self):
+        git = _git_by_folder({
+            "/w/calm": ("isizono/calm", "main", ""), "/w/calm-x": ("isizono/calm", "x", "src/a.py"),
+            "/w/private": ("me/private", "main", "c.py"),
+        })
+        conversation = ConversationFolders(lambda _: ["/w/private", "/w/calm", "/w/calm-x"])
+        conversation.note_call_meta({"sessionId": "conv-1"})
+        marks = _marks_with_conversation(git, conversation, cwd="/w/calm", excluded=frozenset({"me/private"}))
+        decoded = decode_header(marks.header_for_tool_call())
+        assert decoded["branch"] == "main"
+        assert decoded["others"] == [{"repo": "isizono/calm", "branch": "x", "files": ["src/a.py"]}]
+
+    def test_codex_call_metadata_names_the_window_folder_instead_of_the_process_one(self):
+        git = _git_by_folder({"/w/app": ("me/app", "main", ""), "/w/calm": ("isizono/calm", "y", "src/z.py")})
+        asked = []
+        conversation = ConversationFolders(lambda c: asked.append(c) or [])
+        marks = _marks_with_conversation(git, conversation, cwd="/w/app")
+        marks.note_call_meta({
+            "sessionId": "codex-conv", "x-codex-turn-metadata": {"workspaces": {"/w/calm": {"has_changes": True}}},
+        })
+        decoded = decode_header(marks.header_for_tool_call())
+        assert asked == ["codex-conv"]
+        assert (decoded["repo"], decoded["branch"], decoded["others"]) == ("isizono/calm", "y", [])
+
+    def test_unreadable_note_still_sends_the_process_folder(self):
+        def broken(_):
+            raise OSError("denied")
+
+        conversation = ConversationFolders(broken)
+        conversation.note_call_meta({"sessionId": "c"})
+        git = _git_by_folder({"/w/calm": ("isizono/calm", "main", "")})
+        decoded = decode_header(_marks_with_conversation(git, conversation, cwd="/w/calm").header_for_tool_call())
+        assert (decoded["repo"], decoded["cwd_miss"]) == ("isizono/calm", 0)
+
+    def test_malformed_metadata_is_ignored(self):
+        conversation = ConversationFolders(lambda _: ["/w"])
+        for meta in (None, [], {"sessionId": 5}, {"sessionId": "../../x"}, {"x-codex-turn-metadata": "text"},
+                     {"x-codex-turn-metadata": {"workspaces": {"relative": {}}}}):
+            conversation.note_call_meta(meta)
+        assert conversation.folders(None) == []

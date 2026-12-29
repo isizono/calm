@@ -84,6 +84,18 @@ class TestLauncherMarks:
         )
         assert [fp for kind, fp, _ in _marks("s1") if kind == "file"] == ["isizono/calm:src/ok.py"]
 
+    def test_worktrees_of_the_same_repo_are_merged_and_excluded_ones_are_left_out(self, touched_session, monkeypatch):
+        monkeypatch.setenv(EXCLUDE_REPOS_ENV, "me/private")
+        others = [
+            {"repo": "isizono/calm", "branch": "x", "files": ["docs/a.md", "src/x.py"]},
+            {"repo": "me/private", "branch": "main", "files": ["secret-plan.md"]},
+        ]
+        session_marks_service.apply_launcher_marks("s1", _payload(others=others))
+        assert sorted(fp for _, fp, _ in _marks("s1")) == [
+            "isizono/calm", "isizono/calm:docs/a.md", "isizono/calm:patrol-quick-probe",
+            "isizono/calm:src/work_board/patrol.py", "isizono/calm:src/x.py", "isizono/calm:x",
+        ]
+
     def test_excluded_repo_writes_nothing_and_clears_existing(self, touched_session, monkeypatch):
         session_marks_service.apply_launcher_marks("s1", _payload())
         monkeypatch.setenv(EXCLUDE_REPOS_ENV, "someone/else, isizono/CALM")

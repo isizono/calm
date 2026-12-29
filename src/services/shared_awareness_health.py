@@ -9,8 +9,11 @@
 - no_marks: 直近24時間にツールを呼んだlauncherのセッション（id_kind='bridge'）があるのに、
   launcherが送るはずの目印（repo・branch・file）が1つも無い。数え上げの marks_written（今日と
   昨日、UTC）が0で、そのランタイムの直近24時間に動いたセッションが持っている repo・branch・file
-  の目印も無いとき。launcherの無いリモートの接続（id_kind='ephemeral'）は、目印がログに
-  エラーや外部リソースが出たときにしか生まれないので、目印が無くても挙げない。ランタイムの
+  の目印も無く、作業フォルダを読めたと報告したヘッダー（cwd_read）も届いていないとき。ヘッダーが
+  届いていて目印が無いのは、gitの中で何も書き換えていないか、リポジトリを目印から
+  外している（CALM_SHARED_AWARENESS_EXCLUDE_REPOS）だけなので挙げない。launcherの無い
+  リモートの接続（id_kind='ephemeral'）は、目印がログにエラーや外部リソースが出たときにしか
+  生まれないので、目印が無くても挙げない。ランタイムの
   分からない launcher の行は、数え上げの unknown にリモートのログの目印が混ざるので、
   持っている目印だけで見る
 - failures: write_failed・match_failed・jobs_dropped・deliver_failed が今日と昨日で1以上
@@ -19,8 +22,6 @@
   と報告したヘッダーの数（cwd_read）との合計の過半数（読めなかった回数が少ないうちは挙げない）
 
 数え上げは日ごと（UTC）なので、「直近24時間」は今日と昨日の行で見る（最大48時間分）。
-作業フォルダがどれもgitの外にある・リポジトリをすべて目印から外している
-（CALM_SHARED_AWARENESS_EXCLUDE_REPOS）ランタイムでは no_marks は誤報になる。
 
 report は異常を1件ずつ signal_events に machine_error として書く。同じ異常は要約を
 変えないので、新しいうちは occurrence_count に集約される。直近24時間に誰かが片付けた
@@ -154,18 +155,17 @@ def check(conn: sqlite3.Connection | None = None) -> dict:
         label = _label(harness)
 
         written = 0 if harness == UNKNOWN else counts.get(session_marks_service.COUNTER_MARKS_WRITTEN, 0)
-        if seen["launcher"] and not written and not held_marks:
+        reads = counts.get(session_marks_service.COUNTER_CWD_READ, 0)
+        if seen["launcher"] and not written and not held_marks and not reads:
             alarms.append(_alarm(
                 harness, KIND_NO_MARKS,
                 f"共有意識: {label}のlauncherのセッションが24時間、目印を1つも書いていない",
                 f"直近{WINDOW_HOURS}時間にツールを呼んだlauncherのセッション{seen['launcher']}件、"
                 f"今日と昨日の marks_written 0、持っている repo・branch・file の目印 0。"
-                f"ヘッダー（X-Calm-Marks）が届いていないか、作業フォルダが読めていない。"
-                f"作業フォルダがどれもgitの外か、リポジトリをすべて目印から外しているなら誤報",
+                f"ヘッダー（X-Calm-Marks）が届いていないか、作業フォルダが読めていない",
             ))
 
         misses = counts.get(session_marks_service.COUNTER_CWD_UNAVAILABLE, 0)
-        reads = counts.get(session_marks_service.COUNTER_CWD_READ, 0)
         if misses >= CWD_MISS_MIN and misses * 2 > misses + reads:
             alarms.append(_alarm(
                 harness, KIND_CWD_UNREADABLE,

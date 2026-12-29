@@ -4,7 +4,7 @@
 
 - apply_launcher_marks: launcherがヘッダーで送ったリポジトリ・ブランチ・変更中のファイルを、
   そのセッションの今の集合で置き換える（消えたファイルの目印は消す）。目印を出さない
-  リポジトリ（CALM_SHARED_AWARENESS_EXCLUDE_REPOS）なら全部消して何も書かない。
+  リポジトリ（CALM_SHARED_AWARENESS_EXCLUDE_REPOS）の分は書かない。
   launcherの申告した harness・host で、台帳の行の空いている列を埋める
 - add_log_marks: ログの本文とタグから抜いたエラー・外部リソースの目印を足す（追記）
 
@@ -132,18 +132,19 @@ def count_rejected_header(session_id: str) -> None:
         conn.close()
 
 
-def _launcher_marks(payload: dict) -> list[tuple[str, str, str]]:
-    """(kind, fingerprint, label) の並び。repoが無ければ空。"""
-    repo = payload.get("repo")
-    if not repo:
-        return []
-    key = repo.lower()
-    marks = [("repo", key, repo)]
-    branch = payload.get("branch")
-    if branch:
-        marks.append(("branch", f"{key}:{branch}", branch))
-    marks.extend(("file", f"{key}:{path}", path) for path in payload.get("files") or [])
-    return marks
+def _launcher_marks(payload: dict, excluded: frozenset[str]) -> list[tuple[str, str, str]]:
+    """(kind, fingerprint, label) の並び。作業ツリーが複数あればまとめる（同じ目印は1つ）。"""
+    marks: list[tuple[str, str, str]] = []
+    for tree in marks_protocol.trees_of(payload):
+        repo, branch = tree["repo"], tree["branch"]
+        if marks_protocol.is_repo_excluded(repo, excluded):
+            continue
+        key = repo.lower()
+        marks.append(("repo", key, repo))
+        if branch:
+            marks.append(("branch", f"{key}:{branch}", branch))
+        marks.extend(("file", f"{key}:{path}", path) for path in tree["files"])
+    return list({(kind, fp): (kind, fp, label) for kind, fp, label in marks}.values())
 
 
 def apply_launcher_marks(session_id: str, payload: object) -> int:
@@ -168,10 +169,7 @@ def replace_launcher_marks(session_id: str, payload: object) -> tuple[int, bool]
     if clean is None:
         count_rejected_header(session_id)
         return 0, False
-    if marks_protocol.is_repo_excluded(clean["repo"], shared_awareness_excluded_repos()):
-        desired: list[tuple[str, str, str]] = []
-    else:
-        desired = _launcher_marks(clean)
+    desired = _launcher_marks(clean, shared_awareness_excluded_repos())
 
     conn = background_connection()
     try:
