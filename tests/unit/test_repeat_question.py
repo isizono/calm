@@ -200,6 +200,26 @@ def test_unrecorded_answer_closes_only_with_human_decision(window):
     assert closed["signal"]["status"] == "promoted"
 
 
+def test_changing_status_of_closed_row_keeps_when_it_was_fixed(window):
+    sid = report_signal(MISS, "二度聞き: CSVの区切り文字", refs=_ref(_human_answer()), context={"route": "C"})["id"]
+
+    def closed_at() -> str:
+        return json.loads(_row(sid)["context"])["closed_at"]
+
+    update_signal(sid, "triaged", fix="聞く前の確かめを足した")
+    past = "2020-01-01 00:00:00"
+    _sql("UPDATE signal_events SET context = json_set(context, '$.closed_at', ?) WHERE id = ?", past, sid)
+    update_signal(sid, "promoted", fix="聞く前の確かめを足した")
+    assert closed_at() == past
+    # 直し方を改めたときと、開き直して閉じたときは、新しい時刻になる
+    update_signal(sid, "triaged", fix="別名も足した")
+    assert closed_at() != past
+    _sql("UPDATE signal_events SET context = json_set(context, '$.closed_at', ?) WHERE id = ?", past, sid)
+    update_signal(sid, "new")
+    update_signal(sid, "triaged", fix="別名も足した")
+    assert closed_at() != past
+
+
 def test_rows_without_cause_close_as_before(temp_db):
     sid = ss.record_signal(MISS, "missed: decision#1")["id"]
     assert ss.update_signal(sid, "triaged")["signal"]["status"] == "triaged"
