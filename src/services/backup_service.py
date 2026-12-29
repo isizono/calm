@@ -798,14 +798,22 @@ def restore_snapshot(
             source.close()
 
     # premigrationスナップショットはmigrationのロックを保持したまま取得されるため、yoyo_lockの
-    # 行が写っている。残すと、次の起動のmigrationがLockTimeoutで止まる
-    conn = sqlite3.connect(db_path)
+    # 行が写っている。残すと、次の起動のmigrationがLockTimeoutで止まる。DB全体を置き換えた
+    # 直後なので、ここにある行はスナップショットに写っていたものだけで、持ち主はもういない。
+    # 消せなくても復元自体は済んでいるので、結果は返す
     try:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'yoyo_lock'").fetchone():
-            conn.execute("DELETE FROM yoyo_lock")
-            conn.commit()
-    finally:
-        conn.close()
+        conn = sqlite3.connect(db_path)
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'yoyo_lock'").fetchone():
+                conn.execute("DELETE FROM yoyo_lock")
+                conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        logger.warning(
+            f"restore: migrationのロックを外せませんでした（{e}）。"
+            "起動の前に、復元したDBで DELETE FROM yoyo_lock; を実行してください"
+        )
 
     restored_row_counts = get_row_counts(db_path)
 
