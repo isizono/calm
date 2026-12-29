@@ -503,3 +503,125 @@ def test_stop_hook_shows_partner_warning_once_and_it_counts_as_received(partner_
         warning_service.count_unanswered(conn, ["win-b"], partner_line["b"])
         conn.commit()
     assert _partner_row(did, partner_line["b"])[3] == "received_no_reply"
+
+
+# --- 読む道具の前（書き換えずに長く調べる窓にも届ける） ---
+
+
+def _run_tool(monkeypatch, tool: str, tool_use_id: str = "toolu_r", cli: str = "cli-b", **extra) -> dict:
+    payload = {"session_id": cli, "tool_name": tool, "tool_use_id": tool_use_id, **extra}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    stop_notice_hook.main()
+    return json.loads(out.getvalue()).get("hookSpecificOutput", {})
+
+
+def _later(monkeypatch, seconds: int) -> None:
+    now = stop_notice_hook.time.time() + seconds
+    monkeypatch.setattr(stop_notice_hook.time, "time", lambda: now)
+
+
+@pytest.mark.parametrize("tool", sorted(stop_notice_hook._PACED_TOOLS))
+def test_window_that_only_reads_gets_a_warning_written_midway_after_the_interval(partner_line, monkeypatch, tool):
+    assert _run_tool(monkeypatch, tool) == {}
+    did = _decide_in_a(partner_line["topic"], "human")
+    wid = _partner_row(did, partner_line["b"])[0]
+
+    _later(monkeypatch, stop_notice_hook._PACE_SEC - 10)
+    assert _run_tool(monkeypatch, tool) == {}
+    assert _partner_row(did, partner_line["b"])[2] is None
+
+    _later(monkeypatch, 20)
+    shown = _run_tool(monkeypatch, tool)
+    assert f"reply_warning(warning_id={wid}," in shown["additionalContext"]
+    assert "permissionDecision" not in shown
+
+    _later(monkeypatch, stop_notice_hook._PACE_SEC + 1)
+    assert _run_tool(monkeypatch, tool) == {}
+
+
+def test_reading_within_the_interval_does_not_open_the_db(partner_line, monkeypatch):
+    calls = []
+    real = stop_notice_hook._has_undelivered
+    monkeypatch.setattr(stop_notice_hook, "_has_undelivered", lambda cli: calls.append(cli) or real(cli))
+
+    for _ in range(3):
+        _run_tool(monkeypatch, "Read")
+    assert len(calls) == 1
+    _run_tool(monkeypatch, "Edit")
+    assert len(calls) == 2
+    # 書き換えの前で確かめた直後も、読む道具では確かめ直さない
+    _run_tool(monkeypatch, "Read")
+    assert len(calls) == 2
+
+
+def test_rewrite_right_after_reading_is_still_checked(two_windows, monkeypatch):
+    assert _run_tool(monkeypatch, "Read") == {}
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+
+    assert _run_tool(monkeypatch, "Read") == {}
+    assert _run_tool(monkeypatch, "Edit")["permissionDecision"] == "deny"
+
+
+def test_stop_shown_before_reading_is_denied_and_also_denies_a_rewrite_in_the_same_response(
+    two_windows, monkeypatch, tmp_path
+):
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    transcript = tmp_path / "b.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    first = _run_tool(monkeypatch, "Read", "toolu_1", transcript_path=str(transcript))
+    assert first["permissionDecision"] == "deny" and WORDS in first["permissionDecisionReason"]
+    assert _is_sibling_deny(_run_tool(monkeypatch, "Edit", "toolu_2", transcript_path=str(transcript)))
+
+
+def test_reading_in_a_subagent_neither_takes_the_warning_nor_moves_the_clock(two_windows, monkeypatch):
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+
+    assert _run_tool(monkeypatch, "Read", agent_type="Explore") == {}
+    assert _run_tool(monkeypatch, "Read")["permissionDecision"] == "deny"
+
+
+def test_reading_shows_only_warnings_for_its_own_activity(partner_line, monkeypatch):
+    """別の作業に入っている窓や、書いた本人には出さない。"""
+    did = _decide_in_a(partner_line["topic"], "human")
+    other = add_activity("関係ない調査", "d", ["domain:other"], check_in=False)["activity_id"]
+    _sql(
+        "INSERT INTO sessions (session_id, id_kind, cli_session_id, last_checkin_activity_id) "
+        "VALUES ('win-c', 'bridge', 'cli-c', ?)", other,
+    )
+
+    assert _run_tool(monkeypatch, "Read", cli="cli-a") == {}
+    assert _run_tool(monkeypatch, "Read", cli="cli-c") == {}
+    assert _partner_row(did, partner_line["b"])[2] is None
+
+
+def test_remote_connection_shows_nothing_before_reading(two_windows, monkeypatch):
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    monkeypatch.setenv("CALM_URL", "https://example.invalid/mcp")
+
+    assert _run_tool(monkeypatch, "Read") == {}
+
+
+def test_parallel_checks_show_the_same_stop_to_one_call_only(two_windows):
+    from concurrent.futures import ThreadPoolExecutor
+
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    with ThreadPoolExecutor(4) as pool:
+        taken = list(pool.map(lambda _: stop_notice_hook.take_items("cli-b"), range(4)))
+
+    assert sorted(len(t) for t in taken) == [0, 0, 0, 1]
+
+
+def test_codex_denies_only_the_first_call(two_windows, monkeypatch, tmp_path):
+    """Codexの記録では同じ応答の呼び出しを見分けられないので、続く呼び出しは拒否しない。"""
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    monkeypatch.setenv("CALM_HARNESS", "codex")
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("", encoding="utf-8")
+
+    first = _run_tool(monkeypatch, "Bash", "call_1", transcript_path=str(rollout))
+    assert first["permissionDecision"] == "deny" and WORDS in first["permissionDecisionReason"]
+    assert _run_tool(monkeypatch, "Bash", "call_2", transcript_path=str(rollout)) == {}
+    assert _run_tool(monkeypatch, "apply_patch", "call_3", transcript_path=str(rollout)) == {}
