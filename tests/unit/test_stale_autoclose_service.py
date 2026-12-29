@@ -14,6 +14,7 @@ from src.db import get_connection
 from src.services import goal_service
 from src.services import oneoff_autoclose_service as svc
 from src.services.pin_service import add_pin
+from tests.aging import age_work
 from tests.unit.test_oneoff_autoclose_service import NOW, _activity, _ask, _row
 
 DAYS = 30
@@ -49,9 +50,10 @@ def _age(activity_id: int, days: int = DAYS, heartbeat=None) -> None:
     c = get_connection()
     try:
         c.execute(
-            "UPDATE activities SET updated_at = ?, last_heartbeat_at = ?, created_at = ? WHERE id = ?",
-            (_ago(days=days), heartbeat, _ago(days=90), activity_id),
+            "UPDATE activities SET last_heartbeat_at = ?, created_at = ? WHERE id = ?",
+            (heartbeat, _ago(days=days), activity_id),
         )
+        age_work(c, activity_id, max(_ago(days=days), heartbeat or ""), touched=_ago(days=days))
         c.commit()
     finally:
         c.close()
@@ -291,17 +293,17 @@ def test_unexpected_error_still_returns_what_was_closed(conn, monkeypatch):
     for activity_id in (first, second):
         _age(activity_id)
     candidates = svc.find_stale_work_with_conn(conn, NOW, DAYS)
-    real_cutoff = svc._cutoff
+    real_cutoff = svc.cutoff
     calls = {"n": 0}
 
     def flaky_cutoff(now, days):
-        if days == DAYS:
+        if days == svc.TOUCH_GRACE_DAYS:
             calls["n"] += 1
             if calls["n"] == 2:
                 raise RuntimeError("boom")
         return real_cutoff(now, days)
 
-    monkeypatch.setattr(svc, "_cutoff", flaky_cutoff)
+    monkeypatch.setattr(svc, "cutoff", flaky_cutoff)
 
     assert [c["id"] for c in svc.close_candidates_with_conn(conn, candidates, NOW, DAYS)] == [first]
 

@@ -739,7 +739,7 @@ def update_goal_with_conn(
         conn.execute(
             """
             UPDATE activities
-            SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+            SET status = 'pending', updated_at = CURRENT_TIMESTAMP, resumed_at = CURRENT_TIMESTAMP
             WHERE id IN (SELECT activity_id FROM goal_activities WHERE goal_id = ?)
               AND status = 'completed' AND closed_by = 'goal_judge'
             """,

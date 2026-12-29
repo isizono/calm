@@ -117,7 +117,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 
-`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
+`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、溜まった片付けの1件（4.1u節）、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
@@ -420,7 +420,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`tidy`（4.1u節）・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
 - 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
@@ -437,6 +437,9 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - 躓きのノートが1日以上見直されていない教訓がある
 - 手順カードが、直してから20回以上案内されて一度も開かれていない
 - 前は動いていた教訓のhookが、手元のClaude Codeの窓で7日動いていない
+- 動きの無さで自動で閉じた作業が20件以上あり、その3割以上が開き直されている（日数を延ばすか、閉じない領域を足す案を人に1件だけ聞く）
+
+**自動で閉じた当たり外れ**（`auto-close`の追加の欄）: `reopened`は`{recent, total, closed_total}`で、閉じた回数のうち誰かが入り直した回数。`kept_domains_stalled`は、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域ごとの、閉じる日数を過ぎても止まっている作業の件数（閉じずに溜まっている量）。
 
 **1行の知らせ**（`mechanism_notice`）: 手入れする物があれば、作業を開いた応答（`check_in`・`add_activity`の中のcheck_in）と新着の付いた応答の先頭に1行置く。全体で1週間に1行だけで、まだ知らせていない物から順に出す。サブエージェント・無人実行・記録だけの窓には出さない。どのつなぎ方でも届く。
 
@@ -636,6 +639,30 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 **後の記録の当て方**: 確かめ方のある条件の`later_records`（4.1b）は、文の語ではなく見る対象で当てる。PRは`リポジトリ/pull/番号`か`#番号`、ほかのアドレスはその字面を含む記録だけ。アドレスの無い対象は、対象の語を2つ以上（1つしか無ければ1つ）含み、うち1つが珍しい語の記録だけ。対象に触れない言い換えの報告は拾えない。
 
 **決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
+
+### 4.1u 溜まった片付けを開いた窓に1件渡す（env.notices）
+
+判定だけが残った作業や返事の無い人待ちは、見に行く担い手がいないと溜まり続ける。作業を開いた窓に1件ずつ渡し、その窓に片付けさせる。
+
+- **出し方**: check_inの`env.notices`の「溜まった片付けを1件」の節に、対象の題と、片付ける道具の書き方を出す。自動クローズと自動の束ねの後に残ったものから選ぶ。サブエージェント・headless・記録だけの窓には出さない。`CALM_TIDY=0`で切る
+- **渡すもの**: いま開いた作業とそのgoalは除く。自動の束のgoalも除く
+
+| 種類 | 何か | 渡すまで |
+|---|---|---|
+| judge | 条件が全部終わり、判定だけが残った未判定のgoal | 7日進まない |
+| confirm | 残りが人の条件か未確認の条件だけの未判定のgoal（ほかの人・外を待つもの、開いた問いに結ばれたものは除く） | 7日進まない |
+| ask | 受け箱の開いた問い | `CALM_WAIT_RECHECK_DAYS`（既定30日、0で出さない）、最後に積まれてから返事が無い |
+| stop | 人の手を待つと書かれ、開いた問いが無い作業 | 同じ日数、書かれたまま |
+| conflict | `destabilizes`の辺が解消されず、両方の決定が有効な組 | 7日 |
+| unsettled | 食い違いの警告に、相手の作業の窓が`conflict`と返したまま、決定も作業も残っているもの | 7日 |
+| close | 自動クローズの日数を過ぎて進んでいないのに、条件に合わず閉じられなかった作業（pin・依存・返事待ちの問いがあるもの、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域は除く） | 自動クローズと同じ日数 |
+
+- **選び方**: 最後に渡したのが一番古い種類から見て、種類の中では長く止まっているもの。同じものは7日、残すと決まったものと3回渡して動かないものは30日、もう一度渡さない。呼び出し元を特定できない接続には、まとめて1時間に1件まで
+- **古い人待ち**: 大事なもの（問いの型が線を引けない型か、危なさが付いている。型の無い問いは窓が見て決める）だけ、人に「まだ要る・済んだ・やめる」で聞く。ほかは人に聞かずに取り下げる。人に出すのをオーケストレーターに固定した設定では、窓は聞かずに問いを積み直す。止めていた作業は棚上げにするが、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域の作業は棚上げにさせず、次にすることを書かせる
+- **結果**: サーバーは渡した相手の状態を変えない。判定・取り下げ・更新などの道具の後と、次に渡す前に、相手の今の状態から読んで付ける。`done`（済んだ・決まった）・`shelved`（棚上げ）・`kept`（残すと決めた。理由の書き直し・積み直し・仕事の進み）・`unhandled`（7日動かない）。別の窓が片付けた分も入る
+- **数**: `get_mechanism_status`の`tidy`。届いた数が渡した数、`used`が片付いた数、`outcomes`が結果ごとの件数（`waiting`は結果待ち）、`last_tidied_at`が最後に片付いた時刻（自動クローズを含む）
+
+時刻で回る処理は無い。どの窓も作業を開かない日は進まない。
 
 ### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
 

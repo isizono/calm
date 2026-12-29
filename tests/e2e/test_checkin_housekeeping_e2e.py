@@ -94,7 +94,8 @@ def _make(title: str, tags: list[str], *, status: str | None = None, days_ago: i
         assert "error" not in update_activity(activity_id, status=status)
     if days_ago:
         _execute(
-            "UPDATE activities SET updated_at = datetime('now', ?) WHERE id = ?",
+            "UPDATE activities SET updated_at = datetime('now', ?1), created_at = datetime('now', ?1), "
+            "resumed_at = NULL WHERE id = ?2",
             (f"-{days_ago} days", activity_id),
         )
     return activity_id

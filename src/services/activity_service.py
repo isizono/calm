@@ -23,6 +23,7 @@ from src.services.embedding_service import (
     build_embedding_text,
     generate_and_store_embedding,
 )
+from src.services.oneoff_autoclose_service import is_resuming, note_reopened_with_conn
 from src.services.pin_service import ENTITY_TABLE_MAP as PIN_ENTITY_TABLE_MAP
 from src.services.pin_service import _add_pin_with_conn, bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
@@ -1294,6 +1295,9 @@ def update_activity(
         values.extend(check_values)
 
         set_parts.append("updated_at = CURRENT_TIMESTAMP")
+        resuming = is_resuming(old_status, status)
+        if resuming:
+            set_parts.append("resumed_at = CURRENT_TIMESTAMP")
 
         set_clause = ", ".join(set_parts)
         values.append(activity_id)
@@ -1302,6 +1306,8 @@ def update_activity(
             f"UPDATE activities SET {set_clause} WHERE id = ?",
             tuple(values),
         )
+        if resuming:
+            note_reopened_with_conn(conn, activity_id, old_status)
 
         # citations 全削除→再投入 (本文無変更でも実施)
         new_title = converted_title if title is not None else row["title"]

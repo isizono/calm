@@ -132,7 +132,8 @@ def test_check_in_on_a_long_idle_activity_does_not_close_it(temp_db, monkeypatch
     conn = get_connection()
     try:
         conn.execute(
-            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days') WHERE id = ?",
+            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days'), "
+            "created_at=datetime('now', '-60 days') WHERE id = ?",
             (idle,),
         )
         conn.commit()
@@ -379,7 +380,8 @@ def test_failed_check_in_keeps_the_autoclose_notice_for_the_next_one(activity_id
     conn = get_connection()
     try:
         conn.execute(
-            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days') WHERE id = ?",
+            "UPDATE activities SET status='in_progress', updated_at=datetime('now', '-60 days'), "
+            "created_at=datetime('now', '-60 days') WHERE id = ?",
             (idle,),
         )
         conn.commit()

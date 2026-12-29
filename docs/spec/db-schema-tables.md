@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0132）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0141）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -36,6 +36,7 @@
 | stop_check_done | TEXT | YES | `NULL` | — |
 | stop_check_seen | TEXT | YES | `NULL` | — |
 | stop_checked_at | TIMESTAMP | YES | `NULL` | — |
+| resumed_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -55,7 +56,7 @@ CREATE TABLE "activities" (
     CHECK (closed_by IS NULL
            OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
     CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
-    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL)
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL, resumed_at TIMESTAMP DEFAULT NULL)
 ```
 
 </details>
@@ -375,6 +376,37 @@ CREATE TABLE asks (
     ),
 
     FOREIGN KEY (promoted_decision_id) REFERENCES decisions(id)
+)
+```
+
+</details>
+
+### auto_closes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| activity_id | INTEGER | NO | — | — |
+| kind | TEXT | NO | — | — |
+| status | TEXT | NO | — | — |
+| idle_days | INTEGER | YES | — | — |
+| closed_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| reopened_at | TIMESTAMP | YES | — | — |
+
+インデックス:
+- `idx_auto_closes_activity` ON `auto_closes`(activity_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE auto_closes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('oneoff', 'stale', 'project', 'unknown')),
+    status      TEXT NOT NULL,
+    idle_days   INTEGER,
+    closed_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    reopened_at TIMESTAMP
 )
 ```
 
@@ -2331,6 +2363,43 @@ CREATE TABLE "tags" (
   canonical_id INTEGER REFERENCES tags(id), archived_at TIMESTAMP DEFAULT NULL, archived_reason TEXT DEFAULT NULL
   CHECK(archived_reason IS NULL OR LENGTH(archived_reason) <= 100), last_injected_at TIMESTAMP DEFAULT NULL, notes_updated_at TIMESTAMP DEFAULT NULL,
   UNIQUE(namespace, name)
+)
+```
+
+</details>
+
+### tidy_handouts
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| kind | TEXT | NO | — | — |
+| target_id | INTEGER | NO | — | — |
+| other_id | INTEGER | NO | `0` | — |
+| session_id | TEXT | YES | — | — |
+| shown_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| outcome | TEXT | YES | — | — |
+| done_at | TIMESTAMP | YES | — | — |
+| done_session_id | TEXT | YES | — | — |
+
+インデックス:
+- `idx_tidy_handouts_open` ON `tidy_handouts`(shown_at)
+- `idx_tidy_handouts_target` ON `tidy_handouts`(kind, target_id, other_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE tidy_handouts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind            TEXT NOT NULL CHECK (kind IN ('judge', 'confirm', 'ask', 'stop', 'conflict', 'unsettled', 'close')),
+    target_id       INTEGER NOT NULL,
+    other_id        INTEGER NOT NULL DEFAULT 0,
+    session_id      TEXT,
+    shown_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    outcome         TEXT CHECK (outcome IS NULL OR outcome IN ('done', 'shelved', 'kept', 'unhandled')),
+    done_at         TIMESTAMP,
+    done_session_id TEXT,
+    CHECK ((outcome IS NOT NULL AND outcome <> 'unhandled') = (done_at IS NOT NULL))
 )
 ```
 

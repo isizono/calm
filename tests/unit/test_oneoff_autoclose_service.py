@@ -19,6 +19,7 @@ from src.services.material_service import add_material
 from src.services.relation_service import add_relation
 from src.services.retract_service import retract
 from src.services.topic_service import add_topic
+from tests.aging import age_work
 from tests.helpers import add_decision, add_log
 
 NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
@@ -54,10 +55,12 @@ def _activity(title="観葉植物の相談", tags=None, status="in_progress") ->
 def _age(activity_id: int, updated=None, heartbeat=None, created=None) -> None:
     c = get_connection()
     try:
+        at = updated or _ago(days=DAYS)
         c.execute(
-            "UPDATE activities SET updated_at = ?, last_heartbeat_at = ?, created_at = ? WHERE id = ?",
-            (updated or _ago(days=DAYS), heartbeat, created or _ago(days=60), activity_id),
+            "UPDATE activities SET last_heartbeat_at = ?, created_at = ? WHERE id = ?",
+            (heartbeat, created or _ago(days=60), activity_id),
         )
+        age_work(c, activity_id, max(at, heartbeat or ""), touched=at)
         c.commit()
     finally:
         c.close()
@@ -641,3 +644,50 @@ def test_locked_database_gives_up_without_raising(conn):
         blocker.close()
     assert conn.in_transaction is False
     assert [c["id"] for c in _close(conn)] == [c["id"] for c in candidates]
+
+
+# --- 仕事の進みで測る・閉じた後の戻し ------------------------------------------------
+
+
+def test_rewriting_the_row_does_not_rewind_the_clock_but_delays_the_close(conn):
+    """説明の書き直しでは日数は戻らない。直して7日は閉じず、過ぎれば元の進みからの日数で閉じる。"""
+    target = _activity()
+    _age(target, updated=_ago(days=40))
+    for touched, found in ((6, []), (7, [40])):
+        conn.execute("UPDATE activities SET updated_at = ? WHERE id = ?", (_ago(days=touched), target))
+        conn.commit()
+        assert [c["idle_days"] for c in _candidates(conn)] == found
+
+
+def test_a_record_written_for_the_work_is_progress(conn):
+    target = _activity()
+    _log_for(target)
+    _age(target)
+    assert _candidate_ids(conn) == [target]
+    conn.execute("UPDATE discussion_logs SET created_at = ?", (_ago(days=DAYS - 1),))
+    conn.commit()
+    assert _candidate_ids(conn) == []
+
+
+def _auto_closes(conn) -> list[tuple]:
+    return [
+        tuple(r)
+        for r in conn.execute("SELECT activity_id, kind, idle_days, reopened_at IS NOT NULL FROM auto_closes ORDER BY id")
+    ]
+
+
+def test_reopening_an_auto_closed_work_is_recorded(conn):
+    target = _activity()
+    _age(target)
+    svc.close_stale_oneoffs_with_conn(conn, NOW, DAYS)
+    assert _auto_closes(conn) == [(target, "oneoff", DAYS, 0)]
+
+    def boom(_response):
+        raise RuntimeError("boom")
+
+    assert "error" in check_in(target, finalize=boom)
+    assert _auto_closes(conn) == [(target, "oneoff", DAYS, 0)]
+    assert _row(target)["resumed_at"] <= _ago(days=DAYS)
+
+    assert "error" not in check_in(target)
+    assert _auto_closes(conn) == [(target, "oneoff", DAYS, 1)]

@@ -534,6 +534,11 @@ from src.middleware.done_check_middleware import DoneCheckMiddleware  # noqa: E4
 
 mcp.add_middleware(DoneCheckMiddleware())
 
+# 渡した片付けの結果を、窓が道具を呼んだ後に記録へ付ける middleware を登録する（応答には何も足さない）
+from src.middleware.tidy_middleware import TidyMiddleware  # noqa: E402
+
+mcp.add_middleware(TidyMiddleware())
+
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
 
