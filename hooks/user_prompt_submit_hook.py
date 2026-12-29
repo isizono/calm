@@ -9,6 +9,7 @@
 3.6 この窓の作業に宛てた、まだ届いていない食い違いの警告・人の止める指示を、人の発話の
      ときだけ、ほかの行より先に出す（待機が切れて起こせなかった窓のため）
 4. 未消費のnudgeイベント判定 → system-reminder注入
+3.8 人の発話を控える（ベータ機能 human-words。hooks/human_words_hook.py）
 4.5 まだcheck-inしていないセッションの人の発言1〜3回目には、手を付ける前の一言を添える
 5. 何もなし → 空JSON出力
 
@@ -91,7 +92,7 @@ _FIRST_USE_REMINDER_BODY = (
 # 書き換えに入りやすくなる。はじめの一言に続く頼みと発話への一言は、その間だけ
 # deferred_context_hook に預け、窓が最初にCALMの道具を呼ぶ直前に出す
 _FIRST_USE_FOLLOWUP = (
-    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）と問いを付けて残し、"
+    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）・効く範囲（ask.scope）・問いを付けて残し、"
     "前の決定と食い違って聞き返すときも先に残します。"
 )
 # stop_hookの_CHECKIN_DEFER_TURNSと同じ値（テストで揃いを守る）。current_turnがこれ未満の間だけ出す
@@ -301,6 +302,17 @@ def main() -> None:
         cue_body = held if defer else breach + voice
         cue = _wrap_system_reminder(cue_body) if cue_body else None
         extras = [x for x in (first_use, cue) if x]
+
+        # 人の発話を控え、前の発話で結ばれていない言葉があれば1行添える。check-in前の
+        # はじめの一言を出す発話では、文を足すと先に引く手順が飛ばされやすいので添えない
+        if not is_nonhuman_turn(data.get("prompt")):
+            try:
+                from hooks.human_words_hook import on_prompt
+
+                if unrecorded := on_prompt(data, harness, show=not first_use):
+                    extras.append(_wrap_system_reminder(unrecorded))
+            except Exception as e:
+                print(f"user_prompt_submit_hook.py human words error: {e!r}", file=sys.stderr)
 
         ask_notify_lines = build_ask_notify_lines(session_id)
         # check_in先と隣の作業を止めていたaskの知らせ。自分のaskの行と同じ1回の

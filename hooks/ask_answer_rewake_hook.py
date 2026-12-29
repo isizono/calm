@@ -69,6 +69,7 @@ _ANSWERED_TEMPLATE = (
     "CALM: ask #{id} に回答がありました(status: answered)。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
     "答えを決定として残すなら add_decisions の item に resolves=[goal_conditionsでstateがopenの条件id] "
+    'と、人の答えなら ask（decided_by="human" と効く範囲の scope）'
     "を付けて記録すると、askも同じ書き込みで処理済みになります"
     "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
     "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"

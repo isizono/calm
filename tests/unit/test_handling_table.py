@@ -111,9 +111,20 @@ def test_hooks_and_the_server_read_the_numbers_from_the_table():
         stop_hook,
         stop_notice_hook,
     )
+    from src.infra import held_writes
     from src.services import (
         board_delivery_service,
         board_service,
+        conflict_service,
+        human_words_service,
+        lost_ask_service,
+        oneoff_autoclose_service,
+        peer_matching,
+        research_service,
+        session_ledger_service,
+        session_notes_service,
+        stop_notice_service,
+        tidy_service,
         unattended_pickup,
         warning_service,
     )
@@ -144,12 +155,65 @@ def test_hooks_and_the_server_read_the_numbers_from_the_table():
         "unattended_delay_minutes": [unattended_pickup.DELAY_SECONDS // 60],
         "unattended_per_day": [unattended_pickup.MAX_ITEMS_PER_DAY],
         "stop_pace_seconds": [stop_notice_hook._PACE_SEC],
+        "stop_followup_days": [stop_notice_service.ACTIVE_DAYS],
+        "stop_agent_days": [stop_notice_service._AGENT_STOP_DAYS],
+        "touch_grace_days": [oneoff_autoclose_service.TOUCH_GRACE_DAYS],
+        "window_idle_minutes": [session_ledger_service.IDLE_TIMEOUT_SEC // 60],
+        "overlap_moved_minutes": [peer_matching.PEER_MOVED_WITHIN_MIN],
+        "overlap_per_response": [session_notes_service.PER_RESPONSE_MAX],
+        "overlap_per_day": [session_notes_service.PER_DAY_MAX],
+        "conflict_nudge_minutes": [conflict_service.NUDGE_SECONDS // 60],
+        "lost_ask_days": [lost_ask_service._EXPIRE_DAYS],
+        "lost_ask_anonymous_minutes": [lost_ask_service._ANONYMOUS_MINUTES],
+        "human_words_days": [human_words_service.KEEP_DAYS],
+        "human_words_shows": [human_words_service.SHOWN_MAX],
+        "research_calls": [research_service.NUDGE_AFTER],
+        "research_gap_minutes": [research_service.GAP_MINUTES],
+        "resend_same_minutes": [held_writes._SAME_WRITE_SEC / 60],
+        "resend_keep_days": [held_writes._REJECTED_KEEP_SEC / 86400],
+        "tidy_settle_days": [tidy_service.SETTLE_DAYS],
+        "tidy_rest_days": [tidy_service.REST_DAYS],
+        "tidy_long_rest_days": [tidy_service.LONG_REST_DAYS],
+        "tidy_tries": [tidy_service.MAX_TRIES],
+        "tidy_window_hours": [tidy_service.SAME_WINDOW_HOURS],
         "turn_end_check_from": [stop_hook._CHECKIN_DEFER_TURNS],
         "turn_end_block_limit": [stop_hook._BLOCK_LIMIT],
     }
     assert {name: {amount(name)} for name in used} == {name: set(values) for name, values in used.items()}
     # ここで見ていない数は、環境変数の既定値として下のテストが見る
     assert set(VALUES) - set(used) == {n for n, v in VALUES.items() if v.env and v.read_by == "server"}
+
+
+def test_the_stop_hook_looks_back_as_far_as_the_table_says():
+    """hookは重いimportの前に自分の問い合わせで見る。サーバーの長さと食い違うと、届ける物があっても見落とす。"""
+    from hooks import stop_notice_hook
+
+    lengths = {
+        name: set(re.findall(r"'-(\d+) days?'", " ".join(queries)))
+        for name, queries in (
+            ("stop_followup_days", stop_notice_hook._UNDELIVERED), ("stop_agent_days", stop_notice_hook._AGENT_STOPS),
+        )
+    }
+    assert lengths == {name: {str(amount(name))} for name in lengths}
+
+
+def test_every_notice_put_on_responses_is_in_the_table_or_declared_unrelated():
+    """応答に知らせを足すmiddlewareが増えたら、表の行かここのどちらかに入れる。"""
+    import src.main as main
+
+    unrelated = {
+        # 応答に知らせを足さない・引数を直す・失敗を残す
+        "InflightMiddleware", "AgentIdentityMiddleware", "SignalCaptureMiddleware", "ArgAliasMiddleware",
+        "UnrecordedWriteMiddleware", "RuleBaselineMiddleware", "HooklessInstructionsMiddleware",
+        # 表の働きそのものを知らせる
+        "ConnectionLimitsMiddleware",
+        # 書いた資料の欠けを尋ねる・CALMの手入れを促す・話題の新着と知らせる相手の候補を添える
+        "ResearchMiddleware", "MechanismNoticeMiddleware", "DeltaNotificationMiddleware", "DestinationCandidateMiddleware",
+    }
+    ours = {type(m).__name__ for m in main.mcp.middleware if type(m).__module__.startswith("src.")}
+    in_table = {b.rpartition(":")[2] for row in ROWS for b in row.bound_to if b.startswith("server:src.middleware.")}
+    assert ours - in_table - unrelated == set(), "src/handling_table.py の行か、関わらない物の一覧に足す"
+    assert not in_table & unrelated
 
 
 def test_wait_ends_before_the_registered_hook_timeout():

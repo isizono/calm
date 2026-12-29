@@ -16,7 +16,7 @@ from sqlite_vec import serialize_float32
 from src import config
 from src.db import execute_query, get_connection, get_db_path, row_to_dict
 from src.infra.session_identity import delivery_key, evict_for_new_key
-from src.services import embedding_service, precedent_pure
+from src.services import embedding_service, precedent_pure, research_service
 from src.services.alias_words import AliasWords
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import (
@@ -352,6 +352,11 @@ def _attach_snippets(results: list[dict]) -> None:
             snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
         for item in items:
             item["snippet"] = snippet_map.get(item["id"], "")
+
+        if type_name == "material":
+            content_map = {r["id"]: r[column] for r in rows}
+            for item in items:
+                research_service.attach_age(item, content_map.get(item["id"]))
 
         # log: titleが空の場合にcontentの先頭50文字をフォールバック
         if type_name == "log":
@@ -2899,6 +2904,7 @@ def _format_row(
             "tags": tags,
             "created_at": data["created_at"],
         }
+        research_service.attach_age(result, data["content"])
         if data.get("retracted_at"):
             result["retracted_at"] = data["retracted_at"]
         strip_entity_id_inplace(result, id_key="material_id")

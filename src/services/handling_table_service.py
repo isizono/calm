@@ -40,6 +40,7 @@ _SERVER_SETTINGS = {
     "oneoff_close_days": "ONEOFF_AUTOCLOSE_DAYS",
     "stale_close_days": "STALE_AUTOCLOSE_DAYS",
     "project_close_days": "PROJECT_STALE_DAYS",
+    "wait_recheck_days": "WAIT_RECHECK_DAYS",
 }
 
 

@@ -7,6 +7,7 @@
 - 同じ問いへの答えが複数あれば一番新しいものだけを見る。それが後の決定で置き換えられているか、
   取り消されていれば当たりにしない（その前の古い答えへも戻らない）
 - 入っている作業と別の分野（domain タグ）の答えは、同じ形の別の問いとみなす
+- 効く範囲がこの窓に及ぶと言えない答え（別の作業・別のリポジトリに限った答えなど）は使わない
 - 「〜てよいか」「〜しますか」や、マージ・削除・送信のような取り消しにくい行いの問いは、その都度の
   許しなので、前に許した答えは使わない。前に断った・使えないと答えたときだけ当たりにする
 - 「このPR」「今回の変更」のように指す物が文から分からない問いと、「あとで決める」のように
@@ -20,6 +21,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 
 from src.services.alias_words import AliasWords
+from src.services.instruction_scope_service import Window, outside
 from src.services.repeat_question_service import (
     _ASK_SCAN_MAX,
     _AUTO_MIN_RATIO,
@@ -155,8 +157,9 @@ def _is_permission(line: str) -> bool:
 class _Answers:
     """人が答えた問いの一覧（新しい順）と、照合に使う下ごしらえ。"""
 
-    def __init__(self, conn: sqlite3.Connection, activity_id: int | None, before: str | None = None):
+    def __init__(self, conn: sqlite3.Connection, activity_id: int | None, before: str | None = None, cwd: str | None = None):
         self.conn = conn
+        self.window = Window(conn, activity_id, cwd)
         self.aliases = AliasWords.load(conn)
         self.here = set(_domains(conn, activity_id, []))
         self.rows = conn.execute(
@@ -182,6 +185,8 @@ class _Answers:
         }
 
     def _elsewhere(self, row: sqlite3.Row) -> bool:
+        if row["decision_id"] and outside(self.conn, [row["decision_id"]], self.window):
+            return True
         if not self.here:
             return False
         there = self._domains_of(row)
@@ -241,14 +246,16 @@ def find_past_answers(
     activity_id: int | None = None,
     skip: Collection[int] = (),
     before: str | None = None,
+    cwd: str | None = None,
 ) -> list[PastAnswer]:
     """問いと「変えたければ言って」の段落に当たる、置き換わっていない人の答え。同じ答えは1回だけ返す。
 
     skip は、この会話で既に見せた答えのask id。before を渡すと、その時刻より前の答えだけを見る（測定用）。
+    cwd は窓の作業場所で、リポジトリに限った答えが及ぶかを見る。
     """
     if not questions and not offers:
         return []
-    answers = _Answers(conn, activity_id, before)
+    answers = _Answers(conn, activity_id, before, cwd)
     if not answers.rows:
         return []
     found: dict[int, PastAnswer] = {}

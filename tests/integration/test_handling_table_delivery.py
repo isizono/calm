@@ -242,7 +242,7 @@ async def test_window_not_known_yet_is_judged_later():
 async def test_remote_window_through_the_launcher(monkeypatch):
     monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", False)
     line = (await call())[LIMITS_KEY]
-    assert "遠隔接続" in line and "止める指示は、作業の途中では届かない" in line
+    assert "遠隔接続" in line and "止める指示は、作業の途中で届くとは限らない" in line
     assert LIMITS_KEY not in await call()
 
 

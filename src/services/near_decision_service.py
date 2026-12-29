@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 
 from src import config
-from src.services import warning_service
+from src.services import instruction_scope_service, warning_service
 from src.services.tag_service import get_effective_tags_batch_by_ids
 
 # 返せる関係。off_target は、verdict の列には compatible で入り off_target の印で分かれる
@@ -40,7 +40,7 @@ _HOW_SHORT = (
     "順に 置き換える・並び立つ（一部だけ変えるときも）・関係ない"
 )
 
-_LIVING = """
+LIVING_DECISION = """
     d.retracted_at IS NULL AND NOT EXISTS (
         SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
         WHERE ds.target_id = d.id AND ds.kind = 'replaces' AND n.retracted_at IS NULL)
@@ -80,7 +80,7 @@ def find_near(
     ids = list(distance)
     living = {
         r[0] for r in conn.execute(
-            f"SELECT d.id FROM decisions d WHERE d.id IN ({','.join('?' * len(ids))}) AND {_LIVING}", ids
+            f"SELECT d.id FROM decisions d WHERE d.id IN ({','.join('?' * len(ids))}) AND {LIVING_DECISION}", ids
         )
     }
     tags = get_effective_tags_batch_by_ids(conn, "decision", [decision_id, *ids])
@@ -142,20 +142,32 @@ def open_choices(
     }
 
 
+def decided_by(conn: sqlite3.Connection, decision_id: int) -> str | None:
+    """決定を選んだ側。"human" / "claude" / None（印が無く、分からない。Claude が決めたことではない）。"""
+    marks = {r[0] for r in conn.execute("SELECT decided_by FROM asks WHERE promoted_decision_id = ?", (decision_id,))}
+    return next((by for by in ("human", "claude") if by in marks), None)
+
+
+def may_replace(conn: sqlite3.Connection, decision_id: int, old_id: int, *, human_voice: bool) -> bool:
+    """「置き換える」の返事だけで、decision_id が古い決定 old_id を無効にしてよいか。
+
+    人が決めた（かもしれない）決定を無効にできるのは、人が決めた決定だけ。
+    """
+    return human_voice or decided_by(conn, old_id) == "claude" or decided_by(conn, decision_id) == "human"
+
+
 def describe(conn: sqlite3.Connection, decision_id: int) -> dict:
-    """by は決定を選んだ側。"human" / "claude" / None（印が無く、分からない）。"""
-    title, created_at, human, claude = conn.execute(
-        "SELECT COALESCE(d.title, d.decision), d.created_at, "
-        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'human'), "
-        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'claude') "
-        "FROM decisions d WHERE d.id = ?",
-        (decision_id,),
+    """by は決定を選んだ側（decided_by）。"""
+    title, created_at = conn.execute(
+        "SELECT COALESCE(title, decision), created_at FROM decisions WHERE id = ?", (decision_id,)
     ).fetchone()
-    return {
+    found = {
         "decision_id": decision_id, "created_at": created_at,
-        "by": "human" if human else "claude" if claude else None,
+        "by": decided_by(conn, decision_id),
         "title": _short(title),
     }
+    instruction_scope_service.attach(conn, [found], None, id_key="decision_id")
+    return found
 
 
 def _short(title: str) -> str:
@@ -193,7 +205,7 @@ def render(items: list[dict], *, explain: bool = True) -> str:
             lines.append(f'- 書いた決定「{_short(it["decision_title"])}」')
         who = _WHO.get(near["by"], "")
         lines.append(
-            f'  警告{it["warning_id"]}: 「{near["title"]}」（{who}{warning_service._local_time(near["created_at"])}。'
+            f'  警告{it["warning_id"]}: 「{near["title"]}」{warning_service._scope_note(near)}（{who}{warning_service._local_time(near["created_at"])}。'
             f'読む: get_by_ids(items=[{{"type": "decision", "id": {near["decision_id"]}}}])）'
             f' → reply_warning(warning_id={it["warning_id"]}, verdict="{RELATION_FORMAT}", reason="<1文>")'
         )
@@ -214,16 +226,13 @@ def check_reply(conn: sqlite3.Connection, warning_id: int, verdict: str, session
         raise ValueError(f"近い決定との関係は {', '.join(RELATIONS)} のどれかで返す")
     if session_id is None and writer is not None:
         raise ValueError("この欄に返せるのは決定を書いた窓だけ")
-    if verdict != "supersede" or human_voice:
-        return
-    old_by = describe(conn, near_id)["by"]
-    if old_by == "claude" or describe(conn, decision_id)["by"] == "human":
+    if verdict != "supersede" or may_replace(conn, decision_id, near_id, human_voice=bool(human_voice)):
         return
     rewrite = (
-        'ask={"decided_by": "human", ...} を付けて決定を書き直し、'
+        'ask={"decided_by": "human", "scope": "<効く範囲>", ...} を付けて決定を書き直し、'
         f"supersedes=[{decision_id}, {near_id}] を入れる"
     )
-    if old_by == "human":
+    if decided_by(conn, near_id) == "human":
         raise ValueError(
             "古い方は人が決めた決定で、書いた決定には人が決めた印が無いので、置き換えられない。"
             f"人が変えると言ったのなら、{rewrite}。言っていないなら compatible で返すか、人に聞く"
@@ -248,7 +257,11 @@ def apply_reply(
 
     if verdict == "supersede":
         _, pins = relation_service.supersede_decisions_with_conn(conn, decision_id, [near_decision_id])
-        return {"supersedes": [near_decision_id], **({"pins_transferred": pins} if pins else {})}
+        note = instruction_scope_service.replaced_unscoped_note(conn, decision_id, [near_decision_id])
+        return {
+            "supersedes": [near_decision_id],
+            **({"pins_transferred": pins} if pins else {}), **({"supersedes_note": note} if note else {}),
+        }
     if previous == "supersede" and relation_service.unsupersede_decisions_with_conn(conn, decision_id, [near_decision_id]):
         return {"supersedes_removed": [near_decision_id]}
     return {}

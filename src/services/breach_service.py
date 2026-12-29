@@ -11,6 +11,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from src.infra import session_identity
 from src.infra.git_repo import resolve_main_repo_root
 
 # 二度聞き・黙って決めた（人にしか決められないことを黙って片付けた）・人が先に見つけた食い違い
@@ -26,6 +27,14 @@ _KIND_LABEL = {
     "custom:silent_decision": "黙って決めた",
     "custom:human_found_conflict": "人が先に見つけた食い違い",
 }
+
+# 起動役を通らない接続（リモートなど）で積んだ破れの印。hookが人の言い回しを拾えず、窓が自分から
+# 申し出た分しか積まれないので、数は下限にとどまる。手元の窓も積んだ件からは外す
+WITHOUT_LAUNCHER = "without_launcher"
+# signal_eventsの行が遠隔の窓だけの申し出か（1か0。contextがNULLなら0）
+FROM_REMOTE_SQL = (
+    f"(CASE WHEN json_valid(context) THEN COALESCE(json_extract(context, '$.{WITHOUT_LAUNCHER}'), 0) ELSE 0 END)"
+)
 
 _PLACEHOLDERS = ",".join("?" * len(BREACH_KINDS))
 
@@ -50,6 +59,46 @@ def fill_activity_id(conn: sqlite3.Connection, kind: str, context: dict | None, 
     if activity_id is None:
         return context
     return {**(context or {}), "activity_id": activity_id}
+
+
+def mark_connection(context: dict | None) -> dict | None:
+    """起動役を通らない接続からの破れなら印を付ける。印は接続から決め、渡された値は使わない。"""
+    if session_identity.is_unidentified_http_caller():
+        return {**(context or {}), WITHOUT_LAUNCHER: True}
+    if isinstance(context, dict) and WITHOUT_LAUNCHER in context:
+        return {k: v for k, v in context.items() if k != WITHOUT_LAUNCHER}
+    return context
+
+
+def keep_local(conn: sqlite3.Connection, fingerprint: str, context: dict | None) -> dict | None:
+    """手元の窓が既に積んだ同じ件へ遠隔の窓も積むとき、遠隔だけの印を付けずに返す。"""
+    if not (context and context.get(WITHOUT_LAUNCHER)):
+        return context
+    row = conn.execute(
+        f"SELECT {FROM_REMOTE_SQL} AS remote FROM signal_events WHERE fingerprint = ? AND status = 'new'", (fingerprint,)
+    ).fetchone()
+    if row is None or row["remote"]:
+        return context
+    return {k: v for k, v in context.items() if k != WITHOUT_LAUNCHER}
+
+
+def stats(conn: sqlite3.Connection, days: int) -> dict | None:
+    """直近days日に積んだ破れの件数を、手元と遠隔に分けて種類ごとに返す。1件も無ければNone。"""
+    kinds = {
+        r["kind"]: {"local": r["local"], "remote_at_least": r["remote"]}
+        for r in conn.execute(
+            f"SELECT kind, SUM(1 - {FROM_REMOTE_SQL}) AS local, SUM({FROM_REMOTE_SQL}) AS remote FROM signal_events "
+            f"WHERE kind IN ({_PLACEHOLDERS}) AND first_seen_at >= datetime('now', ?) GROUP BY kind",
+            (*BREACH_KINDS, f"-{int(days)} days"),
+        )
+    }
+    if not kinds:
+        return None
+    return {
+        "days": days,
+        "by_kind": kinds,
+        "note": "remote_at_least は、hookの無い窓が自分から申し出た件数。申し出なかった分は分からないので下限で、local と足したり比べたりしない",
+    }
 
 
 # 行に作業の番号が無ければ、積んだ窓が最後に check_in した作業で読む（窓が作業を作る前に積んだ破れ）

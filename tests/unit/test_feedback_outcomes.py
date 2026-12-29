@@ -16,6 +16,8 @@ import feedback_hook as hook  # type: ignore  # noqa: E402
 from src.db import get_connection  # noqa: E402
 from src.services import feedback_service as fs  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("lessons_without_examples")
+
 FORCE_PUSH = {"tool": "Bash", "all": [{"field": "command", "op": "regex", "value": "push.*--force"}]}
 
 

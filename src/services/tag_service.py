@@ -11,7 +11,9 @@ from src.infra.session_identity import delivery_key, evict_for_new_key
 from src.services import own_rule_writes
 from src.services.decay_utils import is_decay_eligible
 
-VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer'}
+# res: は外部リソースの名前（例: res:prod-db）。ログに付けると、そのセッションの目印になる
+# （session_marks_service.add_log_marks）
+VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer', 'res'}
 
 # tags.notesのDBトリガー天井（migrations/0066_add_tags_notes_ratchet_trigger.sql）と
 # 同値。ここでの事前検証はUX目的（VALIDATION_ERRORでの案内）であり、実際の強制は
@@ -1774,9 +1776,7 @@ def demote_tag_notes(
 
     成功時: {tag, material_id, material_title, material_created, demoted_sections, pointers_added,
     notes_length: {before, after, ceiling, over_budget}, citations_converted}。
-    整理の終わりはover_budgetがFalseになったかで判定する(Trueの間は縮む更新しか通らない)。
-
-    失敗時: {"error": {"code": str, "message": str}}
+    整理の終わりはover_budgetがFalseになったかで判定する。
     """
     # NOTE: 上記docstringは main.py の demote_tag_notes ツールdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。

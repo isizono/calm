@@ -142,7 +142,7 @@ _BODY = {
 _TAIL = (
     "破れかどうかの正本は人の発言なので、自分が聞いていなくても積みます。"
     "積まないのは、言い回しが別の意味のとき（人が昔の自分の説明を引いて背景を話しているだけ、など）だけです。"
-    "積んだら人には1行で伝え、人の言った中身は決定（add_decisions に ask.decided_by=\"human\" を付けて）で残します。"
+    "積んだら人には1行で伝え、人の言った中身は決定（add_decisions に ask.decided_by=\"human\" と効く範囲の ask.scope を付けて）で残します。"
 )
 
 
@@ -158,7 +158,7 @@ _VOICE_WORDS = (
 
 _VOICE_BODY = (
     "人の今の発言には、人が決めたこと・答え・教えた事実が含まれます。作業や問いの前に、その言葉を add_decisions に "
-    'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>"} '
+    'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>", "scope": "<activity|repo|all>"} '
     "を付けて組で残します。アクティビティの説明だけに書かず、前の決定と食い違って人に聞き返すときも先に残します。"
 )
 
@@ -173,7 +173,7 @@ _REQUEST_WORDS = (
 _REQUEST_BODY = (
     "人の今の頼みが、作りの形・置き場所・持ち方（何をどこにどう持つか。例:「tasks.json の各タスクに priority を足して」）"
     "を指定していれば、人が言ったその部分は人が決めた方針です。作業の前にその方針を add_decisions に "
-    'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>"} '
+    'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>", "scope": "<activity|repo|all>"} '
     "を付けて残します。question・chosen に入れるのは人が言った部分だけです。"
     "記録から引いた人の答え・値（区切り文字など）は Claude が選べる細部ではなく確定した値なので、そのとおりに使い、"
     "依頼の欄の選択肢や「変えたければ」の一言にも入れません。"

@@ -1,6 +1,6 @@
 """窓を起こす・仕事を渡す・終える条件の表。待つ時間などの数も、ここが正。
 
-手元のhookとサーバーは、この表の数（amount）を読んで動く。別のつなぎ方の起こし役を作る人は、
+手元のhook・起動器・サーバーは、この表の数（amount）を読んで動く。別のつなぎ方の起こし役を作る人は、
 get_handling_table でこの表を読んで写す。表は条件を読めるようにするだけで、守らせはしない。
 
 - 行を足す・変えるときは、担う実装（bound_to）も書く。登録と食い違えば
@@ -21,7 +21,7 @@ class Value:
     amount: int
     unit: str
     what: str
-    # 変えられる環境変数。hookが読むものは窓の環境、サーバーが読むものはサーバーの環境
+    # 変えられる環境変数。hookと起動器が読むものは窓の環境、サーバーが読むものはサーバーの環境
     env: str | None = None
     read_by: str = "server"
 
@@ -49,13 +49,35 @@ VALUES: dict[str, Value] = {
     "board_reply_hours": Value(4, "時間", "掲示板の問いが返事を待つ長さ"),
     "unattended_delay_minutes": Value(15, "分", "誰も片づけない答えを、無人で記録し始めるまで"),
     "unattended_per_day": Value(30, "件", "1日に無人の記録へ渡す上限"),
+    "stop_followup_days": Value(7, "日", "これより古い止める指示は、範囲・再開・返事を運ばない", read_by="both"),
+    "stop_agent_days": Value(1, "日", "これより古い止める指示は、手伝い役に見せない", read_by="both"),
     "stop_pace_seconds": Value(180, "秒", "読む道具の前で、止める指示を見に行く間隔", read_by="hook"),
     "goal_recheck_hours": Value(6, "時間", "人・外の返事を待つ条件を、確かめ直すよう促すまで", "CALM_GOAL_RECHECK_HOURS"),
     "turn_end_check_from": Value(3, "回目", "記録の有無を、人の何回目の発言から確かめるか", read_by="hook"),
     "turn_end_block_limit": Value(1, "回", "1つの会話で、終わりを止める回数の上限", read_by="hook"),
     "oneoff_close_days": Value(14, "日", "一回きりの相談・調査を閉じるまでの、動きの無い日数", "CALM_ONEOFF_AUTOCLOSE_DAYS"),
     "stale_close_days": Value(30, "日", "止まった作業を閉じるまでの、動きの無い日数", "CALM_STALE_AUTOCLOSE_DAYS"),
+    "touch_grace_days": Value(7, "日", "題や説明だけでも触られた作業を、自動で閉じずに置く日数"),
     "project_close_days": Value(60, "日", "続いているプロジェクトの止まった作業を閉じるまでの、動きの無い日数", "CALM_PROJECT_STALE_DAYS"),
+    "window_idle_minutes": Value(60, "分", "心拍も道具の呼び出しも無い窓を、閉じたとみなすまで"),
+    "overlap_moved_minutes": Value(60, "分", "これより長く動いていない窓とは、同じ物を触っていても突き合わせない"),
+    "overlap_per_response": Value(2, "件", "同じ物を触っている窓の知らせを、1回の応答に載せる上限"),
+    "overlap_per_day": Value(5, "件", "同じ物を触っている窓の知らせを、1つの窓に1日に届ける上限（急ぎは除く）"),
+    "conflict_nudge_minutes": Value(30, "分", "ターンの終わりが分からない窓に、食い違いを直すよう促す間隔"),
+    "lost_ask_days": Value(14, "日", "受け箱に入らなかった問いの控えを、片づかないまま閉じるまで"),
+    "lost_ask_anonymous_minutes": Value(30, "分", "窓を見分けられない接続で、断られた問いを直前の物とみなす長さ"),
+    "human_words_days": Value(30, "日", "人の言葉の控えを残す長さ", read_by="both"),
+    "human_words_shows": Value(3, "回", "結ばれずに残った人の言葉を、次の窓に見せる回数の上限"),
+    "research_calls": Value(5, "回", "記録を残さずに続いたWeb検索・ページ取得を、促すまでの回数", read_by="both"),
+    "research_gap_minutes": Value(60, "分", "これより間が空いた調べものは、別の物として数え直す", read_by="both"),
+    "resend_same_minutes": Value(30, "分", "失敗した書き込みと同じ中身のやり直しを、同じ書き込みとみなす長さ", read_by="launcher"),
+    "resend_keep_days": Value(30, "日", "送り直しても入らなかった記録を、手元に残す長さ", read_by="launcher"),
+    "wait_recheck_days": Value(30, "日", "返事の無い人待ちを、まだ要るか確かめ直すまで", "CALM_WAIT_RECHECK_DAYS"),
+    "tidy_settle_days": Value(7, "日", "判定だけ・人の確認だけが残ったgoalと、食い違ったままの決定を、片付けに出すまで"),
+    "tidy_rest_days": Value(7, "日", "同じ片付けをもう一度渡すまで"),
+    "tidy_long_rest_days": Value(30, "日", "残すと決めた物と、上限まで渡しても動かない物を、もう一度渡すまで"),
+    "tidy_tries": Value(3, "回", "同じ片付けを、間を延ばす前に渡す回数"),
+    "tidy_window_hours": Value(1, "時間", "同じ窓に次の片付けを渡すまで"),
 }
 
 
@@ -101,7 +123,7 @@ class Row:
     forbids: str
     evidence: str
     runs_by: str
-    # hook:<イベント>:<ファイル> / tool:<道具> / server:<モジュール>:<関数・クラス>
+    # hook:<イベント>:<ファイル> / tool:<道具> / server:<モジュール>:<関数・クラス>（起動器の処理もserverで書く）
     bound_to: tuple[str, ...]
     works_on: dict[str, str] = field(hash=False)
     # 動かない窓に知らせる文。働くと思い込んで待つおそれがある行にだけ書く
@@ -238,8 +260,8 @@ ROWS: tuple[Row, ...] = (
     ),
     Row(
         "board-next-response", "掲示板の返事・答えの頼み・期限を、次の応答で渡す", HAND,
-        when=f"問いに返事が付いた、{_v('board_route_minutes')}返事の無い問いが近い作業に頼まれた、"
-             f"または{_v('board_reply_hours')}の期限を過ぎた。{_v('pickup_days')}以内のものだけ",
+        when=f"問いに返事が付いた、{_v('board_route_minutes')}返事の無い問いが近い作業に頼まれた（掲示板でしか呼べない窓の名指しは待たない）、"
+             f"または{_v('board_reply_hours')}の期限を過ぎた。返事は{_v('pickup_days')}以内のものだけ",
         hands="返事の本文の頭と、受け入れて閉じる手順",
         forbids="1件につき1回だけ。サブエージェントと無人の記録には出さない",
         evidence="届けた窓と時刻（board_repliesのdelivered_*）",
@@ -251,7 +273,7 @@ ROWS: tuple[Row, ...] = (
     Row(
         "warning-next-response", "食い違いの警告を、次の応答で渡す", HAND,
         when="書いた決定か入っている作業が、ほかの決定と食い違うおそれがあり、返事がまだ無い",
-        hands="相手の決定と、reply_warningで返す選択肢",
+        hands="相手の決定と、reply_warningで返す選択肢。hookの無いつなぎ方では、人の止める指示とその続きもここで渡す",
         forbids="返事を書くまで出す。サブエージェントには出さない",
         evidence="届けた時刻と返事（warningsのdelivered_at・replied_at）",
         runs_by="どの道具の応答にも付く知らせ",
@@ -260,19 +282,166 @@ ROWS: tuple[Row, ...] = (
         gap="起動器を通らない接続のうち、接続のidも無い窓には届かない",
     ),
     Row(
-        "stop-notice", "人の止める指示を、作業中の窓へ渡す", HAND,
-        when="別の窓で人が作業を止めた・範囲を変えた。書き換える道具の前では毎回、"
+        "conflict-next-response", "食い違いの結果と、直していない分の促しを、次の応答で渡す", HAND,
+        when="後から書いた窓が、食い違う・置き換えると返した。または直す側の窓が、直さないままターンを終えた"
+             f"（ターンの終わりが分からない窓には{_v('conflict_nudge_minutes')}おき）",
+        hands="結果の1行（返事は求めない）か、どの決定をどちらの側が直すか",
+        forbids="結果を出すのは1回だけで、止まっている窓は起こさない。人の答えを待つ間は促さない。サブエージェントには出さない",
+        evidence="届けた時刻（conflict_pairsのnotice_delivered_at・nudged_at）",
+        runs_by="どの道具の応答にも付く知らせ",
+        bound_to=("server:src.middleware.warning_middleware:WarningDeliveryMiddleware",),
+        works_on=_on(YES, YES, YES, PART),
+        gap="起動器を通らない接続のうち、接続のidも無い窓には届かない",
+    ),
+    Row(
+        "stop-notice", "人の止める指示を、作業中の窓と手伝い役へ渡す", HAND,
+        when="別の窓で人が、入っている作業かその上の作業を止めた・範囲を変えた・再開した。書き換える道具の前では毎回、"
              f"読む道具の前では{_v('stop_pace_seconds')}ごとに見る",
-        hands="人の言葉そのもの",
-        forbids="見せるのは1回だけ。書き換えの道具は、その1回を拒んで見せる",
-        evidence="届けた時刻（warningsのdelivered_at）",
+        hands="人の言葉そのもの。止めた窓には、受けた窓の返事（済んだ所・まだの所）",
+        forbids="見せるのは窓ごと・手伝い役ごとに1回だけで、その1回の道具を拒んで見せる。再開と返事では拒まない",
+        evidence="届けた時刻（warningsのdelivered_at、stop_noticesのupdate_seen_at・reply_seen_at）",
         runs_by="道具の実行前・発話時・ターンの終わりに動くhook",
         bound_to=(
-            "hook:PreToolUse:stop_notice_hook.py", "hook:UserPromptSubmit:user_prompt_submit_hook.py",
+            "hook:PreToolUse:stop_notice_hook.py", "hook:SubagentStart:stop_notice_hook.py",
+            "hook:SubagentStop:stop_notice_hook.py", "hook:UserPromptSubmit:user_prompt_submit_hook.py",
             "hook:Stop:stop_hook.py",
         ),
         works_on=_on(YES, YES, NO, NO),
-        tell="人の止める指示は、作業の途中では届かない（区切りごとにcheck_inし直して確かめる）",
+        tell="人の止める指示は、作業の途中で届くとは限らない（区切りごとにcheck_inし直して確かめる）",
+        gap="作業に入っていない窓と、Codexの手伝い役には届かない。hookの無いつなぎ方では、次のCALMの応答で渡す",
+    ),
+    Row(
+        "overlap-note", "同じ物を触っている別の窓を、次の応答で知らせる", HAND,
+        when=f"同じファイル・同じエラー・同じ外部の物・同じ作業を触る窓が、{_v('overlap_moved_minutes')}以内に動いている",
+        hands="相手の窓の種類・機械・作業の題と、重なっている物。障害の対応が重なれば、続ける側を決める促しも",
+        forbids=f"1回の応答に{_v('overlap_per_response')}、1つの窓に1日{_v('overlap_per_day')}まで（急ぎは除く）。サブエージェントには出さない",
+        evidence="届けた時刻（session_notesのdelivered_at）",
+        runs_by="どの道具の応答にも付く知らせ。触っている物は、起動器が送る目印とadd_logsの本文から拾う",
+        bound_to=("server:src.middleware.shared_awareness_middleware:SharedAwarenessMiddleware",),
+        works_on=_on(YES, YES, YES, PART),
+        gap="起動器を通らない接続のファイルとブランチは分からない。接続のidも無い窓には、check_inの応答で作業ごとに1日1回だけ渡す",
+    ),
+    Row(
+        "near-windows", "近い作業と、そこにいる窓の呼び方を渡す", HAND,
+        when="作業を作った、または開いた",
+        hands="題と説明の近い作業・最後に動いた時刻・そこにいる窓・話しかけ方・どちらが先に入ったか",
+        forbids="手分けしている親子の作業は出さない。check_inでは、サブエージェントに出さない",
+        evidence="応答のnear_activitiesとenv.nearby_sessions（出した印は残さない）",
+        runs_by="add_activityとcheck_inの応答",
+        bound_to=("tool:add_activity", "tool:check_in"),
+        works_on=_on(YES, YES, YES, YES),
+        gap="埋め込みが無ければ近い作業は探せず、同じ作業にいる窓だけを出す",
+    ),
+    Row(
+        "previous-windows", "前に入った窓の生死と、記録の無い書き換えを渡す", HAND,
+        when="前に別の窓が入っていた作業を開いた",
+        hands="生きている窓の呼び方と、終わった窓が最後の記録の後に書き換えた回数・ファイル",
+        forbids="入り直しでは、記録の無い書き換えだけを出す。サブエージェントには出さない",
+        evidence="記録が書かれるまで残る書き換えの控え（unrecorded_writes）",
+        runs_by="check_inの応答",
+        bound_to=("server:src.services.previous_window_service:build",),
+        works_on=_on(YES, YES, YES, YES),
+        gap="書き換えを数えられるのは、手元のClaude Codeの窓が残した分だけ。生きている窓を終わったと見誤ることがある",
+    ),
+    Row(
+        "repo-rules", "このリポジトリに限った人の決まりを渡す", HAND,
+        when="作業を開いた窓の作業場所に、範囲をそのリポジトリに限った人の決定がある",
+        hands="決定の題を新しい順に。残りは件数だけ",
+        forbids="作業場所が分からない窓には出さない",
+        evidence="応答のcontext.repo_rules（出した印は残さない）",
+        runs_by="check_inの応答",
+        bound_to=("server:src.services.instruction_scope_service:repo_rules",),
+        works_on=_on(YES, YES, NO, NO),
+        tell="このリポジトリに限った人の決まりは、check_inに出ない（searchで引く）",
+    ),
+    Row(
+        "human-words", "記録に結ばれていない人の言葉を渡す", HAND,
+        when="人が言った名前・値・状態が、決定にも対象の事実にも引用されていない。言った窓が閉じていれば、同じ作業を次に開いた窓に出す",
+        hands="人の言葉の原文の頭と、引用して残す手順",
+        forbids=f"言った窓には1つの発言につき1回、次の窓には{_v('human_words_shows')}まで。{_v('human_words_days')}で消す。"
+                "サブエージェントと別の機械の窓には出さない",
+        evidence="見せた印と結ばれた時刻（human_wordsのnudged_at・shown_count・settled_at）",
+        runs_by="発話と選択肢の答えを控えるhookと、どの道具の応答にも付く知らせ",
+        bound_to=(
+            "hook:UserPromptSubmit:user_prompt_submit_hook.py", "hook:PostToolUse:human_words_hook.py",
+            "server:src.middleware.human_words_middleware:HumanWordsMiddleware",
+        ),
+        works_on=_on(YES, PART, NO, NO), beta="human-words",
+        gap="Codexでは、選択肢の画面の答えは控えず、言った窓への確かめは次の発話でしか出ない",
+    ),
+    Row(
+        "lost-ask", "受け箱に入らなかった問いを返す", HAND,
+        when="add_askが断られた。または、作業を人待ちにしたのに、止める問いも人の条件も無い",
+        hands="断られた問いの中身と、通る直し方",
+        forbids=f"同じ窓の次の応答には1回だけ。{_v('lost_ask_days')}片づかなければ閉じる。無人の記録では控えず、出さない",
+        evidence="控えと片づき方（lost_asksのshown_at・settled_how）",
+        runs_by="断った応答・人待ちにした応答・同じ窓の次の応答・その作業を開いた応答",
+        bound_to=(
+            "server:src.middleware.lost_ask_middleware:LostAskCaptureMiddleware",
+            "server:src.middleware.lost_ask_middleware:LostAskNoticeMiddleware",
+        ),
+        works_on=_on(YES, YES, YES, YES),
+        gap=f"窓を見分けられない接続では、{_v('lost_ask_anonymous_minutes')}以内に断られた問いを自分の物とみなすので、別の窓の問いが混じりうる",
+    ),
+    Row(
+        "resent-writes", "接続が切れて返事の無かった記録を、送り直して渡す", HAND,
+        when="記録を足す道具の返事が来ないまま接続が切れ、つながり直した。書いた窓が閉じていれば、別の窓の起動器が送る",
+        hands="書いた中身をサーバーへ。窓には、送り直した件数・入らなかった理由を次の応答で1回",
+        forbids=f"番号の控えがある記録は二重に書かない（同じ中身のやり直しは{_v('resend_same_minutes')}以内）。書き換える道具は預からない",
+        evidence=f"番号の控え（write_receipts）と、手元のheld-writes（入らなかった物は{_v('resend_keep_days')}残す）",
+        runs_by="起動器と、番号を確かめるサーバー",
+        bound_to=(
+            "server:src.infra.held_writes:WriteKeeper", "server:src.middleware.held_writes_middleware:HeldWritesMiddleware",
+        ),
+        works_on=_on(YES, YES, NO, NO),
+        tell="接続が切れて失敗した書き込みは、送り直されない（入ったかを確かめてから書き直す）",
+    ),
+    Row(
+        "research-nudge", "調べものの途中で、要点を残すよう促す", HAND,
+        when=f"記録を残さずに、Web検索・ページ取得が{_v('research_calls')}続いた。{_v('research_gap_minutes')}空けば数え直す",
+        hands="要点を残す道具と、見た元・確かめ方の書き方",
+        forbids="1続きの調べものにつき1回だけで、呼び出しは止めない。サブエージェントは数えない",
+        evidence="促した時刻と残した時刻（research_runsのnudged_at・saved_at）",
+        runs_by="Web検索・ページ取得の前に動くhook",
+        bound_to=("hook:PreToolUse:research_nudge_hook.py",),
+        works_on=_on(YES, NO, NO, NO),
+        tell="調べものが続いても、要点を残す促しは出ない（途中でadd_logsに残す）",
+    ),
+    Row(
+        "lessons-on-checkin", "hookの無い窓へ、作業に近い教訓を渡す", HAND,
+        when="起動器を通らない窓が作業を開いた",
+        hands="題と説明に近い教訓と、人に「前に言った」と返されたときの申し出方",
+        forbids="hookが教訓を配る窓には付けない。教訓の配達を切っていれば、教訓は付けない",
+        evidence="教訓ごとの添えた回数（feedback_entriesのattached_count）",
+        runs_by="check_inの応答",
+        bound_to=("server:src.services.remote_window_service:attach",),
+        works_on=_on(NA, NA, NO, YES),
+        tell="躓きの教訓は届かない（get_feedback_entriesで引く）",
+    ),
+    Row(
+        "expired-records", "期限や前提の版が過ぎた記録に、印を付けて渡す", HAND,
+        when="終わりの日を過ぎた・前提のCALMの版が今と違う・どの版の話か分からない記録を、検索や作業を開いた応答で返す",
+        hands="過ぎた日・前提の版を書いた1行（validity_note）",
+        forbids="順位は変えず、隠さない。期限の書かれていない記録には付けない",
+        evidence="記録に付けた期限と版（record_validity）",
+        runs_by="記録を返す道具の応答",
+        bound_to=("tool:check_in", "tool:search", "tool:get_decisions", "tool:set_validity"),
+        works_on=_on(YES, YES, YES, YES),
+    ),
+    Row(
+        "tidy-handout", "溜まった片付けを、作業を開いた窓に1件渡す", HAND,
+        when=f"判定だけ残ったgoal・食い違ったままの決定が{_v('tidy_settle_days')}、返事の無い人待ちが{_v('wait_recheck_days')}動かない。"
+             "または、日数を過ぎても自動で閉じられない作業がある",
+        hands="対象の題と、片付ける道具の書き方",
+        forbids=f"同じ窓には{_v('tidy_window_hours')}に1件。同じ物は{_v('tidy_rest_days')}、残すと決めた物と{_v('tidy_tries')}渡した物は"
+                f"{_v('tidy_long_rest_days')}渡さない。サブエージェント・無人実行には出さない",
+        evidence="渡した時刻と結果（tidy_handoutsのshown_at・outcome）",
+        runs_by="窓の最初のcheck_inの応答。CALM_TIDY=0 で切れる",
+        bound_to=(
+            "server:src.services.tidy_service:take_with_conn", "server:src.middleware.tidy_middleware:TidyMiddleware",
+        ),
+        works_on=_on(YES, YES, YES, YES),
+        gap="時刻では動かない。窓を見分けられない接続は、まとめて1つの窓と数える",
     ),
     Row(
         "unattended-record", "誰も片づけない答えを、無人の記録へ渡す", HAND,
@@ -299,7 +468,7 @@ ROWS: tuple[Row, ...] = (
     Row(
         "restore-after-compact", "会話が縮んだ直後に、作業の立ち位置を渡す", HAND,
         when="会話の圧縮が終わった",
-        hands="入っている作業の題・状態・goalの次の一手と、会話の記録の場所",
+        hands="入っている作業の題・状態・goalの次の一手・結ばれていない人の言葉と、会話の記録の場所",
         forbids="Claude Codeでは、圧縮のほかの始まり方では出さない",
         evidence="会話の記録に残る、足した文",
         runs_by="会話の始まりに動くhook",
@@ -377,7 +546,7 @@ ROWS: tuple[Row, ...] = (
     Row(
         "settle-ask", "人の問いを片づける", END,
         when="答えを読み、決定に残すか、残さないと決めた",
-        hands="残す決定か、残さない理由",
+        hands="残す決定（人の答えなら効く範囲も）か、残さない理由",
         forbids="答えを読まずに片づけない。答えの無い問いは、取り下げか、答えになった記録で閉じる",
         evidence="振り分けの結果と時刻（asksのtriage・triaged_at）",
         runs_by="答えを引き取った窓が呼ぶresolve_ask・add_decisions",
@@ -396,11 +565,36 @@ ROWS: tuple[Row, ...] = (
         gap="期限は知らせるだけで、過ぎても自動では閉じない",
     ),
     Row(
+        "settle-conflict", "食い違う決定の組を決着させる", END,
+        when="どちらかの決定が置き換わった・取り下げられた、問いに答えが付いた、または返事が別の判定に書き直された",
+        hands="両方とも人が決めた決定なら、サーバーが受け箱へ問いを1件だけ積む。ほかは、直す側を返事の応答で伝える",
+        forbids="人が決めた決定と、誰が決めたか分からない決定は、Claudeの決定では置き換えない",
+        evidence="組の行と問い（conflict_pairsのask_id）",
+        runs_by="返事を書く窓が呼ぶreply_warning・add_decisions",
+        bound_to=("tool:reply_warning", "tool:add_decisions"),
+        works_on=_on(YES, YES, YES, YES),
+    ),
+    Row(
+        "window-ends", "動かない窓を、名簿で閉じる", END,
+        when=f"起動器が終わりを知らせた・起動器の心拍が途絶えた。または、心拍も道具の呼び出しも{_v('window_idle_minutes')}無い",
+        hands="閉じた理由。返していない警告は、返らなかった物として数える",
+        forbids="時間切れで閉じた窓は、次の呼び出しか心拍で開き直す",
+        evidence="閉じた時刻と理由（sessionsのended_at・ended_reason）",
+        runs_by="起動器の知らせと、道具の呼び出しのついでに走る掃除",
+        bound_to=(
+            "server:src.services.session_ledger_service:mark_ended",
+            "server:src.services.session_ledger_service:close_idle_sessions",
+        ),
+        works_on=_on(YES, YES, YES, PART),
+        gap="起動器を通らない接続のうち、接続のidも無い窓は名簿に載らない。遠隔の窓は、閉じても時間切れまで生きて見える",
+    ),
+    Row(
         "auto-close-oneoff", "一回きりの相談・調査を、自動で閉じる", END,
-        when=f"相談・調査だけの進行中の作業に、{_v('oneoff_close_days')}動きが無い",
+        when=f"相談・調査だけの進行中の作業が、{_v('oneoff_close_days')}進んでいない（題や説明の書き直しは進みに数えない）",
         hands="閉じた作業の題を、閉じた応答に載せる",
-        forbids="開いた問い・依存・満たされていない条件のある作業は閉じない",
-        evidence="自動で閉じた印（closed_by='auto'）",
+        forbids="開いた問い・依存・満たされていない条件のある作業は閉じない。"
+                f"{_v('touch_grace_days')}以内に触られたか、止まっているわけを書いたばかりの作業も閉じない",
+        evidence="自動で閉じた印（closed_by='auto'）と、開き直された時刻（auto_closes）",
         runs_by="check_inの応答を組むサーバー",
         bound_to=("server:src.services.oneoff_autoclose_service:close_stale_oneoffs_with_conn",),
         works_on=_on(YES, YES, YES, YES),
@@ -408,10 +602,11 @@ ROWS: tuple[Row, ...] = (
     ),
     Row(
         "auto-close-stale", "止まった作業を、自動で閉じる", END,
-        when=f"続いているプロジェクトでない分野の作業に、{_v('stale_close_days')}動きが無い",
+        when=f"続いているプロジェクトでない分野の作業が、{_v('stale_close_days')}進んでいない（題や説明の書き直しは進みに数えない）",
         hands="閉じた作業の題を、閉じた応答に載せる",
-        forbids="開いた問い・pin・未判定のgoal・未完了の作業とのつながりがあれば閉じない",
-        evidence="自動で閉じた印（closed_by='auto'）",
+        forbids="開いた問い・pin・未判定のgoal・未完了の作業とのつながりがあれば閉じない。"
+                f"{_v('touch_grace_days')}以内に触られたか、止まっているわけを書いたばかりの作業も閉じない",
+        evidence="自動で閉じた印（closed_by='auto'）と、開き直された時刻（auto_closes）",
         runs_by="check_inの応答を組むサーバー",
         bound_to=("server:src.services.oneoff_autoclose_service:close_stale_work_with_conn",),
         works_on=_on(YES, YES, YES, YES),
@@ -419,10 +614,11 @@ ROWS: tuple[Row, ...] = (
     ),
     Row(
         "auto-close-project", "続いているプロジェクトの止まった作業を、自動で閉じる", END,
-        when=f"作る仕事が4分の1以上の分野の作業に、{_v('project_close_days')}動きが無い",
+        when=f"作る仕事が4分の1以上の分野の作業が、{_v('project_close_days')}進んでいない（題や説明の書き直しは進みに数えない）",
         hands="閉じた作業の題を、閉じた応答に載せる",
-        forbids="開いた問い・pin・未判定のgoal・未完了の作業とのつながりがあるもの、CALM_AUTOCLOSE_KEEP_DOMAINSの分野は閉じない",
-        evidence="自動で閉じた印（closed_by='auto'）",
+        forbids="開いた問い・pin・未判定のgoal・未完了の作業とのつながりがあるもの、CALM_AUTOCLOSE_KEEP_DOMAINSの分野は閉じない。"
+                f"{_v('touch_grace_days')}以内に触られたか、止まっているわけを書いたばかりの作業も閉じない",
+        evidence="自動で閉じた印（closed_by='auto'）と、開き直された時刻（auto_closes）",
         runs_by="check_inの応答を組むサーバー",
         bound_to=("server:src.services.oneoff_autoclose_service:close_project_stale_work_with_conn",),
         works_on=_on(YES, YES, YES, YES),

@@ -13,6 +13,7 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
 import src.main as main
+from src.db import init_database
 from src.infra.session_identity import BRIDGE_SESSION_HEADER
 
 
@@ -67,3 +68,21 @@ def test_connection_without_launcher_gets_the_hookless_line_before_the_question_
     assert main._HOOKLESS_LINE + main._HOOKLESS_BEFORE in text
     assert "- いつもの振る舞い" in text
     assert text == main.build_instructions_with_habits(["いつもの振る舞い"], hookless=True)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+def test_only_a_connection_without_launcher_gets_the_way_to_report_when_opening_work(server_url, mode):
+    init_database()
+
+    def open_work(headers: dict | None) -> dict:
+        async def _run():
+            async with Client(StreamableHttpTransport(server_url, headers=headers or {}), mode=mode) as client:
+                result = await client.call_tool(
+                    "add_activity", {"title": "書き出しを直す", "description": "説明", "tags": ["domain:t", "intent:discuss"]}
+                )
+                return result.structured_content["check_in_result"]["control"]
+
+        return asyncio.run(_run())
+
+    assert "report_signal(" in open_work(None)["remote_window"]["when_told_again"]
+    assert "remote_window" not in open_work({BRIDGE_SESSION_HEADER: "bridge-1"})

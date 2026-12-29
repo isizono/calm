@@ -2,7 +2,7 @@
 
 Codexは~/.claude/rulesを読まないため、どのsourceでも常時の振る舞いの全文を出す。
 sourceがcompactのときは、check_in済みアクティビティの題名・状態・goalのlabelと
-次の一手、transcript pathを出す（transcript pathはsync-memoryのステップ5が使う）。
+次の一手、人が言ってまだ記録に結ばれていない言葉、transcript pathを出す（transcript pathはsync-memoryのステップ5が使う）。
 Claude Codeでは、それ以外のsourceは何も出さない。DBが無い・壊れている場合も無言で正常終了する。
 """
 import json
@@ -55,6 +55,16 @@ def _activity_lines(activity_id: int) -> list[str]:
     return lines
 
 
+def _unrecorded_words(session_id: str) -> list[str]:
+    """圧縮の前に人が言って、まだ記録に結ばれていない言葉。読めなければ空リスト。"""
+    try:
+        from hooks.human_words_hook import after_compact_lines
+
+        return after_compact_lines(session_id)
+    except Exception:
+        return []
+
+
 def _habit_lines() -> list[str]:
     """常時の振る舞いの全文と、それ以外の題の一覧（大きすぎるときは件数）。読めなければ空リスト。"""
     if is_remote_connection():
@@ -103,6 +113,7 @@ def build_context(
         activity_id = HookState(session_id).get_checked_in_activity()
         if activity_id is not None:
             lines.extend(_activity_lines(activity_id))
+        lines.extend(_unrecorded_words(session_id))
     if transcript_path:
         lines.append(f"このセッションのtranscript path: {transcript_path}")
     return "\n".join(lines)

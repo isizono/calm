@@ -38,7 +38,9 @@ def main() -> None:
 
             if os.environ.get("HOOK_STATE_DIR"):
                 HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
-            reason = recheck_questions(HookState(session_id), questions, harness, data.get("transcript_path"))
+            reason = recheck_questions(
+                HookState(session_id), questions, harness, data.get("transcript_path"), data.get("cwd")
+            )
     except Exception as e:
         print(f"ask_recheck_hook.py error: {e!r}", file=sys.stderr)
         try_capture_signal(kind="machine_error", source="hook:ask_recheck", summary=str(e)[:200])

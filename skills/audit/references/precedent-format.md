@@ -88,12 +88,22 @@ reason 本文の末尾に、行頭見出しで始まる節を置く。見出し�
 material が自身の検証アンカーを機械可読に持てる）。material 側は他の3節
 （却下案・適用条件・適用外）を対象としない。
 
-パーサ（`parse_precedent_sections`）は type 非依存にテキストを受け取るため、
-material の content をそのまま渡せば同じ構造を得られる。ただし **material の
-読み出し面（`get_material` / search の material 分岐）に precedent を付与する処理は
-現時点で未実装である**。したがって現状は material の content に検証行を書いても
-読み出しレスポンスには反映されない。付与を有効にするには読み出し側で
-`attach_precedent` 相当を material の content に対して呼ぶ実装が別途必要になる。
+**調べた結果の material** は、結論ごとに1行、見た元と確かめ方を書く:
+
+```
+検証:
+- <結論> / <見た元> / <試した か 記事の主張> / <見た日 YYYY-MM-DD>
+- <変わりやすい物の結論> / <見た元> / 記事の主張 / <見た日 YYYY-MM-DD> / 確かめ直す日 <YYYY-MM-DD>
+```
+
+- 区切りは前後に空白を置いた `/`（URLの中の `/` では切らない）か全角の `／`
+- 「試した」は自分で動かして確かめた物だけに使い、読んだだけの物は「記事の主張」とする
+- 確かめ直す日は、価格・版・制限のように変わりやすい物にだけ付ける。過ぎても失効はしない
+
+この形の行は `precedent_pure.py` の `parse_evidence` が読み、`evidence_missing` が欠けている物を返す。
+material の読み出し面（`search`・`check_in`・`get_material`・`get_by_ids`）には、日付のある検証行が
+あるときだけ `evidence_age`（見た日からの日数・確かめ直す日・試した行と記事の主張の行の数を1行にした文）が
+付く。precedent（コンパクト形）は material には付かない。
 
 ## 4. 近似見出し（表記ゆれ）
 

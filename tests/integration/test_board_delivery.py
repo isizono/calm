@@ -218,6 +218,44 @@ def test_connection_without_identity_receives_when_it_opens_the_work(window, sce
     assert call(window, None, "check_in", {"activity_id": scene["home"]}) is None
 
 
+# ---- 掲示板でしか呼べない窓 ----
+
+
+def _codex_in(activity_id: int, session_id: str = "codex") -> str:
+    """Codexの窓を入れ、名簿に出る別名を返す。"""
+    entered(session_id, activity_id, harness="codex")
+    sql("UPDATE sessions SET last_heartbeat_at = CURRENT_TIMESTAMP")
+    row = next(s for s in main.get_sessions()["sessions"] if s["harness"] == "codex")
+    assert row["name"] is None
+    return row["alias"]
+
+
+@pytest.mark.parametrize("place", ["home", "elsewhere"])
+def test_codex_window_called_by_its_roster_alias_is_asked_without_waiting(window, scene, place):
+    alias = _codex_in(scene[place])
+    entered("same-work", scene[place], talk="talk-same")
+    q = post(scene["board"], "asker", "どっち？", content="AとBのどちらにするか", question_to=alias)
+
+    assert call(window, "asker") is None
+    # 同じ作業の別の窓が、呼ばれた窓より先に受け取らない
+    assert call(window, "same-work") is None
+    notice = call(window, "codex")
+
+    assert "AとBのどちらにするか" in notice and delivery.MATCH_REASONS["called"] in notice
+    assert "分返事が無い" not in notice
+    assert call(window, "codex") is None
+    post(scene["board"], "codex", "A", reply_to=q)
+    assert "「A」" in call(window, "asker")
+
+
+def test_question_for_a_silent_codex_window_goes_to_the_same_work_after_a_while(window, scene):
+    q = post(scene["board"], "asker", "どっち？", question_to=_codex_in(scene["elsewhere"]))
+    assert call(window, "other") is None
+    aged(q, board_service.ROUTE_AFTER_MINUTES + 1)
+
+    assert "どっち？" in call(window, "other")
+
+
 # ---- 答えの頼み ----
 
 
