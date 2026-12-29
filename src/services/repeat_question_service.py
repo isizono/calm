@@ -185,12 +185,16 @@ def _wrong_replies(conn: sqlite3.Connection, refs: list[tuple[str, int]], activi
         others = [d for d in decisions if d != did]
         acts = direct | set(warning_service._activities_of_decisions(conn, others))
         rows = conn.execute(
-            "SELECT id, role, activity_id, verdict, reason FROM warnings WHERE decision_id = ? ORDER BY id", (did,)
+            "SELECT id, role, activity_id, verdict, reason, near_decision_id FROM warnings "
+            "WHERE decision_id = ? ORDER BY id",
+            (did,),
         ).fetchall()
+        # 近い決定との関係の欄は、その相手の決定が食い違いの当事者のときだけ見る
+        hit = [r for r in rows if r["near_decision_id"] in others]
         partners = [r for r in rows if r["role"] == "partner" and r["activity_id"] in acts]
-        if not partners:
-            continue
-        for r in [r for r in rows if r["role"] == "writer"] + partners:
+        if partners:
+            hit += [r for r in rows if r["role"] == "writer" and r["near_decision_id"] is None] + partners
+        for r in hit:
             if r["verdict"] == "compatible":
                 out[r["id"]] = {"warning_id": r["id"], "reason": r["reason"]}
     return list(out.values())

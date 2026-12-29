@@ -518,8 +518,9 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
 - 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
 - 取り下げの印と開き直しの跡の列（0105 追加、すべて NULL 可）: `withdraw_kind` は `'obsolete'`（人の答えがもう要らないと Claude が判断して閉じた）だけを CHECK制約で許し、印の無い取り下げは NULL のまま。`withdrawn_blocks` は取り下げた時点で `ask_blocks` にあった activity id の JSON 配列で、withdraw が `ask_blocks` の行を消しても、開き直すときにどの作業を止めていたかへ戻せるように残す。開き直し（`resolve_ask(action="reopen")`）は status を open に戻して withdrawn_* の列を空にし、打ち消した取り下げの理由を `reopened_from`（印があれば `[obsolete] 理由`）、日時を `reopened_at`、操作したセッションを `reopened_session_id` に残す。開き直すたびに上書きするので、残るのは直近の1回分だけ。0105 適用前に取り下げた行は `withdrawn_blocks` が NULL で、開き直しても作業との結びは戻らない
+- 問いの型と答え方の列（0130 追加）: `ask_type`・`risks`・`answer_signal`・`signal_at`・`settled_by_line`。§3.53 参照
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）、0105_asks_withdraw_kind（withdraw_kind/withdrawn_blocks/reopened_at/reopened_session_id/reopened_from列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）、0105_asks_withdraw_kind（withdraw_kind/withdrawn_blocks/reopened_at/reopened_session_id/reopened_from列）、0130_add_ask_type_lines（ask_type/risks/answer_signal/signal_at/settled_by_line列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
@@ -790,7 +791,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
 - `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
+- `near_decision_id`は、書いた窓の欄（`role='writer'`）のうち、近い決定1件との関係を返してもらう欄が指す決定（`mcp-tools.md` 4.1t節）。新しい決定1件に近い決定の数だけ行を置く。`verdict`は`supersede`か`compatible`だけで、「関係ない」は`off_target`の印で分ける。`match_kind`はNULL。`obsolete_*`は、2つの決定のどちらかが取り下げか置き換えになれば付く。NULLの行が、食い違うかもしれない作業の欄
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes, 0132_warnings_near_decision
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -804,9 +807,12 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 閉じた記録は`closed_by_type`（`log` / `decision`）と`closed_by_id`。その記録が取り下げられている間、問いは開いているものとして扱う（もう一度閉じられる）。取り下げられた問いは、返事先にも閉じる対象にもできない
 - 持つのは最後に閉じた記録だけ。取り下げと閉じ直しを重ねた後に古い閉じた記録を戻しても、閉じた状態には戻らない（開いている側に倒れる）
 - エクスポート/インポートでは印を運ばない（取り込んだ先ではふつうのログになる）
+- `reply_by`は返事を待つ期限（0129より前の問いはNULLで、期限も答えの頼みも無い）。`reply_by_told_at`は期限を過ぎたと知らせた時刻
+- `routed_activity_id`・`routed_match`・`routed_at`は、返事の無い問いの答えを頼む作業と、選んだ理由・時刻。近い作業が無ければ`routed_at`だけが入る。頼みを届けた時刻と窓は`request_delivered_at`・`request_delivered_session_id`
+- `board_replies`の`session_id`は返事を書いたセッション、`delivered_at`・`delivered_session_id`は問いの側に届けた時刻と窓（窓を見分けられない接続なら空文字。0129より前の返事は時刻だけを埋めてあり、応答には載せないが、待っている窓を起こす・記録役が引き取る対象には残る）。知らせの中身は`mcp-tools.md` §4.1q
 - 誰が閉じてよいかはDBでもツールでも縛らない（問いを出した側か作業を引き継いだ側が閉じるという決まりは`skills/board`）。閉じたセッションは`closed_session_id`に残る
 
-関連 migration: 0111_add_board_questions
+関連 migration: 0111_add_board_questions, 0129_board_deliveries
 
 カラム一覧・インデックス: `db-schema-tables.md` の `board_questions`・`board_replies` 節参照。
 
@@ -887,6 +893,21 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0120_add_fix_checks
 
 カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
+
+### 3.53 asks の問いの型と答え方の列
+
+聞く・聞かないの線（`src/services/ask_lines.py`、`mcp-tools.md` §4.1r）のために`asks`に足した列。線そのものは保存せず、読むたびにこの列から数える。
+
+補足:
+- `ask_type`: 積むClaudeが選んだ型。9つの値をCHECK制約で固定する。NULLは型の無い問い（自動で積んだ問い・メタask・その場の問い・0130より前の行）
+- `risks`: `irreversible`・`external`・`cost`のうち当てはまるもののJSON配列。`[]`は「どれも当てはまらない」と書かれた印、NULLは書かれていない。値の検査はサービス層で行う
+- `answer_signal`・`signal_at`: 人の答え方（5つの値をCHECK制約で固定）と、それが出た時刻。NULLは数えない。取り下げを開き直す（reopen）と両方NULLに戻す
+- `settled_by_line`: 1なら、人に聞かずおすすめで答え済みにした問い。人が直したら`answer_signal`が`overrode`になる（印は残る）
+- 0130より前の行は埋めない
+
+関連 migration: 0130_add_ask_type_lines
+
+カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
 ### 3.54 待ちの確かめ方の列（goal_conditions / activities）
 

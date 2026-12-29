@@ -14,7 +14,8 @@
   （ask_waiter_hook.py）が、作業・セッション・世代・ターンを終えた時刻を書き、
   ポーリングのたびに生存の印（beat）を更新する。抜けるときに自分の行を消す
 - askごとの引き取りの印（ask_claims/<ask id>）と、掲示板の投稿ごとの印
-  （board_claims/<ログid>。番号がaskと重なるので分ける）: 起こす側が排他作成で取る。
+  （board_claims/<ログid>。番号がaskと重なるので分ける）、期限を過ぎた問いごとの印
+  （board_due_claims/<問いのログid>）: 起こす側が排他作成で取る。
   取れた1つだけが起こすので、同じ回答・投稿で2つの窓が起きない
 - 作業に関係なく引き取ったaskの控え（ask_idle/<ask id>、中身は「セッション\n時刻」）:
   片づくか印を戻すまで残す。印を戻す判定はこの控えだけを読む
@@ -177,6 +178,14 @@ def is_claimed(ask_id: int, kind: str = "ask") -> bool:
     return _claim_path(ask_id, kind).exists()
 
 
+def claimed_by(ask_id: int, kind: str = "ask") -> str | None:
+    """引き取りの印の持ち主（会話のセッションid）。印が無ければNone。"""
+    try:
+        return _claim_path(ask_id, kind).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
 def claim(ask_id: int, session_id: str, kind: str = "ask", *, idle_at: float | None = None) -> bool:
     """このask（kind="board"なら掲示板の投稿）で起こす役を取る。既に誰かが取っていればFalse。"""
     try:
@@ -315,7 +324,7 @@ def mark_delivered_best_effort(state, ask_ids: list[int]) -> None:
 
 def cleanup_claims(now: float | None = None) -> None:
     now = time.time() if now is None else now
-    for name in ("ask_claims", "board_claims", "ask_idle", "board_read", "unattended_done"):
+    for name in ("ask_claims", "board_claims", "board_due_claims", "ask_idle", "board_read", "unattended_done"):
         try:
             for f in _dir(name).iterdir():
                 try:

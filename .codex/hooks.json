@@ -67,6 +67,15 @@
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/codex_run.sh\" hooks/feedback_hook.py"
           }
         ]
+      },
+      {
+        "matcher": "Bash|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/codex_run.sh\" hooks/stop_notice_hook.py"
+          }
+        ]
       }
     ],
     "PostToolUse": [

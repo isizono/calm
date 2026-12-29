@@ -8,6 +8,7 @@ from src.services import (
     board_service,
     done_check_service,
     human_voice,
+    near_decision_service,
     own_rule_writes,
     subject_service,
     wait_evidence_service,
@@ -116,7 +117,9 @@ _ITEM_KEYS = (
 )
 
 
-def add_decisions(items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True) -> dict:
+def add_decisions(
+    items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True, ask_relations: bool = False
+) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
 
@@ -167,6 +170,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
             （呼び出し側が宛先を決めて欄を置くとき）
+        ask_relations: Trueなら近い生きた決定ごとに返事の欄を置き、created要素のnear_decisionsに載せる。
+            応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -211,7 +216,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
         }
 
     # ask_service は decision_service を import しているため遅延 import にする
-    from src.services import ask_service
+    from src.services import ask_lines, ask_service
 
     created: list[dict[str, Any]] = []
     errors = []
@@ -367,6 +372,13 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                     )
                     if judgment else []
                 )
+                # 人が、聞かずにおすすめで決めたことを直したなら、その型をまた人に聞く側に戻す
+                asking_again = (
+                    ask_lines.record_correction_with_conn(
+                        conn, decision_id, [j["ask_id"] for j in judged_asks], judgment["chosen"]
+                    )
+                    if judgment and judgment["decided_by"] == "human" else []
+                )
 
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
@@ -441,6 +453,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if asking_again:
+                    created_item["asking_again"] = asking_again
                 if supersedes:
                     created_item["supersedes"] = supersedes
                     if pins_transferred:
@@ -549,6 +563,19 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                 if is_human:
                     from src.services import repeat_question_service
                     repeat_question_service.attach_from_answer(conn, c, c["decision_id"], caller_session_id)
+                if ask_relations:
+                    try:
+                        if near := near_decision_service.open_choices(
+                            conn, c["decision_id"], c["topic_id"], embedding=rec["embedding"], human_voice=is_human,
+                            writer_session_id=caller_session_id, exclude_ids=created_ids,
+                            explain=not any("near_decisions" in x for x in created),
+                        ):
+                            c["near_decisions"] = near
+                        conn.commit()
+                    except Exception:  # noqa: BLE001 添え物。候補探しに失敗しても応答は返す
+                        conn.rollback()
+                        c.pop("near_decisions", None)
+                        logger.warning("near_decision_service.open_choices failed", exc_info=True)
                 if not open_warnings:
                     continue
                 try:
@@ -565,7 +592,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
                     c["conflict_check"] = {"state": "確かめ中", "partners": partners}
                     # 人が置き換えた決定では書いた窓の返事は作った時点で済んでいる。済んだ返事を求めない
                     if conn.execute(
-                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND replied_at IS NULL",
+                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL "
+                        "AND replied_at IS NULL",
                         (c["decision_id"],),
                     ).fetchone():
                         # 窓の識別が無い接続には次からの応答で届けられないので、返事待ちの文をここに置く
