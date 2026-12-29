@@ -94,6 +94,22 @@ _CUES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
     )
 )
 
+# 記録の整理が会話の全文を読み返すときの型。合図の型に緩い型を足す。緩い型は関係の無い発話にも当たるので、
+# 発話の時点では使わない。
+# 当たった発話は候補になるだけで、台帳に積むかは前の答えと突き合わせて決める
+REPEAT_SCAN_PATTERNS = (
+    *(p for kind, patterns in _CUES if kind != "custom:silent_decision" for p in patterns),
+    *(re.compile(p) for p in (
+        r"聞かないで|聞くな|聞かなくて(?:いい|も)|わざわざ聞|聞くこと(?:じゃ|では)ない",
+        r"(?<![名お午直手])前(?:に|も|にも)(?:言|話|決|伝|書)|さっき(?:も)?(?:言|話|決|伝|書)|昨日(?:も)?(?:言|話|決|伝|書)",
+        r"忘れ(?:た(?!ら)|て(?:る|ない|た(?!ら)))",
+        r"記録(?:を)?(?:見て|読んで|引いて|に残って)",
+        r"もう(?:やった|終わった|済んだ|送った|決めた|伝えた)(?!ら)",
+        # 発話の合図では頼みと見分けにくいので外している言い方
+        r"言わせないで|答えさせないで|何[度回]も(?:聞|言|答え|説明)|また(?:同じ(?:話|質問|問い|こと)|聞)",
+    )),
+)
+
 _ROUTE = (
     'context の route は A=記録に無かった（引いても出ない）、B=記録はあったがこの窓に届いていなかった、'
     'C=届く所にあったのに見なかった。search で前の答えを引いてから決める。'
@@ -189,6 +205,11 @@ def match_breach(prompt: str | None) -> str | None:
         if any(p.search(prompt) for p in patterns):
             return kind
     return None
+
+
+def is_repeat_complaint(text: str) -> bool:
+    """二度言わされた・人が先に食い違いを見つけたという訴えか。黙って決めたという訴えを兼ねていても当たる。"""
+    return any(p.search(text) for kind, patterns in _CUES if kind != "custom:silent_decision" for p in patterns)
 
 
 def breach_cue_text(prompt: str | None) -> str | None:
