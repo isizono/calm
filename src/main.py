@@ -636,11 +636,11 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
 
     呼び出し前に decision-record skill の判断ガイドを通すこと。
 
-    items: 決定事項の配列。各要素は
+    items: 各要素は
         - topic_id (int, 必須)
         - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
-          docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
+          docs/precedent-format.md）。「該当なし」の空項目は書かない
         - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
         - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
@@ -654,7 +654,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - closes_questions (list[int]): add_logsと同じ
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
-        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
+        related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・repeat_question（二度聞き）が付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
@@ -2646,18 +2646,25 @@ def roll_dice(sides: int = 10) -> dict:
 
 
 @mcp.tool()
-def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
+def reply_warning(warning_id: int, verdict: str, reason: str, against: int | None = None) -> dict:
     """食い違いの警告に返事を書く。書き方は返事待ちの文にある。"""
-    from src.services import warning_service
+    from src.services import conflict_service, warning_service
+    from src.services.condition_resolution import notify_answered_asks
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         try:
-            result = warning_service.reply(conn, warning_id, verdict, reason, get_caller_session_id())
+            # 同じ組に2つの窓が同時に返しても、問いが2件にならないようにする
+            conn.execute("BEGIN IMMEDIATE")
+            result = warning_service.reply(conn, warning_id, verdict, reason, get_caller_session_id(), against)
         except ValueError as e:
             return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
         except LookupError as e:
             return {"error": {"code": "NOT_FOUND", "message": str(e)}}
         conn.commit()
+    settled = result.get("conflict", {})
+    notify_answered_asks(settled.pop("_notify", []))
+    if settled.get("ask", {}).get("state") == "filed":
+        conflict_service.embed_question(settled["ask"]["ask_id"])
     return result
 
 

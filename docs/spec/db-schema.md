@@ -788,7 +788,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
 - `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
+- `rechecked`は、あとから照らし直して（§3.55）置いた、書いた窓の欄の印。1つの決定に書いた窓の欄が2行あることがあり、外れの率は新しい方で見る
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes, 0134_conflict_pairs
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -885,6 +887,24 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0120_add_fix_checks
 
 カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
+
+### 3.55 conflict_pairs / conflict_replies / conflict_rechecks
+
+食い違う（か置き換える）と返った決定の組と、その返事、照らし直しの待ち（`src/services/conflict_service.py`・`conflict_recheck_service.py`、`mcp-tools.md` §4.1v）。
+
+補足:
+- `conflict_pairs`は1組1行で、番号の小さい決定（先に書いた側）を`earlier_*`、大きい決定を`later_*`に置く。`*_activity_id`はそれぞれの側の作業で、分からなければNULL
+- `ask_id`は受け箱に積んだ人への問い。両方とも人が決めた組にだけ付く
+- 決着したかは列に持たず、決定の取り下げ・置き換えと問いの状態から導く。`aligned_at`だけは、決定も問いも動かさずに「食い違わない」と返し直して決着した印で、また食い違うと返ればNULLに戻す
+- `notice_*`は、先に書いた側の作業へ届ける結果の1行（判定・理由・置いた時刻）と、届いた時刻・窓
+- `turn_ended_at`は直す側の窓が直さずにターンを終えた時刻で、促したら（`nudged_at`・`nudged_session_id`）NULLに戻す
+- `conflict_replies`は組 × 警告で1行。`decision_id`は返した窓の側の決定、`linked`はこの返事で置き換えの印を張ったこと（書き直せば外す）
+- `conflict_rechecks`は相手を探し切れなかった決定。`cause`は`unsearched`（探せなかった）か`cut`（上限で見ていない作業が残る）。照らし終えた・決定が取り下げか置き換えになった・5回試した・14日過ぎた行は消す
+- エクスポート/インポートでは運ばない（窓のやり取りなので）
+
+関連 migration: 0134_conflict_pairs
+
+カラム一覧・インデックス: `db-schema-tables.md` の `conflict_pairs`・`conflict_replies`・`conflict_rechecks` 節参照。
 
 ## 4. 関係メカニズム
 

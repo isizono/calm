@@ -18,6 +18,7 @@ import logging
 import re
 import sqlite3
 import time
+from collections.abc import Collection
 
 from src import config
 from src.services import signal_service
@@ -105,11 +106,13 @@ _VERDICT_LABEL = {
 }
 
 _HOW_TO_SETTLE = (
-    "決め方: conflict（両方が同時には成り立たない）のとき、両方とも人が決めたことなら人に1つだけ聞く"
-    "（ほかの窓が先に聞いていれば、その問いに自分の側の事情を足す）。片方がClaudeの判断だけなら、"
-    "Claudeの側を直して合わせ、人には聞かない。人が前の決定をやめると言っているなら、書いた窓は "
-    "supersede と返し、人には聞かない。compatible（関わる話だが両立する）か off_target（関係ない作業に当たっている）なら人に何も聞かずに続ける。"
-    "unverifiable なら足りない物を reason に書く。人に聞くのは裏が取れた食い違いだけで、聞くときも先に reply_warning で返事を書いてから聞く"
+    "決め方: conflict（両方が同時には成り立たない）と supersede には、against に相手の決定の番号を付ける"
+    "（決定に残っていなければ0）。両方とも人が決めたことなら、CALMが人の受け箱に問いを1件だけ積み、"
+    "後の返事はその問いに事情として足す。会話では人に聞かない。片方がClaudeの判断だけなら、"
+    "Claudeの側を直して合わせ、人には聞かない。両方ともClaudeの判断なら後から書いた側が直し、"
+    "進む方向や本人の望みに関わる話だけ add_ask で1つ聞く。人が前の決定をやめると言っているなら、書いた窓は "
+    "supersede と返し（置き換えの印も付く）、人には聞かない。compatible（関わる話だが両立する）か off_target（関係ない作業に当たっている）なら人に何も聞かずに続ける。"
+    "unverifiable なら足りない物を reason に書く"
 )
 
 
@@ -149,12 +152,18 @@ def find_partners(
     writer_activity_id: int | None,
     embedding: list[float] | None,
     supersedes: list[int] | None = None,
+    known: Collection[int] = (),
+    report: dict | None = None,
 ) -> dict[int, str]:
     """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）と、見つけた条件（match_kind）。
 
     同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（near_limit 件まで）。
+    known の作業は相手にしない（照らし直すとき、もう欄のある作業を除く）。report を渡すと、記録の近さで探せなかった
+    （unsearched）か、上限で切って見ていない作業の数（cut。外れが多くて絞ったときは数えない）を入れる。
     """
-    exclude = {writer_activity_id} if writer_activity_id else set()
+    exclude = {writer_activity_id, *known} - {None}
+    report = {} if report is None else report
+    report.update(unsearched=embedding is None, cut=0)
     partners: dict[int, str] = {}
 
     def take(kind: str, ids: list[int], limit: int | None = None) -> None:
@@ -179,7 +188,10 @@ def find_partners(
         for r in near:
             ids = [r["id"]] if r["type"] == "activity" else _activities_of_decisions(conn, [r["id"]])
             ordered.extend(i for i in ids if i not in ordered)
-        take("near", ordered, near_limit(conn))
+        limit = near_limit(conn)
+        take("near", ordered, limit)
+        if limit == OUTSIDE_LINE_LIMIT:
+            report["cut"] = len(_open_activities(conn, [i for i in ordered if i not in exclude and i not in partners]))
     return partners
 
 
@@ -188,7 +200,8 @@ def _off_target_counts(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
     rows = conn.execute(
         f"""
         SELECT p.match_kind, SUM(CASE WHEN p.replied_at IS NOT NULL THEN p.off_target ELSE w.off_target END), COUNT(*)
-        FROM warnings p JOIN warnings w ON w.decision_id = p.decision_id AND w.role = 'writer'
+        FROM warnings p JOIN warnings w ON w.id = (
+            SELECT MAX(id) FROM warnings WHERE decision_id = p.decision_id AND role = 'writer')
         WHERE p.role = 'partner' AND p.match_kind IS NOT NULL AND p.created_at >= datetime('now', '-{STATS_DAYS} days')
           AND (p.replied_at IS NOT NULL OR (w.replied_at IS NOT NULL AND w.verdict != 'supersede'))
         GROUP BY p.match_kind
@@ -314,12 +327,13 @@ def open_for_decision(
     human_voice: bool,
     writer_session_id: str | None,
     supersedes: list[int] | None = None,
+    report: dict | None = None,
 ) -> list[str]:
-    """Xの相手を探して返事の欄を置く。相手の作業の題を返す（相手がいなければ空で、何も置かない）。"""
+    """Xの相手を探して返事の欄を置く。相手の作業の題を返す（相手がいなければ空で、何も置かない）。report は find_partners と同じ。"""
     settle_silent(conn)
     writer_activity = activity_for_session(conn, writer_session_id)
     writer_window = window_kind(conn, writer_session_id)
-    partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes)
+    partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes, report=report)
     if not partners:
         return []
     if human_voice and supersedes:
@@ -342,6 +356,13 @@ def open_for_decision(
             """,
             (decision_id, writer_activity, writer_session_id, int(human_voice), writer_window, unknown, unknown),
         )
+    return add_partner_rows(conn, decision_id, partners, human_voice=human_voice, writer_session_id=writer_session_id)
+
+
+def add_partner_rows(
+    conn: sqlite3.Connection, decision_id: int, partners: dict[int, str], *, human_voice: bool, writer_session_id: str | None
+) -> list[str]:
+    """相手の作業ごとに返事の欄を置き、作業の題を返す。"""
     # 相手の欄は人の声の決定でだけ相手に届け、数える。印の無い決定では書いた窓に相手を見せるためだけに置く
     live: dict[int, list[str]] = {}
     for r in live_session_rows(conn):
@@ -427,6 +448,8 @@ def render_unreachable(targets: list[dict]) -> str:
 
 def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> list[dict]:
     """この窓が返事を書くべき警告（check_in先の作業に宛てたものと、自分が書いた決定のもの）。"""
+    from src.services import conflict_service
+
     if not session_id:
         return []
     activity_id = activity_for_session(conn, session_id)
@@ -469,6 +492,7 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
             item["partners"] = _partners(conn, r[2])
             item["unreachable"] = unreachable_partners(conn, r[2])
         item["replies"] = _replies(conn, r[2], exclude_id=r[0])
+        item["questions"] = conflict_service.question_lines(conn, r[2])
         out.append(item)
     return out
 
@@ -548,7 +572,10 @@ def render(items: list[dict]) -> str:
             lines.append(f'  ほかの窓の返事: {rep["from"]}は「{rep["verdict"]}」（{rep["reason"]}）')
         if it.get("unreachable"):
             lines.append("  " + render_unreachable(it["unreachable"]))
-        lines.append(f'  返事: reply_warning(warning_id={it["warning_id"]}, verdict="{verdicts}", reason="<1文>")')
+        lines.extend(f"  {q}" for q in it.get("questions", []))
+        lines.append(
+            f'  返事: reply_warning(warning_id={it["warning_id"]}, verdict="{verdicts}", reason="<1文>", against=<相手の決定>)'
+        )
         if it.get("ended_turn"):
             lines.append(
                 f'  前のターンで人にもう答えていたなら: reply_warning(warning_id={it["warning_id"]}, '
@@ -687,15 +714,22 @@ def render_wake(items: list[dict]) -> str:
     return f"{WAKE_HEAD}\n{render(items)}"
 
 
-def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, session_id: str | None) -> dict:
-    """返事の欄に返事を書く。書き直しもできる。同じ決定のほかの返事を返す。"""
+def reply(
+    conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, session_id: str | None, against: int | None = None
+) -> dict:
+    """返事の欄に返事を書く。書き直しもできる。同じ決定のほかの返事を返す。
+
+    against: 食い違う（置き換える）相手の決定。相手の前提が決定に残っていなければ 0。
+    """
+    from src.services import conflict_service
+
     if verdict not in _ACCEPTED:
         raise ValueError(f"verdict は {', '.join(_ACCEPTED)} のどれか")
     if not reason or not reason.strip():
         raise ValueError("reason に1文を書く")
     row = conn.execute(
         "SELECT role, decision_id, session_id, activity_id, delivered_at, replied_at, delivered_session_id, "
-        "woken_session_id FROM warnings WHERE id = ?",
+        "woken_session_id, human_words, human_voice FROM warnings WHERE id = ?",
         (warning_id,),
     ).fetchone()
     if row is None:
@@ -712,6 +746,8 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
             ).fetchone()
             if held is None:
                 raise ValueError("この欄に返せるのは宛先の作業に check_in している窓だけ")
+    settles = row[8] is None and verdict != IN_CONVERSATION
+    others = conflict_service.check_against(conn, row[1], verdict, against, human_voice=bool(row[9])) if settles else []
     if verdict == IN_CONVERSATION:
         if row[5] is not None:
             raise ValueError("この欄にはもう返事がある")
@@ -733,7 +769,13 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
         )
     if session_id is not None:
         conn.execute("UPDATE warnings SET window_kind = ? WHERE id = ?", (window_kind(conn, session_id), warning_id))
-    return {"warning_id": warning_id, "verdict": verdict, "other_replies": _replies(conn, row[1], exclude_id=warning_id)}
+    out = {"warning_id": warning_id, "verdict": verdict, "other_replies": _replies(conn, row[1], exclude_id=warning_id)}
+    if settles and (settled := conflict_service.record_reply(
+        conn, warning_id, verdict, reason.strip(), others, session_id,
+        unrecorded=verdict == "conflict" and against == 0,
+    )):
+        out["conflict"] = settled
+    return out
 
 
 _GRAM = 3
@@ -885,6 +927,14 @@ def count_unanswered_for_cli(cli_session_id: str, activity_id: int | None, reque
         settle_silent(conn)
         n = count_unanswered(conn, ids, activity_id, request=request)
         conn.commit()
+        from src.services import conflict_service
+
+        try:
+            conflict_service.mark_turn_end(conn, ids)
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            logger.warning("mark_turn_end failed", exc_info=True)
     return n
 
 

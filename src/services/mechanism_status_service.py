@@ -342,6 +342,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
+        "conflict-nudges", "食い違うと返したまま直していない窓への促し", "server",
+        _table_counts("conflict_pairs", "nudged_session_id", "nudged_at", where="nudged_at IS NOT NULL"),
+    ),
+    Mechanism(
         "asks", "人への問い", "server",
         _table_counts("asks", "first_seen_session_id", "first_seen_at", where=_INBOX_ASK, used="answered_at"),
     ),

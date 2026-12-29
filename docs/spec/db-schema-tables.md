@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0123）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0134）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -559,6 +559,125 @@ CREATE TABLE close_answers (
     session_id TEXT,
     outcome TEXT NOT NULL CHECK (outcome IN ('answered', 'none', 'refused')),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### conflict_pairs
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| earlier_decision_id | INTEGER | NO | — | — |
+| later_decision_id | INTEGER | NO | — | — |
+| earlier_activity_id | INTEGER | YES | — | — |
+| later_activity_id | INTEGER | YES | — | — |
+| ask_id | INTEGER | YES | — | — |
+| aligned_at | TIMESTAMP | YES | — | — |
+| notice_verdict | TEXT | YES | — | — |
+| notice_reason | TEXT | YES | — | — |
+| notice_at | TIMESTAMP | YES | — | — |
+| notice_delivered_at | TIMESTAMP | YES | — | — |
+| notice_session_id | TEXT | YES | — | — |
+| turn_ended_at | TIMESTAMP | YES | — | — |
+| nudged_at | TIMESTAMP | YES | — | — |
+| nudged_session_id | TEXT | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_conflict_pairs_ask` ON `conflict_pairs`(ask_id)
+- `idx_conflict_pairs_later_activity` ON `conflict_pairs`(later_activity_id)
+- `idx_conflict_pairs_earlier_activity` ON `conflict_pairs`(earlier_activity_id)
+- `idx_conflict_pairs_later` ON `conflict_pairs`(later_decision_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_pairs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    earlier_decision_id INTEGER NOT NULL REFERENCES decisions(id),
+    later_decision_id   INTEGER NOT NULL REFERENCES decisions(id),
+    earlier_activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    later_activity_id   INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    ask_id              INTEGER REFERENCES asks(id) ON DELETE SET NULL,
+    aligned_at          TIMESTAMP,
+    notice_verdict      TEXT CHECK (notice_verdict IS NULL OR notice_verdict IN ('conflict', 'supersede')),
+    notice_reason       TEXT,
+    notice_at           TIMESTAMP,
+    notice_delivered_at TIMESTAMP,
+    notice_session_id   TEXT,
+    turn_ended_at       TIMESTAMP,
+    nudged_at           TIMESTAMP,
+    nudged_session_id   TEXT,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (earlier_decision_id, later_decision_id),
+    CHECK (earlier_decision_id < later_decision_id)
+)
+```
+
+</details>
+
+### conflict_rechecks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| decision_id | INTEGER | NO | — | PK |
+| cause | TEXT | NO | — | — |
+| writer_session_id | TEXT | YES | — | — |
+| human_voice | INTEGER | NO | — | — |
+| tries | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_rechecks (
+    decision_id       INTEGER PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+    cause             TEXT NOT NULL CHECK (cause IN ('unsearched', 'cut')),
+    writer_session_id TEXT,
+    human_voice       INTEGER NOT NULL CHECK (human_voice IN (0, 1)),
+    tries             INTEGER NOT NULL DEFAULT 0,
+    created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### conflict_replies
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| pair_id | INTEGER | NO | — | PK |
+| warning_id | INTEGER | NO | — | PK |
+| decision_id | INTEGER | NO | — | — |
+| activity_id | INTEGER | YES | — | — |
+| session_id | TEXT | YES | — | — |
+| verdict | TEXT | NO | — | — |
+| reason | TEXT | NO | — | — |
+| linked | INTEGER | NO | `0` | — |
+| replied_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_conflict_replies_session` ON `conflict_replies`(session_id)
+- `idx_conflict_replies_warning` ON `conflict_replies`(warning_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_replies (
+    pair_id     INTEGER NOT NULL REFERENCES conflict_pairs(id) ON DELETE CASCADE,
+    warning_id  INTEGER NOT NULL REFERENCES warnings(id) ON DELETE CASCADE,
+    decision_id INTEGER NOT NULL REFERENCES decisions(id),
+    activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    session_id  TEXT,
+    verdict     TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    linked      INTEGER NOT NULL DEFAULT 0 CHECK (linked IN (0, 1)),
+    replied_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (pair_id, warning_id)
 )
 ```
 
@@ -2547,6 +2666,7 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | read_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_cause | TEXT | YES | `NULL` | — |
+| rechecked | INTEGER | NO | `0` | — |
 
 インデックス:
 - `idx_warnings_decision` ON `warnings`(decision_id)
@@ -2574,7 +2694,7 @@ CREATE TABLE warnings (
     missed_cause         TEXT,
     created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL, off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1)), match_kind TEXT DEFAULT NULL
     CHECK (match_kind IS NULL OR match_kind IN ('line', 'superseded', 'near')), window_kind TEXT DEFAULT NULL, last_shown_at TIMESTAMP DEFAULT NULL, read_at TIMESTAMP DEFAULT NULL, obsolete_at TIMESTAMP DEFAULT NULL, obsolete_cause TEXT DEFAULT NULL
-    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')),
+    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')), rechecked INTEGER NOT NULL DEFAULT 0 CHECK (rechecked IN (0, 1)),
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

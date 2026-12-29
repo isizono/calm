@@ -84,7 +84,7 @@ def _writer(did: int, col: str):
 
 def _reply(wid: int, verdict: str, session: str | None) -> dict:
     with contextlib.closing(get_connection()) as conn:
-        out = warning_service.reply(conn, wid, verdict, "理由", session)
+        out = warning_service.reply(conn, wid, verdict, "理由", session, 0 if verdict == "conflict" else None)
         conn.commit()
         return out
 
