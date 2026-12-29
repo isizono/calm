@@ -542,12 +542,12 @@ asks 専用の sqlite-vec 仮想テーブル（384次元、`distance_metric=cosi
 
 ### 3.25 injection_telemetry
 
-記録系ツール（add_logs / add_decisions / add_material）が返す関連既存記録top3（記録=クエリ添付）について、「提示された記録が同セッションで実際に読まれたか」を機械記録する追随カウンタの present側（添付を返した瞬間）の台帳。取得側（fetch）は既存 `search_telemetry.results_json` / `fetch_telemetry.items_json` を再利用し、post-hoc の SQL 集計で `caller_session_id` を突合キーとして追随率を算出する（専用の集計ツールは持たない）。
+記録系ツール（add_logs / add_decisions / add_material、検索の前の最初の書き込みではadd_activity / add_topicも）が返す関連既存記録top3（記録=クエリ添付）について、「提示された記録が同セッションで実際に読まれたか」を機械記録する追随カウンタの present側（添付を返した瞬間）の台帳。取得側（fetch）は既存 `search_telemetry.results_json` / `fetch_telemetry.items_json` を再利用し、post-hoc の SQL 集計で `caller_session_id` を突合キーとして追随率を算出する（専用の集計ツールは持たない）。
 
 補足:
 - FK・UNIQUE制約は張らない（既存telemetryテーブル群と同じ、生データ台帳としての性質を優先）。同一セッションで同じ`(attached_type, attached_id)`が複数回提示されるのは正常挙動で、集計側で`GROUP BY MIN(timestamp)`して縮約する
 - 書込は既存telemetryと同じdaemon thread + 失敗握りつぶし規約に従う
-- present側の書込呼出しは`add_logs`（`discussion_log_service.py`）/`add_decisions`（`decision_service.py`）/`add_material`（`material_service.py`）の3箇所から`search_service.build_related_records_manifest`経由で実装済み。同関数内で採用した添付候補ごとに`_record_injection_telemetry_async`を呼び、present行を非同期書込する
+- present側の書込呼出しは`add_logs`（`discussion_log_service.py`）/`add_decisions`（`decision_service.py`）/`add_material`（`material_service.py`）と、検索の前の最初の書き込みに近い記録を添える`first_write_service.py`（`trigger_tool`は`add_activity` / `add_decisions` / `add_topic`）から`search_service.build_related_records_manifest`経由で行う。同関数内で採用した添付候補ごとに`_record_injection_telemetry_async`を呼び、present行を非同期書込する
 
 関連 migration: 0067_add_injection_telemetry
 
@@ -795,6 +795,22 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 関連 migration: 0111_add_board_questions
 
 カラム一覧・インデックス: `db-schema-tables.md` の `board_questions`・`board_replies` 節参照。
+
+### 3.43 rule_versions / session_rules
+
+配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
+
+補足:
+- `rule_versions`は文をそのまま持つ。ハッシュだけでは、サーバーが替わった後に変わった行を出せない
+- 版は文が変わるたびに1つ上がる。前の文に戻しても上がる
+- `name`は、利用ガイドなら配り先の種類（`local`・`local-codex`・`remote`と、起動器を通らない接続の`local-hookless`・`remote-hookless`）。1つのDBを手元とリモートのサーバーが一緒に使っても、互いの文の違いを書き換えと取り違えないため。タグの注意書きならタグ、常時の振る舞いなら空文字
+- 注意書きの版は、いずれかのセッションに全文を渡した文だけが残る
+- `session_rules`には`sessions`への外部キーを張らない。台帳への登録ができなかったセッションにも渡した版を残すため
+- サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行と、どのセッションからも引かれない版を消す。最新と1つ前の版は残す
+
+関連 migration: 0112_add_rule_versions
+
+カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
 
 ## 4. 関係メカニズム
 

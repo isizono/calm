@@ -85,3 +85,4 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 | 17 | `src/services/session_ledger_service.py` の `close_stale_sessions` | 生存の申告が途絶えている台帳の行を閉じる | サーバーの起動時（1回） | 次の heartbeat で生き返る | `ended_reason='stale_on_startup'` |
 | 18 | `src/services/session_ledger_service.py` の `register` | 同じ harness・同じ CLI 会話の、閉じていない別の行を閉じる（世代交代） | 新しい launcher の登録 | 戻らない（意図どおり） | `ended_reason='superseded'` |
 | 19 | `src/services/session_registry_service.py` の `_gc`・`register_checkin` | セッションの対応表（`~/.cc-memory/session_aliases.json`）から、生存していない行・7日を超えた行を消す。別の activity へ `check_in` すると、手で付けた別名を捨てて自動の別名に戻す | `check_in`・`get_sessions`・`set_session_alias` | 戻らない | 無い（DB の外のファイル） |
+| 19b | `src/services/rule_update_service.py` の `prune` | 終わったセッションに渡した決まりの版（`session_rules`）と、もう比べる相手のいない古い版（`rule_versions`）を消す | サーバーの起動時（1回）。渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）もの | 戻らない | 無い |

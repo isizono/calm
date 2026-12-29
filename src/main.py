@@ -26,7 +26,12 @@ from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
-from src.infra.session_identity import get_caller_session_id
+from src.infra.server_version import running_version, version_id_for_root
+from src.infra.session_identity import (
+    HARNESS_CODEX,
+    get_caller_session_id,
+    is_unidentified_http_caller,
+)
 from src.services import (
     activity_service,
     ask_service,
@@ -43,6 +48,7 @@ from src.services import (
     export_bundle_service,
     export_candidate_service,
     feedback_service,
+    first_write_service,
     goal_service,
     habit_projection,
     habit_service,
@@ -58,6 +64,7 @@ from src.services import (
     relation_service,
     response_budget,
     retract_service,
+    rule_update_service,
     search_service,
     session_ledger_service,
     session_registry_service,
@@ -405,6 +412,21 @@ def refresh_instructions() -> None:
         server.instructions = build_instructions_with_habits(_always_habits, remote=True)
 
 
+def guide_for(harness: str | None) -> tuple[str, str]:
+    """起動器から来た窓が受け取る利用ガイドの、配り先の種類の名と文。
+
+    名を分けるのは、1つのDBを手元とリモートの両方のサーバーが使うとき、互いの文の違いを
+    書き換えと取り違えないため。
+    """
+    if _remote_servers:
+        return "remote", build_instructions(remote=True)
+    if harness == HARNESS_CODEX:
+        from src.launcher import CODEX_INSTRUCTIONS
+
+        return "local-codex", CODEX_INSTRUCTIONS
+    return "local", build_instructions()
+
+
 def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     """DB初期化の後、サーバーが待ち受ける前に行う処理。どれが失敗しても起動は続ける。
 
@@ -412,11 +434,19 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
     行うか。起動しただけでは投影ファイルに触れない。
     """
     checkin_notices_service.heal_habit_projection = heal_habit_projection
+    checkin_notices_service.server_version = running_version(_SERVER_ROOT)
     habit_projection.add_commit_listener(refresh_instructions)
     try:
         refresh_instructions()
     except Exception:
         logger.exception("failed to add habits to instructions")
+
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            rule_update_service.prune(conn)
+            conn.commit()
+    except Exception:
+        logger.exception("failed to prune old rule versions")
 
     try:
         warning = backup_service.check_health_and_snapshot(get_db_path())
@@ -459,6 +489,16 @@ from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa:
 
 mcp.add_middleware(WarningDeliveryMiddleware())
 
+# 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
+# （警告より内側に置き、警告を一番上に残す）
+from src.middleware.rule_update_middleware import (  # noqa: E402
+    RuleBaselineMiddleware,
+    RuleUpdateMiddleware,
+)
+
+mcp.add_middleware(RuleUpdateMiddleware(guide_for))
+mcp.add_middleware(RuleBaselineMiddleware(guide_for))
+
 # 判定待ちgoalに紐づく他セッションを宛先候補としてツールレスポンスに注入する middleware を登録する
 from src.middleware.destination_middleware import (  # noqa: E402
     DestinationCandidateMiddleware,
@@ -486,24 +526,10 @@ HTTP_STATELESS = True
 _SERVER_STARTED_AT = datetime.now(UTC)
 
 
-def _version_id_for_root(root: Path) -> str | None:
-    """`root`のディレクトリ名を版識別子として返す。
-
-    プラグインキャッシュ配置では`.../plugins/cache/<marketplace>/<plugin>/<version>/`の
-    versionディレクトリ名がこれに当たり、installed_plugins.jsonのエントリと
-    直接比較できる。gitチェックアウト（開発用worktree含む）から直接実行して
-    いる場合はディレクトリ名がバージョンを意味しないため、Noneを返す
-    （呼び出し側は版不明として扱う）。
-    """
-    if (root / ".git").exists():
-        return None
-    return root.name
-
-
 # サーバー自身の起動元ルートと版識別子（/health で返す。起動中は不変なので
 # 一度だけ計算する）
 _SERVER_ROOT = Path(__file__).resolve().parent.parent
-_SERVER_VERSION_ID = _version_id_for_root(_SERVER_ROOT)
+_SERVER_VERSION_ID = version_id_for_root(_SERVER_ROOT)
 
 # セッション管理（HTTPモードで使用）
 _session_manager = None
@@ -534,6 +560,9 @@ def add_topic(
         return err
     result = topic_service.add_topic(title, description, tags, related=related)
     if "error" not in result:
+        caller = get_caller_session_id()
+        if first_write_service.is_first(caller):
+            result = first_write_service.attach(result, caller, "add_topic", [("topic", result["topic_id"])])
         _maybe_inject_tag_notes(result, tags)
     return result
 
@@ -564,6 +593,7 @@ def add_logs(items: list[dict]) -> dict:
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         # tag_notes: 全アイテムのタグをUNIONして1回注入
         all_tags = set()
         for item in items:
@@ -608,6 +638,10 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     caller = get_caller_session_id()
     result = decision_service.add_decisions(items, caller_session_id=caller)
     if "error" not in result:
+        if result["created"] and first_write_service.is_first(caller):
+            result = first_write_service.attach(
+                result, caller, "add_decisions", [("decision", c["decision_id"]) for c in result["created"]]
+            )
         # tag_notes: 全アイテムのタグをUNIONして1回注入
         all_tags = set()
         for item in items:
@@ -805,6 +839,7 @@ def pull_precedents(
         include_materials=include_materials,
     )
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         _apply_flavor_to_pull_precedents_result(result, flavor)
         full_decisions: list[dict] = []
         all_tags: set[str] = set()
@@ -916,6 +951,7 @@ def search(
         domain, date_after, date_before, caller_session_id=get_caller_session_id(),
     )
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         _compact_search_scores(result.get("results", []))
         _apply_flavor_to_snippets(result.get("results", []), flavor)
     if "error" not in result and tags:
@@ -1253,15 +1289,20 @@ def add_activity(
     """
     if err := require_domain_tag(tags):
         return err
-    # 人の言葉を残す一言は外側のキーなので、check_inの全体予算に入れて測る
+    # 人の言葉を残す一言と近い記録は外側のキーなので、check_inの全体予算に入れて測る
     hint = {"human_voice_hint": human_voice.ADD_ACTIVITY_HINT}
+    caller = get_caller_session_id()
+    first = first_write_service.is_first(caller, when_unknown=True)
+    reserved = {**hint, first_write_service.KEY: "x" * first_write_service.RESERVE_CHARS} if first else hint
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
-        check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **hint}),
+        check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **reserved}),
     )
     if "check_in_result" in result:
         _attach_checkin_extras_on_success(result["check_in_result"])
-    if "error" not in result and human_voice.first_time(get_caller_session_id(), "add_activity"):
+    if "error" not in result and first:
+        result = first_write_service.attach(result, caller, "add_activity", [("activity", result["activity_id"])])
+    if "error" not in result and human_voice.first_time(caller, "add_activity"):
         result.update(hint)
     if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
@@ -1636,10 +1677,13 @@ def add_material(
     """
     if err := require_domain_tag(tags):
         return err
-    return material_service.add_material(
+    result = material_service.add_material(
         title, content, tags, source, related=related,
         caller_session_id=get_caller_session_id(),
     )
+    if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
+    return result
 
 
 @mcp.tool()
@@ -1769,7 +1813,7 @@ def check_in(
     Returns:
         anchor: {activity, pinned} / control: {goal, title_check, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
-        env: {tag_notes, subjects, hints, coverage, session, flow_guide}。空の枠・キーは省く（anchor.activity・
+        env: {tag_notes, subjects, hints, coverage, session, flow_guide, server_version}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
@@ -1795,6 +1839,28 @@ def _attach_checkin_extras_on_success(result: dict) -> None:
     """
     if "error" not in result:
         checkin_notices_service.attach_checkin_extras(result)
+        _attach_rules_version(result)
+
+
+def _attach_rules_version(result: dict) -> None:
+    """窓を見分けられない接続（起動器を通らないHTTPの接続）のcheck_inの先頭に、決まりの版と最近の変更を置く。
+
+    渡した版を覚えておけず、変わった行を一度だけ届けることができないため。
+    """
+    if not is_unidentified_http_caller():
+        return
+    try:
+        remote = bool(_remote_servers)
+        guide = build_instructions(remote, hookless=True)
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            line = rule_update_service.version_line(conn, "remote-hookless" if remote else "local-hookless", guide)
+            conn.commit()
+    except Exception:
+        logger.warning("rules version line failed", exc_info=True)
+        return
+    rest = dict(result)
+    result.clear()
+    result.update({rule_update_service.VERSION_LINE_KEY: line, **rest})
 
 
 def _finalize_checkin_result(
@@ -2752,7 +2818,9 @@ def find_answers(question: str) -> dict:
     """
     conn = get_connection()
     try:
-        return coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        first_write_service.settle(get_caller_session_id())
+        return result
     finally:
         conn.close()
 

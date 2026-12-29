@@ -9,7 +9,11 @@ import contextlib
 import pytest
 
 import src.services.embedding_service as emb
-from hooks.breach_cue import breach_cue_text, match_breach, unreturned_breach_line
+from hooks.breach_cue import (
+    breach_cue_text,
+    match_breach,
+    unreturned_breach_line,
+)
 from src.db import get_connection
 from src.services import breach_service
 from src.services import signal_service as ss
@@ -49,8 +53,28 @@ def _activity(title: str = "CSVの書き出しを足す") -> int:
     [
         ("それ前にも言ったよ。区切りはセミコロン", "precedent_miss"),
         ("さっき言ったじゃん", "precedent_miss"),
+        ("区切りはさっき答えたよ", "precedent_miss"),
+        ("宛先は昨日伝えたじゃん", "precedent_miss"),
+        ("保存先はもう決めたはず", "precedent_miss"),
+        ("何度も答えさせないで", "precedent_miss"),
+        ("また同じ質問？", "precedent_miss"),
+        ("宛先は記録に書いてあるから聞かないで", "precedent_miss"),
+        ("区切りは前にも言ったけどセミコロン", "precedent_miss"),
+        ("さっき言ったのにまた違う形になってる", "precedent_miss"),
+        ("それさっき言ったんだけど", "precedent_miss"),
+        ("保存先はもう決めたはずなのに", "precedent_miss"),
+        ("昨日決めたよね？", "precedent_miss"),
+        ("二度言わせないで", "precedent_miss"),
+        ("何回言わせるの", "precedent_miss"),
+        ("何回も同じことを聞かないで", "precedent_miss"),
+        ("また同じこと聞いてる", "precedent_miss"),
+        ("また聞くの？", "precedent_miss"),
         ("それ勝手に決めないで", "custom:silent_decision"),
+        ("列の名前を勝手に変えてる", "custom:silent_decision"),
         ("それ前と逆だよね", "custom:human_found_conflict"),
+        ("さっき言ってたことと違う", "custom:human_found_conflict"),
+        ("昨日の説明と食い違ってるよ", "custom:human_found_conflict"),
+        ("前の決定と矛盾してる", "custom:human_found_conflict"),
     ],
 )
 def test_match_breach_finds_kind_from_human_phrase(prompt, kind):
@@ -60,6 +84,53 @@ def test_match_breach_finds_kind_from_human_phrase(prompt, kind):
 def test_match_breach_ignores_ordinary_request():
     assert match_breach("CSVの書き出し、ヘッダー行も付けて") is None
     assert match_breach(None) is None
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "前に伝えたとおり直して",
+        "さっき言ったやつをコミットして",
+        "前に言った件の続きをやって",
+        "番号は勝手に決めていいよ",
+        "古い出力は勝手に消して",
+        "そこは勝手に進めちゃって",
+        "前と違って読みやすくなった",
+        "前と違うやり方で書いて",
+        "期限を決めたら教えて",
+        "名前に言った人の列を足して",
+        "さっき言ったの直して",
+        "さっき言った、あの関数を直して",
+        "さっき言ったのにして",
+        "昨日決めたはずのファイルを開いて",
+        "もう決めたはずなので進めて",
+        "前に言ったけどAPIはRESTで",
+        "もう言ったけど、Aで進めて",
+        "前にも言ったとおり直して",
+        "もう言ったっけ？確認して",
+        "前に言った？",
+        "先方にはさっき伝えたよ",
+        "もう決まったよね、進めて",
+        "やっと名前が決まったね",
+        "部長が決めたって",
+        "また同じ質問のテストを足して",
+        "また同じ話題で一本書いて",
+        "また聞くので控えておいて",
+        "何度も答えを確かめて",
+        "何度も言い換えて試して",
+        "お客さんに何度も聞かれるので手引きを作って",
+        "チャットボットに敬語を言わせないで",
+        "一度言ったことを覚える機能を足して",
+        "記録に残すか聞かないと進めない",
+        "先方に聞いてから進めて",
+        "前と違う場所に置いて",
+        "前と逆の順で並べて",
+        "前の説明と矛盾しないように書いて",
+        "話が食い違ってないか見て",
+    ],
+)
+def test_match_breach_ignores_go_ahead_permission_and_praise(prompt):
+    assert match_breach(prompt) is None
 
 
 def test_breach_cue_text_asks_window_to_record_with_route():
