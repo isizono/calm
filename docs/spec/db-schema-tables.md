@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0129）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0132）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -2558,8 +2558,10 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | read_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_cause | TEXT | YES | `NULL` | — |
+| near_decision_id | INTEGER | YES | `NULL` | — |
 
 インデックス:
+- `idx_warnings_near_decision` ON `warnings`(near_decision_id)
 - `idx_warnings_decision` ON `warnings`(decision_id)
 - `idx_warnings_open_session` ON `warnings`(session_id)
 - `idx_warnings_open_activity` ON `warnings`(activity_id)
@@ -2585,7 +2587,7 @@ CREATE TABLE warnings (
     missed_cause         TEXT,
     created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL, off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1)), match_kind TEXT DEFAULT NULL
     CHECK (match_kind IS NULL OR match_kind IN ('line', 'superseded', 'near')), window_kind TEXT DEFAULT NULL, last_shown_at TIMESTAMP DEFAULT NULL, read_at TIMESTAMP DEFAULT NULL, obsolete_at TIMESTAMP DEFAULT NULL, obsolete_cause TEXT DEFAULT NULL
-    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')),
+    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')), near_decision_id INTEGER DEFAULT NULL REFERENCES decisions(id),
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

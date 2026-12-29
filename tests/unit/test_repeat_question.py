@@ -267,6 +267,18 @@ def test_dismissed_report_is_not_reopened(window):
 # ---- 人が先に見つけた食い違い ----
 
 
+def test_near_decision_reply_is_kept_as_mistake_only_for_that_pair(window):
+    old, other, new = _human_answer(), _human_answer("改行をどうする", "LF"), _human_answer("CSVの区切り文字をどうする", "タブ")
+    for near in (old, other):
+        _sql(
+            "INSERT INTO warnings (decision_id, near_decision_id, role, session_id, verdict, reason, replied_at) "
+            "VALUES (?, ?, 'writer', 's-x', 'compatible', ?, CURRENT_TIMESTAMP)",
+            new, near, f"{near}の理由",
+        )
+    sid = report_signal(CONFLICT, "人が先に見つけた食い違い: 区切り文字", refs=_ref(old) + _ref(new), context={"route": "C"})["id"]
+    assert [w["reason"] for w in json.loads(_row(sid)["context"])["wrong_replies"]] == [f"{old}の理由"]
+
+
 def test_compatible_reply_to_missed_conflict_is_kept_as_mistake(window):
     act = _activity()
     _session("s-a", "/nowhere", act)
