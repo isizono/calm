@@ -8,6 +8,8 @@
 import contextlib
 import io
 import json
+import os
+import pathlib
 
 import pytest
 
@@ -625,3 +627,12 @@ def test_codex_denies_only_the_first_call(two_windows, monkeypatch, tmp_path):
     assert first["permissionDecision"] == "deny" and WORDS in first["permissionDecisionReason"]
     assert _run_tool(monkeypatch, "Bash", "call_2", transcript_path=str(rollout)) == {}
     assert _run_tool(monkeypatch, "apply_patch", "call_3", transcript_path=str(rollout)) == {}
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Read"])
+def test_unwritable_clock_does_not_hide_a_stop(two_windows, monkeypatch, tool):
+    """時刻の置き場を読み書きできなくても（Windowsで並んだhookが同じファイルを開いた瞬間など）、止める指示は届ける。"""
+    stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    (pathlib.Path(os.environ["HOOK_STATE_DIR"]) / "warning_checked_at_cli-b").mkdir(parents=True)
+
+    assert _run_tool(monkeypatch, tool)["permissionDecision"] == "deny"

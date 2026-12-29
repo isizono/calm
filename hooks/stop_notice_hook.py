@@ -204,11 +204,18 @@ def _same_response(denied: dict, data: dict) -> bool:
 
 
 def _due(state: HookState, tool_name: str | None) -> bool:
-    """この呼び出しの前で確かめるか。読む道具は前に確かめてから _PACE_SEC たったときだけ。確かめるなら時刻を書く。"""
+    """この呼び出しの前で確かめるか。読む道具は前に確かめてから _PACE_SEC たったときだけ。確かめるなら時刻を書く。
+
+    時刻は間を空けるためだけの物なので、読み書きできなくても（Windowsで並んだhookが同じファイルを開いた瞬間など）
+    確かめる側に倒す。ここで落ちると、書き換えの前の止める指示まで届かない。
+    """
     now = time.time()
-    if tool_name in _PACED_TOOLS and 0 <= now - state.get_warning_checked_at() < _PACE_SEC:
-        return False
-    state.set_warning_checked_at(now)
+    try:
+        if tool_name in _PACED_TOOLS and 0 <= now - state.get_warning_checked_at() < _PACE_SEC:
+            return False
+        state.set_warning_checked_at(now)
+    except OSError as e:
+        print(f"stop_notice_hook.py clock error: {e!r}", file=sys.stderr)
     return True
 
 
