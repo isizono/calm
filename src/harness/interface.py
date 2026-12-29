@@ -49,7 +49,7 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 | hook_transcript.py | フラット`type`/`message.content`のJSONL解析 | read_transcript_entries(_from_offset) + TranscriptEntry |
 | feedback_hook.py | PostToolUseFailureの有無 | has_tool_failure_hook |
 | | transcriptの自分の文・失敗の差分読み | read_transcript_entries_from_offset |
-| absent_ask_hook.py | transcriptの最後のassistantの文 | read_transcript_entries |
+| absent_ask_hook.py | transcriptの最後のassistantの文 | iter_transcript_entries_reversed |
 | src/infra/session_identity.py | HTTPヘッダ / 祖先pid探索によるidentity解決 | resolve_session_identity |
 
 現時点ではインターフェース定義とClaude Code実装
@@ -59,6 +59,7 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -225,6 +226,14 @@ class Harness(ABC):
 
         ファイル不在は空リスト。解析できない行は読み飛ばす
         （append中の書きかけ行を許容するため）。
+        """
+
+    @abstractmethod
+    def iter_transcript_entries_reversed(self, path: str) -> Iterator[TranscriptEntry]:
+        """transcriptのエントリを末尾から順に返す。
+
+        末尾の近くだけ見れば足りる処理が、大きいtranscriptを全部読まずに済むようにする。
+        ファイル不在・解析できない行の扱いは read_transcript_entries と同じ。
         """
 
     @abstractmethod

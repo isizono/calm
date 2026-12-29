@@ -39,6 +39,10 @@ itemの形は、Codexの公開ソース（codex-rs/protocol/src/items.rs）で�
 Codexの公式文書は「transcriptの形はhook向けの安定した取り決めではなく、変わりうる」と
 している。知らない形の行は kind="other" になり、読み手の側では何も起きない。
 
+item_completedの行がそろうのは、session_metaの `history_mode` が `paginated` の会話だけ
+（いまのTUIと `codex exec` が新しく始める会話はこれ）。`legacy` の会話には発話もツールも
+この形では書かれないので、読めない。
+
 - ツール名とcommandは、PreToolUse hookが受け取る値に揃える（条件を書く側が
   hookの入力と記録とで書き分けずに済む）。itemのcommandはシェルの起動引数ごと
   入っているので、中のスクリプトだけを取り出す
@@ -109,7 +113,7 @@ def _result_content(result: Any) -> list[dict]:
 
 
 # このsourceのCommandExecutionは、エージェントの新しいコマンド呼び出しではない
-_NOT_AGENT_COMMAND_SOURCES = frozenset({"user_shell", "unified_exec_interaction"})
+_NOT_AGENT_COMMAND_SOURCES = ("user_shell", "unified_exec_interaction")
 
 _SHELL_NAMES = frozenset({"bash", "zsh", "sh", "powershell", "pwsh", "cmd"})
 _SHELL_SCRIPT_FLAGS = frozenset({"-lc", "-c", "-Command", "/c"})
@@ -138,6 +142,7 @@ def _call_content(
     call_id: Any, name: str, tool_input: dict, result: list[dict], status: Any
 ) -> list[dict]:
     """呼び出し1回分のtool_use block + tool_result blockを組み立てる。"""
+    call_id = str(call_id)
     result_block: dict = {"type": "tool_result", "tool_use_id": call_id, "content": result}
     if status in ("failed", "declined"):
         result_block["is_error"] = True

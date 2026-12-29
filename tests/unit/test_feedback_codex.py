@@ -189,3 +189,34 @@ def test_claude_code_does_not_read_failures_from_the_transcript(codex, monkeypat
             f.write(json.dumps(entry) + "\n")
     assert codex.before("ls") == "{}"
     assert codex.says() == "{}"
+
+
+@pytest.mark.parametrize("line", [
+    b"{broken", b"\xff\xfe", b"[1]", b'{"type": ["x"], "payload": 1}', b"[" * 100_000,
+    b'{"type": "event_msg", "payload": {"type": "item_completed", "item": '
+    b'{"type": "CommandExecution", "id": ["x"], "source": ["x"], "status": ["x"], "command": [1, null]}}}',
+    b'{"type": "event_msg", "payload": {"type": "item_completed", "item": '
+    b'{"type": "FileChange", "id": ["x"], "changes": ["x"], "status": "failed", "stderr": 1}}}',
+    b'{"type": "event_msg", "payload": {"type": "item_completed", "item": '
+    b'{"type": "McpToolCall", "id": {}, "arguments": 1, "status": "failed", "result": {"content": [1, {"text": 2}]}}}}',
+])
+def test_broken_line_does_not_stop_later_lessons(codex, line):
+    with codex.path.open("ab") as f:
+        f.write(line + b"\n")
+    codex.before("ls")
+    codex.ran("tool --old", "unknown flag: --old")
+    assert "旧フラグは無くなった" in codex.before("ls")
+
+
+def test_half_written_line_is_read_once_it_is_finished(codex):
+    codex.ran("tool --old", "unknown flag: --old")
+    whole = codex.path.read_bytes()
+    codex.path.write_bytes(whole[:-20])
+    assert codex.before("ls") == "{}"
+    codex.path.write_bytes(whole)
+    assert "旧フラグは無くなった" in codex.before("ls")
+
+
+def test_line_separator_inside_a_text_does_not_split_the_line(codex):
+    codex.ran("tool --old", "log\u2028unknown flag: --old\x85")
+    assert "旧フラグは無くなった" in codex.before("ls")

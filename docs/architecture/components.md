@@ -127,6 +127,7 @@ graph TB
 | `workflow_audit_service` | 詰まり・摩擦を検出器ごとに数える点検サービス（既定は読み取り専用。記録時のみ資材とsignalを書く） |
 | `repeat_question_service` | 二度聞き・人が先に見つけた食い違いの列。人の答えを残したとき、前にも答えていた問いなら候補を積む。積むときに原因と前の答えの記録を求め、似た件をまとめ、直した後の再発を前の直し方つきで開き直す。直していない件と直し方を check_in の応答に渡す |
 | `fix_check_service` | 版の切り替わりを起動時に記録し、版に同梱された直し（`src/fix_checks/*.yaml`）と見直し日を過ぎた試しの機能を、動いたか確かめるまで追う。件数の知らせ・一覧・結果の記録 |
+| `done_check_service` | 待ちの済んだと分かる確かめ方。無い待ちに書かせ、作業を開いた時と人に聞く直前に見せ、決定の反映を確かめる条件を足す（形と対象の読み取りは`check_target`、応答の先頭に置くのは`src/middleware/done_check_middleware.py`） |
 | `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し
@@ -147,6 +148,7 @@ graph TB
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
+- `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
@@ -193,13 +195,14 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
 | `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める。Codexには`PostToolUseFailure`が無いので、UserPromptSubmit・PreToolUseがtranscriptから前回以降の失敗を読み、ツール失敗の教訓を1手遅れで届ける |
-| `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
+| `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
+| `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
 | `hooks/stop_notice_hook.py` | PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。リモート接続では何もしない |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
-| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる。下の作業（goalの子・孫）を止めているaskも、その作業の窓と質問した窓が引き取らなければ統合の作業の窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る）。回答から5分（質問した窓か作業の窓が生きていれば約9分）たっても引き取られないaskは、作業を問わず最後にターンを終えた窓として起き、10分たっても振り分けていなければ（その窓が閉じていればほかの窓が）引き取りを一度だけ戻す。掲示板の、自分の問いへの返事と自分の別名あての問いでも起きる（相手の窓が生きていなければ同じ作業の待機が引き取る）。check_in中の作業に宛てた、人の決めた決定の食い違いの警告でも、1件につき1回起きる（確かめて返事を書くだけで、作業の続きはしない）。起きた窓が無いまま15分残った回答と返事は、サーバーの`src/services/unattended_pickup.py`が記録だけをするClaudeに渡す |
+| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる。下の作業（goalの子・孫）を止めているaskも、その作業の窓と質問した窓が引き取らなければ統合の作業の窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る）。回答から5分（質問した窓か作業の窓が生きていれば約9分）たっても引き取られないaskは、作業を問わず最後にターンを終えた窓として起き、10分たっても振り分けていなければ（その窓が閉じていればほかの窓が）引き取りを一度だけ戻す。掲示板の、自分の問いへの返事と自分の別名あての問いでも起きる（相手の窓が生きていなければ同じ作業の待機が引き取る）。自分の問いが返事を待つ期限を過ぎたときも1回起きる（人と話している窓は起こさない）。check_in中の作業に宛てた、人の決めた決定の食い違いの警告でも、1件につき1回起きる（確かめて返事を書くだけで、作業の続きはしない）。起きた窓が無いまま15分残った回答と返事は、サーバーの`src/services/unattended_pickup.py`が記録だけをするClaudeに渡す |
 | `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
 | `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |
@@ -260,14 +263,28 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 SessionStart        → hook_state clear / session_start_hook / sanitize_backfill_hook
                        → 状態クリア / compact時の立ち位置表示（Codexは常時の振る舞いの全文と他の題の一覧も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
+                       → ask_recheck_hook（AskUserQuestion限定）→ 人が前に答えた問いなら1回だけblock
                        → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる）
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
-Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
+Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは次の節の一覧にあるものだけ。終わり際のチェックインは、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
                        → idle_sweep_hook（asyncRewake、ベータ idle-sweep）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```
+
+#### 止めてよいhookの一覧
+
+hookが会話や道具を止めてよいのは次のものだけで、ほかは知らせるだけにする。止める仕掛けを足すときは、人の了承を得てこの表に足す。
+
+| 止めるもの | 口 | 止める条件 |
+|---|---|---|
+| 終わり際のチェックイン | Stop（`stop_hook.py`） | 上の流れのとおり。種類ごとに1セッション1回 |
+| 人の前の答えとの照らし合わせ | Stop（`stop_hook.py`）・PreToolUse（`ask_recheck_hook.py`） | 出そうとした問いに、置き換わっていない人の答えが見つかったとき。答えごとに1セッション1回（`docs/spec/mcp-tools.md` 4.1n） |
+| 人の止める指示 | PreToolUse（`stop_notice_hook.py`）・Stop（`stop_hook.py`） | 入っている作業に、まだ届いていない止める指示があるとき。1回 |
+| 入れ子のbg起動 | PreToolUse（`deny_nested_bg_hook.py`） | bgセッションからbgを起動しようとしたとき |
+| 内部IDの漏れ止め | PreToolUse（`preblock_hook.py`） | 外へ出る入力に内部IDの表記があるとき |
+| フィードバックのblock | PreToolUse（`feedback_hook.py`） | 強さをblockにした教訓に当たったとき |
 
 ### 4.5 既知の課題
 

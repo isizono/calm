@@ -290,6 +290,17 @@ class TestLastAssistantText:
             json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": i}}) for i in items))
         assert hook.last_assistant_text(str(path)) == "## 依頼\nX"
 
+    def test_reads_only_the_tail_of_a_long_transcript(self, tmp_path, monkeypatch):
+        path = tmp_path / "t.jsonl"
+        old = json.dumps({"type": "assistant", "message": {"content": "前"}}) + "\n"
+        last = json.dumps({"type": "assistant", "message": {"content": "後"}}, ensure_ascii=False) + "\n"
+        path.write_text(old * 20_000 + last, encoding="utf-8")
+        harness = type(hook.select_harness())
+        parsed, to_entry = [], harness.to_entry
+        monkeypatch.setattr(harness, "to_entry", staticmethod(lambda raw: parsed.append(raw) or to_entry(raw)))
+        assert hook.last_assistant_text(str(path)) == "後"
+        assert len(parsed) == 1
+
 
 def _auto_ids() -> list[int]:
     return hook.open_auto_ask_ids(SESSION)

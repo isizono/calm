@@ -30,10 +30,12 @@ from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
     get_caller_session_id,
+    is_record_only_caller,
     is_unidentified_http_caller,
 )
 from src.services import (
     activity_service,
+    ask_lines,
     ask_service,
     backup_service,
     breach_service,
@@ -496,6 +498,13 @@ from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa:
 
 mcp.add_middleware(WarningDeliveryMiddleware())
 
+# 掲示板の返事・答えの頼み・期限の知らせを、相手の窓の次の応答の先頭に一度置く middleware を登録する
+from src.middleware.board_delivery_middleware import (  # noqa: E402
+    BoardDeliveryMiddleware,
+)
+
+mcp.add_middleware(BoardDeliveryMiddleware())
+
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
 from src.middleware.rule_update_middleware import (  # noqa: E402
@@ -519,6 +528,11 @@ from src.middleware.mechanism_notice_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(MechanismNoticeMiddleware())
+
+# 作業を開いた応答と人に聞く直前の応答の先頭に、待ちが済んだと分かる確かめ方を置く middleware を登録する
+from src.middleware.done_check_middleware import DoneCheckMiddleware  # noqa: E402
+
+mcp.add_middleware(DoneCheckMiddleware())
 
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
@@ -640,29 +654,33 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - topic_id (int, 必須)
         - decision (str, 必須): 決定内容。題か本文が「[議論中]」で始まる要素はエラー（未決はgoalの人の条件に置く）
         - reason (str, 必須): 理由。任意で末尾に定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。書式は
-          docs/precedent-format.md）。「該当なし」を埋める空項目・ダミー項目は書かない
-        - title (str): 要点1行（35字以内）。見出しに使われるので強く推奨。tagsにlayer:directionを含むなら必須
+          docs/precedent-format.md）。空項目は書かない
+        - title (str): 要点1行（35字以内）。強く推奨。tagsにlayer:directionを含むなら必須
         - tags (list[str]): 省略時はtopicのタグを継承。内容を表すタグを積極的に足す
         - propagate_to (dict): {type: "habit"|"tag_note", content: 伝搬先に書く文（decisionとは書き分ける）,
-          tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う（仕様・手順の全文転記には使わない）
+          tag: type="tag_note"のとき必須}。tag_noteは教訓・注意点のみに使う
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
+          recommended, chosen, answer=人の言葉そのまま}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
+        - reflect (dict): 仕組みを外す・変える決定に付ける {target: 反映されたか見る対象, done: 済んだ印,
+          activity_id?(省略時は開いている作業)}。確かめる条件をそのgoalに足す
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
         resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・repeat_question（二度聞き）が付く。
+        near_decisions（近い有効な決定）が付いたら、1件ずつreply_warningで関係を返す。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
     if refused := record_only.check_add_decisions(items):
         return refused
     caller = get_caller_session_id()
-    result = decision_service.add_decisions(items, caller_session_id=caller)
+    # 記録だけの呼び出しは reply_warning を使えないので、関係を返す欄を置かない
+    result = decision_service.add_decisions(items, caller_session_id=caller, ask_relations=not is_record_only_caller())
     if "error" not in result:
         if result["created"] and first_write_service.is_first(caller):
             result = first_write_service.attach(
@@ -1417,6 +1435,7 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    stop_check: dict | None = None,
     human_answer: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
@@ -1439,6 +1458,8 @@ def update_activity(
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
+        stop_check: human・externalなら付ける{target: 見る対象, done: 済んだ印}。
+            見たら{seen: 見たもの}（消す・替えるときは必須）
         human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
             hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
 
@@ -1466,7 +1487,7 @@ def update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
-        stop_reason=stop_reason, stop_holder=stop_holder,
+        stop_reason=stop_reason, stop_holder=stop_holder, stop_check=stop_check,
         before_close=answer.check,
     )
     if "error" not in result:
@@ -1511,8 +1532,9 @@ def set_goal(activity_id: int, goal: dict | None, replace: bool = False) -> dict
               新規作成して紐づける。条件は {"statement": str,
               "actor": "claude"|"human"|"external",
               "bound": {"type": "activity"|"decision"|"ask"|"log"|"material", "id": int} | None,
-              "state": "open"|"satisfied"|"waived"(既定open), "note": str | None}。
-              waivedはnote必須
+              "state": "open"|"satisfied"|"waived"(既定open), "note": str | None,
+              "check": {"target": 見る対象, "done": 済んだ印}}。waivedはnote必須。
+              checkは人・外の手作業を待つ条件に付ける
             - {"goal_id": int} 既存の未判定goalに紐づける(複数activityにまたがるgoal)
             - {"waiver": str} 終了条件は不要と記録する(理由)
             - None 紐づけ・不要印を外して未定義に戻す
@@ -1545,8 +1567,9 @@ def update_goal(
         状態を書く(checked_atも更新。checked_byは"claude"既定|"human")。waivedはnote必須。
         human/externalの条件をsatisfiedにするには束縛(答えの記録)か空でないnoteが要る。
         humanは答えたaskか答えの記録に束縛しないと達成と判定できない。
-        {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録
-      - {"op": "edit", "id", "actor"?, "bound"?} 担い手・束縛を変える(文は変えない)
+        {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録。
+        checkのある条件はどちらも"seen"(targetを見て分かったこと。人の言葉ではない)が必須
+      - {"op": "edit", "id", "actor"?, "bound"?, "check"?} 担い手・束縛・確かめ方を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる(同じopの2回はVALIDATION_ERROR)。
     答えを書いた記録で閉じるならadd_logs/add_decisionsのresolvesが1回で済む。
 
@@ -1582,7 +1605,7 @@ def judge_goal(
     """Choose: goalの終了を明示的に判定して閉じたいとき（judge and close a goal as achieved or failed）。紐づく未完了のactivityも
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
-    残っている・satisfiedが0件・崩れた条件や人の答え未確認の条件があると拒否するので、先に
+    残っている・satisfiedが0件・崩れた条件や未確認の条件があると拒否するので、先に
     update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
     残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
@@ -1635,8 +1658,7 @@ def get_goal(
             ...}}
 
     logs_since_created: このgoalに紐づく全activityが直接属するtopicへ、goalの
-        created_at以降に付いた(取り消されていない)ログの件数(count)と基準時刻
-        (since)。goalが見つかったときは常に付く(undefined/not_needed/エラー時は無い)
+        created_at以降に付いた(取り消されていない)ログの件数(count)と基準時刻(since)
     """
     return goal_service.get_goal(goal_id=goal_id, activity_id=activity_id, handle=handle)
 
@@ -2147,28 +2169,16 @@ def suggest_destabilized_candidates(
     include_already_resolved: bool = False,
 ) -> dict:
     """
-    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
 
-    候補は「(a) sourceとtag集合が重なるnon-retract decision」と「(b) sourceが属するtopicの
-    embedding近傍topicに属するnon-retract decision」の和集合。各候補についてtag重なり
-    （Jaccard係数）とembedding類似度（近傍topic routingのdistanceを正規化）、および
-    同一topicボーナス（same_topic_bonus）を合成したスコア降順で返す。embeddingサーバー
-    停止時は例外にせず、embedding近傍チャネル(b)のみを無効化してタグ一致チャネル(a)の
-    候補をmode="tag_only"で返し続ける（縮退してもゼロ件にはしない）。
-
-    実際にdestabilizesエッジを張るかどうかは呼び出し側の判断。候補を吟味した上で別途
-    add_relation(relation_type="destabilizes")を呼ぶこと。本ツール単体の呼び出しでは
-    decision_supersedes等への書き込みは一切発生しない。
-
-    精度の限界: 上位に来るのは主にsourceとタグ重複が大きいdecision。タグ重複の薄い
-    間接的な影響decisionは拾いにくいため、監査(audit skill)の代替ではなく初手の
-    絞り込みアシストとして使うこと。
+    sourceとタグが重なるdecisionと、近いtopicのdecisionを、スコア降順で返す（docs/spec/mcp-tools.mdの3.2節）。
+    候補を吟味し、張ると決めたらadd_relation(relation_type="destabilizes")を呼ぶ。
+    タグの重なりが薄い間接的な影響は拾いにくい。監査(audit skill)の代わりではなく初手の絞り込みに使う。
 
     Args:
         source_decision_id: 軸変更decisionのID
         k: 返す候補数の上限（既定20）
-        include_already_resolved: Trueのとき、既にresolve_destabilizationで解消済みの
-            候補も含める（既定False。解消済みは除外し、同じdecisionを何度も提示しない）
+        include_already_resolved: resolve_destabilizationで解消済みの候補も含める（既定False）
 
     Returns:
         {"candidates": [{"decision_id", "title", "score", "match_reason",
@@ -2498,7 +2508,7 @@ def set_subject(
 
     handle: 一意の短い名前（英小文字・数字・-）。未登録なら新規作成でkind必須（machine/repo）
     tag: 対応づける既存タグ（例 "domain:calm"）。その作業のcheck_inに出る。description/anchor/tagは""で空にする
-    aliases: 別名。"Linux機" か {"alias", "auto_link"}。3文字以上は既定で自動リンク対象
+    aliases: 別名（聞き違いも）。"Linux機" か {"alias", "auto_link"}。3文字以上は既定で自動リンク対象
     facts: [{"key", "value", "verified"?, "source"?: {"type", "id"}}]。keyごとに現行は1件。値が変われば置き換え（履歴は残る）、同じ値ならverified=Trueのときだけ確認日時を進める、value=nullで取り下げ。IP・GPU・入っている道具など環境の事実はタグnotesでなくここに置く
     verified_by: verified=Trueの事実を誰が確かめたか
     link/unlink: この対象についての記録とのつながり。[{"type": "activity"|"decision"|"log"|"material", "id": int}]
@@ -2647,7 +2657,7 @@ def roll_dice(sides: int = 10) -> dict:
 
 @mcp.tool()
 def reply_warning(warning_id: int, verdict: str, reason: str) -> dict:
-    """食い違いの警告に返事を書く。書き方は返事待ちの文にある。"""
+    """食い違いの警告・近い決定との関係に返事を書く。書き方は返事待ちの文にある。"""
     from src.services import warning_service
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:
@@ -2880,20 +2890,24 @@ def get_mechanism_status(name: str | None = None, days: int = mechanism_status_s
 
 
 @mcp.tool()
-def find_answers(question: str) -> dict:
+def find_answers(question: str, ask_type: str | None = None) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
     質問の文から、答えになりそうな決定・資材・ログ・活動を最大5件（人が答えた決定が先、ほかは新しい順）と、
     同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
-    語の一致で決定論的に引く。答えが分かれば聞かずに進める。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。ask_type（add_ask参照）を渡すと、その型を人に聞くか（ask_line）も返す。
 
     Returns:
         {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
-        not_checked?}
+        not_checked?, ask_line?}
     """
+    if (type_error := ask_lines.check_type(ask_type)) is not None:
+        return type_error
     conn = get_connection()
     try:
         result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        if ask_type is not None:
+            result["ask_line"] = ask_lines.preview(conn, ask_type)
         first_write_service.settle(get_caller_session_id())
         return result
     finally:
@@ -2916,39 +2930,40 @@ def add_ask(
     notify: bool = True,
     condition_ids: list[int] | None = None,
     recommended: str | None = None,
+    ask_type: str | None = None,
+    risks: list[str] | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
     離席中・セッション跨ぎでしか答えられない判断に限る（その場で答えられるなら聞いてdecisionにする）。
-    question/contextは`ask-compose` skillで組み立てる（kind="meta"は`ask-distill`/`ask-watch`に従い直接呼ぶ）。
+    question/contextは`ask-compose` skillで組み立てる（kind="meta"は直接呼ぶ）。
+    人がおすすめに任せてきた型の問いは、積まずにおすすめで答え済みにして返す（status: "answered"。next_stepに従う）。
 
-    同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
-    （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    similar_asksで同型の問いに一貫した裁定が続いていれば、
-    `ask-distill` skillでメタaskの起票を検討する。
-
-    notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
+    同じ問いがopenで既にあればoccurrence_countを+1する（blocksは追記、contextは上書き、ほかは初回値）。
 
     Args:
         question: 問い本文（空不可、500字以内）
         tags: タグ配列（必須。`domain:`タグを1つ以上含む）
-        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須、kind="meta"は省略可。
-            存在するactivityに限り、全てcompletedならエラー
+        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須（全てcompletedならエラー）
         kind: "ask"（既定）|"meta"（メタask）
         context: 背景（8000字以内）
-        choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
-        notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
-        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
-            このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
+        choices: 選択肢（最大3件、各100字以内）
+        notify: 回答でhookがこのセッションを起こす。Falseで通知・待機・起床をしない
+        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。
+            省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
         recommended: 推奨（choicesがあればそのどれか）
+        ask_type: 問いの型（kind="ask"で必須、迷えばdesign_core）。merge|cleanup|proceed（着手・続行）|naming（命名・言い回し）|
+            design_detail|design_core（設計の根っこ）|taste（好み・見た目）|outside（外部・お金・私生活）|fact（事実の確認）
+        risks: irreversible|external（外への連絡・個人情報）|costのうち当てはまるもの。無ければ[]（省くと必ず人に聞く）
 
     Returns:
-        成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embedding不調時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
-        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
+        成功時: {id, ask_line, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。"id"付きなら
+        作成済みで、同じquestionの再実行でタグだけ付け直す
     """
+    if (type_error := ask_lines.check_type(ask_type, kind=kind, required=True)) is not None:
+        return type_error
     return ask_service.add_ask(
         question,
         blocks,
@@ -2960,6 +2975,8 @@ def add_ask(
         notify=notify,
         condition_ids=condition_ids,
         recommended=recommended,
+        ask_type=ask_type,
+        risks=risks,
     )
 
 
@@ -2988,7 +3005,7 @@ def get_asks(
         ids: このask idだけに絞る（他フィルタとAND）。状態を問わず引くならstatus=nullも指定する
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
-        include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
+        include_stats: Trueでstatus別・型別の集計と直近30日サマリを付与
         order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
             通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
             ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
@@ -3000,9 +3017,6 @@ def get_asks(
         state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
         open askにはobsolete_hint（見せる前に要否判断）。
         失敗時: {"error": {"code": ..., "message": ...}}
-
-    既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
-    同じ回答が次のUserPromptSubmitでもう一度表示されることがある。
     """
     result = ask_service.get_asks(
         status=status,
@@ -3091,8 +3105,7 @@ def resolve_ask(
     - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
       （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
     - reopen: 取り下げたaskをblockごとopenへ
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
-      2件以上のaskは拒否
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
@@ -3100,7 +3113,7 @@ def resolve_ask(
         decision_id / decided_by: answerで任意。答えた決定と誰が決めたか（human|claude）
         verdict: triageで必須
         decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
-            title（35字以内）・tagsは任意。reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
+            reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
 
     Returns:
@@ -3339,7 +3352,7 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     if isinstance(answer_body, JSONResponse):
         return answer_body
     result = ask_service.answer_ask(
-        ask_id, answer_body, session_id="dashboard", decided_by="human"
+        ask_id, answer_body, session_id=ask_service.DASHBOARD_SESSION_ID, decided_by="human"
     )
     return _ask_result_response(result, "http_answer_ask")
 
@@ -3356,7 +3369,7 @@ async def http_withdraw_ask(request: Request) -> JSONResponse:
     reason = await _read_string_field(request, "reason")
     if isinstance(reason, JSONResponse):
         return reason
-    result = ask_service.withdraw_ask(ask_id, reason, session_id="dashboard")
+    result = ask_service.withdraw_ask(ask_id, reason, session_id=ask_service.DASHBOARD_SESSION_ID)
     return _ask_result_response(result, "http_withdraw_ask")
 
 
@@ -3374,7 +3387,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
     if isinstance(dismiss_reason, JSONResponse):
         return dismiss_reason
     result = ask_service.triage_ask(
-        ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id="dashboard"
+        ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id=ask_service.DASHBOARD_SESSION_ID
     )
     return _ask_result_response(result, "http_dismiss_ask")
 
