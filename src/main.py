@@ -3630,8 +3630,9 @@ def get_feedback_entries(
         needs_attention: stumble=未処理の躓き、undelivered=未配達、overridden=押し切り過半、true=どれか
 
     Returns:
-        {ok, entries: [{id, name, body, ref, strength, timing, condition, examples, delivered_count,
-        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark}]}
+        {ok, entries: [{id, name, body, ref, strength, timing, condition, delivered_count,
+        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark,
+        examples(name指定時だけ)}]}
     """
     return feedback_service.get_feedback_entries(
         name=name,

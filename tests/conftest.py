@@ -389,4 +389,4 @@ def lessons_without_examples(monkeypatch):
     """
     from src.services import feedback_service
 
-    monkeypatch.setattr(feedback_service, "_examples_json", lambda examples, condition, timing: None)
+    monkeypatch.setattr(feedback_service, "_examples_json", lambda *_: None)

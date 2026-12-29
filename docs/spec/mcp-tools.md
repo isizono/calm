@@ -334,6 +334,7 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `tool`はconditionの`tool`がその名前に当たるエントリに絞る（`tool`がnullのエントリは含めない）。`timing`・`strength`は完全一致。
 - `needs_attention`は手入れの目安で絞る。`"stumble"`は最後のnoteより後のstumbleがあるもの、`"undelivered"`は一度も配達されていないもの、`"overridden"`は10回以上配達して半分を超えて押し切られているもの。`true`は3つのどれかに当たるもの。作ったばかりのエントリも`"undelivered"`に当たるので、躓きの手入れでは`"stumble"`を使う。
 - `detail="summary"`の各件は `{"name", "body", "strength", "timing", "tool", "delivered_count", "overridden_count", "pending_stumbles", "notes_count", "read_mark"}`（ref・notes・conditionを省く）。`read_mark`はfullと同じ値なので、そのままupdate・deleteに使える。
+- `examples`（場面の例。無ければ`null`）は、`name`で1件を引いたときだけ付く。1件で数千字になりうるため、一覧には載せない。
 - `updated_at`はエントリを書き換えた時刻（作成・更新・削除・復活）。配達・押し切りでは動かない。
 
 **write_feedback_entry**:
@@ -342,10 +343,10 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `examples`は`{"hit": [...], "miss": [...]}`。hitは出てほしい場面、missは語が似ているが出ては困る場面で、それぞれ2〜5個。無条件の教訓（`condition`が`{}`）はどの場面にも当たるので、missは空にする。
   - 1つの場面は、`utterance`・`output`なら文、`pre_tool`・`tool_fail`なら`{"tool", "input", "error", "cwd", "repo"}`（`tool`だけ必須。`error`は`tool_fail`だけ）。`$repo`は`repo`の値で確かめ、gitは動かさない。1つ500字まで（`len_gt`の条件があれば、その値だけ長くてよい）
   - 書く時に条件を例に当て、1つでも合わなければ`EXAMPLE_MISMATCH`で登録しない。`error.mismatches`に`[{"side", "example", "reason"}]`が付く。人の発話でないターンの文は`utterance`のhitにならない
-  - updateで`condition`か`timing`が変わるときは、前に付けた例に当て直す。例の無い古い教訓では`examples`が要る。本文やrefだけの更新では要らない
+  - updateで`condition`か`timing`が変わるときは、前に付けた例に当て直す。例の無い古い教訓では`examples`が要る。本文やrefだけの更新では要らない。渡した`examples`は前の例と丸ごと入れ替わる
   - 照合は別プロセスで行い、5秒で終わらない重い正規表現は拒否する。別プロセスを動かせなければ`CHECK_FAILED`
 - 成功時の任意キー:
-  - `past`: 条件を手元のClaude Codeの過去の会話に当てた結果 `{"scanned", "hits", "since", "samples", "hint"}`。`samples`は当たった場面の抜き書き（新しい順に3件）。`utterance`は人の発話、`output`は自分の出力、`pre_tool`はツール呼び出し、`tool_fail`は失敗した呼び出しに当てる。新しい会話から2秒ぶんだけ読む（`since`は読んだ中でいちばん古い日付）。`hint`は、20件以上見て一度も当たらないか1割を超えて当たるときに付く。条件を試したときだけ付き、起動器を通らない接続（コネクタ・別の機械）と、Claude Codeの会話が無い機械では付かない
+  - `past`: 条件を手元のClaude Codeの過去の会話に当てた結果 `{"scanned", "hits", "since", "samples", "hint"}`。`samples`は当たった場面の抜き書き（新しい順に3件）。`utterance`は人の発話、`output`は自分の出力、`pre_tool`はツール呼び出し、`tool_fail`は失敗した呼び出しに当てる。新しい会話から2秒ぶんだけ読む（`since`は読んだ中でいちばん古い日付）。`hint`は、20件以上見て一度も当たらないか1割を超えて当たるときに付く。条件を試したときだけ付き、起動器を通らない接続（コネクタ・別の機械）・サブエージェント・無人で動く窓、Claude Codeの会話が無い機械、無条件の教訓では付かない。6秒で終わらなければ`hint`だけになる
   - `warnings`: 書き込みは通したが当たらない見込みの条件の説明（hookが受け取らない出力側のfield、`pre_tool`の`"error"`、組み込みツールを名指ししたときにそのtool_inputに無いキー、人の発話でないターンの目印を含む`utterance`の正規表現）
   - `similar`: createのとき、似た有効なエントリ（name・body・refの文字3-gramのJaccardが0.5以上）を最大3件 `[{"name", "body", "score"}]`。重複していないかを確かめ、同じ内容なら既存へnoteを足して新しい方を消す
 - 失敗時の添え物（`error`の中）:

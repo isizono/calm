@@ -20,7 +20,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from hooks.turn_origin import is_nonhuman_turn
-from src.services.feedback_rules import ConditionError, evaluate_condition, tool_matches
+from src.services.feedback_rules import (
+    MAX_EVAL_TEXT_LEN,
+    ConditionError,
+    evaluate_condition,
+    tool_matches,
+)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -94,8 +99,9 @@ def validate_examples(examples, condition: dict, *, timing: str) -> dict:
             raise ConditionError(f"examples のJSONが不正: {e}") from e
     if not isinstance(examples, dict) or set(examples) - set(_SIDES):
         raise ConditionError('examples は {"hit": [場面, ...], "miss": [場面, ...]}')
-    lengths = [c["value"] for c in condition.get("all", []) if c["op"] == "len_gt"]
-    max_len = EXAMPLE_MAX_LEN + max([0, *(int(v) for v in lengths)])
+    # 照合は MAX_EVAL_TEXT_LEN 字までしか見ないので、それより長い例は書いても満たせない
+    lengths = [int(max(0, min(MAX_EVAL_TEXT_LEN, c["value"]))) for c in condition.get("all", []) if c["op"] == "len_gt"]
+    max_len = EXAMPLE_MAX_LEN + max([0, *lengths])
     result: dict[str, list] = {}
     for side in _SIDES:
         scenes = examples.get(side) or []
@@ -344,6 +350,8 @@ def past_hint(past: dict) -> str | None:
 
 
 def _handle(payload: dict):
+    if "tools" in payload:
+        return [t for t in payload["tools"] if tool_matches(t, payload["name"])]
     condition, timing = payload["condition"], payload["timing"]
     if "examples" in payload:
         return check_examples(condition, payload["examples"], timing=timing)
@@ -355,6 +363,7 @@ def _run(payload: dict, timeout_sec: float):
     done = subprocess.run(
         [sys.executable, "-m", __name__], cwd=_PROJECT_ROOT,
         input=json.dumps(payload).encode(), capture_output=True, timeout=timeout_sec, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode != 0:
         raise OSError(done.stderr.decode(errors="replace")[-500:])
@@ -372,14 +381,35 @@ def run_examples(condition: dict, examples: dict, *, timing: str) -> list[dict]:
         ) from e
 
 
+def run_tool_matches(tools: list[str], name: str) -> set[str]:
+    """conditionのtoolのうち、ツール名nameに当たるもの。当てられなければ、文字どおりの一致だけ。"""
+    literal = {t for t in tools if t == name}
+    patterns = sorted({t for t in tools if re.escape(t) != t})
+    if not patterns:
+        return literal
+    try:
+        return literal | set(_run({"tools": patterns, "name": name}, EXAMPLES_TIMEOUT_SEC))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print(f"feedback_scenes.py: tool patterns not matched: {e}", file=sys.stderr)
+        return literal
+
+
 def run_scan(condition: dict, *, timing: str) -> dict | None:
-    """この機械のClaude Codeの会話に当てた結果。会話が無い・読めない・時間切れなら None。"""
+    """この機械のClaude Codeの会話に当てた結果。会話が無い・読めないなら None。
+
+    読むのは SCAN_BUDGET_SEC で切り上げるので、それでも終わらないのは1つの照合が重いとき。hint だけを返す。
+    """
     projects = Path.home() / ".claude" / "projects"
     if not projects.is_dir():
         return None
     try:
         past = _run({"condition": condition, "timing": timing, "projects": str(projects)}, SCAN_TIMEOUT_SEC)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:
+        return {
+            "hint": f"過去の場面に当てるのが{SCAN_TIMEOUT_SEC}秒で終わらない。正規表現が重いと、当たるたびに窓が"
+            "待たされる。繰り返しの入れ子((a+)+ など)があれば無くす"
+        }
+    except (OSError, ValueError) as e:
         print(f"feedback_scenes.py: past scenes not checked: {e}", file=sys.stderr)
         return None
     if not past["scanned"]:
