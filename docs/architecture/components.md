@@ -143,12 +143,15 @@ graph TB
 - `src/services/budget_service.py`: `pull_precedents`の予算配分ロジックと、decision/logページネーション用件数カウントの共通プリミティブ
 - `src/services/signal_service.py`: signal_events（CALM自身の故障・使用感不満等の生観測データ）のCRUD
 - `src/services/session_registry_service.py`: セッション別名（CLI表示名↔人間可読別名）対応表の読み書き
+- `src/services/session_marks_service.py`（+ `mark_extraction.py`）: セッションが今触っているものの目印（`session_marks`）と、その数え上げ（`session_mark_counters`）の読み書き。launcherが送るrepo・branch・変更中のファイルはセッションの今の集合で置き換え、`add_logs`の本文とタグから抜いたエラーの指紋・外部リソースは足す。元の文字列は保存しない。拾うのは`src/middleware/session_marks_middleware.py`で、書き込みは応答の外（セッション台帳の別スレッド）。同じセッションの目印の書き込みは10秒に1回までにまとめ、中身が変わったときだけ突き合わせる
+- `src/services/peer_matching.py`（+ `session_notes_service.py`・`src/middleware/session_notes_middleware.py`）: 共有意識の突き合わせと知らせ。目印が変わったとき・check_inの後に、応答の外（セッション台帳の別スレッド）でそのセッションの目印を生きている他のセッションと突き合わせて強・中を決め、強い一致を`session_notes`に積む。宛先の次のツール呼び出しの応答の末尾に1件1〜2行で載せる。呼び出しの経路ではメモリの宛先集合を見るだけで、別のプロセスが積んだ分は`PRAGMA data_version`で1秒に1回まで確かめる。宛先の知らせを取り出すDBの読み書きはイベントループを止めないようワーカースレッドで行い、失敗しても応答はそのまま返す。台帳・目印・知らせの3つのmiddlewareは、1回の呼び出しの重さを抑えるため`src/middleware/shared_awareness_middleware.py`の1層にまとめて登録する。中くらいの一致は`session_roster_service`が名簿の`reasons`に出す
 - `src/services/delta_service.py`: check_in時にスナップショットしたtopicスコープ以降に追加されたdecision/log/materialを取得する純粋クエリ関数群。watermark（既読位置）自体はin-memoryで`src/middleware/delta_middleware.py`が管理する（サーバー再起動でwipeされる。台帳でcheck_in済みの窓が次に呼んだとき、既読位置が消えたことを一度知らせて数え直す）
 - `src/services/staleness_service.py`: supersede chainの推移的なhead算出と鮮度メタデータ付与。`direction_service`から呼ばれ方向性decisionの陳腐化把握に使われる
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
+- `src/services/lost_ask_service.py`: 断られた`add_ask`と、問いの無い人待ちの控え（`lost_asks`）。残す・片づいたか決める・見せる文を作る・数える。応答への出し入れは`src/middleware/lost_ask_middleware.py`
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
@@ -190,15 +193,16 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
-| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置とtranscript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
+| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置・記録に結ばれていない人の言葉・transcript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
-| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
-| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める |
+| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入。人の発話の控えと、結ばれていない言葉の1行の確かめ（`hooks/human_words_hook.py`、ベータ機能`human-words`） |
+| `hooks/human_words_hook.py` | PostToolUse（Claude Codeの`AskUserQuestion`） | 選択肢の画面で人が選んだ答えを、問いと一緒に控える（ベータ機能`human-words`を有効にしたときだけ） |
+| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める。Codexには`PostToolUseFailure`が無いので、UserPromptSubmit・PreToolUseがtranscriptから前回以降の失敗を読み、ツール失敗の教訓を1手遅れで届ける |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
-| `hooks/stop_notice_hook.py` | PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。リモート接続では何もしない |
+| `hooks/stop_notice_hook.py` | SubagentStart・SubagentStop（Claude Codeのみ）、PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。手伝い役（サブエージェント）の道具の前では、親の窓に届けた印を付けずに手伝い役ごとに1回見せ、SubagentStartで手伝い役が動いている印を付け、SubagentStopで消す。範囲が別の範囲か全部に変わった知らせは止める指示として拒否して見せ、範囲を絞った・取り下げた・再開した知らせと相手の返事は、拒否せず文脈として見せる。リモート接続では何もしない |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/stop_notice_hook.py` | PreToolUse（`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell`） | この窓の作業に届いた人の止める指示を1回だけ見せる。止めなかった書き換えを`hooks/write_tally.py`で数える |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
@@ -266,7 +270,8 @@ SessionStart        → hook_state clear / session_start_hook / sanitize_backfil
                        → 状態クリア / compact時の立ち位置表示（Codexは常時の振る舞いの全文と他の題の一覧も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
                        → ask_recheck_hook（AskUserQuestion限定）→ 人が前に答えた問いなら1回だけblock
-                       → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる）
+                       → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる。手伝い役には別に1回）
+SubagentStart / Stop  → stop_notice_hook → 手伝い役が動いている印を付ける / 消す
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
 Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは次の節の一覧にあるものだけ。終わり際のチェックインは、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
@@ -309,7 +314,7 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 
 - `src/ask_board/`: askを人が裁く端末のボード（curses）。`/api/asks`系のHTTP APIだけを使い、DBは開かない。既定の手元URLにつなぐときはlauncherと同じ手順でサーバーを起こし、開いている間は`/session/register`（`ledger: false`）を再送してサーバーを止めない。使い方は`docs/ask-board.md`
 - `src/work_board/`: 作業（activity）がどこで止まっているか・誰の番か・どこまで進んだかを見て、状態変更や人が判定する条件の解決をする端末のボード（curses）。`/api/activities/board`・`/api/activities/{id}/progress` などのHTTP APIだけを使い、DBは開かない。止まり方の分類は`src/services/work_board_service.py`。サーバーの起こし方と登録はask_boardの`ServerKeeper`を共有する。使い方は`docs/work-board.md`
-- `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）
+- `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）。ツール呼び出しには、起動元のエージェントCLIの作業フォルダと、その会話で書き換えたgitの作業ツリー（`hooks/touched_folders.py`が手元に控える）から集めた目印（`src/infra/workspace_marks.py`、ヘッダーの形は`src/infra/marks_protocol.py`）を、変わったとき・接続し直したとき・10分ごとに`X-Calm-Marks`ヘッダーで添える
 - `src/main.py`: FastMCPサーバーエントリ（HTTPモード起動の本体）
 - `src/http_config.py`: HTTPサーバー設定
 - `src/infra/session_manager.py`: HTTPセッションカウントと自動停止ウォッチドッグ。セッション数0で猶予期間後にshutdown。heartbeat途絶からliveness TTL失効までの猶予は`CALM_SESSION_LIVENESS_TIMEOUT_SEC`（既定300秒、0で無効化）

@@ -38,8 +38,11 @@ SUBPROCESS_TIMEOUT_SEC = 10.0
 
 
 def build_pane_command(prompt: str, model: str | None = None) -> str:
-    """ペインで実行するシェルコマンド。execでclaude自身をペインの主にする。"""
-    parts = ["exec", "claude"]
+    """ペインで実行するシェルコマンド。execでclaude自身をペインの主にする。
+
+    依頼文はClaudeが書くので、人の言葉として控えないよう印を付ける（hooks/human_words_hook.py）。
+    """
+    parts = ["exec", "env", "CALM_ORDERED_WINDOW=1", "claude"]
     if model:
         parts += ["--model", model]
     parts.append(prompt)
