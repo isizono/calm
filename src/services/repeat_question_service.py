@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
@@ -19,7 +21,14 @@ from src.services.ask_handover_service import caller_takes_orphans
 from src.services.dedup_helpers import normalize_text
 from src.services.supersede_service import get_current_heads
 from src.services.tag_service import get_effective_tags_batch_by_ids
-from src.services.wait_evidence_service import _concepts, _short_words
+from src.services.wait_evidence_service import (
+    _concepts,
+    _question_line,
+    _short_words,
+    _strip_work_head,
+)
+
+logger = logging.getLogger(__name__)
 
 REPEAT_KINDS = ("precedent_miss", "custom:human_found_conflict")
 CAUSES = {
@@ -449,3 +458,145 @@ def unfixed_for_activity(conn: sqlite3.Connection, activity_id: int, session_id:
     # check_in のほかの枠と同じく、記録の番号は id_raw に置く
     signal_service._strip_entity_id_recursive(result)
     return result
+
+
+# ---- 人の答えを決定に残したとき ----
+
+# 自動で積むときは誤りを減らすため、語の重なりを両方の問いで見る（短い方の7.5割、長い方の半分）
+_AUTO_MIN_RATIO = 0.75
+_AUTO_MAX_RATIO = 0.5
+_ASK_SCAN_MAX = 500
+# 同じ答えを続けて書き直しただけのものを、二度聞きに数えない
+_REWRITE_MINUTES = 10
+
+# その都度の許し（「マージしてよいか」）は、同じ文面でも毎回別のことを聞いている
+_ONE_TIME = re.compile(r"(?:て|で)も?(?:よい|いい|良い|構わない|大丈夫)(?:です)?(?:か|[?？]|$)")
+
+_CANDIDATE_NOTE = (
+    "この問いには人が前にも答えていたので、二度聞きの候補として積んだ（人が答え直したなら earlier の記録が使われていない）。"
+    "原因の見立てが違えば report_signal に context.signal_id と正しい route を渡して書き直す。今すぐ直せるなら how_to_fix のとおり直し、"
+    "close の呼び出しで閉じる。別の問いか、人から言い直しただけなら update_signal の dismissed で閉じ、"
+    "答えが変わったなら古い決定を add_relation(relation_type=\"supersedes\") で置き換えてから dismissed にする"
+)
+
+
+def _question_words(question: str) -> tuple[str, set[str]]:
+    line = _strip_work_head(_question_line(question))
+    return line, {w.lower() for w in _concepts(line) + _short_words(line)}
+
+
+def _was_delivered(conn: sqlite3.Connection, session_id: str | None, decision_id: int) -> bool:
+    """その決定が、この窓の検索・取得・添付の結果に出ていたか。"""
+    if not session_id:
+        return False
+    for table, column in (("search_telemetry", "results_json"), ("fetch_telemetry", "items_json")):
+        if conn.execute(
+            f"""
+            SELECT 1 FROM {table} t, json_each(t.{column}) j
+            WHERE t.caller_session_id = ? AND json_valid(t.{column})
+              AND json_extract(j.value, '$.type') = 'decision' AND json_extract(j.value, '$.id') = ?
+            """,
+            (session_id, decision_id),
+        ).fetchone():
+            return True
+    return conn.execute(
+        "SELECT 1 FROM injection_telemetry WHERE caller_session_id = ? AND attached_type = 'decision' AND attached_id = ?",
+        (session_id, decision_id),
+    ).fetchone() is not None
+
+
+def _earlier_answer(conn: sqlite3.Connection, ask: sqlite3.Row, session_id: str | None) -> tuple[sqlite3.Row, str] | None:
+    """同じ問いに人が前に答えていた ask と、その問いの1行。生きている決定に残っているものだけを見る。"""
+    line, words = _question_words(ask["question"])
+    if _ONE_TIME.search(line):
+        return None
+    numbers = set(re.findall(r"\d+", line))
+    rows = conn.execute(
+        """
+        SELECT a.id, a.question, a.fingerprint, a.chosen, a.answer_body, a.promoted_decision_id AS decision_id,
+               a.triaged_session_id
+        FROM asks a JOIN decisions d ON d.id = a.promoted_decision_id
+        WHERE a.status = 'promoted' AND a.kind = 'ask' AND a.decided_by = 'human' AND d.retracted_at IS NULL
+          AND a.id != ? AND a.promoted_decision_id != ?
+          AND a.answered_at <= datetime('now', ?)
+        ORDER BY a.answered_at DESC, a.id DESC LIMIT ?
+        """,
+        (ask["id"], ask["decision_id"], f"-{_REWRITE_MINUTES} minutes", _ASK_SCAN_MAX),
+    ).fetchall()
+    hits = []
+    for r in rows:
+        if session_id is not None and r["triaged_session_id"] == session_id:
+            continue
+        old_line, old_words = _question_words(r["question"])
+        same = r["fingerprint"] == ask["fingerprint"]
+        if not same:
+            hit = len(words & old_words)
+            if (
+                hit < _MIN_WORDS
+                or hit / min(len(words), len(old_words)) < _AUTO_MIN_RATIO
+                or hit / max(len(words), len(old_words)) < _AUTO_MAX_RATIO
+                # 番号や版だけが違う問いは別の問い
+                or numbers != set(re.findall(r"\d+", old_line))
+            ):
+                continue
+        hits.append((r, old_line))
+    if not hits:
+        return None
+    superseded = get_current_heads(conn, [r["decision_id"] for r, _ in hits])
+    here = set(_domains(conn, None, [("decision", ask["decision_id"])]))
+    for r, old_line in hits:
+        there = set(_domains(conn, None, [("decision", r["decision_id"])]))
+        # 別の分野の同じ形の問い（「区切り文字は何にする」）は別の問い
+        if r["decision_id"] not in superseded and (not here or not there or here & there):
+            return r, old_line
+    return None
+
+
+def queue_from_answer(conn: sqlite3.Connection, decision_id: int, session_id: str | None) -> dict | None:
+    """人の答えを残した決定の問いに、前にも人が答えていれば、二度聞きの候補を積んで応答に添える欄を返す。
+
+    hook が無くても、答えを残した時点で動く。原因はサーバーの見立てで、前の答えがこの窓の検索や
+    取得の結果に出ていれば「見なかった」、出ていなければ「届いていなかった」。commit は呼び出し側。
+    """
+    asks = conn.execute(
+        """
+        SELECT id, question, fingerprint, chosen, answer_body, promoted_decision_id AS decision_id FROM asks
+        WHERE promoted_decision_id = ? AND decided_by = 'human' AND status = 'promoted' AND kind = 'ask'
+        ORDER BY id
+        """,
+        (decision_id,),
+    ).fetchall()
+    for ask in asks:
+        found = _earlier_answer(conn, ask, session_id)
+        if found is None:
+            continue
+        earlier, line = found
+        route = "C" if _was_delivered(conn, session_id, earlier["decision_id"]) else "B"
+        answer = " ".join((ask["chosen"] or ask["answer_body"] or "").split())[:_ANSWER_CHARS]
+        queued = queue(
+            conn, "precedent_miss", f"二度聞き: {line[:_QUESTION_CHARS]}", detail=answer or None,
+            refs=[{"type": "decision", "id": earlier["decision_id"]}],
+            context={"route": route, "route_inferred": True, "repeat_decision_id": decision_id},
+            session_id=session_id, candidate=True,
+        )
+        if queued is None:
+            # この問いは前に見送った。同じ決定に結ばれたほかの問いは続けて見る
+            continue
+        row = conn.execute("SELECT * FROM signal_events WHERE id = ?", (queued["id"],)).fetchone()
+        item = _item(conn, row, _load(row["context"]))
+        item["earlier_answer"] = " ".join((earlier["chosen"] or earlier["answer_body"] or "").split())[:_ANSWER_CHARS]
+        return {"note": _CANDIDATE_NOTE, "signal_id": queued["id"], **item}
+    return None
+
+
+def attach_from_answer(conn: sqlite3.Connection, result: dict, decision_id: int, session_id: str | None) -> None:
+    """queue_from_answer の結果を応答の repeat_question に足す（commit まで行う）。失敗しても記録は成功のまま。"""
+    try:
+        block = queue_from_answer(conn, decision_id, session_id)
+        conn.commit()
+    except Exception:  # noqa: BLE001 添え物。照合に失敗しても応答は返す
+        conn.rollback()
+        logger.warning("queue_from_answer failed", exc_info=True)
+        return
+    if block:
+        result["repeat_question"] = block
