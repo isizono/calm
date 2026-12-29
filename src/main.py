@@ -164,12 +164,21 @@ _HOOKLESS_LINE = (
 )
 
 
+# hookの無い接続にはプラグインのskillも無いので、skillを名指しする文は呼べる道具の名に置き換える
+_HOOKLESS_REPLACEMENTS = (
+    ("人に直されたときは`calm:remember`を通します", "人に直されたときも、次から守ることは`add_habit`で残します"),
+    ("\n\n詳細はcalm:man skillを参照してください。", ""),
+)
+
+
 def build_instructions(remote: bool = False, hookless: bool = False) -> str:
     """MCP instructionsを返す。remote=Trueはリモートサーバー向けで、hookが無いときの頼み方を足す。
     hookless=Trueは、hookの無い接続へ初期化の応答で渡す版"""
     text = f"{_RULES_HEAD}\n\n{_REMOTE_ASK_NOTE}{_RULES_TAIL}" if remote else RULES
     if hookless:
         text = text.replace(_HOOKLESS_BEFORE, _HOOKLESS_LINE + _HOOKLESS_BEFORE, 1)
+        for before, after in _HOOKLESS_REPLACEMENTS:
+            text = text.replace(before, after, 1)
     return text
 
 
