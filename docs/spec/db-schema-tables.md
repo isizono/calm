@@ -771,6 +771,35 @@ CREATE TABLE decision_destabilization_resolutions (
 
 </details>
 
+### decision_scopes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| decision_id | INTEGER | NO | — | PK |
+| scope | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | `NULL` | — |
+| repo | TEXT | YES | `NULL` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_decision_scopes_repo` ON `decision_scopes`(decision_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE decision_scopes (
+    decision_id INTEGER PRIMARY KEY REFERENCES decisions (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK (scope IN ('activity', 'repo', 'all')),
+    activity_id INTEGER DEFAULT NULL,
+    repo TEXT DEFAULT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((scope = 'repo') = (repo IS NOT NULL)),
+    CHECK (scope = 'activity' OR activity_id IS NULL)
+)
+```
+
+</details>
+
 ### decision_supersedes
 
 | カラム名 | 型 | NULL | デフォルト | PK |

@@ -52,7 +52,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from src.services import check_target, human_words_service, validity_service
+from src.services import (
+    check_target,
+    human_words_service,
+    instruction_scope_service,
+    validity_service,
+)
 from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
@@ -837,11 +842,13 @@ _EXCERPT_CHARS = 160
 
 
 def find_answers(
-    conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS, *, unrecorded_words: bool = False
+    conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS, *,
+    unrecorded_words: bool = False, window: instruction_scope_service.Window | None = None,
 ) -> dict:
     """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を返す。
 
-    並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。
+    並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。window は聞こうと
+    している窓で、効く範囲がその窓に及ばない人の答えは先に出さず、範囲の文に参考と書く。
 
     照合の規則は待ち項目と同じ（同義語・捨てる語・ありふれた語・待ちの状況報告の除外）。
     待ち始めもスレッドも無いので、時期と結び付きでは絞らない。質問から使える語が1つしか
@@ -856,7 +863,7 @@ def find_answers(
     index = _index_for(conn)
     plan = _question_plan(index, question)
     result: dict = {"concepts": plan.own, "records": [], "total_count": 0}
-    _attach_past_judgments(conn, index, plan, question, result)
+    _attach_past_judgments(conn, index, plan, question, result, window=window)
     words = human_words_service.matching(
         conn, {c: _forms(c) for c in plan.own}, plan.rare, min(_MIN_MATCHED, len(plan.own))
     ) if unrecorded_words else []
@@ -881,7 +888,7 @@ def find_answers(
         if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
     }
     result["total_count"] = len(kept)
-    for r in _rank_answers(conn, kept)[:limit]:
+    for r in _rank_answers(conn, kept, window)[:limit]:
         title, text, ts = kept[r]
         result["records"].append({
             "type": r[0],
@@ -891,12 +898,14 @@ def find_answers(
             "matched": candidates[r],
             "excerpt": _excerpt(text, candidates[r]),
         })
-    attach_human_answers(conn, result["records"])
+    attach_human_answers(conn, result["records"], window=window)
     validity_service.attach(conn, result["records"])
     return result
 
 
-def _rank_answers(conn: sqlite3.Connection, kept: dict) -> list:
+def _rank_answers(
+    conn: sqlite3.Connection, kept: dict, window: instruction_scope_service.Window | None
+) -> list:
     """find_answersの候補を、件数で切る前に並べる。"""
     decision_ids = [rid for kind, rid in kept if kind == "decision"]
     superseded = set(get_current_heads(conn, decision_ids))
@@ -904,6 +913,7 @@ def _rank_answers(conn: sqlite3.Connection, kept: dict) -> list:
         row["decision_id"]
         for row in _human_answer_rows(conn, [i for i in decision_ids if i not in superseded])
     }
+    answered -= instruction_scope_service.outside(conn, answered, window)
 
     def is_in(ids: set, r: tuple) -> bool:
         return r[0] == "decision" and r[1] in ids
@@ -929,14 +939,18 @@ def _human_answer_rows(conn: sqlite3.Connection, decision_ids: list[int]) -> lis
     ).fetchall()
 
 
-def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_decisions: bool = False) -> bool:
+def attach_human_answers(
+    conn: sqlite3.Connection, rows: list[dict], *,
+    all_decisions: bool = False, window: instruction_scope_service.Window | None = None,
+) -> bool:
     """決定の行に、置き換えの印と、人が答えた問いとその答えを足す（in-place）。答えを足した行があればTrue。
 
     決定の行は type が "decision" の行（all_decisions=True なら全部の行）。置き換え済みの決定には
     答え（human_answer）を足さず、superseded_by（置き換えを辿った先の現行の決定の id と題。
     行に superseded_by が既にあればそのまま）を足す。答えは、その決定に結ばれた誰が選んだかが
     人（decided_by="human"）のask（振り分け済み・回答済み）から取る。元の言葉の引用があれば、
-    控えに無い・まとめて了承したという印と一緒に後ろへ付ける。
+    控えに無い・まとめて了承したという印と一緒に後ろへ付ける。その後ろに、答えの効く範囲を付ける
+    （window は読む窓。範囲の外なら参考と書く）。
     """
     by_id: dict[int, list[dict]] = {}
     for r in rows:
@@ -951,6 +965,7 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
             r.setdefault("superseded_by", head)
     found = _human_answer_rows(conn, list(by_id))
     quotes = human_words_service.quotes_of(conn, [row["decision_id"] for row in found])
+    scopes = instruction_scope_service.rows_of(conn, {row["decision_id"] for row in found})
     for row in found:
         answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
         line = _short(_strip_work_head(_question_line(row["question"])))
@@ -959,6 +974,8 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
             # 答えそのものが元の言葉なら、同じ文を2度並べない
             if (quote := quotes.get(row["decision_id"])) and quote != f"元の言葉「{answer}」":
                 r["human_answer"] += f" ／ {quote}"
+            if scope := scopes.get(row["decision_id"]):
+                r["human_answer"] += f" ／ {instruction_scope_service.label(conn, scope, window)}"
     return bool(found)
 
 
@@ -971,7 +988,8 @@ PAST_JUDGMENTS_HINT = (
     "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
     "委ねられ続けている種類でも、自分で決めてよいと一般化しない（ask_typeを付けてadd_askすれば、"
     "聞かずに進めてよい型かをサーバーが判定する）。"
-    "superseded_byのある判断は後の決定で置き換えられた古い答えなので使わず、置き換えた先の決定を読む"
+    "superseded_byのある判断は後の決定で置き換えられた古い答えなので使わず、置き換えた先の決定を読む。"
+    "scopeは答えの効く範囲で、参考までとある答えはこの窓に及ばないので、答えとして流用しない"
 )
 _PAST_JUDGMENTS_MAX = 3
 # 突き合わせる答えの出たaskの数の上限（新しい順）
@@ -1006,6 +1024,8 @@ def _attach_past_judgments(
     question: str,
     result: dict,
     limit: int = _PAST_JUDGMENTS_MAX,
+    *,
+    window: instruction_scope_service.Window | None = None,
 ) -> None:
     """past_judgmentsの本体（in-place）。合うaskが無ければ何も足さない。
 
@@ -1066,6 +1086,9 @@ def _attach_past_judgments(
     replaced = get_current_heads(
         conn, [r["promoted_decision_id"] for r in details.values() if r["promoted_decision_id"] is not None]
     )
+    scopes = instruction_scope_service.rows_of(
+        conn, [r["promoted_decision_id"] for r in details.values() if r["promoted_decision_id"] is not None]
+    )
     entries = []
     for ask_id in sorted(
         hits, key=lambda i: (details[i]["promoted_decision_id"] not in replaced, hits[i][0]), reverse=True
@@ -1090,6 +1113,8 @@ def _attach_past_judgments(
         head = replaced.get(row["promoted_decision_id"])
         if head:
             entries[-1]["superseded_by"] = head
+        if scope := scopes.get(row["promoted_decision_id"]):
+            entries[-1]["scope"] = instruction_scope_service.label(conn, scope, window)
     by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
     for e in entries:
         by[e["decided_by"] if e["decided_by"] in by else "unknown"] += 1

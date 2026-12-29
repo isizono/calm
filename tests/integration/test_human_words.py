@@ -87,7 +87,7 @@ def topic() -> int:
 
 
 def item(topic_id: int, decision: str, quote: str | None = None, **ask) -> dict:
-    ask = {"decided_by": "human", "question": f"{decision}？", "chosen": decision, **ask}
+    ask = {"decided_by": "human", "scope": "all", "question": f"{decision}？", "chosen": decision, **ask}
     return {"topic_id": topic_id, "title": decision, "decision": decision, "reason": "人が答えた",
             "ask": {**ask, "answer": quote} if quote else ask}
 
@@ -224,7 +224,7 @@ async def test_answering_an_ask_needs_no_quote(window):
     ask_id = add_ask(question="公開しますか", tags=["domain:shop"], blocks=[work()])["id"]
     result = await decide({
         "topic_id": topic(), "decision": "公開しない", "reason": "人が答えた",
-        "ask": {"decided_by": "human", "chosen": "しない"}, "answers_asks": [ask_id],
+        "ask": {"decided_by": "human", "scope": "all", "chosen": "しない"}, "answers_asks": [ask_id],
     })
     assert result["errors"] == []
 
@@ -322,7 +322,7 @@ async def test_an_answer_copied_by_claude_is_no_proof_but_one_typed_on_the_board
     copied = add_ask(question="公開しますか", tags=["domain:shop"], blocks=[activity_id])["id"]
     result = await decide({
         "topic_id": t, "decision": "公開しない", "reason": "人が答えた", "answers_asks": [copied],
-        "ask": {"decided_by": "human", "answer": "公開はしないと言われた"},
+        "ask": {"decided_by": "human", "scope": "all", "answer": "公開はしないと言われた"},
     })
     assert result["created"][0]["quote_check"]["state"] == "not_found"
     typed = add_ask(question="通知はどうしますか", tags=["domain:shop"], blocks=[activity_id])["id"]

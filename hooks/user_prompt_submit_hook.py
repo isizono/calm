@@ -92,7 +92,7 @@ _FIRST_USE_REMINDER_BODY = (
 # 書き換えに入りやすくなる。はじめの一言に続く頼みと発話への一言は、その間だけ
 # deferred_context_hook に預け、窓が最初にCALMの道具を呼ぶ直前に出す
 _FIRST_USE_FOLLOWUP = (
-    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）と問いを付けて残し、"
+    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）・効く範囲（ask.scope）・問いを付けて残し、"
     "前の決定と食い違って聞き返すときも先に残します。"
 )
 # stop_hookの_CHECKIN_DEFER_TURNSと同じ値（テストで揃いを守る）。current_turnがこれ未満の間だけ出す

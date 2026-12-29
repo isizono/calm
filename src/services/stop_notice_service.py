@@ -533,7 +533,10 @@ def capture(
                 f"人の発話で始まったターンで、窓がこの作業{did_what}。この作業か下の作業を別の窓か手伝い役が進めているので、"
                 "人の言葉をそのまま残して届ける"
             ),
-            "ask": {"decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": text},
+            "ask": {
+                "decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": text,
+                "scope": f"activity:{activity_id}",
+            },
         }],
         caller_session_id=session_id,
         open_warnings=False,

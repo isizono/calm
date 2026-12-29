@@ -77,6 +77,7 @@ _TEMPLATE = (
     "CALM: この作業を止めていたask {ids} に回答がありました。"
     "get_asks(ids=[{id_list}], status=null) で回答を読み、回答に沿って作業を続けてください。"
     "答えを決定として残すなら add_decisions の item に resolves=[goal_conditionsでstateがopenの条件id] "
+    'と、人の答えなら ask（decided_by="human" と効く範囲の scope）'
     "を付けて記録すると、askも同じ書き込みで処理済みになります"
     "(結んだ条件が無いaskやメタaskは resolve_ask(action='triage', verdict='promote', ...))。"
     "残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください"

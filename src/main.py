@@ -62,6 +62,7 @@ from src.services import (
     human_words_service,
     import_bundle_service,
     instance_service,
+    instruction_scope_service,
     lost_ask_service,
     material_service,
     mechanism_status_service,
@@ -145,7 +146,7 @@ CALMは、会話が終わると消えてしまう「何をしたか」「なぜ�
 
 - 記録はトピックに付けます。合うものが無ければ`add_topic`で作ります
 - タグは`domain:`必須、アクティビティは`intent:`も必須。関連する記録は`related`で紐づけます
-- 人が決めた・指示した・教えたことは、誰が決めたかの印（`ask.decided_by`）と問いを付けて決定に残します。食い違いを人に聞き返すときも先に残し、アクティビティの説明だけに書きません
+- 人が決めた・指示した・教えたことは、誰が決めたかの印（`ask.decided_by`）・効く範囲（`ask.scope`）・問いを付けて決定に残します。食い違いを人に聞き返すときも先に残し、アクティビティの説明だけに書きません
 - ユーザーに質問する前は、質問の文を`find_answers`に渡し、記録で答えが分からないか確かめます
 - 躓いたら`get_feedback_entries`で既存を引き、`write_feedback_entry`か`add_feedback_note`で残します。人に直されたときは`calm:remember`を通します
 
@@ -717,8 +718,9 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen, answer=人の言葉そのまま（humanなら付ける）}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
-          新規作成
+          recommended, chosen, answer=人の言葉そのまま（humanなら付ける）, scope}。
+          scope(効く範囲。human必須): activity=この作業 | activity:<id> | repo=このリポジトリ | repo:<owner/name> | all=どの作業でも。
+          迷えば狭い方。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
         - reflect (dict): 仕組みを外す・変える決定に付ける {target: 反映されたか見る対象, done: 済んだ印,
@@ -739,6 +741,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     result = decision_service.add_decisions(
         items, caller_session_id=caller, ask_relations=not is_record_only_caller(),
         require_words=current_agent_id() is None and not is_record_only_caller(),
+        require_scope=True,
     )
     if "error" not in result:
         if result["created"] and first_write_service.is_first(caller):
@@ -866,8 +869,7 @@ def get_logs(
     Choose: topic/activity に紐づく log 一覧（list/get discussion logs）が欲しいとき。決定事項一覧なら get_decisions、log/decision/material の混合時系列なら get_timeline、起点からの関連グラフ走査なら get_map、activity 着手時の文脈集約なら check_in（status を in_progress に自動更新する副作用あり、着手時のみ）。
 
     Args:
-        entity_type: エンティティタイプ（"topic" または "activity"）
-        entity_id: 対象エンティティのID
+        entity_type, entity_id: 対象
         start_id: 取得開始位置のログID（ページネーション用）
         limit: 取得件数上限（最大30件）
         include_retracted: Trueのとき取り消し済みログも含める（デフォルトFalse）
@@ -932,6 +934,7 @@ def get_decisions(
     )
     if "error" not in result:
         _apply_flavor_to_items(result.get("decisions", []), "decision", flavor)
+        _attach_scopes(result.get("decisions", []))
         _note_validity(result.get("decisions", []), "decision")
         all_tags = _collect_result_tags(result.get("decisions", []))
         if all_tags:
@@ -954,6 +957,16 @@ def _entity_list_line(
         zero_step="searchで探す",
         zero_reason="該当なし" if include_retracted else "該当なし。取り消し済みは数えていない",
     )
+
+
+def _attach_scopes(decisions: list[dict]) -> None:
+    """人の指示の効く範囲を、この窓が中か外かと一緒に決定へ足す。"""
+    if not decisions:
+        return
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        instruction_scope_service.attach(
+            conn, decisions, instruction_scope_service.Window.of(conn, get_caller_session_id())
+        )
 
 
 def _given(**args: object) -> list[str]:
@@ -1132,11 +1145,14 @@ def search(
         and human_voice.first_time(get_caller_session_id(), "search")
     ):
         result["human_voice_hint"] = human_voice.SEARCH_HINT
-    if "error" not in result:
+    if result.get("results"):
         conn = get_connection()
         try:
-            answered = wait_evidence_service.attach_human_answers(conn, result.get("results", []))
-            validity_service.attach(conn, result.get("results", []))
+            answered = wait_evidence_service.attach_human_answers(
+                conn, result["results"],
+                window=instruction_scope_service.Window.of(conn, get_caller_session_id()),
+            )
+            validity_service.attach(conn, result["results"])
         finally:
             conn.close()
         if answered and human_voice.first_time(get_caller_session_id(), "human_answer"):
@@ -1215,7 +1231,7 @@ def get_by_ids(
         flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        取得結果（各アイテムの詳細情報）
+        取得結果
         typeが'decision'のとき、is_superseded（bool）とsuperseded_by（最新1hopのsupersede元id、
         無ければnull。取り下げ済みの後継は数えない）が常に付く。reasonに定型節（却下案:/適用条件:/適用外:/検証:/隣接確認:。
         書式は docs/precedent-format.md）があれば precedent（get_decisionsと同形のコンパクト形）
@@ -1243,6 +1259,9 @@ def get_by_ids(
                     citation_renderer.apply_flavor_to_entity_dict(
                         data, etype, flavor, conn,
                     )
+        _attach_scopes([
+            e["data"] for e in result.get("results", []) if e.get("type") == "decision" and isinstance(e.get("data"), dict)
+        ])
         all_tags = []
         for item in result.get("results", []):
             if "data" in item:
@@ -2146,7 +2165,7 @@ def _apply_flavor_to_check_in_result(result: dict, flavor: citation_renderer.Fla
         # snippet 系: materials / decisions / latest_log
         for item in context.get("materials", []) or []:
             _flavor_snippet(item, flavor, conn)
-        for item in context.get("decisions", []) or []:
+        for item in [*(context.get("decisions") or []), *(context.get("repo_rules") or {}).get("items", [])]:
             _flavor_snippet(item, flavor, conn)
         latest = context.get("latest_log")
         if isinstance(latest, dict):
@@ -3097,7 +3116,8 @@ def find_answers(question: str, ask_type: str | None = None) -> dict:
     conn = get_connection()
     try:
         result = coverage_line.for_find_answers(wait_evidence_service.find_answers(
-            conn, question, unrecorded_words=human_words_service.is_local_window(get_bridge_session_id())
+            conn, question, unrecorded_words=human_words_service.is_local_window(get_bridge_session_id()),
+            window=instruction_scope_service.Window.of(conn, get_caller_session_id()),
         ))
         if ask_type is not None:
             result["ask_line"] = ask_lines.preview(conn, ask_type)
@@ -3294,7 +3314,7 @@ def _drop_null_ask_fields(ask: dict) -> None:
 _RESOLVE_ASK_ARGS: dict[str, frozenset[str]] = {
     "answer": frozenset({"answer_body", "decision_id", "decided_by"}),
     "triage": frozenset(
-        {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason"}
+        {"verdict", "decision", "reason", "title", "tags", "topic_id", "dismiss_reason", "scope"}
     ),
     "withdraw": frozenset({"reason", "obsolete"}),
     "reopen": frozenset(),
@@ -3322,6 +3342,7 @@ def resolve_ask(
     decision_id: int | None = None,
     decided_by: str | None = None,
     obsolete: bool | None = None,
+    scope: str | None = None,
 ) -> dict:
     """askを処理する（resolve an ask: answer/triage/withdraw/reopen）。
 
@@ -3329,7 +3350,7 @@ def resolve_ask(
     - answer: open askに回答する（1問1答。訂正はadd_askで新規post）。一覧回答は`ask-answer`
       skill経由。decision_idを渡すと記録済みのその決定に振り分けて閉じる
     - triage: answered かつ未トリアージのaskをdecision化（promote）か見送り（dismiss）に振り分ける。
-      一般化ルールはメタask（kind="meta"）への人間のpromote裁定で発効する（判例だけでは発効しない）。
+      一般化ルールはメタask（kind="meta"）への人間のpromote裁定でだけ発効する。
       メタaskのpromoteはrule-placement skillで配置を先に済ませ、reasonに配置台帳（DB外はパス必須）を残す
     - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
       （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
@@ -3345,6 +3366,7 @@ def resolve_ask(
         decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
             reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
+        scope: 人が答えたaskのpromoteで必須。add_decisionsのask.scopeと同じ
 
     Returns:
         answer: {id, status: "answered", triage_pending, blocked_activities, next_step}
@@ -3394,6 +3416,8 @@ def resolve_ask(
             topic_id=topic_id,
             dismiss_reason=dismiss_reason,
             session_id=session_id,
+            scope=scope,
+            require_scope=True,
         )
     if action == "withdraw":
         if reason is None:

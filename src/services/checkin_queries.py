@@ -7,7 +7,7 @@ collect_and_assemble（checkin_tier_service）とdelta_middlewareの両方が
 import sqlite3
 
 from src.db import row_to_dict
-from src.services import research_service
+from src.services import instruction_scope_service, research_service
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import (
     compute_destabilization_info_batch,
@@ -126,7 +126,9 @@ def _get_activities_overview(conn: sqlite3.Connection, activity_ids: list[int]) 
     return result
 
 
-def _get_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int]) -> list[dict]:
+def _get_decisions_from_topics(
+    conn: sqlite3.Connection, topic_ids: list[int], window: instruction_scope_service.Window | None = None
+) -> list[dict]:
     """複数トピックのdecisionsを横断取得し、新しい順にフラット化する。
 
     上位DECISIONS_FULL_LIMIT件はid+title。retractedは除外される。
@@ -156,7 +158,7 @@ def _get_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int]) -
         decisions.append(item)
     from src.services.wait_evidence_service import attach_human_answers
 
-    attach_human_answers(conn, decisions, all_decisions=True)
+    attach_human_answers(conn, decisions, all_decisions=True, window=window)
     return decisions
 
 
@@ -184,9 +186,12 @@ _TITLE_FALLBACK_CHARS = 80
 
 
 def _get_decisions_after(
-    conn: sqlite3.Connection, topic_ids: list[int], since: str, limit: int
+    conn: sqlite3.Connection, topic_ids: list[int], since: str, limit: int, window: instruction_scope_service.Window
 ) -> tuple[int, list[dict]]:
-    """sinceより後に残された、いま有効な決定の件数と、新しい順にlimit件の題（取り下げ・置き換え済みは除く）。"""
+    """sinceより後に残された、いま有効な決定の件数と、新しい順にlimit件の題。
+
+    取り下げ・置き換え済みと、この窓が効く範囲の外にいる決定は除く。
+    """
     if not topic_ids:
         return 0, []
     rows = conn.execute(
@@ -202,7 +207,12 @@ def _get_decisions_after(
         (*topic_ids, since),
     ).fetchall()
     replaced = get_superseded_by_batch(conn, [r["id_raw"] for r in rows])
-    current = [row_to_dict(r) for r in rows if replaced.get(r["id_raw"]) is None]
+    scopes = instruction_scope_service.rows_of(conn, [r["id_raw"] for r in rows])
+    current = [
+        row_to_dict(r) for r in rows
+        if replaced.get(r["id_raw"]) is None
+        and instruction_scope_service.covers(scopes.get(r["id_raw"]), window) is not False
+    ]
     return len(current), current[:limit]
 
 
