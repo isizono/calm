@@ -16,6 +16,8 @@ from src.main import mcp
 from src.services import feedback_service, remote_window_service
 from src.services.activity_service import add_activity
 
+pytestmark = pytest.mark.usefixtures("lessons_without_examples")
+
 TAGS = ["domain:test", "intent:discuss"]
 WORDS = ("リリース", "移行", "画像")
 # fixtureが差し替える前の本物

@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0143）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0147）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -978,6 +978,7 @@ CREATE TABLE feedback_bootstrap_seen (
 | reviewed_overridden | INTEGER | NO | `0` | — |
 | attached_count | INTEGER | NO | `0` | — |
 | last_attached_at | TIMESTAMP | YES | — | — |
+| examples_json | TEXT | YES | `NULL` | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -999,7 +1000,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0, attached_count INTEGER NOT NULL DEFAULT 0, last_attached_at TIMESTAMP,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0, attached_count INTEGER NOT NULL DEFAULT 0, last_attached_at TIMESTAMP, examples_json TEXT DEFAULT NULL,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))

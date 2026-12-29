@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "hooks"))
 
 import feedback_hook as hook  # type: ignore  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("lessons_without_examples")
+
 
 def _git(*args: str) -> None:
     subprocess.run(["git", *args], check=True, capture_output=True)

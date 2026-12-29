@@ -4,6 +4,8 @@ import pytest
 from src.db import get_connection
 from src.services import feedback_service as fs
 
+pytestmark = pytest.mark.usefixtures("lessons_without_examples")
+
 
 def _create(name="stump-1", **overrides) -> dict:
     fields = {
