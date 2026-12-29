@@ -4,6 +4,7 @@ import sqlite3
 from collections import defaultdict
 
 from src.db import get_connection
+from src.services import ask_lines
 from src.services.citations_pure import check_target_exists
 from src.services.pin_service import bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
@@ -462,6 +463,8 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
             pins_transferred += _transfer_pins_with_conn(conn, "decision", target_id, source_id)
     if added:
         warning_service.refresh_obsolete(conn, target_ids)
+        # 人が決めた決定で、聞かずに進めたことを後から置き換えたなら、その型を聞く側に戻す
+        ask_lines.record_late_supersede_with_conn(conn, source_id)
     return added, pins_transferred
 
 

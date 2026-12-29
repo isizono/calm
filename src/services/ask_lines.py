@@ -41,7 +41,7 @@ NEEDLESS = "needless"
 OVERRODE = "overrode"
 SIGNALS = (ENTRUSTED, AS_RECOMMENDED, ALREADY_DONE, NEEDLESS, OVERRODE)
 
-# 「聞かない」に入る線: 直近RECENT件に覆したが無く、任せた・聞かなくてよかったがMIN_HANDS_OFF件以上、
+# 「聞かない」に入る線: 直近RECENT件に覆したも読み取れない人の返事も無く、任せた・聞かなくてよかったがMIN_HANDS_OFF件以上、
 # 一番新しい1件がFRESH_DAYS日以内
 RECENT = 5
 MIN_HANDS_OFF = 2
@@ -62,8 +62,10 @@ _NEEDLESS = re.compile(
     r"聞く前に(見|調べ|確かめ|確認)|聞かなくて(も)?(いい|良い|よい|よかった|大丈夫)|聞かないで|いちいち聞|聞くこと(じゃ|では)ない|"
     r"(何|なん|なに)(だ|なの)?(その|この)質問|勝手に(やって|進めて|決めて|して|マージして|消して)(いい|良い|よい|よ|くれ|ください|おいて|ほしい|。|$)"
 )
+# 「〜に任せる」は、相手がClaudeと分かるときだけ任せたと読む（ほかの人に任せるのは別の答え）
 _ENTRUSTED = re.compile(
-    r"(お|御)?任せ(る|た|ます|ました|します|で|$)|おまかせ|まかせ(る|た|ます)|"
+    r"((そっち|そちら|あなた|君|きみ|お前|おまえ|Claude|claude|クロード|AI)に(お|御)?|(?<!に)(?<!にお)(?<!に御))"
+    r"(任せ(る|た|ます|ました|します|で|$)|まかせ(る|た|ます|します|で|$))|"
     r"(何|なん|どっち|どちら|どれ)でも(いい|良い|よい|OK|ok)|"
     r"(^|[、。 ]|全部|じゃあ|とりあえず)(おすすめ|オススメ|お勧め|推奨)(の(ほう|方|案|やつ))?で(?!しょ|す|は)"
 )
@@ -114,11 +116,14 @@ def normalize_risks(risks: object) -> list[str] | None | dict:
 
 
 def _recent_signals(conn: sqlite3.Connection, ask_type: str) -> list[sqlite3.Row]:
+    """答え方の新しい順。おすすめの付いた問いへの人の返事で読み取れなかったものもNULLのまま返す。"""
     return conn.execute(
         """
-        SELECT answer_signal, signal_at >= datetime('now', ?) AS fresh FROM asks
-        WHERE ask_type = ? AND answer_signal IS NOT NULL
-        ORDER BY signal_at DESC, id DESC LIMIT ?
+        SELECT answer_signal, COALESCE(signal_at, answered_at) >= datetime('now', ?) AS fresh FROM asks
+        WHERE ask_type = ? AND (answer_signal IS NOT NULL OR (
+            kind = 'ask' AND origin = 'inbox' AND settled_by_line = 0 AND decided_by = 'human'
+            AND recommended IS NOT NULL AND answered_at IS NOT NULL))
+        ORDER BY COALESCE(signal_at, answered_at) DESC, id DESC LIMIT ?
         """,
         (f"-{FRESH_DAYS} days", ask_type, RECENT),
     ).fetchall()
@@ -133,6 +138,8 @@ def is_open_line(conn: sqlite3.Connection, ask_type: str) -> bool:
     return (
         len(signals) == RECENT
         and OVERRODE not in signals
+        # 「やめて」のような自由文の断りかもしれないので、読み取れない返事があるうちは聞く
+        and None not in signals
         and sum(s in (ENTRUSTED, NEEDLESS) for s in signals) >= MIN_HANDS_OFF
         and bool(rows[0]["fresh"])
     )
@@ -174,17 +181,28 @@ def preview(conn: sqlite3.Connection, ask_type: str) -> dict:
 
 
 def human_chose_otherwise(conn: sqlite3.Connection, fingerprint: str, recommended: str | None) -> bool:
-    """同じ問いに人が前に、今のおすすめと違う答えを選んでいるか。"""
+    """同じ問いに人が前に、今のおすすめと違う答えを出しているか。
+
+    見送りで閉じた問いも、人の答えがあれば見る（断られた問いは決定を作らず見送ることが多い）。
+    """
     row = conn.execute(
         """
-        SELECT a.chosen FROM asks a LEFT JOIN decisions d ON d.id = a.promoted_decision_id
-        WHERE a.fingerprint = ? AND a.kind = 'ask' AND a.decided_by = 'human'
-          AND a.status IN ('answered', 'promoted') AND d.retracted_at IS NULL
+        SELECT a.chosen, a.recommended, a.answer_signal, a.settled_by_line
+        FROM asks a LEFT JOIN decisions d ON d.id = a.promoted_decision_id
+        WHERE a.fingerprint = ? AND a.kind = 'ask' AND a.answered_at IS NOT NULL
+          AND (a.decided_by = 'human' OR a.answer_signal = 'overrode') AND d.retracted_at IS NULL
         ORDER BY a.answered_at DESC, a.id DESC LIMIT 1
         """,
         (fingerprint,),
     ).fetchone()
-    return row is not None and row["chosen"] != recommended
+    if row is None or row["answer_signal"] in (ENTRUSTED, NEEDLESS):
+        return False
+    if row["settled_by_line"]:
+        return True  # 聞かずに進めて人に直された問い
+    chosen = row["chosen"]
+    if chosen is None and row["answer_signal"] == AS_RECOMMENDED:
+        chosen = row["recommended"]
+    return chosen != recommended
 
 
 def settle_with_conn(conn: sqlite3.Connection, ask_id: int, session_id: str | None) -> None:
@@ -230,6 +248,8 @@ def _signal_of(row: sqlite3.Row, words: str | None) -> str | None:
         return OVERRODE
     if words is None and human and not (row["answer_body"] or "").startswith(ANSWER_RECORDED_PREFIXES):
         words = row["answer_body"]
+    if row["choices"] and words is not None and words.strip() == row["chosen"]:
+        words = None  # 選択肢の文は問いを書いた側の言葉で、人の言葉ではない
     return read_words(words) or (AS_RECOMMENDED if human and same else None)
 
 
@@ -238,19 +258,20 @@ def record_answer_with_conn(conn: sqlite3.Connection, ask_id: int, words: str | 
 
     wordsは人の言葉そのもの（Claudeが書き写したもの）。渡さなければ、人が選んだ答えのときだけ
     回答本文を人の言葉として読む。型の無い問い・その場で決めた問い・Claudeが選んだか誰が選んだか
-    分からない答えは数えない。読み取れないときは前に残した答え方を消さない。
+    分からない答えは数えない。読み取れないときは前に残した答え方を消さない。覆した印は、後から
+    決定に書き写すときの取り違えで消さない。
     """
     row = conn.execute(
         """
         SELECT kind, origin, ask_type, choices, recommended, chosen, decided_by, answer_body,
-               settled_by_line, status
+               settled_by_line, status, answer_signal
         FROM asks WHERE id = ?
         """,
         (ask_id,),
     ).fetchone()
     if row is None or row["kind"] != "ask" or row["origin"] != "inbox" or row["ask_type"] is None:
         return
-    if row["settled_by_line"] or row["status"] not in ("answered", "promoted"):
+    if row["answer_signal"] == OVERRODE or row["settled_by_line"] or row["status"] not in ("answered", "promoted"):
         return
     signal = _signal_of(row, words)
     if signal is not None:
@@ -302,6 +323,14 @@ def record_correction_with_conn(
     for ask_id in judged_ask_ids:
         types += _mark_corrected(conn, "id = ? AND recommended IS NOT ?", (ask_id, chosen))
     return sorted(set(types))
+
+
+def record_late_supersede_with_conn(conn: sqlite3.Connection, decision_id: int) -> None:
+    """決定を書いた後から置き換えの辺を張ったとき、人が決めた決定なら直しとして数える。"""
+    if conn.execute(
+        "SELECT 1 FROM asks WHERE promoted_decision_id = ? AND decided_by = 'human' LIMIT 1", (decision_id,)
+    ).fetchone():
+        record_correction_with_conn(conn, decision_id, [], None)
 
 
 def counts_by_type(conn: sqlite3.Connection) -> dict[str, dict]:

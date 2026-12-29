@@ -348,3 +348,99 @@ def test_find_answers_previews_the_line():
     assert "ask_line" not in main_module.find_answers("マージする？")
     assert "error" in main_module.find_answers("マージする？", ask_type="nope")
     assert json.dumps(ask_lines.RISKS)
+
+
+# --- 聞くべき問いを取りこぼさない ---
+
+
+@pytest.mark.parametrize("refusal", ["やめて", "だめ", "Bで", "違うやり方にしたい", "壊れているので、直すまでは入れたくない。先に原因を調べて報告してほしい。急がない"])
+def test_free_text_refusal_keeps_the_type_asking(refusal):
+    _train(OPENING)
+    ask_id = _ask("断る問い？")["id"]
+    _board(ask_id, refusal)
+    assert _ask("次もマージする？", risks=[])["ask_line"]["ask_human"] is True
+    # 見送りで閉じても、断られた返事は残る
+    ak.triage_ask(ask_id, "dismiss", dismiss_reason="断られた")
+    assert _ask("その次もマージする？", risks=[])["ask_line"]["ask_human"] is True
+
+
+def test_unread_reply_stops_blocking_once_claude_records_the_choice():
+    _train(OPENING)
+    ask_id = _ask("読み取れない返事の問い？")["id"]
+    _board(ask_id, "いいよ")
+    assert _ask("一つ目？", risks=[])["ask_line"]["ask_human"] is True
+    _decide(answers_asks=[ask_id], ask={"decided_by": "human", "chosen": "する"})
+    assert _row(ask_id)["answer_signal"] == "as_recommended"
+    assert _ask("二つ目？", risks=[])["status"] == "answered"
+
+
+def test_choice_text_is_not_read_as_human_words():
+    choices = ["Claudeに任せる", "人がやる"]
+    ask_id = _ask("誰がやる？", choices=choices, recommended=choices[0])["id"]
+    _board(ask_id, choices[0])
+    assert _row(ask_id)["answer_signal"] == "as_recommended"
+
+
+@pytest.mark.parametrize("words, signal", [
+    ("デザイナーに任せる", None), ("田中さんにお任せします", None),
+    ("そっちに任せる", "entrusted"), ("Claudeにお任せします", "entrusted"), ("お任せします", "entrusted"),
+    ("おまかせで", "entrusted"),
+])
+def test_leaving_it_to_someone_else_is_not_entrusting(words, signal):
+    ask_id = _ask("マージする？")["id"]
+    _board(ask_id, words)
+    assert _row(ask_id)["answer_signal"] == signal
+
+
+def test_override_survives_a_wrong_transcription():
+    ask_id = _ask("マージする？")["id"]
+    _board(ask_id, "しない")
+    _decide(answers_asks=[ask_id], ask={"decided_by": "human", "chosen": "する"})
+    assert _row(ask_id)["answer_signal"] == "overrode"
+
+
+def test_correction_linked_afterwards_puts_the_type_back_to_asking():
+    from src.services.relation_service import add_relation
+
+    _train(OPENING)
+    ask_id, decision = _settled_and_recorded()
+    targets = [{"type": "decision", "ids": [decision]}]
+    by_claude = _decide()["created"][0]["decision_id"]
+    assert add_relation("decision", by_claude, targets, "supersedes")["added"] == 1
+    assert _row(ask_id)["answer_signal"] is None
+    by_human = _decide(ask={"decided_by": "human", "question": "これでよいか", "chosen": "しない"})["created"][0]["decision_id"]
+    assert add_relation("decision", by_human, targets, "supersedes")["added"] == 1
+    assert _row(ask_id)["answer_signal"] == "overrode"
+    assert _ask("次もマージする？", risks=[])["ask_line"]["ask_human"] is True
+
+
+def test_settled_ask_linked_to_a_human_decision_is_a_correction():
+    _train(OPENING)
+    ask_id = _ask("マージする？", risks=[])["id"]
+    decision = _decide()["created"][0]["decision_id"]
+    assert ak.settle_with_decision(ask_id, decision, decided_by="human")["status"] == "promoted"
+    assert _row(ask_id)["answer_signal"] == "overrode"
+
+
+def test_same_question_refused_then_dismissed_goes_to_the_human():
+    asked = _ask("毎週の掃除をする？", "cleanup")["id"]
+    _board(asked, "しない")
+    ak.triage_ask(asked, "dismiss", dismiss_reason="断られた")
+    _train(OPENING, "cleanup")
+    assert _ask("毎週の掃除をする？", "cleanup", risks=[])["ask_line"]["ask_human"] is True
+
+
+def test_same_question_corrected_before_goes_to_the_human_even_after_the_line_reopens():
+    _train(OPENING)
+    _, decision = _settled_and_recorded("同じ掃除？")
+    _decide(supersedes=[decision], ask={"decided_by": "human", "question": "これでよいか", "chosen": "しない"})
+    _run("UPDATE asks SET signal_at = datetime('now', '-1 day') WHERE settled_by_line = 1")
+    assert _ask("別の問い？", risks=[])["status"] == "answered"
+    assert _ask("同じ掃除？", risks=[])["ask_line"]["ask_human"] is True
+
+
+def test_same_question_entrusted_before_is_settled():
+    asked = _ask("毎週の掃除をする？", "cleanup")["id"]
+    _board(asked, "任せる")
+    _train(OPENING, "cleanup")
+    assert _ask("毎週の掃除をする？", "cleanup", risks=[])["status"] == "answered"

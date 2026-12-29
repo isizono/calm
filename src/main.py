@@ -2886,7 +2886,7 @@ def find_answers(question: str, ask_type: str | None = None) -> dict:
 
     質問の文から、答えになりそうな決定・資材・ログ・活動を最大5件（人が答えた決定が先、ほかは新しい順）と、
     同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
-    語の一致で決定論的に引く。答えが分かれば聞かずに進める。ask_type（add_askと同じ）を渡すと、その型を人に聞くか（ask_line）も返す。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。ask_type（add_ask参照）を渡すと、その型を人に聞くか（ask_line）も返す。
 
     Returns:
         {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
@@ -2930,9 +2930,7 @@ def add_ask(
     question/contextは`ask-compose` skillで組み立てる（kind="meta"は直接呼ぶ）。
     人がおすすめに任せてきた型の問いは、積まずにおすすめで答え済みにして返す（status: "answered"。next_stepに従う）。
 
-    同じ問いがopenで既にあれば新規行を作らずoccurrence_countを+1する（blocksは追記、contextは上書き、ほかは初回値）。
-
-    notify=Trueなら回答でCALMのhookがこのセッションを起こす。
+    同じ問いがopenで既にあればoccurrence_countを+1する（blocksは追記、contextは上書き、ほかは初回値）。
 
     Args:
         question: 問い本文（空不可、500字以内）
@@ -2941,19 +2939,19 @@ def add_ask(
         kind: "ask"（既定）|"meta"（メタask）
         context: 背景（8000字以内）
         choices: 選択肢（最大3件、各100字以内）
-        notify: Falseで通知・hookによる待機・起床をしない
+        notify: 回答でhookがこのセッションを起こす。Falseで通知・待機・起床をしない
         condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。
             省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
         recommended: 推奨（choicesがあればそのどれか）
-        ask_type: 問いの型（kind="ask"で必須）。merge|cleanup|proceed（着手・続行）|naming（命名・言い回し）|
+        ask_type: 問いの型（kind="ask"で必須、迷えばdesign_core）。merge|cleanup|proceed（着手・続行）|naming（命名・言い回し）|
             design_detail|design_core（設計の根っこ）|taste（好み・見た目）|outside（外部・お金・私生活）|fact（事実の確認）
         risks: irreversible|external（外への連絡・個人情報）|costのうち当てはまるもの。無ければ[]（省くと必ず人に聞く）
 
     Returns:
         成功時: {id, ask_line, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
         （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
-        含み、同じquestionで再度add_askすればタグ解決が再試行される
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。"id"付きなら
+        作成済みで、同じquestionの再実行でタグだけ付け直す
     """
     if (type_error := ask_lines.check_type(ask_type, kind=kind, required=True)) is not None:
         return type_error

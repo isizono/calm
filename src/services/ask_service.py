@@ -1584,6 +1584,9 @@ def settle_with_decision(
             # 回答済みから振り分けたときも、誰が決めたかを残す
             conn.execute("UPDATE asks SET decided_by = ? WHERE id = ?", (decided_by, ask_id))
             ask_lines.record_answer_with_conn(conn, ask_id)
+        if decided_by == "human":
+            # 聞かずに決めた問いを、人が決めた決定に振り分けたなら直しとして数える
+            ask_lines.record_correction_with_conn(conn, decision_id, [ask_id], None)
         conn.commit()
         if settled["_notify_wanted"]:
             ask_notify.write_notification(ask_id, "answered")
