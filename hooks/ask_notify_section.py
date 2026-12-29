@@ -284,7 +284,7 @@ def build_neighbor_ask_lines(
 
     owns_conn = conn is None
     try:
-        if owns_conn:
+        if conn is None:
             from src.db import get_connection
 
             conn = get_connection()

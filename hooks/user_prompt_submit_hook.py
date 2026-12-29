@@ -365,21 +365,21 @@ def main() -> None:
 
         # 4. 未消費のnudgeイベント判定（events空なら for loop は即抜ける）
         # 最新のnudgeイベントを探す（consumed=Trueでないもの）
-        for e in reversed(events):
-            if e.get("e") != "nudge":
+        for ev in reversed(events):
+            if ev.get("e") != "nudge":
                 continue
-            if e.get("consumed"):
+            if ev.get("consumed"):
                 continue
 
-            ntype = e.get("type")
-            message = _format_nudge_message(e, ntype)
+            ntype = ev.get("type")
+            message = _format_nudge_message(ev, ntype)
             if message is None:
                 # 未知typeはconsumed扱いせず温存する (将来バージョンが追加handlerで
                 # 消費する想定)。長期肥大化は session_end でevents.jsonlがローテート
                 # されるため抑えられる。
                 continue
 
-            e["consumed"] = True
+            ev["consumed"] = True
             _rewrite_events(state, events)
             _emit(message)
             return
