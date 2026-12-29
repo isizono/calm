@@ -435,6 +435,30 @@ class HookState:
                 merged = sorted(self.get_near_ask_ids() | set(ask_ids))
                 self._write(self._path("near_ask_ids"), "\n".join(str(a) for a in merged))
 
+    # rechecked_ask_ids: 同じことを聞こうとしたときに、人の前の答えとして見せて止めたask_id一覧
+    # （hooks/past_answer_recheck.py）。同じ答えで二度止めないため、compact・resumeでも残す
+
+    def get_rechecked_ask_ids(self) -> set[int]:
+        return set(self._read_kept_waits(self._path("rechecked_ask_ids")))
+
+    def add_rechecked_ask_ids(self, ask_ids: list[int]) -> None:
+        if ask_ids:
+            with self._ask_ids_lock():
+                merged = sorted(self.get_rechecked_ask_ids() | set(ask_ids))
+                self._write(self._path("rechecked_ask_ids"), "\n".join(str(a) for a in merged))
+
+    # rechecked_request: 人の前の答えがあるので直前のStopが止めた依頼の文。書き直した返事に依頼が無いとき、
+    # absent_ask_hook が止めた依頼を引き継いで受け箱へ積まないために使う
+
+    def get_rechecked_request(self) -> str | None:
+        return self._read_str(self._path("rechecked_request"))
+
+    def set_rechecked_request(self, request: str | None) -> None:
+        if request and request.strip():
+            self._write(self._path("rechecked_request"), request)
+        else:
+            self._delete(self._path("rechecked_request"))
+
     def get_reminded_open_ask_ids(self) -> set[int]:
         try:
             content = self._path("reminded_open_ask_ids").read_text(encoding="utf-8")
@@ -644,7 +668,7 @@ class HookState:
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
-        "returned_asks", "last_request",
+        "returned_asks", "last_request", "rechecked_ask_ids",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -655,7 +679,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits", "returned_asks", "last_request",
+        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids",
     })
 
     @classmethod

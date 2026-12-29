@@ -195,8 +195,9 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
 | `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める |
-| `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
+| `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
+| `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
 | `hooks/stop_notice_hook.py` | PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。リモート接続では何もしない |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
@@ -262,14 +263,28 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 SessionStart        → hook_state clear / session_start_hook / sanitize_backfill_hook
                        → 状態クリア / compact時の立ち位置表示（Codexは常時の振る舞いの全文と他の題の一覧も） / transcript差分backfill
 PreToolUse           → preblock_hook → 内部ID表記のtool_inputを検出しblock
+                       → ask_recheck_hook（AskUserQuestion限定）→ 人が前に答えた問いなら1回だけblock
                        → stop_notice_hook → 作業宛ての止める指示と警告を1回だけ表示（読む道具では3分おきに確かめる）
 PostToolUse          → sanitize_tool_result_hook（calmツールのみ）→ tool_resultの生ID参照をcitationテンプレへ変換
                        → ask_answer_rewake_hook（add_ask限定、asyncRewake）→ 回答待ちポーリング→idle起床
-Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは終わり際のチェックインだけで、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
+Stop                 → stop_hook → record_missing / follow_up_after_decision / logs_sparse nudge を events.jsonl に追記。止めるのは次の節の一覧にあるものだけ。終わり際のチェックインは、猶予ターンを過ぎてもcheck_inが無いとき、猶予の途中でもEdit/Write/MultiEdit/NotebookEditやBash（sed -i等のその場の書き換え）でファイルを書き換えたのにcheck_inが無いとき（文面は書き換え用）、または完了の合図があるのにcheck_in以降add_logsが無いときに、それぞれ1セッション1回blockする（委任先かどうか・記録役が付いているかで分けない）
                        → idle_sweep_hook（asyncRewake、ベータ idle-sweep）→ 放置が続けばidle起床してsync-memory（最小形・無言）
 UserPromptSubmit     → user_prompt_submit_hook → 未消費 nudge・ask通知の system-reminder 注入
 MessageDisplay       → message_display_id_titles → 内部ID表記の直後にエンティティタイトルを表示注入、CLIセッション名を`<Session: 表示名>`へ置換
 ```
+
+#### 止めてよいhookの一覧
+
+hookが会話や道具を止めてよいのは次のものだけで、ほかは知らせるだけにする。止める仕掛けを足すときは、人の了承を得てこの表に足す。
+
+| 止めるもの | 口 | 止める条件 |
+|---|---|---|
+| 終わり際のチェックイン | Stop（`stop_hook.py`） | 上の流れのとおり。種類ごとに1セッション1回 |
+| 人の前の答えとの照らし合わせ | Stop（`stop_hook.py`）・PreToolUse（`ask_recheck_hook.py`） | 出そうとした問いに、置き換わっていない人の答えが見つかったとき。答えごとに1セッション1回（`docs/spec/mcp-tools.md` 4.1n） |
+| 人の止める指示 | PreToolUse（`stop_notice_hook.py`）・Stop（`stop_hook.py`） | 入っている作業に、まだ届いていない止める指示があるとき。1回 |
+| 入れ子のbg起動 | PreToolUse（`deny_nested_bg_hook.py`） | bgセッションからbgを起動しようとしたとき |
+| 内部IDの漏れ止め | PreToolUse（`preblock_hook.py`） | 外へ出る入力に内部IDの表記があるとき |
+| フィードバックのblock | PreToolUse（`feedback_hook.py`） | 強さをblockにした教訓に当たったとき |
 
 ### 4.5 既知の課題
 

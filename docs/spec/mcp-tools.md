@@ -422,7 +422,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 数の出どころ:
 - いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
-- 数えていない: `new-records`・`rule-updates`・`preblock`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
+- 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
 ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`だけは、最近動いた跡があれば有効とみなす）。
 
@@ -636,6 +636,23 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 **後の記録の当て方**: 確かめ方のある条件の`later_records`（4.1b）は、文の語ではなく見る対象で当てる。PRは`リポジトリ/pull/番号`か`#番号`、ほかのアドレスはその字面を含む記録だけ。アドレスの無い対象は、対象の語を2つ以上（1つしか無ければ1つ）含み、うち1つが珍しい語の記録だけ。対象に触れない言い換えの報告は拾えない。
 
 **決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
+
+### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
+
+人が前に答えたことをもう一度聞かないよう、hookが問いを人の前の答えと照らし、見つかれば1回だけ止めて答えを見せる（`src/services/past_answer_check_service.py`。止める口は`hooks/stop_hook.py`と`hooks/ask_recheck_hook.py`）。
+
+- 見る所: 返事の終わりに、依頼の欄（無ければ問いかけで終わる最後の段落）の問いと、締めの2段落の「変えたければ言って」の型。質問の道具（`AskUserQuestion`）の直前に、渡された問い
+- 照らす相手: 人が答えた（`decided_by="human"`）askの新しい方から500件。Claudeが選んだ答えは見ない。同じ問いへの答えが複数あれば一番新しいものだけを見て、それを書いた決定が置き換え済み・取り消し済みなら止めない
+- 同じ問いとみなす条件: 問いの1行の語が2語以上重なり、短い方の7.5割・長い方の5割以上を占め、数字の組が同じこと。登録済みの別名は同じ語に数える。意味の近さは使わないので、言い方を大きく変えた問いは通り抜ける。入っている作業（この番で開いたものも含む）とdomainタグが重ならない答えは別の問いとみなす。作業に入っていないときは分野で分けられないので、答えに分野を添えて見せる
+- 許しの問い（「〜てよいか」「〜しますか」のようにはい・いいえで答えるものと、マージ・削除・送信のような取り消しにくい行いのもの）: その都度の許しなので、前に許した答えでは止めない。断った・使えないと答えたときだけ止める
+- 使わないもの: 「このPR」「今回の変更」のように指す物が文から分からない問い、「〜してください」のような作業の頼み、「あとで決める」のように決めなかった答え
+- 「変えたければ言って」の型: その段落が人の答えで決まったことを指すときだけ止める（前の問いの語の7.5割以上か、選んだ答えそのものと問いの語の半分以上が段落にある）。Claudeが自分で決めた細部に添えた一言では止めない
+- 1回だけ: 見せた答えは会話ごとに覚え、どちらの口でも同じ答えでは二度止めない（compact・resumeでも残る）。別の問いだったときや状況が変わったときは、そのまま出し直せば通る。返事の終わりでは、続けて二度止めない決まりとも両立する。check-inの催促と重なれば1つにまとめる
+- 依頼の欄の問いは、止める前に一度画面に出る。書き直した返事に依頼が無ければ、止めた依頼は受け箱に積まない
+- 動かないとき: サブエージェント・記録役・リモート接続。hookの無い接続では、`add_ask`の応答の`answer_candidates`と`past_judgments`（4.1c）だけが同じ役をする。Codexでは返事の終わりの口だけが動く。照合に失敗したら止めない
+- 止めた回数は`get_signals(kind="guard_block")`の`hook:stop:past_answer`と`hook:ask_recheck`で見る
+
+**別名で広げる**: `search`の語の一致・`find_answers`・`past_judgments`とこの照合は、登録済みの別名で語を広げて引く（`src/services/alias_words.py`）。別名は、対象の名前と別名（`set_subject`の`aliases`。聞き違い・書き間違いもここに足す）と、同じ意味に寄せたタグ（`update_tag`の`canonical`）。登録の無い似た語へは広げない。`find_answers`は、ありふれた言い方（4.1bの基準）へは広げない。2文字の別名も、3文字以上の言い方が登録されていれば語の一致で引ける。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
