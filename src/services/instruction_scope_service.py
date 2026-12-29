@@ -218,15 +218,21 @@ def missing_for_answered_asks(conn: sqlite3.Connection, ask_ids: Iterable[int]) 
 
 
 def check_supersede_with_conn(conn: sqlite3.Connection, new_id: int, old_id: int) -> None:
-    """書いた決定の範囲の外にも効く決まりを、無効にするのを断る（狭い範囲から広い範囲へ・別のリポジトリや作業へ）。"""
+    """書いた決定の範囲の外にも効く決まりを、無効にするのを断る。"""
+    if refused := supersede_refusal(conn, new_id, old_id):
+        raise ValueError(refused)
+
+
+def supersede_refusal(conn: sqlite3.Connection, new_id: int, old_id: int) -> str | None:
+    """置き換えを断る文（狭い範囲から広い範囲へ・別のリポジトリや作業へ）。置き換えてよければNone。"""
     rows = rows_of(conn, [new_id, old_id])
     new, old = rows.get(new_id), rows.get(old_id)
     if new is None or old is None:
-        return
+        return None
     other_repo = new["scope"] == old["scope"] == "repo" and same_repo(new["repo"], old["repo"]) is False
     if _WIDTH[new["scope"]] >= _WIDTH[old["scope"]] and not other_repo and not _drops_other_work(conn, new, old):
-        return
-    raise ValueError(
+        return None
+    return (
         f"decision {old_id} は、書いた決定の範囲の外にも効く（{label(conn, old, None)}）ので置き換えられない。"
         "置き換えると、範囲の外でもその決まりが消える。置き換えずに並べて残せば、その範囲の中では狭い方を使える。"
         "決まりそのものを変えるなら、書く決定の ask.scope を古い方に合わせる。"

@@ -29,6 +29,7 @@ from src.infra.session_identity import (
     get_caller_session_id,
     is_unidentified_http_caller,
 )
+from src.services import tidy_service
 from src.services.feedback_rules import PENDING_STUMBLES_SQL, PROMOTE_AT
 
 SWITCHED_OFF = "switched_off"
@@ -42,6 +43,8 @@ MAX_DAYS = 180
 # これより少ない回数では、外すか直すかを数で決めない
 MIN_SAMPLE = 20
 NOTICE_EVERY_DAYS = 7
+# 自動で閉じた作業のうち、この割合以上が開き直されていたら、閉じ方の手入れを知らせる
+REOPENED_SHARE = 0.3
 # hookが動いた跡がこの日数無ければ、止まっている疑いとして知らせる
 HOOK_SILENT_DAYS = 7
 MAX_LESSONS = 50
@@ -240,6 +243,17 @@ def _lessons(conn: sqlite3.Connection, since: str) -> Counts:
     )
 
 
+def _remote_lessons(conn: sqlite3.Connection, since: str) -> Counts:
+    """作業を開いた応答に添えた教訓の数。hookの配達とは別に、教訓ごとの通算と最後の時刻だけを持つ。"""
+    return Counts(
+        by_session=None if _count_since(conn, "feedback_entries", "last_attached_at", since) else [],
+        total=_one(conn, "SELECT COALESCE(SUM(attached_count), 0) FROM feedback_entries"),
+        last_run_at=_one(conn, "SELECT MAX(last_attached_at) FROM feedback_entries"),
+        zero=None if _one(conn, "SELECT COUNT(*) FROM feedback_entries WHERE deleted_at IS NULL")
+        else (NO_OCCASION, "教訓がまだ1件も無い"),
+    )
+
+
 def _close_answers(conn: sqlite3.Connection, since: str) -> Counts:
     counts = _table_counts("close_answers", "session_id", "created_at")(conn, since)
     answered = "outcome = 'answered'"
@@ -334,10 +348,41 @@ def _auto_close_switch(_conn: sqlite3.Connection) -> tuple[bool, str]:
     )
 
 
+def _auto_close(conn: sqlite3.Connection, since: str) -> Counts:
+    counts = _table_counts("activities", "NULL", "closed_at", where="closed_by = 'auto'")(conn, since)
+    counts.extra = {
+        "reopened": {
+            "recent": _count_since(conn, "auto_closes", "reopened_at", since),
+            "total": _one(conn, "SELECT COUNT(reopened_at) FROM auto_closes"),
+            "closed_total": _one(conn, "SELECT COUNT(*) FROM auto_closes"),
+        },
+        "kept_domains_stalled": tidy_service.kept_domain_backlog(conn),
+    }
+    return counts
+
+
+def _tidy(conn: sqlite3.Connection, since: str) -> Counts:
+    counts = _table_counts("tidy_handouts", "session_id", "shown_at", used="done_at")(conn, since)
+    counts.extra = {
+        "outcomes": {
+            r[0]: r[1]
+            for r in _all(conn, "SELECT COALESCE(outcome, 'waiting'), COUNT(*) FROM tidy_handouts GROUP BY 1 ORDER BY 1")
+        },
+        "last_tidied_at": _one(
+            conn,
+            "SELECT MAX(at) FROM (SELECT MAX(done_at) AS at FROM tidy_handouts UNION ALL SELECT MAX(closed_at) FROM auto_closes)",
+        ),
+    }
+    return counts
+
+
 _INBOX_ASK = "kind = 'ask' AND origin = 'inbox'"
 
 MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism("lessons", "教訓の配達", "hook", _lessons, _feedback_switch),
+    Mechanism(
+        "remote-lessons", "起動器を通らない窓が作業を開いた応答に添える近い教訓", "hookless", _remote_lessons, _feedback_switch
+    ),
     Mechanism("skill-cards", "手順カードの配達", "hook", _skill_cards, _skill_card_switch),
     Mechanism(
         # 控えの行は30日で消えるので、数は最大30日分。届いた数は、確かめの行か次の窓で見せた言葉
@@ -355,6 +400,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
+        "conflict-nudges", "食い違うと返したまま直していない窓への促し", "server",
+        _table_counts("conflict_pairs", "nudged_session_id", "nudged_at", where="nudged_at IS NOT NULL"),
+    ),
+    Mechanism(
         "decision-relations", "書いた決定と近い決定の関係を選ばせる欄", "server",
         _table_counts("warnings", "delivered_session_id", "delivered_at",
                       where="delivered_at IS NOT NULL AND near_decision_id IS NOT NULL", used="replied_at"),
@@ -362,6 +411,12 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism(
         "asks", "人への問い", "server",
         _table_counts("asks", "first_seen_session_id", "first_seen_at", where=_INBOX_ASK, used="answered_at"),
+    ),
+    Mechanism(
+        "lost-asks", "受け箱に入らなかった問いを控えて返す", "server",
+        _table_counts(
+            "lost_asks", "session_id", "created_at", used="CASE WHEN settled_how = 'recorded' THEN settled_at END",
+        ),
     ),
     Mechanism(
         "answer-handover", "人の答えを作業へ受け渡す", "server",
@@ -372,7 +427,11 @@ MECHANISMS: tuple[Mechanism, ...] = (
     ),
     Mechanism(
         "auto-close", "動きの無い作業の自動クローズ", "server",
-        _table_counts("activities", "NULL", "closed_at", where="closed_by = 'auto'"), _auto_close_switch, automatic=True,
+        _auto_close, _auto_close_switch, automatic=True,
+    ),
+    Mechanism(
+        "tidy", "溜まった片付けを開いた窓に1件渡す", "server", _tidy,
+        lambda _conn: (config.TIDY, "CALM_TIDY（0で切る）"),
     ),
     Mechanism(
         "auto-bundle", "関係する作業の自動の束", "server",
@@ -392,6 +451,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
         _table_counts(
             "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
         ),
+    ),
+    Mechanism(
+        "record-validity", "記録の終わりの日・前提の版の書き込み", "server",
+        _table_counts("record_validity", "session_id", "created_at"),
     ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
     Mechanism(
@@ -423,6 +486,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
     ),
     Mechanism("absent-ask", "返事の無い依頼を受け箱へ回す", "claude_code", switch=_beta("absent-ask"), automatic=True),
     Mechanism("idle-sweep", "手の空いた窓に記録の漏れを拾わせる", "claude_code", switch=_beta("idle-sweep"), automatic=True),
+    Mechanism(
+        "research-saves", "調べものの要点を途中で残す促し", "claude_code",
+        _table_counts("research_runs", "cli_session_id", "nudged_at", where="nudged_at IS NOT NULL", used="saved_at"),
+    ),
     Mechanism("improvement-notes", "改善案を残すよう添える一言", "server", switch=_beta("improvement-notes")),
 )
 
@@ -434,7 +501,8 @@ def _reaches(path: str, kind: str) -> bool:
     if path == "server":
         return True
     if path == "hookless":
-        return kind == HOOKLESS
+        # リモートサーバーに起動器を通してつないだ窓（CALM_URL）には届かない
+        return is_unidentified_http_caller()
     if path == "claude_code":
         return kind in (HARNESS_CLAUDE_CODE, LOCAL)
     return kind not in (REMOTE, HOOKLESS)
@@ -443,8 +511,7 @@ def _reaches(path: str, kind: str) -> bool:
 def _not_counted_on(mechanism: Mechanism) -> list[str]:
     """数に入っていないつなぎ方。"""
     if mechanism.path == "hook":
-        extra = ["Codex（ツールの失敗で届く教訓だけ）"] if mechanism.name == "lessons" else []
-        return [*_NO_HOOK_CONNECTIONS, *extra]
+        return [*_NO_HOOK_CONNECTIONS]
     if mechanism.path == "claude_code":
         return [*_NO_HOOK_CONNECTIONS, "Codex"]
     if mechanism.path == "hookless":
@@ -504,7 +571,7 @@ def _describe(
     return entry
 
 
-def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -> list[dict]:
+def _lesson_rows(conn: sqlite3.Connection, since: str, whole: dict) -> list[dict]:
     """教訓1件ごとの数。手入れの後の配達が多い順。"""
     rows = _all(
         conn,
@@ -527,8 +594,6 @@ def _lesson_rows(conn: sqlite3.Connection, since: str, kind: str, whole: dict) -
         if not r["ran"]:
             if "zero_reason" in whole:
                 lesson["zero_reason"] = whole["zero_reason"]
-            elif r["timing"] == "tool_fail" and kind == HARNESS_CODEX:
-                lesson["zero_reason"] = NOT_REACHABLE
             elif r["delivered_count"] and r["last_delivered_at"] is None:
                 lesson["zero_reason"] = NOT_COUNTED
             else:
@@ -557,7 +622,7 @@ def get_status(name: str | None = None, days: int = DEFAULT_DAYS) -> dict:
                 "mechanisms": mechanisms,
             }
             if name == "lessons":
-                result["lessons"] = _lesson_rows(conn, since, kind, mechanisms[0])
+                result["lessons"] = _lesson_rows(conn, since, mechanisms[0])
             result["upkeep"] = [{"what": u.what, "how": u.how} for u in upkeep(conn, kind)]
     except sqlite3.Error as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
@@ -630,6 +695,14 @@ def upkeep(conn: sqlite3.Connection, kind: str) -> list[Upkeep]:
                 f"手順カード「{r['name']}」が、直してから{r['n']}回案内されて一度も開かれていない",
                 "write_skill_cardで、出す場面か要約を直す",
             ))
+    closed, reopened = conn.execute("SELECT COUNT(*), COUNT(reopened_at) FROM auto_closes").fetchone()
+    if closed >= MIN_SAMPLE and reopened >= closed * REOPENED_SHARE:
+        items.append(Upkeep(
+            "auto-close-reopened",
+            f"自動で閉じた作業{closed}件のうち{reopened}件が、後で開き直されている",
+            "開き直された作業を見て、閉じるまでの日数（CALM_STALE_AUTOCLOSE_DAYSなど）を延ばすか、"
+            "CALM_AUTOCLOSE_KEEP_DOMAINSに領域を足す案を、人に1件だけ聞く",
+        ))
     return items
 
 

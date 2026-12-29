@@ -249,6 +249,7 @@ def queue(
         )
 
     context = breach_service.fill_activity_id(conn, kind, context, session_id) or context
+    context = breach_service.mark_connection(context) or {}
     if repo := _session_repo(conn, session_id):
         context["repo"] = repo
     if domains := _domains(conn, context.get("activity_id"), keys):
@@ -304,6 +305,10 @@ def _merge(
     if not candidate:
         for key in ("candidate", "route_inferred"):
             merged.pop(key, None)
+    mark = breach_service.WITHOUT_LAUNCHER
+    if not (old.get(mark) and (corrects or context.get(mark))):
+        # 手元の窓も積んだ件は、遠隔だけの申し出に数えない
+        merged.pop(mark, None)
     if reopened:
         fixed = {
             "cause": CAUSES.get(str(old.get("route"))),
@@ -391,14 +396,15 @@ _NOTE = (
     "原因の見立てが違えば report_signal に context.signal_id と正しい route を渡して書き直し、二度聞きでなければ dismissed で閉じる"
 )
 _HOW = {
-    "A": "人の答えを add_decisions に ask={decided_by: \"human\", question, chosen} を付けて残す",
+    "A": "人の答えを add_decisions に ask={decided_by: \"human\", question, chosen, scope=効く範囲} を付けて残す",
     "B": (
         "earlier の記録が次は届くようにする。人が使った言い方（聞き違い・書き間違いも）を対象の別名に足す（set_subject の aliases）、"
         "同じ意味のタグを寄せる（update_tag の canonical）、今の作業やトピックに結ぶ・留める（add_relation・add_pin）のどれか"
     ),
     "C": (
         "同じ問いを人に聞く前に確かめが入るようにする。write_feedback_entry(timing=\"output\", strength=\"notify\") で、"
-        "その問いの語が自分の出力に出たら find_answers を引いて earlier の記録を使う、と知らせる"
+        "その問いの語が自分の出力に出たら find_answers を引いて earlier の記録を使う、と知らせる。"
+        "examples の hit に実際に聞いた文を入れる"
     ),
 }
 

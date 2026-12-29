@@ -371,12 +371,17 @@ class _BoardWindows:
         """宛先の窓が、この窓か、生きているか、最後にcheck_inした作業。"""
         holder = self.holders.get(asked_to)
         if holder is None:
+            from src.services import session_roster_service
+
+            # 別名の対応表に載らない窓（Codexなど）は台帳で見る。生きていれば、次の呼び出しで本人に届く
+            if session_roster_service.board_window(self._conn, asked_to) is not None:
+                return False, True, None
             # 窓が消えた後の別名は対応表から掃除されるので、この作業から作られる別名かで見る
             from src.services import session_registry_service
 
             title = self._conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()
             base = session_registry_service.derive_alias(title[0] if title else "", activity_id)
-            derived = re.fullmatch(re.escape(base) + r"(-\d+)?", asked_to)
+            derived = re.fullmatch(re.escape(base) + r"(@\w+)?(-\d+)?", asked_to)
             return False, False, activity_id if derived else None
         cli, alias_activity_id = holder
         if cli == cli_session_id:

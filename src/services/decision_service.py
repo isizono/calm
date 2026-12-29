@@ -6,6 +6,8 @@ from typing import Any, cast
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
+    conflict_recheck_service,
+    conflict_service,
     done_check_service,
     human_voice,
     human_words_service,
@@ -13,6 +15,7 @@ from src.services import (
     near_decision_service,
     own_rule_writes,
     subject_service,
+    validity_service,
     wait_evidence_service,
     warning_service,
 )
@@ -115,7 +118,7 @@ _ACTIVITY_TOPICS_MAX = 10
 
 _ITEM_KEYS = (
     "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
-    "supersedes", "ask", "answers_asks", "closes_questions", "reflect",
+    "supersedes", "ask", "answers_asks", "closes_questions", "reflect", "validity",
 )
 
 
@@ -178,6 +181,7 @@ def add_decisions(
               {target, done, activity_id?}。その作業（省略時は呼び出した窓が開いている作業）の未判定の
               goalに、反映を確かめるclaudeの条件を1つ足す。created要素に reflect_wait が付く。
               無いのに仕組みを外す・変えると読める決定には、応答トップレベルの reflect_request で求める
+            - validity (dict, optional): いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
@@ -265,6 +269,7 @@ def add_decisions(
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
                 reflect = done_check_service.parse_reflect(item.get("reflect"))
+                validity = validity_service.parse(item.get("validity"))
 
                 quote = judgment["answer"] if judgment else None
                 if (
@@ -418,6 +423,10 @@ def add_decisions(
                     if judgment and judgment["decided_by"] == "human" else []
                 )
 
+                # 食い違いの問いが開いていた決定を人の決定で置き換えたなら、その決定が答え
+                if supersedes:
+                    item_notify.extend(conflict_service.close_questions(conn, supersedes))
+
                 # 人の言葉を控えと照らし、合えばその発言を結ばれたものにする
                 quote_check = (
                     human_words_service.bind(conn, conversation, "decision", decision_id, quote) if quote else None
@@ -426,6 +435,7 @@ def add_decisions(
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
                 )
+                validity = validity_service.save_with_conn(conn, "decision", decision_id, validity, caller_session_id)
 
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")
@@ -518,10 +528,14 @@ def add_decisions(
                     created_item["reflect_wait"] = reflect_wait
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
+                    if leftover := conflict_service.leftover_note(conn, decision_id):
+                        created_item["conflict_leftover"] = leftover
                 if quote_check:
                     created_item["quote_check"] = quote_check
                 if scope_label:
                     created_item["scope"] = scope_label
+                if validity:
+                    created_item["validity"] = validity
                 if item.get("ask") is None:
                     created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)
@@ -629,18 +643,22 @@ def add_decisions(
                         logger.warning("near_decision_service.open_choices failed", exc_info=True)
                 if not open_warnings:
                     continue
+                report: dict = {}
                 try:
                     partners = warning_service.open_for_decision(
                         conn, c["decision_id"], embedding=rec["embedding"], human_voice=is_human,
-                        writer_session_id=caller_session_id, supersedes=supersedes_ids,
+                        writer_session_id=caller_session_id, supersedes=supersedes_ids, report=report,
                     )
                     conn.commit()
                 except Exception:  # noqa: BLE001 添え物。相手探しに失敗しても応答は返す
                     conn.rollback()
                     logger.warning("warning_service.open_for_decision failed", exc_info=True)
-                    partners = []
+                    partners, report = [], {}
+                # 「相手がいなかった」と「探せなかった」を分けて返し、探し切れなかった分は次の決定の時に照らし直す
+                c["conflict_check"] = conflict_recheck_service.result_of(
+                    conn, c["decision_id"], partners, report, writer_session_id=caller_session_id, human_voice=is_human,
+                )
                 if partners:
-                    c["conflict_check"] = {"state": "確かめ中", "partners": partners}
                     # 人が置き換えた決定では書いた窓の返事は作った時点で済んでいる。済んだ返事を求めない
                     if conn.execute(
                         "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL "
@@ -656,6 +674,16 @@ def add_decisions(
                     elif targets := warning_service.unreachable_partners(conn, c["decision_id"]):
                         # 返事待ちの文が出ないので、起こせない相手の分はここで頼む
                         c["conflict_check"]["unreachable"] = warning_service.render_unreachable(targets)
+
+            rechecked = []
+            if open_warnings and any(r["embedding"] is not None for r in related_records_items):
+                try:
+                    rechecked = conflict_recheck_service.run(
+                        conn, exclude=[c["decision_id"] for c in created], caller_session_id=caller_session_id
+                    )
+                except sqlite3.Error:
+                    conn.rollback()
+                    logger.warning("conflict_recheck_service.run failed", exc_info=True)
 
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
             # （decision_id/precedent/precedent_warnings/propagation/
@@ -677,9 +705,11 @@ def add_decisions(
                 caller_session_id=caller_session_id,
             )
         else:
-            related_decisions = []
+            related_decisions, rechecked = [], []
 
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        if rechecked:
+            response["rechecked_conflicts"] = rechecked
         if unknown := unknown_key_warnings(items, _ITEM_KEYS):
             response["warnings"] = unknown
         if request := done_check_service.reflect_request(without_reflect):

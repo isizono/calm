@@ -242,7 +242,7 @@ def _open_ask_lines(conn: sqlite3.Connection) -> list[str]:
     limit = 0 if config.ASK_RECEIVER == "orchestrator" else min(ASKS_MAX, config.ASK_SHOW_LIMIT)
     if limit == 0:
         return []
-    found = ask_service.get_asks_with_conn(conn, status="open", kind="ask", limit=limit, order="importance")
+    found = ask_service.get_asks_with_conn(conn, status="open", kind="ask", limit=limit, order="importance", skip_conflicts=True)
     if not found.get("asks"):
         return []
     rest = found["total_count"] - len(found["asks"])

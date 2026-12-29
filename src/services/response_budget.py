@@ -187,11 +187,19 @@ def _item_id(item: dict) -> int | None:
     return item.get("id_raw") if "id_raw" in item else item.get("id")
 
 
-_STUB_KEYS = frozenset({"id_raw", "title", "chars", "next"})
+# 本文を省いても残す、古さを知らせる欄
+_AGE_KEYS = ("validity_note", "evidence_age")
+_STUB_KEYS = frozenset({"id_raw", "title", "chars", "next", *_AGE_KEYS})
+
+
+def _stub(item: dict, chars: int) -> dict:
+    """本文を省いた形。古いと知らせる1行だけは、本文を開く前に読めるよう残す。"""
+    note = {key: item[key] for key in _AGE_KEYS if key in item}
+    return {**note, "id_raw": _item_id(item), "title": item.get("title"), "chars": chars}
 
 
 def _is_stub(item: dict) -> bool:
-    """{id_raw, title, chars, next?}のスタブ（stub_dict・pinnedの件数上限が作る形）か。"""
+    """{id_raw, title, chars, next?, validity_note?, evidence_age?}のスタブ（stub_dict・pinnedの件数上限が作る形）か。"""
     return "chars" in item and set(item) <= _STUB_KEYS
 
 
@@ -243,7 +251,7 @@ def _apply_cut_step(
             # （charsがスタブ自身の字数に化け、cutが二重に数えられるため）
             return None, total
         original_chars = measure_chars(value)
-        stub = {"id_raw": _item_id(value), "title": value.get("title"), "chars": original_chars}
+        stub = _stub(value, original_chars)
         if step.pointer is not None:
             stub["next"] = step.pointer(response)
         value.clear()
@@ -264,7 +272,7 @@ _PINNED_HARD_MAX_PASSES = 4
 
 
 def _pinned_stub(response: dict, pinned_policy: PinnedPolicy, child_key: str, item: dict) -> dict:
-    stub = {"id_raw": _item_id(item), "title": item.get("title"), "chars": measure_chars(item)}
+    stub = _stub(item, measure_chars(item))
     if pinned_policy.pointer is not None:
         stub["next"] = pinned_policy.pointer(response, child_key, _item_id(item))
     return stub
@@ -349,7 +357,7 @@ def _shrink_pinned(response: dict, pinned_policy: PinnedPolicy, slot_chars: int)
                 stub["next"] = pinned_policy.pointer(response, child_key, _item_id(item))
             new_pinned.setdefault(child_key, []).append(stub)
         else:
-            stub = {"id_raw": _item_id(item), "title": item.get("title"), "chars": isize}
+            stub = _stub(item, isize)
             if pinned_policy.pointer is not None:
                 stub["next"] = pinned_policy.pointer(response, child_key, _item_id(item))
             if measure_chars(stub) >= isize:

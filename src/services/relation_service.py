@@ -668,7 +668,12 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
                 pins_transferred += p
             if added > 0:
                 _bump_endpoints_with_conn(conn, source_type, source_id, targets)
+            from src.services import conflict_service
+            from src.services.condition_resolution import notify_answered_asks
+
+            settled = conflict_service.close_questions(conn, [i for t in targets for i in t["ids"]])
             conn.commit()
+            notify_answered_asks(settled)
             result: dict = {"added": added}
             if pins_transferred > 0:
                 result["pins_transferred"] = pins_transferred

@@ -528,3 +528,85 @@ def test_a_submodule_is_its_own_repository(repos):
     lib = f"{repos['shop']}/lib"
     subprocess.run(["git", "-C", lib, "remote", "set-url", "origin", "https://github.com/acme/blog.git"], check=True)
     assert scopes.repo_of(lib) == "acme/blog"
+
+
+# ---- 食い違いの組・止める知らせ・説明の後の決定 ----
+
+
+async def _warned(monkeypatch, near: int, *args, **kwargs) -> tuple[int, int]:
+    """記録の近い作業が見つかった決定を書き、(決定, この窓が返す警告) を返す。"""
+    monkeypatch.setattr(
+        "src.services.search_service.find_related_records",
+        lambda *_a, **_k: [{"type": "activity", "id": near, "distance": 0.0}],
+    )
+    made = await decided(*args, **kwargs)
+    return made, sql("SELECT id FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL", made)[0][0]
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_reply_cannot_replace_a_wider_rule_either(window, monkeypatch):
+    t = topic()
+    here = work("請求書を直す", t)
+    window("A", "shop", here)
+    wide = await decided(t, "all")
+    # つながりのある作業は、1つの作業に限った決定でも相手になる
+    below = work("見積書を直す", t)
+    monkeypatch.setattr(warning_service, "get_line_activity_ids", lambda *_a: [here, below])
+    narrow, warning_id = await _warned(monkeypatch, below, t, "activity")
+    reply = {"warning_id": warning_id, "verdict": "supersede", "reason": "この作業では違う", "against": wide}
+    refused = await call("reply_warning", **reply)
+    assert "範囲の外にも効く" in refused["error"]["message"]
+    assert sql("SELECT COUNT(*) FROM decision_supersedes")[0][0] == 0
+    assert sql("SELECT replied_at FROM warnings WHERE id = ?", warning_id)[0][0] is None
+    from src.services.decision_service import add_decisions
+
+    unscoped = add_decisions([item(t, title="前からの決まり")])["created"][0]["decision_id"]
+    replaced = await call("reply_warning", **{**reply, "against": unscoped})
+    assert "前からの決まり" in replaced["conflict"]["supersedes_note"]
+    assert sql("SELECT source_id, target_id FROM decision_supersedes")[0][:] == (narrow, unscoped)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_a_conflict_is_not_told_to_replace_what_it_cannot(window, monkeypatch):
+    t = topic()
+    here = work("請求書を直す", t)
+    window("A", "shop", here)
+    wide = await decided(t, "all")
+    below = work("見積書を直す", t)
+    monkeypatch.setattr(warning_service, "get_line_activity_ids", lambda *_a: [here, below])
+    narrow, warning_id = await _warned(monkeypatch, below, t, "activity")
+    filed = await call("reply_warning", warning_id=warning_id, verdict="conflict", reason="区切りが違う", against=wide)
+    ask_id = filed["conflict"]["ask"]["ask_id"]
+    answer_ask(ask_id, "後で決めた方に合わせる", decided_by="human")
+    made = {"topic_id": t, "title": "この作業はタブ", "decision": "タブ", "reason": "答え", "answers_asks": [ask_id]}
+    result = await call("add_decisions", items=[made])
+    assert "ask.scope is required" in result["errors"][0]["error"]["message"]
+    result = await call("add_decisions", items=[{**made, "ask": {"decided_by": "human", "scope": "activity"}}])
+    leftover = result["created"][0]["conflict_leftover"]
+    assert f"決定 {narrow}「" in leftover and f"決定 {wide}「" not in leftover
+
+
+@pytest.mark.asyncio
+async def test_an_instruction_for_one_work_needs_no_search_by_meaning(window):
+    """埋め込みが作れない間も、近さで探す必要の無い決定を「照らせなかった」とは返さず、照らし直しにも積まない。"""
+    t = topic()
+    window("A", "shop", work("請求書を直す", t))
+    assert (await decide(t, "activity"))["created"][0]["conflict_check"]["result"] == "いなかった"
+    assert sql("SELECT COUNT(*) FROM conflict_rechecks")[0][0] == 0
+    assert (await decide(t, "all"))["created"][0]["conflict_check"]["result"] == "照らせなかった"
+
+
+@pytest.mark.asyncio
+async def test_decisions_after_the_description_leave_out_what_does_not_reach(window):
+    t = topic()
+    here, other = work("請求書を直す", t), work("見積書を直す", t)
+    sql("UPDATE activities SET created_at = datetime('now', '-1 day'), description_updated_at = NULL")
+    window("B", "blog", other)
+    for scope in ("activity", "repo"):
+        await decided(t, scope)
+    window("A", "shop", here)
+    first = await call("check_in", activity_id=here)
+    assert "decisions_after_description" not in first["control"]
+    inside = [await decided(t, scope) for scope in ("activity", "repo", "all")]
+    after = (await call("check_in", activity_id=here))["control"]["decisions_after_description"]
+    assert after["count"] == 3 and {d["id_raw"] for d in after["latest"]} == set(inside)

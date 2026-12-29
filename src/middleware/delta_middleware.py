@@ -24,11 +24,7 @@ from src.infra.session_identity import (
     evict_for_new_key,
     get_caller_session_id,
 )
-from src.services import (
-    delta_service,
-    instruction_scope_service,
-    session_ledger_service,
-)
+from src.services import delta_service, instruction_scope_service
 from src.services.checkin_queries import checkin_scope
 
 # セッション別watermark。キーはdelivery_key(get_caller_session_id())の解決結果（サブエージェントは親と別キー）。Noneが
@@ -97,7 +93,6 @@ class DeltaNotificationMiddleware(Middleware):
                 return result
             tool_name = context.message.name
 
-            session_ledger_service.touch_tool_call(get_caller_session_id())
             if tool_name not in _CHECK_IN_TOOL_NAMES and tool_name not in _CHECK_IN_NESTED_KEY_TOOL_NAMES:
                 _recover_lost_watermark(session_key, result)
             if tool_name in _CHECK_IN_TOOL_NAMES:

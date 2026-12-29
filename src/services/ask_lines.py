@@ -51,7 +51,7 @@ SETTLED_ANSWER_PREFIX = "聞かずにおすすめで進めた: "
 SETTLED_NEXT_STEP = (
     "この型の問いは聞かずにおすすめで進めてよいので、受け箱に積まずおすすめで答え済みにした。待たずに進め、"
     "add_decisionsのitemにanswers_asks=[このaskのid]を付けて決めたことを残す（人には結果だけ伝える）。"
-    "あとで人が直したら、直した決定に supersedes=[その決定] と ask={decided_by: \"human\", question, chosen} を"
+    "あとで人が直したら、直した決定に supersedes=[その決定] と ask={decided_by: \"human\", question, chosen, scope=効く範囲} を"
     "付ける。この型はまた人に聞くようになる"
 )
 
