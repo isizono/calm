@@ -17,7 +17,13 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
   - `summary` は「`<新しい結論の要旨>` ↔ `<矛盾する既存記録の title>`」形式
   - `detail` にはどちらの検証アンカー（コミット・日付・検証手段）が強いかの観察を書く
   - `context.resolution` に `existing_correct` / `new_correct` / `unresolved` を書く
-- `precedent_miss` / `precedent_misapplied`: 判例参照の見落とし・誤類推の事後発覚。`context` に `missed_ids` / `cited_id` 等の規約キーを書く
+- `precedent_miss`（人に同じことを二度言わせた）/ `custom:human_found_conflict`（食い違いを人が先に見つけた）: 直すまで残る。原因と前の答えの記録が無いと積めない
+  - `context.route` に原因を書く。`A`=記録に無かった / `B`=記録はあったが届いていなかった / `C`=届く所にあったのに見なかった
+  - `refs` に前の答えの記録（食い違いなら両側）を入れる。`A` で記録が無いときは `detail` に人の答えを書く
+  - 似た件がまだ直っていなければそこへまとまる。直して閉じてあれば、前の直し方（`previous_fixes`）を付けて開き直る
+  - 原因の見立てを直すときは `context.signal_id` に対象の id を入れて報告し直す（回数は増えない）
+  - 直していないものは `check_in` の `control.repeat_questions` に、原因ごとの直し方と閉じ方と一緒に出る
+- `precedent_misapplied`: 判例の誤類推の事後発覚。`context` に `cited_id` を書く
 - `boundary_case` / `rollback`: 運用上の案件記録。`summary` に PR 番号等の案件識別子を含める（dedup の集約単位を案件ごとに分けるため）
 - `goal_rollback`: `update_goal` の `reopen_reason`（goal 判定の差し戻し）が書く専用の kind。手で `report_signal` を呼んで報告するものではない
 - `guard_block`: PreToolUse hook（内部IDリークブロック・bg入れ子起動ブロック）がdeny判定を下したときにそのhookが書く専用の kind。手で `report_signal` を呼んで報告するものではない。fingerprintはhook名と規則の種類だけで決まり、拒否した具体的な値（リテラル・コマンド文字列等）には依存しないため、同じ規則の再発は1行に畳まれる
@@ -35,7 +41,7 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
 
 ### 1.3 返り値
 
-- 成功時: `{"id": int, "deduped": bool, "occurrence_count": int}`
+- 成功時: `{"id": int, "deduped": bool, "occurrence_count": int}`。二度聞き・人が先に見つけた食い違いを開き直したときは `reopened` と `previous_fixes` が加わる
 - 失敗時: `{"error": {"code": "VALIDATION_ERROR", "message": ...}}`
 
 ## 2. dedup（occurrence_count）
@@ -68,7 +74,7 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
 
 ## 4. update_signal — トリアージ状態遷移
 
-シグナルのトリアージ状態を遷移する（orch/親セッション専用）。
+シグナルのトリアージ状態を遷移する。
 
 ### 4.1 status遷移
 
@@ -82,6 +88,7 @@ calm 自身への故障報告・使用感不満・矛盾検出・運用計測イ
 | `status` | 必須 | 遷移先status（`"new"` \| `"triaged"` \| `"promoted"` \| `"dismissed"`） |
 | `promoted_type` | 任意 | 昇格先エンティティ種別（`"topic"` \| `"activity"` \| `"decision"` \| `"log"` \| `"material"`）。省略時は既存の紐付けを変更しない |
 | `promoted_id` | 任意 | 昇格先エンティティID。`promoted_type` と同時に指定する |
+| `fix` | 任意 | 二度聞き・人が先に見つけた食い違いを直して閉じるとき、何をどう直したか。原因が `B`・`C` の行では必須。`A` の行は人の決定（`ask.decided_by="human"`）への `promoted` で閉じる |
 
 `promoted_type`/`promoted_id` は既存エンティティ（topic/activity/decision/log/material）への参照であり、両方指定時のみ実在チェックの上でリンクする。実体の作成は行わない（昇格実体は既存の add 系ツールで別途作成する）。
 

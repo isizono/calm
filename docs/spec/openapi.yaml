@@ -2753,7 +2753,7 @@ paths:
     post:
       tags:
       - misc
-      summary: シグナルのトリアージ状態を遷移する（update signal triage status、orch/親セッション専用）。
+      summary: シグナルのトリアージ状態を遷移する（update signal triage status）。
       requestBody:
         required: true
         content:
@@ -2773,6 +2773,11 @@ paths:
                 promoted_id:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+                fix:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:
