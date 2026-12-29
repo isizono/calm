@@ -6,9 +6,13 @@ collect_and_assemble（checkin_tier_service）とdelta_middlewareの両方が
 """
 import sqlite3
 
+from src.db import row_to_dict
 from src.services import research_service
 from src.services.readable_id import strip_entity_id_inplace
-from src.services.supersede_service import compute_destabilization_info_batch
+from src.services.supersede_service import (
+    compute_destabilization_info_batch,
+    get_superseded_by_batch,
+)
 from src.services.topic_service import (
     count_decisions_per_topic,
     count_materials_per_topic,
@@ -174,6 +178,32 @@ def _count_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int])
     ).fetchone()
     return row[0] if row else 0
 
+
+# 題の無い決定は本文の頭を題の代わりに出す。本文はいくらでも長くなりうる
+_TITLE_FALLBACK_CHARS = 80
+
+
+def _get_decisions_after(
+    conn: sqlite3.Connection, topic_ids: list[int], since: str, limit: int
+) -> tuple[int, list[dict]]:
+    """sinceより後に残された、いま有効な決定の件数と、新しい順にlimit件の題（取り下げ・置き換え済みは除く）。"""
+    if not topic_ids:
+        return 0, []
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT d.id AS id_raw, COALESCE(d.title, substr(d.decision, 1, {_TITLE_FALLBACK_CHARS})) AS title
+        FROM decisions d
+        JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id
+                        AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'
+                        AND r.target_id IN ({",".join("?" * len(topic_ids))})
+        WHERE d.retracted_at IS NULL AND d.created_at > ?
+        ORDER BY d.id DESC
+        """,
+        (*topic_ids, since),
+    ).fetchall()
+    replaced = get_superseded_by_batch(conn, [r["id_raw"] for r in rows])
+    current = [row_to_dict(r) for r in rows if replaced.get(r["id_raw"]) is None]
+    return len(current), current[:limit]
 
 
 def _get_logs_catalog_from_topics(

@@ -109,14 +109,16 @@ def test_human_decision_opens_reply_slots_for_writer_and_open_line_partners(line
     assert "reply_warning" in created["conflict_check"]["note"]
 
 
-def test_no_partner_means_no_warning_and_no_checking_mark(temp_db):
+def test_no_partner_means_no_warning_and_no_checking_mark(temp_db, monkeypatch):
+    monkeypatch.setattr("src.services.decision_service.generate_and_store_embedding", lambda *a: [0.0] * 384)
+    monkeypatch.setattr("src.services.search_service.find_related_records", lambda *a, **k: [])
     a = _activity("ひとりの作業")
     _session("solo", a)
     topic = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
 
     created = _decide(topic, "priority を足す", "solo")
 
-    assert "conflict_check" not in created
+    assert created["conflict_check"] == {"result": "いなかった"}
     assert _sql("SELECT COUNT(*) FROM warnings")[0][0] == 0
 
 
@@ -126,7 +128,7 @@ def test_partner_window_gets_warning_at_head_until_it_replies(line):
 
     first, second = _deliver("win-b"), _deliver("win-b")
     with contextlib.closing(get_connection()) as conn:
-        warning_service.reply(conn, wid, "conflict", "summary は3項目だけを読む", "win-b")
+        warning_service.reply(conn, wid, "conflict", "summary は3項目だけを読む", "win-b", 0)
         conn.commit()
     after = _deliver("win-b")
 
@@ -145,7 +147,7 @@ def test_writer_sees_partner_reply_in_its_pending_warning(line):
     did = _decide(line["topic"], "tasks.json に priority を足す", "win-a")["decision_id"]
     wid_b = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
     with contextlib.closing(get_connection()) as conn:
-        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b")
+        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b", 0)
         conn.commit()
 
     text = _deliver("win-a").content[0].text
@@ -204,7 +206,7 @@ def test_only_the_writer_or_a_window_on_the_partner_activity_can_reply(line):
             warning_service.reply(conn, wid_b, "compatible", "相手の欄を書いた窓が埋める", "win-a")
         with pytest.raises(ValueError):
             warning_service.reply(conn, wid_a, "compatible", "書いた窓の欄を相手が埋める", "win-b")
-        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b")
+        warning_service.reply(conn, wid_b, "conflict", "summary は3項目だけを読む", "win-b", 0)
         warning_service.reply(conn, wid_a, "compatible", "確かめた", "win-a")
         conn.commit()
     rows = _sql("SELECT role, replied_session_id FROM warnings WHERE id IN (?, ?) ORDER BY role", wid_b, wid_a)
@@ -266,6 +268,17 @@ def test_window_closing_counts_its_unanswered_warnings(line):
     _decide(line["topic"], "tasks.json に priority を足す", "win-a")
 
     session_ledger_service.mark_ended("win-b", "unregister")
+
+    assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
+
+
+def test_idle_remote_window_closed_by_the_sweep_counts_its_unanswered_warnings(line):
+    # 心拍の無い接続の行はunregisterが来ず、動きの無い行を閉じる掃除だけが閉じる
+    _decide(line["topic"], "tasks.json に priority を足す", "win-a")
+    _sql("UPDATE sessions SET last_tool_call_at = datetime('now', '-61 minutes') WHERE session_id = 'win-b'")
+    _sql("UPDATE sessions SET last_tool_call_at = CURRENT_TIMESTAMP WHERE session_id = 'win-a'")
+
+    assert session_ledger_service.close_idle_sessions() == 1
 
     assert [c["cause"] for _, c in _unanswered()] == ["window_closed"]
 
@@ -497,7 +510,7 @@ def test_conversation_mark_does_not_overwrite_a_reply(line):
     wid = _sql("SELECT id FROM warnings WHERE decision_id = ? AND activity_id = ?", did, line["b"])[0][0]
     _deliver("win-b")
     with contextlib.closing(get_connection()) as conn:
-        warning_service.reply(conn, wid, "conflict", "3項目だけを読む", "win-b")
+        warning_service.reply(conn, wid, "conflict", "3項目だけを読む", "win-b", 0)
         with pytest.raises(ValueError):
             warning_service.reply(conn, wid, "in_conversation", "伝えた", "win-b")
 

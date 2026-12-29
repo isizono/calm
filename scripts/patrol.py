@@ -9,13 +9,19 @@ LLMの宛先は --llm-url か環境変数 CALM_PATROL_LLM_URL（例: http://192.
 つながらなければすぐ終わる。分類の途中でLLMにつながらないと分かった時点でも
 その回の分類をやめる（それまでに書いた分は残る。残りは次の回で拾い直す）。
 
+同じ回に、共有意識（セッションの目印・突き合わせ・知らせ）が黙って壊れていないかも確かめる。
+直近24時間にツールを呼んだlauncherのセッションがあるのに目印が1つも無いランタイム、書き込み・
+突き合わせ・届けの失敗、作業フォルダを読めない回が過半数のランタイムを挙げる（LLMは使わない。
+規則は src/services/shared_awareness_health.py）。挙がった異常は出力に書き、--dry-run でなければ
+CALMのシグナル（machine_error）にも書く。
+
 使い方:
     uv run python scripts/patrol.py --dry-run            # 分類だけして書かない
     uv run python scripts/patrol.py                      # 分類して書く
 
-終了コード: 0=回った（LLMに届かなかった回・読んだ後に動いた作業を飛ばした回も含む） /
-1=分類か書き込みに失敗した作業がある / 2=作業ボードを読めない（サーバーにつながらない・
-サーバーがエラーを返した）か、引数の誤り
+終了コード: 0=回った（LLMに届かなかった回・読んだ後に動いた作業を飛ばした回・共有意識の異常を
+挙げた回も含む） / 1=分類か書き込みに失敗した作業がある、または共有意識を確かめられなかった /
+2=作業ボードを読めない（サーバーにつながらない・サーバーがエラーを返した）か、引数の誤り
 """
 from __future__ import annotations
 
@@ -67,6 +73,27 @@ def format_outcome(outcome: patrol.Outcome, llm_url: str | None, dry_run: bool) 
     return lines
 
 
+def format_health(health: patrol.HealthOutcome, dry_run: bool) -> list[str]:
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if health.error is not None:
+        return [f"{stamp} 共有意識を確かめられなかった: {health.error}"]
+    seen = "、".join(
+        f"{r['harness']} launcher{r.get('launcher_sessions', 0)}・リモート{r.get('remote_sessions', 0)}"
+        for r in health.runtimes
+        if r.get("launcher_sessions") or r.get("remote_sessions")
+    ) or "なし"
+    head = f"{stamp} 共有意識: 24時間に動いたセッション {seen}"
+    if not health.alarms:
+        return [head + " 異常なし"]
+    head += f" 異常{len(health.alarms)}件" + ("（シグナルに書いていない）" if dry_run else "")
+    lines = [head]
+    for alarm in health.alarms:
+        lines.append(f"  [{alarm.get('kind')}] {alarm.get('summary')}")
+        lines.append(f"    {alarm.get('detail')}")
+    lines += [f"  シグナルに書かなかった（直近に片付け済み）: {w['summary']}" for w in health.signals if w.get("skipped")]
+    return lines
+
+
 def main(argv: list[str] | None = None, api: patrol.BoardApi | None = None, llm: patrol.Llm | None = None) -> int:
     """api・llmはテストで差し替えるための引数。"""
     args = parse_args(argv)
@@ -78,16 +105,18 @@ def main(argv: list[str] | None = None, api: patrol.BoardApi | None = None, llm:
         llm = patrol.ChatLlm(llm_url, model=args.llm_model)
     elif llm is not None and llm_url is None:
         llm_url = "(テスト)"
+    api = api or WorkClient(args.url)
     try:
         outcome = patrol.run(
-            api or WorkClient(args.url), llm,
-            include_backlog=args.include_backlog, limit=args.limit, dry_run=args.dry_run,
+            api, llm, include_backlog=args.include_backlog, limit=args.limit, dry_run=args.dry_run,
         )
     except BoardError as e:
         print(f"作業ボードを読めなかった: {e}", file=sys.stderr)
         return 2
     print("\n".join(format_outcome(outcome, llm_url, args.dry_run)))
-    return 1 if outcome.failed else 0
+    health = patrol.check_shared_awareness(api, dry_run=args.dry_run)
+    print("\n".join(format_health(health, args.dry_run)), file=sys.stderr if health.error else sys.stdout)
+    return 1 if outcome.failed or health.error is not None else 0
 
 
 if __name__ == "__main__":

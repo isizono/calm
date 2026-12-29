@@ -126,6 +126,8 @@ description: 【必須】ユーザーに記憶を頼まれたとき、保存先�
 │   │    ※bodyは50字以内の一言。長い説明はrefに置く（拒否される）
 │   ├─ ツール失敗のエラー文 → エントリ（strength=notify・timing=tool_fail。
 │   │    書いたあと報告）
+│   │    ※Codexでは、次の発話か次のツールの直前に届く。Codexのファイルの
+│   │      書き換えは、conditionのtoolを`apply_patch`にする
 │   │    ※CALM自身のMCPツールはエラーを例外でなく戻り値で返すため、
 │   │      PostToolUseFailureとして届かない（CALMツールの失敗を踏み跡に
 │   │      したいならこの枝は使えない）
