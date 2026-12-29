@@ -56,6 +56,7 @@ user-invocable: false
 ## 呼び出し時の品質基準
 
 - **title**: 付与を強く推奨する。check-in・timeline・search 等の一覧表示で decision 本文の代わりに見出しとして使われ、可読性が大きく上がる。文字数上限は `add_decisions` のdocstringに従う。`tags` に `layer:direction` を含める場合は title が必須になる（省略・空文字はエラー）
+- **reflect**: hook・定期の処理・スクリプト・設定などの仕組みを外す・変える決定には `{"target": 見る対象, "done": 反映された印}` を付ける。反映を確かめる条件がいま開いている作業のgoalに1つ足され、対象を見るまで閉じない。応答に `reflect_request` が出たときも、その呼び出しで足す（もう反映して確かめた・変わるものが無い決定なら要らない）
 - **topic_id**: 必須。適切な topic が無ければ、まず `add_topic` で作成してから紐づける
 - **tags**: `domain:` を必ず付け、内容を表す素タグも追加する。省略した場合は topic のタグを継承するが、内容が topic より具体的なら明示的に追加する
 - **reason**: 「なぜそう決めたか」を書く。`decision`（結論）と `reason`（理由）を混ぜずに分離する

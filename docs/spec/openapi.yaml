@@ -2659,6 +2659,12 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                stop_check:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
                 human_answer:
                   anyOf:
                   - type: string

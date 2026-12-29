@@ -64,7 +64,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
-from src.services.condition_resolution import UNCONFIRMED_HUMAN_WHERE
+from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
 
@@ -208,7 +208,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
     cond_rows = conn.execute(
         f"""
         SELECT gc.id, gc.goal_id, gc.statement, gc.actor, gc.state, gc.note, gc.bound_type, gc.bound_id,
-               gc.created_at, gc.updated_at,
+               gc.created_at, gc.updated_at, gc.check_target,
                CASE gc.bound_type
                    WHEN 'activity' THEN (SELECT title FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT question FROM asks WHERE id = gc.bound_id)
@@ -217,7 +217,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
                    WHEN 'activity' THEN (SELECT status FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id)
                END AS bound_status,
-               {UNCONFIRMED_HUMAN_WHERE} AS unconfirmed
+               {UNCONFIRMED_WHERE} AS unconfirmed
         FROM goal_conditions gc
         WHERE gc.goal_id IN ({goal_list})
         ORDER BY gc.id
@@ -235,6 +235,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
             "bound_title": r["bound_title"],
             "bound_status": r["bound_status"],
             "unconfirmed": bool(r["unconfirmed"]),
+            "has_check": r["check_target"] is not None,
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -383,7 +384,8 @@ def _classify(
             return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
         unconfirmed = [c for c in goal["conditions"] if c["unconfirmed"]]
         if unconfirmed and all(c["state"] != "open" for c in goal["conditions"]):
-            reason = f"条件『{unconfirmed[0]['statement']}』は人の答え未確認。答えの記録に結ぶ番"
+            todo = "済みと言われただけ。見て確かめる番" if unconfirmed[0]["has_check"] else "人の答え未確認。答えの記録に結ぶ番"
+            reason = f"条件『{unconfirmed[0]['statement']}』は{todo}"
             return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
     if goal is not None and goal["conditions"] and all(c["state"] != "open" for c in goal["conditions"]):
         return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ", "since": None}
