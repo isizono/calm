@@ -111,7 +111,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
 - `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
-- `control`: `{repeat_questions, reopened_waits, goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
+- `control`: `{remote_window, repeat_questions, reopened_waits, goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
@@ -121,6 +121,8 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
+`control.remote_window`は、起動器を通らない接続（リモート接続など）にだけ付く、二度聞きの申し出方と近い教訓（4.1aa）。
+
 `control.repeat_questions`は、まだ原因を直していない二度聞き（`precedent_miss`）と、人が先に見つけた食い違い（`custom:human_found_conflict`）。`{note, items: [{summary, cause, answer?, earlier?, count?, previous_fixes?, wrong_replies?, how_to_fix, close}], more?}`で、何日たっても直して閉じるまで出る。対象は、この作業に結ばれたものか、同じリポジトリ（worktreeは本体と同じとみなす）の窓が積んだもの。積んだ窓か見る窓の場所がサーバーから分からない接続では、同じ`domain:`タグの作業・記録に結ばれたもの。再発したもの、窓が確かめて積んだもの、回数の多いものの順に最大3件で、残りは`more`に件数だけ出す。サブエージェント・headlessの呼び出しには出さない。`how_to_fix`は原因ごとの直し方で、記録に無かったなら人の決定として残す、届いていなかったなら別名・タグ・つながり・ピンで届くようにする、見なかったなら聞く前の確かめをフィードバックエントリに足す。`close`は直したあとに呼ぶ`update_signal`の形。
 
 `control.reopened_waits`は、答えとして結んでいた記録が取り下げられて開き直した人の待ち（4.2）のうち、まだ何にも結ばれていないもの。`{note, items: [{condition_id_raw, statement, reason}], more?}`で3件まで、残りは`more`に件数。結び直す・見送るまで毎回出る。
@@ -398,6 +400,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `reaches_this_connection`: 今のつなぎ方で届くか。`connection.kind`は`remote`（リモートサーバー）・`hookless`（起動器を通らないHTTPの接続）・`claude_code`・`codex`・`local`（手元で種類が分からない）
 - `counting`: 数えているか。`false`なら以下の数のキーは無い（0件とは書かない）
 - `last_run_at`・`delivered: {recent, total, recent_by: {human, automatic, unknown}}`・`used: {recent, total}`（使われたかを残していなければ`null`）。`recent`は`days`日の間の数。`recent_by`は届いた先の窓で分ける。`human`は人の発話があった窓、`automatic`は無人実行・サブエージェントと自動で動いた分、`unknown`はどちらとも言えない窓。`skill-cards`には本文ごと届けた回数`inlined_total`も付く（開く必要が無い分なので、開かれた数と比べるときは除く）
+- `remote-lessons`は、起動器を通らない窓に添えた教訓の通算（4.1aa）。`lessons`と同じく履歴を持たないので、期間内に添えていれば`recent`は`null`。`lessons`の数には入らない
 - `lessons`は、いつ・どの窓に届いたかの履歴を持たないので、期間内に届いていれば`recent`は`null`で`recent_by`は無い。代わりに`total_by`（通算の回数を窓で分けたもの。分け始める前の分は`unknown`）と`since_review`（最後の手入れの後の回数）を返す。`used.total`は、手入れの後にやめた・直した回数
 - `enough_data`: 期間内に20回以上届いたか（`lessons`は手入れの後に20回以上届いたか）。`false`の間は外す判断に使わない
 - `zero_reason`・`detail`: 期間内に0件のとき、または数えていないときの訳
@@ -562,7 +565,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 | `left_open_after_refusal` | 欄が空で断られ、いまも閉じていない作業の数 |
 | `slowed` | 閉じる数が減ったか。最初の20件を10件ずつに分け、後半の最初から最後までの時間が、前半の2倍を超えていればtrue（10件目と11件目の間はどちらにも数えない） |
 | `rework_reasons` | 20件目の応答にだけ付く。欄の作り直しが要ると見る理由（`none_share` / `slowed`）の列。空なら要らない |
-| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
+| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`）。起動器を通らない窓だけが申し出た分は下限なので混ぜず、`remote_at_least: {before, after}`に分ける |
 
 20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
 
@@ -738,6 +741,17 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 - 型と`risks`は積むClaudeの申告で、サーバーは中身が合っているかを確かめない
 - 人が会話で直しても、`supersedes`と`ask.decided_by="human"`の付いた決定に残さなければ、聞く側に戻らない
 - 型ができる前の問いには答え方が残っていないので、どの型も最初は人に聞く
+
+### 4.1aa 起動器を通らない窓が作業を開いた応答の節（remote_window）
+
+リモート接続などの起動器を通らない窓ではCALMのhookが動かず、人に「前に言った」と返されても合図が出ず、躓きの教訓も届かない。そこで`check_in`と`add_activity(check_in=True)`の`control`の先頭に`remote_window`を置く。接続を覚えておけないので、開くたびに付く。起動器を通る窓（Claude Code・Codex。`CALM_URL`でリモートのサーバーにつなぐ窓も含む）には付かない。
+
+- `when_told_again`: 人に「前に言った」と返されたら二度聞きを1件残す、という1行。`report_signal`の形には開いた作業の番号を入れてあるので、そのまま積めば次に同じ作業を開いた窓の`breaches`と`repeat_questions`に出る
+- `lessons`: `{note, items: [{name, body, ref?}]}`。作業の題と説明に意味の近い教訓を、近い順に2件まで。近さの下限は無く、当てはまるかは受け取ったAIが決める。教訓の配達が切ってある（`feedback_switch`）・教訓が無い・埋め込みを作れない・足すと応答が実用上限を超えるときは付かない（`when_told_again`は残る）
+
+添えた回数は`feedback_entries.attached_count`に足し、hookの配達（`delivered_count`）には混ぜない。
+
+起動器を通らない接続から積まれた破れ（`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`）には、サーバーが`context.without_launcher`の印を付ける（渡された値は使わない）。手元の窓も同じ件を積めば外す。`get_signals(include_stats=True)`の`stats.breaches`は、直近30日の件数を種類ごとに`{days, by_kind: {種類: {local, remote_at_least}}, note}`で返す（1件も無ければキーごと無い）。AIが申し出なかった分は分からないので、`remote_at_least`は下限。
 
 ## 5. 既知の課題
 

@@ -240,6 +240,17 @@ def _lessons(conn: sqlite3.Connection, since: str) -> Counts:
     )
 
 
+def _remote_lessons(conn: sqlite3.Connection, since: str) -> Counts:
+    """作業を開いた応答に添えた教訓の数。hookの配達とは別に、教訓ごとの通算と最後の時刻だけを持つ。"""
+    return Counts(
+        by_session=None if _count_since(conn, "feedback_entries", "last_attached_at", since) else [],
+        total=_one(conn, "SELECT COALESCE(SUM(attached_count), 0) FROM feedback_entries"),
+        last_run_at=_one(conn, "SELECT MAX(last_attached_at) FROM feedback_entries"),
+        zero=None if _one(conn, "SELECT COUNT(*) FROM feedback_entries WHERE deleted_at IS NULL")
+        else (NO_OCCASION, "教訓がまだ1件も無い"),
+    )
+
+
 def _close_answers(conn: sqlite3.Connection, since: str) -> Counts:
     counts = _table_counts("close_answers", "session_id", "created_at")(conn, since)
     answered = "outcome = 'answered'"
@@ -332,6 +343,9 @@ _INBOX_ASK = "kind = 'ask' AND origin = 'inbox'"
 
 MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism("lessons", "教訓の配達", "hook", _lessons, _feedback_switch),
+    Mechanism(
+        "remote-lessons", "起動器を通らない窓が作業を開いた応答に添える近い教訓", "hookless", _remote_lessons, _feedback_switch
+    ),
     Mechanism("skill-cards", "手順カードの配達", "hook", _skill_cards, _skill_card_switch),
     Mechanism(
         "warnings", "決定の食い違いの警告", "server",
@@ -421,7 +435,8 @@ def _reaches(path: str, kind: str) -> bool:
     if path == "server":
         return True
     if path == "hookless":
-        return kind == HOOKLESS
+        # リモートサーバーに起動器を通してつないだ窓（CALM_URL）には届かない
+        return is_unidentified_http_caller()
     if path == "claude_code":
         return kind in (HARNESS_CLAUDE_CODE, LOCAL)
     return kind not in (REMOTE, HOOKLESS)

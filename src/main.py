@@ -66,6 +66,7 @@ from src.services import (
     reask_detection_service,
     record_only,
     relation_service,
+    remote_window_service,
     repeat_question_service,
     response_budget,
     retract_service,
@@ -1889,6 +1890,7 @@ def _attach_checkin_extras_on_success(result: dict) -> None:
     """
     if "error" not in result:
         checkin_notices_service.attach_checkin_extras(result)
+        remote_window_service.attach(result, result["anchor"]["activity"]["id_raw"])
         _attach_rules_version(result)
 
 
@@ -2758,7 +2760,9 @@ def report_signal(
             return queued
         if kind in breach_service.BREACH_KINDS:
             with contextlib.closing(get_connection()) as conn:
-                context = breach_service.fill_activity_id(conn, kind, context, session_id)
+                context = breach_service.mark_connection(
+                    breach_service.fill_activity_id(conn, kind, context, session_id)
+                )
         return signal_service.record_signal(
             kind,
             summary,

@@ -15,6 +15,7 @@ import sqlite3
 from datetime import datetime
 
 from src.db import get_connection
+from src.services.breach_service import FROM_REMOTE_SQL
 from src.services.title_validation import TITLE_MAX_LEN
 
 logger = logging.getLogger(__name__)
@@ -197,23 +198,30 @@ def stats_with_conn(conn: sqlite3.Connection) -> dict:
         WHERE c.outcome = 'refused' AND a.status != 'completed'
         """
     ).fetchone()[0]
-    before, after = conn.execute(
-        """
-        WITH s AS (SELECT julianday(MIN(created_at)) AS start FROM close_answers)
-        SELECT COALESCE(SUM(julianday(first_seen_at) < start), 0),
-               COALESCE(SUM(julianday(first_seen_at) >= start), 0)
-        FROM signal_events, s
-        WHERE kind = ? AND julianday(first_seen_at) >= start - (julianday('now') - start)
-        """,
-        (_REPEAT_KIND,),
-    ).fetchone()
+    repeats = {
+        r["remote"]: {"before": r["before"], "after": r["after"]}
+        for r in conn.execute(
+            f"""
+            WITH s AS (SELECT julianday(MIN(created_at)) AS start FROM close_answers)
+            SELECT {FROM_REMOTE_SQL} AS remote, SUM(julianday(first_seen_at) < start) AS before,
+                   SUM(julianday(first_seen_at) >= start) AS after
+            FROM signal_events, s
+            WHERE kind = ? AND julianday(first_seen_at) >= start - (julianday('now') - start)
+            GROUP BY 1
+            """,
+            (_REPEAT_KIND,),
+        )
+    }
+    none_yet = {"before": 0, "after": 0}
     return {
         "closes": closes,
         "none": none,
         "none_share": round(none / closes, 2) if closes else None,
         "left_open_after_refusal": left_open,
         "slowed": _slowed(conn),
-        "repeat_questions": {"before": before, "after": after, "days": round(days or 0, 1)},
+        "repeat_questions": {
+            **repeats.get(0, none_yet), "remote_at_least": repeats.get(1, none_yet), "days": round(days or 0, 1),
+        },
     }
 
 
@@ -263,5 +271,6 @@ def _notice(stats: dict) -> str:
         f"「無し」{stats['none']}件（{stats['none_share']:.0%}）、"
         f"断られたまま閉じていない作業{stats['left_open_after_refusal']}件、"
         f"二度聞きの記録は欄を置く前の{repeats['days']}日で{repeats['before']}件、置いた後の{repeats['days']}日で"
-        f"{repeats['after']}件。{verdict}。この知らせは1度だけ出る。ユーザーに1行で伝える"
+        f"{repeats['after']}件（ほかに、hookの無い窓が申し出た分が少なくとも{repeats['remote_at_least']['before']}件と"
+        f"{repeats['remote_at_least']['after']}件）。{verdict}。この知らせは1度だけ出る。ユーザーに1行で伝える"
     )

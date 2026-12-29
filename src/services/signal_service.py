@@ -419,7 +419,7 @@ def _compute_stats(conn: sqlite3.Connection) -> dict:
     ).fetchall():
         last_period[row["kind"]] = row["c"]
 
-    from src.services import warning_service
+    from src.services import breach_service, warning_service
 
     stats: dict = {
         "by_kind_status": by_kind_status,
@@ -427,6 +427,8 @@ def _compute_stats(conn: sqlite3.Connection) -> dict:
     }
     if outcomes := warning_service.outcome_stats(conn):
         stats["warning_outcomes"] = outcomes
+    if breaches := breach_service.stats(conn, _STATS_RECENT_DAYS):
+        stats["breaches"] = breaches
     return stats
 
 
