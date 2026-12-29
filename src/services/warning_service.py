@@ -455,7 +455,11 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
     """この窓が返事を書くべき警告（check_in先の作業に宛てたものと、自分が書いた決定のもの）。"""
     if not session_id:
         return []
-    from src.services import conflict_service, near_decision_service, stop_notice_service
+    from src.services import (
+        conflict_service,
+        near_decision_service,
+        stop_notice_service,
+    )
 
     activity_id = activity_for_session(conn, session_id)
     rows = conn.execute(

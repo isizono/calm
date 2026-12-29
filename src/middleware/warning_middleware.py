@@ -20,7 +20,12 @@ from src.infra.session_identity import (
     get_caller_session_id,
 )
 from src.middleware.response_head import prepend
-from src.services import conflict_service, near_decision_service, stop_notice_service, warning_service
+from src.services import (
+    conflict_service,
+    near_decision_service,
+    stop_notice_service,
+    warning_service,
+)
 
 # リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
 # 止める指示を運ぶ hook が無い（hook は CALM_URL のとき止める指示を取りに行かない）
