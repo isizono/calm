@@ -20,6 +20,7 @@ from src.services import breach_service, signal_service, warning_service
 from src.services.alias_words import AliasWords
 from src.services.ask_handover_service import caller_takes_orphans
 from src.services.dedup_helpers import normalize_text
+from src.services.instruction_scope_service import Window, outside
 from src.services.supersede_service import get_current_heads
 from src.services.tag_service import get_effective_tags_batch_by_ids
 from src.services.wait_evidence_service import (
@@ -357,7 +358,7 @@ def check_close(
             "SELECT 1 FROM asks WHERE promoted_decision_id = ? AND decided_by = 'human'", (promoted[1],)
         ).fetchone()
         return None if human else (
-            "原因が「記録に無かった」なので、人の答えを add_decisions に ask.decided_by=\"human\" と問いを付けて残し、"
+            "原因が「記録に無かった」なので、人の答えを add_decisions に ask.decided_by=\"human\"・効く範囲（ask.scope）・問いを付けて残し、"
             'status="promoted", promoted_type="decision", promoted_id=<その決定> で閉じる'
         )
     if fix and fix.strip():
@@ -565,12 +566,14 @@ def _earlier_answer(conn: sqlite3.Connection, ask: sqlite3.Row, session_id: str 
         hits.append((r, question_words(r["question"])[0]))
     if not hits:
         return None
-    superseded = get_current_heads(conn, [r["decision_id"] for r, _ in hits])
+    ids = [r["decision_id"] for r, _ in hits]
+    # 別の作業・別のリポジトリに限った答えは、この窓には答えになっていない
+    unusable = {*get_current_heads(conn, ids), *outside(conn, ids, Window.of(conn, session_id))}
     here = set(_domains(conn, None, [("decision", ask["decision_id"])]))
     for r, old_line in hits:
         there = set(_domains(conn, None, [("decision", r["decision_id"])]))
         # 別の分野の同じ形の問い（「区切り文字は何にする」）は別の問い
-        if r["decision_id"] not in superseded and (not here or not there or here & there):
+        if r["decision_id"] not in unusable and (not here or not there or here & there):
             return r, old_line
     return None
 

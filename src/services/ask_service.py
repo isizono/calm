@@ -15,7 +15,12 @@ import logging
 import sqlite3
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_lines, ask_notify, search_service
+from src.services import (
+    ask_lines,
+    ask_notify,
+    instruction_scope_service,
+    search_service,
+)
 from src.services.ask_constants import (
     ANSWER_RECORDED_PREFIXES,
     RESOLVES_CLOSED_MARK,
@@ -801,7 +806,7 @@ def add_ask(
         result["similar_precedents"] = similar_precedents
         result["similar_asks"] = similar_asks
         try:
-            _attach_answer_candidates(conn, result, question)
+            _attach_answer_candidates(conn, result, question, session_id)
         except Exception:
             logger.warning("add_ask: answer candidates failed for ask %s", ask_id, exc_info=True)
         return result
@@ -1189,7 +1194,9 @@ def get_asks(
         conn.close()
 
 
-def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: str) -> None:
+def _attach_answer_candidates(
+    conn: sqlite3.Connection, result: dict, question: str, session_id: str | None
+) -> None:
     """起票した問いと同じ語を含む記録（答えになりそうなもの）と、同じ語の問いに過去に出た
     判断（past_judgments）があれば足す（in-place）。
 
@@ -1197,7 +1204,8 @@ def _attach_answer_candidates(conn: sqlite3.Connection, result: dict, question: 
     """
     from src.services import wait_evidence_service
 
-    found = wait_evidence_service.find_answers(conn, question)
+    window = instruction_scope_service.Window.of(conn, session_id)
+    found = wait_evidence_service.find_answers(conn, question, window=window)
     if found["records"]:
         result["answer_candidates"] = found["records"]
         result["answer_candidates_hint"] = wait_evidence_service.ANSWER_HINT
@@ -1609,14 +1617,15 @@ def settle_with_decision(
 # add_decisions の item に書いた判断（ask）
 # ========================================
 
-_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by", "answer"})
+_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by", "answer", "scope"})
 
 
 def parse_decision_judgment(value: object) -> dict | None:
     """add_decisions の item の ask（その決定で答えた判断）を検証して正規化する。
 
     受け付けるキー: decided_by（必須、"human"|"claude"）、question、context、choices、
-    recommended、chosen、answer（人の言葉そのもの）。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
+    recommended、chosen、answer（人の言葉そのもの）、scope（人の指示が効く範囲。返り値では
+    instruction_scope_service.Scope）。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
     （呼び出し側が item ごと巻き戻す）。question が要るかどうかは、resolves が ask に結んだ
     条件を閉じるかで決まるので、record_decision_judgment_with_conn で確かめる。
     """
@@ -1664,6 +1673,7 @@ def parse_decision_judgment(value: object) -> dict | None:
     if answer is not None and not isinstance(answer, str):
         raise ValueError("ask.answer must be a string")
     judged["answer"] = (answer or "").strip()[:ANSWER_BODY_MAX_LEN] or None
+    judged["scope"] = instruction_scope_service.parse(value.get("scope"))
     return judged
 
 
@@ -1892,6 +1902,8 @@ def triage_ask_with_conn(
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
     session_id: str | None = None,
+    scope: str | None = None,
+    require_scope: bool = False,
 ) -> dict:
     """answered状態のaskをpromote（decision化）またはdismissへトリアージする。
 
@@ -1915,8 +1927,11 @@ def triage_ask_with_conn(
     promoteでは通知しない（answer_ask時点で既に一度通知済みのため、
     "_notify_wanted"自体を含めない）。
 
+    scope は昇格した決定が効く範囲（add_decisions の ask.scope と同じ書き方）。require_scope=True なら、
+    人が答えたask（decided_by="human"）のpromoteで、範囲が無いときエラーにする。
+
     Returns:
-        成功時(promote): {"id", "status": "promoted", "promoted_decision_id"}
+        成功時(promote): {"id", "status": "promoted", "promoted_decision_id"}（scopeを渡せば範囲の文の"scope"も）
             （kind="meta"のaskのみ、配置フローへ誘導する"next_step"を追加で含む。
             閉じた条件があれば"goal_conditions_closed"も含む。dismissも同じ）
         成功時(dismiss): {"id", "status": "dismissed"}（notify_wanted=trueのときのみ
@@ -1928,13 +1943,27 @@ def triage_ask_with_conn(
         return _validation_error(f"Invalid action: {action!r}. Must be 'promote' or 'dismiss'")
 
     pre_row = conn.execute(
-        "SELECT status, triage, kind, notify_wanted, settled_by_line FROM asks WHERE id = ?", (ask_id,)
+        "SELECT status, triage, kind, notify_wanted, settled_by_line, decided_by FROM asks WHERE id = ?", (ask_id,)
     ).fetchone()
     if pre_row is None or pre_row["status"] != "answered" or pre_row["triage"] is not None:
         return _validation_error(
             f"ask id={ask_id} is not awaiting triage "
             "(must be status='answered' with triage not yet set)"
         )
+
+    # 決定は別の接続で先に確定するので、付けられない範囲はその前に断る
+    parsed_scope = None
+    if action == "promote":
+        try:
+            parsed_scope = instruction_scope_service.parse(scope)
+            if parsed_scope is not None:
+                instruction_scope_service.settle(
+                    conn, parsed_scope, instruction_scope_service.Window.of(conn, session_id)
+                )
+            elif require_scope and pre_row["decided_by"] == "human":
+                raise ValueError(f"scope is required to promote a human's answer。{instruction_scope_service.HOW_TO_CHOOSE}")
+        except ValueError as e:
+            return _validation_error(str(e))
 
     conn.execute("SAVEPOINT triage_ask")
     try:
@@ -1969,6 +1998,10 @@ def triage_ask_with_conn(
             )
             if cursor.rowcount == 0:
                 raise ValueError(f"ask id={ask_id} is no longer awaiting triage")
+            scope_label = (
+                instruction_scope_service.save_with_conn(conn, promoted_decision_id, parsed_scope, session_id)
+                if parsed_scope else None
+            )
             closed = close_ask_conditions_with_conn(
                 conn, ask_id, state="satisfied",
                 note=_close_note("askの振り分け（promote）で自動で閉じた"),
@@ -1977,6 +2010,8 @@ def triage_ask_with_conn(
 
             conn.execute("RELEASE SAVEPOINT triage_ask")
             result = {"id": ask_id, "status": "promoted", "promoted_decision_id": promoted_decision_id}
+            if scope_label:
+                result["scope"] = scope_label
             if closed:
                 result["goal_conditions_closed"] = closed
             if pre_row["kind"] == "meta":
@@ -2040,6 +2075,8 @@ def triage_ask(
     topic_id: int | None = None,
     dismiss_reason: str | None = None,
     session_id: str | None = None,
+    scope: str | None = None,
+    require_scope: bool = False,
 ) -> dict:
     conn = get_connection()
     try:
@@ -2054,6 +2091,8 @@ def triage_ask(
             topic_id=topic_id,
             dismiss_reason=dismiss_reason,
             session_id=session_id,
+            scope=scope,
+            require_scope=require_scope,
         )
         if "error" in result:
             conn.rollback()

@@ -61,6 +61,7 @@ check_inを呼ばないセッションには、一覧とDB異常の警告は届�
 | フィールド | 保証種別 | 備考 |
 |---|---|---|
 | context.decisions | selected+remainder | 関連topic横断で新しい順に上位15件（`DECISIONS_FULL_LIMIT`）。`env.coverage.decisions` に "選抜件数/総件数" を明示。全体予算超過時はさらに末尾から削られ、分子も削った後の件数へ書き換わる |
+| context.repo_rules | selected+remainder | この窓のリポジトリに限った人の決まりの題を新しい順に5件（`REPO_RULES_MAX`、1件100字まで）、残りは`more`に件数。作業場所の分からない窓には出ない。予算には数えるが削らない |
 | context.materials | selected+remainder | リレーション経由のカタログ形式。`env.coverage.materials` に総件数を明示。全体予算超過時はさらに末尾から削られ、分子も削った後の件数へ書き換わる |
 | catalog.logs / context.latest_log | selected+remainder | 最新1件（`context.latest_log`）はcontent付き、残り（`catalog.logs`）はid+titleのカタログ。`env.coverage.logs` に総件数を明示。全体予算超過時はまずcatalog.logsが末尾から削られ、それでも収まらなければ最新1件がスタブ化される（このときのみ分子が0になる） |
 | anchor.pinned | selected+remainder | activity自身とそのタグにpinされた対象をcontent付きで返す。全体予算10,000字には数えず、字数では縮めない。本文を持つ種類（decision・log・material）を合わせて10件（`config.CHECKIN_PINNED_MAX_ITEMS`）まで全文で出し、超えた分はid+title+字数+ポインタのスタブにする（decisions→logs→materialsの順、同じ種類の中は新しくpinした順に数える）。topic・activityのpinは数えずにそのまま出す。応答全体が実用上限（32,000字）を超えたときだけ、種別をまたいだ小さい順に丸ごと残し、枠をまたぐ1件は先頭を残して切りポインタを付け、残りはスタブになる（スタブの方が大きくなる小さな要素はそのまま残す） |

@@ -6,6 +6,7 @@ collect_and_assemble（checkin_tier_service）とdelta_middlewareの両方が
 """
 import sqlite3
 
+from src.services import instruction_scope_service
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import compute_destabilization_info_batch
 from src.services.topic_service import (
@@ -121,7 +122,9 @@ def _get_activities_overview(conn: sqlite3.Connection, activity_ids: list[int]) 
     return result
 
 
-def _get_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int]) -> list[dict]:
+def _get_decisions_from_topics(
+    conn: sqlite3.Connection, topic_ids: list[int], window: instruction_scope_service.Window | None = None
+) -> list[dict]:
     """複数トピックのdecisionsを横断取得し、新しい順にフラット化する。
 
     上位DECISIONS_FULL_LIMIT件はid+title。retractedは除外される。
@@ -151,7 +154,7 @@ def _get_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int]) -
         decisions.append(item)
     from src.services.wait_evidence_service import attach_human_answers
 
-    attach_human_answers(conn, decisions, all_decisions=True)
+    attach_human_answers(conn, decisions, all_decisions=True, window=window)
     return decisions
 
 

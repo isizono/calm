@@ -110,6 +110,7 @@ erDiagram
 | `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属 + 記録と subject をつなぐ about（ポリモーフィック、about は relations_view に出さない） |
 | `activity_dependencies` | — | activity 間の有向 depends_on |
 | `decision_supersedes` | — | decision 間の有向 supersedes/destabilizes（kind列で区別） |
+| `decision_scopes` | — | 人の指示が効く範囲（その作業・そのリポジトリ・どの作業でも） |
 | `decision_destabilization_resolutions` | — | destabilizesエッジ単位の解消記録（reaffirmed/revised/retracted） |
 | `pins` | — | 任意エンティティ間の有向 pin（注意フラグ） |
 | `search_index` | — | 全エンティティ統一の検索インデックス中間テーブル |
@@ -946,6 +947,21 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0133_add_human_words
 
 カラム一覧・インデックス: `db-schema-tables.md` の `human_words`・`human_word_links` 節参照。
+
+### 3.56 decision_scopes
+
+人の指示が効く範囲（`src/services/instruction_scope_service.py`、`mcp-tools.md` §4.1v）。
+
+補足:
+- 決定1件につき1行まで。範囲を選ばずに残した決定には行が無く、範囲の無いものとして今までどおり扱う
+- `scope`は`activity`（その作業だけ）・`repo`（そのリポジトリだけ）・`all`（どの作業でも）
+- `activity_id`は`scope='activity'`のときの作業。NULLは、書いた窓が作業を開いていなかったもので、どの作業の範囲にも入らない。FKは張らない（作業が消えても、言われた範囲の外へ広がらないよう行を残す）
+- `repo`は`scope='repo'`のときだけ入る。`origin`の`owner/name`、`origin`が無ければ本体のフォルダ、または書いた窓が渡した名前
+- エクスポート/インポートでは運ばない（誰が決めたかを持つ`asks`も運ばないため）
+
+関連 migration: 0145_add_decision_scopes
+
+カラム一覧・インデックス: `db-schema-tables.md` の `decision_scopes` 節参照。
 
 ## 4. 関係メカニズム
 

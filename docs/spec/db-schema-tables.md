@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0133）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0145）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -612,6 +612,35 @@ CREATE TABLE decision_destabilization_resolutions (
     note TEXT NOT NULL DEFAULT '',
     resolved_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (source_id, target_id)
+)
+```
+
+</details>
+
+### decision_scopes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| decision_id | INTEGER | NO | — | PK |
+| scope | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | `NULL` | — |
+| repo | TEXT | YES | `NULL` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_decision_scopes_repo` ON `decision_scopes`(decision_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE decision_scopes (
+    decision_id INTEGER PRIMARY KEY REFERENCES decisions (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK (scope IN ('activity', 'repo', 'all')),
+    activity_id INTEGER DEFAULT NULL,
+    repo TEXT DEFAULT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((scope = 'repo') = (repo IS NOT NULL)),
+    CHECK (scope = 'activity' OR activity_id IS NULL)
 )
 ```
 

@@ -13,7 +13,12 @@ from pathlib import Path
 
 from src import config
 from src.infra.git_repo import resolve_main_repo_root
-from src.services import ask_handover_service, ask_service, unattended_pickup
+from src.services import (
+    ask_handover_service,
+    ask_service,
+    instruction_scope_service,
+    unattended_pickup,
+)
 from src.services.dedup_helpers import normalize_text
 from src.services.supersede_service import get_current_heads
 from src.services.wait_evidence_service import _question_line, _short, _strip_work_head
@@ -143,9 +148,12 @@ def _first_of_each(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
     return list(works.values())[:WORKS_MAX]
 
 
-def _human_decisions(conn: sqlite3.Connection, activity_id: int) -> list[sqlite3.Row]:
+def _human_decisions(
+    conn: sqlite3.Connection, activity_id: int, window: instruction_scope_service.Window
+) -> list[str]:
     """人が決めたことの決定を新しい順に。作業に直接つないだもの・作業を止めていた問いの答えを先に、
-    足りなければ作業の話題の決定で埋める。取り消し・置き換え済みは除く。"""
+    足りなければ作業の話題の決定で埋める。取り消し・置き換え済みと、範囲が window（その作業をこの場所で
+    続ける窓）に及ばないものは除く。範囲を限った決定には範囲を添える。"""
     rows = conn.execute(
         """
         WITH own(id) AS (
@@ -167,7 +175,17 @@ def _human_decisions(conn: sqlite3.Connection, activity_id: int) -> list[sqlite3
         {"a": activity_id},
     ).fetchall()
     replaced = get_current_heads(conn, [r["id"] for r in rows])
-    return [r for r in rows if r["id"] not in replaced][:DECISIONS_MAX]
+    scopes = instruction_scope_service.rows_of(conn, [r["id"] for r in rows])
+    kept = [
+        r for r in rows
+        if r["id"] not in replaced and instruction_scope_service.covers(scopes.get(r["id"]), window) is not False
+    ]
+    texts = []
+    for r in kept[:DECISIONS_MAX]:
+        scope = scopes.get(r["id"])
+        limit = f"［{instruction_scope_service.label(conn, scope, window)}］" if scope and scope["scope"] != "all" else ""
+        texts.append(f"{_short(r['title'])}{limit} (#{r['id']})")
+    return texts
 
 
 def _ago(stamp: str, now: datetime) -> str:
@@ -194,12 +212,13 @@ def _works_lines(conn: sqlite3.Connection, session_id: str, cwd: str | None) -> 
     now = datetime.now(UTC)
     lines = [f"■ {heading}"]
     for w in works:
-        window = _LIVE_WINDOW_MARK if w["id"] in occupied else "開いている窓なし"
+        opened = _LIVE_WINDOW_MARK if w["id"] in occupied else "開いている窓なし"
         status = _STATUS_LABEL.get(w["status"], w["status"])
-        lines.append(f"- (#{w['id']}) {_short(w['title'])}［{status}・{_ago(w['entered_at'], now)}に窓が入った・{window}］")
-        decided = _human_decisions(conn, w["id"])
+        lines.append(f"- (#{w['id']}) {_short(w['title'])}［{status}・{_ago(w['entered_at'], now)}に窓が入った・{opened}］")
+        window = instruction_scope_service.Window.of(conn, session_id, activity_id=w["id"], cwd=cwd)
+        decided = _human_decisions(conn, w["id"], window)
         if decided:
-            lines.append("  人が決めたこと: " + " ／ ".join(f"{_short(d['title'])} (#{d['id']})" for d in decided))
+            lines.append("  人が決めたこと: " + " ／ ".join(decided))
     lines.append("→ 頼みの続きがあれば、一番近い作業にcheck_inして進める")
     if any(_LIVE_WINDOW_MARK in line for line in lines):
         lines.append(f"→ ［{_LIVE_WINDOW_MARK}］の作業は、その窓が続けているかもしれない。書き換える前に確かめる")

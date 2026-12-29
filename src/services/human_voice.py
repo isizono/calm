@@ -1,6 +1,6 @@
 """人の言葉を「問いと答えの組」として決定に残させるための文と、セッションごとに一度だけ出す印。
 
-組の入れ物は add_decisions の ask（decided_by・question・chosen）である。ここは、窓が
+組の入れ物は add_decisions の ask（decided_by・question・chosen・scope）である。ここは、窓が
 人の言葉を残し忘れやすい所（作業を立てたとき・食い違う決定を引いたとき・印の無い決定を
 書いたとき）で返す一言を持つ。
 """
@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import threading
 
-_ASK_SHAPE = 'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>"}'
+_ASK_SHAPE = 'ask={"decided_by": "human", "question": "<知らない窓なら人に聞く問い>", "chosen": "<人の言った要点>", "scope": "<activity|repo|all>"}'
 
 DECIDED_BY_MISSING = (
     "誰が決めたかの印（ask.decided_by）がありません。人が決めた・答えた・指示した・教えたことなら、"
-    f"{_ASK_SHAPE} を付けて書き直し、supersedes にこの決定を入れます。"
+    f"{_ASK_SHAPE} を付けて書き直し、supersedes にこの決定を入れます"
+    "（scope は効く範囲。この作業だけ・このリポジトリだけ・どの作業でも。迷ったら狭い方）。"
     'Claudeが決めたなら、次から ask の decided_by に "claude" を付けます。印の無い決定は人の声として扱われません'
 )
 
@@ -30,7 +31,8 @@ HUMAN_ANSWER_HINT = (
     "human_answer の付いた決定は、その問いに人が答えた値そのもので、確定しています。そのとおりに進め、"
     "本文で前に聞いたとおりにしたと1行だけ伝えます。依頼の欄の決めてほしいことや選択肢にも、"
     "「変えたければ言ってください」「必要なら変えられます」のような一言にも入れません。"
-    "今の頼みがその答えと食い違うときだけ聞きます"
+    "今の頼みがその答えと食い違うときだけ聞きます。範囲に「参考まで」とある答えは、この窓には及びません。"
+    "背景として読むだけにし、要るなら聞きます"
 )
 
 _shown: set[tuple[str, str]] = set()

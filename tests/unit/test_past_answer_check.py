@@ -10,8 +10,8 @@ import pytest
 from src.db import get_connection
 from src.services import ask_service as ak
 from src.services import decision_service as ds
+from src.services import instruction_scope_service, retract_service
 from src.services import past_answer_check_service as pac
-from src.services import retract_service
 from src.services.activity_service import add_activity
 from src.services.relation_service import add_relation
 from src.services.subject_service import set_subject
@@ -327,6 +327,19 @@ def test_stop_combines_with_the_missing_checkin_reason(hooks, monkeypatch):
     monkeypatch.setattr(stop_hook, "_closing_checkin_reason", lambda *_a, **_k: "check-inしてください")
     reason = hooks.stop(_message())
     assert "check-inしてください" in reason and "タブ" in reason
+
+
+def test_answer_limited_to_another_repository_does_not_stop(hooks, monkeypatch):
+    """どちらの口でも、渡された作業場所のリポジトリに答えの範囲が及ぶときだけ止める。"""
+    monkeypatch.setattr(instruction_scope_service, "repo_of", lambda cwd: cwd and "acme" + cwd)
+    topic_id = add_topic(title="レポート", description="d", tags=["domain:test"])["topic_id"]
+    ds.add_decisions([{
+        "topic_id": topic_id, "title": "区切り", "decision": "区切り", "reason": "r",
+        "ask": {"question": QUESTION, "chosen": "タブ", "decided_by": "human", "scope": "repo:acme/shop"},
+    }])
+    assert hooks.stop(_message(), cwd="/blog") is None
+    assert hooks.ask(AGAIN, cwd="/blog") is None
+    assert "タブ" in hooks.ask(AGAIN, cwd="/shop")
 
 
 def test_failure_in_the_check_lets_the_turn_end(hooks, monkeypatch):

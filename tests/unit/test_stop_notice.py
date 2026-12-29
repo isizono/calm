@@ -85,6 +85,9 @@ def test_human_turn_stop_leaves_human_decision_and_row_for_live_window(two_windo
         "SELECT decided_by, chosen FROM asks WHERE promoted_decision_id = ?", notice["decision_id"]
     )
     assert (decided_by, chosen) == ("human", WORDS)
+    # 止める言葉は、止めた作業にだけ効く
+    [scope] = _sql("SELECT scope, activity_id FROM decision_scopes WHERE decision_id = ?", notice["decision_id"])
+    assert tuple(scope) == ("activity", two_windows)
 
 
 def test_nonhuman_turn_does_not_capture(two_windows):

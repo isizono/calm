@@ -2149,6 +2149,11 @@ paths:
                   - type: boolean
                   - type: 'null'
                   default: null
+                scope:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - ask_id
               - action

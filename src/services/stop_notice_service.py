@@ -120,7 +120,10 @@ def capture(session_id: str | None, activity_id: int, *, status: str | None, des
                 f"人の発話で始まったターンで、窓がこの作業{did_what}。この作業には別の窓が入っていたので、"
                 "人の言葉をそのまま残し、その窓に届ける"
             ),
-            "ask": {"decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": words},
+            "ask": {
+                "decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": words,
+                "scope": f"activity:{activity_id}",
+            },
         }],
         caller_session_id=session_id,
         open_warnings=False,

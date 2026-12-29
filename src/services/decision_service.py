@@ -9,6 +9,7 @@ from src.services import (
     done_check_service,
     human_voice,
     human_words_service,
+    instruction_scope_service,
     near_decision_service,
     own_rule_writes,
     subject_service,
@@ -125,6 +126,7 @@ def add_decisions(
     open_warnings: bool = True,
     ask_relations: bool = False,
     require_words: bool = False,
+    require_scope: bool = False,
 ) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -160,7 +162,9 @@ def add_decisions(
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
               created要素に judged_asks [{ask_id, created}] が付く。answerは人の言葉そのもの（一部でよい）で、
               人の言葉の控えがあればそれと照らし、合えばその発言を結ばれたものにして、created要素に
-              quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける
+              quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける。
+              scopeはその指示が効く範囲（"activity"|"activity:<id>"|"repo"|"repo:<owner/name>"|"all"）で、
+              created要素に scope（範囲の文）が付く。狭い範囲の決定では、広い範囲の決定を置き換えられない
             - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
               結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
               （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
@@ -182,6 +186,7 @@ def add_decisions(
             応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
         require_words: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
             ask.answer（人の言葉）が無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
+        require_scope: Trueなら、decided_by="human" のitemに ask.scope（どこまで効くか）が無いときitemエラーにする
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -267,6 +272,9 @@ def add_decisions(
                     and (refused := human_words_service.missing_quote(conn, conversation))
                 ):
                     raise ValueError(refused)
+                scope = judgment["scope"] if judgment else None
+                if require_scope and judgment and judgment["decided_by"] == "human" and scope is None:
+                    raise ValueError(instruction_scope_service.MISSING)
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -329,6 +337,12 @@ def add_decisions(
                 if parsed_tags:
                     tag_ids = ensure_tag_ids(conn, parsed_tags)
                     link_tags(conn, "decision_tags", "decision_id", decision_id, tag_ids)
+
+                # 範囲は置き換えより先に付ける（狭い範囲で広い決まりを置き換えないかを、辺を張る所で見る）
+                scope_label = (
+                    instruction_scope_service.save_with_conn(conn, decision_id, scope, caller_session_id)
+                    if scope else None
+                )
 
                 # この決定が置き換える古い decision への辺を同じ SAVEPOINT の中で張る
                 # （無い id を指すと item ごと巻き戻る）
@@ -418,6 +432,8 @@ def add_decisions(
                         p_content = propagate_to.get("content", "")
                         if p_type not in PROPAGATE_TYPES:
                             raise ValueError(f"Invalid propagate_to.type: {p_type}")
+                        if scope and (refused := instruction_scope_service.refuse_propagation(scope, p_type)):
+                            raise ValueError(refused)
                         if p_type == "habit":
                             p_id = _add_habit_with_conn(conn, p_content)
                             propagation_result = {"status": "ok", "type": "habit", "id": p_id}
@@ -497,6 +513,8 @@ def add_decisions(
                     created_item["answered_asks"] = answered_asks
                 if quote_check:
                     created_item["quote_check"] = quote_check
+                if scope_label:
+                    created_item["scope"] = scope_label
                 if item.get("ask") is None:
                     created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)

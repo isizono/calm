@@ -38,6 +38,7 @@ from src.services import (
     condition_resolution,
     goal_service,
     hint_service,
+    instruction_scope_service,
     repeat_question_service,
     response_budget,
     session_ledger_service,
@@ -408,7 +409,12 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     )
 
     materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
-    recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
+    window = instruction_scope_service.Window.of(conn, session_id, activity_id=activity_id)
+    recent_decisions = _get_decisions_from_topics(conn, direct["topic"], window)
+    # 話題をまたいで効く、この窓のリポジトリに限った人の決まり
+    repo_rules = instruction_scope_service.repo_rules(conn, window, [d["id_raw"] for d in recent_decisions])
+    for item in repo_rules["items"] if repo_rules else []:
+        strip_entity_id_inplace(item)
     latest_log, logs_catalog_full = _get_logs_catalog_from_topics(conn, direct["topic"])
 
     total_decisions = _count_decisions_from_topics(conn, direct["topic"])
@@ -447,6 +453,7 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "board_questions": board_questions,
         "materials": materials,
         "recent_decisions": recent_decisions,
+        "repo_rules": repo_rules,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
         "new_logs": new_logs,
@@ -774,6 +781,7 @@ def collect_and_assemble(
                 "topics": static["related_topics"],
                 "activities": static["related_activities"],
                 "decisions": static["recent_decisions"],
+                "repo_rules": static["repo_rules"],
                 "latest_log": static["latest_log"],
                 "materials": static["materials"],
             }
@@ -964,7 +972,7 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     coverage_path="env.coverage",
     activity_path="anchor.activity",
     protected_paths=frozenset({
-        "anchor.activity", "context.topics", "env.hints", "env.session",
+        "anchor.activity", "context.topics", "context.repo_rules", "env.hints", "env.session",
         "env.coverage", "env.flow_guide",
     }),
     capped_sections=(
