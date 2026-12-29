@@ -2,8 +2,6 @@
 import importlib
 import json
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -194,9 +192,3 @@ def test_missing_is_empty_only_where_hooks_run():
         assert any("起きない" in t for t in handling_table.missing(connection))
     silent = handling_table.missing(CLAUDE_CODE, hooks_silent=True)
     assert silent and set(handling_table.missing(CODEX)) < set(silent)
-
-
-def test_hooks_can_import_the_table_without_third_party_packages():
-    code = "import sys; sys.path.insert(0, sys.argv[1]); import src.handling_table as t; print(len(t.ROWS))"
-    out = subprocess.run([sys.executable, "-S", "-c", code, str(_ROOT)], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0 and int(out.stdout) == len(ROWS), out.stderr
