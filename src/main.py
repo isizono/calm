@@ -44,6 +44,7 @@ from src.services import (
     export_bundle_service,
     export_candidate_service,
     feedback_service,
+    first_write_service,
     goal_service,
     habit_projection,
     habit_service,
@@ -522,6 +523,9 @@ def add_topic(
         return err
     result = topic_service.add_topic(title, description, tags, related=related)
     if "error" not in result:
+        caller = get_caller_session_id()
+        if first_write_service.is_first(caller):
+            result = first_write_service.attach(result, caller, "add_topic", [("topic", result["topic_id"])])
         _maybe_inject_tag_notes(result, tags)
     return result
 
@@ -552,6 +556,7 @@ def add_logs(items: list[dict]) -> dict:
     """
     result = discussion_log_service.add_logs(items, caller_session_id=get_caller_session_id())
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         # tag_notes: 全アイテムのタグをUNIONして1回注入
         all_tags = set()
         for item in items:
@@ -596,6 +601,10 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     caller = get_caller_session_id()
     result = decision_service.add_decisions(items, caller_session_id=caller)
     if "error" not in result:
+        if result["created"] and first_write_service.is_first(caller):
+            result = first_write_service.attach(
+                result, caller, "add_decisions", [("decision", c["decision_id"]) for c in result["created"]]
+            )
         # tag_notes: 全アイテムのタグをUNIONして1回注入
         all_tags = set()
         for item in items:
@@ -793,6 +802,7 @@ def pull_precedents(
         include_materials=include_materials,
     )
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         _apply_flavor_to_pull_precedents_result(result, flavor)
         full_decisions: list[dict] = []
         all_tags: set[str] = set()
@@ -904,6 +914,7 @@ def search(
         domain, date_after, date_before, caller_session_id=get_caller_session_id(),
     )
     if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
         _compact_search_scores(result.get("results", []))
         _apply_flavor_to_snippets(result.get("results", []), flavor)
     if "error" not in result and tags:
@@ -1241,15 +1252,20 @@ def add_activity(
     """
     if err := require_domain_tag(tags):
         return err
-    # 人の言葉を残す一言は外側のキーなので、check_inの全体予算に入れて測る
+    # 人の言葉を残す一言と近い記録は外側のキーなので、check_inの全体予算に入れて測る
     hint = {"human_voice_hint": human_voice.ADD_ACTIVITY_HINT}
+    caller = get_caller_session_id()
+    first = first_write_service.is_first(caller, when_unknown=True)
+    reserved = {**hint, first_write_service.KEY: "x" * first_write_service.RESERVE_CHARS} if first else hint
     result = activity_service.add_activity(
         title, description, tags, related=related, pins=pins, check_in=check_in,
-        check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **hint}),
+        check_in_finalize=lambda cr, outer: _finalize_nested_checkin_result(cr, {**outer, **reserved}),
     )
     if "check_in_result" in result:
         _attach_checkin_extras_on_success(result["check_in_result"])
-    if "error" not in result and human_voice.first_time(get_caller_session_id(), "add_activity"):
+    if "error" not in result and first:
+        result = first_write_service.attach(result, caller, "add_activity", [("activity", result["activity_id"])])
+    if "error" not in result and human_voice.first_time(caller, "add_activity"):
         result.update(hint)
     if "error" not in result and not check_in:
         # check_in=Trueの場合、check_in_resultにtag_notesが含まれるため
@@ -1624,10 +1640,13 @@ def add_material(
     """
     if err := require_domain_tag(tags):
         return err
-    return material_service.add_material(
+    result = material_service.add_material(
         title, content, tags, source, related=related,
         caller_session_id=get_caller_session_id(),
     )
+    if "error" not in result:
+        first_write_service.settle(get_caller_session_id())
+    return result
 
 
 @mcp.tool()
@@ -2740,7 +2759,9 @@ def find_answers(question: str) -> dict:
     """
     conn = get_connection()
     try:
-        return coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        first_write_service.settle(get_caller_session_id())
+        return result
     finally:
         conn.close()
 

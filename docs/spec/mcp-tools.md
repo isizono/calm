@@ -408,6 +408,17 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - エラーの応答には付かない。意味の検索が停止中で短い語を引けなかった`KEYWORD_TOO_SHORT`（`degraded: true`）だけは、引き直し方を書くために付く
 - `pull_precedents`は最初のキーの`guarantee`、`check_in`は`coverage`が同じ役目を持つので付かない
 
+### 4.1h 検索の前に書いたときの近い記録（similar_records）
+
+検索をしないまま記録を書いたセッションには、その最初の書き込みの応答の最初のキー`similar_records`に、書いたものに近い既存の記録を3件まで載せる。形は`{note, records: [{type, id, title, snippet, superseded_by?}]}`で、`records`の要素は`add_logs`の`related_records`と同じ。検索を飛ばして書き始めると、続きの作業や前に人が答えたことに気づかないまま進むため。
+
+- 付くツール: `add_activity`・`add_decisions`・`add_topic`。`add_logs`・`add_material`は毎回`related_records`を返すので重ねて付けず、最初の書き込みは済んだと数える
+- 検索と数えるもの: `search`・`find_answers`・`pull_precedents`。1回でも成功すれば、その後の書き込みには付かない
+- 呼び出し元を特定できない接続（接続のセッションIDが無いHTTP）では、検索したかも最初かも分からないので、`add_activity`にだけ毎回付ける
+- 近い記録が無い、または意味の検索が停止中なら、キー自体が無い
+- サブエージェントは親と別に数える。親が検索していても、その結果はサブエージェントに見えていないので、サブエージェントの最初の書き込みにも付く
+- 数えた印はサーバーのメモリに256件まで持つ。サーバーを起動し直したときと、256件を超えて古い印から消えたときは、済んだセッションにももう一度付くことがある
+
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
 
