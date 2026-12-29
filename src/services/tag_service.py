@@ -642,6 +642,11 @@ _SEARCH_TAGS_W_LIKE = 1.0
 _SEARCH_TAGS_W_VEC = 1.0
 
 
+# search_tagsが1回で集める候補の倍率。取得と「以上」の判定で同じ値を使う
+_TAG_LIKE_FETCH = 5
+_TAG_VEC_FETCH = 3
+
+
 def search_tags(
     query: str,
     namespace: str | None = None,
@@ -699,7 +704,7 @@ def search_tags(
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, like_pattern, namespace, limit * 5),
+                    (like_pattern, like_pattern, namespace, limit * _TAG_LIKE_FETCH),
                 ).fetchall()
             else:
                 like_rows = conn.execute(
@@ -718,7 +723,7 @@ def search_tags(
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, like_pattern, limit * 5),
+                    (like_pattern, like_pattern, limit * _TAG_LIKE_FETCH),
                 ).fetchall()
 
             # LIKE結果をdict化（id -> row_dict + rank）
@@ -731,7 +736,7 @@ def search_tags(
                 like_ranks[tag_id] = rank
 
             # --- チャネル2: ベクトルKNN検索 ---
-            vec_results = search_similar_tags(query, k=limit * 3)
+            vec_results = search_similar_tags(query, k=limit * _TAG_VEC_FETCH)
             # namespace後フィルタ
             vec_ranks: dict[int, int] = {}
             rank_counter = 1
@@ -831,7 +836,7 @@ def search_tags(
                 "tags": tags,
                 "candidate_count": len(all_tag_ids),
                 # どちらかの経路が取得の上限に届いていれば、候補の数は下限でしかない
-                "candidates_capped": len(like_rows) >= limit * 5 or len(vec_results) >= limit * 3,
+                "candidates_capped": len(like_rows) >= limit * _TAG_LIKE_FETCH or len(vec_results) >= limit * _TAG_VEC_FETCH,
                 # 近い順に必ずk件返る検索なので、空ならサーバーが止まっているかタグの索引が無い
                 "degraded": not vec_results,
             }

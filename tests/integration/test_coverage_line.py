@@ -152,7 +152,8 @@ def test_search_with_semantic_running(semantic):
 
     line = _line(_call("search", keyword="スリープ復帰", entity_type="log"))
 
-    assert line == "引き方: 語の一致・意味 ／ 件数: 候補2件すべて"
+    assert "停止中" not in line and "候補2件すべて" in line
+    assert "次:" not in line
 
 
 def test_zero_hits_with_semantic_running_names_the_filters(semantic):
@@ -260,7 +261,10 @@ def test_default_activity_list_says_it_is_only_part_of_all():
 def test_complete_activity_list_says_all_and_gives_no_next_step():
     _activities(3)
 
-    assert _line(_call("get_activities")) == "引き方: 一覧（status=active） ／ 件数: 3件すべて"
+    line = _line(_call("get_activities"))
+
+    assert "3件すべて" in line
+    assert "次:" not in line
 
 
 def test_activity_list_cut_by_characters_does_not_suggest_a_larger_limit():

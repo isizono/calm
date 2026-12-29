@@ -101,6 +101,7 @@ def for_search(result: dict, *, limit: int, offset: int, filters: Sequence[str])
 def for_search_tags(result: dict, *, limit: int, namespace: str | None) -> dict:
     if "error" in result:
         return result
+    result = dict(result)
     total, at_least = result.pop("candidate_count"), result.pop("candidates_capped")
     degraded = result.pop("degraded")
     how = "タグ名の一致のみ（意味の検索は使えていない）" if degraded else "タグ名の一致・意味"
@@ -122,6 +123,7 @@ def for_search_tags(result: dict, *, limit: int, namespace: str | None) -> dict:
 
 
 def for_find_answers(result: dict) -> dict:
+    result = dict(result)
     total = result.pop("total_count")
     shown = len(result["records"])
     steps = []
@@ -225,4 +227,3 @@ def for_overview(result: dict) -> dict:
     else:
         count = f"どの節も全件（計{total_all}件）"
     return _with_line(result, how, count, steps)
-
