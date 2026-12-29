@@ -853,6 +853,8 @@ def _entity_list_line(
 
 def _attach_scopes(decisions: list[dict]) -> None:
     """人の指示の効く範囲を、この窓が中か外かと一緒に決定へ足す。"""
+    if not decisions:
+        return
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         instruction_scope_service.attach(
             conn, decisions, instruction_scope_service.Window.of(conn, get_caller_session_id())
@@ -1032,11 +1034,11 @@ def search(
         and human_voice.first_time(get_caller_session_id(), "search")
     ):
         result["human_voice_hint"] = human_voice.SEARCH_HINT
-    if "error" not in result:
+    if result.get("results"):
         conn = get_connection()
         try:
             answered = wait_evidence_service.attach_human_answers(
-                conn, result.get("results", []),
+                conn, result["results"],
                 window=instruction_scope_service.Window.of(conn, get_caller_session_id()),
             )
         finally:
