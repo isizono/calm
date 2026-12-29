@@ -578,8 +578,8 @@ def _halted_stop(a: dict, written: dict, last_beat: str | None) -> dict | None:
         return None
     reason = "理由を書いた後に窓の心拍が途絶えた"
     if written["holder"] == "human":
-        # 人の手が要ると書いてあったことは、窓が止まっても落とさない
-        reason += f"（止まる前は人の番: {written['reason']}）"
+        # 人の手が要ると書いてあったことは、窓が止まっても落とさない。一覧の行は後ろが切れるので先に書く
+        reason = f"止まる前は人の番: {written['reason']}（{reason}）"
     return {
         "kind": "halted", "holder": "external", "reason": reason,
         "since": last_beat, "stale_reason": written["reason"],

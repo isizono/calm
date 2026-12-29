@@ -272,7 +272,7 @@ def test_halted_window_keeps_that_the_reason_was_a_human_turn():
     stop = _stop(aid)
 
     assert (stop["kind"], stop["holder"], stop["stale_reason"]) == ("halted", "external", "許可を待つ")
-    assert "止まる前は人の番: 許可を待つ" in stop["reason"]
+    assert stop["reason"].startswith("止まる前は人の番: 許可を待つ")
 
 
 def test_halted_window_does_not_hide_an_open_question():

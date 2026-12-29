@@ -327,7 +327,7 @@ def detail_lines(
         waits = stop["human_waits"]
         rest = f"  ほか{waits['count'] - 1}件" if waits["count"] > 1 else ""
         out.extend(wrap_segments([(waits["first"] + rest, HUMAN)], width, ("  人の待ち: ", HUMAN)))
-    if stop.get("stale_reason"):
+    if stop.get("stale_reason") and stop["stale_reason"] not in stop["reason"]:
         out.extend(wrap_segments([(stop["stale_reason"], DIM)], width, ("  止まる前に書いた理由: ", DIM)))
     roots = stop.get("root_causes") or []
     if roots:
