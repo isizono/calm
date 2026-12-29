@@ -808,6 +808,20 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
 
+### 3.44 close_answers
+
+hookの無い接続が作業を閉じたときの、人の答えの欄（`human_answer`）の使われ方。閉じる呼び出し1回につき1行で、いつも「無し」と書かれる・閉じられなくなる、といった形で欄が働かなくなっていないかを数えるために持つ（数え方は`mcp-tools.md` §4.1j）。
+
+補足:
+- `outcome`は`answered`（答えを書いて閉じた）・`none`（「無し」と書いて閉じた）・`refused`（欄が空で断った）
+- 答えの中身は持たない（人の決定か、作業の説明に残す）。`activity_id`は答えを残した作業、断ったときは残すはずだった作業
+- launcherを通る接続の呼び出しは数えない
+- エクスポート/インポートでは運ばない
+
+関連 migration: 0115_add_close_answers
+
+カラム一覧・インデックス: `db-schema-tables.md` の `close_answers` 節参照。
+
 ## 4. 関係メカニズム
 
 エンティティ間関係は5系統に分散している。それぞれ表現方法が異なる。

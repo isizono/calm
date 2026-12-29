@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0112）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0115）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -533,6 +533,32 @@ CREATE TABLE citations (
     occurrence INTEGER NOT NULL,
     created_at TEXT DEFAULT (datetime('now')),
     UNIQUE(owner_type, owner_id, occurrence)
+)
+```
+
+</details>
+
+### close_answers
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| activity_id | INTEGER | YES | — | — |
+| session_id | TEXT | YES | — | — |
+| outcome | TEXT | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE close_answers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    session_id TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('answered', 'none', 'refused')),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 )
 ```
 

@@ -437,6 +437,28 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
 
+### 4.1j 閉じるときの人の答え（human_answer / close_answers）
+
+hookの無い接続（launcherを通らないHTTPの接続）には、人の答えを記録に残すよう促す知らせも、終わりに記録を拾う仕組みも届かない。答えを残さずに作業が閉じられると、次のセッションが同じことを聞くため、閉じる道具に「この作業で人が答えたこと」の欄`human_answer`を置く。
+
+- 要る呼び出し: hookの無い接続からの`update_activity(status="completed")`と`judge_goal`で、未完了の作業を実際に閉じるとき。launcherを通る接続・HTTPの外の接続では任意。寝かせる・見送る・自動クローズ・作業一覧の画面から閉じる操作では求めない
+- 空のとき: `HUMAN_ANSWER_REQUIRED`を返し、何も書かない（`judge_goal`の判定も、同じ呼び出しの題やaskの付け替えも残らない）。まだ答えの無い問いのうち、このセッションが`add_ask`で積んだものと閉じる作業を止めているものを、`error.open_questions`（`[{id_raw, question}]`、新しい順に5件まで。残りの件数は`error.open_questions_more`）に載せる
+- 「無し」（「なし」も同じ）: 何も残さずに閉じる
+- 書いたとき: 閉じた後に、人の決定（`ask.decided_by="human"`）として作業の話題に残す。話題の無い作業では説明の末尾に足す。`judge_goal`が複数の作業を閉じるときは、話題のある作業1つに1件だけ残す。残した先は`human_answer_saved`（`{type, id}`。残せなければ`{error}`で、作業は閉じたまま）
+- `status="completed"`以外と一緒に渡すと`VALIDATION_ERROR`。欄の中身が本当かは確かめない
+
+hookの無い接続で閉じた応答には、使われ方の数`close_answers`が付く。
+
+| キー | 中身 |
+|---|---|
+| `closes` / `none` / `none_share` | この欄を通して閉じた回数、そのうち「無し」の数と割合 |
+| `left_open_after_refusal` | 欄が空で断られ、いまも閉じていない作業の数 |
+| `slowed` | 閉じる数が減ったか。最初の20件を10件ずつに分け、後半の最初から最後までの時間が、前半の2倍を超えていればtrue（10件目と11件目の間はどちらにも数えない） |
+| `rework_reasons` | 20件目の応答にだけ付く。欄の作り直しが要ると見る理由（`none_share` / `slowed`）の列。空なら要らない |
+| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
+
+20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
+
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
 
