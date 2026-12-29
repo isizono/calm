@@ -2082,7 +2082,7 @@ CREATE TABLE research_runs (
 
 ```sql
 CREATE TABLE rule_versions (
-    kind TEXT NOT NULL CHECK (kind IN ('guide', 'habits', 'tag_notes')),
+    kind TEXT NOT NULL CHECK (kind IN ('guide', 'habits', 'tag_notes', 'handling', 'limits')),
     name TEXT NOT NULL,
     version INTEGER NOT NULL,
     body TEXT NOT NULL,

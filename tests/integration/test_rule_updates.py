@@ -426,7 +426,7 @@ async def test_unidentified_connection_sees_version_and_recent_change_in_check_i
     async with Client(main.mcp) as client:
         first = (await call(client, "check_in", activity_id=activity)).structured_content
         line = first[rule_update_service.VERSION_LINE_KEY]
-        assert next(iter(first)) == rule_update_service.VERSION_LINE_KEY
+        assert list(first)[:2] == ["connection_limits", rule_update_service.VERSION_LINE_KEY]
         assert "利用ガイド 第1版" in line and "最近の変更" not in line
 
         rewrite_guide(monkeypatch, OLD, NEW)

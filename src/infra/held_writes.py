@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from src.handling_table import amount
 from src.infra.file_ops import replace_retrying
 from src.infra.process_signature import process_start_signature
 from src.infra.session_identity import AGENT_ID_ARG
@@ -46,10 +47,10 @@ HOLDABLE_TOOLS = frozenset({
 
 # 失敗した書き込みと同じ中身をClaudeがやり直したとき、同じ番号を使い続ける秒数。
 # これを過ぎた同じ中身は、あらためて書いた物として扱う。
-_SAME_WRITE_SEC = 1800.0
+_SAME_WRITE_SEC = amount("resend_same_minutes") * 60.0
 # サーバーが一時的なエラーを返したとき、入らなかったとみなすまでの回数
 _MAX_ATTEMPTS = 5
-_REJECTED_KEEP_SEC = 30 * 86400
+_REJECTED_KEEP_SEC = amount("resend_keep_days") * 86400
 _NOTICE_MAX_CHARS = 1200
 
 HELD_ERROR = (

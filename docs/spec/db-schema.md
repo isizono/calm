@@ -648,7 +648,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。登録の届かない別の機械の起動器も、ツール呼び出しに添える目印のヘッダー(`X-Calm-Marks`、§3.41)で`harness`・`host`を送り、空いていれば埋める。サブエージェントの呼び出しは親の行として扱う。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない（プロセスの生存を確かめる下の`repair_alive_sessions`だけが戻す）
-- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
+- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う。Codexの行は会話識別子を持たないので、同じhookが起動器の識別子で書く。hookが動いた跡としても見る（`src/services/handling_table_service.py`）
 - 生きている判定は「閉じておらず、`last_heartbeat_at`と`last_tool_call_at`の新しい方が1時間(`session_ledger_service.IDLE_TIMEOUT_SEC`)以内」。どちらも1時間無い行は、ツール呼び出しの書き込みのついでに5分に1回まで走る掃除(`close_idle_sessions`)が`ended_reason='ttl'`で閉じ、返していない警告を窓が閉じたときと同じく数える(心拍を送らない接続の行はin-memoryのliveness reaperが見ないため)
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。ただし最後のツール呼び出しが1時間以内の行は閉じない(心拍を送らないリモートの行を誤って閉じないため)。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
 - `activity_entered_at`は`last_checkin_activity_id`の作業に入った時刻（ミリ秒まで）。同じ作業に入り直しても進めず、つなぎ直しで替わった行は同じ会話の前の行から引き継ぐ（`last_checkin_at`は入り直すたびに進むので、どちらの窓が先に入ったかを決められない）。NULLの行は`last_checkin_at`で代える
@@ -835,7 +835,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 ### 3.43 rule_versions / session_rules
 
-配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
+配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き・起こす/渡す/終える条件の表）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
 
 補足:
 - `rule_versions`は文をそのまま持つ。ハッシュだけでは、サーバーが替わった後に変わった行を出せない
@@ -844,8 +844,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 注意書きの版は、いずれかのセッションに全文を渡した文だけが残る
 - `session_rules`には`sessions`への外部キーを張らない。台帳への登録ができなかったセッションにも渡した版を残すため
 - サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行と、どのセッションからも引かれない版を消す。最新と1つ前の版は残す
+- `kind='handling'`は`get_handling_table`の表で、読んだセッションにだけ`session_rules`の行がある。`kind='limits'`は、つなぎ方で動かない働きの1行を出した印（`name`はつなぎ方、文は出した1行。出す物が無かったら空文字）。この2つは、つなぎ直しても消さない
 
-関連 migration: 0112_add_rule_versions
+関連 migration: 0112_add_rule_versions / 0144_rule_versions_handling_table（kindの値handling・limitsを追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
 

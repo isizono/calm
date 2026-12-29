@@ -15,12 +15,13 @@ import re
 import sqlite3
 from datetime import UTC, date, datetime
 
+from src.handling_table import amount
 from src.services.precedent_pure import evidence_missing, parse_evidence
 
 # 記録を残さずにこの回数続いたら、次の呼び出しの前に促す
-NUDGE_AFTER = 5
+NUDGE_AFTER = amount("research_calls")
 # これより間が空いたら別の調べものとして数え直す
-GAP_MINUTES = 60
+GAP_MINUTES = amount("research_gap_minutes")
 KEEP_DAYS = 180
 
 NOTICE_KEY = "research_evidence"

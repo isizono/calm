@@ -54,6 +54,7 @@ from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
+from src.handling_table import amount
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 from src.services.ask_constants import (
@@ -62,10 +63,10 @@ from src.services.ask_constants import (
     USER_RETURNED_REASON,
 )
 
-DEFAULT_MINUTES = 10
-POLL_INTERVAL_SECONDS = 15
+DEFAULT_MINUTES = amount("absent_ask_minutes")
+POLL_INTERVAL_SECONDS = ask_wake.POLL_INTERVAL_SECONDS
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 
 QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000

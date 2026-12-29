@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from src import config
+from src.handling_table import amount
 from src.services import oneoff_autoclose_service as autoclose
 from src.services.ask_lines import LEARNABLE_TYPES
 from src.services.condition_resolution import UNCONFIRMED_WHERE
@@ -27,14 +28,14 @@ from src.services.oneoff_autoclose_service import (
 )
 
 # 判定・確認だけが残ったgoalと、返事で食い違うと分かった決定を、渡すまでに置く日数
-SETTLE_DAYS = 7
+SETTLE_DAYS = amount("tidy_settle_days")
 # 同じものをもう一度渡すまでの日数。この日数動かなければ、その渡しは手付かずとして閉じる
-REST_DAYS = 7
+REST_DAYS = amount("tidy_rest_days")
 # 残すと決まったものと、MAX_TRIES回渡しても動かなかったものを、もう一度渡すまでの日数
-LONG_REST_DAYS = 30
-MAX_TRIES = 3
+LONG_REST_DAYS = amount("tidy_long_rest_days")
+MAX_TRIES = amount("tidy_tries")
 # 同じ窓（識別子の無い接続はまとめて1つ）に渡す間隔
-SAME_WINDOW_HOURS = 1
+SAME_WINDOW_HOURS = amount("tidy_window_hours")
 
 _MAX_LINES = 3
 _LINE_CHARS = 80

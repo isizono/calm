@@ -64,11 +64,12 @@ if str(_project_root) not in sys.path:
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
+from src.handling_table import amount
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 
 WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
-PICKUP_DAYS = 7
+PICKUP_DAYS = amount("pickup_days")
 START_GRACE_SECONDS = 3
 START_RETRIES = 5
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024

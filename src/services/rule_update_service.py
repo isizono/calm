@@ -1,6 +1,7 @@
-"""配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、窓に渡した版の比較。
+"""配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き・条件の表）の版と、窓に渡した版の比較。
 
-決まりは窓が開いたとき（タグの注意書きはタグに初めて触れたとき）に一度だけ渡る。書き換わったら、
+決まりは窓が開いたとき（タグの注意書きはタグに初めて触れたとき、起こす・渡す・終える条件の表は
+get_handling_tableで読んだとき）に一度だけ渡る。書き換わったら、
 渡した文と今の文を比べて、変わった行だけを一度届ける。渡した文はDBに残すので、サーバーが替わった
 後でも比べられる。
 
@@ -15,11 +16,16 @@ import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from src import handling_table
 from src.services.habit_service import always_habits_text
 from src.services.own_rule_writes import HABITS, TAG_NOTES, RuleWrite
 from src.services.tag_service import is_notes_pointer, parse_tag
 
 GUIDE = "guide"
+# 起こす・渡す・終える条件の表（src/handling_table.py）。読んだ窓にだけ、変わった行を届ける
+HANDLING = "handling"
+# そのつなぎ方で動かない働きの1行。nameはつなぎ方。一度出したかを見るだけで、書き換わっても届けない
+LIMITS = "limits"
 
 # 台帳のharness（分からなければNone）→ (配り先の種類の名, その窓が受け取る利用ガイド)
 GuideFor = Callable[[str | None], tuple[str, str]]
@@ -87,6 +93,10 @@ def ensure_version(conn: sqlite3.Connection, kind: str, name: str, body: str) ->
     ).fetchone()
     if row is not None and row["body"] == body:
         return row["version"]
+    if not conn.in_transaction:
+        # 別の呼び出しが同じ版を先に書いていると一意制約で落ちるので、書き込みの鍵を取ってから読み直す
+        conn.execute("BEGIN IMMEDIATE")
+        return ensure_version(conn, kind, name, body)
     version = row["version"] + 1 if row is not None else 1
     conn.execute(
         "INSERT INTO rule_versions (kind, name, version, body) VALUES (?, ?, ?, ?)", (kind, name, version, body)
@@ -124,7 +134,10 @@ def _given(conn: sqlite3.Connection, session_id: str) -> dict[Key, str]:
 
 def record_opened(conn: sqlite3.Connection, session_id: str, guide_for: GuideFor) -> None:
     """窓が接続し、利用ガイドと常時の振る舞いを読んだことを残す。"""
-    conn.execute("DELETE FROM session_rules WHERE session_id = ?", (session_id,))
+    # つなぎ直しで読み直すのは利用ガイドと常時の振る舞い（とタグの注意書き）。表と1行は、前に渡した印を残す
+    conn.execute(
+        "DELETE FROM session_rules WHERE session_id = ? AND kind NOT IN (?, ?)", (session_id, HANDLING, LIMITS)
+    )
     for key, body in _always_given(conn, session_id, guide_for).items():
         _record(conn, session_id, key, body)
 
@@ -134,6 +147,8 @@ def _now_given(
 ) -> tuple[dict[Key, str], list[Key]]:
     """(この窓に配っている決まりの今の文, もう配らないので忘れる決まり)。"""
     current = _always_given(conn, session_id, guide_for)
+    if (HANDLING, "") in given:
+        current[(HANDLING, "")] = handling_table.body()
     gone: list[Key] = []
     for key in {k for k in given if k[0] == TAG_NOTES} | shown.keys():
         notes = _tag_notes(conn, key[1])
@@ -196,13 +211,32 @@ def take_changes(
     return changes
 
 
-def _record(conn: sqlite3.Connection, session_id: str, key: Key, body: str) -> None:
+def read_handling(conn: sqlite3.Connection, session_id: str | None) -> int:
+    """条件の表を読んだことを残し、今の版を返す。窓を見分けられなければ版だけを返す。commitは呼び出し元が行う。"""
+    if session_id is None:
+        return ensure_version(conn, HANDLING, "", handling_table.body())
+    return _record(conn, session_id, (HANDLING, ""), handling_table.body())
+
+
+def limits_shown(conn: sqlite3.Connection, session_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM session_rules WHERE session_id = ? AND kind = ?", (session_id, LIMITS)
+    ).fetchone() is not None
+
+
+def record_limits(conn: sqlite3.Connection, session_id: str, connection: str, line: str) -> None:
+    """動かない働きの1行を、この窓に出した印。lineが空なら、出す物が無かった印。commitは呼び出し元が行う。"""
+    _record(conn, session_id, (LIMITS, connection), line)
+
+
+def _record(conn: sqlite3.Connection, session_id: str, key: Key, body: str) -> int:
     version = ensure_version(conn, *key, body)
     conn.execute(
         "INSERT INTO session_rules (session_id, kind, name, version) VALUES (?, ?, ?, ?) "
         "ON CONFLICT(session_id, kind, name) DO UPDATE SET version = excluded.version, given_at = CURRENT_TIMESTAMP",
         (session_id, *key, version),
     )
+    return version
 
 
 def prune(conn: sqlite3.Connection) -> None:
@@ -226,13 +260,14 @@ def prune(conn: sqlite3.Connection) -> None:
 
 
 def _title(kind: str, name: str) -> str:
-    return {GUIDE: "利用ガイド", HABITS: "常時の振る舞い"}.get(kind, f"タグ {name} の注意書き")
+    return {GUIDE: "利用ガイド", HABITS: "常時の振る舞い", HANDLING: "起こす・渡す・終える条件の表"}.get(kind, f"タグ {name} の注意書き")
 
 
 def _where_to_read(kind: str) -> str:
     return {
         GUIDE: "つなぎ直すと全文を読める",
         HABITS: "get_habits で全文を読める",
+        HANDLING: "get_handling_table で全体を読める",
     }.get(kind, "search_tags(include_notes=True) で全文を読める")
 
 
@@ -276,6 +311,8 @@ def version_line(conn: sqlite3.Connection, guide_name: str, guide_text: str) -> 
         if text:
             clipped = text[:_RECENT_MAX_CHARS] + ("…" if len(text) > _RECENT_MAX_CHARS else "")
             recent.append(f"{_title(kind, name)}（{row['day']}）{clipped}")
+    # 表は読んだ窓が少ないので、変わった行は載せず版だけを置く（読んだ版と違えば読み直せる）
+    parts.append(f"{_title(HANDLING, '')} 第{ensure_version(conn, HANDLING, '', handling_table.body())}版")
     line = "CALMの決まりの今の版: " + "・".join(parts)
     if recent:
         line += "。最近の変更: " + "。".join(recent) + "。開いたときに読んだ文と違えば、こちらに従ってください"

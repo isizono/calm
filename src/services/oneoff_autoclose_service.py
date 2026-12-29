@@ -23,6 +23,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from src import config
+from src.handling_table import amount
 from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.signal_service import capture_signal_safe
 
@@ -45,7 +46,7 @@ AUTO_BUNDLE_HANDLE_PREFIX = "auto-bundle-"
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
 # 行がこの日数以内に触られた作業は、仕事が進んでいなくても自動では閉じない（閾値がこれより短ければ閾値）
-TOUCH_GRACE_DAYS = 7
+TOUCH_GRACE_DAYS = amount("touch_grace_days")
 
 # 進んでいなくても自動では閉じない印が、閾値の日数以内に無い（引数は閾値の時刻を2回）。見回り（patrol）が書いた
 # わけは、溜まった作業に一括で付くので数えない

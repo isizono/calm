@@ -18,6 +18,7 @@ import struct
 
 from src import config
 from src.db import get_connection
+from src.handling_table import amount
 from src.services import board_service, citation_renderer, session_roster_service
 from src.services.ask_handover_service import (
     caller_takes_orphans,
@@ -35,7 +36,7 @@ REQUESTS_MAX = 1
 # 1回の呼び出しで宛先を選ぶ問いの数
 _ROUTES_MAX = 2
 # これより古い返事は載せない
-_REPLY_DAYS = 7
+_REPLY_DAYS = amount("pickup_days")
 _EXCERPT_CHARS = 400
 _TITLE_CHARS = 80
 # 窓を見分けられない接続に届けたときの、届けた窓の値（NULLは、どの窓にもまだ届けていない印）

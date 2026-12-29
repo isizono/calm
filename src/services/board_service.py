@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from src.handling_table import amount
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.readable_id import strip_entity_id_inplace
 
@@ -24,9 +25,9 @@ ASKED_NOBODY = "なし"
 # 種別の無い投稿を断るときに見せる、その掲示板の開いた問いの件数
 KIND_ERROR_QUESTIONS_MAX = 5
 # 返事を待つ長さ。過ぎたら、問いを出した窓に集まった分で決めて閉じるよう知らせる
-REPLY_WITHIN_HOURS = 4
+REPLY_WITHIN_HOURS = amount("board_reply_hours")
 # この長さ返事が無ければ、近い作業1つに答えを頼む
-ROUTE_AFTER_MINUTES = 30
+ROUTE_AFTER_MINUTES = amount("board_route_minutes")
 # 識別の無い窓が問いを出したとき、この時間内に動いた作業だけを、問いを出した作業の候補にする
 _ASKER_ACTIVITY_HOURS = 24
 

@@ -36,14 +36,15 @@ from hooks.hook_transcript import (
 from hooks.recorder_marker import is_recorder_cwd
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
+from src.handling_table import amount
 from src.harness import Harness, select_harness
 
-_BLOCK_LIMIT = 1
+_BLOCK_LIMIT = amount("turn_end_block_limit")
 # ユーザー発言がこのturn数以上になってもcheck-inが無ければcheck-in強制blockを
 # 1セッション1回だけ発火する(発火済みはHookStateの永続フラグで判定)。2だと
 # 「hi」→「continue」のような2発言で終わる軽量セッションがほぼ確実にblockされて
 # いた。3に引き上げることで2発言以内のセッションはblockを経験しない。
-_CHECKIN_DEFER_TURNS = 3
+_CHECKIN_DEFER_TURNS = amount("turn_end_check_from")
 _MAX_SKILL_SPAN_TURNS = 20
 _NUDGE_INTERVAL = 2
 

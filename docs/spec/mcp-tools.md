@@ -443,7 +443,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 数の出どころ:
 - いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）・`record-validity`（欄を書いた記録の数。4.1ab節）・`tidy`（4.1ad節）
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
-- 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
+- 数えていない: `new-records`・`rule-updates`・`connection-limits`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
 ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`と`human-words`だけは、最近動いた跡があれば有効とみなす）。
 
@@ -463,6 +463,27 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 **自動で閉じた当たり外れ**（`auto-close`の追加の欄）: `reopened`は`{recent, total, closed_total}`で、閉じた回数のうち誰かが入り直した回数。`kept_domains_stalled`は、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域ごとの、閉じる日数を過ぎても止まっている作業の件数（閉じずに溜まっている量）。
 
 **1行の知らせ**（`mechanism_notice`）: 手入れする物があれば、作業を開いた応答（`check_in`・`add_activity`の中のcheck_in）と新着の付いた応答の先頭に1行置く。全体で1週間に1行だけで、まだ知らせていない物から順に出す。サブエージェント・無人実行・記録だけの窓には出さない。どのつなぎ方でも届く。
+
+### 2.46 get_handling_table
+
+窓を起こす・仕事を渡す・終える条件を、1つの表で返す。別のつなぎ方の起こし役やhookを作る・直す人が、条件を実装から探さずに写すための読み口。表の正は`src/handling_table.py`で、待つ時間などの数は手元のhook・起動器・サーバーも同じ表から読む。表は条件を読めるようにするだけで、守らせはしない。
+
+引数: `phase`（`wake`・`hand`・`end`のどれかに絞る。ほかは`VALIDATION_ERROR`）。
+
+返り値: `{version, connection?: {kind, label, hooks?}, rows, values, marks, note}`
+- `rows`の1行: `name`・`title`・`phase`・`when`（条件）・`hands`（渡す物）・`forbids`（禁止）・`evidence`（動いたと分かる証拠）・`runs_by`（担う側）・`bound_to`（担う実装。`hook:<イベント>:<ファイル>`・`tool:<道具>`・`server:<モジュール>:<名前>`。起動器の処理も`server:`で書く）・`works_on`（つなぎ方ごとに動くか）・`works_here`（いまの窓で動くか）・`switch?`（入れた人だけの働き）・`gap?`（条件の矛盾と空き）
+- つなぎ方: `claude_code`（手元のClaude Code）・`codex`（手元のCodex）・`remote`（起動器を通す遠隔接続）・`hookless`（起動器を通らない接続。コネクタ・Duet）。印は`yes`・`part`（一部だけ）・`no`・`na`（対象が無い）
+- `values`: 待つ時間・日数・回数の既定の値と、変えられる環境変数。サーバーが読むもので今の値が既定と違えば`amount_here`が付く。hookが読むものは窓の環境で変わるので、サーバーからは分からない
+- `connection`は、台帳に無い窓など、つなぎ方が分からないときは付かない
+
+**版**: 表の文が変わるたびに`version`が1つ上がる。起動器を通る窓が読むと、読んだ版を窓ごとに残し、変われば次の道具の応答で変わった行だけを一度届ける（4.1i）。読んだことの無い窓には届けない。起動器を通らない接続は、`check_in`の`rules_version`に載る今の版と見比べて読み直す。
+
+**つなぎ方で動かない働きの1行**（`connection_limits`）: 窓の最初の道具の応答の先頭に、そのつなぎ方では当てにできない働きを1行だけ置く（「人の答えが来ても、止まった窓は起きない」など）。文は表の行から組む。
+- 起動器を通らない接続・起動器を通す遠隔接続・手元のCodex: いつも出す
+- 手元のClaude Code・Codexで、hookが動いた跡（人の発話で台帳に書く時刻か、教訓の通し番号）が無い窓: hookの担う働きを全部、動いていないものとして出す
+- hookの動いている手元のClaude Codeには、知らせる物が無いので出さない。会話の分からない窓と、教訓の配達を切っていて（`feedback_switch`）人の発話の時刻も無い手元のClaude Codeの窓には決めつけずに出さず、分かった呼び出しで決める
+- 窓ごとに一度だけで、サーバーが替わっても出し直さない。起動器の識別子も接続のidも無い接続は最初の1回を決められないので、作業を開いた応答と`add_ask`の応答に毎回置く
+- サブエージェント・無人実行・記録だけの窓には出さない。足すと応答が上限を超えるときは、次の呼び出しで出す
 
 ## 3. 共通エンティティ型
 
@@ -563,12 +584,13 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - 対象: 起動器を通る窓。渡した版は`session_rules`に残る。注意書きは、全文を渡したタグだけを比べる（1行の案内に畳んだものは渡したことにしない）
 - 書き直した行と新しい行は`＋`、無くなった行は`－`。並べ替えは変更に数えない。200字を超える段落は文ごとに比べる。全体で約3,000字を超えたら残りの行数と全文の読み方に畳む
 - 出さないとき: サブエージェントの呼び出し、自分の呼び出しで書き換えた分（同じ呼び出しの間にほかの窓が書いた行は出る）、同じ応答で全文が届くタグ、しまわれたタグ、失敗した呼び出し（次の呼び出しで出る）
+- 起こす・渡す・終える条件の表（2.46）は、`get_handling_table`で読んだことのある窓にだけ、同じ形で届ける
 - Codexの手元の接続は、短い利用ガイドの方で比べる
 - 渡した記録がまだ無い窓は、今の文を渡したものとして数え始め、知らせは出さない
 - ツールの説明文は接続したときにしか読まれないので届かない。利用ガイドの変更を知らせるときに、そのことも書く
 - 会話を要約・消去した後に、一度届けた行を出し直すことはしない
 
-起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`（`near_activities`も付くときはその次）に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
+起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`（`near_activities`や動かない働きの1行〔2.46〕も付くときはその後）に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。条件の表は版だけを並べる。注意書きは元から毎回全文が届く。
 
 ### 4.1j 閉じるときの人の答え（human_answer / close_answers）
 

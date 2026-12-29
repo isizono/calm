@@ -71,6 +71,7 @@ from src.services import (
     goal_service,
     habit_projection,
     habit_service,
+    handling_table_service,
     human_voice,
     human_words_service,
     import_bundle_service,
@@ -587,6 +588,14 @@ mcp.add_middleware(SessionHandoverMiddleware())
 
 # 受け箱に入らなかった問いを、人待ちにした応答・同じ窓の次の応答・その作業を開いた応答の先頭に置く
 mcp.add_middleware(LostAskNoticeMiddleware())
+
+# 窓の最初の応答に、そのつなぎ方で動かない働きを1行だけ置く middleware を登録する
+# （受け箱に入らなかった問いより内側に置き、手当ての要る知らせを上に残す）
+from src.middleware.connection_limits_middleware import (  # noqa: E402
+    ConnectionLimitsMiddleware,
+)
+
+mcp.add_middleware(ConnectionLimitsMiddleware())
 
 # まだ記録に結ばれていない人の言葉を、作業を開いた応答と次の応答の先頭に置く middleware を登録する
 from src.middleware.human_words_middleware import HumanWordsMiddleware  # noqa: E402
@@ -1397,26 +1406,23 @@ def demote_tag_notes(
     | 特定の機械・repoの事実(IP・入っている道具等) | 0行 | set_subjectのfacts(check_inに出る) |
     | その他の環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
-    既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
-    1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。
+    既に書かれた分は本ツールで資材へ退避してから縮める。notesが上限(4000字)で拒否されると退避も戻る。
 
     ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節)
 
     tag: 対象タグ。
     sections: 退避する見出しの配列("## "の有無は不問)。無い見出しはSECTION_NOT_FOUND、重複見出しは
-        AMBIGUOUS_SECTION。最初の"## "行より前の前文は退避できない。
+        AMBIGUOUS_SECTION。前文は退避できない。
     mode: "pointer"(既定)=notes末尾に1行ポインタを残す(索引は1セクションに集約)。"drop"=残さない。
-    archive_material_id: 既存の退避先資材へ追記(省略時は新規。retract済み・不在はVALIDATION_ERROR)。
-    archive_tags: 退避先資材のタグ(省略時 [tag, "tag-notes-archive"])。
-    reason: 退避理由の1行(退避先資材の冒頭に入る)。
+    archive_material_id: 既存の退避先資材へ追記(省略時は新規)。
+    archive_tags: 退避先資材のタグ(既定 [tag, "tag-notes-archive"])。
+    reason: 退避理由の1行(資材の冒頭に入る)。
 
     ## 返り値
 
     成功時: {tag, material_id, material_title, material_created, demoted_sections, pointers_added,
     notes_length: {before, after, ceiling, over_budget}, citations_converted}。
-    over_budgetがTrueの間は縮む更新以外の追記が拒否され続ける(ラチェット則)。整理の終了はdemote回数でなく
-    over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
-    件数。
+    整理の終わりはover_budgetがFalseになったかで判定する。
     """
     # NOTE: 上記docstringは tag_service.demote_tag_notes のdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。
@@ -3125,6 +3131,18 @@ def get_mechanism_status(name: str | None = None, days: int = mechanism_status_s
         days: 数える期間（1〜180）
     """
     return mechanism_status_service.get_status(name, days)
+
+
+@mcp.tool()
+def get_handling_table(phase: str | None = None) -> dict:
+    """Choose: 窓を起こす・渡す・終える条件を知りたいとき（get handling table）。hookや起こし役を作る・直す前に引く。
+
+    条件・渡す物・禁止・証拠・担う側と、つなぎ方ごとに動くかを返す。
+
+    Args:
+        phase: wake/hand/endで絞る
+    """
+    return handling_table_service.get_table(phase)
 
 
 @mcp.tool()

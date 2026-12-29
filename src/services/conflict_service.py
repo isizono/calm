@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 
+from src.handling_table import amount
 from src.services import instruction_scope_service, warning_service
 from src.services.breach_service import activity_for_session
 from src.services.near_decision_service import decided_by, may_replace
@@ -22,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 NEEDS_AGAINST = ("conflict", "supersede")
 # ターンの終わりが分からない窓（hookの無いつなぎ方）と、長いターンの途中の窓には、この間隔で促す
-NUDGE_SECONDS = 1800
+NUDGE_SECONDS = amount("conflict_nudge_minutes") * 60
 _TITLE = 60
 _BODY = 600
 _REASON = 300

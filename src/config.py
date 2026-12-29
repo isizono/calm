@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 from src.env_compat import env_get
+from src.handling_table import amount
 
 # --- Database ---
 # CALM_DB_PATH（旧名 CCM_DB_PATH / CC_MEMORY_DB_PATH）を優先、
@@ -14,16 +15,16 @@ DB_PATH: str | None = env_get("CALM_DB_PATH") or os.environ.get("DISCUSSION_DB_P
 
 # --- Activity ---
 HEARTBEAT_TIMEOUT_MINUTES: int = int(env_get("CALM_HEARTBEAT_TIMEOUT", "20"))
-SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
+SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", str(amount("snooze_days"))))
 # 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
-ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
-STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
+ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", str(amount("oneoff_close_days"))))
+STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", str(amount("stale_close_days"))))
 # 続いているプロジェクトのdomain（作る仕事が多いdomain）の止まった作業を閉じる日数。0で無効
-PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", "60"))
+PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", str(amount("project_close_days"))))
 # 作業を開いた応答に、溜まった片付けを1件だけ添えるか。0で切る
 TIDY: bool = env_get("CALM_TIDY", "1").strip().lower() not in ("0", "false", "no", "off", "")
 # 返事の無い人待ちを、まだ要るか確かめ直すまでの日数。0以下で古い人待ちを片付けに出さない
-WAIT_RECHECK_DAYS: int = int(env_get("CALM_WAIT_RECHECK_DAYS", "30"))
+WAIT_RECHECK_DAYS: int = int(env_get("CALM_WAIT_RECHECK_DAYS", str(amount("wait_recheck_days"))))
 # 止まった作業の自動クローズで閉じないdomain（カンマ区切り、"domain:"は付けない）。一回きりの相談には効かない
 AUTOCLOSE_KEEP_DOMAINS: frozenset[str] = frozenset(
     name.strip().removeprefix("domain:")
@@ -39,7 +40,7 @@ AUTO_BUNDLE_RECENT_DAYS: int = int(env_get("CALM_AUTO_BUNDLE_RECENT_DAYS", "14")
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
-GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", "6"))
+GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", str(amount("goal_recheck_hours"))))
 
 # --- Active Context 表示 ---
 # アクティビティ一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
