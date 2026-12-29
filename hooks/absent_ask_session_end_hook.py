@@ -5,6 +5,8 @@ hookも一緒に止められることがある。その場合に依頼が消え�
 あればここでaskにする。質問したこのセッションはもう起こせないが、同じ作業を
 続ける窓が回答で起きられるよう（hooks/ask_waiter_hook.py）、通知ありで作る。
 
+人が戻って下げた自動askが、答えに結ばれないまま番の途中で終わったときは、受け箱に戻す。
+
 /clear で終わったとき（人がその場にいて会話を切り替えた）は作らず、このセッションが
 前に自動で作って開いたままのaskも取り下げる（人が戻ってきたのと同じ扱い）。
 サブエージェント・無人実行・リモート接続・待ち時間0の設定、ベータ機能 absent-ask を
@@ -22,7 +24,12 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from hooks.absent_ask_hook import create_auto_ask, on_user_returned, threshold_minutes
+from hooks.absent_ask_hook import (
+    create_auto_ask,
+    on_user_returned,
+    restore_unanswered,
+    threshold_minutes,
+)
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.harness import select_harness
@@ -44,6 +51,8 @@ def main() -> int:
         if data.get("reason") == "clear":
             on_user_returned(session_id)
             return 0
+        # 番の途中で終わったときは、下げたまま答えに結ばれていない問いをここで受け箱に戻す
+        restore_unanswered(session_id)
         if threshold_minutes() <= 0 or is_remote_connection():
             return 0
         pending = HookState(session_id).get_absent_ask_pending()

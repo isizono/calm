@@ -14,7 +14,7 @@ import sqlite3
 
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
-from src.services.ask_constants import strip_auto_head
+from src.services.ask_constants import USER_RETURNED_REASON, strip_auto_head
 
 
 def build_ask_notify_lines(session_id: str | None) -> list[str]:
@@ -107,78 +107,57 @@ def _format_ask_line(ask: dict) -> str:
     return f"(#{aid}) {question} → {detail}"
 
 
-OPEN_REMINDER_MAX = 5
+NEAR_QUESTIONS_MAX = 3
 _OPEN_REMINDER_QUESTION_LEN = 80
+# これより短い発言は、直前の応答で頼んだことへの返事とみなし、頼んだ文も合わせて近い問いを探す
+_SHORT_REPLY_LEN = 60
 
 
-KEPT_WAIT_LINES_MAX = 5
-
-
-def _build_kept_wait_lines(session_id: str) -> list[str]:
-    """自動askを受け箱から下げて残した待ちのうち、まだ何にも結ばれていないものの知らせ。
+def _kept_wait_lines(state: HookState, conn: sqlite3.Connection) -> list[str]:
+    """新しい依頼で置き換えた自動askの、まだ何にも結ばれていない待ちの行。
 
     控えは知らせが出力された後にmark_open_asks_remindedが消す（知らせは一度だけ。
     残った条件はcheck_inのgoalに出続ける）。
     """
-    state = HookState(session_id)
     condition_ids = state.get_absent_ask_kept_waits()
     state.set_absent_ask_kept_shown([])
     if not condition_ids:
         return []
-    from src.db import get_connection
-
     placeholders = ",".join("?" * len(condition_ids))
-    try:
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                f"SELECT gc.id, gc.statement, g.handle FROM goal_conditions gc "
-                f"JOIN goals g ON g.id = gc.goal_id "
-                f"WHERE gc.id IN ({placeholders}) AND gc.state = 'open' AND gc.bound_type IS NULL "
-                f"AND g.closed = 0 ORDER BY gc.id",
-                condition_ids,
-            ).fetchall()
-        finally:
-            conn.close()
-    except Exception:
-        return []
-    if not rows:
-        # どれも結ばれた・見送られた・goalが閉じたので、知らせる行が無い。出力を待たずに控えを片付ける
-        state.set_absent_ask_kept_shown(condition_ids)
-        state.consume_absent_ask_kept_shown()
-        return []
-    lines = [
-        "返事を待って受け箱に積んでいた問いを下げました。答えは確かめていないので、goalの待ちとして"
-        "残っています。この会話で答えが出たものは、決定やログを書くときに resolves に条件の番号を"
-        "渡して結んでください。出ていないものは残し、要らないものや聞き方が変わるものは"
-        "update_goal で見送って（必要なら足して）ください:"
-    ]
-    lines += [
-        f"- 条件{r['id']}（goal {r['handle']}）: {_question_head(strip_auto_head(r['statement']))}"
-        for r in rows[:KEPT_WAIT_LINES_MAX]
-    ]
-    if len(rows) > KEPT_WAIT_LINES_MAX:
-        lines.append(f"- ほか{len(rows) - KEPT_WAIT_LINES_MAX}件（get_goalで確かめてください）")
-    # 行に出さなかったidも知らせが要らなくなったものなので、まとめて片付ける
+    rows = conn.execute(
+        f"SELECT gc.id, gc.statement, g.handle FROM goal_conditions gc "
+        f"JOIN goals g ON g.id = gc.goal_id "
+        f"WHERE gc.id IN ({placeholders}) AND gc.state = 'open' AND gc.bound_type IS NULL "
+        f"AND g.closed = 0 ORDER BY gc.id",
+        condition_ids,
+    ).fetchall()
+    # 件数だけ出した分も、もう知らせの要らなくなった分も、まとめて片付ける
     state.set_absent_ask_kept_shown(condition_ids)
-    return lines
+    if not rows:
+        state.consume_absent_ask_kept_shown()
+    return [
+        f"- 条件{r['id']}（goal {r['handle']}）: {_question_head(strip_auto_head(r['statement']))}" for r in rows
+    ]
 
 
-def build_open_ask_reminder_lines(session_id: str | None) -> tuple[list[str], list[int]]:
-    """このセッションが積んだaskのうち、まだ開いているものの表示行と、その行に含めた
-    ask_idを返す。人がこのセッションに戻って発話したとき（UserPromptSubmitの人の
+def build_open_ask_reminder_lines(
+    session_id: str | None, prompt: str | None = None
+) -> tuple[list[str], list[int]]:
+    """人の発言が答えになっていそうな問いの表示行（NEAR_QUESTIONS_MAX件まで、残りは件数だけ）と、
+    その行に含めたask_idを返す。人がこのセッションで発話したとき（UserPromptSubmitの人の
     ターン）に呼ぶ。
 
-    askを積んだ後に人が受け箱を通さずこのセッションへ戻ってきて、会話の中で
-    答えてしまうことがある。そのままだとaskは受け箱に残り続けるので、セッションに
-    「片付いたなら閉じる」よう一度だけ知らせる。依頼欄から自動で作ったaskは
-    人が戻った時点でhooks/absent_ask_hook.py on_user_returnedが取り下げるので、
-    開いたまま残るのは手で積んだaskだけになる。取り下げて残った待ちは、この関数が
-    返す行の先頭に足して知らせる（_build_kept_wait_lines）。
+    人は受け箱を通さず、窓の会話で答えてしまうことがある。別の窓が聞いた問いに、ここで答える
+    こともある。結ばないと問いは開いたまま残り、同じことをまた聞く。どの発言がどの問いの答えかは
+    機械では決めず、近い問いを見せて、この窓に読ませて結ばせる。並べる順は次のとおり。
 
-    同じ問いをほかのセッションも積んでいるaskは出さない（閉じるとそちらの待ちも消える）。
-    一度知らせたaskは、このセッションの続きでは二度と出さない（印はHookState.reminded_open_ask_ids。
-    resumeで開き直したときは印を消し、翌日戻ってきた人のためにもう一度知らせる）。
+    1. 人が戻ったので受け箱から下げたばかりの自動ask（hooks/absent_ask_hook.py。直前に聞いた問い）
+    2. 発言と珍しい語を2つ以上共有する開いた問い（どの窓が積んだものでも）。見せるのは1問につき一度
+    3. このセッションが積んだaskのうち、まだ知らせていないもの（印はHookState.reminded_open_ask_ids。
+       resumeで開き直したときは印を消し、もう一度知らせる）。同じ問いをほかのセッションも積んで
+       いるものは出さない
+    4. 新しい依頼で置き換えた自動askの、残った待ち
+
     通知を外したask（notify=False）も人の受け箱には残るので対象に含める。呼び出し元は
     build_ask_notify_linesより先に呼ぶ（そちらが通知を外したaskを追跡から外すため）。
     この関数は印を付けない。出力が実際に注入されたことを確認した呼び出し元が、
@@ -186,48 +165,69 @@ def build_open_ask_reminder_lines(session_id: str | None) -> tuple[list[str], li
     """
     if not session_id or is_remote_connection():
         return [], []
-    kept_lines = _build_kept_wait_lines(session_id)
-    lines, ids = _build_open_lines(session_id)
-    return [*kept_lines, *lines], ids
+    from src.db import get_connection
+    from src.services import wait_evidence_service
 
-
-def _build_open_lines(session_id: str) -> tuple[list[str], list[int]]:
     state = HookState(session_id)
-    tracked_ids = state.get_tracked_ask_ids()
-    if not tracked_ids:
-        return [], []
-    reminded = state.get_reminded_open_ask_ids()
-    candidate_ids = [a for a in tracked_ids if a not in reminded]
-    if not candidate_ids:
-        return [], []
-
-    from src.services import ask_service
-
+    tracked = state.get_tracked_ask_ids()
+    returned = list(state.get_returned_asks())
+    text = prompt or ""
+    if text and len(text) <= _SHORT_REPLY_LEN:
+        text += "\n" + (state.get_last_request() or "")
     try:
-        result = ask_service.get_asks(ids=candidate_ids, status="open", limit=len(candidate_ids))
+        conn = get_connection(load_vec=False)
+        try:
+            seen = state.get_near_ask_ids()
+            near = [a for a in wait_evidence_service.waiting_asks_near(conn, text) if a not in seen] if text else []
+            reminded = state.get_reminded_open_ask_ids()
+            own = [a for a in tracked if a not in reminded and a not in near]
+            candidates = list(dict.fromkeys([*returned, *near, *own]))
+            asks = _waiting_asks(conn, candidates)
+            kept = _kept_wait_lines(state, conn)
+        finally:
+            conn.close()
     except Exception:
         return [], []
-    if "error" in result:
-        return [], []
-    # 同じ問いをほかのセッションも積んでいるask（重複として合流したもの）は出さない。
-    # 閉じるとほかのセッションの待ちまで消してしまう
-    asks = [
-        a for a in result.get("asks", [])
-        if a.get("status") == "open" and isinstance(a.get("id_raw"), int)
-        and len(a.get("requesters") or []) <= 1
-    ][:OPEN_REMINDER_MAX]
-    if not asks:
+
+    items: list[tuple[int | None, str]] = []
+    for ask_id in candidates:
+        ask = asks.get(ask_id)
+        if ask is None or (ask_id in own and ask["requesters"] > 1):
+            continue
+        mark = "" if ask_id in returned or ask_id in tracked else "［別の窓の問い］"
+        items.append((ask_id, f"- (#{ask_id}) {mark}{_question_head(strip_auto_head(ask['question']))}"))
+    items += [(None, line) for line in kept]
+    if not items:
         return [], []
 
+    shown = items[:NEAR_QUESTIONS_MAX]
     lines = [
-        "このセッションが積んだaskがまだ人の受け箱に開いたまま残っています。"
-        "いまの会話で答えが出たものは resolve_ask(action=\"answer\")（決まった中身を書く）、"
-        "要らなくなったものは resolve_ask(action=\"withdraw\") で閉じてください。"
-        "まだ要るものはそのままで構いません:"
+        "答えを待っている問いです。人の今の発言で答えが出たものは、add_decisionsのanswers_asksに番号を"
+        "渡して結んでください（「条件」はresolvesに番号を渡す）。この窓の問いで要らなくなったものは"
+        "resolve_ask(action=\"withdraw\")で閉じます。答えが出ていないものは受け箱に残るので、"
+        "そのままにして聞き直さないでください:"
     ]
-    for ask in asks:
-        lines.append(f"- (#{ask['id_raw']}) {_question_head(ask.get('question', ''))}")
-    return lines, [a["id_raw"] for a in asks]
+    lines += [line for _, line in shown]
+    if len(items) > len(shown):
+        lines.append(f"- ほか{len(items) - len(shown)}件（問いはget_asks、条件はget_goalで確かめられます）")
+    return lines, [ask_id for ask_id, _ in shown if ask_id is not None]
+
+
+def _waiting_asks(conn: sqlite3.Connection, ask_ids: list[int]) -> dict[int, sqlite3.Row]:
+    """まだ答えの出ていないask（開いているものと、人が戻ったので下げただけのもの）。"""
+    if not ask_ids:
+        return {}
+    marks = ",".join("?" * len(ask_ids))
+    return {
+        r["id"]: r
+        for r in conn.execute(
+            f"SELECT a.id, a.question, "
+            f"(SELECT COUNT(*) FROM ask_requesters q WHERE q.ask_id = a.id) AS requesters "
+            f"FROM asks a WHERE a.id IN ({marks}) "
+            f"AND (a.status = 'open' OR (a.status = 'withdrawn' AND a.withdraw_reason = ?))",
+            (*ask_ids, USER_RETURNED_REASON),
+        )
+    }
 
 
 def mark_open_asks_reminded(session_id: str | None, ask_ids: list[int]) -> None:
@@ -236,8 +236,12 @@ def mark_open_asks_reminded(session_id: str | None, ask_ids: list[int]) -> None:
         return
     state = HookState(session_id)
     state.consume_absent_ask_kept_shown()
-    if ask_ids:
-        state.add_reminded_open_ask_ids(ask_ids)
+    # 下げた自動askは、答えに結ばれず受け箱に戻ったら次の発話でもう一度知らせるので、印を付けない
+    returned = state.get_returned_asks()
+    fresh = [a for a in ask_ids if a not in returned]
+    if fresh:
+        state.add_near_ask_ids(fresh)
+        state.add_reminded_open_ask_ids(fresh)
 
 
 def _question_head(question: str) -> str:

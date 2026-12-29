@@ -127,6 +127,12 @@ def _claim(kind: str, item_id: int) -> tuple[str, float] | None:
         return None
 
 
+def is_being_handled(ask_id: int) -> bool:
+    """回答を、起きた窓か記録役が今片づけているところか（引き取ったまま動かない印は数えない）。"""
+    claim = _claim("ask", ask_id)
+    return claim is not None and time.time() - claim[1] < CLAIM_FRESH_SECONDS
+
+
 def _drop_claim(kind: str, item_id: int) -> None:
     try:
         ask_wake._claim_path(item_id, kind).unlink(missing_ok=True)
@@ -158,7 +164,7 @@ def _unsettled(conn, pickup_from: float) -> list[tuple[str, int, float]]:
           FROM board_replies r
           JOIN board_questions q ON q.log_id = r.question_log_id
           JOIN discussion_logs p ON p.id = r.log_id
-         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL
+         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL AND r.delivered_session_id IS NULL
            AND p.created_at >= {since} AND p.created_at >= datetime(?, 'unixepoch')
          ORDER BY p.id
         """,

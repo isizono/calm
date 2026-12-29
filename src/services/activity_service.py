@@ -7,7 +7,13 @@ from datetime import datetime
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import ask_handover_service, goal_service, subject_service
+from src.services import (
+    ask_handover_service,
+    done_check_service,
+    goal_service,
+    subject_service,
+)
+from src.services.check_target import parse_check, parse_seen
 from src.services.citations_service import (
     apply_and_writeback_conversions,
     apply_raw_to_cite_conversion,
@@ -779,19 +785,95 @@ def _stop_reason_assignments(reason: str, holder: str | None, source: str) -> tu
     )
 
 
+def _parse_stop_check(value: object) -> dict | None:
+    """update_activityのstop_checkを確かめる。{"target", "done"} か {"seen"}。不正なら ValueError。"""
+    if value is None:
+        return None
+    if isinstance(value, dict) and set(value) == {"seen"}:
+        return {"seen": parse_seen(value["seen"], "stop_check.seen")}
+    return parse_check(value, "stop_check")
+
+
+def _stop_check_assignments(
+    conn: sqlite3.Connection, activity_id: int, reason: str | None, check: dict | None, source: str
+) -> tuple[list[str], list[Any], dict | None]:
+    """止まっている理由の確かめ方の4列に書くもの。(SET句, 値, エラー) を返す。
+
+    確かめ方のある理由は、見たもの（seen）を渡さないと消すことも別の理由に替えることもできない。
+    見回りは対象を見ていないので、そういう理由に触らせない。
+    """
+    row = conn.execute(
+        "SELECT stop_reason, stop_check_target, stop_check_done FROM activities WHERE id = ?", (activity_id,)
+    ).fetchone()
+    if row is None:
+        return [], [], None  # NOT_FOUNDはUPDATEの側で返す
+    changes_reason = reason is not None and _one_line(reason) != (row["stop_reason"] or "")
+    has_check = row["stop_check_target"] is not None
+    if has_check and changes_reason and source == "patrol":
+        return [], [], {"error": {"code": "CONFLICT", "message": "the reason has a check; the worker must look at it first"}}
+    seen = (check or {}).get("seen")
+    if has_check and changes_reason and seen is None:
+        return [], [], {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": (
+                    f"the current stop reason has a check: look at {row['stop_check_target']!r} for "
+                    f"{row['stop_check_done']!r} and pass what you saw as stop_check={{\"seen\": ...}}. "
+                    "Someone saying it is done is not enough"
+                ),
+            }
+        }
+    if seen is not None and not has_check:
+        return [], [], {
+            "error": {"code": "VALIDATION_ERROR", "message": "stop_check.seen needs a stop reason with a check"}
+        }
+    if check is not None and seen is None:
+        if not (_one_line(reason) if reason is not None else row["stop_reason"]):
+            return [], [], {
+                "error": {"code": "VALIDATION_ERROR", "message": "stop_check needs a stop_reason to belong to"}
+            }
+        return (
+            ["stop_check_target = ?", "stop_check_done = ?", "stop_check_seen = NULL", "stop_checked_at = NULL"],
+            [check["target"], check["done"]],
+            None,
+        )
+    if changes_reason:
+        return (
+            [f"{c} = NULL" for c in ("stop_check_target", "stop_check_done", "stop_check_seen", "stop_checked_at")],
+            [],
+            None,
+        )
+    if seen is not None:
+        return ["stop_check_seen = ?", "stop_checked_at = CURRENT_TIMESTAMP"], [seen], None
+    return [], [], None
+
+
+def _attach_stop_check_request(result: dict) -> None:
+    """人か外の待ちで止めたのに確かめ方が無ければ、書き足しを求める（in-place）。"""
+    stop = result.get("stop_reason")
+    if stop and stop["holder"] in ("human", "external") and "check" not in stop:
+        result["check_request"] = done_check_service.STOP_REQUEST
+
+
 def _read_stop_reason(conn: sqlite3.Connection, activity_id: int) -> dict | None:
     row = conn.execute(
-        "SELECT stop_reason, stop_holder, stop_reason_source, stop_reason_at FROM activities WHERE id = ?",
+        "SELECT stop_reason, stop_holder, stop_reason_source, stop_reason_at, stop_check_target, stop_check_done, "
+        "stop_check_seen, stop_checked_at FROM activities WHERE id = ?",
         (activity_id,),
     ).fetchone()
     if row is None or row["stop_reason"] is None:
         return None
-    return {
+    stop = {
         "reason": row["stop_reason"],
         "holder": row["stop_holder"],
         "source": row["stop_reason_source"],
         "at": row["stop_reason_at"],
     }
+    if row["stop_check_target"] is not None:
+        stop["check"] = {"target": row["stop_check_target"], "done": row["stop_check_done"]}
+        if row["stop_checked_at"] is not None:
+            stop["check"] |= {"seen": row["stop_check_seen"], "checked_at": row["stop_checked_at"]}
+    return stop
 
 
 def _db_time(text: str | None) -> datetime | None:
@@ -829,10 +911,11 @@ def _patrol_conflict(conn: sqlite3.Connection, activity_id: int, seen_touch_at: 
 
 def set_stop_reason(
     activity_id: int,
-    reason: str,
+    reason: str | None,
     holder: str | None = None,
     source: str = "worker",
     seen_touch_at: str | None = None,
+    check: dict | None = None,
 ) -> dict:
     """止まっている理由を書く（作業ボードのstop.reasonに出す一行）。reasonが空文字なら消す。
 
@@ -844,29 +927,42 @@ def set_stop_reason(
     （見回りが読んだときの作業ボードのlast_touch_at）を渡すと、その後に作業が触られていれば
     書かない。どちらもCONFLICTを返す。
 
+    checkは確かめ方（_parse_stop_checkの形）。reasonがNoneなら、今の理由の確かめ方だけを書く。
+
     Returns:
-        {"activity_id", "stop_reason": {reason, holder, source, at} | None}
+        {"activity_id", "stop_reason": {reason, holder, source, at, check?} | None, "check_request"?}
     """
-    if not isinstance(reason, str):
+    if not isinstance(reason, str) and not (reason is None and check is not None):
         return {"error": {"code": "VALIDATION_ERROR", "message": "reason must be a string (empty string clears it)"}}
     err = _validate_stop_reason(reason, holder, source)
     if err:
         return err
-    parts, values = _stop_reason_assignments(reason, holder, source)
+    try:
+        parsed = _parse_stop_check(check)
+    except ValueError as e:
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
+    parts, values = _stop_reason_assignments(reason, holder, source) if reason is not None else ([], [])
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         if source == "patrol":
             conflict = _patrol_conflict(conn, activity_id, seen_touch_at)
             if conflict:
                 return conflict
+        check_parts, check_values, refused = _stop_check_assignments(conn, activity_id, reason, parsed, source)
+        if refused:
+            return refused
         cur = conn.execute(
-            f"UPDATE activities SET {', '.join(parts)} WHERE id = ?",
-            (*values, activity_id),
+            f"UPDATE activities SET {', '.join([*parts, *check_parts]) or 'id = id'} WHERE id = ?",
+            (*values, *check_values, activity_id),
         )
         if cur.rowcount == 0:
             return {"error": {"code": "NOT_FOUND", "message": f"Activity with id {activity_id} not found"}}
         conn.commit()
-        return {"activity_id": activity_id, "stop_reason": _read_stop_reason(conn, activity_id)}
+        result = {"activity_id": activity_id, "stop_reason": _read_stop_reason(conn, activity_id)}
+        if source == "worker":
+            _attach_stop_check_request(result)
+        return result
     except Exception as e:
         conn.rollback()
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
@@ -886,6 +982,8 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    stop_check: dict | None = None,
+    before_close: Callable[[sqlite3.Connection, list[int]], dict | None] | None = None,
 ) -> dict:
     """
     アクティビティを更新する（ステータス、タイトル、説明、タグを変更可能）
@@ -917,6 +1015,10 @@ def update_activity(
             書いた主体はworker（作業者）として残す。これだけを渡したときはupdated_atを
             変えず、snoozedも復活させない（set_stop_reason）
         stop_holder: stop_reasonと一緒に、誰の手にあるか（"human"|"claude"|"external"）
+        stop_check: 済んだと分かる確かめ方 {"target", "done"}、または見た結果 {"seen"}。確かめ方のある
+            理由を消す・別の理由に替えるにはseenが要る。updated_atの扱いはstop_reasonと同じ
+        before_close: 未完了からcompletedにする直前に、接続と閉じる作業のidの列で呼ぶ。
+            エラーのdictを返したら、何も書かずにそれを返す
 
     Returns:
         更新されたアクティビティ情報。既にcompletedのactivityへstatus="completed"を
@@ -933,8 +1035,12 @@ def update_activity(
     if stop_err:
         return stop_err
     others = (status, title, description, tags, closed_by, closed_reason, move_asks_to, move_ask_ids)
-    if stop_reason is not None and all(v is None for v in others):
-        return set_stop_reason(activity_id, stop_reason, stop_holder, source="worker")
+    if (stop_reason is not None or stop_check is not None) and all(v is None for v in others):
+        return set_stop_reason(activity_id, stop_reason, stop_holder, source="worker", check=stop_check)
+    try:
+        parsed_stop_check = _parse_stop_check(stop_check)
+    except ValueError as e:
+        return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
 
     if move_ask_ids is not None and move_asks_to is None:
         return {
@@ -1058,6 +1164,15 @@ def update_activity(
                 }
             }
 
+        check_parts: list[str] = []
+        check_values: list[Any] = []
+        if stop_reason is not None or parsed_stop_check is not None:
+            check_parts, check_values, check_err = _stop_check_assignments(
+                conn, activity_id, stop_reason, parsed_stop_check, "worker"
+            )
+            if check_err:
+                return check_err
+
         moved_asks: list[dict] = []
         if move_asks_to is not None:
             move_result = ask_handover_service.move_pending_asks_with_conn(
@@ -1077,6 +1192,9 @@ def update_activity(
         # （closed_*は「最後に閉じたときの記録」であり、その遷移では閉じ直して
         # いないため）。
         is_completing = status == "completed" and old_status != "completed"
+        if is_completing and before_close is not None and (refused := before_close(conn, [activity_id])):
+            conn.rollback()
+            return refused
         # 既にcompletedのactivityへstatus="completed"を再度指定し、かつ
         # closed_by/closed_reasonも渡された場合、その値は書き換わらない
         # （is_completingがFalseのため）。呼び出し側が「書き込まれた」と
@@ -1172,6 +1290,8 @@ def update_activity(
             stop_parts, stop_values = _stop_reason_assignments(stop_reason, stop_holder, "worker")
             set_parts.extend(stop_parts)
             values.extend(stop_values)
+        set_parts.extend(check_parts)
+        values.extend(check_values)
 
         set_parts.append("updated_at = CURRENT_TIMESTAMP")
 
@@ -1217,8 +1337,9 @@ def update_activity(
         if reclose_without_rewrite:
             result["closed_fields_unchanged"] = True
 
-        if stop_reason is not None:
+        if stop_reason is not None or stop_check is not None:
             result["stop_reason"] = _read_stop_reason(conn, activity_id)
+            _attach_stop_check_request(result)
 
         if moved_asks:
             result["moved_asks"] = moved_asks

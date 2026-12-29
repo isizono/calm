@@ -1,4 +1,4 @@
-"""PreToolUse hook（書き換えの道具）: この窓が入っている作業に届いた、人の止める指示を1回だけ見せる。
+"""PreToolUse hook（書き換えの道具と読む道具）: この窓が入っている作業に届いた、人の止める指示を1回だけ見せる。
 
 止める指示は src/services/stop_notice_service.py が warnings の行（human_words 付き）として置く。
 CALMを呼ばずに書き換えを続ける窓にも届くよう、書き換えの道具の前で見せる。見せ方は
@@ -8,10 +8,20 @@ CALM_STOP_NOTICE_MODE で切り替える: deny（既定。その1回の道具を
 拒否の文はその応答の呼び出しが全部終わってから読むので、残りを通すと止める指示を読む前に書き換わる。
 同じ応答かは transcript の message.id で見分ける（入力に message.id は無く、tool_use_id から引く）。
 Stop hook（hooks/stop_hook.py）も、届く前にターンを終えようとした窓へ同じ take() で1回だけ見せる。
+UserPromptSubmit hook も、止まっている間に届いた分を、人が次に話したときに同じ take() で見せる。
 
 人の声の決定で置かれた相手宛ての警告（人の言葉の無い partner の行）も、まだ届いていなければ同じ口で
 1回だけ見せる。CALMの道具の応答（warning_middleware）でしか届かないと、CALMを呼ばずに書き換えて終える窓に
 届かない。こちらは返事を求める警告なので、拒否の形でも拒否せず文脈を足すだけにする。
+
+読む道具（_PACED_TOOLS）の前でも同じ物を見せる。書き換えずに長く調べる窓に、調べ終える前に届けるため。
+読む道具は続けて何度も呼ばれるので、前に確かめてから _PACE_SEC たったときだけDBを見る。書き換えの道具の
+前では毎回見る。止める指示は読む道具でも拒否の形で見せる。見せるのは1回だけなので、読む前に文脈として
+弱く見せると、その後の書き換えを止める機会が無くなる。
+
+Codex にも登録している（.codex/hooks.json）。Codex は読むのも書くのもシェル（名前は Bash）か apply_patch
+なので、区別せず毎回見る。Codex の rollout には message.id が無く、同じ応答の呼び出しを見分けられないので、
+止める指示で拒否するのは最初の1回だけにする。
 """
 from __future__ import annotations
 
@@ -30,14 +40,18 @@ from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.hook_state import HookState  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from src.env_compat import env_get  # noqa: E402
-from src.harness import select_harness  # noqa: E402
+from src.harness import CodexHarness, select_harness  # noqa: E402
+
+# 間を空けて確かめる、読むだけの道具（hooks/hooks.json の matcher と揃える）
+_PACED_TOOLS = frozenset({"Read", "Grep", "Glob", "WebFetch", "WebSearch"})
+_PACE_SEC = 180
 
 _UNDELIVERED = (
     # 作業に宛てた行
     """
     SELECT 1 FROM sessions s JOIN warnings w ON w.activity_id = s.last_checkin_activity_id
     WHERE s.cli_session_id = ? AND s.ended_at IS NULL
-      AND w.human_words IS NOT NULL AND w.delivered_at IS NULL AND w.replied_at IS NULL
+      AND w.human_words IS NOT NULL AND w.delivered_at IS NULL AND w.replied_at IS NULL AND w.obsolete_at IS NULL
       AND (w.session_id IS NULL OR w.session_id != s.session_id)
     LIMIT 1
     """,
@@ -46,7 +60,7 @@ _UNDELIVERED = (
     SELECT 1 FROM sessions s JOIN warnings w ON w.activity_id = s.last_checkin_activity_id
     WHERE s.cli_session_id = ? AND s.ended_at IS NULL
       AND w.role = 'partner' AND w.human_voice = 1 AND w.human_words IS NULL
-      AND w.delivered_at IS NULL AND w.replied_at IS NULL
+      AND w.delivered_at IS NULL AND w.replied_at IS NULL AND w.obsolete_at IS NULL
       AND (w.session_id IS NULL OR w.session_id != s.session_id)
     LIMIT 1
     """,
@@ -80,6 +94,8 @@ def take_items(cli_session_id: str | None) -> list[dict]:
 
     items: list[dict] = []
     with contextlib.closing(get_connection(load_vec=False)) as conn:
+        # 読む道具は並べて呼ばれ、hookも同時に走る。同じ行を2つの呼び出しに出さないよう、読む前に書き込みの番を取る
+        conn.execute("BEGIN IMMEDIATE")
         sids = [
             r[0]
             for r in conn.execute(
@@ -106,7 +122,7 @@ def take(cli_session_id: str | None) -> str | None:
 
 
 # 拒否の文は窓に「PreToolUse:Edit hook error: …」の見出しで出るので、頭で故障ではないと言う
-DENY_HEAD = "これは道具の故障ではなく、人の指示です。人の言葉を届けるために、この書き換えを1回だけ止めました。\n"
+DENY_HEAD = "これは道具の故障ではなく、人の指示です。人の言葉を届けるために、この呼び出しを1回だけ止めました。\n"
 SIBLING_DENY = (
     "これも道具の故障ではなく、人の指示です。この応答で先に止めた呼び出しと同じ理由で、この呼び出しも止めました。"
     "先に止めた呼び出しの結果にある人の言葉を読んでから、続けるかを決めてください。"
@@ -187,6 +203,22 @@ def _same_response(denied: dict, data: dict) -> bool:
     return not new_response
 
 
+def _due(state: HookState, tool_name: str | None) -> bool:
+    """この呼び出しの前で確かめるか。読む道具は前に確かめてから _PACE_SEC たったときだけ。確かめるなら時刻を書く。
+
+    時刻は間を空けるためだけの物なので、読み書きできなくても（Windowsで並んだhookが同じファイルを開いた瞬間など）
+    確かめる側に倒す。ここで落ちると、書き換えの前の止める指示まで届かない。
+    """
+    now = time.time()
+    try:
+        if tool_name in _PACED_TOOLS and 0 <= now - state.get_warning_checked_at() < _PACE_SEC:
+            return False
+        state.set_warning_checked_at(now)
+    except OSError as e:
+        print(f"stop_notice_hook.py clock error: {e!r}", file=sys.stderr)
+    return True
+
+
 def main() -> None:
     harness = select_harness(hook_event_name="PreToolUse")
     try:
@@ -199,6 +231,9 @@ def main() -> None:
         if os.environ.get("HOOK_STATE_DIR"):
             HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
         state = HookState(cli_session_id) if cli_session_id else None
+        if state and not _due(state, data.get("tool_name")):
+            harness.emit_empty()
+            return
         items = take_items(cli_session_id)
         if not items:
             denied = state.get_stop_notice_denied() if state else None
@@ -216,7 +251,7 @@ def main() -> None:
         deny = any(it.get("human_words") is not None for it in items)
         if deny and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
             offset = _transcript_size(data.get("transcript_path"))
-            if state and data.get("tool_use_id") and offset is not None:
+            if state and data.get("tool_use_id") and offset is not None and not isinstance(harness, CodexHarness):
                 state.set_stop_notice_denied(
                     {
                         "tool_use_id": data["tool_use_id"],

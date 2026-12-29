@@ -24,6 +24,7 @@ from src.services import (
     auto_bundle_service,
     backup_service,
     dashboard_service,
+    fix_check_service,
     habit_projection,
     oneoff_autoclose_service,
     session_roster_service,
@@ -171,9 +172,7 @@ def _section_text_len(lines: list[str]) -> int:
 _ORPHAN_MARK = " ［拾い手なし］"
 _ORPHAN_CTA = (
     "→ ［拾い手なし］は質問した窓も、止めている作業とその上の統合の作業の窓も残っていない。"
-    "人とやり取りしている窓ならこの窓で引き取る: get_asks(ids=[...], status=null)で回答を読み、"
-    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
-    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）。"
+    f"人とやり取りしている窓ならこの窓で引き取る: {ask_handover_service.ORPHAN_STEPS}。"
     "範囲の決まった仕事を任された窓は手を出さない"
 )
 
@@ -474,15 +473,27 @@ def _build_search_health_section(conn, session_id: str | None = None) -> str:
 
 
 def _build_version_check_section(conn, session_id: str | None = None) -> str:
-    """稼働中のこのサーバーが現在のインストール版と異なる場合に1行の注意を出す。
+    """稼働中のこのサーバーが、入っている版より古い場合に、まだ動いていない直しの件数つきで1行の注意を出す。
 
-    インストール版が解決できない（gitチェックアウトからの直接実行等）場合は何も
-    出さない。自動では再起動しない（自動再起動はセッションの接続を切る）。
+    インストール版が解決できない（gitチェックアウトからの直接実行等）場合は、起動した後に
+    同じ場所へ直しが入ったときだけ出す。自動では再起動しない（自動再起動はセッションの接続を切る）。
     """
     installed_root = resolve_installed_plugin_root(_PROJECT_ROOT)
-    if installed_root is None or installed_root.name == _PROJECT_ROOT.name:
+    if installed_root is None:
+        waiting = fix_check_service.not_running_count(_PROJECT_ROOT) if server_version is not None else 0
+        if not waiting:
+            return ""
+        return f"⚠ CALMサーバーの起動後に入った直し{waiting}件がまだ動いていない。/restart で切り替えられる\n"
+    if installed_root.name == _PROJECT_ROOT.name:
         return ""
-    return "⚠ CALMサーバーが古い版で動いている。/restart で最新版に切り替えられる\n"
+    waiting = fix_check_service.not_running_count(installed_root)
+    detail = f"（まだ動いていない直し{waiting}件）" if waiting else ""
+    return f"⚠ CALMサーバーが古い版で動いている{detail}。/restart で最新版に切り替えられる\n"
+
+
+def _build_fix_checks_section(conn, session_id: str | None = None) -> str:
+    """版に入った直しのうち、動いたか確かめる番の来ているものの件数を1行で出す。"""
+    return fix_check_service.claim_notice(conn, session_identity.get_caller_session_id())
 
 
 _AUTOCLOSE_NOTE = "動きが無かった一回きりの相談・調査を閉じた。check_inで再開できる"
@@ -629,6 +640,7 @@ def _build_improvement_notes_section(conn, session_id: str | None = None) -> str
 
 _NOTICE_SECTIONS: list[Section] = [
     Section("version_check", _build_version_check_section, config.INJECTION_BUDGET_VERSION_CHECK_CHARS, priority=5),
+    Section("fix_checks", _build_fix_checks_section, config.INJECTION_BUDGET_FIX_CHECKS_CHARS, priority=6),
     Section("search_health", _build_search_health_section, config.INJECTION_BUDGET_SEARCH_HEALTH_CHARS, priority=5),
     Section("signals", _build_signals_section, config.INJECTION_BUDGET_SIGNALS_CHARS, priority=40),
     Section("open_asks", _build_open_asks_section, config.INJECTION_BUDGET_OPEN_ASKS_CHARS, priority=41),

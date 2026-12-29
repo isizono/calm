@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from pathlib import Path
+
+from src.infra.git_repo import resolve_main_repo_root
 
 # 二度聞き・黙って決めた（人にしか決められないことを黙って片付けた）・人が先に見つけた食い違い
 BREACH_KINDS = ("precedent_miss", "custom:silent_decision", "custom:human_found_conflict")
@@ -106,7 +109,7 @@ def _same_dir(a: str | None, b: str | None) -> bool:
 def recent_unreturned(
     conn: sqlite3.Connection, cwd: str | None, viewer_cli_session_id: str | None = None, hours: int = 24, limit: int = 3
 ) -> list[dict]:
-    """同じ cwd の窓が直近に積み、まだ別の窓へ返していない破れ。新しい順に1件ずつ。
+    """同じ cwd（か同じリポジトリの別の worktree）の窓が直近に積み、まだ別の窓へ返していない破れ。新しい順に1件ずつ。
 
     作業が分かれば activity_id・title を付ける。積んだ窓が作業を作らなかった破れは要約だけ。
     cwd が分からなければ何も返さない（別の場所の破れを出さない）。viewer_cli_session_id（見る窓の
@@ -117,7 +120,7 @@ def recent_unreturned(
         return []
     rows = conn.execute(
         f"""
-        SELECT s.id, s.kind, s.summary, ss.cli_session_id AS cli, ss.cwd AS cwd, a.id AS activity_id, a.title AS title
+        SELECT s.id, s.kind, s.summary, json_extract(s.context, '$.repo') AS repo, ss.cli_session_id AS cli, ss.cwd AS cwd, a.id AS activity_id, a.title AS title
         {_FROM}
         LEFT JOIN activities a ON a.id = {_ACTIVITY_OF}
         WHERE {_IS_BREACH}
@@ -127,9 +130,11 @@ def recent_unreturned(
         """,
         (*BREACH_KINDS, f"-{int(hours)} hours"),
     ).fetchall()
+    # 同じリポジトリの別の worktree も同じ場所とみなす。git は積んだ窓のリポジトリが分かる行があるときだけ引く
+    here = str(resolve_main_repo_root(Path(cwd))) if any(r["repo"] for r in rows) and Path(cwd).is_dir() else None
     out = []
     for r in rows:
-        if not _same_dir(r["cwd"], cwd):
+        if not _same_dir(r["cwd"], cwd) and not (here and _same_dir(r["repo"], here)):
             continue
         if viewer_cli_session_id and r["cli"] == viewer_cli_session_id:
             continue

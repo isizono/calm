@@ -238,6 +238,11 @@ def get_bridge_session_id() -> str | None:
     return None
 
 
+def is_unidentified_http_caller() -> bool:
+    """起動器を通らないHTTPの接続（コネクタなど。hookも無く、窓を見分けられない）からの呼び出しかを返す。"""
+    return _in_http_request() and get_bridge_session_id() is None
+
+
 def is_record_only_caller() -> bool:
     """記録だけを許す呼び出しかを返す。"""
     try:

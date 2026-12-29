@@ -123,7 +123,7 @@ def test_report_signal_fills_activity_of_last_checkin(temp_db, session):
             "INSERT INTO sessions (session_id, id_kind, last_checkin_activity_id) VALUES (?, 'bridge', ?)", (session, act)
         )
         conn.commit()
-    sid = report_signal("precedent_miss", "二度聞き: 区切り", context={"route": "C"})["id"]
+    sid = report_signal("precedent_miss", "二度聞き: 区切り", detail="セミコロン", context={"route": "A"})["id"]
     with closing(get_connection()) as conn:
         ctx = conn.execute("SELECT json_extract(context, '$.activity_id') FROM signal_events WHERE id = ?", (sid,)).fetchone()
     assert ctx[0] == act
