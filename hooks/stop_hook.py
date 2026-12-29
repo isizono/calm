@@ -6,7 +6,8 @@
 3. transcript差分読み → イベント抽出 → events.jsonl追記
 4. events.jsonl全読み
 5. Skill Span判定 → Span中なら即approve（安全弁: MAX_SKILL_SPAN_TURNS）
-6. 終わり際のチェックイン（止める判定はこの1本だけ。_closing_checkin_reason）
+   （人の前の答えがある問いを出しているときだけは、ここでも止める。hooks/past_answer_recheck.py）
+6. 終わり際のチェックイン（_closing_checkin_reason）と、人の前の答えの照らし合わせ。両方に当たれば1回にまとめて止める
    (a) 猶予ターン以降でcheck_in/add_activityが無い
    (b) 完了の合図があるのに、最初のcheck_in以降にadd_logsが無い
    どちらも1セッション1回だけblockする。委任先かどうか・記録役が付いているかで分けない
@@ -140,8 +141,17 @@ def main() -> None:
         # 4. events.jsonl全読み
         all_events = state.read_events()
 
+        # 4.5 人に出している問いに、人の前の答えがあるか。問いを組み立てるskillの途中でも見る
+        past_answers = None
+        if may_block and not is_recorder_cwd(data.get("cwd")):
+            past_answers = _past_answer_reason(state, harness, data)
+
         # 5. Skill Span判定
         in_skill_span = _is_in_skill_span(all_events, current_turn)
+        if in_skill_span and past_answers is not None:
+            state.increment_block_count()
+            harness.emit_block(past_answers)
+            return
         if in_skill_span:
             state.reset_block_count()
             harness.emit_approve(approve_message or "Skill Span中のためチェックをスキップします。")
@@ -165,10 +175,12 @@ def main() -> None:
             has_checkin=has_checkin,
             early_on_write=not is_recorder_cwd(data.get("cwd")),
         ) if may_block else None
+        if reason is not None and transcript_path:
+            reason += f"\nこのセッションのtranscript path: {transcript_path}"
+        if past_answers is not None:
+            reason = past_answers if reason is None else f"{reason}\n\n{past_answers}"
         if reason is not None:
             state.increment_block_count()
-            if transcript_path:
-                reason += f"\nこのセッションのtranscript path: {transcript_path}"
             harness.emit_block(reason)
             return
 
@@ -187,6 +199,18 @@ def main() -> None:
         print(f"stop_hook.py error: {e}", file=sys.stderr)
         try_capture_signal(kind="machine_error", source="hook:stop", summary=str(e)[:200])
         harness.emit_approve(f"stop_hook.py internal error: {e}")
+
+
+def _past_answer_reason(state: HookState, harness: Harness, data: dict) -> str | None:
+    """人の前の答えがある問いを出していれば、止める理由。照らし合わせに失敗したら止めない。"""
+    try:
+        from hooks.past_answer_recheck import recheck_message
+
+        return recheck_message(state, harness, data)
+    except Exception as e:
+        print(f"stop_hook.py past answer error: {e!r}", file=sys.stderr)
+        try_capture_signal(kind="machine_error", source="hook:stop:past_answer", summary=str(e)[:200])
+        return None
 
 
 def _is_in_skill_span(events: list[dict], current_turn: int) -> bool:
@@ -235,7 +259,7 @@ def _closing_checkin_reason(
 ) -> str | None:
     """終わり際のチェックインでblockする理由を返す。blockしないならNone。
 
-    hookで止めるのはこの判定だけで、次のどちらかに当たるときに止める。
+    次のどちらかに当たるときに止める。
     (a) 猶予ターン（_CHECKIN_DEFER_TURNS）以降で、check_in/add_activityが無い。
         猶予の途中でも、ファイルを書き換えていれば（file_writeイベント）止める。
         early_on_writeがFalse（記録役のセッション）のときは書き換えを見ない

@@ -390,6 +390,7 @@ MECHANISMS: tuple[Mechanism, ...] = (
     Mechanism("new-records", "関連する話題の新着", "server"),
     Mechanism("rule-updates", "書き換わった決まりの知らせ", "server"),
     Mechanism("preblock", "危ない書き方を実行前に止める", "hook"),
+    Mechanism("past-answers", "人が前に答えた問いを出す前に止める", "hook"),
     Mechanism("answer-wake", "人の答えで待っている窓を起こす", "claude_code"),
     Mechanism(
         "unattended-pickup", "片づいていない答えを無人で記録する", "server",

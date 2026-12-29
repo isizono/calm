@@ -49,6 +49,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
@@ -151,7 +152,21 @@ def _concepts(text: str) -> list[str]:
     return list(seen)
 
 
+class _AliasedWord(str):
+    """登録済みの別名でも引く語。文字列としては元の語のまま（数え方・表示は変わらない）。"""
+
+    __slots__ = ("forms",)
+    forms: tuple[str, ...]
+
+    def __new__(cls, word: str, forms: tuple[str, ...]) -> _AliasedWord:
+        self = super().__new__(cls, word)
+        self.forms = forms
+        return self
+
+
 def _forms(concept: str) -> tuple[str, ...]:
+    if isinstance(concept, _AliasedWord):
+        return tuple(dict.fromkeys((*_forms(str(concept)), *concept.forms)))
     for group in _SYNONYMS:
         if group[0] == concept:
             return group
@@ -199,6 +214,8 @@ class _Index:
         self.conn = conn
         self.total = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
+        self._aliased_hits: dict[tuple[str, ...], dict[tuple[str, int], str]] = {}
+        self._aliases: AliasWords | None = None
         self._counts: dict[str, int] = {}
 
     def _scan(self, word: str) -> dict[tuple[str, int], str]:
@@ -220,6 +237,11 @@ class _Index:
 
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
+        if isinstance(concept, _AliasedWord):
+            forms = _forms(concept)
+            if forms not in self._aliased_hits:
+                self._aliased_hits[forms] = {k: v for f in forms for k, v in self.hits(f).items()}
+            return self._aliased_hits[forms]
         if concept not in self._hits and len(concept) < 3:
             self._hits[concept] = self._scan(concept)
         if concept not in self._hits:
@@ -247,8 +269,10 @@ class _Index:
         止め語・ありふれた語・珍しさの判定は件数しか使わないので、ありふれた語で数千行を
         取り出さずに済ませる。search_index は (source_type, source_id) が UNIQUE なので、
         FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
-        （記録の異なり数）と等しい。
+        （記録の異なり数）と等しい。別名でも引く語は、元の語だけで数える（別名の件数まで
+        足すと、珍しい語がありふれた語に変わり、これまで引けていた記録が落ちる）。
         """
+        concept = str(concept)
         if concept in self._hits or len(concept) < 3:
             return len(self.hits(concept))
         if concept not in self._counts:
@@ -266,6 +290,28 @@ class _Index:
                 n = len(self.hits(concept))
             self._counts[concept] = n
         return self._counts[concept]
+
+    def with_aliases(self, text: str, words: list[str]) -> list[str]:
+        """文に別名が出ていれば、その部分の語を、同じものを指すほかの言い方でも引くようにする。
+
+        別名の部分から語が取れているときは、その語に言い方を足すだけで語の数は増やさない。取れて
+        いないとき（「母艦」など）は、言い方の1つを語として加える。ありふれた言い方では広げない
+        （ほとんどの記録が合ってしまうため）。
+        """
+        if self._aliases is None:
+            self._aliases = AliasWords.load(self.conn)
+        found = list(words)
+        for alias, others in self._aliases.mentioned(text):
+            forms = tuple(f for f in others if len(f) >= 3 and not self.is_common(f))
+            if not forms:
+                continue
+            inside = {w.lower() for w in _concepts(alias) + _short_words(alias)}
+            covered = [i for i, w in enumerate(found) if w.lower() in inside]
+            for i in covered:
+                found[i] = _AliasedWord(found[i], forms)
+            if not covered:
+                found.append(_AliasedWord(forms[0], forms))
+        return found
 
     def is_stop(self, concept: str) -> bool:
         return self.count(concept) > max(self.total * _STOP_RATIO, _STOP_MIN)
@@ -374,12 +420,14 @@ def _short_words(text: str) -> list[str]:
 def _question_plan(index: _Index, question: str) -> _Plan:
     """自由な質問の文の引き方。3字以上の珍しい語が無いときは、2字の語も足して引く。"""
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
-    plan = _plan(index, item)
-    return plan if plan.rare else _plan(index, item, short_words=True)
+    plan = _plan(index, item, aliases=True)
+    return plan if plan.rare else _plan(index, item, short_words=True, aliases=True)
 
 
-def _plan(index: _Index, item: WaitItem, *, short_words: bool = False) -> _Plan:
+def _plan(index: _Index, item: WaitItem, *, short_words: bool = False, aliases: bool = False) -> _Plan:
     found = _concepts(item.text) + (_short_words(item.text) if short_words else [])
+    if aliases:
+        found = index.with_aliases(item.text, found)
     own = [c for c in found if not index.is_stop(c)]
     context = [c for c in _concepts(item.context) if not index.is_stop(c)]
     rare = {c for c in own + context if not index.is_common(c)}
@@ -915,7 +963,10 @@ def _attach_past_judgments(
     for order, row in enumerate(rows):
         line = _strip_work_head(_question_line(row["question"]))
         words = {c.lower() for c in _concepts(line) + _short_words(line)}
-        matched = [c for w, c in own_lower.items() if w in words]
+        matched = [
+            c for w, c in own_lower.items()
+            if w in words or (isinstance(c, _AliasedWord) and mentions_any(line, c.forms))
+        ]
         same = row["fingerprint"] == fingerprint
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
