@@ -186,7 +186,8 @@ def missing_quote(conn: sqlite3.Connection, conversation: str | None) -> str | N
 def _find(conn: sqlite3.Connection, conversation: str | None, quote: str) -> int | None:
     """引用を含む控えのid。同じ会話を先に、全文が一致するもの・新しいものを先に選ぶ。"""
     wanted = _norm(quote)
-    where, params = "cli_session_id IS NOT NULL", ()
+    where = "cli_session_id IS NOT NULL"
+    params: tuple[str, ...] = ()
     if len(wanted) < _SHORT_QUOTE:
         if conversation is None:
             return None
