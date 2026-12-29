@@ -512,15 +512,16 @@ CALM自身の故障報告・使用感不満・矛盾検出・運用計測イベ�
 - `status='open'` の行に限り `fingerprint` を UNIQUE とする部分インデックスを張る。同一 fingerprint の open 行が既存なら INSERT は競合し、アプリ層は occurrence_count を加算する（signal_events と同じ dedup パターン、helperは `dedup_helpers` として共有）。トリアージ済み（answered/promoted/dismissed）・取り下げ済み（withdrawn）の同型問い再発は新規行になる
 - CHECK制約で「open/withdrawn 以外は answer_body/answered_at 必須」「triage 設定は answered_at 必須」「promoted は promoted_decision_id 必須・それ以外は NULL 必須」「withdrawn は withdrawn_at 必須・それ以外は NULL 必須」を強制する
 - `kind`（0068 追加）は `'ask'`（通常ask、既定）/`'meta'`（メタask）の2値のみ CHECK制約で固定する。メタaskは、同型の問いが繰り返され裁定が一貫していると判断されたときに `ask-distill` skill 経由で起票される「この型の問いを今後判例に従って自己裁定してよいか」を問う一段上のask。一般化ルールの発効は人間のメタask裁定でのみ行われる
-- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大3択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大3件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。dedup時（同一fingerprintのopen ask再post）は`kind`と同じく今回渡された値を無視し、初回投入時の値を保持する
+- `choices`（0069 追加）はJSON配列文字列（例: `'["A案", "B案", "C案"]'`）で保存する選択肢テンプレート。nullable、既存行への遡及適用なし。AskUserQuestion風の「最大4択+フリーテキスト」UIをダッシュボード等で組み立てるための添え物で、回答（`resolve_ask`の`answer_body`）のスキーマは変えず引き続き自由文字列のまま。件数上限（最大4件）・文字数上限（1件100字）はDB制約ではなくサービス層で強制する。`add_ask`ツールで同じ問いを積み直すか`same_as`で合流すると、問いの文・`recommended`と一緒に今回の値に替わる。自動の問いとメタaskのdedupでは初回投入時の値を保持する
 - リレーション（related/belongs_to）には接続しない（v1では非対応）。タグは 0068 で `ask_tags` 経由の接続に対応した（§3.23 参照）が、topic からの継承（`get_effective_tags` 相当のUNION）はない点で decision/log とは異なる。近傍検索は ask_vec を経由する
 - 文字列長上限（question 500字、context/answer_body 8000字）は DB 制約ではなくサービス層（`ask_service`）で強制する
 - `notify_wanted`（0073 追加、既定1）は、同一セッションが生きている間に人間の回答を低遅延で受け取りたいユースケース向けのフラグ。`resolve_ask`のanswer/triage（dismiss経路のみ、promoteは対象外）実行時、trueのaskだけがファイルベースの通知（`<CALM_ASK_NOTIFY_DIR>/<ask_id>.notify`、既定 `~/.cc-memory/asks/`）を受け取る。pull（`check_in`/`get_asks`）は notify_wanted の値に関わらず常に機能する（push は低遅延化のためのヒントに過ぎず、正は pull）。`resolve_ask(action="unsubscribe")` で明示的にfalseへ倒せる。dedup時（同一fingerprintのopen ask再post）は `kind`/`choices` と同じく初回投入時の値を保持し、今回渡された値では上書きしない
 - 判断の履歴の列（0101 追加）: `origin` は `'inbox'`（受け箱に積んだ問い、既定）/`'inline'`（その場で聞いて決め、`add_decisions` の item の `ask` で残した判断）の2値を CHECK制約で固定する。inline の行は作った時点で振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id` にその decision）で、既存の CHECK制約をそのまま満たす。`recommended`（選ぶ前に勧めた答え）・`chosen`（選ばれた答え）は TEXT で、ask に `choices` があればそのどれかと一致することをサービス層で強制する（推奨を覆したかを等値で比べるため）。`decided_by` は `'human'`/`'claude'`（人に委ねられて Claude が選んだ）または NULL（分からない）を CHECK制約で固定する。inline の行のタグは、作った時点の decision の有効タグ（topic の継承込み）を `ask_tags` に写したもので、その後 topic のタグが変わっても追随しない（ask のタグに継承が無いのは inbox と同じ）。既存行は `origin='inbox'`、ほかは NULL のまま（遡って埋めない）
 - 取り下げの印と開き直しの跡の列（0105 追加、すべて NULL 可）: `withdraw_kind` は `'obsolete'`（人の答えがもう要らないと Claude が判断して閉じた）だけを CHECK制約で許し、印の無い取り下げは NULL のまま。`withdrawn_blocks` は取り下げた時点で `ask_blocks` にあった activity id の JSON 配列で、withdraw が `ask_blocks` の行を消しても、開き直すときにどの作業を止めていたかへ戻せるように残す。開き直し（`resolve_ask(action="reopen")`）は status を open に戻して withdrawn_* の列を空にし、打ち消した取り下げの理由を `reopened_from`（印があれば `[obsolete] 理由`）、日時を `reopened_at`、操作したセッションを `reopened_session_id` に残す。開き直すたびに上書きするので、残るのは直近の1回分だけ。0105 適用前に取り下げた行は `withdrawn_blocks` が NULL で、開き直しても作業との結びは戻らない
 - 問いの型と答え方の列（0130 追加）: `ask_type`・`risks`・`answer_signal`・`signal_at`・`settled_by_line`。§3.53 参照
+- `due_on`（0138 追加）は、いつまでに決めたいか（`YYYY-MM-DD`）。NULL可で、既存行は埋めない。形の検査はサービス層で行う。人の番を並べるのに使う（`mcp-tools.md` §4.1z）。dedup時に渡されれば上書きする
 
-関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）、0105_asks_withdraw_kind（withdraw_kind/withdrawn_blocks/reopened_at/reopened_session_id/reopened_from列）、0130_add_ask_type_lines（ask_type/risks/answer_signal/signal_at/settled_by_line列）
+関連 migration: 0062_add_asks（本体）、0068_add_asks_kind_and_tags（kind列 + ask_tags）、0069_add_asks_choices（choices列）、0073_add_asks_notify_wanted（notify_wanted列）、0101_add_asks_judgment（origin/recommended/chosen/decided_by列）、0105_asks_withdraw_kind（withdraw_kind/withdrawn_blocks/reopened_at/reopened_session_id/reopened_from列）、0130_add_ask_type_lines（ask_type/risks/answer_signal/signal_at/settled_by_line列）、0138_add_ask_due_on（due_on列）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
 
@@ -658,7 +659,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `read_mark`（変更前に必ず最新ノートを読ませる仕組み）はDBカラムではなく、`get_feedback_entries`が返す`MAX(feedback_notes.id)`をアプリ層で都度計算する形で実現している
 
 - `timing='output'`はClaude自身の直前の出力文（前回照合した位置以降にtranscriptへ追記されたassistantのtextブロック）への照合で、次のUserPromptSubmitで届く。`body`のDB上限は100字だが、新規作成と本文を変える更新にはサービス層が50字の上限を掛ける（上限導入前の既存エントリは本文を書き換えるまでそのまま通る）
-- `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える
+- `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える。Codexでは、ツールの失敗をtranscriptのどこまで読んだかも`feedback_output_cursor`の別の行（キーの末尾に`#tool_fail`、turn_seqは0のまま）に持つ
 
 - いつ・どのセッションに届いたかの履歴は持たず、回数と最後の時刻（`last_delivered_at`）だけを持つ。`delivered_human`・`delivered_automatic`は届いた回数のうち、人と話した窓の分と、サブエージェント・無人実行の分（どちらとも言えない分はどちらにも足さない）
 - `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
@@ -787,14 +788,16 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 - `off_target`は、返事が「当たっていない」（関係ない作業に当たった警告）の印。`verdict`は`compatible`のまま持つので、両立するかだけを見る読み手は変えなくてよい
 - `match_kind`は、相手の欄を見つけた条件: `line`（同じ線の作業）・`superseded`（置き換える決定の作業）・`near`（記録の近さ）。人の指示で止めた行と、この列を足す前の行はNULL
+- 人の止める知らせ（`human_words`のある行）では、書いた窓の欄は止めた窓の欄で、返事の代わりに止める範囲を求める。範囲・続き・返事を見せた印は`stop_notices`（3.57節）に持つ。知らせが取り下げられるか人が再開すると、届いていて返事の無い行にサーバーが`answered_in_conversation_at`を付ける（このとき`replied_session_id`はNULL）
 - `window_kind`は、書いた・届いた・返した・閉じた窓のうち最後に分かったものの種類: `claude_code`・`headless`・`codex`・`remote`（リモートサーバーに起動器でつないだ窓）・`unlisted`（`sessions`に無い窓）・`unidentified`（窓の識別が無い呼び出し）・`other`。まだ誰にも届いていない相手の欄はNULL
 - `last_shown_at`は返事待ちを最後に見せた時刻（1分に1回まで書く）。`read_at`は、届いた後にその窓が始めたCALMの呼び出しがあった時刻（読まれた印）。どちらも無返事の結末を分けるために使う
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
 - `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
 
+- `rechecked`は、あとから照らし直して（§3.56）置いた、書いた窓の欄の印。1つの決定に書いた窓の欄が2行あることがあり、外れの率は新しい方で見る
 - `near_decision_id`は、書いた窓の欄（`role='writer'`）のうち、近い決定1件との関係を返してもらう欄が指す決定（`mcp-tools.md` 4.1t節）。新しい決定1件に近い決定の数だけ行を置く。`verdict`は`supersede`か`compatible`だけで、「関係ない」は`off_target`の印で分ける。`match_kind`はNULL。`obsolete_*`は、2つの決定のどちらかが取り下げか置き換えになれば付く。NULLの行が、食い違うかもしれない作業の欄
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes, 0132_warnings_near_decision
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes, 0132_warnings_near_decision, 0134_conflict_pairs
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -930,6 +933,73 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0131_add_done_checks
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
+
+### 3.55 human_words / human_word_links
+
+人の発言の控えと、記録がどの言葉を引用したか（`src/services/human_words_service.py`、`mcp-tools.md` §4.1u）。
+
+補足:
+- `human_words`は人の発言1件につき1行。書くのは手元のhook（ベータ機能`human-words`を有効にした窓だけ）。`cli_session_id`は会話の識別子
+- `body`は原文の先頭4,000字。鍵やパスワードらしい部分は伏せてある。`settled_at`（記録に結ばれた時刻）から1日たつと空文字にする
+- `asked`は直前にClaudeが聞いていたこと。問いへの答えでなければNULL。`has_fact`は名前・値・状態を言っているか
+- `activity_id`は控えたときにcheck_inしていた作業。まだ無ければNULLで、読むときに台帳の`last_checkin_activity_id`で補う
+- `human_word_links.owner_id`は`owner_type`が指す表（`decisions`・`subject_facts`）の行。控えの行が消えると`word_id`はNULLになり、`quote`は残る
+- `sessions.last_human_prompt`（最後の1件だけ）は、別の窓へ届ける止める指示のためのもので、これとは別に残る
+- どちらもエクスポート/インポートでは運ばない
+
+関連 migration: 0133_add_human_words
+
+カラム一覧・インデックス: `db-schema-tables.md` の `human_words`・`human_word_links` 節参照。
+
+### 3.58 lost_asks
+
+受け箱に入らなかった問いの控え（`mcp-tools.md` §4.1y）。`kind`は`refused`（断られた`add_ask`）か`unasked_wait`（問いの無い人待ち）。
+
+- `activity_ids`は問いが止める作業のidのJSON配列。`refused`では渡された`blocks`のうち実在するもの、無ければ窓が開いていた作業、それも分からなければ空
+- `fingerprint`は`refused`では`asks.fingerprint`と同じ作り方、`unasked_wait`では`activity:<id>`。片づいていない行は`(kind, fingerprint)`ごとに1件
+- `payload`は`question`以外の引数のJSON。片づいたら消す。行そのものは件数を数えるために残す
+- `session_id`・`shown_session_id`は窓の識別子（サブエージェントは`<親>#<識別子>`）。見分けられない接続ではNULL
+- `settled_how`は`recorded`・`cleared`・`dropped`・`expired`のどれかで、`settled_at`と必ず一緒に入る
+
+関連 migration: 0137_add_lost_asks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `lost_asks` 節参照。
+
+### 3.56 conflict_pairs / conflict_replies / conflict_rechecks
+
+食い違う（か置き換える）と返った決定の組と、その返事、照らし直しの待ち（`src/services/conflict_service.py`・`conflict_recheck_service.py`、`mcp-tools.md` §4.1v）。
+
+補足:
+- `conflict_pairs`は1組1行で、番号の小さい決定（先に書いた側）を`earlier_*`、大きい決定を`later_*`に置く。`*_activity_id`はそれぞれの側の作業で、分からなければNULL
+- `ask_id`は受け箱に積んだ人への問い。両方とも人が決めた組にだけ付く
+- 決着したかは列に持たず、決定の取り下げ・置き換えと問いの状態から導く。`aligned_at`だけは、決定も問いも動かさずに「食い違わない」と返し直して決着した印で、また食い違うと返ればNULLに戻す
+- `notice_*`は、先に書いた側の作業へ届ける結果の1行（判定・理由・置いた時刻）と、届いた時刻・窓
+- `turn_ended_at`は直す側の窓が直さずにターンを終えた時刻で、促したら（`nudged_at`・`nudged_session_id`）NULLに戻す
+- `conflict_replies`は組 × 警告で1行。`decision_id`は返した窓の側の決定、`linked`はこの返事で置き換えの印を張ったこと（書き直せば外す）
+- `conflict_rechecks`は相手を探し切れなかった決定。`cause`は`unsearched`（探せなかった）か`cut`（上限で見ていない作業が残る）。照らし終えた・決定が取り下げか置き換えになった・5回試した・14日過ぎた行は消す
+- エクスポート/インポートでは運ばない（窓のやり取りなので）
+
+関連 migration: 0134_conflict_pairs
+
+カラム一覧・インデックス: `db-schema-tables.md` の `conflict_pairs`・`conflict_replies`・`conflict_rechecks` 節参照。
+
+### 3.57 stop_notices
+
+人の止める知らせの行（`warnings`の`human_words`のある行）1件につき1行の付け足し。止めた窓の欄（`role='writer'`）と、宛先の作業ごとの欄（`role='partner'`）の両方に置く。動きは`mcp-tools.md`の4.1w節。
+
+補足:
+- `remote`は、人の発言の控えが無い窓が伝えた言葉の印。そのとき`warnings.human_words`は発言の全文ではなく、その窓が返した一節
+- `spread`は、下の作業と手伝い役にも届ける知らせか。0なら止めた作業に入っている別の窓だけに届けていて、範囲が返ると1になる
+- `quote`・`scope`は止めた窓が返した一節と範囲。両方NULLならまだ返っていない（全部が止まる）。同じ決定の行はすべて同じ値を持つ
+- `update_*`は、知らせを読んだ窓に伝える続き: `narrowed`（範囲を絞った）・`changed`（前に読んだ範囲が別の範囲か全部に変わった。止める指示として見せる）・`withdrawn`（取り下げた）・`resumed`（人が再開した。`update_words`に人の言葉）。1行に1つだけ持ち、新しい続きが前の続きを上書きする。`update_seen_at`は相手の窓に見せた時刻。止めた窓の欄の`update_kind`は、知らせがもう効いていない印として使う
+- `reply_seen_at`は、相手の返事（`warnings.reason`）を止めた窓に見せた時刻。返事を書き直すとNULLに戻る
+- 取り下げ・再開のとき、まだ誰も読んでいない相手の欄は`warnings`ごと消す。読まれた後で返事の無い欄には`answered_in_conversation_at`を付け、以後は返事を求めず、返さなかったとも数えない。取り下げでは、サーバーが残した決定も取り消す
+- 手伝い役（サブエージェント）に見せた印はここに持たない（hookの状態ファイルに、手伝い役ごとに持つ）
+- この表を足す前からある止める知らせには行が無い。範囲も続きも運ばない
+
+関連 migration: 0135_stop_notices
+
+カラム一覧・インデックス: `db-schema-tables.md` の `stop_notices` 節参照。
 
 ## 4. 関係メカニズム
 

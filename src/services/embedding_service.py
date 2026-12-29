@@ -283,7 +283,7 @@ def _ensure_server_running() -> bool:
         return False
 
 
-def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
+def _encode_batch(texts: list[str], prefix: str, timeout: float = 60) -> list[list[float]] | None:
     """POST /encode にバッチリクエストを送信する。
 
     各テキストは `TEXT_MAX_CHARS` 文字に切り詰めてから送る。日本語テキストは
@@ -293,6 +293,7 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
     Args:
         texts: エンコードするテキストのリスト（prefix付与はサーバー側で行う）
         prefix: "document" or "query"
+        timeout: 応答を待つ秒数
 
     Returns:
         embeddingのリスト、失敗時はNone
@@ -307,7 +308,7 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        with _NO_PROXY_OPENER.open(req, timeout=60) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             result = json.loads(resp.read())
             return result["embeddings"]
     except Exception as e:
@@ -385,6 +386,17 @@ def encode_document(text: str) -> list[float] | None:
     if result is None:
         return None
     return result[0]
+
+
+def encode_document_if_running(text: str, timeout: float) -> list[float] | None:
+    """サーバーがいま応答するときだけembeddingを作る。起動はせず、timeout秒で諦めてNoneを返す。
+
+    書き込む前に使う。起動やモデルの読み込みを待つと、書く前に呼び出し側が時間切れになりうるため。
+    """
+    if not _is_server_running():
+        return None
+    result = _encode_batch([text], "document", timeout=timeout)
+    return result[0] if result else None
 
 
 def encode_query(text: str) -> list[float] | None:

@@ -179,6 +179,38 @@ paths:
                     type: array
                   - type: 'null'
                   default: null
+                due_on:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                to:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                decide:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                effects:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                same_as:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -1018,8 +1050,10 @@ paths:
                   default: false
                   type: boolean
                 order:
-                  default: recent
-                  type: string
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               type: object
       responses:
         '200':
@@ -2005,6 +2039,11 @@ paths:
                   type: string
                 reason:
                   type: string
+                against:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - warning_id
               - verdict
@@ -2071,7 +2110,7 @@ paths:
     post:
       tags:
       - ask
-      summary: 'askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。'
+      summary: 'askを処理する（resolve an ask: answer/triage/withdraw/reopen）。'
       requestBody:
         required: true
         content:
@@ -2088,6 +2127,7 @@ paths:
                   - withdraw
                   - reopen
                   - unsubscribe
+                  - discard
                   type: string
                 answer_body:
                   anyOf:
@@ -2687,6 +2727,12 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                stop_quote:
+                  default: ''
+                  type: string
+                stop_scope:
+                  default: ''
+                  type: string
               required:
               - activity_id
               type: object
