@@ -601,7 +601,8 @@ goalの終わりを判定する材料の1行。真偽が付く文、担い手（
 補足:
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
 - `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
-- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）
+- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）。人の条件は、記録のretractと同じ書き込みでopenに戻して束縛を外すので、崩れとしては残らない
+- 人の条件が`satisfied`でも、答えの入ったaskか記録（decision/log/material）に束縛されていなければ「人の答え未確認」と読み出し時に導く（列は持たない）。judge_goalのachievedを拒む
 - `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。judge_goalが判定時に残りのopenの条件をwaivedにするときも、状態を変えた確認として判定の時刻と判定者（session→claude、human→human）を書く。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
@@ -655,7 +656,11 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `timing='output'`はClaude自身の直前の出力文（前回照合した位置以降にtranscriptへ追記されたassistantのtextブロック）への照合で、次のUserPromptSubmitで届く。`body`のDB上限は100字だが、新規作成と本文を変える更新にはサービス層が50字の上限を掛ける（上限導入前の既存エントリは本文を書き換えるまでそのまま通る）
 - `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える
 
-関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing
+- いつ・どのセッションに届いたかの履歴は持たず、回数と最後の時刻（`last_delivered_at`）だけを持つ。`delivered_human`・`delivered_automatic`は届いた回数のうち、人と話した窓の分と、サブエージェント・無人実行の分（どちらとも言えない分はどちらにも足さない）
+- `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
+- `outcome_stopped`・`outcome_fixed`・`outcome_unchanged`は、最後の手入れの後の結末の回数。手入れで0に戻す（決め方は`mcp-tools.md` §2.45）
+
+関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_entries`・`feedback_output_cursor`・`feedback_output_cooldowns` 節参照。
 
@@ -776,7 +781,14 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `unreachable_reason`は、人の声の決定を書いた時点で、相手の作業に止まっていても起こせる窓が無かった理由: `no_window`（入った窓が無い）・`window_closed`（閉じた）・`headless`（無人実行の窓）・`no_hook`（hookの無いつなぎ方かCodexの窓）・`waiter_expired`（待機の上限を過ぎて使われていない窓）・`not_waiting`（待機しておらず、10分以上使われていない窓。中断で止まったか、長い処理の途中）。起こせる窓が1つでもあればNULL。生きた窓がいない3つの場合は`missed_cause='no_live_window'`も付く
 - `answered_in_conversation_at`は、返事の道具を使わずに人との会話で答えた窓が、後の呼び出しで付けた印。付けられるのは警告が届いた窓だけ。`verdict`・`replied_at`は空のままで、伝えたことは`reason`、付けた窓は`replied_session_id`に持つ。以後は返事待ちに出さない
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake
+- `off_target`は、返事が「当たっていない」（関係ない作業に当たった警告）の印。`verdict`は`compatible`のまま持つので、両立するかだけを見る読み手は変えなくてよい
+- `match_kind`は、相手の欄を見つけた条件: `line`（同じ線の作業）・`superseded`（置き換える決定の作業）・`near`（記録の近さ）。人の指示で止めた行と、この列を足す前の行はNULL
+- `window_kind`は、書いた・届いた・返した・閉じた窓のうち最後に分かったものの種類: `claude_code`・`headless`・`codex`・`remote`（リモートサーバーに起動器でつないだ窓）・`unlisted`（`sessions`に無い窓）・`unidentified`（窓の識別が無い呼び出し）・`other`。まだ誰にも届いていない相手の欄はNULL
+- `last_shown_at`は返事待ちを最後に見せた時刻（1分に1回まで書く）。`read_at`は、届いた後にその窓が始めたCALMの呼び出しがあった時刻（読まれた印）。どちらも無返事の結末を分けるために使う
+- `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
+- `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -825,6 +837,54 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0115_add_close_answers
 
 カラム一覧・インデックス: `db-schema-tables.md` の `close_answers` 節参照。
+
+### 3.45 session_handovers
+
+会話で最初の呼び出しの応答に引き継ぎ（`mcp-tools.md` §4.1k）を渡したセッション。サーバーが替わった後も、同じ会話に二度出さないために使う（`src/services/session_handover_service.py`）。
+
+補足:
+- 起動器と会話の組ごとに1行。`cli_session_id`は渡したときの会話の識別子（分からなければ空文字）。今の識別子がどの行にも無ければ、同じ起動器で会話が替わった（`/clear`）とみなして渡し直す。どちらかが分からなければ替わっていないとみなす
+- 同じ会話に別の起動器を通して6時間以内に渡していれば、つなぎ直しとみなして行だけを足し、中身は出さない
+- `sessions`への外部キーは張らない。台帳への登録ができなかったセッションにも残すため
+- 渡すものが無かったときも行を作る（会話の途中で急に出さないため）
+- サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行を消す
+- エクスポート/インポートでは運ばない
+
+関連 migration: 0119_add_session_handovers
+
+カラム一覧・インデックス: `db-schema-tables.md` の `session_handovers` 節参照。
+
+### 3.46 feedback_outcome_waits / mechanism_notices
+
+`feedback_outcome_waits`は、配った教訓のうち結末がまだ決まっていないもの（セッション×エントリで最新の1件）。決まったら`feedback_entries`の回数に足して行を消す。`mechanism_notices`は、手入れの知らせを出した項目と時刻。1週間に1行だけに抑えるために持つ。
+
+補足:
+- `fingerprint`（引数全体）と`target`（ツール名と、ファイルのパスかコマンドの最初の2語）はSHA-256で、同じ操作かを比べるためだけに使う。コマンド・引数の本文は持たない
+- `session_id`は会話の識別子。サブエージェントの分は`:<agent_id>`を付けて親と別に数える
+- `later_calls`は、配った後に続いた狙いの違うツール呼び出しの数
+- 発話・出力文に届く教訓は、後を見られないので行を作らない。決まらないまま1日過ぎた行は、次に教訓を配るときに消す
+- `mechanism_notices.item`は「種類:名前」の形（例: `lesson-overridden:<教訓の名前>`）
+- どちらもエクスポート/インポートでは運ばない
+
+関連 migration: 0121_add_mechanism_status
+
+カラム一覧・インデックス: `db-schema-tables.md` の `feedback_outcome_waits`・`mechanism_notices` 節参照。
+
+### 3.47 server_versions / fix_checks
+
+動いた版の切り替わりと、版に入った直しがこの利用者の手元で動いたかの確かめ（`src/services/fix_check_service.py`、`mcp-tools.md` §2.41）。
+
+補足:
+- `server_versions`は、起動したサーバーの版が最後の行と違うときだけ1行足す。`version`はcheck_inの`env.server_version`と同じ文字列
+- `fix_checks.name`は、版に同梱された`src/fix_checks/<name>.yaml`の名前か、見直し日を過ぎた試しの機能（`beta:<機能名>:<日付>`）。直しの中身は同梱ファイルが持ち、DBには写さない
+- `version`・`first_seen_at`は、その直しが初めて動いた版と時刻
+- `status`は`open`（まだ確かめていない）・`worked`・`not_working`・`not_applicable`（この利用者には関係ない）・`baseline`（入れたばかりの利用者の、初めから入っていた直し。対象にしない）
+- `notify_at`は次にcheck_inで知らせる時刻。知らせるたびに先へ送る
+- エクスポート/インポートでは運ばない（機械ごとの状態）
+
+関連 migration: 0120_add_fix_checks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `server_versions`・`fix_checks` 節参照。
 
 ## 4. 関係メカニズム
 

@@ -91,6 +91,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_INJECTION_BUDGET_VERSION_CHECK", "300", "check_in応答の版チェック節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300", "check_in応答の検索健全性節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400", "check_in応答の自動クローズ節の予算（文字数）", "internal"),
+    EnvVar("CALM_INJECTION_BUDGET_FIX_CHECKS", "400", "check_in応答の、動いたか確かめる直しの節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_AUTO_BUNDLE", "400", "check_in応答の自動で束ねた作業の節の予算（文字数）", "internal"),
     EnvVar("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300", "check_in応答の改善案の案内節の予算（文字数）", "internal"),
     EnvVar("CALM_ACTIVITIES_BUDGET_CHARS", "10000", "get_activities応答全体の予算（文字数）", "internal"),
@@ -145,6 +146,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     # --- beta ---
     EnvVar("CALM_BETA", None, "有効にするベータ機能の名前をカンマ区切りで並べる（例: panes）。未設定ならベータ機能はすべて無効", "beta"),
     # --- ci ---
+    EnvVar("CALM_PR_TITLE", None, "CIのPR検査がPRの題を受け取る", "ci"),
     EnvVar("CALM_PR_BODY", None, "CIのlintがPR本文を受け取るための値", "ci"),
 )
 

@@ -126,6 +126,7 @@ graph TB
 | `overview_service` | 4節の窓を集計する読み取り専用サービス（activities / asks横断） |
 | `workflow_audit_service` | 詰まり・摩擦を検出器ごとに数える点検サービス（既定は読み取り専用。記録時のみ資材とsignalを書く） |
 | `repeat_question_service` | 二度聞き・人が先に見つけた食い違いの列。人の答えを残したとき、前にも答えていた問いなら候補を積む。積むときに原因と前の答えの記録を求め、似た件をまとめ、直した後の再発を前の直し方つきで開き直す。直していない件と直し方を check_in の応答に渡す |
+| `fix_check_service` | 版の切り替わりを起動時に記録し、版に同梱された直し（`src/fix_checks/*.yaml`）と見直し日を過ぎた試しの機能を、動いたか確かめるまで追う。件数の知らせ・一覧・結果の記録 |
 | `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し
@@ -146,6 +147,7 @@ graph TB
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
+- `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
 - `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
@@ -190,7 +192,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
 | `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
-| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理） |
+| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |

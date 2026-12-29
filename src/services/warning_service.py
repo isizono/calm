@@ -6,10 +6,15 @@
 窓に任せ、ここは相手を探す・届ける・返事を受ける・返らなかった警告を数えるだけを持つ。
 止まっている相手の窓は、待機中の hook（hooks/ask_waiter_hook.py）が take_for_wake で警告を
 受け取って起きる。起こせる窓の無い相手は unreachable_reason に理由を残し、書いた窓に確かめてもらう。
+
+返らなかった分は、直す先が決まるように結末を分ける（_OUTCOME_SQL）。本当に返さなかった分（missed）と、
+窓を見分けられず分からない分（unknown）・元の決定が消えて用が済んだ分（obsolete）・関係ない作業に
+当たった分（off_target）・届いた直後に窓が落ちた分（unread）は別に数える。
 """
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import sqlite3
 import time
@@ -19,9 +24,14 @@ from src.services import premise_service, signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
 
+logger = logging.getLogger(__name__)
+
 VERDICTS = ("conflict", "compatible", "unverifiable", "supersede")
 # 返事ではなく「人との会話で答えた」の印。verdict の列には入れず、answered_in_conversation_at に持つ
 IN_CONVERSATION = "in_conversation"
+# 警告が関係ない作業に当たっていた、という返事。verdict の列には compatible を入れ、off_target の印で分ける
+OFF_TARGET = "off_target"
+_ACCEPTED = (*VERDICTS, OFF_TARGET, IN_CONVERSATION)
 # 人が話しかけてからこの間は、その窓を警告で起こさない（次の発話か次の呼び出しで届く）
 HUMAN_RECENT_SECONDS = 300
 # これより古い警告では起こさない
@@ -31,6 +41,18 @@ WAKE_DAYS = 7
 QUIET_SECONDS = 600
 OUTSIDE_LINE_LIMIT = 3
 READER_LIMIT = 3
+# 記録の近さだけで見つけた相手の外れが多いとき、いちばん近い相手だけに絞る
+NARROWED_LIMIT = 1
+NARROW_MIN_JUDGED = 10
+NARROW_RATE = 0.5
+# 集計と、外れの率を見る期間
+STATS_DAYS = 30
+# 台帳に無い窓は閉じたことが分からない。最後に見せてからこの時間返事が無ければ、返事不明とする
+UNLISTED_HOURS = 24
+# サーバーの起動時に閉じた窓は、心拍が届けば戻る。この時間戻らなければ、閉じた窓として数える
+CLOSED_GRACE_HOURS = 1
+# 見せた時刻を書く間隔の下限（秒）
+_SHOWN_INTERVAL_SECONDS = 60
 UNANSWERED_KIND = "custom:unanswered_warning"
 _ASKED_TEXT_LIMIT = 2000
 
@@ -40,7 +62,27 @@ _CAUSE_LABEL = {
     "writer_no_reply": "書いた窓が返さなかった",
     "window_closed": "返さないまま窓が閉じた",
     "asked_unrelated": "人に問うたが警告と関係ない頼み",
+    "no_read_mark": "届いた後に窓が動いた印の無いまま閉じた",
 }
+
+# 返事が来なかったのか、来ようが無かったのかを見分けられない原因（返事不明）。見逃しには数えず、台帳にも積まない
+UNKNOWN_CAUSES = ("unknown_no_identity", "unknown_unlisted", "unknown_codex_closed")
+_UNKNOWN_SQL = ", ".join(f"'{c}'" for c in UNKNOWN_CAUSES)
+
+# 警告1行の結末。後の返事や用済みは、先に数えた見逃しより優先する
+_OUTCOME_SQL = f"""
+CASE WHEN w.replied_at IS NOT NULL AND w.off_target = 1 THEN 'off_target'
+     WHEN w.replied_at IS NOT NULL THEN 'replied'
+     WHEN w.answered_in_conversation_at IS NOT NULL THEN 'in_conversation'
+     WHEN w.obsolete_at IS NOT NULL THEN 'obsolete'
+     WHEN w.missed_cause IN ({_UNKNOWN_SQL}) THEN 'unknown'
+     WHEN w.missed_cause = 'no_read_mark' THEN 'unread'
+     WHEN w.missed_cause = 'no_live_window' OR (w.missed_at IS NOT NULL AND w.delivered_at IS NULL
+          AND w.role = 'partner') THEN 'undelivered'
+     WHEN w.missed_at IS NOT NULL THEN 'missed'
+     WHEN w.asked_human_at IS NOT NULL THEN 'asked_human'
+     ELSE 'open' END
+"""
 
 # 決定を書いた時点で、相手の作業に起こせる窓が無かった理由
 UNREACHABLE_LABEL = {
@@ -60,13 +102,14 @@ _VERDICT_LABEL = {
     "compatible": "両立する",
     "unverifiable": "確かめられない",
     "supersede": "置き換える",
+    OFF_TARGET: "当たっていない",
 }
 
 _HOW_TO_SETTLE = (
     "決め方: conflict（両方が同時には成り立たない）のとき、両方とも人が決めたことなら人に1つだけ聞く"
     "（ほかの窓が先に聞いていれば、その問いに自分の側の事情を足す）。片方がClaudeの判断だけなら、"
     "Claudeの側を直して合わせ、人には聞かない。人が前の決定をやめると言っているなら、書いた窓は "
-    "supersede と返し、人には聞かない。compatible（関係ない場合も含む）なら人に何も聞かずに続ける。"
+    "supersede と返し、人には聞かない。compatible（関わる話だが両立する）か off_target（関係ない作業に当たっている）なら人に何も聞かずに続ける。"
     "unverifiable なら足りない物を reason に書く。人に聞くのは裏が取れた食い違いだけで、聞くときも先に reply_warning で返事を書いてから聞く"
 )
 
@@ -109,26 +152,26 @@ def find_partners(
     supersedes: list[int] | None = None,
     *,
     readers: bool = False,
-) -> list[int]:
-    """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）。
+) -> dict[int, str | None]:
+    """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）と、見つけた条件（match_kind）。
 
-    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（3件まで）
-    ∪ readers なら、Xに近い決定を読んだ生きている窓の作業（3件まで）。
+    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（near_limit 件まで）
+    ∪ readers なら、Xに近い決定を読んだ生きている窓の作業（3件まで。match_kind は残さず、外れの率に数えない）。
     """
     exclude = {writer_activity_id} if writer_activity_id else set()
-    partners: list[int] = []
+    partners: dict[int, str | None] = {}
 
-    def take(ids: list[int], limit: int | None = None) -> None:
+    def take(kind: str | None, ids: list[int], limit: int | None = None) -> None:
         n = 0
         for aid in _open_activities(conn, [i for i in ids if i not in exclude and i not in partners]):
             if limit is not None and n >= limit:
                 return
-            partners.append(aid)
+            partners[aid] = kind
             n += 1
 
     if writer_activity_id:
-        take(get_line_activity_ids(conn, writer_activity_id))
-    take(_activities_of_decisions(conn, supersedes or []))
+        take("line", get_line_activity_ids(conn, writer_activity_id))
+    take("superseded", _activities_of_decisions(conn, supersedes or []))
     if embedding is not None:
         from src.services.search_service import find_related_records
 
@@ -140,11 +183,54 @@ def find_partners(
         for r in near:
             ids = [r["id"]] if r["type"] == "activity" else _activities_of_decisions(conn, [r["id"]])
             ordered.extend(i for i in ids if i not in ordered)
-        take(ordered, OUTSIDE_LINE_LIMIT)
+        take("near", ordered, near_limit(conn))
         if readers:
             who = premise_service.readers_of(r["id"] for r in near if r["type"] == "decision")
-            take([r[1] for r in live_session_rows(conn) if r[0] in who and r[1] is not None], READER_LIMIT)
+            take(None, [r[1] for r in live_session_rows(conn) if r[0] in who and r[1] is not None], READER_LIMIT)
     return partners
+
+
+def _off_target_counts(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+    """相手を見つけた条件ごとの (外れ, 判定の付いた数)。相手の返事が無ければ、書いた窓の返事で見る。"""
+    rows = conn.execute(
+        f"""
+        SELECT p.match_kind, SUM(CASE WHEN p.replied_at IS NOT NULL THEN p.off_target ELSE w.off_target END), COUNT(*)
+        FROM warnings p JOIN warnings w ON w.decision_id = p.decision_id AND w.role = 'writer'
+        WHERE p.role = 'partner' AND p.match_kind IS NOT NULL AND p.created_at >= datetime('now', '-{STATS_DAYS} days')
+          AND (p.replied_at IS NOT NULL OR (w.replied_at IS NOT NULL AND w.verdict != 'supersede'))
+        GROUP BY p.match_kind
+        """
+    ).fetchall()
+    return {r[0]: (int(r[1]), int(r[2])) for r in rows}
+
+
+def near_limit(conn: sqlite3.Connection) -> int:
+    """記録の近さだけで見つける相手の上限。直近の警告の外れが多ければ絞り、減れば戻る。
+
+    線と置き換えで見つけた相手は、作業のつながりがあるので絞らない。
+    """
+    off, judged = _off_target_counts(conn).get("near", (0, 0))
+    return NARROWED_LIMIT if judged >= NARROW_MIN_JUDGED and off / judged >= NARROW_RATE else OUTSIDE_LINE_LIMIT
+
+
+def window_kind(conn: sqlite3.Connection, session_id: str | None) -> str:
+    """窓の種類。claude_code・headless・codex・remote（リモートサーバーに起動器でつないだ窓）・
+    unlisted（台帳に無い窓）・unidentified（窓の識別が無い）・other。"""
+    from src.infra.session_identity import HARNESS_CLAUDE_CODE, HARNESS_CODEX
+    from src.middleware import warning_middleware
+
+    if not session_id:
+        return "unidentified"
+    row = conn.execute("SELECT harness, mode FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        return "unlisted"
+    if not warning_middleware.HOOKS_CARRY_STOPS:
+        return "remote"
+    if row[0] == HARNESS_CODEX:
+        return "codex"
+    if row[1] == "headless":
+        return "headless"
+    return "claude_code" if row[0] == HARNESS_CLAUDE_CODE else "other"
 
 
 def _seconds_since_use(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None) -> float | None:
@@ -237,7 +323,9 @@ def open_for_decision(
     supersedes: list[int] | None = None,
 ) -> list[str]:
     """Xの相手を探して返事の欄を置く。相手の作業の題を返す（相手がいなければ空で、何も置かない）。"""
+    settle_silent(conn)
     writer_activity = activity_for_session(conn, writer_session_id)
+    writer_window = window_kind(conn, writer_session_id)
     partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes, readers=human_voice)
     if not partners:
         return []
@@ -245,31 +333,66 @@ def open_for_decision(
         # 人が前の決定を置き換えると書いた窓自身が言っている。書いた窓の返事は「置き換える」
         conn.execute(
             "INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice, verdict, reason, "
-            "replied_at, replied_session_id) VALUES (?, 'writer', ?, ?, 1, 'supersede', ?, CURRENT_TIMESTAMP, ?)",
-            (decision_id, writer_activity, writer_session_id, "人が前の決定を置き換えた", writer_session_id),
+            "replied_at, replied_session_id, window_kind) VALUES (?, 'writer', ?, ?, 1, 'supersede', ?, CURRENT_TIMESTAMP, ?, ?)",
+            (decision_id, writer_activity, writer_session_id, "人が前の決定を置き換えた", writer_session_id, writer_window),
         )
     else:
+        # 識別の無い窓には次の呼び出しで届けられず、返さなかったのかも分からない。この応答で1回だけ見せ
+        # （unidentified_ask）、返事不明から始める。返事が来ればそれが結末になる
+        unknown = None if writer_session_id else "unknown_no_identity"
         conn.execute(
-            "INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice) VALUES (?, 'writer', ?, ?, ?)",
-            (decision_id, writer_activity, writer_session_id, int(human_voice)),
+            """
+            INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice, window_kind,
+                                  missed_cause, missed_at, delivered_at, last_shown_at)
+            SELECT ?, 'writer', ?, ?, ?, ?, c, t, t, t
+            FROM (SELECT ? AS c, CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP END AS t)
+            """,
+            (decision_id, writer_activity, writer_session_id, int(human_voice), writer_window, unknown, unknown),
         )
     # 相手の欄は人の声の決定でだけ相手に届け、数える。印の無い決定では書いた窓に相手を見せるためだけに置く
     live: dict[int, list[str]] = {}
     for r in live_session_rows(conn):
         if r[0] != writer_session_id:
             live.setdefault(r[1], []).append(r[0])
-    for aid in partners:
+    for aid, matched in partners.items():
         nobody = human_voice and aid not in live
         why = _why_unreachable(conn, aid, live.get(aid, []), writer_session_id) if human_voice else None
         conn.execute(
-            "INSERT INTO warnings (decision_id, role, activity_id, human_voice, missed_at, missed_cause, unreachable_reason) "
-            "VALUES (?, 'partner', ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, CASE WHEN ? THEN 'no_live_window' END, ?)",
-            (decision_id, aid, int(human_voice), nobody, nobody, why),
+            "INSERT INTO warnings (decision_id, role, activity_id, human_voice, missed_at, missed_cause, "
+            "unreachable_reason, match_kind) "
+            "VALUES (?, 'partner', ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, CASE WHEN ? THEN 'no_live_window' END, ?, ?)",
+            (decision_id, aid, int(human_voice), nobody, nobody, why, matched),
         )
     rows = conn.execute(
-        f"SELECT title FROM activities WHERE id IN ({','.join('?' * len(partners))})", partners
+        f"SELECT title FROM activities WHERE id IN ({','.join('?' * len(partners))})", list(partners)
     ).fetchall()
     return [r[0] for r in rows]
+
+
+def unidentified_ask(conn: sqlite3.Connection, decision_id: int) -> str | None:
+    """窓の識別が無い呼び出しで書いた決定の、返事待ちの文。応答の先頭の返事待ちはこの窓には出せないので、書いた応答で見せる。"""
+    row = conn.execute(
+        "SELECT w.id, COALESCE(d.title, d.decision) FROM warnings w JOIN decisions d ON d.id = w.decision_id "
+        "WHERE w.decision_id = ? AND w.role = 'writer' AND w.session_id IS NULL AND w.replied_at IS NULL",
+        (decision_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return render([{
+        "warning_id": row[0], "role": "writer", "decision_id": decision_id, "decision_title": row[1],
+        "partners": _partners(conn, decision_id), "unreachable": unreachable_partners(conn, decision_id),
+    }])
+
+
+def _partners(conn: sqlite3.Connection, decision_id: int) -> list[dict]:
+    return [
+        {"activity_id": p[0], "title": p[1]}
+        for p in conn.execute(
+            "SELECT a.id, a.title FROM warnings w JOIN activities a ON a.id = w.activity_id "
+            "WHERE w.decision_id = ? AND w.role = 'partner' ORDER BY w.id",
+            (decision_id,),
+        ).fetchall()
+    ]
 
 
 def unreachable_partners(conn: sqlite3.Connection, decision_id: int) -> list[dict]:
@@ -285,7 +408,7 @@ def unreachable_partners(conn: sqlite3.Connection, decision_id: int) -> list[dic
                 ORDER BY rv.relation_type != 'belongs_to', rv.target_id LIMIT 1)
         FROM warnings w JOIN activities a ON a.id = w.activity_id
         WHERE w.decision_id = ? AND w.role = 'partner' AND w.unreachable_reason IS NOT NULL
-          AND w.delivered_at IS NULL AND w.replied_at IS NULL
+          AND w.delivered_at IS NULL AND w.replied_at IS NULL AND w.obsolete_at IS NULL
         ORDER BY w.id
         """,
         (decision_id,),
@@ -322,36 +445,35 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
                (SELECT a2.title FROM sessions s2 JOIN activities a2 ON a2.id = s2.last_checkin_activity_id
                 WHERE s2.session_id = w.session_id) AS sender_activity_title,
                ? IN (w.delivered_session_id, w.woken_session_id)
-                 AND (w.asked_human_at IS NOT NULL OR w.missed_cause IN (?, ?, ?)) AS ended_turn
+                 AND (w.asked_human_at IS NOT NULL OR w.missed_cause IN (?, ?, ?)) AS ended_turn,
+               ? = w.delivered_session_id AND w.read_at IS NULL AS unread,
+               w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
         WHERE w.replied_at IS NULL AND w.answered_in_conversation_at IS NULL AND d.retracted_at IS NULL
+          AND w.obsolete_at IS NULL
           AND ((w.role = 'partner' AND w.human_voice = 1 AND w.activity_id = ?
                 AND (w.session_id IS NULL OR w.session_id != ?))
                OR (w.role = 'writer' AND w.session_id = ?))
         ORDER BY w.id
         """,
-        (session_id, *_ENDED_AFTER_DELIVERY, activity_id, session_id, session_id),
+        (
+            session_id, *_ENDED_AFTER_DELIVERY, session_id, f"-{_SHOWN_INTERVAL_SECONDS} seconds",
+            activity_id, session_id, session_id,
+        ),
     ).fetchall()
     out = []
     for r in rows:
         item = {
             "warning_id": r[0], "role": r[1], "decision_id": r[2], "activity_id": r[3],
             "delivered": r[4] is not None, "decision_title": r[5], "activity_title": r[6],
-            "ended_turn": bool(r[11]),
+            "ended_turn": bool(r[11]), "unread": bool(r[12]), "show_due": bool(r[13]),
         }
         if r[7] is not None:
             item.update(human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10])
         if r[1] == "writer":
-            item["partners"] = [
-                {"activity_id": p[0], "title": p[1]}
-                for p in conn.execute(
-                    "SELECT a.id, a.title FROM warnings w JOIN activities a ON a.id = w.activity_id "
-                    "WHERE w.decision_id = ? AND w.role = 'partner' ORDER BY w.id",
-                    (r[2],),
-                ).fetchall()
-            ]
+            item["partners"] = _partners(conn, r[2])
             item["unreachable"] = unreachable_partners(conn, r[2])
         item["replies"] = _replies(conn, r[2], exclude_id=r[0])
         out.append(item)
@@ -360,7 +482,7 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
 
 def _replies(conn: sqlite3.Connection, decision_id: int, exclude_id: int | None = None) -> list[dict]:
     rows = conn.execute(
-        "SELECT w.id, w.role, w.verdict, w.reason, a.title FROM warnings w LEFT JOIN activities a ON a.id = w.activity_id "
+        "SELECT w.id, w.role, CASE WHEN w.off_target = 1 THEN 'off_target' ELSE w.verdict END, w.reason, a.title FROM warnings w LEFT JOIN activities a ON a.id = w.activity_id "
         "WHERE w.decision_id = ? AND (w.replied_at IS NOT NULL OR w.answered_in_conversation_at IS NOT NULL) "
         "ORDER BY COALESCE(w.replied_at, w.answered_in_conversation_at)",
         (decision_id,),
@@ -422,13 +544,13 @@ def render(items: list[dict]) -> str:
                 f'- 警告{it["warning_id"]}: あなたが書いた決定「{it["decision_title"]}」と食い違うかもしれない作業があります: {targets}。'
                 "相手の決定と理由を読み、両方が同時に成り立つかを確かめます"
             )
-            verdicts = "conflict | compatible | unverifiable | supersede"
+            verdicts = "conflict | compatible | off_target | unverifiable | supersede"
         else:
             lines.append(
                 f'- 警告{it["warning_id"]}: 人が決めた決定「{it["decision_title"]}」（読む: {read_x}）が、'
                 f'この作業「{it["activity_title"]}」の前提と食い違うかもしれません。自分の作業の前提と照らします'
             )
-            verdicts = "conflict | compatible | unverifiable"
+            verdicts = "conflict | compatible | off_target | unverifiable"
         for rep in it.get("replies", []):
             lines.append(f'  ほかの窓の返事: {rep["from"]}は「{rep["verdict"]}」（{rep["reason"]}）')
         if it.get("unreachable"):
@@ -444,17 +566,38 @@ def render(items: list[dict]) -> str:
 
 
 def mark_items_delivered(conn: sqlite3.Connection, items: list[dict], session_id: str | None) -> None:
-    """pending_for_session の項目のうち未配達のものに届けた印を付ける。"""
+    """pending_for_session の項目に見せた印を付ける。未配達のものには届けた印も付ける。"""
     mark_delivered(conn, [i["warning_id"] for i in items if not i["delivered"]], session_id)
+    again = [i["warning_id"] for i in items if i["delivered"] and i["show_due"]]
+    if again:
+        conn.execute(
+            f"UPDATE warnings SET last_shown_at = CURRENT_TIMESTAMP WHERE id IN ({','.join('?' * len(again))})", again
+        )
+
+
+def mark_read(conn: sqlite3.Connection, items: list[dict], session_id: str, called_at: float) -> bool:
+    """届いた後にこの窓が始めた呼び出しなら、読まれた印を付ける。書いたかを返す。
+
+    called_at（epoch秒）は呼び出しの始まり。並べて呼んだ道具の応答どうしを、読んだ後の動きと取り違えないために見る。
+    """
+    ids = [i["warning_id"] for i in items if i.get("unread")]
+    if not ids:
+        return False
+    return conn.execute(
+        f"UPDATE warnings SET read_at = CURRENT_TIMESTAMP WHERE read_at IS NULL "
+        f"AND CAST(strftime('%s', delivered_at) AS INTEGER) < ? AND id IN ({','.join('?' * len(ids))})",
+        (int(called_at), *ids),
+    ).rowcount > 0
 
 
 def mark_delivered(conn: sqlite3.Connection, warning_ids: list[int], session_id: str | None) -> None:
     if not warning_ids:
         return
     conn.execute(
-        f"UPDATE warnings SET delivered_at = CURRENT_TIMESTAMP, delivered_session_id = ? "
+        f"UPDATE warnings SET delivered_at = CURRENT_TIMESTAMP, last_shown_at = CURRENT_TIMESTAMP, "
+        f"delivered_session_id = ?, window_kind = ? "
         f"WHERE delivered_at IS NULL AND id IN ({','.join('?' * len(warning_ids))})",
-        (session_id, *warning_ids),
+        (session_id, window_kind(conn, session_id), *warning_ids),
     )
 
 
@@ -504,7 +647,7 @@ def wakeable_ids(conn: sqlite3.Connection, cli_session_id: str, activity_id: int
               AND w.role = 'partner' AND w.human_voice = 1
               AND (w.session_id IS NULL OR w.session_id != s.session_id)
               AND w.replied_at IS NULL AND w.answered_in_conversation_at IS NULL
-              AND w.asked_human_at IS NULL AND w.woken_at IS NULL
+              AND w.asked_human_at IS NULL AND w.woken_at IS NULL AND w.obsolete_at IS NULL
               AND (w.delivered_at IS NULL OR w.delivered_session_id IN (
                      SELECT session_id FROM sessions WHERE ended_at IS NOT NULL AND cli_session_id IS NOT ?))
               AND d.retracted_at IS NULL AND a.status != 'completed'
@@ -553,8 +696,8 @@ def render_wake(items: list[dict]) -> str:
 
 def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, session_id: str | None) -> dict:
     """返事の欄に返事を書く。書き直しもできる。同じ決定のほかの返事を返す。"""
-    if verdict not in (*VERDICTS, IN_CONVERSATION):
-        raise ValueError(f"verdict は {', '.join((*VERDICTS, IN_CONVERSATION))} のどれか")
+    if verdict not in _ACCEPTED:
+        raise ValueError(f"verdict は {', '.join(_ACCEPTED)} のどれか")
     if not reason or not reason.strip():
         raise ValueError("reason に1文を書く")
     row = conn.execute(
@@ -589,10 +732,14 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
             (reason.strip(), session_id, warning_id),
         )
     else:
+        off_target = verdict == OFF_TARGET
         conn.execute(
-            "UPDATE warnings SET verdict = ?, reason = ?, replied_at = CURRENT_TIMESTAMP, replied_session_id = ? WHERE id = ?",
-            (verdict, reason.strip(), session_id, warning_id),
+            "UPDATE warnings SET verdict = ?, off_target = ?, reason = ?, replied_at = CURRENT_TIMESTAMP, "
+            "replied_session_id = ? WHERE id = ?",
+            ("compatible" if off_target else verdict, int(off_target), reason.strip(), session_id, warning_id),
         )
+    if session_id is not None:
+        conn.execute("UPDATE warnings SET window_kind = ? WHERE id = ?", (window_kind(conn, session_id), warning_id))
     return {"warning_id": warning_id, "verdict": verdict, "other_replies": _replies(conn, row[1], exclude_id=warning_id)}
 
 
@@ -651,12 +798,17 @@ def count_unanswered(
     activity_id: int | None,
     *,
     closing: bool = False,
+    expired: bool = False,
     request: str | None = None,
 ) -> int:
     """返事のないまま窓がターンを終えた（closing=Trueなら窓が閉じた）警告を、台帳に1件ずつ数える。
 
     数えるのは、この窓のcheck_in先に宛てた警告と、この窓が書いた決定の返事の欄で、まだ
     数えていないもの。数えたあとに返事が来ても、数えた記録は残す（遅れて返ったことになる）。
+    返事不明と、書いた時点で相手の窓がいなかった分は、後から窓に届いてターンが終わればその結末に数え直す。
+
+    expired は、窓の終わりの知らせではなく心拍の期限で閉じたこと。窓の終わりのhookが無い Codex では、
+    ふつうに終えた窓と落ちた窓の区別が付かないので、返事不明に入れて台帳には積まない。
 
     request はそのターンの最後の出力で人に出した頼み。窓に届いていた警告は、頼みがあれば
     本文を行に残す。頼みが警告の中身に触れていれば「人に問うた」として台帳には積まない
@@ -670,19 +822,22 @@ def count_unanswered(
     rows = conn.execute(
         f"""
         SELECT w.id, w.role, w.decision_id, w.activity_id, w.delivered_at,
-               COALESCE(d.title, d.decision), a.title, w.woken_at
+               COALESCE(d.title, d.decision), a.title, w.woken_at, w.read_at, w.unreachable_reason
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
-        WHERE w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL
-          AND w.answered_in_conversation_at IS NULL AND d.retracted_at IS NULL
+        WHERE w.replied_at IS NULL AND w.asked_human_at IS NULL
+          AND (w.missed_at IS NULL OR (w.delivered_at IS NOT NULL AND (
+                 w.missed_cause = 'no_live_window' OR (w.missed_cause IN ({_UNKNOWN_SQL}) AND ? = 0))))
+          AND w.answered_in_conversation_at IS NULL AND d.retracted_at IS NULL AND w.obsolete_at IS NULL
           AND ((w.role = 'partner' AND w.human_voice = 1 AND w.activity_id = ?)
                OR (w.role = 'writer' AND w.session_id IN ({marks})))
         """,
-        (activity_id, *session_ids),
+        (int(closing), activity_id, *session_ids),
     ).fetchall()
     counted = 0
-    for wid, role, did, aid, delivered, dtitle, atitle, woken in rows:
+    window = window_kind(conn, session_ids[0]) if rows and session_ids else None
+    for wid, role, did, aid, delivered, dtitle, atitle, woken, read, unreachable in rows:
         asked = request if delivered and not closing else None
         if asked:
             conn.execute(
@@ -692,6 +847,10 @@ def count_unanswered(
             if touches_warning(conn, wid, asked):
                 continue
             cause = "asked_unrelated"
+        elif closing and expired and window == "codex":
+            cause = "unknown_codex_closed"
+        elif closing and delivered and not read:
+            cause = "no_read_mark"
         elif role == "writer":
             cause = "writer_no_reply"
         elif closing:
@@ -699,8 +858,12 @@ def count_unanswered(
         else:
             cause = "received_no_reply" if delivered else "ended_before_delivery"
         conn.execute(
-            "UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = ? WHERE id = ?", (cause, wid)
+            "UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = ?, window_kind = COALESCE(?, window_kind) "
+            "WHERE id = ?",
+            (cause, window, wid),
         )
+        if cause in UNKNOWN_CAUSES:
+            continue
         target = f"作業「{atitle}」" if atitle else "書いた窓"
         signal_service.record_signal(
             UNANSWERED_KIND,
@@ -709,7 +872,8 @@ def count_unanswered(
             refs=[{"type": "decision", "id": did}] + ([{"type": "activity", "id": aid}] if aid else []),
             context={
                 "warning_id": wid, "role": role, "cause": cause, "activity_id": aid,
-                "fault": "silent" if delivered else "undelivered",
+                "fault": "undelivered" if not delivered else "unread" if cause == "no_read_mark" else "silent",
+                "window_kind": window, "unreachable_reason": unreachable,
                 "woken": woken is not None,
             },
             session_id=session_ids[0] if session_ids else None,
@@ -725,6 +889,179 @@ def count_unanswered_for_cli(cli_session_id: str, activity_id: int | None, reque
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         ids = [r[0] for r in conn.execute("SELECT session_id FROM sessions WHERE cli_session_id = ?", (cli_session_id,))]
+        settle_silent(conn)
         n = count_unanswered(conn, ids, activity_id, request=request)
         conn.commit()
     return n
+
+
+def settle_silent(conn: sqlite3.Connection) -> None:
+    """閉じたことを知らせてこない窓の、返事の無い欄に結末を付ける（commit は呼び出し元）。
+
+    返らない警告を数えるとき・新しい警告を置くとき・集計を読むときに呼ぶ。台帳に無い窓は閉じる処理を
+    通らず、サーバーの起動時に閉じた窓はそこで数えないので、どちらもここで拾う。
+
+    読み取りの道からも呼ばれるので、付ける欄が無ければ書き込みの鍵を取らない。失敗したらここで書いた分だけを
+    戻し、例外を出さない（呼び出し元の一覧・警告の作成・数え上げを巻き添えにしない）。
+    """
+    try:
+        unlisted = [r[0] for r in conn.execute(
+            f"""
+            SELECT id FROM warnings
+            WHERE role = 'writer' AND session_id IS NOT NULL AND replied_at IS NULL AND missed_at IS NULL
+              AND asked_human_at IS NULL AND answered_in_conversation_at IS NULL AND obsolete_at IS NULL
+              AND COALESCE(last_shown_at, created_at) <= datetime('now', '-{UNLISTED_HOURS} hours')
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """
+        )]
+        # 相手の欄は、窓が最後に入っていた作業の分だけを数えられる（count_on_close）
+        closed = [r[0] for r in conn.execute(
+            f"""
+            SELECT DISTINCT s.session_id FROM sessions s
+            JOIN warnings w ON (w.role = 'writer' AND w.session_id = s.session_id)
+                 OR (w.role = 'partner' AND w.delivered_session_id = s.session_id
+                     AND w.activity_id = s.last_checkin_activity_id)
+            WHERE s.ended_reason = 'stale_on_startup' AND s.ended_at <= datetime('now', '-{CLOSED_GRACE_HOURS} hours')
+              AND w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL
+              AND w.answered_in_conversation_at IS NULL AND w.obsolete_at IS NULL
+            """
+        )]
+    except sqlite3.Error:
+        logger.warning("settle_silent failed to read", exc_info=True)
+        return
+    if not unlisted and not closed:
+        return
+    from src.services import session_ledger_service
+
+    try:
+        conn.execute("SAVEPOINT settle_silent")
+        try:
+            conn.executemany(
+                "UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = 'unknown_unlisted', "
+                "window_kind = 'unlisted' WHERE id = ? AND missed_at IS NULL AND replied_at IS NULL",
+                [(i,) for i in unlisted],
+            )
+            for sid in closed:
+                session_ledger_service.count_on_close(conn, sid, expired=True)
+        except Exception:
+            conn.execute("ROLLBACK TO settle_silent")
+            raise
+        finally:
+            conn.execute("RELEASE settle_silent")
+    except Exception:  # noqa: BLE001 添え物。次に呼ばれたときにやり直す
+        logger.warning("settle_silent failed", exc_info=True)
+
+
+def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
+    """決定の取り下げ・置き換えの今の状態に、返事の無い欄の用済みの印を合わせる（commit は呼び出し元）。
+
+    数えた後の欄も用済みにし、積んだ見逃しを台帳から外す。取り下げや置き換えが戻れば、印も台帳も戻す。
+    人の止める指示の行（human_words）は、決定が書き直されても人の言葉は生きているので、取り下げでだけ用済みにする。
+    """
+    for did in dict.fromkeys(decision_ids):
+        row = conn.execute(
+            """
+            SELECT CASE WHEN d.retracted_at IS NOT NULL THEN 'retracted'
+                        WHEN EXISTS (SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
+                                     WHERE ds.target_id = d.id AND ds.kind = 'replaces' AND n.retracted_at IS NULL)
+                        THEN 'superseded' END
+            FROM decisions d WHERE d.id = ?
+            """,
+            (did,),
+        ).fetchone()
+        cause = row[0] if row else None
+        if cause:
+            conn.execute(
+                "UPDATE warnings SET obsolete_at = COALESCE(obsolete_at, CURRENT_TIMESTAMP), obsolete_cause = ? "
+                "WHERE decision_id = ? AND obsolete_cause IS NOT ? AND replied_at IS NULL "
+                "AND answered_in_conversation_at IS NULL AND (? = 'retracted' OR human_words IS NULL)",
+                (cause, did, cause, cause),
+            )
+        else:
+            conn.execute(
+                "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL WHERE decision_id = ? AND obsolete_at IS NOT NULL",
+                (did,),
+            )
+        if cause == "superseded":
+            conn.execute(
+                "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL "
+                "WHERE decision_id = ? AND human_words IS NOT NULL AND obsolete_at IS NOT NULL",
+                (did,),
+            )
+        for wid, is_stop in conn.execute(
+            "SELECT id, human_words IS NOT NULL FROM warnings WHERE decision_id = ? AND missed_at IS NOT NULL", (did,)
+        ).fetchall():
+            _sync_signal(conn, wid, None if is_stop and cause == "superseded" else cause)
+
+
+def refresh_after_retract(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
+    """決定を取り下げた・戻した後に呼ぶ。その決定が置き換えていた決定も、置き換えが無くなる（戻せば逆）ので一緒に見直す。"""
+    if not decision_ids:
+        return
+    replaced = conn.execute(
+        "SELECT target_id FROM decision_supersedes WHERE kind = 'replaces' "
+        f"AND source_id IN ({','.join('?' * len(decision_ids))})",
+        decision_ids,
+    ).fetchall()
+    refresh_obsolete(conn, [*decision_ids, *(r[0] for r in replaced)])
+
+
+def _sync_signal(conn: sqlite3.Connection, warning_id: int, cause: str | None) -> None:
+    """見逃しとして積んだ台帳の行を、用済みなら閉じ、用済みでなくなれば開き直す。
+
+    同じ文の行には別の警告も畳まれる。2件以上が畳まれた行は、残りの警告のために触らない。
+    """
+    if cause:
+        conn.execute(
+            "UPDATE signal_events SET status = 'dismissed', context = json_set(context, '$.obsolete', ?) "
+            "WHERE kind = ? AND status = 'new' AND occurrence_count = 1 AND json_extract(context, '$.warning_id') = ?",
+            (cause, UNANSWERED_KIND, warning_id),
+        )
+    else:
+        # 同じ文の行が別に開いていれば戻さない（開いた行は1つに限る索引がある）
+        conn.execute(
+            "UPDATE OR IGNORE signal_events SET status = 'new', context = json_remove(context, '$.obsolete') "
+            "WHERE kind = ? AND status = 'dismissed' AND json_extract(context, '$.obsolete') IS NOT NULL "
+            "AND json_extract(context, '$.warning_id') = ?",
+            (UNANSWERED_KIND, warning_id),
+        )
+
+
+def outcome_stats(conn: sqlite3.Connection) -> dict | None:
+    """直近の警告の結末の内訳。警告が無ければ None。
+
+    miss_rate は、返せたはずの警告のうち返らなかった割合（返事不明・用済み・届かなかった・読まれた印なしは
+    入れない）。off_target は、相手を見つけた条件ごとの外れ。
+    """
+    by_window: dict[str, dict] = {}
+    undelivered: dict[str, int] = {}
+    for window, outcome, why, n in conn.execute(
+        f"""
+        SELECT COALESCE(window_kind, 'none'), outcome,
+               CASE WHEN outcome = 'undelivered' THEN COALESCE(unreachable_reason, missed_cause) END, COUNT(*)
+        FROM (SELECT w.*, {_OUTCOME_SQL} AS outcome FROM warnings w
+              WHERE (w.role = 'writer' OR w.human_voice = 1) AND w.created_at >= datetime('now', '-{STATS_DAYS} days')
+                AND NOT (w.role = 'writer' AND w.verdict IS 'supersede'))
+        GROUP BY 1, 2, 3 ORDER BY 1, 2
+        """
+    ).fetchall():
+        counts = by_window.setdefault(window, {})
+        counts[outcome] = counts.get(outcome, 0) + n
+        if why:
+            undelivered[why] = undelivered.get(why, 0) + n
+    if not by_window:
+        return None
+    for counts in by_window.values():
+        missed = counts.get("missed", 0)
+        reached = missed + sum(counts.get(k, 0) for k in ("replied", "off_target", "in_conversation", "asked_human"))
+        if reached:
+            counts["miss_rate"] = round(missed / reached, 2)
+    out: dict = {"days": STATS_DAYS, "by_window": by_window}
+    if undelivered:
+        out["undelivered_by_reason"] = undelivered
+    if matched := _off_target_counts(conn):
+        out["off_target_by_match"] = {
+            k: {"off_target": off, "judged": judged, "rate": round(off / judged, 2)} for k, (off, judged) in matched.items()
+        }
+    out["near_limit"] = near_limit(conn)
+    return out

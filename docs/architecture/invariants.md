@@ -86,3 +86,5 @@ CALMの実装が前提とするデータ不変条件を列挙する。一次情�
 | 18 | `src/services/session_ledger_service.py` の `register` | 同じ harness・同じ CLI 会話の、閉じていない別の行を閉じる（世代交代） | 新しい launcher の登録 | 戻らない（意図どおり） | `ended_reason='superseded'` |
 | 19 | `src/services/session_registry_service.py` の `_gc`・`register_checkin` | セッションの対応表（`~/.cc-memory/session_aliases.json`）から、生存していない行・7日を超えた行を消す。別の activity へ `check_in` すると、手で付けた別名を捨てて自動の別名に戻す | `check_in`・`get_sessions`・`set_session_alias` | 戻らない | 無い（DB の外のファイル） |
 | 19b | `src/services/rule_update_service.py` の `prune` | 終わったセッションに渡した決まりの版（`session_rules`）と、もう比べる相手のいない古い版（`rule_versions`）を消す | サーバーの起動時（1回）。渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）もの | 戻らない | 無い |
+| 19c | `src/services/session_handover_service.py` の `prune` | 終わったセッションに引き継ぎを渡した印（`session_handovers`）を消す | サーバーの起動時（1回）。渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）もの | 戻らない | 無い |
+| 19d | `src/services/fix_check_service.py` の `claim_notice` | 確かめの済んでいない直し（`fix_checks`）を次に知らせる時刻（`notify_at`）を先へ送る。受け取った窓が確かめないまま閉じても、14日後（過ぎていれば翌日）まで出ない | 件数を知らせた最初のcheck_in | 戻さない（時刻が来ればまた出る。一覧の`check_fixes`には出続ける） | 無い |

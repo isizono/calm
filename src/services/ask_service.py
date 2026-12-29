@@ -14,7 +14,7 @@ import json
 import logging
 import sqlite3
 
-from src.db import get_connection, row_to_dict
+from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import ask_notify, search_service
 from src.services.ask_constants import (
     RESOLVES_CLOSED_MARK,
@@ -1192,6 +1192,7 @@ def answer_ask_with_conn(
 
     conn.execute("SAVEPOINT answer_ask")
     try:
+        _revive_if_user_returned(conn, ask_id, session_id)
         cursor = conn.execute(
             """
             UPDATE asks
@@ -1383,8 +1384,11 @@ def check_settleable_by_decision_with_conn(
     settled_to（同じ add_decisions の呼び出しで先に作った決定）のどれかにもう振り分け済みなら、
     同じ ask を二つの item に渡しただけなので、エラーにせず False（閉じる必要なし）を返す。
 
+    人が窓に戻ったので下げただけのaskは、開き直してから確かめる。
+
     Returns: 閉じる必要があれば True
     """
+    _revive_if_user_returned(conn, ask_id)
     row = conn.execute(
         "SELECT status, triage, kind, promoted_decision_id FROM asks WHERE id = ?", (ask_id,)
     ).fetchone()
@@ -1400,6 +1404,17 @@ def check_settleable_by_decision_with_conn(
             "asks awaiting triage can be closed by a decision"
         )
     return True
+
+
+def _revive_if_user_returned(conn: sqlite3.Connection, ask_id: int, session_id: str | None = None) -> None:
+    """人が窓に戻ったので下げただけの問いを開き直す。答えや取り下げを書く直前に呼ぶ。
+
+    下げた時点では答えを確かめていないので、開いている問いと同じように閉じられるようにする。
+    同じ問いがもう別のaskで開いていれば開き直せない（呼び出し側の状態の確かめがそのまま断る）。
+    """
+    row = conn.execute("SELECT status, withdraw_reason FROM asks WHERE id = ?", (ask_id,)).fetchone()
+    if row is not None and row["status"] == "withdrawn" and row["withdraw_reason"] == USER_RETURNED_REASON:
+        reopen_ask_with_conn(conn, ask_id, session_id=session_id)
 
 
 def parse_answers_asks(value: object) -> list[int]:
@@ -1726,6 +1741,32 @@ def record_decision_judgment_with_conn(
     return [{"ask_id": ask_id, "created": True}]
 
 
+def record_board_answer_with_conn(conn: sqlite3.Connection, goal_id: int, statement: str, answer: str) -> int:
+    """人がボードで待ちを済みにしたときの一言を、答えた問いとして残す。askのidを返す。
+
+    受け箱の問いではないので振り分け待ちにせず、決定も作らない（dismissed、origin='inline'）。
+    """
+    question = statement[:QUESTION_MAX_LEN]
+    cursor = conn.execute(
+        """
+        INSERT INTO asks (
+            question, fingerprint, kind, status, answer_body, answered_at,
+            triage, triaged_at, triage_reason, notify_wanted, origin, decided_by
+        )
+        VALUES (?, ?, 'ask', 'dismissed', ?, CURRENT_TIMESTAMP,
+                'dismiss', CURRENT_TIMESTAMP, '人が作業の一覧で待ちを済みにした', 0, 'inline', 'human')
+        """,
+        (question, compute_fingerprint16(normalize_text(question)), answer[:ANSWER_BODY_MAX_LEN]),
+    )
+    ask_id = inserted_row_id(cursor)
+    conn.execute(
+        "INSERT OR IGNORE INTO ask_tags (ask_id, tag_id) SELECT ?, t.tag_id FROM goal_activities ga "
+        "JOIN activity_tags t ON t.activity_id = ga.activity_id WHERE ga.goal_id = ?",
+        (ask_id, goal_id),
+    )
+    return ask_id
+
+
 def add_judgment_embeddings(conn: sqlite3.Connection, ask_ids: list[int]) -> None:
     """その場で決めた判断の ask に問いの embedding を足す（commit 後に呼ぶ。失敗しても止めない）。"""
     if not ask_ids:
@@ -1966,6 +2007,7 @@ def withdraw_ask_with_conn(
 
     conn.execute("SAVEPOINT withdraw_ask")
     try:
+        _revive_if_user_returned(conn, ask_id, session_id)
         cursor = conn.execute(
             """
             UPDATE asks

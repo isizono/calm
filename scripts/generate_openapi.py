@@ -83,6 +83,7 @@ TOOL_TAGS: dict[str, str] = {
     "report_signal": "misc",
     "update_signal": "misc",
     "audit_workflow": "misc",
+    "check_fixes": "misc",
     "roll_dice": "misc",
     "pull_precedents": "misc",
     "detect_reask_candidates": "misc",
@@ -94,6 +95,7 @@ TOOL_TAGS: dict[str, str] = {
     "get_feedback_entries": "feedback",
     "write_feedback_entry": "feedback",
     "add_feedback_note": "feedback",
+    "get_mechanism_status": "misc",
     "get_skill_cards": "skill_card",
     "write_skill_card": "skill_card",
 }

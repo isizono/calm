@@ -485,6 +485,19 @@ def _question_words(question: str) -> tuple[str, set[str]]:
     return line, {w.lower() for w in _concepts(line) + _short_words(line)}
 
 
+def asks_again(question: str, request: str) -> bool:
+    """新しい依頼の文が、前の問いをもう一度聞いているか。前の問いの語の7.5割以上と番号がすべて入っているかで見る。"""
+    line, words = _question_words(question)
+    # 「設定変更」のように別の語とつながって書かれることもあるので、文の中にあるかで見る
+    lowered = request.lower()
+    hit = [w for w in words if w in lowered]
+    return (
+        len(hit) >= _MIN_WORDS
+        and len(hit) / len(words) >= _AUTO_MIN_RATIO
+        and set(re.findall(r"\d+", line)) <= set(re.findall(r"\d+", request))
+    )
+
+
 def _was_delivered(conn: sqlite3.Connection, session_id: str | None, decision_id: int) -> bool:
     """その決定が、この窓の検索・取得・添付の結果に出ていたか。"""
     if not session_id:

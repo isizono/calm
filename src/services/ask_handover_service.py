@@ -17,6 +17,12 @@ from src.services.readable_id import strip_entity_id_inplace
 RECENT_SETTLED_DAYS = 7
 QUESTION_PREVIEW_CHARS = 80
 SETTLED_DETAIL_CHARS = 80
+# 拾い手のいない回答を引き取る手順
+ORPHAN_STEPS = (
+    "get_asks(ids=[...], status=null)で回答を読み、"
+    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
+    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）"
+)
 
 
 def _preview(text: str | None, limit: int) -> str:
