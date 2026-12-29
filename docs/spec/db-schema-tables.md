@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0115）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0121）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -776,6 +776,42 @@ CREATE TABLE feedback_bootstrap_seen (
 
 </details>
 
+### feedback_deliveries
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| entry_id | INTEGER | NO | — | — |
+| session_id | TEXT | NO | — | — |
+| timing | TEXT | NO | — | — |
+| fingerprint | TEXT | YES | — | — |
+| target | TEXT | YES | — | — |
+| later_calls | INTEGER | NO | `0` | — |
+| outcome | TEXT | YES | — | — |
+| delivered_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_feedback_deliveries_delivered` ON `feedback_deliveries`(delivered_at)
+- `idx_feedback_deliveries_undecided` ON `feedback_deliveries`(session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE feedback_deliveries (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id      INTEGER NOT NULL REFERENCES feedback_entries(id),
+    session_id    TEXT NOT NULL,
+    timing        TEXT NOT NULL CHECK (timing IN ('utterance', 'tool_fail', 'pre_tool', 'output')),
+    fingerprint   TEXT,
+    target        TEXT,
+    later_calls   INTEGER NOT NULL DEFAULT 0,
+    outcome       TEXT CHECK (outcome IS NULL OR outcome IN ('stopped', 'fixed', 'unchanged', 'unknown')),
+    delivered_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
 ### feedback_entries
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -792,6 +828,8 @@ CREATE TABLE feedback_bootstrap_seen (
 | deleted_at | TIMESTAMP | YES | — | — |
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| reviewed_delivered | INTEGER | NO | `0` | — |
+| reviewed_overridden | INTEGER | NO | `0` | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -813,7 +851,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))
@@ -1328,6 +1366,26 @@ CREATE TABLE materials (
     content TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now'))
 , source TEXT NOT NULL DEFAULT 'unknown', updated_at TIMESTAMP, retracted_at TIMESTAMP NULL)
+```
+
+</details>
+
+### mechanism_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| item | TEXT | NO | — | PK |
+| shown_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE mechanism_notices (
+    item      TEXT PRIMARY KEY,
+    shown_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
 ```
 
 </details>

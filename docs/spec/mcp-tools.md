@@ -343,6 +343,54 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 
 起こせる窓の無い相手（窓が無い・閉じた・無人実行・hookの無いつなぎ方・待機切れ・待機しておらず10分以上使われていない窓）は、書いた窓への返事待ちの文に理由つきで出し、書いた窓が代わりに確かめて相手の作業のトピックに書き置きするよう頼む。書いた窓の返事が済んでいる決定（人が置き換えた決定）では、同じ文を`add_decisions`の`conflict_check.unreachable`に入れる。
 
+### 2.45 get_mechanism_status
+
+CALMの仕組みごとの状態を、呼ばれたときにその場で組んで返す。0件が「壊れている」「切ってある」「届かない」「場面が来ていない」のどれなのかを見分け、外すか直すかを決めるために使う。読み取り専用。
+
+引数: `name`（1つに絞る。無い名前は`NOT_FOUND`で、ある名前を返す）、`days`（数える期間。既定30、1〜180。外れると`VALIDATION_ERROR`）。
+
+返り値: `{connection: {kind, label}, days, telemetry, mechanisms: [...], lessons?, upkeep: [{what, how}], note}`
+
+`mechanisms`の1件:
+- `name`・`label`・`enabled`・`switch`（切り替えのある仕組みだけ。入れ方）
+- `reaches_this_connection`: 今のつなぎ方で届くか。`connection.kind`は`remote`（リモートサーバー）・`hookless`（起動器を通らないHTTPの接続）・`claude_code`・`codex`・`local`（手元で種類が分からない）
+- `counting`: 数えているか。`false`なら以下の数のキーは無い（0件とは書かない）
+- `last_run_at`・`delivered: {recent, total, recent_by: {human, automatic, unknown}}`・`used: {recent, total}`（使われたかを残していなければ`null`）。`recent`は`days`日の間の数。`recent_by`は届いた先の窓で分ける。`human`は人の発話があった窓、`automatic`は無人実行・サブエージェントと自動で動いた分、`unknown`はどちらとも言えない窓
+- `enough_data`: 期間内に20回以上届いたか。`false`の間は外す判断に使わない
+- `zero_reason`・`detail`: 期間内に0件のとき、または数えていないときの訳
+- `not_counted_on`: 数に入っていないつなぎ方
+
+`switched_off`と`not_reachable`を先に当て、どちらでもなければ残りから1つ選ぶ:
+
+| 値 | 意味 |
+|---|---|
+| `switched_off` | 切ってある |
+| `not_reachable` | 今のつなぎ方では届かない |
+| `not_counted` | 数えていない（回数を残していない仕組みと、利用の記録を切っている仕組み。教訓は、配達1回ごとの記録を始めてからまだ1件も配っていないとき） |
+| `unexplained` | 使う場面はあったのに動いた跡が無い（壊れている疑い）。hookの仕組みでは、手元のClaude Codeの窓が使われているのにhookが動いた跡が無いとき |
+| `no_occasion` | 使う場面が来ていない |
+
+数の出どころ:
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`close-answers`
+- 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
+- 数えていない: `new-records`・`rule-updates`・`preblock`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
+
+ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`だけは、最近動いた跡があれば有効とみなす）。
+
+**教訓の結末**（`lessons`の`outcomes`。`name="lessons"`なら教訓1件ごとの`lessons`にも付く）: `stopped`（やめた）・`fixed`（直した）・`unchanged`（そのまま）・`unknown`（不明）。`hooks/feedback_hook.py`が、配った後に同じ窓で次のツールを使う直前に決める。
+- 同じ引数でもう一度なら`unchanged`。狙い（ファイルのパス、コマンドの最初の2語、ほかはツール名）が同じで引数が違えば`fixed`、ただし止める教訓にまた当たるなら`unchanged`。狙いの違う呼び出しが5回続いたら`stopped`
+- 発話と自分の出力文に届く教訓は、従ったかをツールの使い方から見られないので、いつも`unknown`。決まる前に窓が終わった分も`unknown`
+- 言い換えただけのコマンドを`fixed`と取り違えるなど、誤ることがある
+- 教訓ごとの`since_review`は、最後に`write_feedback_entry`で直したか`add_feedback_note(kind="note")`で見直しを残した後の回数。直した後に減ったかはここで見る
+
+**手入れする物**（`upkeep`）: 配達が0件というだけでは載せない。
+- 止める教訓が、手入れの後20回以上届いて半分を超えて押し切られている
+- 躓きのノートが1日以上見直されていない教訓がある
+- 手順カードが、直してから20回以上案内されて一度も開かれていない
+- 前は動いていた教訓のhookが、手元のClaude Codeの窓で7日動いていない
+
+**1行の知らせ**（`mechanism_notice`）: 手入れする物があれば、作業を開いた応答（`check_in`・`add_activity`の中のcheck_in）と新着の付いた応答の先頭に1行置く。全体で1週間に1行だけで、まだ知らせていない物から順に出す。サブエージェント・無人実行・記録だけの窓には出さない。どのつなぎ方でも届く。
+
 ## 3. 共通エンティティ型
 
 ### 3.2 Decision

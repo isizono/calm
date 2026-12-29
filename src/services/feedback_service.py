@@ -390,7 +390,8 @@ def _apply_update(
     normalized = _validate_content(strength, timing, condition)
     conn.execute(
         """UPDATE feedback_entries
-           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, updated_at = CURRENT_TIMESTAMP
+           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, updated_at = CURRENT_TIMESTAMP,
+               reviewed_delivered = delivered_count, reviewed_overridden = overridden_count
            WHERE id = ?""",
         (body, ref, strength, timing, json.dumps(normalized, ensure_ascii=False), existing["id"]),
     )
@@ -444,7 +445,8 @@ def _apply_create(
         conn.execute(
             """UPDATE feedback_entries
                SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?,
-                   deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
+                   deleted_at = NULL, updated_at = CURRENT_TIMESTAMP,
+                   reviewed_delivered = delivered_count, reviewed_overridden = overridden_count
                WHERE id = ?""",
             (body, ref, strength, timing, condition_json, existing["id"]),
         )
@@ -590,6 +592,13 @@ def add_feedback_note(name: str, kind: str, body: str) -> dict:
             "INSERT INTO feedback_notes (entry_id, kind, body) VALUES (?, ?, ?)",
             (entry_id, kind, body),
         )
+        if kind == "note":
+            # 見直した結果を残したので、手入れの後の回数をここから数え直す
+            conn.execute(
+                "UPDATE feedback_entries SET reviewed_delivered = delivered_count, "
+                "reviewed_overridden = overridden_count WHERE id = ?",
+                (entry_id,),
+            )
         note_row = conn.execute(
             "SELECT id, kind, body, created_at FROM feedback_notes WHERE id = ?", (cur.lastrowid,)
         ).fetchone()

@@ -655,7 +655,9 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `timing='output'`はClaude自身の直前の出力文（前回照合した位置以降にtranscriptへ追記されたassistantのtextブロック）への照合で、次のUserPromptSubmitで届く。`body`のDB上限は100字だが、新規作成と本文を変える更新にはサービス層が50字の上限を掛ける（上限導入前の既存エントリは本文を書き換えるまでそのまま通る）
 - `feedback_output_cursor`（セッションごとのtranscript既読位置byte_offsetとUserPromptSubmitの通し番号。本文は保存しない。transcriptをまだ見ていない間のbyte_offsetは-1）と`feedback_output_cooldowns`（セッション×エントリごとの直近配達時の通し番号）で、`output`と`utterance`の同じエントリを再配達するまでの間隔（5ターン）を空ける。サブエージェントのターンは`session_id`に`:<agent_id>`を付けて親と別に数える
 
-関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing
+- `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
+
+関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_entries`・`feedback_output_cursor`・`feedback_output_cooldowns` 節参照。
 
@@ -825,6 +827,23 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0115_add_close_answers
 
 カラム一覧・インデックス: `db-schema-tables.md` の `close_answers` 節参照。
+
+### 3.49 feedback_deliveries / mechanism_notices
+
+`feedback_deliveries`は教訓を1回配るごとに1行。いつ・どんな窓に届いて、その後どうなったかを数えるために持つ（決め方は`mcp-tools.md` §2.45）。`mechanism_notices`は、手入れの知らせを出した項目と時刻。1週間に1行だけに抑えるために持つ。
+
+補足:
+- `outcome`は`stopped`・`fixed`・`unchanged`・`unknown`。NULLはまだ決まっていない行で、数えるときは`unknown`に入れる
+- 発話・コマンド・引数の本文は持たない。`fingerprint`（引数全体）と`target`（ツール名と、ファイルのパスかコマンドの最初の2語）はSHA-256で、同じ操作かを比べるためだけに使う。ツールに結びつかない配達（発話・出力文）ではNULL
+- `session_id`は会話の識別子。サブエージェントの分は`:<agent_id>`を付けて親と別に数える
+- `later_calls`は、配った後に続いた狙いの違うツール呼び出しの数
+- 180日より古い行は、次に教訓を配るときに消す。通算の回数は`feedback_entries`に残る
+- `mechanism_notices.item`は「種類:名前」の形（例: `lesson-overridden:<教訓の名前>`）
+- どちらもエクスポート/インポートでは運ばない
+
+関連 migration: 0121_add_mechanism_status
+
+カラム一覧・インデックス: `db-schema-tables.md` の `feedback_deliveries`・`mechanism_notices` 節参照。
 
 ## 4. 関係メカニズム
 

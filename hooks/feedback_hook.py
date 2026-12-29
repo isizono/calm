@@ -15,6 +15,9 @@ mode値が不正のいずれも mode='off' 相当としてfail-open（何も出�
 出さないのは、ノート・エントリの書き込みを促す行（手入れの行・bootstrapの促し）
 だけである（書き込みを禁止されたサブエージェントには実行できないため）。
 
+配った教訓は1回ごとに feedback_deliveries にも残し、その後どうなったか（結末）を、
+次のツール実行の直前（PreToolUse）に決める。_settle_outcomes を参照。
+
 配達・押し切りで数えるのは delivered_count・overridden_count だけで、updated_at は
 動かさない（updated_at はエントリを書き換えた時刻として残す）。
 UserPromptSubmitでは、agent_typeの有無に関わらず、プロンプトが人間の発話でない
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -58,6 +62,11 @@ OUTPUT_BUDGET_CHARS = 600
 # UserPromptSubmitの回数。同じ話題が続くあいだ毎ターン同じ文が出て、読み飛ばされる
 # ようになるのを抑える。1回きりにはしない（圧縮で文脈から消えた後も届くように）。
 COOLDOWN_TURNS = 5
+
+# 配った教訓と狙いの違うツール呼び出しがこの回数続いたら、その操作をやめたとみなす
+STOPPED_AFTER_CALLS = 5
+# 配達1回ごとの行を残す日数。教訓ごとの通算の回数は feedback_entries に残る
+DELIVERY_KEEP_DAYS = 180
 
 BOOTSTRAP_MESSAGE = (
     "躓いた・エラーに遭遇したら、get_feedback_entriesで既存を確かめ、"
@@ -163,6 +172,87 @@ def _deliver(conn: sqlite3.Connection, session_id: str, prompt_id: str, shown: l
             "INSERT OR IGNORE INTO feedback_turn_marks (session_id, prompt_id, entry_id) VALUES (?, ?, ?)",
             (session_id, prompt_id, entry["id"]),
         )
+
+
+# ---------------------------------------------------------------------------
+# 配った後の結末
+# ---------------------------------------------------------------------------
+
+_COMMAND_PREFIX_RE = re.compile(r"""\s*(?:cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;|\n)|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)""")
+
+
+def _target(tool_name, tool_input: dict) -> str:
+    """同じことをやり直しているかを比べるための、操作の狙いのハッシュ。
+
+    ファイルを扱うツールはパス、シェルは先頭のcdと環境変数を除いたコマンドの最初の2語、
+    ほかはツール名だけで見る。
+    """
+    subject = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+    command = tool_input.get("command")
+    if not subject and isinstance(command, str):
+        while match := _COMMAND_PREFIX_RE.match(command):
+            command = command[match.end():]
+        subject = " ".join(w for w in command.split()[:2] if not w.startswith("-"))
+    return hashlib.sha256(f"{tool_name}\n{subject}".encode()).hexdigest()
+
+
+def _record_deliveries(
+    conn: sqlite3.Connection, key: str, entries: list[sqlite3.Row], tool_name=None, tool_input: dict | None = None
+) -> None:
+    """配達を1回ごとに残す。ツールの呼び出しに結びつかない配達は、後を見られないので最初から不明にする。
+
+    表がまだ無い（hookだけ先に新しくなった）間は何も残さず、配達はいつもどおり行う。
+    """
+    fingerprint: str | None = None
+    target: str | None = None
+    outcome: str | None = "unknown"
+    if tool_input is not None:
+        fingerprint, target, outcome = _fingerprint(tool_input), _target(tool_name, tool_input), None
+    try:
+        conn.executemany(
+            "INSERT INTO feedback_deliveries (entry_id, session_id, timing, fingerprint, target, outcome) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(e["id"], key, e["timing"], fingerprint, target, outcome) for e in entries],
+        )
+        conn.execute(
+            "DELETE FROM feedback_deliveries WHERE delivered_at < datetime('now', ?)", (f"-{DELIVERY_KEEP_DAYS} days",)
+        )
+    except sqlite3.OperationalError as e:
+        print(f"feedback_hook.py: delivery not recorded: {e}", file=sys.stderr)
+
+
+def _settle_outcomes(conn: sqlite3.Connection, key: str, tool_name, tool_input: dict, hit_ids: set[int]) -> None:
+    """同じ窓でまだ決まっていない結末を、これから実行するツール呼び出しから決める。
+
+    - 同じ引数でもう一度: そのまま
+    - 狙いは同じで引数が違う: 止める教訓にまた当たるなら そのまま、当たらなければ 直した
+    - 狙いの違う呼び出しが続いた: やめた
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, entry_id, fingerprint, target, later_calls FROM feedback_deliveries "
+            "WHERE session_id = ? AND outcome IS NULL",
+            (key,),
+        ).fetchall()
+        if not rows:
+            return
+        fingerprint, target = _fingerprint(tool_input), _target(tool_name, tool_input)
+        for row in rows:
+            outcome = None
+            if row["fingerprint"] == fingerprint:
+                outcome = "unchanged"
+            elif row["target"] == target:
+                outcome = "unchanged" if row["entry_id"] in hit_ids else "fixed"
+            elif row["later_calls"] + 1 >= STOPPED_AFTER_CALLS:
+                outcome = "stopped"
+            conn.execute(
+                "UPDATE feedback_deliveries SET outcome = ?, later_calls = later_calls + 1 "
+                "WHERE id = ? AND outcome IS NULL",
+                (outcome, row["id"]),
+            )
+        conn.commit()
+    except sqlite3.OperationalError as e:
+        print(f"feedback_hook.py: outcome not recorded: {e}", file=sys.stderr)
 
 
 def _mark_key(event: dict, session_id: str) -> str:
@@ -356,6 +446,7 @@ def _handle_user_prompt_submit(harness, event: dict) -> None:
 
         delivered = shown + shown_output
         _deliver(conn, key, prompt_id, delivered)
+        _record_deliveries(conn, key, [entry for entry, _ in delivered])
         _start_cooldown(conn, key, delivered, turn_seq)
         conn.commit()
         if not shown and not shown_output:
@@ -442,6 +533,9 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
 
         if shown:
             _deliver(conn, _mark_key(event, session_id), prompt_id, shown)
+            _record_deliveries(
+                conn, _mark_key(event, session_id), [entry for entry, _ in shown], tool_name, tool_input
+            )
         conn.commit()
 
         if shown:
@@ -517,6 +611,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
             e for e in entries
             if _matches(e, timing="pre_tool", tool_name=tool_name, tool_input=tool_input, cwd=event.get("cwd"))
         ]
+        _settle_outcomes(conn, _mark_key(event, session_id), tool_name, tool_input, {e["id"] for e in hit})
         if not hit:
             harness.emit_empty()
             return
@@ -562,6 +657,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
                 "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
                 (entry["id"],),
             )
+        _record_deliveries(conn, _mark_key(event, session_id), [entry for entry, _ in shown], tool_name, tool_input)
         conn.commit()
 
         reason = "\n".join(text for _, text in shown)
