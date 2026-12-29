@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0142）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0143）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -943,6 +943,8 @@ CREATE TABLE feedback_bootstrap_seen (
 | outcome_unchanged | INTEGER | NO | `0` | — |
 | reviewed_delivered | INTEGER | NO | `0` | — |
 | reviewed_overridden | INTEGER | NO | `0` | — |
+| attached_count | INTEGER | NO | `0` | — |
+| last_attached_at | TIMESTAMP | YES | — | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -964,7 +966,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0, attached_count INTEGER NOT NULL DEFAULT 0, last_attached_at TIMESTAMP,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))
@@ -1144,6 +1146,97 @@ CREATE TABLE feedback_turn_marks (
     created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (session_id, prompt_id, entry_id)
 )
+```
+
+</details>
+
+### feedback_vec
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | — | YES | — | — |
+| embedding | — | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE VIRTUAL TABLE feedback_vec USING vec0(
+  embedding float[384] distance_metric=cosine
+)
+```
+
+</details>
+
+### feedback_vec_chunks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| chunk_id | INTEGER | NO | — | PK |
+| size | INTEGER | NO | — | — |
+| validity | BLOB | NO | — | — |
+| rowids | BLOB | NO | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_chunks"(chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,size INTEGER NOT NULL,validity BLOB NOT NULL,rowids BLOB NOT NULL)
+```
+
+</details>
+
+### feedback_vec_info
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| key | TEXT | NO | — | PK |
+| value | ANY | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_info" (key text primary key, value any)
+```
+
+</details>
+
+### feedback_vec_rowids
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | INTEGER | NO | — | PK |
+| id | — | YES | — | — |
+| chunk_id | INTEGER | YES | — | — |
+| chunk_offset | INTEGER | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id,chunk_id INTEGER,chunk_offset INTEGER)
+```
+
+</details>
+
+### feedback_vec_vector_chunks00
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | — | NO | — | PK |
+| vectors | BLOB | NO | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 ```
 
 </details>

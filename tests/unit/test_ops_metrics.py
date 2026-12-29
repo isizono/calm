@@ -269,12 +269,13 @@ class TestPullAndMisappliedMetrics:
     def test_without_packages_file_returns_count_only(self, temp_db):
         ss.record_signal("precedent_miss", "missed decision 9", source="agent",
                           context={"missed_ids": [{"type": "decision", "id": 9}]})
+        ss.record_signal("precedent_miss", "遠隔の窓の申し出", source="agent", context={"without_launcher": True})
         ss.record_signal("precedent_misapplied", "decision 1 out of scope", source="agent",
                           context={"cited_id": {"type": "decision", "id": 1}})
 
         metrics = compute_metrics(temp_db, window_days=None, packages=None)
 
-        assert metrics["pull"] == {"miss_count": 1, "no_writer_code": True}
+        assert metrics["pull"] == {"miss_count": 1, "remote_miss_count_at_least": 1, "no_writer_code": True}
         assert metrics["precedent_misapplied"] == {"misapplied_count": 1, "no_writer_code": True}
         text = format_text(metrics)
         assert "率は算出不可" in text

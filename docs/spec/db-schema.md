@@ -126,6 +126,7 @@ erDiagram
 | `ask_requesters` | — | ask ↔ 要求元session_id junction（UNION蓄積） |
 | `ask_tags` | — | ask ↔ tag junction |
 | `ask_vec` | — | asks と rowid 連動する sqlite-vec 仮想テーブル（384次元、cosine距離） |
+| `feedback_vec` | — | feedback_entries と rowid 連動する sqlite-vec 仮想テーブル（384次元、cosine距離） |
 | `injection_telemetry` | — | 記録=クエリ添付（記録系ツールの関連既存記録top3提示）の追随カウンタ present側台帳 |
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
@@ -670,7 +671,9 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
 - `outcome_stopped`・`outcome_fixed`・`outcome_unchanged`は、最後の手入れの後の結末の回数。手入れで0に戻す（決め方は`mcp-tools.md` §2.45）
 
-関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status
+- `attached_count`・`last_attached_at`は、起動器を通らない窓が作業を開いた応答に添えた回数と最後の時刻（`mcp-tools.md` §4.1ac）。添えた後の結末は見られないので`delivered_count`には混ぜない
+
+関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status, 0143_add_feedback_vec
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_entries`・`feedback_output_cursor`・`feedback_output_cooldowns` 節参照。
 
@@ -1104,6 +1107,18 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0142_add_record_validity
 
 カラム一覧・インデックス: `db-schema-tables.md` の `record_validity` 節参照。
+
+### 3.63 feedback_vec
+
+教訓を意味の近さで引くための仮想テーブル（rowid = `feedback_entries.id`）。埋め込む文は名前（ハイフンを空白に替えたもの）・本文・`ref`で、ノートは入れない。
+
+補足:
+- 仮想テーブルは外部キーを持てない。教訓の作成・文の変更・削除・復活のたびに、サービス層が古い行を消して作り直す（削除済みの教訓の行は持たない）
+- 埋め込みを作れなかった教訓と、0143より前からある教訓の分は、サーバーが埋め込みサーバーに繋がったときのバックフィルが埋める
+
+関連 migration: 0143_add_feedback_vec
+
+カラム一覧・インデックス: `db-schema-tables.md` の `feedback_vec` 節参照。
 
 ## 4. 関係メカニズム
 
