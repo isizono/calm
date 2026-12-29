@@ -32,6 +32,10 @@
 | stop_reason_source | TEXT | YES | `NULL` | — |
 | stop_reason_at | TEXT | YES | `NULL` | — |
 | last_read_log_id | INTEGER | YES | `NULL` | — |
+| stop_check_target | TEXT | YES | `NULL` | — |
+| stop_check_done | TEXT | YES | `NULL` | — |
+| stop_check_seen | TEXT | YES | `NULL` | — |
+| stop_checked_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_activities_status` ON `activities`(status)
@@ -51,7 +55,7 @@ CREATE TABLE "activities" (
     CHECK (closed_by IS NULL
            OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
     CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
-    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL)
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL)
 ```
 
 </details>
@@ -1127,6 +1131,10 @@ CREATE TABLE goal_activities (
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | checked_at | TIMESTAMP | YES | — | — |
 | checked_by | TEXT | YES | — | — |
+| check_target | TEXT | YES | `NULL` | — |
+| check_done | TEXT | YES | `NULL` | — |
+| check_seen | TEXT | YES | `NULL` | — |
+| check_passed_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_goal_conditions_goal` ON `goal_conditions`(goal_id)
@@ -1147,7 +1155,7 @@ CREATE TABLE "goal_conditions" (
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     checked_at        TIMESTAMP,
-    checked_by        TEXT CHECK (checked_by IS NULL OR checked_by IN ('claude', 'human')),
+    checked_by        TEXT CHECK (checked_by IS NULL OR checked_by IN ('claude', 'human')), check_target TEXT DEFAULT NULL, check_done TEXT DEFAULT NULL, check_seen TEXT DEFAULT NULL, check_passed_at TIMESTAMP DEFAULT NULL,
     CHECK (state <> 'satisfied' OR last_satisfied_at IS NOT NULL),
     CHECK (state <> 'waived' OR LENGTH(TRIM(COALESCE(note, ''))) > 0),
     CHECK ((bound_type IS NULL) = (bound_id IS NULL))

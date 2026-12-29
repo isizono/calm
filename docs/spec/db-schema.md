@@ -170,9 +170,10 @@ erDiagram
 - closed_at・closed_by・closed_reason は 0077 で追加。goal機構（§3.28-3.30）の judge_goal・update_goal（差し戻し）・update_activity が、activityが最後にどう閉じたか（誰の意思で・なぜ）を記録するための列。3列とも NULL 許容の ADD COLUMN で、既存行は NULL のまま始まる。closed_by の CHECK が closed_at を参照するため、closed_at を先に追加する
 - closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査、30日以上動きの無い止まった作業、60日以上動きの無い開発の作業、子がどれも完了せずに閉じた自動の束を、サーバーが check_in の応答を組むときに自動で閉じた場合に書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 - stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
+- stop_check_target・stop_check_done・stop_check_seen・stop_checked_at は 0131 で追加（§3.54）
 - last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -603,12 +604,13 @@ goalの終わりを判定する材料の1行。真偽が付く文、担い手（
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
 - `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
 - 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）。人の条件は、記録のretractと同じ書き込みでopenに戻して束縛を外すので、崩れとしては残らない
-- 人の条件が`satisfied`でも、答えの入ったaskか記録（decision/log/material）に束縛されていなければ「人の答え未確認」と読み出し時に導く（列は持たない）。judge_goalのachievedを拒む
+- check_target・check_done・check_seen・check_passed_at は、済んだと分かる確かめ方と見た結果（§3.54）。check_targetのある条件は、担い手を問わず、見て確かめるまで未確認と導く
+- 確かめ方の無い人の条件が`satisfied`でも、答えの入ったaskか記録（decision/log/material）に束縛されていなければ「人の答え未確認」と読み出し時に導く（列は持たない）。judge_goalのachievedを拒む
 - `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。judge_goalが判定時に残りのopenの条件をwaivedにするときも、状態を変えた確認として判定の時刻と判定者（session→claude、human→human）を書く。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
 
-関連 migration: 0077_add_goals / 0095_goal_conditions_bound_records_checked（bound_typeにlog/materialを追加、checked_at/checked_byを追加。CHECK変更のためテーブル再作成）
+関連 migration: 0077_add_goals / 0095_goal_conditions_bound_records_checked（bound_typeにlog/materialを追加、checked_at/checked_byを追加。CHECK変更のためテーブル再作成） / 0131_add_done_checks（check_target・check_done・check_seen・check_passed_at追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions` 節参照。
 
@@ -906,6 +908,27 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0130_add_ask_type_lines
 
 カラム一覧・インデックス: `db-schema-tables.md` の `asks` 節参照。
+
+### 3.54 待ちの確かめ方の列（goal_conditions / activities）
+
+待ちに「何を見れば済んだと分かるか」と見た結果を持たせる列。表は足さず、待ちの正本であるgoal_conditionsと、activitiesの止まっている理由に置く（使い方は`mcp-tools.md` §4.1s）。
+
+| 意味 | goal_conditions | activities（止まっている理由） |
+|---|---|---|
+| 見る対象 | check_target | stop_check_target |
+| 済んだ印 | check_done | stop_check_done |
+| 最後に見て分かったこと | check_seen | stop_check_seen |
+| 最後に見た時刻 | checked_at（既存） | stop_checked_at |
+| 見て済みと確かめた時刻 | check_passed_at | —（消すので持たない） |
+
+補足:
+- どれもNULL許容のADD COLUMNで、既存行はNULLのまま始まる。対象と印を両方書くことはサービス層で守る
+- `check_passed_at`が`last_satisfied_at`より前か無い条件は、済みでも未確認と読み出し時に導く。見ずに済みにする経路がどれだけ増えても、`last_satisfied_at`が進むので確かめ直しになる
+- 確かめ方を替えると、前の対象について見た結果（`check_seen`・`check_passed_at`）は消す。止まっている理由を消す・替えると4列ともNULLに戻す
+
+関連 migration: 0131_add_done_checks
+
+カラム一覧・インデックス: `db-schema-tables.md` の `goal_conditions`・`activities` 節参照。
 
 ## 4. 関係メカニズム
 

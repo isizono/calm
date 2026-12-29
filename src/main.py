@@ -529,6 +529,11 @@ from src.middleware.mechanism_notice_middleware import (  # noqa: E402
 
 mcp.add_middleware(MechanismNoticeMiddleware())
 
+# 作業を開いた応答と人に聞く直前の応答の先頭に、待ちが済んだと分かる確かめ方を置く middleware を登録する
+from src.middleware.done_check_middleware import DoneCheckMiddleware  # noqa: E402
+
+mcp.add_middleware(DoneCheckMiddleware())
+
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
 
@@ -661,6 +666,8 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
+        - reflect (dict): 仕組みを外す・変える決定に付ける {target: 反映されたか見る対象, done: 済んだ印,
+          activity_id?(省略時は開いている作業)}。確かめる条件をそのgoalに足す
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
@@ -1428,6 +1435,7 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    stop_check: dict | None = None,
     human_answer: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
@@ -1450,6 +1458,8 @@ def update_activity(
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
+        stop_check: human・externalなら付ける{target: 見る対象, done: 済んだ印}。
+            見たら{seen: 見たもの}（消す・替えるときは必須）
         human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
             hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
 
@@ -1477,7 +1487,7 @@ def update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
-        stop_reason=stop_reason, stop_holder=stop_holder,
+        stop_reason=stop_reason, stop_holder=stop_holder, stop_check=stop_check,
         before_close=answer.check,
     )
     if "error" not in result:
@@ -1522,8 +1532,9 @@ def set_goal(activity_id: int, goal: dict | None, replace: bool = False) -> dict
               新規作成して紐づける。条件は {"statement": str,
               "actor": "claude"|"human"|"external",
               "bound": {"type": "activity"|"decision"|"ask"|"log"|"material", "id": int} | None,
-              "state": "open"|"satisfied"|"waived"(既定open), "note": str | None}。
-              waivedはnote必須
+              "state": "open"|"satisfied"|"waived"(既定open), "note": str | None,
+              "check": {"target": 見る対象, "done": 済んだ印}}。waivedはnote必須。
+              checkは人・外の手作業を待つ条件に付ける
             - {"goal_id": int} 既存の未判定goalに紐づける(複数activityにまたがるgoal)
             - {"waiver": str} 終了条件は不要と記録する(理由)
             - None 紐づけ・不要印を外して未定義に戻す
@@ -1556,8 +1567,9 @@ def update_goal(
         状態を書く(checked_atも更新。checked_byは"claude"既定|"human")。waivedはnote必須。
         human/externalの条件をsatisfiedにするには束縛(答えの記録)か空でないnoteが要る。
         humanは答えたaskか答えの記録に束縛しないと達成と判定できない。
-        {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録
-      - {"op": "edit", "id", "actor"?, "bound"?} 担い手・束縛を変える(文は変えない)
+        {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録。
+        checkのある条件はどちらも"seen"(targetを見て分かったこと。人の言葉ではない)が必須
+      - {"op": "edit", "id", "actor"?, "bound"?, "check"?} 担い手・束縛・確かめ方を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる(同じopの2回はVALIDATION_ERROR)。
     答えを書いた記録で閉じるならadd_logs/add_decisionsのresolvesが1回で済む。
 
@@ -1593,7 +1605,7 @@ def judge_goal(
     """Choose: goalの終了を明示的に判定して閉じたいとき（judge and close a goal as achieved or failed）。紐づく未完了のactivityも
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
-    残っている・satisfiedが0件・崩れた条件や人の答え未確認の条件があると拒否するので、先に
+    残っている・satisfiedが0件・崩れた条件や未確認の条件があると拒否するので、先に
     update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
     残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
@@ -1646,8 +1658,7 @@ def get_goal(
             ...}}
 
     logs_since_created: このgoalに紐づく全activityが直接属するtopicへ、goalの
-        created_at以降に付いた(取り消されていない)ログの件数(count)と基準時刻
-        (since)。goalが見つかったときは常に付く(undefined/not_needed/エラー時は無い)
+        created_at以降に付いた(取り消されていない)ログの件数(count)と基準時刻(since)
     """
     return goal_service.get_goal(goal_id=goal_id, activity_id=activity_id, handle=handle)
 
@@ -2158,28 +2169,16 @@ def suggest_destabilized_candidates(
     include_already_resolved: bool = False,
 ) -> dict:
     """
-    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
 
-    候補は「(a) sourceとtag集合が重なるnon-retract decision」と「(b) sourceが属するtopicの
-    embedding近傍topicに属するnon-retract decision」の和集合。各候補についてtag重なり
-    （Jaccard係数）とembedding類似度（近傍topic routingのdistanceを正規化）、および
-    同一topicボーナス（same_topic_bonus）を合成したスコア降順で返す。embeddingサーバー
-    停止時は例外にせず、embedding近傍チャネル(b)のみを無効化してタグ一致チャネル(a)の
-    候補をmode="tag_only"で返し続ける（縮退してもゼロ件にはしない）。
-
-    実際にdestabilizesエッジを張るかどうかは呼び出し側の判断。候補を吟味した上で別途
-    add_relation(relation_type="destabilizes")を呼ぶこと。本ツール単体の呼び出しでは
-    decision_supersedes等への書き込みは一切発生しない。
-
-    精度の限界: 上位に来るのは主にsourceとタグ重複が大きいdecision。タグ重複の薄い
-    間接的な影響decisionは拾いにくいため、監査(audit skill)の代替ではなく初手の
-    絞り込みアシストとして使うこと。
+    sourceとタグが重なるdecisionと、近いtopicのdecisionを、スコア降順で返す（docs/spec/mcp-tools.mdの3.2節）。
+    候補を吟味し、張ると決めたらadd_relation(relation_type="destabilizes")を呼ぶ。
+    タグの重なりが薄い間接的な影響は拾いにくい。監査(audit skill)の代わりではなく初手の絞り込みに使う。
 
     Args:
         source_decision_id: 軸変更decisionのID
         k: 返す候補数の上限（既定20）
-        include_already_resolved: Trueのとき、既にresolve_destabilizationで解消済みの
-            候補も含める（既定False。解消済みは除外し、同じdecisionを何度も提示しない）
+        include_already_resolved: resolve_destabilizationで解消済みの候補も含める（既定False）
 
     Returns:
         {"candidates": [{"decision_id", "title", "score", "match_reason",

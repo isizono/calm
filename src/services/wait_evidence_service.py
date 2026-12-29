@@ -37,6 +37,9 @@ relationsで2段以内にある記録。待ち始めから6時間以内の記録
 （待ちを言い直している）、かつ待ちを表す語（待ち・未確認・残り など）を含む記録も除く
 （実例: 親goalの状況報告が「残りは人の条件（朝用スクリプトの実行・再起動・サスペンド
 再試験）待ち」と書いていた。解消の証拠になった記録は、項目の文の語を半分程度しか含まない）。
+
+見る対象（check_target）が書かれた待ちには、文の語ではなくその対象に触れている記録だけを当てる
+（_records_naming_target）。期間・同じスレッド・言い直しの除外は同じ。
 """
 from __future__ import annotations
 
@@ -46,9 +49,10 @@ import math
 import re
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+from src.services import check_target
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
@@ -125,7 +129,8 @@ class WaitItem:
     text は項目そのものの文（askの問い・条件の文）、context は語を補う文脈（活動の題名）。
     since は待ち始めの時刻（askは初出、条件は最終更新）。thread_activity_ids は項目が属する
     活動で、そこから2段以内の記録を同じスレッドとして除く。require_subject は、文脈の
-    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。
+    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。target は、待ちに書かれた
+    見る対象。あれば文の語ではなく、その対象に触れている記録だけを当てる。
     """
 
     key: tuple[str, int]
@@ -134,6 +139,7 @@ class WaitItem:
     since: str
     thread_activity_ids: tuple[int, ...]
     require_subject: bool = False
+    target: str | None = None
 
 
 def _concepts(text: str) -> list[str]:
@@ -447,6 +453,41 @@ def _passing(
     }
 
 
+def _records_naming_target(
+    conn: sqlite3.Connection, index: _Index, item: WaitItem, target: str, after: str
+) -> list[dict]:
+    """待ち始めより後の別の記録のうち、見る対象に触れているもの（新しい順に最大5件）。
+
+    PRやアドレスはその字面を含む記録だけ、ほかの対象は対象の語を2つ以上（1つしか無ければ1つ）
+    含み、うち1つは珍しい語である記録だけを当てる。
+    """
+    marks = check_target.exact_marks(target)
+    words = marks or [c for c in _concepts(target) if not index.is_stop(c)]
+    matched: dict[tuple[str, int], list[str]] = {}
+    created: dict[tuple[str, int], str] = {}
+    for word in words:
+        for record, created_at in index.hits(word).items():
+            if created_at > after:
+                matched.setdefault(record, []).append(word)
+                created[record] = created_at
+    thread = _thread(conn, item.thread_activity_ids)
+    if not marks:
+        needed = min(_MIN_MATCHED, len(words))
+        matched = {
+            r: ws for r, ws in matched.items() if len(ws) >= needed and any(not index.is_common(w) for w in ws)
+        }
+    live = _passing(conn, index, _plan(index, item), replace(item, require_subject=False), thread, matched)
+    if marks:
+        live = {
+            r: e for r, e in live.items()
+            if any(check_target.names_mark(e[0] + "\n" + e[1], m) for m in marks)
+        }
+    return [
+        {"type": r[0], "id_raw": r[1], "title": _short(live[r][0]), "created_at": created[r], "matched": matched[r]}
+        for r in sorted(live, key=lambda r: (created[r], r), reverse=True)[:MAX_RECORDS]
+    ]
+
+
 def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[tuple[str, int], list[dict]]:
     """待ち項目ごとに、待ち始めより後の別の記録を最大5件返す（手順はモジュールのdocstring）。
     見つからない項目はキーごと含めない。
@@ -462,10 +503,14 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
 
     result: dict[tuple[str, int], list[dict]] = {}
     for item in items:
+        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
+        if item.target is not None:
+            if named := _records_naming_target(conn, index, item, item.target, after):
+                result[item.key] = named
+            continue
         plan = _plan(index, item)
         if not plan.own:
             continue
-        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
         matched: dict[tuple[str, int], list[str]] = {}
         created: dict[tuple[str, int], str] = {}
         for concept in plan.all_concepts:
@@ -524,7 +569,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
     placeholders = ",".join("?" * len(condition_ids))
     rows = conn.execute(
         f"""
-        SELECT gc.id, gc.statement, gc.updated_at, g.id AS goal_id, g.statement AS goal_statement
+        SELECT gc.id, gc.statement, gc.updated_at, gc.check_target, g.id AS goal_id, g.statement AS goal_statement
         FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
         WHERE gc.id IN ({placeholders})
         """,
@@ -546,6 +591,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
             since=row["updated_at"],
             thread_activity_ids=tuple(a["id"] for a in activities),
             require_subject=True,
+            target=row["check_target"],
         ))
     return items
 
@@ -1127,6 +1173,20 @@ def waiting_asks_near(conn: sqlite3.Connection, text: str) -> list[int]:
         if len(matched) >= _MIN_MATCHED:
             scored.append((sum(index.idf(c) for c in matched), ask_id))
     return [ask_id for _score, ask_id in sorted(scored, reverse=True)]
+
+
+def texts_near(conn: sqlite3.Connection, question: str, texts: list[str]) -> list[int]:
+    """質問の文と同じ語を持つ文の番号。語の選び方はfind_answersと同じ（珍しい語を1つ以上含むこと）。"""
+    index = _index_for(conn)
+    plan = _question_plan(index, question)
+    needed = min(_MIN_MATCHED, len(plan.own))
+    found = []
+    for i, text in enumerate(texts):
+        lowered = text.lower()
+        shared = [c for c in plan.own if any(form.lower() in lowered for form in _forms(c))]
+        if shared and len(shared) >= needed and plan.rare.intersection(shared):
+            found.append(i)
+    return found
 
 
 def _question_line(question: str) -> str:
