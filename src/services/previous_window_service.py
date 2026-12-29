@@ -65,8 +65,9 @@ def _unrecorded(row: sqlite3.Row | None, cwd: str | None) -> dict | None:
     files = json.loads(row["files"])
     shown = []
     for path in files[:FILES_SHOWN]:
-        inside = cwd is not None and PurePath(path).is_relative_to(cwd)
-        shown.append(str(PurePath(path).relative_to(cwd)) if inside else path)
+        if cwd is not None and PurePath(path).is_relative_to(cwd):
+            path = str(PurePath(path).relative_to(cwd))
+        shown.append(path)
     return _drop_none({
         "writes": row["write_count"],
         "last_write_min": _minutes_since(row["last_write_at"]),
@@ -125,7 +126,8 @@ def build(conn: sqlite3.Connection, activity_id: int, session_id: str | None) ->
     ephemeral = me["id_kind"] == "ephemeral" if me else identity is not None and identity[1] == "ephemeral"
 
     writes = _open_writes(conn, activity_id)
-    writes.pop(my_cli, None)
+    if my_cli is not None:
+        writes.pop(my_cli, None)
     live: list[tuple[sqlite3.Row, dict]] = []
     ended: list[dict] = []
     seen: set[str] = set()
