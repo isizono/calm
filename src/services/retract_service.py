@@ -270,6 +270,11 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                     "error": {"code": "ITEM_ERROR", "message": str(e)},
                 })
 
+        if entity_type == "decision" and success:
+            from src.services import warning_service
+
+            warning_service.refresh_after_retract(conn, success)
+
         conn.commit()
 
         # commit後、search_index再登録したエンティティのembedding/vec_indexを
