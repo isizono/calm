@@ -1,6 +1,6 @@
 """食い違いの警告の返事待ちを、窓の呼び出しの応答の先頭に置く middleware。
 
-返事を書くまで、呼ぶたびに出す（返事を求める押し）。サブエージェントの呼び出しには出さない
+返事を書くまで、呼ぶたびに出す（返事を求める押し。近い決定との関係の欄だけは、求める回数と件数に上限がある）。サブエージェントの呼び出しには出さない
 （宛先は親の窓とその作業）。どんな失敗も応答を壊さない。
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from src.infra.session_identity import (
     get_caller_session_id,
 )
 from src.middleware.response_head import prepend
-from src.services import stop_notice_service, warning_service
+from src.services import near_decision_service, stop_notice_service, warning_service
 
 # リモートサーバー（OAuth のコネクタ・CALM_URL の launcher の受け口）では False にする。そこの窓には
 # 止める指示を運ぶ hook が無い（hook は CALM_URL のとき止める指示を取りに行かない）
@@ -57,7 +57,8 @@ def deliver(session_id: str | None, result: Any, hooks: bool = True, called_at: 
         own = stop_notice_service.own_session_ids(conn, session_id)
         # 起動器が入れ替わった窓が、前の行で自分の出した指示を受け取らないようにする
         items = [i for i in items if i.get("role") == "writer" or i.get("sender_session_id") not in own]
-        followups = stop_notice_service.take_followups(conn, own)
+        items = near_decision_service.to_show(items)
+        followups, _ = stop_notice_service.take_followups(conn, own, stops=not hooks)
         if not items and not followups:
             if read:
                 conn.commit()

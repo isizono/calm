@@ -357,6 +357,158 @@ def test_setting_in_progress_in_the_same_turn_is_not_a_resume(with_child, monkey
     assert _hook(monkeypatch, "cli-c")["permissionDecision"] == "deny"
 
 
+def test_check_in_after_the_human_resumes_reaches_the_stopped_window(with_child, monkeypatch):
+    from src import main
+
+    monkeypatch.setattr(main, "get_caller_session_id", lambda: "win-p")
+    monkeypatch.setattr(main, "get_bridge_session_id", lambda: "win-p")
+    main.update_activity(with_child.parent, status="pending")
+    _hook(monkeypatch, "cli-c")
+    # 止めたのと同じ発話のターンで入り直しても、再開ではない
+    assert "stop_notice" not in main.check_in(with_child.parent)
+    main.update_activity(with_child.parent, status="pending")
+    _later_words(RESUME)
+    assert "再開" in main.check_in(with_child.parent)["stop_notice"]
+    assert RESUME in stop_notice_hook.take("cli-c")
+
+
+def test_in_progress_on_an_activity_that_never_paused_is_not_a_resume(with_child, monkeypatch):
+    """一部だけ止めた作業は進行中のまま。別の話のターンで進行中と書いても、止めた所は再開しない。"""
+    _capture(with_child.parent, description="通知は中断", quote=QUOTE, scope=SCOPE)
+    _hook(monkeypatch, "cli-c")
+    _later_words("集計の列を1つ足して")
+    note = _capture(with_child.parent, status="in_progress", prev_status="in_progress")["note"]
+    assert 'stop_scope="再開"' in note
+    assert stop_notice_hook.take("cli-c") is None
+
+
+def test_rewriting_an_already_paused_activity_is_not_a_new_stop(with_child):
+    _later_words("資料の題を直しておいて")
+    assert _capture(with_child.parent, status="pending", description="d2", prev_status="pending") is None
+    assert _sql("SELECT COUNT(*) FROM warnings") == [(0,)]
+
+
+# ---- 止める語が当たっただけのとき・範囲が広がったとき・見えなくなっただけのとき ----
+
+
+def test_stop_word_with_only_a_description_edit_does_not_stop_children_or_subagents(with_child, monkeypatch):
+    _agent(monkeypatch)
+    _later_words("表はやめて箇条書きにして")
+    note = _capture(with_child.parent, description="箇条書き")["note"]
+    assert "届けていません" in note and "stop_quote=" in note
+    assert _agent(monkeypatch) == {} and _hook(monkeypatch, "cli-c") == {}
+    assert _sql("SELECT COUNT(*) FROM decisions") == [(0,)]
+
+
+def test_description_edit_stops_the_same_activity_first_and_the_rest_when_the_scope_returns(with_child, monkeypatch):
+    _window("win-q", "cli-q", with_child.parent)
+    _agent(monkeypatch)
+    assert "範囲が返るまで届けません" in _capture(with_child.parent, description="中断")["note"]
+    assert _hook(monkeypatch, "cli-q")["permissionDecision"] == "deny"
+    assert _agent(monkeypatch) == {} and _hook(monkeypatch, "cli-c") == {}
+
+    assert "作業「通知」の窓にも届けます" in _capture(with_child.parent, quote=QUOTE, scope=SCOPE)["note"]
+    assert SCOPE in _hook(monkeypatch, "cli-c")["permissionDecisionReason"]
+    assert SCOPE in _agent(monkeypatch)["permissionDecisionReason"]
+
+
+def test_closing_finished_work_with_another_window_does_not_stop_own_subagents(family, monkeypatch):
+    _window("win-q", "cli-q", family.parent)
+    _agent(monkeypatch)
+    _later_words("確認した。これで大丈夫")
+    _capture(family.parent, status="completed")
+    assert _agent(monkeypatch) == {}
+    assert _hook(monkeypatch, "cli-q")["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("wider", [stop_notice_service.SCOPE_ALL, "通知と集計の書き換え"])
+def test_changed_scope_is_denied_again_for_the_window_and_the_subagent(with_child, monkeypatch, wider):
+    _agent(monkeypatch, "ag1", "cli-c")
+    _capture(with_child.parent, status="shelved", quote=QUOTE, scope=SCOPE)
+    _agent(monkeypatch, "ag1", "cli-c")
+    _hook(monkeypatch, "cli-c")
+    _capture(with_child.parent, quote=QUOTE, scope=wider)
+
+    # hookのある窓には、CALMの応答では見せずhookに残す
+    assert _head("win-c") == ""
+    for shown in (_hook(monkeypatch, "cli-c"), _agent(monkeypatch, "ag1", "cli-c")):
+        assert shown["permissionDecision"] == "deny"
+        assert wider in shown["permissionDecisionReason"]
+        assert ("範囲の外は続けて" in shown["permissionDecisionReason"]) == (wider != stop_notice_service.SCOPE_ALL)
+    assert _hook(monkeypatch, "cli-c") == {} and _agent(monkeypatch, "ag1", "cli-c") == {}
+
+
+def test_answering_all_tells_the_subagent_nothing_new(family, monkeypatch):
+    _agent(monkeypatch)
+    _capture(family.parent, status="shelved")
+    _agent(monkeypatch)
+    _capture(family.parent, quote=QUOTE, scope=stop_notice_service.SCOPE_ALL)
+    assert _agent(monkeypatch) == {}
+
+
+def test_short_quote_of_a_new_stop_does_not_rewrite_an_older_one(with_child, monkeypatch):
+    _capture(with_child.parent, status="shelved", quote=QUOTE, scope=SCOPE)
+    _hook(monkeypatch, "cli-c")
+    _later_words("やっぱり全部止めて")
+    _capture(with_child.parent, quote="止めて", scope=stop_notice_service.SCOPE_ALL)
+    assert "やっぱり" not in _sql("SELECT decision FROM decisions ORDER BY id")[0][0]
+    assert _hook(monkeypatch, "cli-c")["permissionDecision"] == "deny"
+
+
+def test_stop_corrected_after_a_withdrawal_in_the_same_turn_is_delivered(with_child, monkeypatch):
+    _capture(with_child.parent, status="shelved")
+    _capture(with_child.parent, scope=stop_notice_service.SCOPE_WITHDRAW)
+    _capture(with_child.parent, quote=QUOTE, scope=SCOPE)
+    assert SCOPE in _hook(monkeypatch, "cli-c")["permissionDecisionReason"]
+
+
+def test_subagent_is_not_told_to_go_on_when_its_window_moves_to_another_activity(family, monkeypatch):
+    other = add_activity("別の仕事", "d", ["domain:test"], check_in=False)["activity_id"]
+    _agent(monkeypatch)
+    _capture(family.parent, status="shelved")
+    _agent(monkeypatch)
+    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-p'", other)
+    assert _agent(monkeypatch) == {}
+    # 戻っても同じ指示をもう一度は出さず、再開は届く
+    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-p'", family.parent)
+    assert _agent(monkeypatch) == {}
+    _later_words(RESUME)
+    _capture(family.parent, status="in_progress")
+    assert "もう効いていません" in _agent(monkeypatch)["additionalContext"]
+
+
+def test_window_in_the_child_that_stops_the_parent_stops_its_own_subagents(family, monkeypatch):
+    _sql("UPDATE sessions SET last_checkin_activity_id = ? WHERE session_id = 'win-p'", family.child)
+    # 止めた窓自身が下の作業を進めているので、窓が見つからないとは言わない
+    assert _capture(family.parent, status="shelved") is None
+    _agent(monkeypatch)
+    _later_words(WORDS + "。急いで")
+    assert "この窓の手伝い役" in _capture(family.parent, status="shelved")["note"]
+    assert _agent(monkeypatch)["permissionDecision"] == "deny"
+
+
+def test_subagent_that_has_not_used_a_tool_yet_is_stopped(family, monkeypatch):
+    _agent(monkeypatch, hook_event_name="SubagentStart")
+    assert "この窓の手伝い役" in _capture(family.parent, status="shelved")["note"]
+    assert _agent(monkeypatch)["permissionDecision"] == "deny"
+
+
+def test_compaction_of_the_window_does_not_make_running_subagents_look_new(family, monkeypatch):
+    _agent(monkeypatch)
+    _capture(family.parent, status="shelved")
+    before = HookState("cli-p").for_agent("ag1").get_agent_seen()
+    HookState.clear_for_source("cli-p", "compact")
+    assert HookState("cli-p").for_agent("ag1").get_agent_seen() == before
+    HookState.clear_for_source("cli-p", "startup")
+    assert HookState("cli-p").for_agent("ag1").get_agent_seen() is None
+
+
+def test_scope_is_no_longer_asked_once_the_notice_is_too_old_to_narrow(with_child):
+    _capture(with_child.parent, status="shelved")
+    _sql("UPDATE warnings SET created_at = datetime('now', '-8 days')")
+    assert _head("win-p") == ""
+
+
 # ---- 発言の控えが無い窓（リモート接続） ----
 
 

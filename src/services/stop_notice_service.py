@@ -39,7 +39,7 @@ SCOPE_WITHDRAW = "取り下げ"
 SCOPE_RESUME = "再開"
 
 # これより古い知らせは、絞る・再開する・返事を運ぶ相手にしない
-_ACTIVE_DAYS = 7
+ACTIVE_DAYS = 7
 # 手伝い役が最後に道具を使ってからこの間は、まだ動いているとみなす（終わればhookが印を消す）
 AGENT_LIVE_SEC = 1800
 _AGENT_STOP_DAYS = 1
@@ -139,13 +139,13 @@ def current_window(conn: sqlite3.Connection, cli_session_id: str) -> tuple[str, 
     return row[0], int(row[1]), is_open is not None
 
 
-def _has_live_agents(conn: sqlite3.Connection, session_id: str | None, activity_id: int) -> bool:
-    """この窓がその作業に入っていて、手伝い役が動いているか。"""
+def _has_live_agents(conn: sqlite3.Connection, session_id: str | None, activity_ids: list[int]) -> bool:
+    """この窓がこれらの作業のどれかに入っていて、手伝い役が動いているか。"""
     from hooks.hook_state import HookState
 
     row = conn.execute("SELECT cli_session_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
     window = current_window(conn, row[0]) if row and row[0] else None
-    if window is None or window[1] != activity_id:
+    if window is None or window[1] not in activity_ids:
         return False
     if os.environ.get("HOOK_STATE_DIR"):
         HookState.BASE_DIR = Path(os.environ["HOOK_STATE_DIR"])
@@ -159,15 +159,15 @@ def _sent(conn: sqlite3.Connection, activity_id: int, own: list[str]) -> list[di
     """この窓がこの作業に出して、まだ効いている止める知らせ（新しい順）。窓を見分けられない呼び出しなら、同じく見分けられない窓の分。"""
     mine = f"w.session_id IN ({_marks(own)})" if own else "w.session_id IS NULL"
     return [
-        {"decision_id": r[0], "words": r[1], "remote": bool(r[2])}
+        {"decision_id": r[0], "words": r[1], "remote": bool(r[2]), "scope": r[3], "spread": bool(r[4])}
         for r in conn.execute(
             f"""
-            SELECT w.decision_id, w.human_words, n.remote FROM warnings w
+            SELECT w.decision_id, w.human_words, n.remote, n.scope, n.spread FROM warnings w
             JOIN stop_notices n ON n.warning_id = w.id
             JOIN decisions d ON d.id = w.decision_id AND d.retracted_at IS NULL
             WHERE w.role = 'writer' AND w.activity_id = ? AND {mine}
               AND n.update_kind IS NOT 'withdrawn' AND n.update_kind IS NOT 'resumed'
-              AND w.created_at >= datetime('now', '-{_ACTIVE_DAYS} days')
+              AND w.created_at >= datetime('now', '-{ACTIVE_DAYS} days')
             ORDER BY w.id DESC
             """,
             (activity_id, *own),
@@ -184,6 +184,29 @@ def _holds(notice: dict, quote: str) -> bool:
     """この一節が指す知らせか。遠隔の窓の知らせは発言の全文を持たないので、前に返した一節と重なるかで見る。"""
     a, b = _squash(quote), _squash(notice["words"])
     return a in b or (notice["remote"] and b in a)
+
+
+def _notice_for(sent: list[dict], quote: str, words: str | None) -> dict | None:
+    """この一節で範囲を当てる知らせ。今の発言で出した物、範囲がまだ返っていない物の順に選ぶ。
+
+    どちらも無く、一節が今の発言にあれば、人が新しく言った指示なので None（新しく出す）。前の知らせの言葉に
+    たまたま含まれる短い一節（「止めて」等）で、前の知らせを書き換えないため。
+    """
+    held = [n for n in sent if _holds(n, quote)]
+    for n in held:
+        if n["words"] == words:
+            return n
+    for n in held:
+        if n["scope"] is None:
+            return n
+    if words and _squash(quote) in _squash(words):
+        return None
+    return held[0] if held else None
+
+
+def is_limited(scope: str | None) -> bool:
+    """作業の一部だけを止める範囲か。まだ返っていない（None）なら全部が止まる。"""
+    return bool(scope) and scope != SCOPE_ALL
 
 
 def check_scope(session_id: str | None, activity_id: int, quote: str | None, scope: str | None, *, hookless: bool) -> str | None:
@@ -257,15 +280,17 @@ def _resume(conn: sqlite3.Connection, sent: list[dict], words: str) -> dict | No
 
 
 def _narrow(conn: sqlite3.Connection, notice: dict, quote: str, scope: str) -> dict:
-    did = notice["decision_id"]
+    did, before = notice["decision_id"], notice.get("scope")
     ids = "SELECT id FROM warnings WHERE decision_id = ? AND human_words IS NOT NULL"
     conn.execute(f"UPDATE stop_notices SET quote = ?, scope = ? WHERE warning_id IN ({ids})", (quote, scope, did))
-    if scope != SCOPE_ALL:
-        # 全文をもう読んだ窓に、絞った範囲を知らせる
+    # 「範囲の外は続けて」と読んだ窓には、別の範囲や全部に変わったことを、止める指示として知らせる
+    changed = is_limited(before) and scope != before
+    if changed or is_limited(scope) and scope != before:
         conn.execute(
-            "UPDATE stop_notices SET update_kind = 'narrowed', update_at = CURRENT_TIMESTAMP, update_seen_at = NULL "
+            "UPDATE stop_notices SET update_kind = CASE WHEN ? OR update_kind = 'changed' AND update_seen_at IS NULL "
+            "THEN 'changed' ELSE 'narrowed' END, update_at = CURRENT_TIMESTAMP, update_seen_at = NULL "
             f"WHERE warning_id IN ({ids} AND role = 'partner' AND delivered_at IS NOT NULL)",
-            (did,),
+            (int(changed), did),
         )
     conn.execute(
         "UPDATE warnings SET verdict = 'conflict', reason = ?, replied_at = CURRENT_TIMESTAMP, "
@@ -275,7 +300,9 @@ def _narrow(conn: sqlite3.Connection, notice: dict, quote: str, scope: str) -> d
     _amend_decision(conn, did, f"止める範囲: {scope}。人の言葉の一節: 「{quote}」")
     conn.commit()
     if scope == SCOPE_ALL:
-        return {"note": "止める範囲は全部として残しました"}
+        return {"note": "止める範囲は全部として残しました" + ("。前の範囲を読んだ窓にも知らせます" if changed else "")}
+    if changed:
+        return {"note": f"止める範囲を「{scope}」に変えて届けます。前の範囲を読んだ窓にも知らせます"}
     return {"note": f"止める範囲を「{scope}」に絞って届けます。もう読んで止まった窓には、範囲の外は続けてよいと知らせます"}
 
 
@@ -292,13 +319,67 @@ def _apply_scope(session_id: str | None, activity_id: int, quote: str, scope: st
             told = _end(conn, withdrawn, "withdrawn", "")
             conn.commit()
         else:
-            notice = next((n for n in sent if _holds(n, quote)), None)
-            return _narrow(conn, notice, quote, scope) if notice else None
+            notice = _notice_for(sent, quote, _words_now(conn, session_id))
+            if notice is None:
+                return None
+            wider = "" if notice["spread"] else _spread_later(conn, notice["decision_id"], session_id, activity_id)
+            done = _narrow(conn, notice, quote, scope)
+            return {"note": done["note"] + wider}
     from src.services.retract_service import retract
 
     retract("decision", withdrawn)
     tail = f"。もう読んだ窓（作業{_names(told)}）には、続けてよいと知らせます" if told else ""
     return {"note": f"止める知らせと、その決定を取り下げました{tail}"}
+
+
+def _below(conn: sqlite3.Connection, activity_id: int) -> dict[int, tuple[str, str]]:
+    """下の終わっていない作業の {id: (題, status)}。"""
+    from src.services.ask_handover_service import get_descendant_activity_ids
+
+    ids = get_descendant_activity_ids(conn, activity_id)
+    return {
+        int(r[0]): (r[1], r[2]) for r in conn.execute(
+            f"SELECT id, title, status FROM activities WHERE id IN ({_marks(ids)}) "
+            "AND status IN ('pending', 'in_progress') ORDER BY id", ids,
+        )
+    }
+
+
+def _add_row(conn: sqlite3.Connection, decision_id: int, role: str, activity_id: int, session_id: str | None,
+             text: str, remote: bool, spread: bool) -> None:
+    wid = conn.execute(
+        "INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice, human_words) "
+        "VALUES (?, ?, ?, ?, 1, ?)",
+        (decision_id, role, activity_id, session_id, text),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO stop_notices (warning_id, remote, spread) VALUES (?, ?, ?)", (wid, int(remote), int(spread))
+    )
+
+
+def _spread_later(conn: sqlite3.Connection, decision_id: int, session_id: str | None, activity_id: int) -> str:
+    """止めた作業の窓だけに届けていた知らせを、範囲が返ったので下の作業と手伝い役にも広げる（commit は呼び出し元）。"""
+    row = conn.execute(
+        "SELECT session_id, human_words FROM warnings WHERE decision_id = ? AND role = 'writer' AND human_words IS NOT NULL",
+        (decision_id,),
+    ).fetchone()
+    below = _below(conn, activity_id)
+    reached = _activities_with_windows(conn, list(below), own_session_ids(conn, session_id))
+    for a in below:
+        if a in reached:
+            _add_row(conn, decision_id, "partner", a, row[0], row[1], False, True)
+    conn.execute(
+        "UPDATE stop_notices SET spread = 1 WHERE warning_id IN "
+        "(SELECT id FROM warnings WHERE decision_id = ? AND human_words IS NOT NULL)",
+        (decision_id,),
+    )
+    return f"。下の作業{_names([below[a][0] for a in below if a in reached])}の窓にも届けます" if reached else ""
+
+
+def status_of(activity_id: int) -> str | None:
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
+    return row[0] if row else None
 
 
 def capture(
@@ -310,11 +391,13 @@ def capture(
     quote: str | None = None,
     scope: str | None = None,
     hookless: bool = False,
+    prev_status: str | None = None,
 ) -> dict | None:
-    """update_activity の成功後に呼ぶ。止めた窓に伝えることがあれば {note} を返し、無ければ None。
+    """update_activity と check_in の成功後に呼ぶ。止めた窓に伝えることがあれば {note} を返し、無ければ None。
 
     新しく届けたときは decision_id と activity_title も付く。quote・scope は check_scope を通った値。
-    hookless は、人の発言の控えを書くhookの無いつなぎ方の呼び出しか。
+    hookless は、人の発言の控えを書くhookの無いつなぎ方の呼び出しか。prev_status は呼ばれる前の作業の状態で、
+    渡せば、状態が変わっていない更新を止めた・再開したと数えない。
     """
     if session_id is not None and delivery_key(session_id) != session_id:
         return None
@@ -323,17 +406,20 @@ def capture(
     quote, scope = (quote or "").strip(), (scope or "").strip()
     if scope and (applied := _apply_scope(session_id, activity_id, quote, scope)):
         return applied
-    stopped = status in STOP_STATUSES
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         own = own_session_ids(conn, session_id)
         words = _words_now(conn, session_id)
-        if status is not None and not stopped and not scope:
+        said_stop = words is not None and any(w in words for w in STOP_WORDS)
+        stopped = status in STOP_STATUSES and (status != prev_status or said_stop)
+        if status is not None and status not in STOP_STATUSES and not scope:
             # 人が後の発話で作業を戻した。止める指示を出したのと同じ発話のターンで戻しても、再開とは数えない
             back = [n for n in _sent(conn, activity_id, own) if n["words"] != words]
-            if words and back:
+            reopened = prev_status is None or prev_status in STOP_STATUSES
+            if words and back and reopened:
                 if resumed := _resume(conn, back, words):
                     return resumed
-            elif back and hookless:
+            elif back and (hookless or words and not said_stop):
+                # 一部だけ止めた作業は進行中のままなので、進行中と書いただけでは再開か分からない
                 return {"note": (
                     "この作業には、あなたが届けた止める知らせがまだ効いています。人の指示で再開したなら "
                     f'update_activity(activity_id={activity_id}, stop_quote="<人の発言の一節そのまま>", '
@@ -344,13 +430,13 @@ def capture(
         remote = not words and hookless
         if not words and not remote:
             return None
-        said_stop = words is not None and any(w in words for w in STOP_WORDS)
         # 状態を変えずに説明だけ書き換えたときは、人の言葉が止める語に当たるときだけ届ける
         if not stopped and not scope and not said_stop:
             return None
         # 同じ発話のターンで同じ作業を2度書き換えても（状態と説明を分けて呼ぶ等）、届けるのは1度にする。
-        # 後のターンで人が同じ言葉をもう一度言ったら、新しい指示として届ける
-        if words and conn.execute(
+        # 後のターンで人が同じ言葉をもう一度言ったら、新しい指示として届ける。範囲が付いてここまで来たのは、
+        # 効いている知らせが無いとき（取り下げた後に言い直した等）なので出す
+        if words and not scope and conn.execute(
             f"SELECT 1 FROM warnings w JOIN sessions s ON s.session_id = ? "
             f"WHERE w.role = 'writer' AND w.activity_id = ? AND w.session_id IN ({_marks(own)}) "
             "AND w.human_words = s.last_human_prompt AND w.created_at >= COALESCE(s.last_human_prompt_at, '')",
@@ -361,29 +447,34 @@ def capture(
         if title_row is None:
             return None
         activity_title = title_row[0]
-        # 用の済んだ作業を閉じただけなら、下の作業や手伝い役は止めない
-        spread = bool(scope) or said_stop or stopped and status != "completed"
-        below: dict[int, tuple[str, str]] = {}
-        if spread:
-            from src.services.ask_handover_service import get_descendant_activity_ids
-
-            ids = get_descendant_activity_ids(conn, activity_id)
-            below = {
-                int(r[0]): (r[1], r[2]) for r in conn.execute(
-                    f"SELECT id, title, status FROM activities WHERE id IN ({_marks(ids)}) "
-                    "AND status IN ('pending', 'in_progress') ORDER BY id", ids,
-                )
-            }
+        # 用の済んだ作業を閉じただけなら、下の作業や手伝い役は止めない。状態を変えずに説明を書き換えただけなら、
+        # 止める語が当たっただけなので（「表はやめて箇条書きに」等）、下の作業と手伝い役には範囲が返るまで広げない
+        spread = bool(scope) or stopped and (said_stop or status != "completed")
+        unsure = not spread and not stopped
+        below = _below(conn, activity_id) if spread or unsure else {}
         reached = _activities_with_windows(conn, [activity_id, *below], own)
         targets = [a for a in (activity_id, *below) if a in reached]
-        agents = spread and _has_live_agents(conn, session_id, activity_id)
-        missing = [title for a, (title, st) in below.items() if a not in reached and st == "in_progress"]
+        agents = bool(spread or unsure) and _has_live_agents(conn, session_id, [activity_id, *below])
+        mine = {
+            r[0] for r in conn.execute(
+                f"SELECT last_checkin_activity_id FROM sessions WHERE session_id IN ({_marks(own)})", own
+            )
+        }
+        missing = [
+            title for a, (title, st) in below.items() if a not in reached and a not in mine and st == "in_progress"
+        ]
+        held = [f"下の作業{_names([below[a][0] for a in targets if a != activity_id])}の窓"] if set(targets) - {activity_id} else []
+        held += ["この窓の手伝い役"] if agents else []
+        if unsure and held:
+            targets, agents = [a for a in targets if a == activity_id], False
+            if not targets:
+                return {"note": (
+                    f"{'と'.join(held)}が動いていますが、止める指示は届けていません。人がこの作業を止めたなら、{scope_ask(activity_id, withdraw=False)}。"
+                    "人が止めたのでなければ要りません"
+                )}
         if not targets and not agents:
-            in_it = conn.execute(
-                f"SELECT 1 FROM sessions WHERE session_id IN ({_marks(own)}) AND last_checkin_activity_id = ?",
-                (*own, activity_id),
-            ).fetchone()
-            if remote and not scope or not spread or in_it and not missing and not scope:
+            in_it = not mine.isdisjoint({activity_id, *below})
+            if remote and not scope or not (spread or unsure) or in_it and not missing and not scope:
                 return None
             whom = f"下の作業{_names(missing)}" if missing else f"作業「{activity_title}」"
             return {"note": (
@@ -453,12 +544,7 @@ def capture(
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         for role, aid in [("writer", activity_id), *(("partner", a) for a in targets)]:
-            wid = conn.execute(
-                "INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice, human_words) "
-                "VALUES (?, ?, ?, ?, 1, ?)",
-                (decision_id, role, aid, session_id, text),
-            ).lastrowid
-            conn.execute("INSERT INTO stop_notices (warning_id, remote) VALUES (?, ?)", (wid, int(remote)))
+            _add_row(conn, decision_id, role, aid, session_id, text, remote, bool(spread))
         if scope:
             _narrow(conn, {"decision_id": decision_id}, quote, scope)
         conn.commit()
@@ -469,18 +555,20 @@ def capture(
         f"人の言葉を人の決定として残し、{'と'.join(reached_by)}に、次に書き換える前か、読んでいる間の数分おきの確かめで届けます。"
         "同じ指示の決定を重ねて書かなくてよい"
     )
-    if missing:
+    if unsure and held:
+        note += f"。{'と'.join(held)}には、範囲が返るまで届けません"
+    elif missing:
         note += f"。下の作業{_names(missing)}には入っている窓が見つからず、届けていません"
     if not scope:
         note += f"。範囲が返るまでは全部が止まります。{scope_ask(activity_id)}"
     return {"decision_id": decision_id, "activity_title": activity_title, "note": note}
 
 
-def scope_ask(activity_id: int) -> str:
+def scope_ask(activity_id: int, *, withdraw: bool = True) -> str:
     return (
         f'人の発言から止めた一節を写し、update_activity(activity_id={activity_id}, stop_quote="<一節そのまま>", '
-        f'stop_scope="<止める範囲を1文>") を呼んでください。全部止めるなら stop_scope="{SCOPE_ALL}"、'
-        f'人がこの作業を止めたのではなければ stop_scope="{SCOPE_WITHDRAW}"'
+        f'stop_scope="<止める範囲を1文>") を呼んでください。全部止めるなら stop_scope="{SCOPE_ALL}"'
+        + (f'、人がこの作業を止めたのではなければ stop_scope="{SCOPE_WITHDRAW}"' if withdraw else "")
     )
 
 
@@ -491,34 +579,41 @@ SELECT w.id, 'update' AS way, n.update_kind, n.update_words, n.quote, n.scope, a
 FROM stop_notices n JOIN warnings w ON w.id = n.warning_id JOIN activities a ON a.id = w.activity_id
 WHERE w.role = 'partner' AND n.update_kind IS NOT NULL AND n.update_seen_at IS NULL
   AND w.delivered_session_id IN (SELECT session_id FROM own)
-  AND n.update_at >= datetime('now', '-{_ACTIVE_DAYS} days')
+  AND n.update_at >= datetime('now', '-{ACTIVE_DAYS} days')
 UNION ALL
 SELECT w.id, 'reply', NULL, NULL, NULL, NULL, a.title, w.reason
 FROM stop_notices n JOIN warnings w ON w.id = n.warning_id JOIN activities a ON a.id = w.activity_id
 WHERE w.role = 'partner' AND w.replied_at IS NOT NULL AND n.reply_seen_at IS NULL
   AND w.session_id IN (SELECT session_id FROM own)
-  AND w.replied_at >= datetime('now', '-{_ACTIVE_DAYS} days')
+  AND w.replied_at >= datetime('now', '-{ACTIVE_DAYS} days')
 """
 
 
-def take_followups(conn: sqlite3.Connection, own: list[str]) -> str | None:
-    """この窓にまだ見せていない、止める知らせの続き（範囲・取り下げ・再開・相手の返事）を取り、見せた印を付けて文を返す。"""
+def take_followups(conn: sqlite3.Connection, own: list[str], *, stops: bool = True) -> tuple[str | None, bool]:
+    """この窓にまだ見せていない、止める知らせの続き（範囲・取り下げ・再開・相手の返事）を取り、見せた印を付ける。
+
+    (文, 止める範囲が変わった知らせを含むか) を返す。範囲が変わった知らせは止める指示なので、
+    stops=False（hookのある窓の、CALMの応答）では取らずにhookへ残す。
+    """
     if not own:
-        return None
+        return None, False
     values = ",".join("(?)" for _ in own)
     rows = conn.execute(f"WITH own(session_id) AS (VALUES {values}) {_FOLLOWUPS} ORDER BY 1", own).fetchall()
-    lines = []
+    lines, stop = [], False
     for wid, way, kind, words, quote, scope, title, reason in rows:
+        if kind == "changed" and not stops:
+            continue
         column = "reply_seen_at" if way == "reply" else "update_seen_at"
         if conn.execute(
             f"UPDATE stop_notices SET {column} = CURRENT_TIMESTAMP WHERE warning_id = ? AND {column} IS NULL", (wid,)
         ).rowcount == 0:
             continue
+        stop = stop or kind == "changed"
         lines.append(
             f"📨 [止めた作業の返事] 作業「{title}」の窓から: {reason}（どこまで済んだかを人に1行で伝える）"
             if way == "reply" else f"📨 [人の指示の続き] 作業「{title}」: {_update_text(kind, words, quote, scope)}"
         )
-    return "\n".join(lines) or None
+    return "\n".join(lines) or None, stop
 
 
 def _update_text(kind: str | None, words: str | None, quote: str | None, scope: str | None) -> str:
@@ -527,6 +622,9 @@ def _update_text(kind: str | None, words: str | None, quote: str | None, scope: 
             f"人が止めたのは「{quote}」で、止める範囲は「{scope}」です。前に届いた止める指示はこの範囲だけに効きます。"
             "範囲の外は続けてください"
         )
+    if kind == "changed":
+        do = "この範囲に触る書き換えをやめ、範囲の外は続けてください" if is_limited(scope) else "次の書き換えをせずに、作業の全部を止めてください"
+        return f"止める範囲が変わりました。人が止めたのは「{quote}」で、止める範囲は「{scope}」です。{do}"
     if kind == "resumed":
         return f"人が再開を指示しました（「{words}」）。前に届いた止める指示はもう効いていません。止めた所から続けてください"
     return "前に届いた止める指示は、止めた窓が取り下げました（人はこの作業を止めていませんでした）。止めた所から続けてください"
@@ -540,6 +638,8 @@ def stops_for_agent(conn: sqlite3.Connection, cli_session_id: str, first_seen: f
 
     親が知らせを読んだ後（自分で止めたなら、止めた後）に動き始めた手伝い役には出さない。親が知ったうえで頼んだ仕事だから。
     """
+    from src.services.ask_handover_service import get_descendant_activity_ids
+
     window = current_window(conn, cli_session_id)
     if window is None:
         return {}
@@ -547,25 +647,44 @@ def stops_for_agent(conn: sqlite3.Connection, cli_session_id: str, first_seen: f
     marks = _marks(own)
     rows = conn.execute(
         f"""
-        SELECT w.id, w.human_words, w.created_at, n.quote, n.scope, COALESCE(n.remote, 0), a.title
+        SELECT w.id, w.human_words, w.created_at, n.quote, n.scope, COALESCE(n.remote, 0), a.title, w.activity_id
         FROM warnings w LEFT JOIN stop_notices n ON n.warning_id = w.id
         JOIN decisions d ON d.id = w.decision_id AND d.retracted_at IS NULL
         JOIN activities a ON a.id = w.activity_id
-        WHERE w.activity_id = ? AND w.human_words IS NOT NULL AND w.obsolete_at IS NULL
+        WHERE w.human_words IS NOT NULL AND w.obsolete_at IS NULL
           AND n.update_kind IS NOT 'withdrawn' AND n.update_kind IS NOT 'resumed'
           AND w.created_at >= datetime('now', '-{_AGENT_STOP_DAYS} days')
-          AND (w.role = 'writer' AND w.session_id IN ({marks})
+          AND (w.role = 'writer' AND w.session_id IN ({marks}) AND n.spread = 1
                  AND CAST(strftime('%s', w.created_at) AS INTEGER) >= ?
-               OR w.role = 'partner' AND (w.session_id IS NULL OR w.session_id NOT IN ({marks}))
+               OR w.role = 'partner' AND w.activity_id = ? AND (w.session_id IS NULL OR w.session_id NOT IN ({marks}))
                  AND (w.delivered_at IS NULL OR CAST(strftime('%s', w.delivered_at) AS INTEGER) >= ?))
         ORDER BY w.id
         """,
-        (window[1], *own, int(first_seen), *own, int(first_seen)),
+        (*own, int(first_seen), window[1], *own, int(first_seen)),
     ).fetchall()
     return {
         r[0]: {"human_words": r[1], "said_at": r[2], "quote": r[3], "scope": r[4], "remote": bool(r[5]), "activity_title": r[6]}
         for r in rows
+        # 自分で止めた作業は、この窓が入っている作業か、その上の作業
+        if r[7] == window[1] or window[1] in get_descendant_activity_ids(conn, r[7])
     }
+
+
+def ended_for_agent(conn: sqlite3.Connection, warning_ids: list[int]) -> set[int]:
+    """手伝い役に見せた止める指示のうち、取り下げ・再開で終わった物。
+
+    親の窓が別の作業へ移って見えなくなっただけの物は、まだ効いているので含めない。
+    """
+    alive = {
+        r[0] for r in conn.execute(
+            f"SELECT w.id FROM warnings w LEFT JOIN stop_notices n ON n.warning_id = w.id "
+            f"JOIN decisions d ON d.id = w.decision_id AND d.retracted_at IS NULL "
+            f"WHERE w.id IN ({_marks(warning_ids)}) AND w.obsolete_at IS NULL "
+            "AND n.update_kind IS NOT 'withdrawn' AND n.update_kind IS NOT 'resumed'",
+            warning_ids,
+        )
+    }
+    return set(warning_ids) - alive
 
 
 def render_for_agent(it: dict) -> str:
@@ -573,7 +692,7 @@ def render_for_agent(it: dict) -> str:
 
     words = it["quote"] or it["human_words"]
     source = "（遠隔の窓が伝えた人の言葉で、控えとは照らせていません）" if it["remote"] else ""
-    limited = it["scope"] and it["scope"] != SCOPE_ALL
+    limited = is_limited(it["scope"])
     return "\n".join([
         f"⛔ [人の指示] 人が{_local_time(it['said_at'])}に、あなたが手伝っている作業「{it['activity_title']}」について言いました{source}:",
         f"「{words}」",
@@ -585,8 +704,9 @@ def render_for_agent(it: dict) -> str:
     ])
 
 
-def render_agent_change(it: dict | None) -> str:
-    """前に手伝い役へ見せた止める指示が、その後変わったことの文。it が None ならもう効いていない。"""
+def render_agent_change(it: dict | None, *, widened: bool = False) -> str:
+    """前に手伝い役へ見せた止める指示が、その後変わったことの文。it が None ならもう効いていない。
+    widened は、前に見せた範囲から別の範囲か全部に変わったか。"""
     if it is None:
         return "📨 [人の指示の続き] 前に届いた止める指示は、もう効いていません。止めた所から続けてください"
-    return f"📨 [人の指示の続き] 作業「{it['activity_title']}」: {_update_text('narrowed', None, it['quote'], it['scope'])}"
+    return f"📨 [人の指示の続き] 作業「{it['activity_title']}」: {_update_text('changed' if widened else 'narrowed', None, it['quote'], it['scope'])}"

@@ -21,9 +21,10 @@ UserPromptSubmit hook も、止まっている間に届いた分を、人が次�
 
 手伝い役（サブエージェント）の道具の前では、その窓の作業に効いている止める指示を、親の1回の届けを使わずに
 手伝い役ごとに1回見せる（main_for_agent）。DBには書かず、見せた印は手伝い役ごとの状態ファイルに持つ。その
-ファイルの更新時刻は、止めた窓自身の手伝い役が動いているかをサーバーが見るのにも使い、SubagentStop で消す。
+ファイルの更新時刻は、止めた窓自身の手伝い役が動いているかをサーバーが見るのにも使い、SubagentStart で作り、SubagentStop で消す。
 
-届いた後の続き（範囲を絞った・取り下げた・再開した、相手の返事）は、拒否せず文脈として見せる。
+届いた後の続き（範囲を絞った・取り下げた・再開した、相手の返事）は、拒否せず文脈として見せる。前に見せた範囲が
+別の範囲や全部に変わったときだけは、新しく止める所があるので拒否の形で見せる。
 
 Codex にも登録している（.codex/hooks.json）。Codex は読むのも書くのもシェル（名前は Bash）か apply_patch
 なので、区別せず毎回見る。Codex の rollout には message.id が無く、同じ応答の呼び出しを見分けられないので、
@@ -83,7 +84,8 @@ _UNDELIVERED = (
 _AGENT_STOPS = (
     f"""{_OWN}
     SELECT 1 FROM warnings w
-    WHERE w.activity_id = (SELECT act FROM cur) AND w.human_words IS NOT NULL
+    WHERE (w.activity_id = (SELECT act FROM cur) OR w.role = 'writer' AND w.session_id IN (SELECT session_id FROM own))
+      AND w.human_words IS NOT NULL
       AND w.created_at >= datetime('now', '-1 day')
     LIMIT 1
     """,
@@ -112,10 +114,11 @@ def _has_undelivered(cli_session_id: str) -> bool:
     return _any_row(_UNDELIVERED, cli_session_id)
 
 
-def take_items(cli_session_id: str | None) -> tuple[list[dict], str | None]:
-    """この会話に届いていない止める指示と相手宛ての警告、止める知らせの続きの文を取り、届けた印を付けて返す。"""
+def take_items(cli_session_id: str | None) -> tuple[list[dict], str | None, bool]:
+    """この会話に届いていない止める指示と相手宛ての警告、止める知らせの続きの文を取り、届けた印を付けて返す。
+    3つ目は、人の止める指示（範囲が変わった知らせを含む）があるか。"""
     if not cli_session_id or is_remote_connection() or not _has_undelivered(cli_session_id):
-        return [], None
+        return [], None, False
     from src.db import get_connection
     from src.services import stop_notice_service, warning_service
 
@@ -131,9 +134,9 @@ def take_items(cli_session_id: str | None) -> tuple[list[dict], str | None]:
                 if not it["delivered"] and it["role"] == "partner" and it.get("sender_session_id") not in own
             ]
             warning_service.mark_items_delivered(conn, items, window[0])
-        followups = stop_notice_service.take_followups(conn, own)
+        followups, changed = stop_notice_service.take_followups(conn, own)
         conn.commit()
-    return items, followups
+    return items, followups, changed or any(it.get("human_words") is not None for it in items)
 
 
 def _render(items: list[dict], followups: str | None) -> str | None:
@@ -144,7 +147,7 @@ def _render(items: list[dict], followups: str | None) -> str | None:
 
 def take(cli_session_id: str | None) -> str | None:
     """この会話に届いていない止める指示と、その続きを取り、届けた印を付けて文を返す。無ければ None。"""
-    items, followups = take_items(cli_session_id)
+    items, followups, _ = take_items(cli_session_id)
     return _render(items, followups) if items or followups else None
 
 
@@ -158,19 +161,22 @@ def _agent_notice(cli_session_id: str, state: HookState, seen: dict) -> tuple[st
 
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         active = {str(k): v for k, v in stop_notice_service.stops_for_agent(conn, cli_session_id, seen["first"]).items()}
+        gone = {str(i) for i in stop_notice_service.ended_for_agent(conn, [int(i) for i in shown if i not in active])}
+    # 範囲がまだ返っていないのと「全部」は同じ（どちらも全部が止まる）
+    scopes = {i: it["scope"] if stop_notice_service.is_limited(it["scope"]) else "" for i, it in active.items()}
     fresh = [i for i in active if i not in shown]
-    changed = [i for i in shown if i in active and shown[i] != (active[i]["scope"] or "")]
-    gone = [i for i in shown if i not in active]
+    changed = [i for i in shown if i in active and shown[i] != scopes[i]]
+    widened = [i for i in changed if shown[i]]
     if not (fresh or changed or gone):
         return None, False
     lines = [stop_notice_service.render_for_agent(active[i]) for i in fresh]
-    lines += [stop_notice_service.render_agent_change(active[i]) for i in changed]
+    lines += [stop_notice_service.render_agent_change(active[i], widened=i in widened) for i in changed]
     if gone and not fresh:
         lines.append(stop_notice_service.render_agent_change(None))
-    seen["shown"] = {i: active[i]["scope"] or "" for i in active if i in shown or i in fresh}
+    seen["shown"] = {**{i: s for i, s in shown.items() if i not in gone}, **scopes}
     with contextlib.suppress(OSError):
         state.set_agent_seen(seen)
-    return "\n".join(lines), bool(fresh)
+    return "\n".join(lines), bool(fresh or widened)
 
 
 # 拒否の文は窓に「PreToolUse:Edit hook error: …」の見出しで出るので、頭で故障ではないと言う
@@ -318,6 +324,11 @@ def main_for_agent(harness, data: dict) -> None:
         state.clear_agent_seen()
         harness.emit_empty()
         return
+    if data.get("hook_event_name") == "SubagentStart":
+        # 最初の道具を使う前に止められた手伝い役も、止める前から動いていたと分かるように始まりを書く
+        state.set_agent_seen({"first": time.time(), "shown": {}})
+        harness.emit_empty()
+        return
     seen = state.get_agent_seen() or {"first": time.time()}
     seen["shown"] = seen["shown"] if isinstance(seen.get("shown"), dict) else {}
     # 書くたびに更新時刻が進み、動いている印になる。書けなくても、止める指示は届ける
@@ -339,7 +350,7 @@ def main() -> None:
         if data and (data.get("agent_type") or data.get("agent_id")):
             main_for_agent(harness, data)
             return
-        if not data or data.get("hook_event_name") == "SubagentStop":
+        if not data or data.get("hook_event_name") in ("SubagentStart", "SubagentStop"):
             harness.emit_empty()
             return
         cli_session_id = data.get("session_id")
@@ -347,9 +358,9 @@ def main() -> None:
         if state and not _due(state, data.get("tool_name")):
             harness.emit_empty()
             return
-        items, followups = take_items(cli_session_id)
+        items, followups, stop = take_items(cli_session_id)
         text = _render(items, followups) if items or followups else None
-        _emit(harness, state, data, text, any(it.get("human_words") is not None for it in items))
+        _emit(harness, state, data, text, stop)
     except Exception as e:
         print(f"stop_notice_hook.py error: {e!r}", file=sys.stderr)
         harness.emit_empty()

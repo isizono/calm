@@ -616,7 +616,7 @@ def test_parallel_checks_show_the_same_stop_to_one_call_only(two_windows):
     with ThreadPoolExecutor(4) as pool:
         taken = list(pool.map(lambda _: stop_notice_hook.take_items("cli-b"), range(4)))
 
-    assert sorted(len(items) for items, _ in taken) == [0, 0, 0, 1]
+    assert sorted(len(items) for items, *_ in taken) == [0, 0, 0, 1]
 
 
 def test_codex_denies_only_the_first_call(two_windows, monkeypatch, tmp_path):

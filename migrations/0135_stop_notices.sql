@@ -9,16 +9,18 @@
 --
 -- 変更内容:
 --   - stop_notices: 止める知らせの行（warnings の human_words のある行）1件につき1行。
---     止めた窓が返した一節と範囲、その後の知らせ（絞った・取り下げた・再開した）と、
+--     下の作業と手伝い役にも広げたか、止めた窓が返した一節と範囲、その後の知らせ
+--     （絞った・範囲を変えた・取り下げた・再開した）と、
 --     それを相手の窓に、相手の返事を止めた窓に見せた時刻を持つ。
 --     この移行より前の行には作らない（前の返事や範囲を、今さら知らせないため）
 
 CREATE TABLE stop_notices (
     warning_id     INTEGER PRIMARY KEY REFERENCES warnings(id) ON DELETE CASCADE,
     remote         INTEGER NOT NULL DEFAULT 0 CHECK (remote IN (0, 1)),
+    spread         INTEGER NOT NULL DEFAULT 1 CHECK (spread IN (0, 1)),
     quote          TEXT,
     scope          TEXT,
-    update_kind    TEXT CHECK (update_kind IS NULL OR update_kind IN ('narrowed', 'withdrawn', 'resumed')),
+    update_kind    TEXT CHECK (update_kind IS NULL OR update_kind IN ('narrowed', 'changed', 'withdrawn', 'resumed')),
     update_words   TEXT,
     update_at      TIMESTAMP,
     update_seen_at TIMESTAMP,
