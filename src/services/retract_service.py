@@ -4,7 +4,7 @@ import sqlite3
 from datetime import UTC, datetime
 
 from src.db import get_connection
-from src.services import embedding_service
+from src.services import condition_resolution, embedding_service
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +149,10 @@ def _reregister_search_index_with_conn(conn: sqlite3.Connection, entity_type: st
     return True
 
 
+def _title(conn: sqlite3.Connection, entity_type: str, entity_id: int) -> str | None:
+    return conn.execute(_SEARCH_INDEX_TITLE_QUERY[entity_type], (entity_id,)).fetchone()[0]
+
+
 def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     """エンティティを取り消し（retract）またはun-retractする。
 
@@ -166,13 +170,16 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     vec_indexへの再登録はcommit後にベストエフォートで行う（embedding再生成、
     add_material等と同じ非同期扱い）。
 
+    取り下げた記録を答えとしていた人の待ち（未判定のgoalの条件）はopenに戻し、undoで済みに戻す。
+
     Args:
         entity_type: エンティティ種別 ("decision" | "log" | "material")
         ids: 対象エンティティのIDリスト
         undo: True=un-retract（retracted_atをNULLに戻す）、False=retract
 
     Returns:
-        {success: [int, ...], errors: [{id, error}]}
+        {success: [int, ...], errors: [{id, error}],
+         reopened_conditions?・reopened_hint?（undoならrestored_conditions?）}
         またはエラー {"error": {"code": str, "message": str}}
     """
     # entity_type検証
@@ -196,6 +203,8 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     table = ENTITY_TABLE_MAP[entity_type]
     success = []
     errors = []
+    # 取り下げた記録を答えとしていた人の待ち（undoなら済みに戻した待ち）
+    waits: list[dict] = []
     # undo時に新規でsearch_index再登録した(entity_type, entity_id)。commit後に
     # embedding/vec_indexをベストエフォートで再生成する対象（_reregister_search_index_with_conn参照）。
     pending_embedding_regen: list[tuple[str, int]] = []
@@ -204,6 +213,7 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
     try:
         for i, entity_id in enumerate(ids):
             conn.execute(f"SAVEPOINT retract_{i}")
+            item_waits: list[dict] = []
             try:
                 # 存在確認
                 row = conn.execute(
@@ -228,6 +238,9 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                         )
                         if reregistered:
                             pending_embedding_regen.append((entity_type, entity_id))
+                        item_waits = condition_resolution.restore_waits_of_unretracted_with_conn(
+                            conn, entity_type, entity_id, _title(conn, entity_type, entity_id)
+                        )
                 else:
                     # retract: retracted_at IS NULLの場合のみ更新。search index の物理削除は
                     # 既に取り下げ済みでも行う（行が無ければ何もしない）。物理削除を始める前に
@@ -241,9 +254,13 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                     _delete_search_index_entry(
                         conn, _SEARCH_INDEX_SOURCE_TYPE[entity_type], entity_id
                     )
+                    item_waits = condition_resolution.reopen_waits_of_retracted_with_conn(
+                        conn, entity_type, entity_id, _title(conn, entity_type, entity_id)
+                    )
 
                 conn.execute(f"RELEASE SAVEPOINT retract_{i}")
                 success.append(entity_id)
+                waits += item_waits
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT retract_{i}")
@@ -265,7 +282,13 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
         for regen_entity_type, regen_entity_id in pending_embedding_regen:
             embedding_service.regenerate_embedding(regen_entity_type, regen_entity_id)
 
-        return {"success": success, "errors": errors}
+        result: dict = {"success": success, "errors": errors}
+        if waits and undo:
+            result["restored_conditions"] = waits
+        elif waits:
+            result["reopened_conditions"] = waits
+            result["reopened_hint"] = condition_resolution.REOPENED_WAITS_NOTE
+        return result
 
     except Exception as e:
         conn.rollback()

@@ -64,6 +64,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
+from src.services.condition_resolution import UNCONFIRMED_HUMAN_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
 
@@ -215,7 +216,8 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
                CASE gc.bound_type
                    WHEN 'activity' THEN (SELECT status FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id)
-               END AS bound_status
+               END AS bound_status,
+               {UNCONFIRMED_HUMAN_WHERE} AS unconfirmed
         FROM goal_conditions gc
         WHERE gc.goal_id IN ({goal_list})
         ORDER BY gc.id
@@ -232,6 +234,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
             "bound_id": r["bound_id"],
             "bound_title": r["bound_title"],
             "bound_status": r["bound_status"],
+            "unconfirmed": bool(r["unconfirmed"]),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -377,6 +380,10 @@ def _classify(
         recorded = [c for c in goal["conditions"] if c["state"] == "open" and c["bound_type"] in _RECORD_BOUND_TYPES]
         if recorded:
             reason = f"条件『{recorded[0]['statement']}』は記録に結んである。済みと記す番"
+            return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
+        unconfirmed = [c for c in goal["conditions"] if c["unconfirmed"]]
+        if unconfirmed and all(c["state"] != "open" for c in goal["conditions"]):
+            reason = f"条件『{unconfirmed[0]['statement']}』は人の答え未確認。答えの記録に結ぶ番"
             return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
     if goal is not None and goal["conditions"] and all(c["state"] != "open" for c in goal["conditions"]):
         return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ", "since": None}
@@ -803,10 +810,10 @@ def get_work_board_summary(
 def resolve_condition(condition_id: int, state: str, note: str) -> dict:
     """人が条件を済み（satisfied）か不要（waived）にする。noteは必須（何で済んだか・なぜ要らないか）。
 
-    goal_service.update_goal を通す（人の条件をsatisfiedにするときの「答えの在り処」の
-    確かめ、goalの状態の再計算などを同じ道で行うため）。
+    goal_service の update_goal と同じ道で書く。人の条件を済みにしたときは、noteがその人の
+    答えそのものなので、答えた問いとして残して条件を結ぶ（何にも結ばないと人の答え未確認になる）。
     """
-    from src.services import goal_service
+    from src.services import ask_service, goal_service
 
     if state not in ("satisfied", "waived"):
         return {"error": {"code": "VALIDATION_ERROR", "message": "state must be satisfied or waived"}}
@@ -816,7 +823,7 @@ def resolve_condition(condition_id: int, state: str, note: str) -> dict:
     try:
         row = conn.execute(
             """
-            SELECT gc.goal_id, gc.actor, gc.state, gc.bound_type, gc.bound_id, g.closed,
+            SELECT gc.goal_id, gc.statement, gc.actor, gc.state, gc.bound_type, gc.bound_id, g.closed,
                    CASE WHEN gc.bound_type = 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id) END
                        AS ask_status
             FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
@@ -831,8 +838,18 @@ def resolve_condition(condition_id: int, state: str, note: str) -> dict:
     refusal = _unresolvable_reason(row)
     if refusal is not None:
         return {"error": {"code": "CONFLICT", "message": refusal}}
-    change = {"op": "set", "id": condition_id, "state": state, "note": note.strip(), "checked_by": "human"}
-    result = goal_service.update_goal(row["goal_id"], changes=[change])
+    note = note.strip()
+    changes: list[dict] = [{"op": "set", "id": condition_id, "state": state, "note": note, "checked_by": "human"}]
+
+    def with_answer(conn: sqlite3.Connection) -> list[dict]:
+        ask_id = ask_service.record_board_answer_with_conn(conn, row["goal_id"], row["statement"], note)
+        return [{"op": "edit", "id": condition_id, "bound": {"type": "ask", "id": ask_id}}, *changes]
+
+    answered = row["bound_type"] == "ask" and row["ask_status"] in ("answered", "promoted", "dismissed")
+    needs_answer = state == "satisfied" and row["actor"] == "human" and not answered
+    result = goal_service.update_goal(
+        row["goal_id"], changes=changes, build_changes=with_answer if needs_answer else None
+    )
     if "info" in result and "error" not in result:
         # GOAL_CLOSEDなど、書き込まずに返ってきたもの。成功に見せない
         return {"error": {"code": "CONFLICT", "message": f"条件を変えられなかった（{result['info']}）"}}

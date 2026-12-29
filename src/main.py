@@ -1520,6 +1520,7 @@ def update_goal(
       - {"op": "set", "id", "state": "open"|"satisfied"|"waived", "note"?, "checked_by"?}
         状態を書く(checked_atも更新。checked_byは"claude"既定|"human")。waivedはnote必須。
         human/externalの条件をsatisfiedにするには束縛(答えの記録)か空でないnoteが要る。
+        humanは答えたaskか答えの記録に束縛しないと達成と判定できない。
         {"op": "set", "id", "checked": true} はopenのまま「確認済み・まだ待ち」だけ記録
       - {"op": "edit", "id", "actor"?, "bound"?} 担い手・束縛を変える(文は変えない)
     同じ条件にset+editは1回ずつ並べられる(同じopの2回はVALIDATION_ERROR)。
@@ -1557,7 +1558,7 @@ def judge_goal(
     """Choose: goalの終了を明示的に判定して閉じたいとき（judge and close a goal as achieved or failed）。紐づく未完了のactivityも
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
     failed(達成せず終了。不可能・不要化・取り下げを含む)。achievedはopenの条件が
-    残っている・satisfiedが0件・崩れた条件があるといずれも拒否するので、先に
+    残っている・satisfiedが0件・崩れた条件や人の答え未確認の条件があると拒否するので、先に
     update_goalで手当てしてから呼ぶ。failedはopenの条件が残っていても閉じられ、
     残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
@@ -1574,7 +1575,8 @@ def judge_goal(
         成功時: {"goal": {...}, "closed_activities": [{id_raw, title}, ...]}
         情報応答: {"info": "GOAL_ALREADY_CLOSED", "goal": {...}}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"GOAL_NOT_READY"
-            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"HUMAN_ANSWER_REQUIRED"|"DATABASE_ERROR", ...}}
+            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"GOAL_HUMAN_ANSWER_UNCONFIRMED"
+            |"HUMAN_ANSWER_REQUIRED"|"DATABASE_ERROR", ...}}
     """
     answer = _close_answer(human_answer)
     return answer.finish(goal_service.judge_goal(goal_id, verdict, note, judged_by, before_close=answer.check))
@@ -2510,9 +2512,8 @@ def get_subject(subject: str | int | None = None, kind: str | None = None, histo
 def retract(entity_type: Literal["decision", "log", "material"], ids: list[int], undo: bool = False) -> dict:
     """決定事項・ログ・資材を取り消す（retract/delete/undo a record、論理削除）。取り消し済みエンティティは検索・取得でデフォルト除外される。
 
-    retract時はsearch_index/FTS/vecインデックスからも物理削除される。undo（un-retract）時は
-    retracted_atをNULLに戻すと同時に、search_index/FTSへも再登録され、再び検索でヒットする
-    ようになる（vecインデックスはcommit後にベストエフォートで再登録）。
+    undo（un-retract）すると再び検索でヒットする。この記録を答えとしていたgoalの人の条件は
+    開き直し、応答のreopened_conditionsで返す（undoで元に戻る）。
 
     Args:
         entity_type: "decision" | "log" | "material"

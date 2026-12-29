@@ -17,6 +17,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from src import config
+from src.services.condition_resolution import UNCONFIRMED_HUMAN_WHERE
 from src.services.signal_service import capture_signal_safe
 
 # activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
@@ -258,10 +259,12 @@ def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tupl
         return "shelved", "題が[未完]"
 
     goal = conn.execute(
-        """
+        f"""
         SELECT g.closed AS closed,
                (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'open') AS open,
-               (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'satisfied') AS satisfied
+               (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'satisfied') AS satisfied,
+               (SELECT COUNT(*) FROM goal_conditions gc
+                WHERE gc.goal_id = g.id AND {UNCONFIRMED_HUMAN_WHERE}) AS unconfirmed
         FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id
         WHERE ga.activity_id = ?
         """,
@@ -272,6 +275,8 @@ def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tupl
             return "completed", "goalが判定済み"
         if goal["open"]:
             return "shelved", "goalの条件が残っている"
+        if goal["unconfirmed"]:
+            return "shelved", "goalに人の答え未確認の条件がある"
         if goal["satisfied"]:
             return "completed", "goalの条件が終端"
         return "shelved", "goalに充足した条件が無い"
