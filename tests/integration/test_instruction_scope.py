@@ -434,3 +434,97 @@ def test_a_worktree_belongs_to_the_same_repository(repos, tmp_path):
     assert scopes.repo_of(str(tree)) == scopes.repo_of(repos["shop"]) == "acme/shop"
     assert scopes.repo_of(str(tmp_path / "gone")) is None
     assert scopes.same_repo("acme/shop", "Shop") and not scopes.same_repo("acme/shop", "other/shop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decided_by, refused", [("human", True), ("claude", False)])
+async def test_closing_an_answered_ask_with_a_decision_needs_a_scope_only_for_a_humans_answer(window, decided_by, refused):
+    window("A", "shop")
+    t = topic()
+    ask_id = add_ask(question=QUESTION, tags=["domain:shop"], blocks=[work("請求書を直す", t)])["id"]
+    answer_ask(ask_id, "タブ", decided_by=decided_by)
+    made = {"topic_id": t, "title": "区切りはタブ", "decision": "タブ", "reason": "答え", "answers_asks": [ask_id]}
+    result = await call("add_decisions", items=[made])
+    if not refused:
+        assert result["errors"] == []
+        return
+    assert "ask.scope is required" in result["errors"][0]["error"]["message"]
+    assert sql("SELECT status FROM asks WHERE id = ?", ask_id)[0][0] == "answered"
+    result = await call("add_decisions", items=[{**made, "ask": {"decided_by": "human", "scope": "repo"}}])
+    assert result["errors"] == [] and result["created"][0]["answered_asks"] == [ask_id]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_humans_decision_without_a_scope_tells_what_else_it_removes(window):
+    from src.services.decision_service import add_decisions
+
+    t = topic()
+    window("A", "shop", work("請求書を直す", t))
+    old = [add_decisions([item(t, title=f"前からの決まり{i}")])["created"][0]["decision_id"] for i in (1, 2)]
+    narrow = (await decide(t, "activity", supersedes=[old[0]]))["created"][0]
+    assert "前からの決まり1" in narrow["supersedes_note"] and "remove_relation" in narrow["supersedes_note"]
+    wide = (await decide(t, "all", supersedes=[old[1]]))["created"][0]
+    assert "supersedes_note" not in wide
+
+
+@pytest.mark.asyncio
+async def test_an_instruction_for_one_work_cannot_replace_one_for_another_open_work(window):
+    t = topic()
+    a, b = work("請求書を直す", t), work("見積書を直す", t)
+    window("A", "shop", a)
+    first, second = await decided(t, "activity"), await decided(t, "activity")
+    window("B", "shop", b)
+    assert (await decide(t, "activity", supersedes=[first]))["created"] == []
+    window("A", "shop", a)
+    assert await decided(t, "activity", supersedes=[first])
+    sql("UPDATE activities SET status = 'completed' WHERE id = ?", a)
+    window("B", "shop", b)
+    assert await decided(t, "activity", supersedes=[second])
+
+
+@pytest.mark.asyncio
+async def test_this_work_says_so_when_the_last_opened_work_is_already_closed(window):
+    t = topic()
+    a = work("請求書を直す", t)
+    window("A", "shop", a)
+    assert "閉じている" not in (await decide(t, "activity"))["created"][0]["scope"]
+    sql("UPDATE activities SET status = 'completed' WHERE id = ?", a)
+    assert "「請求書を直す」はもう閉じている" in (await decide(t, "activity"))["created"][0]["scope"]
+
+
+@pytest.mark.asyncio
+async def test_an_instruction_naming_another_work_warns_that_work(window):
+    t = topic()
+    here, named, other = work("請求書を直す", t), work("見積書を直す", t), work("在庫を直す", t)
+    window("A", "shop", here)
+    d = await decided(t, f"activity:{named}")
+    with contextlib.closing(get_connection()) as conn:
+        assert set(warning_service.find_partners(conn, d, here, [0.0])) == {named}
+    assert other != named
+
+
+@pytest.mark.asyncio
+async def test_a_repository_is_named_by_its_origin_even_when_given_as_a_url(window):
+    window("A", "blog")
+    t = topic()
+    for given in ("repo:https://github.com/acme/shop.git", "repo:git@github.com:acme/shop.git", "repo:acme/shop.git"):
+        await decided(t, given)
+    assert {r[0] for r in sql("SELECT repo FROM decision_scopes")} == {"acme/shop"}
+
+
+@pytest.mark.asyncio
+async def test_a_rule_kept_before_the_origin_was_added_is_not_called_another_repository(window, repos):
+    subprocess.run(["git", "-C", repos["shop"], "remote", "remove", "origin"], check=True)
+    window("A", "shop")
+    d = await decided(topic(), "repo")
+    subprocess.run(["git", "-C", repos["shop"], "remote", "add", "origin", "https://github.com/acme/shop.git"], check=True)
+    assert "参考まで" not in await human_answer(d)
+
+
+def test_a_submodule_is_its_own_repository(repos):
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always"]
+    subprocess.run([*git, "-C", repos["blog"], "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([*git, "-C", repos["shop"], "submodule", "--quiet", "add", repos["blog"], "lib"], check=True)
+    lib = f"{repos['shop']}/lib"
+    subprocess.run(["git", "-C", lib, "remote", "set-url", "origin", "https://github.com/acme/blog.git"], check=True)
+    assert scopes.repo_of(lib) == "acme/blog"

@@ -72,8 +72,11 @@ def repo_of(cwd: str | None) -> str | None:
     top = next((p for p in (path, *path.parents) if (p / ".git").exists()), None)
     if top is None:
         return None
+    # worktree からも本体と同じ origin が読める。サブモジュールは本体へ辿ると親のリポジトリになるので、先に中で読む
+    if origin := read_origin_repo(str(top)):
+        return origin
     root = top if (top / ".git").is_dir() else resolve_main_repo_root(top, timeout_sec=_GIT_TIMEOUT_SEC)
-    return read_origin_repo(str(root)) or root.resolve().as_posix()
+    return root.resolve().as_posix()
 
 
 class Window:
@@ -121,15 +124,31 @@ class Window:
         return frozenset({self.activity_id, *(i for level in above for i in level)})
 
 
-def same_repo(a: str, b: str) -> bool:
-    """同じリポジトリか。片方が名前だけ（ownerもフォルダも無い）なら、もう片方の最後の部分と比べる。"""
+def same_repo(a: str, b: str) -> bool | None:
+    """同じリポジトリか。片方が名前だけ（ownerもフォルダも無い）なら、もう片方の最後の部分と比べる。
+
+    フォルダと owner/name は比べられないのでNone（origin を足す前に残した決まりや、別のフォルダの写しで起きる）。
+    """
     a, b = a.lower().rstrip("/"), b.lower().rstrip("/")
     if a == b:
         return True
-    return ("/" in a) != ("/" in b) and a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+    if ("/" in a) != ("/" in b):
+        return a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+    return None if _is_folder(a) != _is_folder(b) else False
+
+
+def _is_folder(repo: str) -> bool:
+    return repo.startswith("/") or repo[1:3] == ":/"
 
 
 # ---- 書く ----
+
+
+def _repo_name(text: str) -> str:
+    """渡されたリポジトリの名前。URLで渡されたら、窓のoriginと比べられる owner/name にする。"""
+    from src.services.feedback_rules import _normalize_repo_url
+
+    return _normalize_repo_url(text) or text.removesuffix(".git")
 
 
 def settle(conn: sqlite3.Connection, scope: Scope, window: Window) -> tuple[int | None, str | None]:
@@ -142,7 +161,7 @@ def settle(conn: sqlite3.Connection, scope: Scope, window: Window) -> tuple[int 
         ).fetchone():
             raise ValueError(f"ask.scope: activity {activity_id} does not exist")
     elif scope.kind == "repo":
-        named = None if scope.target is None else str(scope.target)
+        named = None if scope.target is None else _repo_name(str(scope.target))
         # 名前だけを渡されても、いまの窓のリポジトリのことなら owner まで付けて残す
         repo = window.repo if named is None or (window.repo and same_repo(named, window.repo)) else named
         if repo is None:
@@ -166,23 +185,86 @@ def save_with_conn(
     text = label(conn, rows_of(conn, [decision_id])[decision_id], window)
     if scope.kind == "activity" and activity_id is None:
         text += '。作業を開いていないので、どの作業にも効かない。続く作業があるなら "activity:<id>" で書き直す'
+    elif scope.kind == "activity" and scope.target is None and _is_completed(conn, activity_id):
+        text += (
+            f"。この窓が最後に開いた作業「{_cut(_title(conn, activity_id), _TITLE_CHARS)}」はもう閉じている。"
+            'これから始める作業への指示なら "activity:<id>" で書き直す'
+        )
     return text
 
 
+def _is_completed(conn: sqlite3.Connection, activity_id: int | None) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM activities WHERE id = ? AND status = 'completed'", (activity_id,)
+    ).fetchone() is not None
+
+
+def _title(conn: sqlite3.Connection, activity_id: int | None) -> str:
+    return conn.execute("SELECT title FROM activities WHERE id = ?", (activity_id,)).fetchone()[0]
+
+
+def missing_for_answered_asks(conn: sqlite3.Connection, ask_ids: Iterable[int]) -> str | None:
+    """人が答えた受け箱の問いを、範囲を選ばずに決定にするのを断る文。人の答えが無ければNone。"""
+    ids = list(ask_ids)
+    if not ids or conn.execute(
+        "SELECT 1 FROM asks WHERE status = 'answered' AND triage IS NULL AND decided_by = 'human' "
+        f"AND id IN ({','.join('?' * len(ids))})", ids,
+    ).fetchone() is None:
+        return None
+    return (
+        "ask.scope is required to record a human's answer to an ask: 人が答えた問いを決定にするときは、"
+        f'ask={{"decided_by": "human", "scope": ...}} を付けて書き直す。{HOW_TO_CHOOSE}'
+    )
+
+
 def check_supersede_with_conn(conn: sqlite3.Connection, new_id: int, old_id: int) -> None:
-    """書いた決定の範囲の外にも効く決まりを、無効にするのを断る（狭い範囲から広い範囲へ・別のリポジトリへ）。"""
+    """書いた決定の範囲の外にも効く決まりを、無効にするのを断る（狭い範囲から広い範囲へ・別のリポジトリや作業へ）。"""
     rows = rows_of(conn, [new_id, old_id])
     new, old = rows.get(new_id), rows.get(old_id)
     if new is None or old is None:
         return
-    other_repo = new["scope"] == old["scope"] == "repo" and not same_repo(new["repo"], old["repo"])
-    if _WIDTH[new["scope"]] >= _WIDTH[old["scope"]] and not other_repo:
+    other_repo = new["scope"] == old["scope"] == "repo" and same_repo(new["repo"], old["repo"]) is False
+    if _WIDTH[new["scope"]] >= _WIDTH[old["scope"]] and not other_repo and not _drops_other_work(conn, new, old):
         return
     raise ValueError(
         f"decision {old_id} は、書いた決定の範囲の外にも効く（{label(conn, old, None)}）ので置き換えられない。"
         "置き換えると、範囲の外でもその決まりが消える。置き換えずに並べて残せば、その範囲の中では狭い方を使える。"
         "決まりそのものを変えるなら、書く決定の ask.scope を古い方に合わせる。"
         "古い方の範囲の付け間違いなら、retract してから書き直す"
+    )
+
+
+def _drops_other_work(conn: sqlite3.Connection, new: sqlite3.Row, old: sqlite3.Row) -> bool:
+    """どちらも1つの作業に限った決定で、続いている別の作業の決まりが消えるか。上の作業への指示は下の作業にも効く。"""
+    if not new["scope"] == old["scope"] == "activity" or old["activity_id"] is None:
+        return False
+    if new["activity_id"] in Window(conn, old["activity_id"], None).activity_line:
+        return False
+    return old["activity_title"] is not None and not _is_completed(conn, old["activity_id"])
+
+
+def replaced_unscoped_note(conn: sqlite3.Connection, new_id: int, old_ids: Iterable[int]) -> str | None:
+    """範囲を限った決定で、範囲の付いていない人の決定を置き換えたときの一言。
+
+    古い方がどこまで効くものだったかは分からないので断らず、範囲の外でも消えたことを伝える。
+    """
+    ids = list(old_ids)
+    rows = rows_of(conn, [new_id, *ids])
+    if new_id not in rows or rows[new_id]["scope"] == "all":
+        return None
+    unscoped = [i for i in ids if i not in rows]
+    titles = [r[0] for r in conn.execute(
+        "SELECT COALESCE(d.title, d.decision) FROM decisions d "
+        f"WHERE d.id IN ({','.join('?' * len(unscoped))}) "
+        "AND EXISTS (SELECT 1 FROM asks k WHERE k.promoted_decision_id = d.id AND k.decided_by = 'human') ORDER BY d.id",
+        unscoped,
+    )] if unscoped else []
+    if not titles:
+        return None
+    return (
+        "範囲の付いていない人の決定" + "".join(f"「{_cut(t, _TITLE_CHARS)}」" for t in titles)
+        + "を置き換えたので、書いた決定の範囲の外でも効かなくなった。外では今も効く決まりなら、"
+        'remove_relation(relation_type="supersedes") で置き換えを外し、並べて残す'
     )
 
 
@@ -317,6 +399,6 @@ def in_other_repo(conn: sqlite3.Connection, row: sqlite3.Row | None, activity_id
         cwd = last[0] if last else None
         if cwd not in repos:
             repos[cwd] = repo_of(cwd)
-        if (there := repos[cwd]) is not None and not same_repo(row["repo"], there):
+        if (there := repos[cwd]) is not None and same_repo(row["repo"], there) is False:
             out.add(aid)
     return out

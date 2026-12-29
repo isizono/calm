@@ -175,7 +175,10 @@ def find_partners(
         elsewhere = instruction_scope_service.in_other_repo(conn, scope, line)
         take("line", [i for i in line if i not in elsewhere])
     take("superseded", _activities_of_decisions(conn, supersedes or []))
-    # 1つの作業に限った指示は、線の外の作業とは食い違わない
+    if scope and scope["scope"] == "activity" and scope["activity_id"]:
+        # ほかの作業を名指しした指示は、線の外でもその作業に知らせる
+        take("near", [scope["activity_id"]])
+    # 1つの作業に限った指示は、ほかの線の外の作業とは食い違わない
     if embedding is not None and not (scope and scope["scope"] == "activity"):
         from src.services.search_service import find_related_records
 

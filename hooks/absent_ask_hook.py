@@ -219,6 +219,7 @@ _ANSWERED_TEMPLATE = (
     "CALM: 返事待ちの依頼から自動で作ったask #{id} に回答がありました(status: {status})。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
     "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
+    'と、人の答えなら ask（decided_by="human" と効く範囲の scope）'
     "を付けて記録し、残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
 

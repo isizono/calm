@@ -250,7 +250,11 @@ def apply_reply(
 
     if verdict == "supersede":
         _, pins = relation_service.supersede_decisions_with_conn(conn, decision_id, [near_decision_id])
-        return {"supersedes": [near_decision_id], **({"pins_transferred": pins} if pins else {})}
+        note = instruction_scope_service.replaced_unscoped_note(conn, decision_id, [near_decision_id])
+        return {
+            "supersedes": [near_decision_id],
+            **({"pins_transferred": pins} if pins else {}), **({"supersedes_note": note} if note else {}),
+        }
     if previous == "supersede" and relation_service.unsupersede_decisions_with_conn(conn, decision_id, [near_decision_id]):
         return {"supersedes_removed": [near_decision_id]}
     return {}

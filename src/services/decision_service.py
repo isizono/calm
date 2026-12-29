@@ -186,7 +186,8 @@ def add_decisions(
             応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
         require_words: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
             ask.answer（人の言葉）が無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
-        require_scope: Trueなら、decided_by="human" のitemに ask.scope（どこまで効くか）が無いときitemエラーにする
+        require_scope: Trueなら、decided_by="human" のitemに ask.scope（どこまで効くか）が無いときitemエラーにする。
+            人が答えたaskを閉じるitemも、askを付けなければ同じ
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -380,8 +381,12 @@ def add_decisions(
 
                 # resolvesが閉じる条件のうちaskに結ばれたもの。条件の束縛は次で記録へ張り替わるので先に読む
                 bound_ask_ids = (
-                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment else []
+                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment or require_scope else []
                 )
+                if require_scope and judgment is None and (
+                    refused := instruction_scope_service.missing_for_answered_asks(conn, bound_ask_ids + answers_asks)
+                ):
+                    raise ValueError(refused)
 
                 # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
                 item_notify: list[int] = []
@@ -499,6 +504,8 @@ def add_decisions(
                     created_item["supersedes"] = supersedes
                     if pins_transferred:
                         created_item["pins_transferred"] = pins_transferred
+                    if note := instruction_scope_service.replaced_unscoped_note(conn, decision_id, supersedes):
+                        created_item["supersedes_note"] = note
                 if propagation_result:
                     created_item["propagation"] = propagation_result
                 if resolved:
