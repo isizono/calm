@@ -136,6 +136,38 @@ async def test_cleared_conversation_gets_it_again_but_a_late_resolution_does_not
 
 
 @pytest.mark.asyncio
+async def test_an_identifier_that_flips_back_and_forth_does_not_repeat_it(window):
+    entered("old", work("棚の並べ替え"))
+    given = []
+    for talk in ("inner", "outer", "inner", "outer", "inner"):
+        window["cli"] = {"cli_session_id": talk, "cwd": None}
+        given.append(await first() is not None)
+    assert given == [True, True, False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_within_a_conversation_does_not_repeat_it_but_resuming_later_does(window):
+    entered("old", work("棚の並べ替え"))
+    window["cli"] = {"cli_session_id": "talk", "cwd": None}
+    assert await first()
+    window["id"] = "window-B"
+    assert await first() is None
+    sql("UPDATE session_handovers SET given_at = datetime('now', '-7 hours')")
+    assert await first() is None
+    window["id"] = "window-C"
+    assert await first()
+
+
+@pytest.mark.asyncio
+async def test_a_result_near_the_size_limit_is_left_alone_and_the_next_call_gets_it(window, monkeypatch):
+    entered("old", work("棚の並べ替え"))
+    with monkeypatch.context() as m:
+        m.setattr(handover_middleware, "CHECKIN_HARD_MAX_CHARS", 100)
+        assert await first() is None
+    assert await first()
+
+
+@pytest.mark.asyncio
 async def test_failed_first_call_leaves_it_for_the_next(window):
     entered("old", work("棚の並べ替え"))
     with pytest.raises(ToolError):
@@ -212,15 +244,27 @@ async def test_latest_three_works_of_the_same_repository_including_removed_workt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("known", [True, False])
-async def test_other_places_are_shown_with_a_note_when_this_place_has_none(window, tmp_path, known):
+async def test_works_of_other_places_are_shown_only_when_the_place_is_unknown(window, tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     entered("old", work("倉庫の鍵"), cwd=tmp_path / "a")
-    window["cli"] = {"cli_session_id": "talk", "cwd": str(tmp_path / "b")} if known else None
+    window["cli"] = {"cli_session_id": "talk", "cwd": str(tmp_path / "b")}
+    assert await first() is None
+    window["id"], window["cli"] = "window-B", None
     text = await first()
-    assert "倉庫の鍵" in text
-    assert ("この場所の作業は記録に無い" if known else "場所が分からない") in text
+    assert "倉庫の鍵" in text and "場所が分からない" in text
+
+
+@pytest.mark.asyncio
+async def test_a_linked_worktree_counts_as_its_repository(window, tmp_path):
+    repo, tree = tmp_path / "shop", tmp_path / "elsewhere" / "tree"
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "--no-verify", "-m", "x"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(tree)], check=True)
+    entered("old", work("棚の並べ替え"), cwd=repo)
+    window["cli"] = {"cli_session_id": "talk", "cwd": str(tree)}
+    assert "■ この場所の直近の作業" in await first()
 
 
 @pytest.mark.asyncio
@@ -288,7 +332,7 @@ async def test_answers_nobody_picks_up_come_with_the_steps_to_take_them_over(win
     text = await first()
     section = text.split("■ 人が答えたのに、拾う窓が無い問い")[1]
     assert f"(#{orphan}) 棚は何段にする？［止めている作業: 棚の並べ替え］" in section
-    assert "この窓で引き取る: get_asks(ids=[...], status=null)" in section
+    assert "この窓で引き取る: get_asks(ids=[...], status=null)" in section and "任された窓は手を出さない" in section
     assert "値札は何色" not in text and "さっき答えた" not in text
 
 

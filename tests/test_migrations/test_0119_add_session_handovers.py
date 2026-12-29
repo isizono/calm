@@ -30,4 +30,4 @@ def test_windows_already_open_are_marked_as_given():
         backend.connection.close()
         with closing(sqlite3.connect(db_path)) as conn:
             rows = dict(conn.execute("SELECT session_id, cli_session_id FROM session_handovers").fetchall())
-    assert rows == {"open": "talk", "unresolved": None, "guessed": None}
+    assert rows == {"open": "talk", "unresolved": "", "guessed": ""}

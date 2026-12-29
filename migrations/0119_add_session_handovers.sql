@@ -8,18 +8,19 @@
 --   替わった後も引けるようにする必要がある。
 --
 -- 変更内容:
---   session_handovers: 引き継ぎを渡したセッション（起動器の識別子）ごとに1行。cli_session_idは
---     渡したときの会話の識別子で、分からなければNULL。同じ起動器で会話が替わった（/clear）ことを
---     見分けるために持つ。
+--   session_handovers: 引き継ぎを渡したセッション（起動器の識別子）と会話の組ごとに1行。
+--     cli_session_idは渡したときの会話の識別子で、分からなければ空文字。同じ起動器で会話が
+--     替わった（/clear）ことと、同じ会話で起動器だけが替わったことを見分けるために持つ。
 --   今開いているセッションは会話の途中なので、渡したものとして行を入れる。推測で閉じた行
 --   （ttl・stale_on_startup）は、心拍が届けば続きから動くので同じに扱う。
 
 CREATE TABLE session_handovers (
-    session_id TEXT NOT NULL PRIMARY KEY,
-    cli_session_id TEXT,
-    given_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    session_id TEXT NOT NULL,
+    cli_session_id TEXT NOT NULL DEFAULT '',
+    given_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, cli_session_id)
 );
 
 INSERT INTO session_handovers (session_id, cli_session_id)
-SELECT session_id, cli_session_id FROM sessions
+SELECT session_id, COALESCE(cli_session_id, '') FROM sessions
  WHERE ended_at IS NULL OR ended_reason IN ('ttl', 'stale_on_startup');

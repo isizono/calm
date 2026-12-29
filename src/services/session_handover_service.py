@@ -27,6 +27,8 @@ _KEEP_DAYS = 30
 _SESSIONS_SCAN = 300
 _PLACES_MAX = 30
 _GIT_TIMEOUT_SEC = 1.0
+# 同じ会話で起動器だけが替わった（つなぎ直し）とみなす時間。これを過ぎた再開では渡し直す
+_RECONNECT_HOURS = 6
 # 題がこれ以上似ていれば、どちらの作業か迷うとみなす
 _CLOSE_TITLE_RATIO = 0.6
 _LIVE_WINDOW_MARK = "開いている窓あり"
@@ -40,11 +42,26 @@ _STATUS_LABEL = {
 
 
 def is_due(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None) -> bool:
-    """この会話にまだ渡していないか。/clear は起動器がそのままで会話だけが替わるので、替わっていれば渡し直す。"""
-    row = conn.execute("SELECT cli_session_id FROM session_handovers WHERE session_id = ?", (session_id,)).fetchone()
-    if row is None:
+    """この会話にまだ渡していないか。/clear は起動器がそのままで会話だけが替わるので、替わっていれば渡し直す。
+
+    渡した会話はすべて覚えておく。会話の識別子の読み取りが揺れて行き来しても、同じ会話には出し直さない。
+    """
+    given = {
+        r[0] for r in conn.execute("SELECT cli_session_id FROM session_handovers WHERE session_id = ?", (session_id,))
+    }
+    if not given:
         return True
-    return None not in (row["cli_session_id"], cli_session_id) and row["cli_session_id"] != cli_session_id
+    return cli_session_id is not None and "" not in given and cli_session_id not in given
+
+
+def is_reconnect(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None) -> bool:
+    """同じ会話に、別の起動器を通して少し前に渡しているか。会話の途中のつなぎ直しなので、中身は出さない。"""
+    if cli_session_id is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM session_handovers WHERE cli_session_id = ? AND session_id != ? AND given_at > datetime('now', ?)",
+        (cli_session_id, session_id, f"-{_RECONNECT_HOURS} hours"),
+    ).fetchone() is not None
 
 
 def claim(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None) -> bool:
@@ -54,7 +71,7 @@ def claim(conn: sqlite3.Connection, session_id: str, cli_session_id: str | None)
         return False
     conn.execute(
         "INSERT OR REPLACE INTO session_handovers (session_id, cli_session_id) VALUES (?, ?)",
-        (session_id, cli_session_id),
+        (session_id, cli_session_id or ""),
     )
     return True
 
@@ -79,17 +96,16 @@ def _place(cwd: str) -> str:
     片付けられたworktreeで動いていた窓も同じリポジトリに数えるよう、残っている上のフォルダから引く。
     """
     path = Path(cwd)
-    base = next((p for p in (path, *path.parents) if p.is_dir()), None)
-    if base is None:
+    top = next((p for p in (path, *path.parents) if (p / ".git").exists()), None)
+    if top is None:
         return cwd
-    root = resolve_main_repo_root(base, timeout_sec=_GIT_TIMEOUT_SEC)
-    if base != path and not (root / ".git").exists():
-        return cwd
+    # .gitがフォルダなら本体。ファイルならworktreeなので、gitに本体を聞く
+    root = top if (top / ".git").is_dir() else resolve_main_repo_root(top, timeout_sec=_GIT_TIMEOUT_SEC)
     return str(root.resolve())
 
 
 def _recent_works(conn: sqlite3.Connection, session_id: str, cwd: str | None) -> tuple[list[sqlite3.Row], str]:
-    """(窓が最後に入った順の作業, 見出し)。同じ場所の作業が無い・場所が分からないときは、場所を問わず出す。"""
+    """(窓が最後に入った順の作業, 見出し)。場所が分からないときだけ、場所を問わず出す。"""
     if cwd is None:
         row = conn.execute("SELECT cwd FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         cwd = row["cwd"] if row else None
@@ -117,9 +133,7 @@ def _recent_works(conn: sqlite3.Connection, session_id: str, cwd: str | None) ->
             near.append(row)
             if len({r["id"] for r in near}) >= WORKS_MAX:
                 break
-    if near:
-        return _first_of_each(near), "この場所の直近の作業"
-    return _first_of_each(rows), "直近の作業（この場所の作業は記録に無いので、ほかの場所のもの）"
+    return _first_of_each(near), "この場所の直近の作業"
 
 
 def _first_of_each(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
@@ -240,7 +254,10 @@ def _orphan_lines(conn: sqlite3.Connection, session_id: str) -> list[str]:
             (row["id"],),
         ).fetchall()
         lines.append(_ask_line(row["id"], row["question"], [b["title"] for b in blocks]))
-    lines.append(f"→ この窓で引き取る: {ask_handover_service.ORPHAN_STEPS}")
+    lines.append(
+        f"→ 人とやり取りしている窓ならこの窓で引き取る: {ask_handover_service.ORPHAN_STEPS}。"
+        "範囲の決まった仕事を任された窓は手を出さない"
+    )
     return lines
 
 
