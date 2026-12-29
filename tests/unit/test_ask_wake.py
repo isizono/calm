@@ -614,6 +614,20 @@ class TestBoardWake:
         code, stderr = _wait(A, lambda: _post(topic, other, "[b] これ分かる?", question_to="設定を直す"))
         assert code == 2 and "これ分かる?" in stderr and "reply_to" in stderr
 
+    def test_question_to_a_live_codex_window_does_not_wake_its_workmate(self, clis):
+        act, topic = _activity(), _board()
+        _window(clis, A, act)
+        other = _window(clis, B, _activity(), title="別の作業")
+        session_ledger_service.register("codex", id_kind="bridge", harness="codex", host="h", mode="interactive")
+        session_ledger_service.record_checkin("codex", act)
+        title = get_connection().execute("SELECT title FROM activities WHERE id = ?", (act,)).fetchone()[0]
+        alias = f"{session_registry_service.derive_alias(title, act)}@codex"
+        ask = lambda: _post(topic, other, "[b] これ分かる?", question_to=alias)  # noqa: E731
+        assert _wait(A, ask) == (0, "")
+        session_ledger_service.mark_ended("codex", "unregister")
+        code, stderr = _wait(A)
+        assert code == 2 and "これ分かる?" in stderr
+
     def test_my_post_unmarked_post_and_others_do_not_wake(self, clis):
         act, topic = _activity(), _board()
         me = _window(clis, A, act)

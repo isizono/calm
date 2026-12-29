@@ -4,7 +4,12 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import board_service, subject_service, write_receipt_service
+from src.services import (
+    board_service,
+    subject_service,
+    validity_service,
+    write_receipt_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -47,7 +52,7 @@ _ACTIVITY_TOPICS_MAX = 10
 
 _ITEM_KEYS = (
     "topic_id", "content", "title", "tags", "resolves",
-    "question_to", "reply_to", "closes_questions", "notice",
+    "question_to", "reply_to", "closes_questions", "notice", "validity",
 )
 
 
@@ -75,6 +80,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
               問いでない・閉じているときはitemエラー
             - notice (bool, optional): 掲示板への知らせ・経過。boardタグのtopicへの投稿は、上の3つか
               これのどれかが無いとitemエラー
+            - validity (dict, optional): いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
@@ -121,6 +127,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 resolves = parse_resolves(item.get("resolves"))
                 asked_to, reply_to = board_service.parse_post_marks(item)
                 closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
+                validity = validity_service.parse(item.get("validity"))
 
                 # title自動生成
                 title_is_auto = not title or not title.strip()
@@ -202,6 +209,7 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "log", log_id, caller_session_id
                 )
+                validity = validity_service.save_with_conn(conn, "log", log_id, validity, caller_session_id)
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
                 notify_asks.extend(item_notify)
@@ -219,12 +227,18 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                     created_item["question"] = question
                 if closed_questions:
                     created_item["closed_questions"] = closed_questions
+                if validity:
+                    created_item["validity"] = validity
                 created.append(created_item)
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
-                error_code = "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError) else "ITEM_ERROR"
+                # DBが塞がっていたなどは、中身を直さなくても、もう一度送れば入る
+                error_code = (
+                    "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError)
+                    else "DATABASE_ERROR" if isinstance(e, sqlite3.OperationalError) else "ITEM_ERROR"
+                )
                 errors.append({
                     "index": i,
                     "error": {"code": error_code, "message": str(e)},

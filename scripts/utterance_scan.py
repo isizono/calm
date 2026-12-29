@@ -31,38 +31,9 @@ if str(_project_root) not in sys.path:
 
 from hooks.feedback_hook import _connect, _matches, _resolve_db_path  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
+from src.services.feedback_scenes import transcript_files, utterance_of  # noqa: E402
 
 CLAUDE_HOME = Path.home() / ".claude"
-
-
-def _text_of(content: object) -> str | None:
-    """userメッセージのcontentから発話文を取り出す。tool_result等を含むものはNone。"""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list) and content:
-        if any(not isinstance(b, dict) or b.get("type") not in ("text", "image") for b in content):
-            return None
-        return "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
-    return None
-
-
-def _utterance_of(d: dict) -> str | None:
-    """transcriptの1行が人間の発話ならその文を返す。"""
-    if d.get("type") == "user" and not d.get("isMeta") and not d.get("toolUseResult"):
-        text = _text_of((d.get("message") or {}).get("content"))
-    elif d.get("type") == "attachment" and (d.get("attachment") or {}).get("type") == "queued_command":
-        text = d["attachment"].get("prompt")
-        text = text if isinstance(text, str) else None
-    else:
-        return None
-    if not text or is_nonhuman_turn(text):
-        return None
-    return text
-
-
-def _transcript_files(root: Path) -> list[Path]:
-    # <project>/<session>/subagents/ 配下はエージェント同士のやり取りなので、直下だけを見る
-    return sorted(p for p in root.glob("*/*.jsonl"))
 
 
 def _read_lines(path: Path) -> Iterator[dict]:
@@ -79,9 +50,9 @@ def _read_lines(path: Path) -> Iterator[dict]:
 def iter_transcript_utterances(root: Path) -> Iterator[tuple[str, str, str]]:
     """(timestamp, 出どころ, 発話) を返す。resumeで複製された発話は本文で重複を除く。"""
     seen: set[str] = set()
-    for path in _transcript_files(root):
+    for path in transcript_files(root):
         for d in _read_lines(path):
-            text = _utterance_of(d)
+            text = utterance_of(d)
             if text is None or text in seen:
                 continue
             seen.add(text)
@@ -105,7 +76,7 @@ def iter_delivered(root: Path, body: str) -> Iterator[tuple[str, str, str]]:
     """
     needle = f"- {body}("
     seen: set[str] = set()
-    for path in _transcript_files(root):
+    for path in transcript_files(root):
         by_uuid: dict[str, dict] = {}
         for d in _read_lines(path):
             if "uuid" in d:
@@ -122,9 +93,9 @@ def iter_delivered(root: Path, body: str) -> Iterator[tuple[str, str, str]]:
                 continue
             seen.add(uuid)
             parent = by_uuid.get(d.get("parentUuid") or "")
-            while parent is not None and _utterance_of(parent) is None:
+            while parent is not None and utterance_of(parent) is None:
                 parent = by_uuid.get(parent.get("parentUuid") or "")
-            text = _utterance_of(parent) if parent else "(親の発話が見つからない)"
+            text = utterance_of(parent) if parent else "(親の発話が見つからない)"
             yield d.get("timestamp", ""), f"{path.parent.name}/{path.stem}", text or ""
 
 

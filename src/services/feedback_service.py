@@ -13,16 +13,23 @@ import sqlite3
 from collections.abc import Callable
 from typing import Literal
 
+from sqlite_vec import serialize_float32
+
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
-from src.services import write_receipt_service
+from src.infra.session_identity import (
+    current_agent_id,
+    find_launcher_registration,
+    get_bridge_session_id,
+    is_record_only_caller,
+)
+from src.services import embedding_service, feedback_scenes, write_receipt_service
 from src.services.feedback_rules import (
     PENDING_STUMBLES_SQL,
     ConditionError,
     maintenance_hint,
     override_rate_high,
     parse_condition,
-    tool_matches,
     unresolvable_field_warnings,
     validate_condition,
 )
@@ -53,6 +60,8 @@ _FIX_HINTS = {
     "NOT_FOUND": "nameを確認する(未作成、または削除済みの可能性がある)",
     "CONFLICT": "get_feedback_entriesで最新のread_markを取り直してから再実行する",
     "DUPLICATE": "既存エントリを直すときは、返したnotesを読んだうえでaction='update'と返したread_markを使う",
+    "EXAMPLE_MISMATCH": "例が正しければconditionを直す。例の場面が実際と違うなら例を直す。直して呼び直す",
+    "CHECK_FAILED": "同じ引数でもう一度呼ぶ。続くならreport_signalに残す",
     "DATABASE_ERROR": "エラーメッセージを確認して引数を見直す",
 }
 
@@ -68,6 +77,15 @@ class _Rejected(Exception):
 
     def __init__(self, result: dict):
         self.result = result
+
+
+class _NeedsTrial(Exception):
+    """条件をまだ例に当てていない。書き込みのロックを放してから当てるための内部シグナル。"""
+
+    def __init__(self, condition: dict, timing: str, examples_json: str):
+        self.condition = condition
+        self.timing = timing
+        self.examples_json = examples_json
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +143,9 @@ def _read_mark(conn: sqlite3.Connection, entry_id: int) -> int:
     return row["m"] or 0
 
 
-def _full_entry(row: sqlite3.Row, notes: list[dict], read_mark: int) -> dict:
+def _full_entry(row: sqlite3.Row, notes: list[dict], read_mark: int, *, with_examples: bool = True) -> dict:
+    # 例は1件で数千字になりうるので、1件を名指ししないときは付けない
+    examples = {"examples": json.loads(row["examples_json"]) if row["examples_json"] else None} if with_examples else {}
     return {
         "id": row["id"],
         "name": row["name"],
@@ -134,6 +154,7 @@ def _full_entry(row: sqlite3.Row, notes: list[dict], read_mark: int) -> dict:
         "strength": row["strength"],
         "timing": row["timing"],
         "condition": json.loads(row["condition_json"]),
+        **examples,
         "delivered_count": row["delivered_count"],
         "overridden_count": row["overridden_count"],
         "deleted_at": row["deleted_at"],
@@ -199,7 +220,7 @@ def get_feedback_entries(
     query は空白で区切った語のAND。各語は name・body・ref・condition_json・ノート本文の
     どれかへの部分一致（%と_は文字どおり）。tool はconditionのtoolがその名前に当たる
     エントリ（toolがnullのエントリは含めない）。detail='summary' はノート本文・ref・
-    conditionを省き、件数と手入れの目安だけを返す。needs_attention はTrueで目安のどれかに
+    conditionを省き、件数と手入れの目安だけを返す。例(examples)はnameで1件を引いたときだけ付く。needs_attention はTrueで目安のどれかに
     当たるもの、目安の名前（_ATTENTION のキー）でその目安に当たるものだけに絞る。
     """
     if detail not in _VALID_DETAILS:
@@ -233,7 +254,8 @@ def get_feedback_entries(
         sql += " ORDER BY e.name"
         rows = conn.execute(sql, params).fetchall()
         if tool is not None:
-            rows = [r for r in rows if (t := _condition_tool(r)) is not None and tool_matches(t, tool)]
+            hit = feedback_scenes.run_tool_matches([t for r in rows if (t := _condition_tool(r)) is not None], tool)
+            rows = [r for r in rows if _condition_tool(r) in hit]
         if needs_attention:
             checks = list(_ATTENTION.values()) if needs_attention is True else [_ATTENTION[needs_attention]]
             rows = [r for r in rows if any(check(r) for check in checks)]
@@ -260,10 +282,57 @@ def get_feedback_entries(
         notes_by_entry = _fetch_notes_by_entry(conn, ids)
         return {
             "ok": True,
-            "entries": [_full_entry(row, *notes_by_entry.get(row["id"], ([], 0))) for row in rows],
+            "entries": [
+                _full_entry(row, *notes_by_entry.get(row["id"], ([], 0)), with_examples=name is not None) for row in rows
+            ],
         }
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 意味の近さで引く（作業を開いた応答に添える）
+# ---------------------------------------------------------------------------
+
+
+def is_on(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT mode FROM feedback_switch WHERE id = 1").fetchone()
+    return row is not None and row["mode"] == "on"
+
+
+def nearest_entries(conn: sqlite3.Connection, text: str, limit: int) -> list[dict]:
+    """文に意味の近い有効な教訓を近い順に返す。埋め込みを作れないとき・教訓が無いときは空。
+
+    近さの下限は置かない（当てはまるかは受け取った側が決める）。埋め込みサーバーの起動は待たない
+    （作業を開く応答が何十秒も遅れるより、教訓が付かない方がよい）。
+    """
+    if conn.execute("SELECT 1 FROM feedback_entries WHERE deleted_at IS NULL LIMIT 1").fetchone() is None:
+        return []
+    embedding = embedding_service.encode_query_without_waiting(text)
+    if embedding is None:
+        return []
+    # 消し損ねた行が混ざっても件数が減らないよう、余分に引いてから有効なものに絞る
+    near = conn.execute(
+        "SELECT rowid, distance FROM feedback_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+        (serialize_float32(embedding), limit * 5),
+    ).fetchall()
+    out = []
+    for hit in near:
+        row = conn.execute(
+            "SELECT id, name, body, ref FROM feedback_entries WHERE id = ? AND deleted_at IS NULL", (hit["rowid"],)
+        ).fetchone()
+        if row is not None:
+            out.append(dict(row))
+    return out[:limit]
+
+
+def note_attached(conn: sqlite3.Connection, entry_ids: list[int]) -> None:
+    """作業を開いた応答に添えた回数を足す。commitは呼び出し側。"""
+    conn.executemany(
+        "UPDATE feedback_entries SET attached_count = attached_count + 1, last_attached_at = CURRENT_TIMESTAMP "
+        "WHERE id = ?",
+        [(i,) for i in entry_ids],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +376,46 @@ def _validate_content(strength, timing, condition) -> dict:
         return validate_condition(parsed, strength=strength, timing=timing)
     except ConditionError as e:
         raise _Rejected(_reject("VALIDATION_ERROR", str(e))) from e
+
+
+def _examples_json(examples, condition: dict, timing: str, tried: set[tuple]) -> str:
+    """例の形を検査し、保存するJSONを返す。条件に当てていない例なら _NeedsTrial で当てさせる。"""
+    if examples is None:
+        raise _Rejected(_reject(
+            "VALIDATION_ERROR",
+            "examples が必要: 当たるべき場面をhitに、語は似ているが出てほしくない場面をmissに、2つずつ以上書く",
+        ))
+    try:
+        normalized = feedback_scenes.validate_examples(examples, condition, timing=timing)
+    except ConditionError as e:
+        raise _Rejected(_reject("VALIDATION_ERROR", str(e))) from e
+    examples_json = json.dumps(normalized, ensure_ascii=False)
+    if _trial_key(condition, timing, examples_json) not in tried:
+        raise _NeedsTrial(condition, timing, examples_json)
+    return examples_json
+
+
+def _trial_key(condition: dict, timing: str, examples_json: str) -> tuple[str, str, str]:
+    return json.dumps(condition, sort_keys=True), timing, examples_json
+
+
+def _try_examples(trial: _NeedsTrial) -> dict | None:
+    """条件を例に当てる。合わない例がある・当てられないときは拒否の応答を返す。"""
+    try:
+        mismatches = feedback_scenes.run_examples(
+            trial.condition, json.loads(trial.examples_json), timing=trial.timing
+        )
+    except ConditionError as e:
+        return _reject("VALIDATION_ERROR", str(e))
+    except (OSError, ValueError) as e:
+        return _reject("CHECK_FAILED", f"例の照合を動かせず、登録していない: {e}")
+    if mismatches:
+        return _reject(
+            "EXAMPLE_MISMATCH",
+            f"条件が場面の例に合わないので登録していない({len(mismatches)}件)",
+            mismatches=mismatches,
+        )
+    return None
 
 
 def _check_read_mark(conn: sqlite3.Connection, entry_id: int, read_mark) -> None:
@@ -374,18 +483,19 @@ def _start_counts_over(conn: sqlite3.Connection, entry_id: int) -> None:
 
 
 def _apply_update(
-    conn: sqlite3.Connection, name: str, existing, body, ref, strength, timing, condition, read_mark
-) -> tuple[int, dict]:
+    conn: sqlite3.Connection, name: str, existing, body, ref, strength, timing, condition, examples, read_mark, tried
+) -> tuple[int, dict, bool]:
     """部分更新。渡さなかった(None)項目は今の値を保つ。refだけは空文字で消せる。
 
     strength・timingだけを変えたときも、保ったconditionを新しいtimingで検査し直す。
+    条件かtimingが変わるときは例を当て直す（例を渡さなければ、前に付けた例を当てる）。
     """
     if existing is None or existing["deleted_at"] is not None:
         raise _not_found(conn, name, existing)
     _check_read_mark(conn, existing["id"], read_mark)
-    if all(v is None for v in (body, ref, strength, timing, condition)):
+    if all(v is None for v in (body, ref, strength, timing, condition, examples)):
         raise _Rejected(_reject(
-            "VALIDATION_ERROR", "変える項目(body・ref・strength・timing・conditionのどれか)を渡す"
+            "VALIDATION_ERROR", "変える項目(body・ref・strength・timing・condition・examplesのどれか)を渡す"
         ))
     body = existing["body"] if body is None else _require_body(body, existing["body"])
     if ref is None:
@@ -399,14 +509,23 @@ def _apply_update(
     if condition is None:
         condition = json.loads(existing["condition_json"])
     normalized = _validate_content(strength, timing, condition)
+    examples_json = existing["examples_json"]
+    retested = (
+        examples is not None
+        or timing != existing["timing"]
+        or normalized != json.loads(existing["condition_json"])
+    )
+    if retested:
+        examples_json = _examples_json(examples if examples is not None else examples_json, normalized, timing, tried)
     conn.execute(
         """UPDATE feedback_entries
-           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, updated_at = CURRENT_TIMESTAMP
+           SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, examples_json = ?,
+               updated_at = CURRENT_TIMESTAMP
            WHERE id = ?""",
-        (body, ref, strength, timing, json.dumps(normalized, ensure_ascii=False), existing["id"]),
+        (body, ref, strength, timing, json.dumps(normalized, ensure_ascii=False), examples_json, existing["id"]),
     )
     _start_counts_over(conn, existing["id"])
-    return existing["id"], normalized
+    return existing["id"], normalized, retested
 
 
 def _existing_notes_extra(conn: sqlite3.Connection, entry_id: int) -> dict:
@@ -416,8 +535,8 @@ def _existing_notes_extra(conn: sqlite3.Connection, entry_id: int) -> dict:
 
 
 def _apply_create(
-    conn: sqlite3.Connection, name, existing, body, ref, strength, timing, condition, read_mark
-) -> tuple[int, dict]:
+    conn: sqlite3.Connection, name, existing, body, ref, strength, timing, condition, examples, read_mark, tried
+) -> tuple[int, dict, bool]:
     if existing is not None and existing["deleted_at"] is None:
         extra = _existing_notes_extra(conn, existing["id"])
         raise _Rejected(_reject(
@@ -451,24 +570,25 @@ def _apply_create(
     ref = _check_ref(ref)
     normalized = _validate_content(strength, timing, condition)
     condition_json = json.dumps(normalized, ensure_ascii=False)
+    examples_json = _examples_json(examples, normalized, timing, tried)
 
     if existing is not None:
         conn.execute(
             """UPDATE feedback_entries
-               SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?,
+               SET body = ?, ref = ?, strength = ?, timing = ?, condition_json = ?, examples_json = ?,
                    deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
                WHERE id = ?""",
-            (body, ref, strength, timing, condition_json, existing["id"]),
+            (body, ref, strength, timing, condition_json, examples_json, existing["id"]),
         )
         _start_counts_over(conn, existing["id"])
-        return existing["id"], normalized
+        return existing["id"], normalized, True
 
     cur = conn.execute(
-        """INSERT INTO feedback_entries (name, body, ref, strength, timing, condition_json)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (name, body, ref, strength, timing, condition_json),
+        """INSERT INTO feedback_entries (name, body, ref, strength, timing, condition_json, examples_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (name, body, ref, strength, timing, condition_json, examples_json),
     )
-    return inserted_row_id(cur), normalized
+    return inserted_row_id(cur), normalized, True
 
 
 def _marker_core(marker: str) -> str:
@@ -523,6 +643,34 @@ def _similar_entries(conn: sqlite3.Connection, entry: dict) -> list[dict]:
     return [{"name": n, "body": b, "score": round(sc, 2)} for sc, n, b in scored[:SIMILAR_MAX]]
 
 
+def _past_check(conn: sqlite3.Connection, condition: dict, timing: str) -> dict | None:
+    """この機械の過去の会話に条件を当てた結果。
+
+    会話を読むのは、この機械で起動器を通して開いた、人とやり取りする窓からの呼び出しだけ。別の機械からの
+    接続・コネクタ・サブエージェント・無人で動く窓には、手元の会話の抜き書きを渡さない。
+    無条件の教訓はどの場面にも当たると分かっているので、読まない。
+    """
+    if feedback_scenes.is_unconditional(condition) or current_agent_id() is not None or is_record_only_caller():
+        return None
+    session_id = get_bridge_session_id()
+    if session_id is None or find_launcher_registration(session_id) is None:
+        return None
+    try:
+        row = conn.execute("SELECT mode FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    except sqlite3.Error:  # 教訓はもう書けているので、添え物のために失敗と返さない
+        return None
+    if row is not None and row["mode"] == "headless":
+        return None
+    return feedback_scenes.run_scan(condition, timing=timing)
+
+
+def _indexed_text(row: sqlite3.Row | None) -> tuple | None:
+    """意味の近さの索引に載る中身。載らない（無い・削除済み）ならNone。"""
+    if row is None or row["deleted_at"] is not None:
+        return None
+    return row["name"], row["body"], row["ref"]
+
+
 def write_feedback_entry(
     name: str,
     action: str,
@@ -532,6 +680,7 @@ def write_feedback_entry(
     timing: str | None = None,
     condition=None,
     read_mark: int | None = None,
+    examples=None,
 ) -> dict:
     if action not in ("create", "update", "delete"):
         return _reject("VALIDATION_ERROR", f"action は create/update/delete のいずれか: {action}")
@@ -540,26 +689,42 @@ def write_feedback_entry(
 
     conn = get_connection()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute("SELECT * FROM feedback_entries WHERE name = ?", (name,)).fetchone()
-
-        normalized: dict | None = None
-        if action == "delete":
-            entry_id = _apply_delete(conn, name, existing, read_mark)
-        elif action == "update":
-            entry_id, normalized = _apply_update(
-                conn, name, existing, body, ref, strength, timing, condition, read_mark
-            )
-        else:
-            entry_id, normalized = _apply_create(
-                conn, name, existing, body, ref, strength, timing, condition, read_mark
-            )
+        tried: set[tuple] = set()
+        while True:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT * FROM feedback_entries WHERE name = ?", (name,)).fetchone()
+            normalized: dict | None = None
+            retested = False
+            try:
+                if action == "delete":
+                    entry_id = _apply_delete(conn, name, existing, read_mark)
+                elif action == "update":
+                    entry_id, normalized, retested = _apply_update(
+                        conn, name, existing, body, ref, strength, timing, condition, examples, read_mark, tried
+                    )
+                else:
+                    entry_id, normalized, retested = _apply_create(
+                        conn, name, existing, body, ref, strength, timing, condition, examples, read_mark, tried
+                    )
+                break
+            except _NeedsTrial as trial:
+                # 当てるのは数秒かかりうる。書き込みのロックを持ったままだとほかの窓の記録が止まるので、
+                # 放してから当て、書き込みは最初からやり直す（その間に変わっていれば当て直す）
+                conn.rollback()
+                if rejected := _try_examples(trial):
+                    return rejected
+                tried.add(_trial_key(trial.condition, trial.timing, trial.examples_json))
 
         row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (entry_id,)).fetchone()
         entry = _row_to_entry(conn, row)
         similar = _similar_entries(conn, entry) if action == "create" else []
         conn.commit()
+        if _indexed_text(existing) != _indexed_text(row):
+            embedding_service.refresh_feedback_embedding(entry_id)
         result: dict = {"ok": True, "entry": entry}
+        # 会話を読むのは数秒かかりうるので、書き込みのロックを放してから行う
+        if retested and normalized is not None and (past := _past_check(conn, normalized, row["timing"])):
+            result["past"] = past
         if normalized is not None:
             warnings = _condition_warnings(normalized, row["timing"])
             if warnings:

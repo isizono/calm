@@ -39,6 +39,17 @@ class WorkClient(AskClient):
             body["seen_touch_at"] = seen_touch_at
         return self._request("POST", f"/api/activities/{int(activity_id)}/stop-reason", body)
 
+    def shared_awareness_health(self, record: bool = False) -> dict:
+        """共有意識が黙って壊れていないかの見回り。recordがTrueなら挙がった異常をシグナルに書く。
+        {"runtimes": [...], "alarms": [{harness, kind, summary, detail}], "signals"?: [...]}"""
+        if record:
+            result = self._request("POST", "/api/shared-awareness/health", {})
+        else:
+            result = self._request("GET", "/api/shared-awareness/health")
+        if not isinstance(result.get("alarms"), list):
+            raise BoardError("サーバーの応答に alarms が無い")
+        return result
+
     def resolve_condition(self, condition_id: int, state: str, note: str) -> dict:
         return self._request(
             "POST", f"/api/goal-conditions/{int(condition_id)}/resolve", {"state": state, "note": note}

@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from urllib.parse import quote
 
@@ -51,7 +52,7 @@ def http(temp_db):
 
 
 @pytest.fixture
-def arguments(temp_db):
+def arguments(temp_db, lessons_without_examples):
     """道具ごとの、そのまま通る引数。"""
     topic = add_topic("店の方針", "d", ["domain:shop"])["topic_id"]
     activity = add_activity(title="棚を直す", description="d", tags=TAGS, check_in=False)["activity_id"]
@@ -66,7 +67,11 @@ def arguments(temp_db):
         "add_decisions": {"items": [{"topic_id": topic, "decision": "赤にする", "reason": "目立つから"}]},
         "add_material": {"title": "調べた物", "content": "本文", "tags": ["domain:shop"], "source": "調査"},
         "add_activity": {"title": "看板を作る", "description": "d", "tags": TAGS},
-        "add_ask": {"question": "色はどれにするか", "tags": ["domain:shop"], "blocks": [activity], "ask_type": "taste"},
+        "add_ask": {
+            "question": "棚の塗り直しを頼む前に決めたい", "tags": ["domain:shop"], "blocks": [activity],
+            "ask_type": "design_core", "to": "human", "decide": "棚の色をどれにするか", "choices": ["赤", "青"],
+            "effects": ["目立つ", "落ち着く"], "recommended": "赤", "reason": "遠くから見えるから",
+        },
         "add_habit": {"content": "合言葉を守る"},
         "add_feedback_note": {"name": "entry-a", "kind": "stumble", "body": "また躓いた"},
     }
@@ -314,3 +319,125 @@ def test_a_resent_record_belongs_to_the_window_that_wrote_it(http, arguments, mo
                         lambda *a, **kw: seen.append(kw["caller_session_id"]) or real(*a, **kw))
     resend(http, "add_decisions", arguments["add_decisions"], str(uuid.uuid4()))
     assert seen == ["window"]
+
+
+# ---- 後から増えた検査・窓の状態との兼ね合い ----
+
+
+def _human(arguments, **ask):
+    item = arguments["add_decisions"]["items"][0]
+    return {"items": [{**item, "ask": {"decided_by": "human", "question": "色はどれにするか", **ask}}]}
+
+
+def _open_activity(activity_id: int, entered_at: str, *, cli: str | None = None) -> None:
+    with contextlib.closing(get_connection()) as conn:
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, harness, cli_session_id, last_checkin_activity_id, "
+            "last_checkin_at, activity_entered_at) VALUES ('window', 'bridge', 'claude_code', ?, ?, ?, ?)",
+            (cli, activity_id, entered_at, entered_at),
+        )
+        conn.commit()
+
+
+def _resend_at(http, tool, args, sent_at, write_id=None):
+    return http.post(
+        "/session/resend-write", json={"tool": tool, "arguments": args, "sent_at": sent_at},
+        headers={WRITE_ID_HEADER: write_id or str(uuid.uuid4()), session_identity.BRIDGE_SESSION_HEADER: "window"},
+    ).json()
+
+
+def _rows(sql, *params):
+    with contextlib.closing(get_connection()) as conn:
+        return [tuple(r) for r in conn.execute(sql, params)]
+
+
+def test_a_human_decision_without_a_scope_is_refused_at_once(http, arguments):
+    """範囲が必須になる前の形で預かった決定は、何度送っても入らない。混雑と取り違えて送り続けない。"""
+    answer = resend(http, "add_decisions", _human(arguments), str(uuid.uuid4())).json()
+    assert answer["status"] == "rejected"
+    assert "ask.scope" in answer["message"]
+    assert count("add_decisions") == 0
+
+
+@pytest.mark.parametrize("subagent", [False, True])
+def test_the_human_words_check_applies_as_in_the_first_call(http, arguments, monkeypatch, subagent):
+    monkeypatch.setattr("src.services.human_words_service.missing_quote", lambda *_a: "ask.answer is required")
+    args = _human(arguments, scope="all")
+    if subagent:
+        args[session_identity.AGENT_ID_ARG] = "helper"
+    answer = resend(http, "add_decisions", args, str(uuid.uuid4())).json()
+    assert answer["status"] == ("recorded" if subagent else "rejected"), answer
+
+
+@pytest.mark.parametrize("extra", [{"ask": "scope"}, {"reflect": True}])
+@pytest.mark.parametrize(("entered", "status"), [("2026-01-01 00:00:10.000", "rejected"), ("2025-12-31 23:00:00.000", "recorded")])
+def test_this_activity_is_not_taken_from_a_later_one(http, arguments, extra, entered, status):
+    """書いた後で別の作業へ移っていたら、「この作業」を移った先に付けない。"""
+    activity = arguments["add_ask"]["blocks"][0]
+    _open_activity(activity, entered)
+    if "ask" in extra:
+        args = _human(arguments, scope="activity")
+    else:
+        args = {"items": [{**arguments["add_decisions"]["items"][0], "reflect": {"target": "店", "done": "赤い"}}]}
+    answer = _resend_at(http, "add_decisions", args, 1767225600.0)  # 2026-01-01 00:00:00 UTC
+    assert answer["status"] == status, answer
+    if status == "rejected":
+        assert "activity:<id>" in answer["message"]
+        assert count("add_decisions") == 0
+    elif "ask" in extra:
+        assert _rows("SELECT activity_id FROM decision_scopes") == [(activity,)]
+
+
+def test_the_launcher_sends_when_the_record_was_written(monkeypatch):
+    from src import launcher
+    from src.infra.held_writes import HeldWrite
+
+    sent = []
+    monkeypatch.setattr(launcher, "_open_bridge_request", lambda req, timeout: sent.append(json.loads(req.data)))
+    launcher._resend_write(HeldWrite(
+        write_id="a", tool="add_logs", arguments={"items": []}, session_id="window", target="t",
+        record_only=False, sent_at=12.5,
+    ))
+    assert sent == [{"tool": "add_logs", "arguments": {"items": []}, "sent_at": 12.5}]
+
+
+def test_a_record_already_in_is_not_refused_for_a_later_activity(headers, http, arguments):
+    args = _human(arguments, scope="activity")
+    headers[WRITE_ID_HEADER] = write_id = str(uuid.uuid4())
+    call("add_decisions", args)
+    _open_activity(arguments["add_ask"]["blocks"][0], "2026-01-01 00:00:10.000")
+    assert _resend_at(http, "add_decisions", args, 1767225600.0, write_id)["status"] == "already"
+
+
+def test_a_refused_question_is_told_only_once(http, arguments):
+    """断られた問いは起動器の知らせで返るので、受け箱に入らなかった問いの控えには重ねない。"""
+    args = {k: v for k, v in arguments["add_ask"].items() if k != "effects"}
+    assert resend(http, "add_ask", args, str(uuid.uuid4())).json()["status"] == "rejected"
+    assert _rows("SELECT COUNT(*) FROM lost_asks") == [(0,)]
+    assert count("add_ask") == 0
+
+
+def test_a_question_merged_into_an_open_one_counts_as_written(http, arguments):
+    first = resend(http, "add_ask", arguments["add_ask"], str(uuid.uuid4())).json()
+    write_id = str(uuid.uuid4())
+    merged = resend(http, "add_ask", arguments["add_ask"], write_id).json()
+    assert (merged["status"], merged["records"]) == ("recorded", first["records"])
+    assert resend(http, "add_ask", arguments["add_ask"], write_id).json()["status"] == "already"
+    assert _rows("SELECT occurrence_count FROM asks") == [(2,)]
+
+
+@pytest.mark.parametrize(("last_write_ago", "closed"), [(600, True), (60, False)])
+def test_a_resent_record_settles_what_the_window_did_before_it(http, arguments, last_write_ago, closed):
+    now = time.time()
+    activity = arguments["add_ask"]["blocks"][0]
+    _open_activity(activity, "2025-12-31 23:00:00.000", cli="talk")
+    with contextlib.closing(get_connection()) as conn:
+        conn.execute(
+            "INSERT INTO unrecorded_writes (cli_session_id, activity_id, write_count, last_write_at) VALUES ('talk', ?, 1, datetime(?, 'unixepoch'))",
+            (activity, now - last_write_ago),
+        )
+        conn.execute("INSERT INTO research_runs (cli_session_id, calls) VALUES ('talk', 9)")
+        conn.commit()
+    assert _resend_at(http, "add_logs", arguments["add_logs"], now - 300)["status"] == "recorded"
+    assert _rows("SELECT closed_at IS NOT NULL FROM unrecorded_writes") == [(int(closed),)]
+    assert _rows("SELECT saved_at IS NOT NULL FROM research_runs") == [(1,)]

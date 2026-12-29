@@ -294,11 +294,16 @@ def _normalize_repo_url(url: str) -> str | None:
 
 @functools.lru_cache(maxsize=32)
 def origin_repo(location: str) -> str | None:
-    """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。
+    """read_origin_repoの結果を覚えておく版。
 
     Noneも含めてキャッシュする。hookのような短命プロセスが前提で、長寿命プロセスから呼ぶとorigin設定後も古いNoneを返し続ける。
     タイムアウトが重なったときの待ちは、場所ごとに最大GIT_TIMEOUT_SEC秒（同じ場所のgit呼び出しは1回）。
     """
+    return read_origin_repo(location)
+
+
+def read_origin_repo(location: str) -> str | None:
+    """locationのgitリモートoriginを "owner/name" で返す。取れなければNone。"""
     try:
         result = subprocess.run(
             ["git", "-C", location, "remote", "get-url", "origin"],
@@ -326,6 +331,7 @@ def _resolve_field_text(
     prompt_text: str | None,
     output_text: str | None,
     cwd: str | None,
+    repo: str | None,
 ) -> str | None:
     """フィールド名を実際の評価対象テキストへ解決する。該当なしはNone。"""
     if timing == "utterance":
@@ -338,6 +344,8 @@ def _resolve_field_text(
         cwd = cwd if isinstance(cwd, str) and cwd else None
         if field == "$cwd":
             return cwd
+        if repo is not None:
+            return repo or None
         # 空文字列の `git -C` はhookプロセス自身のcwdを見るので、場所が無ければ呼ばない
         location = _command_location(tool_input, cwd)
         return origin_repo(location) if location else None
@@ -353,6 +361,7 @@ def _evaluate_clause(
     prompt_text: str | None,
     output_text: str | None,
     cwd: str | None,
+    repo: str | None,
 ) -> bool:
     text = _resolve_field_text(
         clause["field"],
@@ -362,6 +371,7 @@ def _evaluate_clause(
         prompt_text=prompt_text,
         output_text=output_text,
         cwd=cwd,
+        repo=repo,
     )
     if text is None:
         return False
@@ -386,10 +396,12 @@ def evaluate_condition(
     prompt_text: str | None = None,
     output_text: str | None = None,
     cwd: str | None = None,
+    repo: str | None = None,
 ) -> bool:
     """正規化済みcondition（validate_conditionの戻り値と同じ形状）を実データに対して評価する。
 
     tool条件・all の全clauseを満たせばTrue。all が空なら（tool条件だけ満たせば）True。
+    repo を渡すと、"$repo" をgitに聞かずその値にする（空文字列は「場所が分からない」）。
 
     保存済みデータの正規表現が壊れている場合はre.errorを送出する（呼び出し側が
     エントリ単位でtry/exceptし、そのエントリだけスキップする設計を前提にしている
@@ -409,6 +421,7 @@ def evaluate_condition(
             prompt_text=prompt_text,
             output_text=output_text,
             cwd=cwd,
+            repo=repo,
         ):
             return False
     return True

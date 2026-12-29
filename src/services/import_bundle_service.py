@@ -1075,7 +1075,8 @@ def _update_entity_row_with_conn(
         )
     elif etype == "activity":
         conn.execute(
-            "UPDATE activities SET title = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE activities SET title = ?, description = ?, description_updated_at = CURRENT_TIMESTAMP, "
+            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (title_raw, fields.get("description", ""), local_id),
         )
     elif etype == "material":

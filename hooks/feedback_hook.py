@@ -29,6 +29,10 @@ outputタイミング（Claude自身の直前の出力文への照合）もUserP
 既読位置（byte_offset）だけをDBに持つ。transcriptの本文は保存しない。人間の
 発話でないターン（bg・orchへの通知や中継）にも届ける。サブエージェント発
 （agent_type付き）では照合しない。
+
+ツールが失敗したときだけ動くhookイベントが無いハーネス（Codex。
+Harness.has_tool_failure_hook）では、UserPromptSubmitとPreToolUseがtranscriptから
+前回以降の失敗を読み、ツール失敗の教訓を1手遅れで届ける（_late_failure_section）。
 """
 from __future__ import annotations
 
@@ -37,6 +41,7 @@ import json
 import re
 import sqlite3
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 _project_root = Path(__file__).resolve().parents[1]
@@ -46,7 +51,7 @@ if str(_project_root) not in sys.path:
 from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.turn_origin import is_nonhuman_turn  # noqa: E402
-from src.harness import select_harness  # noqa: E402
+from src.harness import Harness, TranscriptEntry, select_harness  # noqa: E402
 from src.services.feedback_rules import (  # noqa: E402
     PENDING_STUMBLES_SQL,
     evaluate_condition,
@@ -119,6 +124,11 @@ def _fetch_entries(conn: sqlite3.Connection, *, strength: str, timing: str) -> l
     ).fetchall()
 
 
+def _prompt_key(event: dict) -> str:
+    """いまのターンの識別子。Claude Codeはprompt_id、Codexはturn_idで渡す。"""
+    return event.get("prompt_id") or event.get("turn_id") or ""
+
+
 def _matches(entry: sqlite3.Row, **kwargs) -> bool:
     """condition_jsonを評価する。壊れたJSON・不正な正規表現等はこのエントリだけ
 
@@ -181,12 +191,27 @@ def _deliver(conn: sqlite3.Connection, session_id: str, prompt_id: str, shown: l
 _COMMAND_PREFIX_RE = re.compile(r"""\s*(?:cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;|\n)|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)""")
 
 
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$", re.MULTILINE)
+
+
+def _patch_subject(tool_input: dict) -> str:
+    """apply_patchが書き換えるファイルの名前。実行前の入力（パッチの本文）では相対パス、transcriptの
+    記録（file_paths）では絶対パスのことがあるので、ファイル名だけで揃える。"""
+    paths = tool_input.get("file_paths")
+    if not isinstance(paths, list):
+        command = tool_input.get("command")
+        paths = _PATCH_FILE_RE.findall(command) if isinstance(command, str) else []
+    return "\n".join(sorted(re.split(r"[/\\]", str(path))[-1] for path in paths))
+
+
 def _target(tool_name, tool_input: dict) -> str:
     """同じことをやり直しているかを比べるための、操作の狙いのハッシュ。
 
     ファイルを扱うツールはパス、シェルは先頭のcdと環境変数を除いたコマンドの最初の2語、
     ほかはツール名だけで見る。
     """
+    if tool_name == "apply_patch":
+        return hashlib.sha256(f"{tool_name}\n{_patch_subject(tool_input)}".encode()).hexdigest()
     subject = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     command = tool_input.get("command")
     if not subject and isinstance(command, str):
@@ -217,10 +242,11 @@ def _window_kind(conn: sqlite3.Connection, event: dict, human_prompt: bool = Fal
 
 def _note_delivery(
     conn: sqlite3.Connection, key: str, entries: list[sqlite3.Row], event: dict, *,
-    human_prompt: bool = False, tool_input: dict | None = None,
+    human_prompt: bool = False, tool_name: str | None = None, tool_input: dict | None = None,
 ) -> None:
     """届いた時刻と窓の種類ごとの回数を足し、ツールの呼び出しに結びつく配達は結末を待つ行を置く。
 
+    tool_name・tool_inputは結末を見る呼び出し（このhookが動いた呼び出しとは限らない）。
     列や表がまだ無い（hookだけ先に新しくなった）間は何も残さず、配達はいつもどおり行う。
     """
     if not entries:
@@ -234,7 +260,7 @@ def _note_delivery(
         )
         if tool_input is None:
             return
-        fingerprint, target = _fingerprint(tool_input), _target(event.get("tool_name"), tool_input)
+        fingerprint, target = _fingerprint(tool_input), _target(tool_name, tool_input)
         conn.execute(
             "DELETE FROM feedback_outcome_waits WHERE created_at < datetime('now', ?)", (f"-{WAIT_KEEP_DAYS} days",)
         )
@@ -353,47 +379,33 @@ def _start_cooldown(conn: sqlite3.Connection, key: str, shown: list[tuple[sqlite
 # ---------------------------------------------------------------------------
 
 
-def _read_new_assistant_texts(path: str, offset: int) -> tuple[list[str], int]:
-    """offset以降に追記された、改行まで読めた行のassistantのtextブロックを返す。
+def _read_new_entries(harness: Harness, path: str, offset: int) -> tuple[list[TranscriptEntry], int]:
+    """offset以降に追記されたエントリと、新しいoffsetを返す。
 
-    戻り値: (textブロックの本文の一覧, 新しいoffset)。書きかけの末尾行は
-    offsetを進めず次回に回す。JSONとして読めない行は読み飛ばす（offsetは進める）。
-    thinking・tool_use・tool_result・user行は見ない。ファイルが読めない・offsetより
-    小さくなっていた場合は現在の末尾へ位置を取り直し、本文は返さない。
+    ファイルが読めなければoffsetを動かさず、offsetより小さくなっていれば（差し替え）
+    現在の末尾へ位置を取り直して、どちらもエントリは返さない。
     """
     try:
         size = Path(path).stat().st_size
         if offset > size:
             return [], size
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
+        entries, new_offset, _ = harness.read_transcript_entries_from_offset(path, offset)
     except OSError:
         return [], offset
+    return entries, new_offset
 
-    end = data.rfind(b"\n") + 1
-    texts: list[str] = []
-    for raw_line in data[:end].split(b"\n"):
-        if not raw_line.strip():
-            continue
-        try:
-            obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict) or obj.get("type") != "assistant":
-            continue
-        message = obj.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                texts.append(block["text"])
-    return texts, offset + end
+
+def _assistant_texts(entries: list[TranscriptEntry]) -> list[str]:
+    """assistantのtextブロックの本文。thinking・tool_use・tool_result・userは見ない。"""
+    return [
+        block["text"]
+        for entry in entries if entry.kind == "assistant"
+        for block in entry.content if block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
 
 
 def _output_candidates(
-    conn: sqlite3.Connection, session_id: str, transcript_path: str, turn_seq: int
+    harness: Harness, conn: sqlite3.Connection, session_id: str, transcript_path: str, turn_seq: int
 ) -> list[sqlite3.Row]:
     """今回のUserPromptSubmitで届けるoutputエントリを返す。
 
@@ -416,7 +428,8 @@ def _output_candidates(
             new_offset = max(seen, 0)
         texts: list[str] = []
     else:
-        texts, new_offset = _read_new_assistant_texts(transcript_path, seen)
+        new_entries, new_offset = _read_new_entries(harness, transcript_path, seen)
+        texts = _assistant_texts(new_entries)
 
     conn.execute(
         "UPDATE feedback_output_cursor SET byte_offset = ? WHERE session_id = ?", (new_offset, session_id)
@@ -428,6 +441,111 @@ def _output_candidates(
         if not _cooling_down(conn, session_id, entry["id"], turn_seq)
         and any(_matches(entry, timing="output", output_text=text) for text in texts)
     ]
+
+
+# ---------------------------------------------------------------------------
+# 失敗の後追い（ツール失敗のhookイベントが無いハーネス）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Failure:
+    tool_name: str
+    tool_input: dict
+    error_text: str
+
+
+def _failures(entries: list[TranscriptEntry]) -> list[_Failure]:
+    """エントリの中の、失敗したツール呼び出し。実行されなかった（declined）ものは入れない。"""
+    calls: dict = {}
+    found: list[_Failure] = []
+    for entry in entries:
+        for block in entry.content:
+            if block.get("type") == "tool_use":
+                calls[block.get("id")] = block
+            elif block.get("type") == "tool_result" and block.get("is_error") is True and not block.get("declined"):
+                call = calls.get(block.get("tool_use_id"))
+                if call is None:
+                    continue
+                texts = [b["text"] for b in block.get("content") or [] if isinstance(b.get("text"), str)]
+                found.append(_Failure(call["name"], call["input"], "\n".join(texts)))
+    return found
+
+
+def _take_new_failures(harness: Harness, conn: sqlite3.Connection, key: str, transcript_path: str) -> list[_Failure]:
+    """前にここを通ってから起きた失敗を取り出し、読んだ位置を進める。
+
+    位置は、自分の文の照合（output）とは進む時が違うので、feedback_output_cursorの
+    別の行（キーの末尾に`#tool_fail`）に持つ。初めて見るセッションは現在の末尾から始める。
+    並んで動いたツールのhookが同じ失敗を二度取らないよう、位置を進められた側だけが受け取る。
+    """
+    cursor_key = f"{key}#tool_fail"
+    row = conn.execute(
+        "SELECT byte_offset FROM feedback_output_cursor WHERE session_id = ?", (cursor_key,)
+    ).fetchone()
+    if row is None:
+        try:
+            size = Path(transcript_path).stat().st_size
+        except OSError:
+            size = 0
+        conn.execute(
+            "INSERT OR IGNORE INTO feedback_output_cursor (session_id, byte_offset) VALUES (?, ?)", (cursor_key, size)
+        )
+        return []
+    seen = row["byte_offset"]
+    entries, new_offset = _read_new_entries(harness, transcript_path, seen)
+    if new_offset == seen:
+        return []
+    taken = conn.execute(
+        "UPDATE feedback_output_cursor SET byte_offset = ? WHERE session_id = ? AND byte_offset = ?",
+        (new_offset, cursor_key, seen),
+    ).rowcount
+    return _failures(entries) if taken else []
+
+
+def _late_failure_section(harness: Harness, conn: sqlite3.Connection, event: dict, session_id: str) -> str:
+    """前回以降のツールの失敗に当たる教訓を、注入する文にして返す。無ければ空文字。
+
+    失敗したときだけ動くhookがあるハーネスでは何もしない（_handle_post_tool_use_failureが届ける）。
+    配達の数え方・同じターンで1回だけ・促しの出し方は、そちらと揃える。commitは呼び出し側がする。
+    """
+    transcript_path = event.get("transcript_path")
+    if harness.has_tool_failure_hook or not isinstance(transcript_path, str) or not transcript_path:
+        return ""
+    key, prompt_id = _mark_key(event, session_id), _prompt_key(event)
+    failures = _take_new_failures(harness, conn, key, transcript_path)
+    if not failures:
+        return ""
+
+    matched: dict[int, tuple[sqlite3.Row, _Failure]] = {}
+    for entry in _fetch_entries(conn, strength="notify", timing="tool_fail"):
+        # 同じ教訓に当たる失敗が続いていたら、いちばん新しい呼び出しで結末を見る
+        for failure in reversed(failures):
+            if _matches(
+                entry, timing="tool_fail", tool_name=failure.tool_name, tool_input=failure.tool_input,
+                error_text=failure.error_text, cwd=event.get("cwd"),
+            ):
+                matched[entry["id"]] = (entry, failure)
+                break
+    if not matched:
+        return BOOTSTRAP_MESSAGE if not event.get("agent_type") and _claim_bootstrap(conn, session_id) else ""
+
+    candidates = [entry for entry, _ in matched.values() if not _turn_marked(conn, key, prompt_id, entry["id"])]
+    shown = _select_shown(candidates, budget_chars=TOOL_FAIL_BUDGET_CHARS, render=_notify_renderer(event))
+    if not shown:
+        return ""
+    _deliver(conn, key, prompt_id, shown)
+    for entry, _text in shown:
+        failure = matched[entry["id"]][1]
+        # 中身の分からない呼び出し（適用前に断られたパッチ）は、やり直しと比べられないので結末を待たない
+        _note_delivery(
+            conn, key, [entry], event, tool_name=failure.tool_name, tool_input=failure.tool_input or None
+        )
+    return _tool_fail_body(shown)
+
+
+def _tool_fail_body(shown: list[tuple[sqlite3.Row, str]]) -> str:
+    return "直前のツール失敗に関連する過去の躓き:\n" + "\n".join(text for _, text in shown)
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +565,7 @@ def _handle_user_prompt_submit(harness, event: dict) -> None:
     transcript_path = event.get("transcript_path")
     if not isinstance(transcript_path, str):
         transcript_path = ""
-    prompt_id = event.get("prompt_id") or ""
+    prompt_id = _prompt_key(event)
 
     conn = _connect()
     if conn is None:
@@ -473,15 +591,16 @@ def _handle_user_prompt_submit(harness, event: dict) -> None:
 
         shown_output: list[tuple[sqlite3.Row, str]] = []
         if transcript_path and not event.get("agent_type"):
-            output_candidates = _output_candidates(conn, key, transcript_path, turn_seq)
+            output_candidates = _output_candidates(harness, conn, key, transcript_path, turn_seq)
             shown_output = _select_shown(output_candidates, budget_chars=OUTPUT_BUDGET_CHARS, render=_notify_renderer(event))
 
         delivered = shown + shown_output
         _deliver(conn, key, prompt_id, delivered)
         _note_delivery(conn, key, [entry for entry, _ in delivered], event, human_prompt=not nonhuman)
         _start_cooldown(conn, key, delivered, turn_seq)
+        failure_section = _late_failure_section(harness, conn, event, session_id)
         conn.commit()
-        if not shown and not shown_output:
+        if not shown and not shown_output and not failure_section:
             harness.emit_empty()
             return
 
@@ -490,6 +609,8 @@ def _handle_user_prompt_submit(harness, event: dict) -> None:
             sections.append("過去の躓きから学んだ注意点:\n" + "\n".join(text for _, text in shown))
         if shown_output:
             sections.append("直前の自分の発言に関連する過去の躓き:\n" + "\n".join(text for _, text in shown_output))
+        if failure_section:
+            sections.append(failure_section)
         harness.emit_additional_context(_wrap("\n".join(sections)))
     except sqlite3.Error:
         harness.emit_empty()
@@ -533,7 +654,7 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
     if not isinstance(tool_input, dict):
         tool_input = {}
     error_text = _extract_error_text(event)
-    prompt_id = event.get("prompt_id") or ""
+    prompt_id = _prompt_key(event)
 
     conn = _connect()
     if conn is None:
@@ -554,10 +675,12 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
         ]
 
         if not matched:
-            if event.get("agent_type"):
-                harness.emit_empty()
+            # 条件に当たるエントリが1件も無かった場合のみ、促しを出す
+            if not event.get("agent_type") and _claim_bootstrap(conn, session_id):
+                conn.commit()
+                harness.emit_additional_context(_wrap(BOOTSTRAP_MESSAGE))
             else:
-                _maybe_bootstrap(conn, harness, session_id)
+                harness.emit_empty()
             return
 
         candidates = [e for e in matched if not _turn_marked(conn, _mark_key(event, session_id), prompt_id, e["id"])]
@@ -566,13 +689,13 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
         if shown:
             _deliver(conn, _mark_key(event, session_id), prompt_id, shown)
             _note_delivery(
-                conn, _mark_key(event, session_id), [entry for entry, _ in shown], event, tool_input=tool_input
+                conn, _mark_key(event, session_id), [entry for entry, _ in shown], event,
+                tool_name=tool_name, tool_input=tool_input,
             )
         conn.commit()
 
         if shown:
-            body = "直前のツール失敗に関連する過去の躓き:\n" + "\n".join(text for _, text in shown)
-            harness.emit_additional_context(_wrap(body))
+            harness.emit_additional_context(_wrap(_tool_fail_body(shown)))
         else:
             harness.emit_empty()
     except sqlite3.Error:
@@ -581,17 +704,11 @@ def _handle_post_tool_use_failure(harness, event: dict) -> None:
         conn.close()
 
 
-def _maybe_bootstrap(conn: sqlite3.Connection, harness, session_id: str) -> None:
-    """条件に当たるエントリが1件も無かった場合のみ、セッション1回だけ促しを出す。"""
-    row = conn.execute(
-        "SELECT 1 FROM feedback_bootstrap_seen WHERE session_id = ?", (session_id,)
-    ).fetchone()
-    if row is not None:
-        harness.emit_empty()
-        return
-    conn.execute("INSERT INTO feedback_bootstrap_seen (session_id) VALUES (?)", (session_id,))
-    conn.commit()
-    harness.emit_additional_context(_wrap(BOOTSTRAP_MESSAGE))
+def _claim_bootstrap(conn: sqlite3.Connection, session_id: str) -> bool:
+    """促しをまだ出していないセッションならTrueを返し、出したことを残す（セッション1回だけ）。"""
+    return conn.execute(
+        "INSERT OR IGNORE INTO feedback_bootstrap_seen (session_id) VALUES (?)", (session_id,)
+    ).rowcount > 0
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +734,19 @@ def _deny_renderer(event: dict):
         return line + ("\n" + hint if hint else "")
 
     return render
+
+
+def _emit_late_failures(harness: Harness, conn: sqlite3.Connection, event: dict, session_id: str) -> None:
+    """止めない呼び出しの応答。前回以降の失敗の教訓があれば添える。
+
+    止めるときは呼ばない（失敗の読んだ位置が進まないので、次のhookで届く）。
+    """
+    section = _late_failure_section(harness, conn, event, session_id)
+    conn.commit()
+    if section:
+        harness.emit_additional_context(_wrap(section))
+    else:
+        harness.emit_empty()
 
 
 def _handle_pre_tool_use(harness, event: dict) -> None:
@@ -645,7 +775,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
         ]
         _settle_outcomes(conn, _mark_key(event, session_id), tool_name, tool_input, {e["id"] for e in hit})
         if not hit:
-            harness.emit_empty()
+            _emit_late_failures(harness, conn, event, session_id)
             return
 
         fingerprint = _fingerprint(tool_input)
@@ -679,8 +809,7 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
                 )
 
         if not blocking:
-            conn.commit()
-            harness.emit_empty()
+            _emit_late_failures(harness, conn, event, session_id)
             return
 
         shown = _select_shown(blocking, budget_chars=PRE_TOOL_BUDGET_CHARS, render=_deny_renderer(event))
@@ -689,7 +818,10 @@ def _handle_pre_tool_use(harness, event: dict) -> None:
                 "UPDATE feedback_entries SET delivered_count = delivered_count + 1 WHERE id = ?",
                 (entry["id"],),
             )
-        _note_delivery(conn, _mark_key(event, session_id), [entry for entry, _ in shown], event, tool_input=tool_input)
+        _note_delivery(
+            conn, _mark_key(event, session_id), [entry for entry, _ in shown], event,
+            tool_name=tool_name, tool_input=tool_input,
+        )
         conn.commit()
 
         reason = "\n".join(text for _, text in shown)
