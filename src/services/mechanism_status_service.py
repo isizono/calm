@@ -403,6 +403,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
             "board_replies", "delivered_session_id", "delivered_at", where="delivered_session_id IS NOT NULL",
         ),
     ),
+    Mechanism(
+        "record-validity", "記録の終わりの日・前提の版の書き込み", "server",
+        _table_counts("record_validity", "session_id", "created_at"),
+    ),
     Mechanism("close-answers", "閉じるときに人の答えを残す欄", "hookless", _close_answers),
     Mechanism(
         "search", "検索", "server",

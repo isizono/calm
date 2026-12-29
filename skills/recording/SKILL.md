@@ -101,6 +101,8 @@ docstringを正とする。同一内容の再報告は `report_signal` 側で自
 - 調べた結果を残す `add_material` は、本文の終わりに `検証:` の見出しだけの行を置き、結論ごとに `- <結論> / <見た元> / <試した か 記事の主張> / <見た日 YYYY-MM-DD>` を1行ずつ書く。自分で動かして確かめた物だけを「試した」とし、読んだだけの物は「記事の主張」とする。価格・版・制限のように変わりやすい物には ` / 確かめ直す日 YYYY-MM-DD` を足す
 - Web検索やページ取得を続けるときは、調べ終わりを待たず、区切りごとに途中の要点を残す
 - `tags` には `domain:` を必ず付け、内容を表す素タグも追加する。`intent:` namespace の例: `intent:discuss` / `intent:design` / `intent:implement` / `intent:investigate`
+- 後で変わる話には `validity` を付ける（`add_logs` は item の中）。機械や外の作業の一時的な状態なら `valid_until`（終わりの日）と `as_of`（いつ時点か）、手順なら `as_of` と `versions`（前提の版。CALMの話なら `{"calm": "current"}`、ほかの道具は版をそのまま書く）、外の人の話を写したなら `told_by` と、どの版での話か（`versions`）。元の話に版が無ければ空けておく。終わった経緯・変わらない話には付けない。付け忘れると応答の `validity_request` で頼まれるので、`set_validity` で付ける
+- 引いた記録に `validity_note` が付いていたら、古いかもしれない印なので、今も同じか確かめてから使う。まだ正しければ `set_validity` で終わりの日や版を直し、違っていれば資材は `update_material`、ログは新しいログで書き直す
 - `related` で関連する activity / topic / decision / log / material と紐付ける
 - `add_logs` は `topic_id` 必須。tag だけでは紐付かない
 - `add_logs` / `add_material` のレスポンスには `related_records`（類似する既存記録の上位3件。同一セッションで一度提示した記録は再提示されない）が付く。既存記録と矛盾・重複に気づいたら `report_signal(kind="contradiction")` を呼ぶ

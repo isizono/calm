@@ -13,6 +13,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | 決定事項 | `add_decisions`, `get_decisions`, `pull_precedents` | 合意内容の記録・取得、設計判断前の近傍トピック判例の網羅確認 |
 | アクティビティ | `add_activity`, `get_activities`, `update_activity` | 作業タスクの作成・取得・状態更新 |
 | check-in | `check_in` | アクティビティにcheck-inし、tag notes・資材・関連decisionsを集約取得 |
+| 記録の終わりの日と版 | `set_validity` | もう書いた資材・決定・ログに、いつ時点の話か・終わりの日・前提の版を付ける・延ばす・消す。過ぎた物と古い版の物には、開いた時と検索で1行が付く |
 | 資材 | `add_material`, `update_material`, `get_material`, `export_material` | セッション中の成果物をタグ付き独立エンティティとして保存・更新・取得・md出力 |
 | リレーション | `add_relation`, `remove_relation`, `get_map` | エンティティ間の関連の追加・削除・グラフ探索 |
 | 前提の揺らぎ管理 | `resolve_destabilization`, `suggest_destabilized_candidates` | 軸変更によりdestabilizeされたdecisionの解消・候補提示 |

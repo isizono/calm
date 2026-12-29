@@ -231,3 +231,16 @@ class TestAge:
         assert "（10日前）" in json.dumps(opened["context"]["materials"], ensure_ascii=False)
         found = {r["id_raw"]: r for r in _call("search", keyword="部品Xの", entity_type="material")["results"]}
         assert "（10日前）" in found[made][key] and key not in found[plain]
+
+
+class TestWithValidity:
+    """確かめ方の行を頼む応答と、期限の欄を頼む応答を重ねない。"""
+
+    def test_asking_for_evidence_does_not_also_ask_for_validity(self, window):
+        result = _add(source="Web検索", content="部品Xは12月末まで使える。v2.1.0の話")
+        assert "research_evidence" in result
+        assert "validity_request" not in result
+
+    def test_a_recheck_date_in_the_body_counts_as_the_expiry(self, window):
+        content = "部品Xは12月末まで使える\n- 検証: 記事の主張 / 2026-12-01 / https://example.com / 確かめ直す日 2027-01-01"
+        assert "validity_request" not in _add(source="Web検索", content=content)

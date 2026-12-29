@@ -52,7 +52,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from src.services import check_target, human_words_service
+from src.services import check_target, human_words_service, validity_service
 from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
@@ -892,6 +892,7 @@ def find_answers(
             "excerpt": _excerpt(text, candidates[r]),
         })
     attach_human_answers(conn, result["records"])
+    validity_service.attach(conn, result["records"])
     return result
 
 

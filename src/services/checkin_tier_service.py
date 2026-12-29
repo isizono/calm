@@ -45,6 +45,7 @@ from src.services import (
     response_budget,
     session_ledger_service,
     subject_service,
+    validity_service,
 )
 from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
@@ -457,6 +458,15 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
     # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
     subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
+
+    # 終わりの日を過ぎた・版の古い記録に1行添える
+    for kind, rows in (
+        ("decision", [*recent_decisions, *pinned_targets.get("decisions", [])]),
+        ("log", [*([latest_log] if latest_log else []), *logs_catalog_full[:CATALOG_LOGS_MAX], *(new_logs or {}).get("items", []),
+                 *pinned_targets.get("logs", [])]),
+        ("material", [*materials, *pinned_targets.get("materials", [])]),
+    ):
+        validity_service.attach(conn, rows, kind)
 
     # 仮登録は読み取りの最後に行う（ここより前で例外が出たとき、外す控えが呼び出し側に
     # 渡らないまま登録だけが残らないように）
