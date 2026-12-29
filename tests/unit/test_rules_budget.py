@@ -8,9 +8,19 @@ tests/unit/test_tool_docstring_budget.pyと同じ設計思想で、安全マー�
 
 上限がかかるのはクライアントに届く指示文の全体（build_instructions()の戻り値）。
 RULESの後ろに節を足す場合も、足した後の全体を測る。リモートサーバー向けの版
-（build_instructions(remote=True)）も同じ上限で測る。
+（build_instructions(remote=True)）も、hookの無い接続へ渡す版（hookless=True）も同じ上限で測る。
+
+always層のhabitを足した全体は、組み立てる側が上限に収める。収めるために利用ガイドの末尾や
+habitへの案内が黙って落ちていないかを測る。
 """
-from src.main import RULES, build_instructions
+import pytest
+
+from src.main import (
+    INSTRUCTIONS_MAX_CHARS,
+    RULES,
+    build_instructions,
+    build_instructions_with_habits,
+)
 
 RULES_HARD_LIMIT = 2048
 RULES_SAFE_BUDGET = 1900
@@ -36,6 +46,37 @@ def test_remote_instructions_within_budget():
     instructions = build_instructions(remote=True)
     assert len(instructions) <= RULES_HARD_LIMIT, (
         f"リモート向けのMCP指示文が{RULES_HARD_LIMIT}字を超えている（実測{len(instructions)}字）"
+    )
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "remote"])
+def test_hookless_instructions_within_budget(remote):
+    """hookの無い接続に渡す指示文（1行足した版）もハードリミット2,048字以内である"""
+    instructions = build_instructions(remote=remote, hookless=True)
+    assert len(instructions) <= RULES_HARD_LIMIT, (
+        f"hookの無い接続向けのMCP指示文が{RULES_HARD_LIMIT}字を超えている（実測{len(instructions)}字）"
+    )
+
+
+@pytest.mark.parametrize("hookless", [False, True], ids=["hooked", "hookless"])
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "remote"])
+def test_instructions_with_habits_keep_the_whole_guide_and_the_pointer_to_habits(remote, hookless):
+    """habitが入り切らないほどあっても、利用ガイドは全文残り、残りのhabitの引き方が最後に付く。
+
+    利用ガイドが上限に近づくと、組み立てる側はまずhabitへの案内を、次に利用ガイドの末尾を
+    黙って落とす。どの接続の版でもそこまで伸びていないことを検証する。
+    """
+    habits = [f"{i:02d}" + "あ" * 98 for i in range(99)]
+    guide = build_instructions(remote=remote, hookless=hookless)
+
+    text = build_instructions_with_habits(habits, remote=remote, hookless=hookless)
+
+    assert len(text) <= RULES_HARD_LIMIT
+    assert text.startswith(guide), f"利用ガイドの末尾が切れている（利用ガイドだけで{len(guide)}字）"
+    added = text[len(guide):]
+    kept = sum(line.startswith("- ") for line in added.splitlines()) - 1
+    assert added.endswith(f"- 他{len(habits) - kept}件 → get_habits\n"), (
+        f"habitへの案内が入らない（利用ガイドだけで{len(guide)}字、上限{INSTRUCTIONS_MAX_CHARS}字）"
     )
 
 

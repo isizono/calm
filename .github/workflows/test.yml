@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     # edited を含めるのは、CI fail 後に PR 本文へ例外マーカー
-    # ([no-schema-shape-change] 等) を追記したとき lint-docs を再実行させるため。
+    # ([no-schema-shape-change] 等) や「呼ばれ方」の欄を追記したとき lint-docs を再実行させるため。
     types: [opened, synchronize, reopened, edited]
 
 # 同一PRへの連続pushで古いrunを止める。PR本文の編集(edited)は別groupにし、
@@ -76,6 +76,19 @@ jobs:
           uv run python scripts/lint_doc_cochange.py \
             --base ${{ github.event.pull_request.base.sha }} \
             --head ${{ github.event.pull_request.head.sha }}
+
+      - name: Check added tools and hooks say how they get called
+        env:
+          CALM_PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # HEAD はPRのマージコミットで、HEAD^1 はその第一親(base側)。
+          # base 版の検出器で判定し、PR が検出器を改変していても判定を変えられないようにする。
+          # base にまだ検出器が無いとき(検出器を入れるPR自身)だけ、PR 側の版で代用する
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git show HEAD^1:scripts/check_call_path.py > "$tmp/check_call_path.py" \
+            || cp scripts/check_call_path.py "$tmp/check_call_path.py"
+          python3 "$tmp/check_call_path.py" --base HEAD^1 --head HEAD
 
   pre-commit:
     runs-on: ubuntu-latest
