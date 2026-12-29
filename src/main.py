@@ -524,6 +524,13 @@ from src.middleware import warning_middleware  # noqa: E402
 
 mcp.add_middleware(warning_middleware.WarningDeliveryMiddleware())
 
+# 記録が書かれたら、最後の記録の後の書き換えの数え直しを始める middleware を登録する
+from src.middleware.unrecorded_write_middleware import (  # noqa: E402
+    UnrecordedWriteMiddleware,
+)
+
+mcp.add_middleware(UnrecordedWriteMiddleware())
+
 # 掲示板の返事・答えの頼み・期限の知らせを、相手の窓の次の応答の先頭に一度置く middleware を登録する
 from src.middleware.board_delivery_middleware import (  # noqa: E402
     BoardDeliveryMiddleware,
@@ -1923,7 +1930,7 @@ def check_in(
         flavor: citation展開モード（docs/spec/mcp-tools.mdの「flavor共通引数」節）
 
     Returns:
-        anchor: {activity, pinned} / control: {goal, title_check, asks, decision_candidates, dependencies} /
+        anchor: {activity, pinned} / control: {goal, previous_windows, title_check, asks, decision_candidates, dependencies} /
         context: {topics, activities, decisions, latest_log, materials} / catalog: {logs, map} /
         env: {tag_notes, subjects, hints, coverage, session, flow_guide, server_version}。空の枠・キーは省く（anchor.activity・
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。

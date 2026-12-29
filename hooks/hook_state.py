@@ -270,6 +270,25 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # --- write_tally（最後の記録の後の書き換えの数。hooks/write_tally.py） ---
+    #
+    # DBへまだ写していない分だけを持つ: {activity_id, row_id, pending, files, copied_at}
+
+    def get_write_tally(self) -> dict | None:
+        raw = self._read_str(self._path("write_tally"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def set_write_tally(self, tally: dict) -> None:
+        self._write(self._path("write_tally"), json.dumps(tally, ensure_ascii=False))
+
+    def write_tally_lock(self):
+        """1つの応答に並んだ書き換えの hook は同時に走るので、数の読み直し→書き込みを重ねない。"""
+        return self._lock("write_tally", timeout=2)
+
     # --- 手伝い役（サブエージェント）ごとの状態（hooks/stop_notice_hook.py） ---
     #
     # 手伝い役は親と同じ session_id で動くので、同じ名前の状態を手伝い役ごとに分けて持つ。ファイル名の
@@ -527,12 +546,16 @@ class HookState:
             merged = sorted(self.get_reminded_open_ask_ids() | set(ask_ids))
             self._write(self._path("reminded_open_ask_ids"), "\n".join(str(a) for a in merged))
 
-    @contextlib.contextmanager
     def _ask_ids_lock(self):
         """askのid一覧（追跡・知らせ済み）の読み直し→書き込みを、同じセッションの
-        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。
+        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。"""
+        return self._lock("ask_ids", timeout=10)
 
-        取れなければ（10秒）ロック無しで進める（状態ファイルの更新を止めない）。
+    @contextlib.contextmanager
+    def _lock(self, name: str, timeout: float):
+        """同じセッションのhook同士で、状態ファイルの読み直し→書き込みを重ねないためのロック。
+
+        timeout秒で取れなければロック無しで進める（状態ファイルの更新を止めない）。
         filelockが無い環境でもロック無しで動く（このモジュールは標準ライブラリだけで動く）。
         """
         try:
@@ -542,7 +565,7 @@ class HookState:
             return
         lock_dir = self.BASE_DIR / "locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
-        lock = filelock.FileLock(str(lock_dir / f"ask_ids_{self._session_id_safe}.lock"), timeout=10)
+        lock = filelock.FileLock(str(lock_dir / f"{name}_{self._session_id_safe}.lock"), timeout=timeout)
         try:
             lock.acquire()
         except filelock.Timeout:
@@ -718,7 +741,7 @@ class HookState:
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
-        "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "agent_seen",
+        "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "agent_seen", "write_tally",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -729,7 +752,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders",
+        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "write_tally",
     })
 
     @classmethod

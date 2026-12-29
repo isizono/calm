@@ -2842,6 +2842,43 @@ CREATE TABLE "topic_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 
 </details>
 
+### unrecorded_writes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | NO | — | — |
+| write_count | INTEGER | NO | — | — |
+| files | TEXT | NO | `'[]'` | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_write_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| closed_at | TIMESTAMP | YES | `NULL` | — |
+| closed_by | TEXT | YES | `NULL` | — |
+
+インデックス:
+- `idx_unrecorded_writes_activity` ON `unrecorded_writes`(activity_id)
+- `idx_unrecorded_writes_open` UNIQUE ON `unrecorded_writes`(cli_session_id, activity_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE unrecorded_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    write_count INTEGER NOT NULL CHECK (write_count > 0),
+    files TEXT NOT NULL DEFAULT '[]',
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_write_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at TIMESTAMP DEFAULT NULL,
+    closed_by TEXT DEFAULT NULL CHECK (closed_by IS NULL OR closed_by IN ('self', 'successor')),
+    CHECK ((closed_at IS NULL) = (closed_by IS NULL))
+)
+```
+
+</details>
+
 ### vec_index
 
 | カラム名 | 型 | NULL | デフォルト | PK |

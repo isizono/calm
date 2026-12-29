@@ -130,6 +130,7 @@ erDiagram
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
+| `unrecorded_writes` | — | 最後の記録の後にファイルを書き換えた回数と触ったファイル（会話とactivityの組ごと） |
 | `subject_kinds` | — | subject の種別（machine / repo）。種別を足すときは行を足す |
 | `subjects` | subject | 機械・repoなど記録の外にある対象（handle で一意） |
 | `subject_aliases` | — | subject の別名（大文字小文字無視で一意、3文字以上は既定で自動リンク対象） |
@@ -955,6 +956,21 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0117_add_session_notes
 
 カラム一覧・インデックス: `db-schema-tables.md` の `session_notes` 節参照。
+
+### 3.50 unrecorded_writes
+
+最後の記録の後にファイルを書き換えた回数と触ったファイル。記録と記録の間の書き換えを1行で持つ。手元のhook（`hooks/write_tally.py`）が書き、`check_in`の応答の`control.previous_windows`が読む。
+
+補足:
+- `closed_at`がNULLの行が「まだ記録の無い分」で、会話（`cli_session_id`）とactivityの組に1行まで（部分一意索引）。閉じるのはサーバーで、hookは行が閉じていれば次の書き換えから新しい行を作る
+- 会話の識別子で持つのは、hookが起動器の識別子（`sessions.session_id`）を知らず、再開で起動器が替わっても同じ会話の分を続けて数えるため
+- hookは、数え始めの1回と、5回たまるか60秒たったときと、ターンの終わりにだけ書く（毎回書くと、サーバーの書き込みとロックを取り合う）。落ちたセッションの行は、最後の数回分だけ少ないことがある。閉じた後に残りが届けば、閉じた行の回数に足す
+- `closed_by`は、書き換えた会話の記録で閉じた（`self`）か、終わった会話の後に入ったセッションの記録で閉じた（`successor`）か
+- 最後の書き換えから30日たった行は、別の行を閉じるときに消す
+
+関連 migration: 0127_add_unrecorded_writes
+
+カラム一覧・インデックス: `db-schema-tables.md` の `unrecorded_writes` 節参照。
 
 ### 3.53 asks の問いの型と答え方の列
 

@@ -204,6 +204,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
 | `hooks/stop_notice_hook.py` | SubagentStart・SubagentStop（Claude Codeのみ）、PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。手伝い役（サブエージェント）の道具の前では、親の窓に届けた印を付けずに手伝い役ごとに1回見せ、SubagentStartで手伝い役が動いている印を付け、SubagentStopで消す。範囲が別の範囲か全部に変わった知らせは止める指示として拒否して見せ、範囲を絞った・取り下げた・再開した知らせと相手の返事は、拒否せず文脈として見せる。リモート接続では何もしない |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
+| `hooks/stop_notice_hook.py` | PreToolUse（`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell`） | この窓の作業に届いた人の止める指示を1回だけ見せる。止めなかった書き換えを`hooks/write_tally.py`で数える |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
 | `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる。下の作業（goalの子・孫）を止めているaskも、その作業の窓と質問した窓が引き取らなければ統合の作業の窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る）。回答から5分（質問した窓か作業の窓が生きていれば約9分）たっても引き取られないaskは、作業を問わず最後にターンを終えた窓として起き、10分たっても振り分けていなければ（その窓が閉じていればほかの窓が）引き取りを一度だけ戻す。掲示板の、自分の問いへの返事と自分の別名あての問いでも起きる（相手の窓が生きていなければ同じ作業の待機が引き取る）。自分の問いが返事を待つ期限を過ぎたときも1回起きる（人と話している窓は起こさない）。check_in中の作業に宛てた、人の決めた決定の食い違いの警告でも、1件につき1回起きる（確かめて返事を書くだけで、作業の続きはしない）。起きた窓が無いまま15分残った回答と返事は、サーバーの`src/services/unattended_pickup.py`が記録だけをするClaudeに渡す |
@@ -216,6 +217,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 - `hooks/hook_state.py`: 状態ファイル群（`block_count` / `transcript_offset` / `current_turn` / `checked_in_activity`）と events.jsonl の読み書きを一元化（`HookState` クラス）。永続化先は `~/.claude/.claude-code-memory/state/`
 - `hooks/hook_transcript.py`: transcriptの差分抽出
 - `hooks/heartbeat.py`: `stop_hook`から呼ばれるheartbeat更新の隔離モジュール（独立したhookイベントではない）
+- `hooks/write_tally.py`: 最後の記録の後にファイルを書き換えた回数と触ったファイルを数え、`unrecorded_writes`へ間引いて写す（`stop_notice_hook`が1回ごとに、`stop_hook`がターンの終わりに呼ぶ）
 - `hooks/remote_mode.py`: リモート接続（`CALM_URL`）の判定。リモート接続では記録と番号がリモートのDBにあるため、ローカルDBを読み書きするhookの処理（圧縮直後の立ち位置表示、heartbeat、feedback、askの見張りと通知、ID表示のタイトル差し込み、生ID参照の変換、記録役のtopic候補、signalの記録）を飛ばす。hookをサーバー経由にするまでの当座の手当て。判定はhookのプロセスの環境変数を見るので、`CALM_URL`はClaude Code（Codex）を起動するシェルの環境に置く。MCPサーバー個別のenv（`claude mcp add -e`、Codexの`[mcp_servers.*.env]`）にだけ書くとlauncherはリモートへつなぐがhookからは見えず、ローカルDBを読み書きする。claude.aiのコネクタとローカルのプラグインhookを一緒に使う構成も判定できない
 - `hooks/signal_capture.py` / `hooks/citation_event_log.py` / `hooks/ask_notify_section.py`: 上記hookエントリポイントから共通利用されるヘルパーモジュール
 - `hooks/recorder_marker.py`: 記録役セッションの目印ファイル管理（二重起動の防止と生死の確認に使う。記録役が付いていてもStop hookの記録催促は止めない）

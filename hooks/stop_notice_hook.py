@@ -31,6 +31,7 @@ Codex にも登録している（.codex/hooks.json）。Codex は読むのも書
 止める指示で拒否するのは最初の1回だけにする。
 
 書き換えの呼び出しなら、そのファイルのあるgitの作業ツリーも控える（hooks/touched_folders.py）。
+拒否しなかった書き換えは、最後の記録の後の書き換えとして数える（hooks/write_tally.py）。
 """
 from __future__ import annotations
 
@@ -297,17 +298,18 @@ def _agent_transcript(data: dict, agent_id: str) -> str | None:
     return str(path) if path.is_file() else None
 
 
-def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: bool) -> None:
-    """見せる文を出す。stop は人の止める指示を含むか。出す文が無ければ、拒否した呼び出しと同じ応答の残りかだけを見る。"""
+def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: bool) -> bool:
+    """見せる文を出し、この呼び出しを拒否したらTrue。stop は人の止める指示を含むか。出す文が無ければ、拒否した呼び出しと同じ応答の残りかだけを見る。"""
     if text is None:
         denied = state.get_stop_notice_denied() if state else None
         if denied and _same_response(denied, data):
             harness.emit_permission_decision("deny", SIBLING_DENY)
-            return
+            return True
         if denied:
             state.clear_stop_notice_denied()
         harness.emit_empty()
-    elif stop and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
+        return False
+    if stop and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
         offset = _transcript_size(data.get("transcript_path"))
         if state and data.get("tool_use_id") and offset is not None and not isinstance(harness, CodexHarness):
             state.set_stop_notice_denied(
@@ -319,27 +321,28 @@ def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: 
                 }
             )
         harness.emit_permission_decision("deny", DENY_HEAD + text)
-    else:
-        # 拒否するのは人の止める指示だけ（相手宛ての警告と、止める知らせの続きは文脈を足すだけ）
-        harness.emit_additional_context(text)
+        return True
+    # 拒否するのは人の止める指示だけ（相手宛ての警告と、止める知らせの続きは文脈を足すだけ）
+    harness.emit_additional_context(text)
+    return False
 
 
-def main_for_agent(harness, data: dict) -> None:
+def main_for_agent(harness, data: dict) -> bool:
     """手伝い役の呼び出し。親の窓の届けた印・時刻・拒否の印には触らない。"""
     cli_session_id, agent_id = data.get("session_id"), data.get("agent_id")
     if not cli_session_id or not isinstance(agent_id, str) or not agent_id:
         harness.emit_empty()
-        return
+        return False
     state = HookState(cli_session_id).for_agent(agent_id)
     if data.get("hook_event_name") == "SubagentStop":
         state.clear_agent_seen()
         harness.emit_empty()
-        return
+        return False
     if data.get("hook_event_name") == "SubagentStart":
         # 最初の道具を使う前に止められた手伝い役も、止める前から動いていたと分かるように始まりを書く
         state.set_agent_seen({"first": time.time(), "shown": {}})
         harness.emit_empty()
-        return
+        return False
     seen = state.get_agent_seen() or {"first": time.time()}
     seen["shown"] = seen["shown"] if isinstance(seen.get("shown"), dict) else {}
     # 書くたびに更新時刻が進み、動いている印になる。書けなくても、止める指示は届ける
@@ -347,36 +350,50 @@ def main_for_agent(harness, data: dict) -> None:
         state.set_agent_seen(seen)
     if not _due(state, data.get("tool_name")):
         harness.emit_empty()
-        return
+        return False
     text, stop = _agent_notice(cli_session_id, state, seen)
-    _emit(harness, state, {**data, "transcript_path": _agent_transcript(data, agent_id)}, text, stop)
+    return _emit(harness, state, {**data, "transcript_path": _agent_transcript(data, agent_id)}, text, stop)
 
 
 def main() -> None:
     harness = select_harness(hook_event_name="PreToolUse")
+    data = None
     try:
         data = harness.read_hook_input()
         if os.environ.get("HOOK_STATE_DIR"):
             HookState.BASE_DIR = pathlib.Path(os.environ["HOOK_STATE_DIR"])
         if data:
             _note_folder(data)
-        if data and (data.get("agent_type") or data.get("agent_id")):
-            main_for_agent(harness, data)
+        if _notify(harness, data):
             return
-        if not data or data.get("hook_event_name") in ("SubagentStart", "SubagentStop"):
-            harness.emit_empty()
-            return
-        cli_session_id = data.get("session_id")
-        state = HookState(cli_session_id) if cli_session_id else None
-        if state and not _due(state, data.get("tool_name")):
-            harness.emit_empty()
-            return
-        items, followups, stop = take_items(cli_session_id)
-        text = _render(items, followups) if items or followups else None
-        _emit(harness, state, data, text, stop)
     except Exception as e:
         print(f"stop_notice_hook.py error: {e!r}", file=sys.stderr)
         harness.emit_empty()
+    if not data:
+        return
+    try:
+        from hooks import write_tally
+
+        write_tally.count(data)
+    except Exception as e:
+        print(f"stop_notice_hook.py write tally error: {e!r}", file=sys.stderr)
+
+
+def _notify(harness, data: dict) -> bool:
+    """届いていない止める指示・警告があれば見せる。この呼び出しを拒否したらTrue。"""
+    if data and (data.get("agent_type") or data.get("agent_id")):
+        return main_for_agent(harness, data)
+    if not data or data.get("hook_event_name") in ("SubagentStart", "SubagentStop"):
+        harness.emit_empty()
+        return False
+    cli_session_id = data.get("session_id")
+    state = HookState(cli_session_id) if cli_session_id else None
+    if state and not _due(state, data.get("tool_name")):
+        harness.emit_empty()
+        return False
+    items, followups, stop = take_items(cli_session_id)
+    text = _render(items, followups) if items or followups else None
+    return _emit(harness, state, data, text, stop)
 
 
 if __name__ == "__main__":

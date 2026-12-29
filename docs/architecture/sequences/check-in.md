@@ -141,6 +141,7 @@ sequenceDiagram
 | anchor.activity | object | id, title, description, status, tags |
 | anchor.pinned | object | pin経由で注入されたdecisions/logs/materials/topics/activities（0件キーは省略） |
 | control.goal | object | そのactivityの終了条件の現在状態と次の一手 |
+| control.previous_windows | object | このactivityに前に入ったセッションの生死と、最後の記録の後に書き換えた分（あるときだけ） |
 | control.asks | object | このactivityをblockしているaskをawaiting_answer/awaiting_triageに分けて最大5件 |
 | control.dependencies | array | depends_on先のactivity一覧 |
 | context.topics | array | 関連topic情報（id, title, decisions_count, materials_count） |
