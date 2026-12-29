@@ -23,13 +23,21 @@ RESOLVES_CLOSED_MARK = "resolvesで閉じた"
 # 記録の書き込みで閉じたaskの回答本文に、題から作って入れる文の頭。人の言葉ではない
 ANSWER_RECORDED_PREFIXES = ("答えは決定「", "答えはログ「")
 
+# add_askが組む問いの頭の2行（src/services/ask_shape.py）。1行目が作業名、2行目が決めること
+WORK_LABEL = "作業："
+DECIDE_LABEL = "決めてほしいこと："
+
 
 def strip_auto_head(question: str) -> str:
-    """不在時の自動askの問いの頭「（作業名｜場所）」を外して、依頼の本文を返す。
+    """問いの頭の作業名（自動askの「（作業名｜場所）」、add_askが組む「作業：…」の行と「決めてほしいこと：」の
+    見出し）を外して、本文を返す。
 
     短く切って見せるとき、頭だけで字数が埋まって何を聞いたのかが読めなくならないようにする。
     頭が無い・区切れない文はそのまま返す。
     """
+    if question.startswith(WORK_LABEL):
+        _work, sep, rest = question.partition(f"\n{DECIDE_LABEL}")
+        return rest if sep else question
     if not question.startswith("（"):
         return question
     end = -1

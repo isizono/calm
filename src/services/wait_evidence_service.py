@@ -887,7 +887,7 @@ def _attach_past_judgments(
 
     問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
     askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
-    same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
+    same_questionは問いの指紋（add_askの重複判定と同じ正規化）か「決めてほしいこと」の行が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
     次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。答えの決定が置き換え済みの判断は
     superseded_by を足して後ろに回す。最大limit件を返し、内訳は合った全件で数える。
     """
@@ -900,7 +900,8 @@ def _attach_past_judgments(
     # 使える語が無い・珍しい語が無い問いでも、同じ問い（指紋が一致）だけは引く
     by_words = bool(own_lower) and bool(plan.rare)
     needed = min(_MIN_MATCHED, len(own_lower))
-    fingerprint = compute_fingerprint16(normalize_text(question))
+    normalized = normalize_text(question)
+    fingerprint = compute_fingerprint16(normalized)
     rows = conn.execute(
         """
         SELECT a.id, a.question, a.fingerprint
@@ -917,7 +918,7 @@ def _attach_past_judgments(
         line = _strip_work_head(_question_line(row["question"]))
         words = {c.lower() for c in _concepts(line) + _short_words(line)}
         matched = [c for w, c in own_lower.items() if w in words]
-        same = row["fingerprint"] == fingerprint
+        same = row["fingerprint"] == fingerprint or normalize_text(line) == normalized
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
         hits[row["id"]] = ((same, sum(index.idf(c) for c in matched), -order), line, matched, same)

@@ -618,8 +618,8 @@ class TestExtractChoices:
         ]
 
     def test_bold_and_fullwidth_colon(self):
-        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留"
-        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す"]
+        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留\n**E**：聞き直す"
+        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す", "D: 保留"]
 
     def test_single_choice_is_not_choices(self):
         assert hook.extract_choices("- A: 残す\nどうしますか？") is None
