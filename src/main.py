@@ -601,7 +601,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
         created要素には指定に応じてprecedent(_warnings)・existing_direction_decisions/direction_note・
-        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asksが付く。
+        resolved_conditions・supersedes/pins_transferred・judged_asks・answered_asks・repeat_question（二度聞き）が付く。
         propagate_to失敗時はpropagation_failed（decisionは作成済み）
     """
     if refused := record_only.check_add_decisions(items):

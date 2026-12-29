@@ -262,3 +262,154 @@ def test_compatible_reply_to_missed_conflict_is_kept_as_mistake(window):
     assert "両立する" in item["how_to_fix"]
     assert "supersedes" in item["how_to_fix"]
     assert "compatible" in warning_service.VERDICTS
+
+
+# ---- 人の答えを決定に残したとき（hook 無しでも動く） ----
+
+
+def _age_answers() -> None:
+    _sql("UPDATE asks SET answered_at = datetime('now', '-3 days')")
+
+
+def _answer_again(question: str, chosen: str = "セミコロン", session_id: str | None = "s-b", domain: str = "todo", **item) -> dict:
+    topic = add_topic(f"{question}のまた別の話", "d", [f"domain:{domain}"])["topic_id"]
+    return add_decisions(
+        [{
+            "topic_id": topic, "title": chosen, "decision": chosen, "reason": "人が答えた",
+            "ask": {"decided_by": "human", "question": question, "chosen": chosen}, **item,
+        }],
+        caller_session_id=session_id,
+    )["created"][0]
+
+
+def test_second_answer_to_same_question_is_queued_as_candidate(window):
+    earlier = _human_answer()
+    _age_answers()
+    block = _answer_again("経理向けCSVの区切り文字は何にする")["repeat_question"]
+    assert block["earlier"][0]["title"] == "セミコロン"
+    assert block["earlier_answer"] == "セミコロン"
+    assert block["cause"].startswith("記録はあったが届いていなかった")
+    row = _row(block["signal_id"])
+    assert json.loads(row["refs"]) == _ref(earlier)
+    assert json.loads(row["context"])["candidate"] is True
+
+
+def test_cause_is_not_looked_at_when_earlier_answer_was_in_search_results(window):
+    earlier = _human_answer()
+    _age_answers()
+    _sql(
+        "INSERT INTO search_telemetry (query, parameters, result_count, results_json, caller_session_id) "
+        "VALUES ('\"CSV\"', '{}', 1, ?, 's-b')",
+        json.dumps([{"type": "decision", "id": earlier}]),
+    )
+    assert _answer_again("CSVの区切り文字は何にする")["repeat_question"]["cause"].startswith("届く所にあったのに見なかった")
+
+
+@pytest.mark.parametrize(
+    "question, extra",
+    [
+        ("CSVの保存期間は何日にする", {}),
+        ("通知時刻は何時にする", {}),
+        ("CSVの区切り文字は何にする", {"domain": "garden"}),
+        ("CSVの区切り文字は何にする", {"session_id": None, "age": False}),
+    ],
+)
+def test_other_question_or_rewrite_is_not_queued(window, question, extra):
+    _human_answer()
+    if extra.pop("age", True):
+        _age_answers()
+    assert "repeat_question" not in _answer_again(question, **extra)
+    assert _sql("SELECT COUNT(*) FROM signal_events")[0][0] == 0
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("CSVの変更をマージしてよいか", "CSVの変更をマージしてよいか"),
+        ("版2のCSVの区切り文字は何にする", "版3のCSVの区切り文字は何にする"),
+    ],
+)
+def test_one_time_permission_and_other_number_are_not_queued(window, first, second):
+    _human_answer(first)
+    _age_answers()
+    assert "repeat_question" not in _answer_again(second)
+
+
+def test_changed_answer_that_supersedes_is_not_a_repeat(window):
+    earlier = _human_answer()
+    _age_answers()
+    assert "repeat_question" not in _answer_again("CSVの区切り文字は何にする", "タブ", supersedes=[earlier])
+
+
+def test_answer_by_claude_is_not_a_repeat(window):
+    _human_answer()
+    _age_answers()
+    created = _answer_again("CSVの区切り文字は何にする", ask={"decided_by": "claude", "question": "CSVの区切り文字は何にする", "chosen": "タブ"})
+    assert "repeat_question" not in created
+
+
+def test_window_report_and_candidate_of_same_event_count_once(window):
+    earlier = _human_answer()
+    _age_answers()
+    window("s-b")
+    sid = _answer_again("CSVの区切り文字は何にする")["repeat_question"]["signal_id"]
+    reported = report_signal(MISS, "二度聞き: CSVの区切り文字", refs=_ref(earlier), context={"route": "C"})
+    assert reported == {"id": sid, "deduped": True, "occurrence_count": 1}
+    context = json.loads(_row(sid)["context"])
+    assert context["route"] == "C"
+    assert "candidate" not in context and "route_inferred" not in context
+
+
+def test_candidate_does_not_overwrite_cause_confirmed_by_window(window):
+    earlier = _human_answer()
+    _age_answers()
+    window("s-b")
+    sid = report_signal(MISS, "二度聞き: CSVの区切り文字", refs=_ref(earlier), context={"route": "C"})["id"]
+    block = _answer_again("CSVの区切り文字は何にする")["repeat_question"]
+    assert block["signal_id"] == sid
+    row = _row(sid)
+    assert row["occurrence_count"] == 1
+    context = json.loads(row["context"])
+    assert context["route"] == "C" and "candidate" not in context and "route_inferred" not in context
+
+
+def test_dismissed_candidate_is_not_raised_again(window):
+    _human_answer()
+    _age_answers()
+    sid = _answer_again("CSVの区切り文字は何にする")["repeat_question"]["signal_id"]
+    update_signal(sid, "dismissed")
+    _age_answers()
+    assert "repeat_question" not in _answer_again("CSVの区切り文字は何にする", session_id="s-c")
+
+
+def test_repeat_after_fix_is_reopened_by_answer_alone(window):
+    _human_answer()
+    _age_answers()
+    sid = _answer_again("CSVの区切り文字は何にする")["repeat_question"]["signal_id"]
+    update_signal(sid, "triaged", fix="別名を足した")
+    _age_answers()
+    block = _answer_again("CSVの区切り文字は何にする", session_id="s-c")["repeat_question"]
+    assert block["signal_id"] == sid
+    assert block["previous_fixes"][0]["how"] == "別名を足した"
+
+
+def test_answered_inbox_ask_settled_by_decision_is_checked(window):
+    from src.services import ask_service
+
+    _human_answer()
+    _age_answers()
+    act = _activity()
+    ask_id = ask_service.add_ask("CSVの区切り文字は何にする", tags=["domain:todo"], blocks=[act])["id"]
+    topic = add_topic("また別の話", "d", ["domain:todo"])["topic_id"]
+    decision = add_decisions([{"topic_id": topic, "decision": "区切りはセミコロン", "reason": "r"}])["created"][0]["decision_id"]
+    result = ask_service.settle_with_decision(ask_id, decision, decided_by="human", session_id="s-b")
+    assert result["status"] == "promoted"
+    assert result["repeat_question"]["earlier_answer"] == "セミコロン"
+
+
+def test_failure_in_matching_keeps_decision(window, monkeypatch):
+    from src.services import repeat_question_service
+
+    monkeypatch.setattr(repeat_question_service, "queue_from_answer", lambda *a: 1 / 0)
+    created = _answer_again("CSVの区切り文字は何にする")
+    assert "decision_id" in created and "repeat_question" not in created

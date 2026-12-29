@@ -525,6 +525,9 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None, *, op
             # 食い違うかもしれない作業を探し、返事の欄を置く（失敗しても決定の記録は成功のまま）
             for c, rec in zip(created, related_records_items, strict=True):
                 is_human, supersedes_ids = c.pop("_human_voice"), c.pop("_supersedes")
+                if is_human:
+                    from src.services import repeat_question_service
+                    repeat_question_service.attach_from_answer(conn, c, c["decision_id"], caller_session_id)
                 if not open_warnings:
                     continue
                 try:

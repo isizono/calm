@@ -125,7 +125,7 @@ graph TB
 | `goal_service` | goals / goal_conditions / goal_activities（activityの終了条件） |
 | `overview_service` | 4節の窓を集計する読み取り専用サービス（activities / asks横断） |
 | `workflow_audit_service` | 詰まり・摩擦を検出器ごとに数える点検サービス（既定は読み取り専用。記録時のみ資材とsignalを書く） |
-| `repeat_question_service` | 二度聞き・人が先に見つけた食い違いの列。積むときに原因と前の答えの記録を求め、似た件をまとめ、直した後の再発を前の直し方つきで開き直す。直していない件と直し方を check_in の応答に渡す |
+| `repeat_question_service` | 二度聞き・人が先に見つけた食い違いの列。人の答えを残したとき、前にも答えていた問いなら候補を積む。積むときに原因と前の答えの記録を求め、似た件をまとめ、直した後の再発を前の直し方つきで開き直す。直していない件と直し方を check_in の応答に渡す |
 | `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し

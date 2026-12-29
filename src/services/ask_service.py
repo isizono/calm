@@ -1438,6 +1438,14 @@ def settle_asks_by_decision_with_conn(
     return list(ask_ids)
 
 
+def _attach_repeat_question(conn: sqlite3.Connection, result: dict, session_id: str | None) -> None:
+    """振り分け先の決定の問いに人が前にも答えていれば、二度聞きの候補を積んで応答に添える。"""
+    from src.services import repeat_question_service
+
+    if (decision_id := result.get("promoted_decision_id")) is not None:
+        repeat_question_service.attach_from_answer(conn, result, decision_id, session_id)
+
+
 def settle_with_decision(
     ask_id: int,
     decision_id: int,
@@ -1484,12 +1492,14 @@ def settle_with_decision(
         conn.commit()
         if settled["_notify_wanted"]:
             ask_notify.write_notification(ask_id, "answered")
-        return {
+        result = {
             "id": ask_id,
             "status": "promoted",
             "promoted_decision_id": decision_id,
             "answered": settled["answered"],
         }
+        _attach_repeat_question(conn, result, session_id)
+        return result
     except Exception as e:
         conn.rollback()
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
@@ -1912,6 +1922,7 @@ def triage_ask(
         # triage_ask_with_connのdocstring参照）。
         if result.pop("_notify_wanted", False):
             ask_notify.write_notification(ask_id, "dismissed")
+        _attach_repeat_question(conn, result, session_id)
         return result
     except Exception as e:
         conn.rollback()
