@@ -98,6 +98,8 @@ docstringを正とする。同一内容の再報告は `report_signal` 側で自
 - `add_material` の content 先頭 1-2 文は内容の説明・要約を書く（check-in 時に snippet として表示される）
 - `add_material` は `add_decisions` と違って「双方の合意」が不要。成果物が出た時点でユーザーに確認せず呼ぶ
 - `add_material` の content に事実と推論が混在する場合は明示的に区別する（例: 「【事実】」「【推論】」見出しを付ける）
+- 調べた結果を残す `add_material` は、本文の終わりに `検証:` の見出しだけの行を置き、結論ごとに `- <結論> / <見た元> / <試した か 記事の主張> / <見た日 YYYY-MM-DD>` を1行ずつ書く。自分で動かして確かめた物だけを「試した」とし、読んだだけの物は「記事の主張」とする。価格・版・制限のように変わりやすい物には ` / 確かめ直す日 YYYY-MM-DD` を足す
+- Web検索やページ取得を続けるときは、調べ終わりを待たず、区切りごとに途中の要点を残す
 - `tags` には `domain:` を必ず付け、内容を表す素タグも追加する。`intent:` namespace の例: `intent:discuss` / `intent:design` / `intent:implement` / `intent:investigate`
 - `related` で関連する activity / topic / decision / log / material と紐付ける
 - `add_logs` は `topic_id` 必須。tag だけでは紐付かない

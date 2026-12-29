@@ -575,6 +575,11 @@ from src.middleware.done_check_middleware import DoneCheckMiddleware  # noqa: E4
 
 mcp.add_middleware(DoneCheckMiddleware())
 
+# 調べた結果の資料を書いた応答の先頭に、欠けた見た元と確かめ方を1回だけ尋ねる middleware を登録する
+from src.middleware.research_middleware import ResearchMiddleware  # noqa: E402
+
+mcp.add_middleware(ResearchMiddleware())
+
 # check_in以降の関連topicスコープの鮮度差分をツールレスポンスに注入する middleware を登録する
 from src.middleware.delta_middleware import DeltaNotificationMiddleware  # noqa: E402
 
@@ -1801,7 +1806,8 @@ def add_material(
 
     Args:
         title: 資材のタイトル（35字以内）
-        content: 資材の本文（マークダウン推奨）。先頭1-2文に要約を書く（check-inのsnippetになる）
+        content: 資材の本文（マークダウン推奨）。先頭1-2文に要約を書く（check-inのsnippetになる）。調べた結果は
+            「検証:」の下に「- 結論 / 見た元 / 試した か 記事の主張 / 見た日 [/ 確かめ直す日 YYYY-MM-DD]」を結論ごとに書く
         tags: タグ配列（domain:必須）。namespace: domain:(プロジェクト)/intent:(意図)/素タグ(キーワード)
         source: データの出自（ユーザー発言、公式ドキュメント、コード調査、計測結果、外部記事など）
         related: [{"type": "topic"|"activity"|"material"|"decision"|"log", "ids": [int, ...]}, ...]
@@ -1830,13 +1836,11 @@ def update_material(
     source: str | None = None,
     mode: Literal["overwrite", "prepend", "append"] = "overwrite",
 ) -> dict:
-    """既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
+    """既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。
 
     contentはmodeで動作を選べる。"overwrite"（既定）は上書き、"prepend"は新content+区切り+既存content、
     "append"は既存content+区切り+新content。区切りは改行2つ。既存contentが空の場合はoverwrite相当。
-    contentを指定しない場合（None）はmodeは無視される。
-    tagsは全置換（指定時は既存タグを全削除して新しいタグに置き換える）。
-    少なくとも1つのパラメータ（content/title/tags/source）を指定する必要がある。
+    content/title/tags/sourceの1つ以上を指定する。
 
     Args:
         material_id: 資材のID

@@ -433,6 +433,10 @@ MECHANISMS: tuple[Mechanism, ...] = (
     ),
     Mechanism("absent-ask", "返事の無い依頼を受け箱へ回す", "claude_code", switch=_beta("absent-ask"), automatic=True),
     Mechanism("idle-sweep", "手の空いた窓に記録の漏れを拾わせる", "claude_code", switch=_beta("idle-sweep"), automatic=True),
+    Mechanism(
+        "research-saves", "調べものの要点を途中で残す促し", "claude_code",
+        _table_counts("research_runs", "cli_session_id", "nudged_at", where="nudged_at IS NOT NULL", used="saved_at"),
+    ),
     Mechanism("improvement-notes", "改善案を残すよう添える一言", "server", switch=_beta("improvement-notes")),
 )
 

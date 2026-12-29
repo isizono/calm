@@ -56,6 +56,7 @@ MCPサーバーのinstructionsにあるcheck_in・アクティビティ作成・
 - 記録本体: `add_logs`・`add_material`・`add_relation`
   - `add_logs`: 必須引数は `items`。各要素には `topic_id`・`content` が必須である
   - `add_material`: 必須引数は `title`・`content`・`tags`・`source` である
+    - Webやページを調べた結果を書くときは、本文の終わりに `検証:` の行を置き、結論ごとに `- <結論> / <見た元> / <試した か 記事の主張> / <見た日 YYYY-MM-DD>` を書け。片に試した跡が無い物は「記事の主張」とせよ
     - `source` には片番号を含む出典を書け（例: `source="ユーザー発言（transcript片NNNN）"`。`NNNN` は処理中の片の番号に置き換えよ）
   - `add_relation`: 必須引数は `source_type`・`source_id`・`targets` である
 - 片ファイルの読み取り用(実行ディレクトリ配下のみ): `Read`

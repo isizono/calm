@@ -430,7 +430,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
 - 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
@@ -819,6 +819,19 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - `expired`: 最後に気づいてから14日たっても片づかない
 
 **数**: `get_asks(include_stats=True)`の`stats.not_in_inbox`と`GET /api/asks`の`not_in_inbox`に`{open, found_30d, recorded_later_30d}`（いま残っている数・直近30日に気づいた数・そのうち後から積まれた数）を返す。askボードは`open`を見出しに出す。気づけるのは上の2つの場面だけで、状態を変えずに会話で聞いただけの問いは数に入らない。このため、実際にこぼれた数はこれ以上になる。
+
+### 4.1aa 調べた結果の見た元と確かめ方（research_evidence / evidence_age）
+
+調べものの要点を途中で残させ、残した結果を次の窓が信じるか調べ直すか決められるようにする（`src/services/research_service.py`。行の書式は`docs/precedent-format.md` 3節）。
+
+- **途中の促し**: 手元のClaude Codeで、記録を残さずに`WebSearch`・`WebFetch`が5回続くと、次の呼び出しの前に`hooks/research_nudge_hook.py`が要点を残すよう促す。1続きの調べものにつき1回で、呼び出しは止めない。`add_material`・`add_logs`・`add_decisions`・本文を変える`update_material`のどれかが済むと数え直し、最後の呼び出しから60分空いても数え直す。サブエージェントの呼び出しは数えない
+- **結果の欄（`research_evidence`）**: 調べた結果の資料に、結論ごとの見た元・試したか記事の主張か・見た日が欠けていれば、書いた応答の先頭で欠けている物を尋ねる。資料は保存済みで、書き込みは取り消さない。尋ねるのは次のときの1回だけで、書き足しの`update_material`では尋ね直さない
+  - `add_material`の`source`が外の資料（リポジトリのPR・コミット・ファイル以外のURL、Web検索、記事、公式ドキュメントなど）を指すとき。どのつなぎ方でも働く
+  - 手元のClaude Codeで、記録を残さずに5回以上調べた後の最初の`add_material`・`update_material`のとき
+  - 記録だけをする窓（記録役）には尋ねない
+- **古さ（`evidence_age`）**: 日付のある検証の行を持つ資料に、`search`・`check_in`（つながった資料とpinされた資料）・`get_material`・`get_by_ids`が1行で添える。例:「いちばん古い見た日 2026-10-01（89日前）。確かめ直す日 2026-12-01を28日過ぎた。試した1件・記事の主張2件」。確かめ直す日を過ぎても資料の扱いは変えない
+- **hookの無い接続とCodex**: 途中の促しは届かない。結果の欄（`source`で見分ける分）と古さはサーバーが返すので届く
+- **数え方**: `get_mechanism_status`の`research-saves`。`delivered`が促した回、`used`が促した後、続きの調べものの間か終わって60分以内に記録が残った回
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

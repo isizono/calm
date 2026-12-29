@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0138）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0140）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -1843,6 +1843,37 @@ CREATE VIEW relations_view AS
          created_at
   FROM decision_supersedes
 ```
+
+### research_runs
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| calls | INTEGER | NO | `1` | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_call_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| nudged_at | TIMESTAMP | YES | — | — |
+| saved_at | TIMESTAMP | YES | — | — |
+
+インデックス:
+- `idx_research_runs_open` ON `research_runs`(cli_session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE research_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 1,
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_call_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    nudged_at TIMESTAMP,
+    saved_at TIMESTAMP
+)
+```
+
+</details>
 
 ### rule_versions
 
