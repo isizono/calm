@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Callable
 
 from src.db import get_connection
-from src.services import ask_lines, ask_service, wait_evidence_service
+from src.services import ask_lines, ask_service, ask_shape, wait_evidence_service
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 
 logger = logging.getLogger(__name__)
@@ -38,12 +38,16 @@ _SAME_QUESTION_RATIO = 0.5
 _BRIEF_CHARS = 120
 _CONTEXT_CUT_CHARS = 300
 # 控えに残す引数。長すぎて断られた背景も書き直せるよう、add_askの上限より長く持つ
-_KEPT_ARGS = ("blocks", "tags", "kind", "context", "choices", "recommended", "condition_ids", "ask_type", "risks")
+_KEPT_ARGS = (
+    "blocks", "tags", "kind", "context", "choices", "recommended", "condition_ids", "ask_type", "risks",
+    "to", "decide", "effects", "reason",
+)
 _KEPT_TEXT_MAX = 20_000
 
 UNASKED_WAIT_NOTICE = (
     "📥 この作業は人待ちになりましたが、受け箱に問いが無く、goalの人の条件もありません。会話に書いただけの問いは、"
-    "別の端末で受け箱を見る人には見えません。返事が要るなら今 add_ask(question=…, blocks=[{id}], tags=…, ask_type=…) で積み、"
+    "別の端末で受け箱を見る人には見えません。返事が要るなら今 add_ask(question=…, to=\"human\", decide=…, choices=…, effects=…, "
+    "recommended=…, reason=…, blocks=[{id}], tags=…, ask_type=…) で積み、"
     "人の手作業を待つならgoalの人の条件にします。もう待っていなければ、stop_reason=\"\" か題の印を外して消します"
 )
 
@@ -98,10 +102,21 @@ def _current_activity(conn: sqlite3.Connection, session_id: str | None) -> int |
     return row["id"] if row else None
 
 
+def _ask_fingerprint(question: str, args: dict) -> str:
+    """この問いが積まれたときに受け箱の行が持つ指紋。add_askは決めることと事情の文を比べる。"""
+    decide = args.get("decide")
+    if args.get("kind") != "meta" and isinstance(decide, str) and decide.strip():
+        question = ask_shape.identity_text(decide, question)
+    return compute_fingerprint16(normalize_text(question))
+
+
 def keep_refused(conn: sqlite3.Connection, session_id: str | None, args: dict, refusal: str) -> str | None:
-    """断られたadd_askの引数を控え、断った応答に添える文を返す。問いの文が無ければ何も残さない。commitは呼び出し元。"""
+    """断られたadd_askの引数を控え、断った応答に添える文を返す。commitは呼び出し元。
+
+    問いの文が無いものと、Claudeに宛てたもの（受け箱に積まない問い）は残さない。
+    """
     question = args.get("question")
-    if not isinstance(question, str) or not question.strip():
+    if not isinstance(question, str) or not question.strip() or args.get("to") == ask_shape.TO_CLAUDE:
         return None
     question = question.strip()[:_KEPT_TEXT_MAX]
     blocks = _existing_activities(conn, args.get("blocks"))
@@ -114,7 +129,7 @@ def keep_refused(conn: sqlite3.Connection, session_id: str | None, args: dict, r
         INSERT INTO lost_asks (kind, session_id, activity_ids, question, fingerprint, payload, refusal, retry_at)
         VALUES ('refused', :session, :activities, :question, :fingerprint, :payload, :refusal, (
             SELECT MAX(datetime(withdrawn_at, :cooldown)) FROM asks
-             WHERE fingerprint = :fingerprint AND status = 'withdrawn'
+             WHERE fingerprint = :ask_fingerprint AND status = 'withdrawn'
                AND datetime(withdrawn_at, :cooldown) >= CURRENT_TIMESTAMP
         ))
         ON CONFLICT (kind, fingerprint) WHERE settled_at IS NULL DO UPDATE SET
@@ -125,7 +140,7 @@ def keep_refused(conn: sqlite3.Connection, session_id: str | None, args: dict, r
         """,
         {
             "session": session_id, "activities": json.dumps(activity_ids), "question": question,
-            "fingerprint": fingerprint, "payload": json.dumps(payload, ensure_ascii=False, default=str),
+            "fingerprint": fingerprint, "ask_fingerprint": _ask_fingerprint(question, payload), "payload": json.dumps(payload, ensure_ascii=False, default=str),
             "refusal": refusal[:_KEPT_TEXT_MAX], "cooldown": f"+{ask_service.WITHDRAW_COOLDOWN_MINUTES} minutes",
         },
     ).fetchone()
@@ -163,7 +178,7 @@ def _fix_lines(conn: sqlite3.Connection, row: sqlite3.Row) -> list[str]:
     withdrawn = conn.execute(
         "SELECT id, CAST(ROUND((julianday(withdrawn_at, ?) - julianday('now')) * 1440 + 0.5) AS INTEGER) AS minutes "
         "FROM asks WHERE fingerprint = ? AND status = 'withdrawn' ORDER BY withdrawn_at DESC, id DESC LIMIT 1",
-        (f"+{ask_service.WITHDRAW_COOLDOWN_MINUTES} minutes", row["fingerprint"]),
+        (f"+{ask_service.WITHDRAW_COOLDOWN_MINUTES} minutes", _ask_fingerprint(row["question"], args)),
     ).fetchone()
     if row["retry_at"] is not None and withdrawn is not None:
         reopen = f'下げた問いを開き直すなら、待たずに resolve_ask(ask_id={withdrawn["id"]}, action="reopen")'
@@ -183,20 +198,37 @@ def _fix_lines(conn: sqlite3.Connection, row: sqlite3.Row) -> list[str]:
     fixes += _block_fixes(conn, args, json.loads(row["activity_ids"]))
     fixes += _tag_fixes(conn, args.get("tags"), json.loads(row["activity_ids"]))
     fixes += _type_fixes(args)
-    choices = args.get("choices")
-    if choices is not None and (
-        not isinstance(choices, list)
-        or not 1 <= len(choices) <= ask_service.CHOICES_MAX_COUNT
-        or any(not isinstance(c, str) or not c.strip() or len(c.strip()) > ask_service.CHOICE_MAX_LEN for c in choices)
-    ):
-        fixes.append(f"choicesは1〜{ask_service.CHOICES_MAX_COUNT}件の文字列、各{ask_service.CHOICE_MAX_LEN}字以内にする")
-    elif choices and args.get("recommended") and str(args["recommended"]).strip() not in [c.strip() for c in choices]:
-        fixes.append("recommendedを、choicesのどれかと同じ文字にする")
+    fixes += _meta_choice_fixes(args) if args.get("kind") == "meta" else _shape_fixes(args, row["question"])
     if args.get("condition_ids"):
         fixes.append("condition_idsが合わなければ省く（goalの人の条件は自動で足される）")
     if not fixes:
         fixes.append("断られた理由のところを直す。サーバーの不調なら、同じ内容でもう一度呼ぶ")
     return [f"- 断られた理由: {_brief(row['refusal'] or '')}", *(f"- 直し方: {f}" for f in fixes)]
+
+
+def _shape_fixes(args: dict, question: str) -> list[str]:
+    """人に宛てた問いの形の足りない所。questionの長さは別の行で伝えるので、収まる分だけを見る。"""
+    problems, _shape = ask_shape.examine(
+        to=args.get("to"), ask_type=args.get("ask_type") or "", decide=args.get("decide"),
+        question=question[:ask_service.QUESTION_MAX_LEN], choices=args.get("choices"), effects=args.get("effects"),
+        recommended=args.get("recommended"), reason=args.get("reason"), context=args.get("context"),
+    )
+    return problems
+
+
+def _meta_choice_fixes(args: dict) -> list[str]:
+    choices = args.get("choices")
+    if choices is None:
+        return []
+    if (
+        not isinstance(choices, list)
+        or not 1 <= len(choices) <= ask_service.CHOICES_MAX_COUNT
+        or any(not isinstance(c, str) or not c.strip() or len(c.strip()) > ask_service.CHOICE_MAX_LEN for c in choices)
+    ):
+        return [f"choicesは1〜{ask_service.CHOICES_MAX_COUNT}件の文字列、各{ask_service.CHOICE_MAX_LEN}字以内にする"]
+    if args.get("recommended") and str(args["recommended"]).strip() not in [c.strip() for c in choices]:
+        return ["recommendedを、choicesのどれかと同じ文字にする"]
+    return []
 
 
 def _block_fixes(conn: sqlite3.Connection, args: dict, activity_ids: list[int]) -> list[str]:
@@ -281,7 +313,7 @@ def _refused_recorded(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
     if conn.execute(
         "SELECT 1 FROM asks WHERE fingerprint = :f "
         "AND (status = 'open' OR answered_at >= :at OR withdrawn_at > :at)",
-        {"f": row["fingerprint"], "at": row["created_at"]},
+        {"f": _ask_fingerprint(row["question"], json.loads(row["payload"] or "{}")), "at": row["created_at"]},
     ).fetchone():
         return True
     parent = (row["session_id"] or "").partition("#")[0]
@@ -295,7 +327,7 @@ def _refused_recorded(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
         """,
         {"at": row["created_at"], "session": parent, "activities": row["activity_ids"]},
     ).fetchall()
-    return any(_rewritten(row["question"], p["question"]) for p in posted)
+    return any(_rewritten(row["question"], ask_shape.asked_text(p["question"])) for p in posted)
 
 
 def _outcome(conn: sqlite3.Connection, row: sqlite3.Row) -> str | None:
@@ -373,7 +405,8 @@ def _reminder(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
         activity_id = json.loads(row["activity_ids"])[0]
         return (
             f"📥 人待ちにした作業「{_brief(row['question'])}」(#{activity_id})の問いが、まだ受け箱にありません。"
-            f"返事が要るならadd_ask(question=…, blocks=[{activity_id}], tags=…, ask_type=…)で積む。待っていなければstop_reason=\"\"か題の印を外す"
+            f"返事が要るならadd_ask(question=…, to=\"human\", decide=…, choices=…, effects=…, recommended=…, reason=…, "
+            f"blocks=[{activity_id}], tags=…, ask_type=…)で積む。待っていなければstop_reason=\"\"か題の印を外す"
         )
     return "\n".join([
         f"📥 さっき断られた問いが、まだ受け箱に入っていません（控え{row['id']}）: 「{_brief(row['question'])}」",

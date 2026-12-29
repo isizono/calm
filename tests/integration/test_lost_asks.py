@@ -13,11 +13,16 @@ from src.infra import session_identity
 from src.middleware import response_head
 from src.services import checkin_notices_service, lost_ask_service
 from src.services.activity_service import add_activity
-from src.services.ask_service import add_ask, withdraw_ask
+from src.services.ask_service import withdraw_ask
 
 KEY = lost_ask_service.NOTICE_KEY
 TAGS = ["domain:shop", "intent:discuss"]
 LONG = "送料を無料にする金額の線をいくらに置くかを決めてほしい。" * 25
+SHAPE = {
+    "ask_type": "design_core", "to": "human", "decide": "どちらの案で進めるか",
+    "choices": ["甲の案", "乙の案"], "effects": ["甲の形になる", "乙の形になる"],
+    "recommended": "甲の案", "reason": "戻しやすいから",
+}
 
 
 @pytest.fixture
@@ -51,7 +56,7 @@ def work(title: str = "送料の線を決める", **kwargs) -> int:
 
 def call(tool: str, **args) -> dict:
     if tool == "add_ask":
-        args = {"ask_type": "design_core", **args}
+        args = {**SHAPE, **args}
         args = {k: v for k, v in args.items() if v is not None}
 
     async def run():
@@ -94,11 +99,12 @@ def test_refused_question_is_kept_and_returned_until_it_is_posted():
 
 def test_the_next_window_that_opens_the_work_gets_the_whole_text(window):
     a, unrelated = work(), work("別の作業")
-    call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a], context="経緯の全文", choices=["A", "B"])
+    call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a], context="経緯の全文")
     window["id"] = "window-B"
     assert KEY not in call("check_in", activity_id=unrelated)
     text = call("check_in", activity_id=a)[KEY]
-    assert LONG in text and "経緯の全文" in text and '"choices": ["A", "B"]' in text
+    assert LONG in text and "経緯の全文" in text and '"choices": ["甲の案", "乙の案"]' in text
+    assert '"to": "human"' in text and '"decide": "どちらの案で進めるか"' in text and '"reason": "戻しやすいから"' in text
     assert KEY not in call("check_in", activity_id=a)  # 同じ窓が開き直しただけでは重ねない
     window["id"] = "window-C"
     assert KEY in call("check_in", activity_id=a)
@@ -106,7 +112,7 @@ def test_the_next_window_that_opens_the_work_gets_the_whole_text(window):
 
 def test_cooldown_refusal_offers_reopen_and_remaining_minutes_then_reminds_when_it_is_over():
     a = work()
-    ask = add_ask("色は青でよいか", [a], ["domain:shop"])["id"]
+    ask = call("add_ask", question="色は青でよいか", tags=["domain:shop"], blocks=[a])["id"]
     withdraw_ask(ask, "間違えた")
     text = call("add_ask", question="色は青でよいか", tags=["domain:shop"], blocks=[a])[KEY]
     assert f'resolve_ask(ask_id={ask}, action="reopen")' in text and "あと約5分" in text
@@ -127,8 +133,10 @@ def test_cooldown_refusal_offers_reopen_and_remaining_minutes_then_reminds_when_
         ({"tags": ["domain:shop"]}, "この窓が開いている作業は{a}"),
         ({"tags": ["domain:shop"], "blocks": [99999]}, "[99999]は作業のidではない"),
         ({"tags": ["naming"], "blocks": ["{a}"]}, "作業のタグはdomain:shop"),
-        ({"tags": ["domain:shop"], "blocks": ["{a}"], "choices": ["1", "2", "3", "4"]}, "choicesは1〜3件"),
-        ({"tags": ["domain:shop"], "blocks": ["{a}"], "choices": ["1", "2"], "recommended": "3"}, "choicesのどれか"),
+        ({"tags": ["domain:shop"], "blocks": ["{a}"], "choices": ["1", "2", "3", "4", "5"],
+          "effects": ["甲", "乙", "丙", "丁", "戊"], "recommended": "1"}, "choices: 4件までに絞る"),
+        ({"tags": ["domain:shop"], "blocks": ["{a}"], "recommended": "丙の案"}, "choicesのどれか"),
+        ({"tags": ["domain:shop"], "blocks": ["{a}"], "decide": None}, "decide: 決めてほしいこと"),
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "condition_ids": [7]}, "condition_idsが合わなければ省く"),
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "context": "あ" * 8001}, "contextが1字長い"),
         ({"tags": ["domain:shop"], "blocks": ["{a}"], "ask_type": None}, "naming=命名・言い回し"),
@@ -158,9 +166,10 @@ def test_question_refused_before_reaching_the_tool_is_kept_too(args):
     assert "控え" not in captured["summary"]
 
 
-def test_nothing_is_kept_without_a_question_or_for_a_record_only_window(window):
+def test_nothing_is_kept_without_a_question_for_claude_or_for_a_record_only_window(window):
     a = work()
     call("add_ask", question=" ", tags=["domain:shop"], blocks=[a])
+    call("add_ask", question="名前はこれでよいか", tags=["domain:shop"], blocks=[a], to="claude")
     window["headers"] = {session_identity.RECORD_ONLY_HEADER: "1"}
     call("add_ask", question=LONG, tags=["domain:shop"], blocks=[a])
     assert rows() == []
@@ -179,6 +188,19 @@ def test_question_without_a_known_work_goes_to_the_next_window_that_opens_any_wo
     call("add_ask", question="名前はこれでよいか", tags=["domain:shop"])
     window["id"] = "window-B"
     assert "名前はこれでよいか" in call("check_in", activity_id=work())[KEY]
+
+
+@pytest.mark.parametrize(("question", "same"), [
+    ("色は青でよいか", True),
+    ("ロゴは丸と四角のどちらがよいか", False),
+])
+def test_a_kept_question_is_matched_against_what_the_caller_wrote_in_the_posted_one(question, same):
+    """受け箱の行は作業名や選択肢を足した文なので、呼び出し元が書いた所だけと比べる。"""
+    a = work("色は青でよいかを決める")
+    call("add_ask", question="色は青でよいか", tags=["domain:shop"], blocks=[a], decide=None)
+    assert "id" in call("add_ask", question=question, tags=["domain:shop"], blocks=[a])
+    other_call()
+    assert (rows()[0]["settled_how"] == "recorded") is same
 
 
 def test_a_different_question_on_the_same_work_does_not_close_the_kept_one():

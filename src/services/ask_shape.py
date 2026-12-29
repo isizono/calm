@@ -35,6 +35,9 @@ FREE_ANSWER_TYPES = frozenset({"fact", "outside"})
 NEAR_DISTANCE = 0.15
 NEAR_MAX = 3
 
+_CHOICES_HEAD = "選択肢"
+_RECOMMENDED_HEAD = "おすすめ："
+
 _URL = re.compile(r"https?://\S+")
 _PICTURE = re.compile(r"https?://\S+|[^\s()「」]+\.(?:png|jpe?g|gif|webp|svg|html?|pdf)\b", re.I)
 # 数の後に単位・小数・日付・時刻が続くもの（「ログ100行」「ログ500MB」「決定2026-12-29」）は番号ではない
@@ -97,7 +100,7 @@ class Shape:
     @property
     def identity(self) -> str:
         """同じ問いかを比べる文。作業名と選択肢は、同じ問いでも変わるので入れない。"""
-        return f"{self.decide}\n{self.situation}"
+        return identity_text(self.decide, self.situation)
 
     def compose(self, work_titles: list[str]) -> str:
         """受け箱と通知に出す問いの文。通知は頭しか見えないので、作業名と決めることを先頭の2行に置く。"""
@@ -110,11 +113,26 @@ class Shape:
             lines.append(f"{WORK_LABEL}「{title}」{others}")
         lines += [f"{DECIDE_LABEL}{self.decide}", "", self.situation]
         if self.choices:
-            lines += ["", "選択肢"]
+            lines += ["", _CHOICES_HEAD]
             lines += [f"- {c} — {e}" for c, e in zip(self.choices, self.effects or [], strict=True)]
         if self.recommended:
-            lines += ["", f"おすすめ：{self.recommended}（理由：{self.reason}）"]
+            lines += ["", f"{_RECOMMENDED_HEAD}{self.recommended}（理由：{self.reason}）"]
         return "\n".join(lines)
+
+
+def identity_text(decide: str, situation: str) -> str:
+    """決めることと事情の文から、同じ問いかを比べる文を作る。"""
+    return f"{' '.join(decide.split())}\n{situation.strip()}"
+
+
+def asked_text(question: str) -> str:
+    """積まれた問いの文から、呼び出し元が書いた所（決めることと事情）を取り出す。組まれていない文はそのまま返す。"""
+    head, label, rest = question.partition(DECIDE_LABEL)
+    if not label or (head and not head.startswith(WORK_LABEL)):
+        return question
+    for mark in (f"\n\n{_CHOICES_HEAD}\n", f"\n\n{_RECOMMENDED_HEAD}"):
+        rest = rest.partition(mark)[0]
+    return rest
 
 
 def _text(value: object) -> str:
@@ -154,6 +172,32 @@ def check(
     """宛先と形を確かめる。足りない所は1回で全部返し、出し直しを1度で済ませられるようにする。"""
     if to == TO_CLAUDE:
         return validation_error(FOR_CLAUDE_MESSAGE)
+    problems, shape = examine(
+        to=to, ask_type=ask_type, decide=decide, question=question, choices=choices, effects=effects,
+        recommended=recommended, reason=reason, context=context,
+    )
+    if problems:
+        return validation_error(
+            "この問いはまだ人に出せない。次を直してadd_askを呼び直す"
+            "（作業名・選択肢・おすすめはサーバーが問いの文に組むので、questionには重ねて書かない）:\n- "
+            + "\n- ".join(problems)
+        )
+    return shape
+
+
+def examine(
+    *,
+    to: object,
+    ask_type: str,
+    decide: object,
+    question: object,
+    choices: object,
+    effects: object,
+    recommended: object,
+    reason: object,
+    context: object,
+) -> tuple[list[str], Shape]:
+    """人に宛てた問いの足りない所の一覧と、引数を整えた形。一覧が空のときだけ形を使う。"""
     problems: list[str] = []
     if to != TO_HUMAN:
         problems.append('to: 誰に答えてほしいか。人なら"human"、ほかのClaudeなら"claude"（受け箱には積まない）')
@@ -220,13 +264,7 @@ def check(
     ):
         problems += _wording_problems(field, text, colors=ask_type == "taste")
 
-    if problems:
-        return validation_error(
-            "この問いはまだ人に出せない。次を直してadd_askを呼び直す"
-            "（作業名・選択肢・おすすめはサーバーが問いの文に組むので、questionには重ねて書かない）:\n- "
-            + "\n- ".join(problems)
-        )
-    return Shape(
+    return problems, Shape(
         decide=decide_text, situation=situation, choices=options or None, effects=notes or None,
         recommended=pick or None, reason=why or None,
     )
