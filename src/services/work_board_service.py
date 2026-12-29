@@ -683,14 +683,18 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
     def _under_orch(i: int) -> bool:
         return any(_is_orch(acts[p], tags.get(p, [])) for p in waiting_parents.get(i, ()))
 
-    def _ask_key(i: int, k: dict) -> tuple:
-        return human_queue.order_key(_ask_wait(i, k), 0, now)
+    def _ask_order(owner: int, rows: list[dict]) -> list[dict]:
+        def key(k: dict) -> tuple:
+            return (not k["needs_human"], human_queue.order_key(_ask_wait(owner, k), 0, now))
+
+        return sorted(rows, key=key)
 
     lost_windows = _load_lost_windows(conn, [i for i in ids if acts[i]["stop_reason"]])
     stop: dict[int, dict] = {}
     for i in ids:
         a = acts[i]
-        asks.get(i, []).sort(key=lambda k, i=i: (not k["needs_human"], _ask_key(i, k)))
+        if i in asks:
+            asks[i] = _ask_order(i, asks[i])
         stop[i] = _classify(
             a,
             goal=goals.get(i),
