@@ -56,6 +56,16 @@ def test_question_is_recorded_with_who_was_called(board):
     assert _is_open(board, log_id)
 
 
+def test_question_response_says_who_closes_it_until_when_and_where_human_calls_go(board):
+    created = _post(board, question_to="なし")["created"][0]
+
+    receipt = created["question"]
+    assert "あなた" in receipt["closer"]
+    assert _question(created["log_id"])["reply_by"] in receipt["reply_by"]
+    assert "closes_questions" in receipt["next"] and "add_ask" in receipt["next"]
+    assert "question" not in _post(board, reply_to=created["log_id"])["created"][0]
+
+
 def test_question_outside_board_is_rejected_without_writing_the_log(temp_db):
     topic_id = _topic()
 

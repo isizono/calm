@@ -147,6 +147,7 @@ graph TB
 - `src/services/citation_renderer.py`（+ `citations_service.py` / `citations_pure.py`）: flavor引数（raw/internal/readable）に応じたcitationテンプレート・削除済み参照の展開
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
+- `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
@@ -198,7 +199,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/sanitize_tool_result_hook.py` | PostToolUse（CALMのツールだけ。サーバー名`calm`・`cc-memory`は大文字小文字を問わない） | calm tool_resultの生ID参照を`{{cite:...}}`へ変換して返す |
 | `hooks/ask_answer_rewake_hook.py` | PostToolUse（`mcp__.*calm__add_ask`、`asyncRewake`） | `add_ask`直後にaskのstatus変化をポーリングし、回答されたら、同じ作業で待っている窓が無ければidleセッションを起こす |
-| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる。下の作業（goalの子・孫）を止めているaskも、その作業の窓と質問した窓が引き取らなければ統合の作業の窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る）。回答から5分（質問した窓か作業の窓が生きていれば約9分）たっても引き取られないaskは、作業を問わず最後にターンを終えた窓として起き、10分たっても振り分けていなければ（その窓が閉じていればほかの窓が）引き取りを一度だけ戻す。掲示板の、自分の問いへの返事と自分の別名あての問いでも起きる（相手の窓が生きていなければ同じ作業の待機が引き取る）。check_in中の作業に宛てた、人の決めた決定の食い違いの警告でも、1件につき1回起きる（確かめて返事を書くだけで、作業の続きはしない）。起きた窓が無いまま15分残った回答と返事は、サーバーの`src/services/unattended_pickup.py`が記録だけをするClaudeに渡す |
+| `hooks/ask_waiter_hook.py` | Stop（`asyncRewake`） | check_in中の作業を止めているaskの回答を待ち、この作業で最後にターンを終えた窓として起きる。下の作業（goalの子・孫）を止めているaskも、その作業の窓と質問した窓が引き取らなければ統合の作業の窓として起きる（起こす窓は`hooks/ask_wake.py`で1つに絞る）。回答から5分（質問した窓か作業の窓が生きていれば約9分）たっても引き取られないaskは、作業を問わず最後にターンを終えた窓として起き、10分たっても振り分けていなければ（その窓が閉じていればほかの窓が）引き取りを一度だけ戻す。掲示板の、自分の問いへの返事と自分の別名あての問いでも起きる（相手の窓が生きていなければ同じ作業の待機が引き取る）。自分の問いが返事を待つ期限を過ぎたときも1回起きる（人と話している窓は起こさない）。check_in中の作業に宛てた、人の決めた決定の食い違いの警告でも、1件につき1回起きる（確かめて返事を書くだけで、作業の続きはしない）。起きた窓が無いまま15分残った回答と返事は、サーバーの`src/services/unattended_pickup.py`が記録だけをするClaudeに渡す |
 | `hooks/ask_self_action_hook.py` | PostToolUse（`mcp__.*calm__(resolve_ask\|add_decisions\|add_logs)`） | セッション自身が処理したask（resolve_ask、記録のresolvesで閉じたもの）で、そのセッション・同じ作業の窓を起こさないようにする |
 | `hooks/idle_sweep_hook.py` | Stop（`*`、`asyncRewake`） | 人の発話の後にsync-memoryが回っていないまま`CALM_IDLE_SWEEP_MINUTES`分（既定30）次のStopも発話も無ければ（ベータ機能 idle-sweep を有効にしたときだけ）、idleセッションを起こして`sync-memory --minimal --silent`を回させる（記録だけして文章は出さない。記録役が付いていれば`--recorder`を足す）。同じ発話には1回だけ |
 | `hooks/message_display_id_titles.py` | MessageDisplay（`*`） | assistant発話中の内部ID表記の直後にエンティティタイトルを差し込み、稼働セッションのCLI表示名を`<Session: 表示名>`へ置き換えて表示（表示のみ、transcript/contextは無加工） |

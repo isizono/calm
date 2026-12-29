@@ -496,6 +496,13 @@ from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa:
 
 mcp.add_middleware(WarningDeliveryMiddleware())
 
+# 掲示板の返事・答えの頼み・期限の知らせを、相手の窓の次の応答の先頭に一度置く middleware を登録する
+from src.middleware.board_delivery_middleware import (  # noqa: E402
+    BoardDeliveryMiddleware,
+)
+
+mcp.add_middleware(BoardDeliveryMiddleware())
+
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
 from src.middleware.rule_update_middleware import (  # noqa: E402

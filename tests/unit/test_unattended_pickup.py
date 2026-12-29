@@ -111,6 +111,16 @@ def test_reply_a_window_has_read_is_left():
     assert unattended_pickup._plan(time.time() + LATER) == ([], None)
 
 
+def test_reply_delivered_in_a_response_is_left():
+    reply_id = _board_reply()
+    conn = get_connection()
+    conn.execute("UPDATE board_replies SET delivered_at = CURRENT_TIMESTAMP WHERE log_id = ?", (reply_id,))
+    conn.commit()
+    conn.close()
+
+    assert unattended_pickup._plan(time.time() + LATER) == ([], None)
+
+
 def test_stale_ask_claim_is_taken_over():
     ask_id = _answered_ask()
     _set_claim("ask", ask_id, "window", age=unattended_pickup.CLAIM_FRESH_SECONDS)

@@ -18,6 +18,7 @@ from src.db import get_connection
 from src.services import (
     ask_handover_service,
     ask_service,
+    board_delivery_service,
     session_ledger_service,
     session_registry_service,
 )
@@ -539,6 +540,26 @@ def _read_line(post_id: int, title: str) -> str:
     return json.dumps({"log_id": post_id, "title": title}, ensure_ascii=False) + "\n"
 
 
+def _pass_deadline(question: int) -> None:
+    conn = get_connection()
+    conn.execute(
+        "UPDATE board_questions SET reply_by = datetime('now', '-1 minutes') WHERE log_id = ?", (question,)
+    )
+    conn.commit()
+    conn.close()
+
+
+def _take_notice(bridge: str) -> str | None:
+    """この窓の次の応答に載る掲示板の知らせ。"""
+    conn = get_connection()
+    try:
+        text = board_delivery_service.take_notice(conn, bridge, None)
+        conn.commit()
+        return text
+    finally:
+        conn.close()
+
+
 def _wait(session: str, *effects, transcript=None) -> tuple[int, str]:
     """待ち始めて、1周ごとにeffectsを起こす。起きなければ新しいStopに置き換わって抜ける。"""
     sleep, now = _clock(*effects, None, None, None, lambda: HookState(session).set_ask_waiter_gen("next"))
@@ -794,19 +815,57 @@ class TestBoardWake:
 
         assert _wait(A, _posts) == (0, "")
 
-    def test_my_own_reply_to_my_question_is_skipped_by_the_transcript(self, clis, tmp_path):
+    def test_my_own_reply_to_my_question_does_not_wake(self, clis):
         act, topic = _activity(), _board()
         me = _window(clis, A, act)
         q = _post(topic, me, "[a] 問い", question_to="なし")
-        transcript = tmp_path / "t.jsonl"
 
-        def post():
-            # add_logsの応答の行
-            r = _post(topic, me, "[a] 自分で補足", reply_to=q)
-            transcript.write_text(_read_line(r, "[a] 自分で補足"), encoding="utf-8")
+        assert _wait(A, lambda: _post(topic, me, "[a] 自分で補足", reply_to=q)) == (0, "")
 
-        assert _wait(A, post, transcript=str(transcript)) == (0, "")
-        assert _wait(A)[0] == 2
+    def test_reply_already_delivered_in_a_response_does_not_wake(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] 問い", question_to="なし")
+
+        def reply_then_call():
+            _post(topic, None, "[b] 返事", reply_to=q)
+            assert _take_notice(me)
+
+        assert _wait(A, reply_then_call) == (0, "")
+
+    def test_question_past_its_deadline_wakes_the_asker_once(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        q = _post(topic, me, "[a] どっち?", question_to="なし")
+        r = _post(topic, None, "[b] 右", reply_to=q)
+        ask_wake.claim(r, A, "board")
+        assert _wait(A) == (0, "")
+
+        code, stderr = _wait(A, lambda: _pass_deadline(q))
+
+        assert code == 2 and "どっち?" in stderr and f"log {r}" in stderr and "closes_questions" in stderr
+        assert _wait(A) == (0, "")
+        # 起きて知ったので、次の応答では繰り返さない
+        assert _take_notice(me) is None
+
+    def test_deadline_does_not_wake_a_window_talking_with_a_human(self, clis):
+        act, topic = _activity(), _board()
+        me = _window(clis, A, act)
+        _pass_deadline(_post(topic, me, "[a] どっち?", question_to="なし"))
+        session_ledger_service.record_human_prompt(A)
+
+        assert _wait(A) == (0, "")
+
+    @pytest.mark.parametrize("asker_open", [True, False])
+    def test_deadline_of_a_closed_window_wakes_the_same_activity(self, clis, asker_open):
+        act, topic = _activity(), _board()
+        gone = _window(clis, "gone", act, title="前の窓")
+        _window(clis, A, act)
+        _pass_deadline(_post(topic, gone, "[x] どっち?", question_to="なし"))
+        if not asker_open:
+            session_ledger_service.mark_ended(gone, "unregister")
+
+        assert _wait(A)[0] == (0 if asker_open else 2)
 
     def test_second_post_with_the_same_title_wakes(self, clis, tmp_path):
         act, topic = _activity(), _board()
