@@ -79,6 +79,7 @@ from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
 from src.services import human_queue
 from src.services.ask_handover_service import live_session_rows
+from src.services.ask_constants import strip_auto_head
 from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
@@ -362,13 +363,13 @@ def _claude_left(goal: dict | None) -> list[dict]:
 def _human_waits(goal: dict | None, asks: list[dict]) -> list[dict]:
     """この作業に掛かっている人の待ち。askと、askに出していない人の条件（askに結んだ条件は重ねない）。"""
     asked = {k["id"] for k in asks}
-    waits = [{"type": "ask", "id": k["id"], "text": k["question"], "since": k["first_seen_at"]} for k in asks]
+    waits = [{"type": "ask", "id": k["id"], "text": strip_auto_head(k["question"]), "since": k["first_seen_at"]} for k in asks]
     for c in _open_conditions(goal, "human"):
         if c["bound_type"] == "ask" and c["bound_id"] in asked:
             continue
         by_ask = c["bound_type"] == "ask" and c["bound_status"] == "open"
         text = (c["bound_title"] if by_ask else None) or c["statement"]
-        waits.append({"type": "condition", "id": c["id"], "text": text, "since": _cond_time(c)})
+        waits.append({"type": "condition", "id": c["id"], "text": strip_auto_head(text), "since": _cond_time(c)})
     return waits
 
 

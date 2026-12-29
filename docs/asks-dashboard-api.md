@@ -60,9 +60,12 @@ open状態のask一覧を取得する。
       "goal_conditions": [{"condition_id_raw": 12, "goal_handle": "...", "state": "open"}]
     }
   ],
-  "total_count": 1
+  "total_count": 1,
+  "not_in_inbox": {"open": 0, "found_30d": 3, "recorded_later_30d": 3}
 }
 ```
+
+`not_in_inbox`は、受け箱に入らなかったとサーバーが気づいた問いの数（いま残っている数・直近30日に気づいた数・そのうち後から積まれた数）。絞り込みには関わらない。数え方は[mcp-tools.md](spec/mcp-tools.md)の4.1y。
 
 `choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（`choices`があり、推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`due_on`（期限）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
 
