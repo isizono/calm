@@ -4,6 +4,7 @@
 """
 import asyncio
 import contextlib
+import threading
 
 import pytest
 from fastmcp import Client
@@ -17,11 +18,14 @@ from src.services.activity_service import add_activity
 
 TAGS = ["domain:test", "intent:discuss"]
 WORDS = ("リリース", "移行", "画像")
+# fixtureが差し替える前の本物
+_REAL_ENCODE_BATCH = emb._encode_batch
+_REAL_START_IN_BACKGROUND = emb.start_in_background
 
 
 @pytest.fixture(autouse=True)
 def _db(temp_db, monkeypatch):
-    def encode(texts, prefix):
+    def encode(texts, prefix, timeout=None):
         return [[1.0 if w in t else 0.0 for w in WORDS] + [0.1] + [0.0] * (384 - len(WORDS) - 1) for t in texts]
 
     monkeypatch.setattr(emb, "_encode_batch", encode)
@@ -119,7 +123,7 @@ def test_the_way_to_report_is_given_even_when_lessons_cannot_be(monkeypatch, bre
         _lessons()
     activity = _activity()
     if break_it == "no_embedding":
-        monkeypatch.setattr(emb, "encode_query", lambda _text: None)
+        monkeypatch.setattr(emb, "_encode_batch", lambda *_a, **_k: None)
     elif break_it == "raises":
         _run("DROP TABLE feedback_vec")
     elif break_it == "switched_off":
@@ -129,6 +133,50 @@ def test_the_way_to_report_is_given_even_when_lessons_cannot_be(monkeypatch, bre
 
     assert set(_window(activity)) == {"when_told_again"}
     assert _run("SELECT COALESCE(SUM(attached_count), 0) FROM feedback_entries")[0][0] == 0
+
+
+def test_opening_does_not_wait_for_a_stopped_embedding_server(monkeypatch):
+    _lessons()
+    activity = _activity()
+    started = []
+    monkeypatch.setattr(emb, "_is_server_running", lambda: False)
+    monkeypatch.setattr(emb, "_ensure_server_running", lambda: pytest.fail("起動を待った"))
+    monkeypatch.setattr(emb, "start_in_background", lambda: started.append(1))
+    assert set(_window(activity)) == {"when_told_again"}
+    assert started == [1]
+
+
+def test_a_server_that_died_after_the_first_connection_is_started_again(monkeypatch):
+    seen = threading.Event()
+    monkeypatch.setattr(emb, "_ensure_initialized", lambda: seen.set() or emb._server_initialized)
+    _REAL_START_IN_BACKGROUND()
+    assert seen.wait(5)
+    assert (emb._server_initialized, emb._backfill_rearm) == (False, True)
+
+
+def test_giving_up_on_a_busy_embedding_server_does_not_mark_it_stopped(monkeypatch):
+    waited = []
+    monkeypatch.setattr(emb, "_encode_batch", _REAL_ENCODE_BATCH)
+
+    class Busy:
+        def open(self, _req, timeout):
+            waited.append(timeout)
+            raise TimeoutError
+
+    monkeypatch.setattr(emb, "_NO_PROXY_OPENER", Busy())
+    monkeypatch.setattr(emb, "_is_server_running", lambda: True)
+    monkeypatch.setattr(emb, "_server_initialized", True)
+    monkeypatch.setattr(emb, "_backfill_rearm", False)
+    assert emb.encode_query_without_waiting("文") is None
+    assert waited == [emb._NO_WAIT_TIMEOUT_SEC]
+    assert (emb._server_initialized, emb._backfill_rearm) == (True, False)
+
+
+@pytest.mark.parametrize("flavor", ["raw", "internal", "readable"])
+def test_section_is_given_in_every_flavor(flavor):
+    activity = _activity()
+    window = _call("check_in", activity_id=activity, flavor=flavor)["control"][remote_window_service.KEY]
+    assert f'"activity_id": {activity}' in window["when_told_again"]
 
 
 # ---- 教訓の索引 ----
@@ -214,6 +262,15 @@ def test_rewriting_the_cause_from_a_local_window_keeps_it_remote(launcher):
 def test_silent_decision_is_counted_apart_too():
     _call("report_signal", kind="custom:silent_decision", summary="黙って決めた: 締め日")
     assert _counts("custom:silent_decision") == (0, 1)
+
+
+@pytest.mark.parametrize("remote_first", [True, False])
+def test_a_silent_decision_reported_from_both_sides_counts_as_local(monkeypatch, launcher, remote_first):
+    sides = [lambda: _connect(monkeypatch, {"mcp-session-id": "connection-1"}), launcher]
+    for connect in sides if remote_first else reversed(sides):
+        connect()
+        _call("report_signal", kind="custom:silent_decision", summary="黙って決めた: 締め日")
+    assert _counts("custom:silent_decision") == (1, 0)
 
 
 # ---- 仕組みの状態 ----

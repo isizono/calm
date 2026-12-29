@@ -2763,6 +2763,7 @@ def report_signal(
                 context = breach_service.mark_connection(
                     breach_service.fill_activity_id(conn, kind, context, session_id)
                 )
+                context = breach_service.keep_local(conn, signal_service.agent_fingerprint(kind, summary), context)
         return signal_service.record_signal(
             kind,
             summary,

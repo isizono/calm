@@ -747,7 +747,7 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 リモート接続などの起動器を通らない窓ではCALMのhookが動かず、人に「前に言った」と返されても合図が出ず、躓きの教訓も届かない。そこで`check_in`と`add_activity(check_in=True)`の`control`の先頭に`remote_window`を置く。接続を覚えておけないので、開くたびに付く。起動器を通る窓（Claude Code・Codex。`CALM_URL`でリモートのサーバーにつなぐ窓も含む）には付かない。
 
 - `when_told_again`: 人に「前に言った」と返されたら二度聞きを1件残す、という1行。`report_signal`の形には開いた作業の番号を入れてあるので、そのまま積めば次に同じ作業を開いた窓の`breaches`と`repeat_questions`に出る
-- `lessons`: `{note, items: [{name, body, ref?}]}`。作業の題と説明に意味の近い教訓を、近い順に2件まで。近さの下限は無く、当てはまるかは受け取ったAIが決める。教訓の配達が切ってある（`feedback_switch`）・教訓が無い・埋め込みを作れない・足すと応答が実用上限を超えるときは付かない（`when_told_again`は残る）
+- `lessons`: `{note, items: [{name, body, ref?}]}`。作業の題と説明に意味の近い教訓を、近い順に2件まで。近さの下限は無く、当てはまるかは受け取ったAIが決める。教訓の配達が切ってある（`feedback_switch`）・教訓が無い・埋め込みをすぐに作れない（埋め込みサーバーの起動は待たず、裏で始める）・足すと応答が実用上限を超えるときは付かない（`when_told_again`は残る）
 
 添えた回数は`feedback_entries.attached_count`に足し、hookの配達（`delivered_count`）には混ぜない。
 

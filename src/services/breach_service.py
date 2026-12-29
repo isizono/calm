@@ -70,6 +70,18 @@ def mark_connection(context: dict | None) -> dict | None:
     return context
 
 
+def keep_local(conn: sqlite3.Connection, fingerprint: str, context: dict | None) -> dict | None:
+    """手元の窓が既に積んだ同じ件へ遠隔の窓も積むとき、遠隔だけの印を付けずに返す。"""
+    if not (context and context.get(WITHOUT_LAUNCHER)):
+        return context
+    row = conn.execute(
+        f"SELECT {FROM_REMOTE_SQL} AS remote FROM signal_events WHERE fingerprint = ? AND status = 'new'", (fingerprint,)
+    ).fetchone()
+    if row is None or row["remote"]:
+        return context
+    return {k: v for k, v in context.items() if k != WITHOUT_LAUNCHER}
+
+
 def stats(conn: sqlite3.Connection, days: int) -> dict | None:
     """直近days日に積んだ破れの件数を、手元と遠隔に分けて種類ごとに返す。1件も無ければNone。"""
     kinds = {

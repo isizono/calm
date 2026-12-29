@@ -298,6 +298,8 @@ def _no_real_embedding_server(monkeypatch):
     monkeypatch.setattr(emb, "_last_spawn_failed_at", None)
     monkeypatch.setattr(emb, "_is_server_running", lambda: False)
     monkeypatch.setattr(emb, "_start_server", lambda: None)
+    # 裏のスレッドはテストの終了後まで残りうるので、差し替えの外れた本物の起動へ進ませない
+    monkeypatch.setattr(emb, "start_in_background", lambda: None)
 
 
 @pytest.fixture

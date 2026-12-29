@@ -285,7 +285,16 @@ def _ensure_server_running() -> bool:
         return False
 
 
-def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
+_ENCODE_TIMEOUT_SEC = 60.0
+
+
+def _is_timeout(error: Exception) -> bool:
+    return isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+
+
+def _encode_batch(
+    texts: list[str], prefix: str, timeout: float = _ENCODE_TIMEOUT_SEC
+) -> list[list[float]] | None:
     """POST /encode にバッチリクエストを送信する。
 
     各テキストは `TEXT_MAX_CHARS` 文字に切り詰めてから送る。日本語テキストは
@@ -295,6 +304,7 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
     Args:
         texts: エンコードするテキストのリスト（prefix付与はサーバー側で行う）
         prefix: "document" or "query"
+        timeout: 待つ秒数。既定より短いときの時間切れは、サーバーが止まった扱いにしない
 
     Returns:
         embeddingのリスト、失敗時はNone
@@ -309,11 +319,13 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        with _NO_PROXY_OPENER.open(req, timeout=60) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             result = json.loads(resp.read())
             return result["embeddings"]
     except Exception as e:
         logger.warning(f"encode_batch failed: {e}")
+        if timeout < _ENCODE_TIMEOUT_SEC and _is_timeout(e):
+            return None
         global _server_initialized, _backfill_rearm
         _server_initialized = False
         # バックフィル自身の失敗では立てない。立てると、同じチャンクが毎回失敗する
@@ -398,6 +410,28 @@ def encode_query(text: str) -> list[float] | None:
     if result is None:
         return None
     return result[0]
+
+
+_NO_WAIT_TIMEOUT_SEC = 3.0
+
+
+def start_in_background() -> None:
+    """埋め込みサーバーの起動を裏で始める。起動を待っている処理が既にあれば何もしない。"""
+    global _server_initialized, _backfill_rearm
+    if _init_lock.locked():
+        return
+    _server_initialized = False
+    _backfill_rearm = True
+    threading.Thread(target=_ensure_initialized, name="embedding-start", daemon=True).start()
+
+
+def encode_query_without_waiting(text: str) -> list[float] | None:
+    """クエリ用embedding生成。サーバーが動いていなければ起動を待たず（裏で始めて）None、混んでいても数秒で諦める。"""
+    if not _is_server_running():
+        start_in_background()
+        return None
+    result = _encode_batch([text], "query", timeout=_NO_WAIT_TIMEOUT_SEC)
+    return result[0] if result else None
 
 
 def encode_queries(texts: list[str]) -> list[list[float]] | None:

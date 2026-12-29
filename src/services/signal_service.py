@@ -90,6 +90,11 @@ def _to_json_or_raise(value: object | None, field_name: str) -> str | None:
         raise ValueError(f"{field_name} is not JSON serializable: {e}") from e
 
 
+def agent_fingerprint(kind: str, summary: str) -> str:
+    """窓が report_signal で積む行の、同じ件かを見分ける値。"""
+    return _compute_fingerprint(kind, "agent", summary or "")
+
+
 def record_signal(
     kind: str,
     summary: str,

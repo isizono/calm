@@ -281,11 +281,12 @@ def is_on(conn: sqlite3.Connection) -> bool:
 def nearest_entries(conn: sqlite3.Connection, text: str, limit: int) -> list[dict]:
     """文に意味の近い有効な教訓を近い順に返す。埋め込みを作れないとき・教訓が無いときは空。
 
-    近さの下限は置かない（当てはまるかは受け取った側が決める）。
+    近さの下限は置かない（当てはまるかは受け取った側が決める）。埋め込みサーバーの起動は待たない
+    （作業を開く応答が何十秒も遅れるより、教訓が付かない方がよい）。
     """
     if conn.execute("SELECT 1 FROM feedback_entries WHERE deleted_at IS NULL LIMIT 1").fetchone() is None:
         return []
-    embedding = embedding_service.encode_query(text)
+    embedding = embedding_service.encode_query_without_waiting(text)
     if embedding is None:
         return []
     # 消し損ねた行が混ざっても件数が減らないよう、余分に引いてから有効なものに絞る
