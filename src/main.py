@@ -1879,7 +1879,7 @@ def check_in(
         control.goal・env.coverage・env.sessionは常に置く）。詳細と字数上限（truncated）はdocs/spec/mcp-tools.md 2.18節。
         control.goalは終了条件の状態（undefined/not_needed/active/judge_ready/closed）と次の一手（next）。
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
-        control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
+        control.decision_candidatesは閉じていない決定事項の候補。
         control.title_checkは題を中身に合わせて付け直す案内。
         control.repeat_questionsは直していない二度聞き。作業の前に直して閉じる。
         env.session.alias_collisionがtrueならユーザーに伝える。
