@@ -6,6 +6,7 @@ from typing import Any, cast
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
+    done_check_service,
     human_voice,
     near_decision_service,
     own_rule_writes,
@@ -112,7 +113,7 @@ _ACTIVITY_TOPICS_MAX = 10
 
 _ITEM_KEYS = (
     "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
-    "supersedes", "ask", "answers_asks", "closes_questions",
+    "supersedes", "ask", "answers_asks", "closes_questions", "reflect",
 )
 
 
@@ -161,6 +162,10 @@ def add_decisions(
               created要素に answered_asks [ask_id] が付く
             - closes_questions (list[int], optional): この決定で答えを受け入れて閉じる、掲示板の
               問い（add_logsのquestion_to）のログid。問いでない・閉じているときはitemエラー
+            - reflect (dict, optional): 仕組みを外す・変える決定の、反映の確かめ方
+              {target, done, activity_id?}。その作業（省略時は呼び出した窓が開いている作業）の未判定の
+              goalに、反映を確かめるclaudeの条件を1つ足す。created要素に reflect_wait が付く。
+              無いのに仕組みを外す・変えると読める決定には、応答トップレベルの reflect_request で求める
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
@@ -215,6 +220,7 @@ def add_decisions(
 
     created: list[dict[str, Any]] = []
     errors = []
+    without_reflect: list[tuple[int, str | None, str]] = []
     notify_asks: list[int] = []
     inline_ask_ids: list[int] = []
     habit_propagated = False
@@ -241,6 +247,7 @@ def add_decisions(
                 closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
+                reflect = done_check_service.parse_reflect(item.get("reflect"))
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -412,7 +419,16 @@ def add_decisions(
                             failure_entry["tag"] = propagate_to.get("tag")
                         propagation_failures.append(failure_entry)
 
+                reflect_wait = (
+                    done_check_service.add_reflect_wait(
+                        conn, decision_id, title or decision, reflect, caller_session_id
+                    )
+                    if reflect else None
+                )
+
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                if reflect is None:
+                    without_reflect.append((decision_id, title, decision))
                 notify_asks.extend(item_notify)
                 inline_ask_ids.extend(a["ask_id"] for a in judged_asks if a["created"])
                 created_item = {
@@ -451,6 +467,8 @@ def add_decisions(
                     created_item["closed_questions"] = closed_questions
                 if judged_asks:
                     created_item["judged_asks"] = judged_asks
+                if reflect_wait:
+                    created_item["reflect_wait"] = reflect_wait
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
                 if item.get("ask") is None:
@@ -613,6 +631,8 @@ def add_decisions(
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
         if unknown := unknown_key_warnings(items, _ITEM_KEYS):
             response["warnings"] = unknown
+        if request := done_check_service.reflect_request(without_reflect):
+            response["reflect_request"] = request
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる

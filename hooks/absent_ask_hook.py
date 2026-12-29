@@ -857,6 +857,9 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                     "minutes": minutes,
                     "since": now(),
                 }
+            elif previous and (previous.get("request") or "").strip() == state.get_rechecked_request():
+                # 人の前の答えがあるので返事の終わりに止めた依頼。書き直して外したので、もう待たない
+                pending = None
             elif previous and not remote:
                 # 人以外のターン（裏の作業の報告、文章を出さない放置時の掃除など）をはさんだ。
                 # 人が戻ればUserPromptSubmitが先に消しているので、残っていれば引き継ぐ

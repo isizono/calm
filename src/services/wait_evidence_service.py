@@ -37,6 +37,9 @@ relationsで2段以内にある記録。待ち始めから6時間以内の記録
 （待ちを言い直している）、かつ待ちを表す語（待ち・未確認・残り など）を含む記録も除く
 （実例: 親goalの状況報告が「残りは人の条件（朝用スクリプトの実行・再起動・サスペンド
 再試験）待ち」と書いていた。解消の証拠になった記録は、項目の文の語を半分程度しか含まない）。
+
+見る対象（check_target）が書かれた待ちには、文の語ではなくその対象に触れている記録だけを当てる
+（_records_naming_target）。期間・同じスレッド・言い直しの除外は同じ。
 """
 from __future__ import annotations
 
@@ -46,9 +49,11 @@ import math
 import re
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+from src.services import check_target
+from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
@@ -125,7 +130,8 @@ class WaitItem:
     text は項目そのものの文（askの問い・条件の文）、context は語を補う文脈（活動の題名）。
     since は待ち始めの時刻（askは初出、条件は最終更新）。thread_activity_ids は項目が属する
     活動で、そこから2段以内の記録を同じスレッドとして除く。require_subject は、文脈の
-    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。
+    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。target は、待ちに書かれた
+    見る対象。あれば文の語ではなく、その対象に触れている記録だけを当てる。
     """
 
     key: tuple[str, int]
@@ -134,6 +140,7 @@ class WaitItem:
     since: str
     thread_activity_ids: tuple[int, ...]
     require_subject: bool = False
+    target: str | None = None
 
 
 def _concepts(text: str) -> list[str]:
@@ -151,7 +158,21 @@ def _concepts(text: str) -> list[str]:
     return list(seen)
 
 
+class _AliasedWord(str):
+    """登録済みの別名でも引く語。文字列としては元の語のまま（数え方・表示は変わらない）。"""
+
+    __slots__ = ("forms",)
+    forms: tuple[str, ...]
+
+    def __new__(cls, word: str, forms: tuple[str, ...]) -> _AliasedWord:
+        self = super().__new__(cls, word)
+        self.forms = forms
+        return self
+
+
 def _forms(concept: str) -> tuple[str, ...]:
+    if isinstance(concept, _AliasedWord):
+        return tuple(dict.fromkeys((*_forms(str(concept)), *concept.forms)))
     for group in _SYNONYMS:
         if group[0] == concept:
             return group
@@ -199,6 +220,8 @@ class _Index:
         self.conn = conn
         self.total = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
+        self._aliased_hits: dict[tuple[str, ...], dict[tuple[str, int], str]] = {}
+        self._aliases: AliasWords | None = None
         self._counts: dict[str, int] = {}
 
     def _scan(self, word: str) -> dict[tuple[str, int], str]:
@@ -220,6 +243,11 @@ class _Index:
 
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
+        if isinstance(concept, _AliasedWord):
+            forms = _forms(concept)
+            if forms not in self._aliased_hits:
+                self._aliased_hits[forms] = {k: v for f in forms for k, v in self.hits(f).items()}
+            return self._aliased_hits[forms]
         if concept not in self._hits and len(concept) < 3:
             self._hits[concept] = self._scan(concept)
         if concept not in self._hits:
@@ -247,8 +275,10 @@ class _Index:
         止め語・ありふれた語・珍しさの判定は件数しか使わないので、ありふれた語で数千行を
         取り出さずに済ませる。search_index は (source_type, source_id) が UNIQUE なので、
         FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
-        （記録の異なり数）と等しい。
+        （記録の異なり数）と等しい。別名でも引く語は、元の語だけで数える（別名の件数まで
+        足すと、珍しい語がありふれた語に変わり、これまで引けていた記録が落ちる）。
         """
+        concept = str(concept)
         if concept in self._hits or len(concept) < 3:
             return len(self.hits(concept))
         if concept not in self._counts:
@@ -266,6 +296,28 @@ class _Index:
                 n = len(self.hits(concept))
             self._counts[concept] = n
         return self._counts[concept]
+
+    def with_aliases(self, text: str, words: list[str]) -> list[str]:
+        """文に別名が出ていれば、その部分の語を、同じものを指すほかの言い方でも引くようにする。
+
+        別名の部分から語が取れているときは、その語に言い方を足すだけで語の数は増やさない。取れて
+        いないとき（「母艦」など）は、言い方の1つを語として加える。ありふれた言い方では広げない
+        （ほとんどの記録が合ってしまうため）。
+        """
+        if self._aliases is None:
+            self._aliases = AliasWords.load(self.conn)
+        found = list(words)
+        for alias, others in self._aliases.mentioned(text):
+            forms = tuple(f for f in others if len(f) >= 3 and not self.is_common(f))
+            if not forms:
+                continue
+            inside = {w.lower() for w in _concepts(alias) + _short_words(alias)}
+            covered = [i for i, w in enumerate(found) if w.lower() in inside]
+            for i in covered:
+                found[i] = _AliasedWord(found[i], forms)
+            if not covered:
+                found.append(_AliasedWord(forms[0], forms))
+        return found
 
     def is_stop(self, concept: str) -> bool:
         return self.count(concept) > max(self.total * _STOP_RATIO, _STOP_MIN)
@@ -374,12 +426,14 @@ def _short_words(text: str) -> list[str]:
 def _question_plan(index: _Index, question: str) -> _Plan:
     """自由な質問の文の引き方。3字以上の珍しい語が無いときは、2字の語も足して引く。"""
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
-    plan = _plan(index, item)
-    return plan if plan.rare else _plan(index, item, short_words=True)
+    plan = _plan(index, item, aliases=True)
+    return plan if plan.rare else _plan(index, item, short_words=True, aliases=True)
 
 
-def _plan(index: _Index, item: WaitItem, *, short_words: bool = False) -> _Plan:
+def _plan(index: _Index, item: WaitItem, *, short_words: bool = False, aliases: bool = False) -> _Plan:
     found = _concepts(item.text) + (_short_words(item.text) if short_words else [])
+    if aliases:
+        found = index.with_aliases(item.text, found)
     own = [c for c in found if not index.is_stop(c)]
     context = [c for c in _concepts(item.context) if not index.is_stop(c)]
     rare = {c for c in own + context if not index.is_common(c)}
@@ -447,6 +501,41 @@ def _passing(
     }
 
 
+def _records_naming_target(
+    conn: sqlite3.Connection, index: _Index, item: WaitItem, target: str, after: str
+) -> list[dict]:
+    """待ち始めより後の別の記録のうち、見る対象に触れているもの（新しい順に最大5件）。
+
+    PRやアドレスはその字面を含む記録だけ、ほかの対象は対象の語を2つ以上（1つしか無ければ1つ）
+    含み、うち1つは珍しい語である記録だけを当てる。
+    """
+    marks = check_target.exact_marks(target)
+    words = marks or [c for c in _concepts(target) if not index.is_stop(c)]
+    matched: dict[tuple[str, int], list[str]] = {}
+    created: dict[tuple[str, int], str] = {}
+    for word in words:
+        for record, created_at in index.hits(word).items():
+            if created_at > after:
+                matched.setdefault(record, []).append(word)
+                created[record] = created_at
+    thread = _thread(conn, item.thread_activity_ids)
+    if not marks:
+        needed = min(_MIN_MATCHED, len(words))
+        matched = {
+            r: ws for r, ws in matched.items() if len(ws) >= needed and any(not index.is_common(w) for w in ws)
+        }
+    live = _passing(conn, index, _plan(index, item), replace(item, require_subject=False), thread, matched)
+    if marks:
+        live = {
+            r: e for r, e in live.items()
+            if any(check_target.names_mark(e[0] + "\n" + e[1], m) for m in marks)
+        }
+    return [
+        {"type": r[0], "id_raw": r[1], "title": _short(live[r][0]), "created_at": created[r], "matched": matched[r]}
+        for r in sorted(live, key=lambda r: (created[r], r), reverse=True)[:MAX_RECORDS]
+    ]
+
+
 def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[tuple[str, int], list[dict]]:
     """待ち項目ごとに、待ち始めより後の別の記録を最大5件返す（手順はモジュールのdocstring）。
     見つからない項目はキーごと含めない。
@@ -462,10 +551,14 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
 
     result: dict[tuple[str, int], list[dict]] = {}
     for item in items:
+        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
+        if item.target is not None:
+            if named := _records_naming_target(conn, index, item, item.target, after):
+                result[item.key] = named
+            continue
         plan = _plan(index, item)
         if not plan.own:
             continue
-        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
         matched: dict[tuple[str, int], list[str]] = {}
         created: dict[tuple[str, int], str] = {}
         for concept in plan.all_concepts:
@@ -524,7 +617,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
     placeholders = ",".join("?" * len(condition_ids))
     rows = conn.execute(
         f"""
-        SELECT gc.id, gc.statement, gc.updated_at, g.id AS goal_id, g.statement AS goal_statement
+        SELECT gc.id, gc.statement, gc.updated_at, gc.check_target, g.id AS goal_id, g.statement AS goal_statement
         FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
         WHERE gc.id IN ({placeholders})
         """,
@@ -546,6 +639,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
             since=row["updated_at"],
             thread_activity_ids=tuple(a["id"] for a in activities),
             require_subject=True,
+            target=row["check_target"],
         ))
     return items
 
@@ -917,7 +1011,10 @@ def _attach_past_judgments(
     for order, row in enumerate(rows):
         line = _strip_work_head(_question_line(row["question"]))
         words = {c.lower() for c in _concepts(line) + _short_words(line)}
-        matched = [c for w, c in own_lower.items() if w in words]
+        matched = [
+            c for w, c in own_lower.items()
+            if w in words or (isinstance(c, _AliasedWord) and mentions_any(line, c.forms))
+        ]
         same = row["fingerprint"] == fingerprint or normalize_text(line) == normalized
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
@@ -1128,6 +1225,20 @@ def waiting_asks_near(conn: sqlite3.Connection, text: str) -> list[int]:
         if len(matched) >= _MIN_MATCHED:
             scored.append((sum(index.idf(c) for c in matched), ask_id))
     return [ask_id for _score, ask_id in sorted(scored, reverse=True)]
+
+
+def texts_near(conn: sqlite3.Connection, question: str, texts: list[str]) -> list[int]:
+    """質問の文と同じ語を持つ文の番号。語の選び方はfind_answersと同じ（珍しい語を1つ以上含むこと）。"""
+    index = _index_for(conn)
+    plan = _question_plan(index, question)
+    needed = min(_MIN_MATCHED, len(plan.own))
+    found = []
+    for i, text in enumerate(texts):
+        lowered = text.lower()
+        shared = [c for c in plan.own if any(form.lower() in lowered for form in _forms(c))]
+        if shared and len(shared) >= needed and plan.rare.intersection(shared):
+            found.append(i)
+    return found
 
 
 def _question_line(question: str) -> str:

@@ -64,7 +64,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection
-from src.services.condition_resolution import UNCONFIRMED_HUMAN_WHERE
+from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.overview_service import STALLED_AFTER_HOURS
 from src.services.tag_service import get_entity_tags_batch
 
@@ -167,7 +167,7 @@ def _load_activities(conn: sqlite3.Connection, include_resting: bool) -> dict[in
         f"""
         SELECT id, title, description, status, created_at, updated_at, last_heartbeat_at,
                closed_at, closed_by, closed_reason,
-               stop_reason, stop_holder, stop_reason_source, stop_reason_at,
+               stop_reason, stop_holder, stop_reason_source, stop_reason_at, stop_check_target,
                MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS last_touch_at
         FROM activities WHERE id IN ({id_list})
         """
@@ -208,7 +208,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
     cond_rows = conn.execute(
         f"""
         SELECT gc.id, gc.goal_id, gc.statement, gc.actor, gc.state, gc.note, gc.bound_type, gc.bound_id,
-               gc.created_at, gc.updated_at,
+               gc.created_at, gc.updated_at, gc.check_target,
                CASE gc.bound_type
                    WHEN 'activity' THEN (SELECT title FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT question FROM asks WHERE id = gc.bound_id)
@@ -217,7 +217,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
                    WHEN 'activity' THEN (SELECT status FROM activities WHERE id = gc.bound_id)
                    WHEN 'ask' THEN (SELECT status FROM asks WHERE id = gc.bound_id)
                END AS bound_status,
-               {UNCONFIRMED_HUMAN_WHERE} AS unconfirmed
+               {UNCONFIRMED_WHERE} AS unconfirmed
         FROM goal_conditions gc
         WHERE gc.goal_id IN ({goal_list})
         ORDER BY gc.id
@@ -235,6 +235,7 @@ def _load_goals(conn: sqlite3.Connection, ids: list[int]) -> tuple[dict[int, dic
             "bound_title": r["bound_title"],
             "bound_status": r["bound_status"],
             "unconfirmed": bool(r["unconfirmed"]),
+            "has_check": r["check_target"] is not None,
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -383,7 +384,8 @@ def _classify(
             return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
         unconfirmed = [c for c in goal["conditions"] if c["unconfirmed"]]
         if unconfirmed and all(c["state"] != "open" for c in goal["conditions"]):
-            reason = f"条件『{unconfirmed[0]['statement']}』は人の答え未確認。答えの記録に結ぶ番"
+            todo = "済みと言われただけ。見て確かめる番" if unconfirmed[0]["has_check"] else "人の答え未確認。答えの記録に結ぶ番"
+            reason = f"条件『{unconfirmed[0]['statement']}』は{todo}"
             return {"kind": "judge", "holder": "claude", "reason": reason, "since": None}
     if goal is not None and goal["conditions"] and all(c["state"] != "open" for c in goal["conditions"]):
         return {"kind": "judge", "holder": "claude", "reason": "条件は全部済み。判定して閉じるだけ", "since": None}
@@ -446,9 +448,15 @@ def _written_stop(a: dict, stop: dict) -> dict | None:
     HEARTBEAT_TIMEOUT_MINUTES以内の触りは数えない。見回りの理由は外から書いたものなので、
     書いた後に一度でも触られれば古い。また、今の止まり方が書いた後に始まった（未着手が
     振ったが未着手になった等）ときも、別の止まり方について書いたものとして使わない。
+
+    確かめ方のある理由は、対象を見た結果を書くまで消えないので、触られても古くならない。古い扱いに
+    すると、見回りが毎回その作業を拾い直し、書けずに断られ続ける。
     """
     if not a.get("stop_reason") or not a.get("stop_holder") or not a.get("stop_reason_source"):
         return None
+    current = {"reason": a["stop_reason"], "holder": a["stop_holder"], "source": a["stop_reason_source"]}
+    if a.get("stop_check_target"):
+        return current
     written = _parse_time(a.get("stop_reason_at"))
     if written is None:
         return None
@@ -463,7 +471,7 @@ def _written_stop(a: dict, stop: dict) -> dict | None:
             onset = start.timestamp() + _ONSET_AFTER_HOURS.get(stop["kind"], 0) * 3600
             if onset > written.timestamp():
                 return None
-    return {"reason": a["stop_reason"], "holder": a["stop_holder"], "source": a["stop_reason_source"]}
+    return current
 
 
 def _root_causes(start: int, edges: dict[int, list[int]], stop: dict[int, dict]) -> list[int]:

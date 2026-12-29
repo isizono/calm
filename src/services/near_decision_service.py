@@ -29,8 +29,12 @@ _HOW_TO_RELATE = (
     "返し方: supersede（置き換える。この決定で古い方はもう使わない。返すと置き換えの印が張られ、後の窓には新しい方だけが渡る）・"
     "compatible（並び立つ。両方とも有効のまま）・off_target（関係ない。別の話）。古い決定の一部だけを変えるなら、"
     "supersede にすると残りの部分まで無効になるので compatible で返し、変えた所を reason に書く。"
-    "人が決めた古い決定は、書いた決定にも人が決めた印が無ければ supersede にできない。人の言葉から決められないときだけ、人に1つ聞く"
+    "人が決めた古い決定と、だれが決めたかの印が無い古い決定は、書いた決定に人が決めた印が無ければ supersede にできない。"
+    "人の言葉から決められないときだけ、人に1つ聞く"
 )
+# 候補の行に添える、古い方を選んだ側
+_WHO = {"human": "人が決めた・", None: "だれが決めたか印なし・"}
+_SHORT_WHO = {"human": "（人が決めた）", None: "（だれが決めたか印なし）"}
 _HOW_SHORT = (
     f'返し方: reply_warning(warning_id=<番号>, verdict="{RELATION_FORMAT}", reason="<1文>")。'
     "順に 置き換える・並び立つ（一部だけ変えるときも）・関係ない"
@@ -139,13 +143,17 @@ def open_choices(
 
 
 def describe(conn: sqlite3.Connection, decision_id: int) -> dict:
-    title, created_at, human = conn.execute(
-        "SELECT COALESCE(d.title, d.decision), d.created_at, EXISTS (SELECT 1 FROM asks a "
-        "WHERE a.promoted_decision_id = d.id AND a.decided_by = 'human') FROM decisions d WHERE d.id = ?",
+    """by は決定を選んだ側。"human" / "claude" / None（印が無く、分からない）。"""
+    title, created_at, human, claude = conn.execute(
+        "SELECT COALESCE(d.title, d.decision), d.created_at, "
+        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'human'), "
+        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'claude') "
+        "FROM decisions d WHERE d.id = ?",
         (decision_id,),
     ).fetchone()
     return {
-        "decision_id": decision_id, "created_at": created_at, "human": bool(human),
+        "decision_id": decision_id, "created_at": created_at,
+        "by": "human" if human else "claude" if claude else None,
         "title": _short(title),
     }
 
@@ -170,7 +178,7 @@ def render(items: list[dict], *, explain: bool = True) -> str:
         return "\n".join([
             f"⚠️ [近い決定との関係] まだ関係を返していない決定が{len(items)}件あります。",
             *(f'  警告{it["warning_id"]}: 書いた「{_short(it["decision_title"])}」と'
-              f'「{it["near"]["title"]}」{"（人が決めた）" if it["near"]["human"] else ""}（id {it["near"]["decision_id"]}）' for it in items),
+              f'「{it["near"]["title"]}」{_SHORT_WHO.get(it["near"]["by"], "")}（id {it["near"]["decision_id"]}）' for it in items),
             _HOW_SHORT,
         ])
     lines = [
@@ -183,7 +191,7 @@ def render(items: list[dict], *, explain: bool = True) -> str:
         if it["decision_id"] != last:
             last = it["decision_id"]
             lines.append(f'- 書いた決定「{_short(it["decision_title"])}」')
-        who = "人が決めた・" if near["human"] else ""
+        who = _WHO.get(near["by"], "")
         lines.append(
             f'  警告{it["warning_id"]}: 「{near["title"]}」（{who}{warning_service._local_time(near["created_at"])}。'
             f'読む: get_by_ids(items=[{{"type": "decision", "id": {near["decision_id"]}}}])）'
@@ -195,7 +203,10 @@ def render(items: list[dict], *, explain: bool = True) -> str:
 
 
 def check_reply(conn: sqlite3.Connection, warning_id: int, verdict: str, session_id: str | None) -> None:
-    """欄に返せる返事か。「置き換える」は古い決定を無効にするので、番号の取り違えと人の決定をここで断る。"""
+    """欄に返せる返事か。「置き換える」は古い決定を無効にするので、番号の取り違えと、人が決めたかもしれない決定をここで断る。
+
+    古い方に印が無いのは「分からない」で、Claude が決めたことではない（印を付ける前の決定には人の決定が混じる）。
+    """
     decision_id, near_id, writer, human_voice = conn.execute(
         "SELECT decision_id, near_decision_id, session_id, human_voice FROM warnings WHERE id = ?", (warning_id,)
     ).fetchone()
@@ -203,14 +214,27 @@ def check_reply(conn: sqlite3.Connection, warning_id: int, verdict: str, session
         raise ValueError(f"近い決定との関係は {', '.join(RELATIONS)} のどれかで返す")
     if session_id is None and writer is not None:
         raise ValueError("この欄に返せるのは決定を書いた窓だけ")
-    if verdict == "supersede" and describe(conn, near_id)["human"] and not (
-        human_voice or describe(conn, decision_id)["human"]
-    ):
+    if verdict != "supersede" or human_voice:
+        return
+    old_by = describe(conn, near_id)["by"]
+    if old_by == "claude" or describe(conn, decision_id)["by"] == "human":
+        return
+    rewrite = (
+        'ask={"decided_by": "human", ...} を付けて決定を書き直し、'
+        f"supersedes=[{decision_id}, {near_id}] を入れる"
+    )
+    if old_by == "human":
         raise ValueError(
-            "古い方は人が決めた決定で、書いた決定には人が決めた印が無いので、置き換えられない。人が変えると言ったのなら、"
-            'ask={"decided_by": "human", ...} を付けて決定を書き直し、'
-            f"supersedes=[{decision_id}, {near_id}] を入れる。言っていないなら compatible で返すか、人に聞く"
+            "古い方は人が決めた決定で、書いた決定には人が決めた印が無いので、置き換えられない。"
+            f"人が変えると言ったのなら、{rewrite}。言っていないなら compatible で返すか、人に聞く"
         )
+    raise ValueError(
+        "古い方はだれが決めたかの印が無く、人が決めたものかもしれないので、この返事では置き換えられない。"
+        f"get_by_ids で理由を読む。人が変えると言ったのなら、{rewrite}。"
+        "理由を読んで Claude が決めたものと分かったら、"
+        f'add_relation("decision", {decision_id}, [{{"type": "decision", "ids": [{near_id}]}}], '
+        'relation_type="supersedes") で置き換える。分からなければ compatible で返すか、人に聞く'
+    )
 
 
 def apply_reply(

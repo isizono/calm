@@ -34,6 +34,7 @@ last-synced-migration: 0077
 - `tags`: 省略時はtopicのタグを継承。内容を表すタグを積極的に追加することが望ましい。namespace規約はdocs/architecture/invariants.mdの「タグnamespace」節を参照。
 - `propagate_to`: `{type: "habit" | "tag_note", content: string, tag?: string}`。tagはtype="tag_note"のとき必須。type="tag_note"は教訓・注意点のみに使い、仕様・手順の全文転記には使わない。
 - `resolves`: このdecisionが答えになるgoal条件のidの配列（`add_logs`の各itemも同じ引数を持つ）。同じitemのSAVEPOINTの中で、各条件を`state='satisfied'`・`bound=(decision, 新id)`・`last_satisfied_at`/`checked_at`=現在・`checked_by='claude'`にする。束縛先がaskなら、同じ書き込みでそのaskを振り分け済みまで進める。openなら呼び出しセッションを回答者としてanswered（回答本文は記録の題を引いた1行で、内部番号は書かない）にし、未振り分けのansweredならそのまま、decisionの記録ならpromoted（`promoted_decision_id`にその記録）、logの記録ならdismissed にする。どちらも`triage_reason`に答えを書いた記録の題と「resolvesで閉じた」を書き、手でtriageしたものと見分けられるようにする。答えはもう記録にあるので、振り分け待ちに残して同じ内容のdecisionを作らせない。条件が無い・openでない（人の答え未確認の条件は済みでも受け付け、この記録に結び直す。2.35の「人の答え未確認」）・goalが判定済み・activity/decision/log/materialに束縛済み（張り替えるとそのポインタを失う）・束縛先がまだ振り分けていないメタask（`answers_asks`と同じく、人のpromote裁定と配置を経て`resolve_ask`のtriageで閉じる）のいずれかなら当該itemが`ITEM_ERROR`になり、decisionも作られない。ただし、同じaskに結ばれた別の条件を`resolves`で閉じたときに一緒に閉じた条件（同じitemで2つのgoalの条件をまとめて渡した場合、別のitemや後の呼び出しで渡した場合）は、エラーにせず済んだものとして返す。askの振り分けは、同じitemで渡した条件を全部閉じてから、askごとに1回だけ行う。`add_material`には`resolves`が無い（materialは束縛先にはなれるので、materialで答えた待ちは`update_goal`の`edit`で束縛を張って`set`で閉じる）。
+- `reflect`: 仕組みを外す・変える決定の、反映の確かめ方（4.1s）。
 - `answers_asks`: このdecisionが答えになったaskのidの配列。人どうしの話し合いなどaskの外で決まったことを記録するとき、答えを待っていたaskを開いたまま残さないために渡す。goalの条件に結ばれていないaskでも、同じitemのSAVEPOINTの中で`resolves`の束縛先askと同じ進め方（openなら回答本文を記録の題から作ってanswered、続けてpromoted・`promoted_decision_id`にこのdecision、`triage_reason`に「resolvesで閉じた」、そのaskに結ばれたgoalの条件も`satisfied`にして束縛をこのdecisionへ）で振り分け済みまで進める。通知を希望したaskは回答として通知する。askが無い・openでも振り分け待ち（answeredで未triage）でもない・メタask（`kind='meta'`。一般化ルールの発効は人のpromote裁定と配置を経るため）なら当該itemが`ITEM_ERROR`になり、decisionも作られない。確かめるのは`resolves`より前なので、同じitemの`resolves`で同じaskが先に閉じた場合は二重に振り分けない。同じ呼び出しの別のitemにも同じaskを渡したときは、先のitemの決定に振り分けたまま、後のitemでは閉じ直さずエラーにもしない（後のitemの`answered_asks`には出ない）。語が似ているだけのaskを自動では閉じない（どのaskの答えかは呼んだ側が問いを読んで決める）。created要素に`answered_asks`（閉じたaskのidの配列）が付く。決定を記録した後に気づいたときは`resolve_ask(action="answer", decision_id=...)`（2.35）で閉じる。
 - `supersedes`: このdecisionが置き換える古いdecisionのidの配列。同じitemのSAVEPOINTの中で置き換えの辺（`add_relation(relation_type="supersedes")`と同じ`decision_supersedes`の`replaces`の行）を張り、古いdecisionのpinを新しいdecisionへ移す。無いidを含むと当該itemが`ITEM_ERROR`になり、decisionも作られない。新しい合意が古い決定を覆すと分かっているときは、作成と同時にここで印を付ける（作成後に分かったときは`add_relation`で張る）。
 
@@ -257,11 +258,12 @@ activity束縛の条件が1件以上あるgoalには`children`（内訳を1行�
 - 下げてから戻すまでの間も、`answers_asks`・`resolve_ask`のanswerとwithdrawは、そのaskを開き直してから処理する（人が戻って下げたaskに限る）
 - hookの無い接続と、別のセッションで答えが出た場合は、`add_decisions`の`open_asks_this_may_answer`（2.3）で気づける
 
-**人の答え未確認**: 人の条件（`actor='human'`）が`satisfied`でも、答えの入ったask（answered・promoted・dismissed）か、答えを書いた記録（decision・log・material）に束縛されていなければ「人の答え未確認」とする。noteのひとことだけで閉じた条件、作業（activity）や未回答のaskに束縛した条件が当たる。印は保存せず、読み出すたびに導く（既存の条件にもそのまま当たる）。
+**人の答え未確認**: 確かめ方（`check`）の無い人の条件（`actor='human'`）が`satisfied`でも、答えの入ったask（answered・promoted・dismissed）か、答えを書いた記録（decision・log・material）に束縛されていなければ「人の答え未確認」とする。noteのひとことだけで閉じた条件、作業（activity）や未回答のaskに束縛した条件が当たる。印は保存せず、読み出すたびに導く（既存の条件にもそのまま当たる）。
 - 済みに書くこと自体は断らない。`update_goal`の応答に、その呼び出しで未確認になった条件を`unconfirmed_conditions`、直し方を`unconfirmed_hint`で返す
 - goalブロックでは条件の`flags`に`unconfirmed`が付き、`remaining`に残り、`label`は`judge_ready`にならない。次の一手は規則16（担い手はClaude）で、直し方を出す
 - `judge_goal`のachievedは`GOAL_HUMAN_ANSWER_UNCONFIRMED`（`unconfirmed_conditions`付き）で断る。failedは通す。判定済みのgoalは触らない
 - 直し方は、答えの記録に`edit`で束縛する・`resolves`に渡す（済みの条件でも受け付ける。noteに答えの中身が残っていれば、それをログに書いて渡せばよい）・Claudeが確かめて済むものなら`actor='claude'`にする・要らなければ`waived`にする・どれでもなければopenに戻す。このためだけに人へ聞き直さない
+- 確かめ方のある条件は、担い手を問わず、見て確かめるまで未確認とする（4.1s）
 - 作業の一覧（TUI）で人が待ちを済みにしたときは、その一言を答えた問い（`origin='inline'`、`decided_by='human'`、dismissed）として残して束縛するので、未確認にならない
 - 答えの記録が本当に人の答えを書いたものかは確かめない
 
@@ -422,7 +424,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 数の出どころ:
 - いつも数える（機能のために残している記録）: `lessons`・`skill-cards`（配達の行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
-- 数えていない: `new-records`・`rule-updates`・`preblock`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
+- 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
 ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`だけは、最近動いた跡があれば有効とみなす）。
 
@@ -455,6 +457,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
   未resolveなdestabilizesエッジ（`add_relation(relation_type="destabilizes")`で登録、`resolve_destabilization`で解消）を
   1本以上持つ場合のみ付与され、無ければキー自体が無い。揺らぎ元のdecisionが取り下げられた辺は数えない（取り下げを戻せばまた数える）。`destabilized_by`と`sources`は`created_at`昇順、
   `latest_source`は最新のsource decisionのid。`is_superseded`/`supersede_chain`（結論の置き換え）とは独立に併記され、両方成立しうる）
+- `suggest_destabilized_candidates`は、揺らぐかもしれない決定の候補を出すだけで何も書かない。候補は、sourceとタグが重なるdecisionと、sourceのtopicにembeddingで近いtopicのdecisionの和集合（取り消し済みは除く）。タグの重なり（Jaccard係数）・embeddingの近さ・同じtopicの加点を合わせたスコアで並べる。embeddingサーバーが止まっていれば、タグが重なる候補だけを`mode="tag_only"`で返す
 
 ---
 
@@ -601,12 +604,57 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 新しい決定が古い決定をやめさせる物なのに置き換えの印を付け忘れると、古い決定が有効なまま後の窓に渡る。`add_decisions`で書いた直後に、近い有効な決定を並べ、書いた窓に1件ずつ関係を選ばせる。
 
 - **候補**: 書いた決定と意味が近く（`related_decisions`と同じ閾値）、同じ話題か、同じ`domain:`タグを持つ有効な決定。近い順に3件まで。数分前の決定も自分が前に書いた決定も入れる。取り下げ・置き換え済み（`supersedes`で今置き換えた物も）と、同じ呼び出しで一緒に書いた決定は入れない。embeddingサーバーが使えないときは何も出さない
-- **出し方**: created要素に`near_decisions: {candidates: [{warning_id, decision_id, title}], note}`。同じ応答の先頭（`warnings_text`）から返事待ちを出し、次の呼び出しからは番号と題だけの短い形で出し続ける。求めるのは初めて見せてから1時間までで、返さないままターンを終えたら次のターンの頭でもう一度だけ出してやめる（やめた後も返事は受ける）。1回に並べるのは新しい方から6件まで。人が決めた決定にはその印を添える。窓の識別が無い呼び出しには次の呼び出しで出せないので、返し方まで入った同じ文を`note`に1回だけ入れる（一緒に書いた2件目からは返し方の説明を省く）
-- **返し方**: `reply_warning`の`verdict`で、`supersede`（置き換える）・`compatible`（並び立つ）・`off_target`（関係ない）のどれか。`supersede`なら、その決定に置き換えの印を同じ書き込みで張る（`add_relation(relation_type="supersedes")`と同じくpinも移る）。返事を`supersede`から書き直すと印を外す（移ったpinは戻らない）。人が決めた決定は、書いた決定にも人が決めた印が無ければ`supersede`にできず、`VALIDATION_ERROR`で書き直し方を返す。窓の識別が無い呼び出しは、識別のある窓が書いた決定の欄には返せない。印は決定まるごとに付くので、古い決定の一部だけを変えるときは`compatible`で返す
+- **出し方**: created要素に`near_decisions: {candidates: [{warning_id, decision_id, title}], note}`。同じ応答の先頭（`warnings_text`）から返事待ちを出し、次の呼び出しからは番号と題だけの短い形で出し続ける。求めるのは初めて見せてから1時間までで、返さないままターンを終えたら次のターンの頭でもう一度だけ出してやめる（やめた後も返事は受ける）。1回に並べるのは新しい方から6件まで。人が決めた決定と、だれが決めたかの印（`ask.decided_by`）が無い決定には、そのことを添える。窓の識別が無い呼び出しには次の呼び出しで出せないので、返し方まで入った同じ文を`note`に1回だけ入れる（一緒に書いた2件目からは返し方の説明を省く）
+- **返し方**: `reply_warning`の`verdict`で、`supersede`（置き換える）・`compatible`（並び立つ）・`off_target`（関係ない）のどれか。`supersede`なら、その決定に置き換えの印を同じ書き込みで張る（`add_relation(relation_type="supersedes")`と同じくpinも移る）。返事を`supersede`から書き直すと印を外す（移ったpinは戻らない）。古い方に人が決めた印があるか、印がどちらも無いとき（人が決めたかもしれない）は、書いた決定に人が決めた印が無ければ`supersede`にできず、`VALIDATION_ERROR`で置き換え方を返す。印が無い古い決定を読んでClaudeが決めたものと分かったときは、`add_relation(relation_type="supersedes")`で置き換える。窓の識別が無い呼び出しは、識別のある窓が書いた決定の欄には返せない。印は決定まるごとに付くので、古い決定の一部だけを変えるときは`compatible`で返す
 - **用済み**: 返す前に、どちらかの決定が取り下げか置き換えになれば（`add_relation`で印を張ったときも）返事を求めない。戻れば求め直す
 - **数え方**: 返さないままターンを終えた・窓が閉じた欄は、食い違いの警告と同じ道で`custom:unanswered_warning`に1件ずつ積む（`context.near_decision_id`つき）。窓の識別が無い呼び出しの分は返事不明にし、積まない。内訳は`get_signals(include_stats=True)`の`stats.warning_outcomes.near_decisions`（`{opened, outcomes: {supersede?, compatible?, off_target?, missed?, unknown?, ...}, limit}`、直近30日）と、`get_mechanism_status`の`decision-relations`
 - **絞り込み**: 直近30日の返事が10件以上で「関係ない」が半分以上なら、いちばん近い1件だけにする（`limit`）
 - **出さない書き込み**: 記録だけを許された呼び出しと、道具の応答として返らない決定（`resolve_ask`の`promote`・作業を閉じるときの人の答え・人の止める指示）
+
+### 4.1s 待ちが済んだと分かる確かめ方（check / seen / stop_check / reflect）
+待ちに「何を見れば済んだと分かるか」を持たせ、見た結果を書いて閉じる（`src/services/done_check_service.py`）。サーバーは対象を見に行かず、時刻で回る処理も持たない。見るのは応答を読んだ窓。
+
+**形**: `{target: 見る対象（300字以内）, done: 済んだ印（200字以内）}`。見た結果は`seen`（300字以内）。
+- goalの条件: `set_goal`・`update_goal`の`add`の条件に`check`、既にある条件には`edit`の`check`（`null`で外す）。担い手は問わない。足しても待ち始め（`updated_at`）は動かない
+- 止まっている理由: `update_activity`の`stop_check`。`stop_reason`と一緒か、単独で今の理由に足す
+
+**求める時**: 人か外の待ちとして開いたのに確かめ方が無いと、書き込みは通したうえで応答に`check_request`が付く。`set_goal`・`update_goal`では、その呼び出しで足した・担い手を変えたopenの条件のうち、何にも束縛されていないもの（問いに結んだ条件は答えそのものを待つので求めない。人の判断を待つだけの条件なら足さなくてよいことも書く）。`update_activity`では`stop_holder`がhumanかexternalのとき。
+
+**閉じ方**: 確かめ方のある待ちは、誰かの「やった」や答えの記録だけでは済みに数えない。
+- `{"op": "set", "id", "state": "satisfied", "seen"}`で閉じる。`seen`が無ければ`VALIDATION_ERROR`。見て済みと分かった人の条件は、人の答えの記録に結ばなくてよい
+- まだなら`{"op": "set", "id", "checked": true, "seen"}`で、見たものと時刻（`checked_at`）だけを残す
+- `seen`無しで済みになる道（作業ボードで人が済みにした・`checked_by="human"`・`resolves`・問いを閉じた・子の作業が閉じた）では、条件はsatisfiedになるが「未確認」（2.35の「人の答え未確認」と同じ扱い。`flags`の`unconfirmed`・規則16・`judge_goal`の`GOAL_HUMAN_ANSWER_UNCONFIRMED`）のまま残り、次に開いた窓が見て確かめる。見て済んでいなければ`state="open"`に`seen`を付けて戻す。`resolves`の応答には`check`と`check_hint`が付く
+- 止まっている理由は、`stop_check={"seen"}`を渡さないと消すことも別の理由に替えることもできない。見回り（`/api/activities/{id}/stop-reason`）は対象を見ていないので、確かめ方のある理由には`CONFLICT`を返す。作業ボードは、確かめ方のある理由を、後で作業が触られても古いものとして扱わず使い続ける（見回りが拾い直さない）
+- まだ開いた問いに結んだ条件を見て済みにしても、問いは自動では閉じない。`check_before_waiting`に、問いも`resolve_ask`で下げる呼び出しが付く
+
+**先頭に出す時**（`check_before_waiting`。`src/middleware/done_check_middleware.py`）: 待ちごとに、見る対象・済んだ印・前に確かめた時刻と見たもの・待ち始めより後の記録・書く呼び出しを3件まで出す。確かめられる待ちが無ければ付かない。
+- `check_in`: 開いた作業のgoalの条件（open、または未確認）、止まっている理由、止めているopenの問い
+- `find_answers`・`add_ask`: 問いと同じ話の待ち。対象を名指ししているか、`find_answers`と同じ規則で語が重なるもの。`add_ask`では止めた作業の待ちも足し、いま積んだ問い自身は除き、要らなくなったら下げる呼び出しを添える
+
+**確かめ方の無い古い待ち**: 人か外の待ちの文・note・止まっている理由・問いにGitHubのPRのアドレスがあれば、マージか取り下げかを見るよう添える。アドレスの無い古い待ちは今までどおり。
+
+**手元に届かない窓**: 起動器を通らないHTTPの接続には、外に開いたアドレスが無い対象に「この窓では確かめられない」と付け、手元の窓か人に回させる。
+
+**後の記録の当て方**: 確かめ方のある条件の`later_records`（4.1b）は、文の語ではなく見る対象で当てる。PRは`リポジトリ/pull/番号`か`#番号`、ほかのアドレスはその字面を含む記録だけ。アドレスの無い対象は、対象の語を2つ以上（1つしか無ければ1つ）含み、うち1つが珍しい語の記録だけ。対象に触れない言い換えの報告は拾えない。
+
+**決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
+
+### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
+
+人が前に答えたことをもう一度聞かないよう、hookが問いを人の前の答えと照らし、見つかれば1回だけ止めて答えを見せる（`src/services/past_answer_check_service.py`。止める口は`hooks/stop_hook.py`と`hooks/ask_recheck_hook.py`）。
+
+- 見る所: 返事の終わりに、依頼の欄（無ければ問いかけで終わる最後の段落）の問いと、締めの2段落の「変えたければ言って」の型。質問の道具（`AskUserQuestion`）の直前に、渡された問い
+- 照らす相手: 人が答えた（`decided_by="human"`）askの新しい方から500件。Claudeが選んだ答えは見ない。同じ問いへの答えが複数あれば一番新しいものだけを見て、それを書いた決定が置き換え済み・取り消し済みなら止めない
+- 同じ問いとみなす条件: 問いの1行の語が2語以上重なり、短い方の7.5割・長い方の5割以上を占め、数字の組が同じこと。登録済みの別名は同じ語に数える。意味の近さは使わないので、言い方を大きく変えた問いは通り抜ける。入っている作業（この番で開いたものも含む）とdomainタグが重ならない答えは別の問いとみなす。作業に入っていないときは分野で分けられないので、答えに分野を添えて見せる
+- 許しの問い（「〜てよいか」「〜しますか」のようにはい・いいえで答えるものと、マージ・削除・送信のような取り消しにくい行いのもの）: その都度の許しなので、前に許した答えでは止めない。断った・使えないと答えたときだけ止める
+- 使わないもの: 「このPR」「今回の変更」のように指す物が文から分からない問い、「〜してください」のような作業の頼み、「あとで決める」のように決めなかった答え
+- 「変えたければ言って」の型: その段落が人の答えで決まったことを指すときだけ止める（前の問いの語の7.5割以上か、選んだ答えそのものと問いの語の半分以上が段落にある）。Claudeが自分で決めた細部に添えた一言では止めない
+- 1回だけ: 見せた答えは会話ごとに覚え、どちらの口でも同じ答えでは二度止めない（compact・resumeでも残る）。別の問いだったときや状況が変わったときは、そのまま出し直せば通る。返事の終わりでは、続けて二度止めない決まりとも両立する。check-inの催促と重なれば1つにまとめる
+- 依頼の欄の問いは、止める前に一度画面に出る。書き直した返事に依頼が無ければ、止めた依頼は受け箱に積まない
+- 動かないとき: サブエージェント・記録役・リモート接続。hookの無い接続では、`add_ask`の応答の`answer_candidates`と`past_judgments`（4.1c）だけが同じ役をする。Codexでは返事の終わりの口だけが動く。照合に失敗したら止めない
+- 止めた回数は`get_signals(kind="guard_block")`の`hook:stop:past_answer`と`hook:ask_recheck`で見る
+
+**別名で広げる**: `search`の語の一致・`find_answers`・`past_judgments`とこの照合は、登録済みの別名で語を広げて引く（`src/services/alias_words.py`）。別名は、対象の名前と別名（`set_subject`の`aliases`。聞き違い・書き間違いもここに足す）と、同じ意味に寄せたタグ（`update_tag`の`canonical`）。登録の無い似た語へは広げない。`find_answers`は、ありふれた言い方（4.1bの基準）へは広げない。2文字の別名も、3文字以上の言い方が登録されていれば語の一致で引ける。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。
