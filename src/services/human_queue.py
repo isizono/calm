@@ -1,15 +1,16 @@
 """本人が答える番の数え方と並べ方。作業ボード・受け箱（askの一覧）・全体の一覧が同じものを使う。
 
 数えるもの（human_waiting）:
-- asks: 開いている問い。人に聞くほどではないもの（ask_constants.minor_ask_sql）は除く
-- conditions: 判定前のgoalの、開いている人の条件のうち、問いにも作業・記録にも結ばれていないもの。
-  問いに結ばれた条件は問いの側で1件と数える。作業が全部閉じた・棚上げされたgoalの条件は、
+- asks: 開いている問い。聞かずにおすすめで決めた問い（ask_lines）は答え済みなので入らない
+- conditions: 判定前のgoalの、開いている人の条件のうち、問いにも記録にも結ばれていないもの。
+  問いに結ばれた条件は問いの側で1件と数える。作業に結ばれた条件は、その作業が未着手（人がやる作業。
+  盤でも人の番）のときだけ数える。作業が全部閉じた・棚上げされたgoalの条件は、
   答えても動く作業が無いので数えない
 
 並べ方（order_key）は、上から順に比べる:
 1. 期限が過ぎた・DUE_SOON_DAYS日以内のもの（近い順）
 2. 止めている作業の数が多い順。問いが止める作業に加え、依存で待つ作業と上の計画までたどって数える
-3. 取り消せないもの
+3. 取り消せないもの（問いを積む時の risks に irreversible があるもの）
 4. 期限のあるもの（近い順）
 5. 待った日数の長い順
 
@@ -17,14 +18,12 @@
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from src.services import wait_evidence_service
-from src.services.ask_constants import STAKE_LABELS, minor_ask_sql
 
 DUE_SOON_DAYS = 3
 # 並べた理由を付ける件数（上から）
@@ -38,18 +37,9 @@ class Wait:
 
     activity_ids: tuple[int, ...]
     since: str | None
-    stakes: tuple[str, ...] = ()
+    irreversible: bool = False
     due_on: str | None = None
     repeats: int = 1
-
-
-def parse_stakes(value: object) -> list[str] | None:
-    """add_askのstakesを確かめる。渡されなければNone、不正ならValueError。"""
-    if value is None:
-        return None
-    if not isinstance(value, list) or any(v not in STAKE_LABELS for v in value):
-        raise ValueError(f"stakes must be a list of {list(STAKE_LABELS)} (empty list = none of them applies)")
-    return list(dict.fromkeys(value))
 
 
 def parse_due_on(value: object) -> str | None:
@@ -61,15 +51,9 @@ def parse_due_on(value: object) -> str | None:
     raise ValueError("due_on must be a date in YYYY-MM-DD")
 
 
-def load_stakes(raw: str | None) -> list[str] | None:
-    """asks.stakesの値を読む。壊れた値は未分類として扱う。"""
-    if raw is None:
-        return None
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        return None
-    return value if isinstance(value, list) else None
+def is_irreversible(risks: str | None) -> bool:
+    """asks.risks（JSON配列の文字列）に「戻せない」があるか。"""
+    return '"irreversible"' in (risks or "")
 
 
 def _date(text: str | None) -> date | None:
@@ -127,7 +111,7 @@ def order_key(wait: Wait, blocked: int, now: datetime) -> tuple:
     return (
         (0, left) if urgent else (1, 0),
         -blocked,
-        "irreversible" not in wait.stakes,
+        not wait.irreversible,
         (1, 0) if left is None else (0, left),
         -days_waited(wait.since, now),
         -wait.repeats,
@@ -143,8 +127,8 @@ def order_reason(wait: Wait, blocked: int, now: datetime) -> str:
         parts.append(f"期限{due.month}/{due.day}" + ("を過ぎた" if late else ""))
     if blocked > 1:
         parts.append(f"{blocked}件を止めている")
-    if "irreversible" in wait.stakes:
-        parts.append(STAKE_LABELS["irreversible"])
+    if wait.irreversible:
+        parts.append("取り消せない")
     days = days_waited(wait.since, now)
     if days:
         parts.append(f"{days}日待ち")
@@ -152,30 +136,34 @@ def order_reason(wait: Wait, blocked: int, now: datetime) -> str:
 
 
 def human_waiting(conn: sqlite3.Connection) -> dict:
-    """本人が答える件数。total = asks + conditions。settle_by_claudeは人に出さずClaudeが決める問いの数で、totalに入らない。"""
-    asks, minor = conn.execute(
-        f"SELECT COALESCE(SUM(NOT {minor_ask_sql('a')}), 0), COALESCE(SUM({minor_ask_sql('a')}), 0) "
-        "FROM asks a WHERE a.status = 'open'"
-    ).fetchone()
+    """本人が答える件数。total = asks + conditions。"""
+    asks = conn.execute("SELECT COUNT(*) FROM asks WHERE status = 'open'").fetchone()[0]
     conditions = conn.execute(
         f"""
         SELECT COUNT(*) FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
         WHERE {wait_evidence_service.HUMAN_WAIT_CONDITION_WHERE}
-          AND COALESCE(gc.bound_type, '') NOT IN ('activity', 'decision', 'log', 'material')
-          AND NOT (COALESCE(gc.bound_type, '') = 'ask' AND EXISTS (SELECT 1 FROM asks WHERE id = gc.bound_id))
+          AND COALESCE(gc.bound_type, '') NOT IN ('decision', 'log', 'material')
+          AND (COALESCE(gc.bound_type, '') != 'activity' OR (
+              EXISTS (SELECT 1 FROM activities child WHERE child.id = gc.bound_id AND child.status = 'pending')
+              AND NOT EXISTS (
+                  SELECT 1 FROM ask_blocks ab JOIN asks k ON k.id = ab.ask_id
+                  WHERE ab.activity_id = gc.bound_id AND k.status = 'open'
+              )
+          ))
+          AND NOT (COALESCE(gc.bound_type, '') = 'ask' AND EXISTS (SELECT 1 FROM asks WHERE id = gc.bound_id AND status = 'open'))
           AND EXISTS (
               SELECT 1 FROM goal_activities ga JOIN activities a ON a.id = ga.activity_id
               WHERE ga.goal_id = gc.goal_id AND a.status NOT IN ('completed', 'shelved')
           )
         """
     ).fetchone()[0]
-    return {"total": asks + conditions, "asks": asks, "conditions": conditions, "settle_by_claude": minor}
+    return {"total": asks + conditions, "asks": asks, "conditions": conditions}
 
 
 def rank_asks(conn: sqlite3.Connection, rows: list[sqlite3.Row], now: datetime | None = None) -> list[tuple[int, str]]:
-    """askの行を人に見せる順に並べ、(id, 並べた理由) を返す。人に聞くほどではないものは最後。
+    """askの行を人に見せる順に並べ、(id, 並べた理由) を返す。
 
-    行には id・kind・stakes・due_on・first_seen_at・last_seen_at・occurrence_count が要る。
+    行には id・risks・due_on・first_seen_at・last_seen_at・occurrence_count が要る。
     """
     now = now or datetime.now(UTC)
     counts = BlockedCounts(conn)
@@ -184,18 +172,15 @@ def rank_asks(conn: sqlite3.Connection, rows: list[sqlite3.Row], now: datetime |
         blocks.setdefault(ask_id, []).append(activity_id)
     ranked = []
     for r in rows:
-        stakes = load_stakes(r["stakes"])
         wait = Wait(
             activity_ids=tuple(blocks.get(r["id"], ())),
             since=r["first_seen_at"],
-            stakes=tuple(stakes or ()),
+            irreversible=is_irreversible(r["risks"]),
             due_on=r["due_on"],
             repeats=r["occurrence_count"] or 1,
         )
         blocked = counts.count(wait.activity_ids)
-        minor = r["kind"] == "ask" and stakes == []
-        key = (minor, *order_key(wait, blocked, now))
-        ranked.append((key, r["last_seen_at"] or "", r["id"], order_reason(wait, blocked, now)))
+        ranked.append((order_key(wait, blocked, now), r["last_seen_at"] or "", r["id"], order_reason(wait, blocked, now)))
     # 同じ重さなら、これまでどおり最後に積まれたものから
     ranked.sort(key=lambda x: (x[1], x[2]), reverse=True)
     ranked.sort(key=lambda x: x[0])

@@ -42,11 +42,11 @@ ERROR = "error"
 
 # 止まり方の画面での並び（サーバーのKIND_LABELSと同じ順）。未知の種類は最後。
 KIND_ORDER = (
-    "ask", "human", "dep", "external", "halted", "close", "judge", "settle", "children",
+    "ask", "human", "dep", "external", "halted", "close", "judge", "children",
     "stalled", "unstarted", "live", "working", "idle", "resting", "done",
 )
 STUCK_KINDS = frozenset(
-    {"ask", "human", "dep", "external", "halted", "close", "judge", "settle", "children", "stalled", "unstarted"}
+    {"ask", "human", "dep", "external", "halted", "close", "judge", "children", "stalled", "unstarted"}
 )
 HOLDER_ORDER = ("human", "external", "claude", "none")
 HOLDER_LABELS = {"human": "人", "external": "外部", "claude": "Claude", "none": "なし"}

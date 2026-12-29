@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterator
 
 from src.db import get_connection
 from src.services.tag_service import resolve_tag_ids, validate_and_parse_tags
@@ -477,8 +478,8 @@ def _fold_case(s: str) -> str:
     return "".join(c if len(low := c.lower()) != 1 else low for c in s)
 
 
-def _mentions(low: str, needle: str) -> bool:
-    """本文が別名に触れているか（どちらも _fold_case 済みで渡す）。
+def mention_starts(low: str, needle: str) -> Iterator[int]:
+    """本文が別名に触れている位置を頭から返す（どちらも _fold_case 済みで渡す）。
 
     別名の端の文字と、本文で隣り合う文字が同じ種類（英数字・漢字・カタカナ）なら、
     別の語の一部とみなして一致にしない（"calm" と "calmly"、"Linux機" と "Linux機能"、
@@ -490,10 +491,15 @@ def _mentions(low: str, needle: str) -> bool:
         end = pos + len(needle)
         before = _script(low[pos - 1]) if pos > 0 else None
         after = _script(low[end]) if end < len(low) else None
-        if not ((head and before == head) or (tail and after == tail)):
-            return True
-        start = pos + 1
-    return False
+        if (head and before == head) or (tail and after == tail):
+            start = pos + 1
+            continue
+        yield pos
+        start = end
+
+
+def _mentions(low: str, needle: str) -> bool:
+    return next(mention_starts(low, needle), None) is not None
 
 
 def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]]) -> list[dict]:

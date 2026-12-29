@@ -32,7 +32,7 @@ open状態のask一覧を取得する。
 | triage_pending_only | no | `false` | `true`で回答済みかつ振り分け前（promote/dismiss前）のaskだけを返す。`true`/`false`（`1`/`0`・`yes`/`no`も可）以外は400 |
 | kind | no | なし | `ask`か`meta`で種類を絞る |
 | origin | no | なし | `inbox`（受け箱に積んだ問い）か`inline`（その場で決めて決定と一緒に残した判断）で絞る。それ以外は400 |
-| for_human | no | `false` | `true`で、人に聞くほどではないask（`stakes`が空配列）を除き、応答に本人が答える件数`human_waiting`（`{total, asks, conditions, settle_by_claude}`）を付ける。真偽値でなければ400 |
+| with_human_waiting | no | `false` | `true`で、応答に本人が答える件数`human_waiting`（`{total, asks, conditions}`。`total`はaskにしていない人の条件も含む）を付ける。真偽値でなければ400 |
 | order | no | `recent` | `recent`（最後に積まれた順）か`importance`（人に見せる順。上の3件に`order_reason`が付く）。それ以外は400 |
 | limit | no | 20 | 取得件数上限（最大100件）。省略時はサービス層のデフォルト値がそのまま適用される |
 | offset | no | 0 | 取得開始位置（ページネーション用） |
@@ -64,7 +64,7 @@ open状態のask一覧を取得する。
 }
 ```
 
-`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（`choices`があり、推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`stakes`（何が大事かの配列。未分類は`null`）と`due_on`（期限。無ければ`null`）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
+`choices`はaskにテンプレートが設定されていれば文字列配列、未設定であれば`null`。各askには判断の履歴として`origin`・`recommended`（推奨）・`chosen`（選ばれた答え）・`decided_by`（`human`/`claude`/`null`）・`overrode_recommendation`（`choices`があり、推奨と選ばれた答えの両方があるときだけ真偽、ほかは`null`）も付く。`due_on`（期限）も付く。`goal_conditions`はこのaskに結んだgoalの条件（状態を問わない。結んだ条件が無ければ空配列）。
 
 **レスポンス（400 / 403 / 500）**
 
@@ -72,7 +72,7 @@ open状態のask一覧を取得する。
 {"error": {"code": "VALIDATION_ERROR", "message": "..."}}
 ```
 
-`status`・`origin`・`order`・`for_human`が不正な値のとき・`limit`/`offset`が整数として解釈できない値のときは400（`VALIDATION_ERROR`）、`Origin`ヘッダが許可外のときは403（`FORBIDDEN`、詳細は上記「Hostチェック / Originチェック / CORS」参照）、DB起因のエラーは500（`DATABASE_ERROR`）。`DATABASE_ERROR`の`message`は内部情報を含まない一般化された文言（`"internal error"`）を返す。詳細はサーバー側のログにのみ出力される。`Host`ヘッダが許可外のときは400（プレーンテキストの`Invalid host header`。JSON形式ではない）を返し、他の400系と区別できる。
+`status`・`origin`・`order`・`with_human_waiting`が不正な値のとき・`limit`/`offset`が整数として解釈できない値のときは400（`VALIDATION_ERROR`）、`Origin`ヘッダが許可外のときは403（`FORBIDDEN`、詳細は上記「Hostチェック / Originチェック / CORS」参照）、DB起因のエラーは500（`DATABASE_ERROR`）。`DATABASE_ERROR`の`message`は内部情報を含まない一般化された文言（`"internal error"`）を返す。詳細はサーバー側のログにのみ出力される。`Host`ヘッダが許可外のときは400（プレーンテキストの`Invalid host header`。JSON形式ではない）を返し、他の400系と区別できる。
 
 ### POST /api/asks/{ask_id}/answer
 

@@ -11,12 +11,9 @@ from src.services import (
     human_queue,
     overview_service,
     relation_service,
-    workflow_audit_service,
 )
 from src.services import work_board_service as wb
 from src.services.activity_service import add_activity, update_activity
-from src.services.decision_service import add_decisions
-from src.services.topic_service import add_topic
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +71,7 @@ def _day(offset: int) -> str:
 def test_claude_keeps_the_turn_while_its_own_condition_is_open():
     aid = _act("ログを分ける")
     _goal(aid, ("日ごとに分かれる", "claude"))
-    _ask("何日ぶん残す？", aid, stakes=["cost"])
+    _ask("何日ぶん残す？", aid, risks=["cost"])
     _sql("UPDATE activities SET last_heartbeat_at = NULL")
 
     item = next(a for a in wb.get_work_board()["activities"] if a["id"] == aid)
@@ -92,7 +89,7 @@ def test_claude_keeps_the_turn_while_its_own_condition_is_open():
 def test_claude_condition_bound_to_the_same_question_is_not_work_left():
     aid = _act("配色を決める")
     _goal(aid, ("配色が決まる", "claude"))
-    ask_id = _ask("AとBどっち？", aid, stakes=["taste"])["id"]
+    ask_id = _ask("AとBどっち？", aid, ask_type="taste")["id"]
     _sql("UPDATE goal_conditions SET bound_type = 'ask', bound_id = ? WHERE actor = 'claude'", (ask_id,))
 
     assert _stop(aid)["holder"] == "human"
@@ -113,7 +110,7 @@ def test_writing_a_human_reason_still_hands_a_stalled_work_to_the_human():
 def test_parent_stays_with_claude_when_only_one_child_waits_for_the_human():
     parent, waiting, moving = _act("[統合] 親"), _act("待つ子"), _act("進む子")
     _goal(parent, ("待つ子が済む", "claude", waiting), ("進む子が済む", "claude", moving))
-    _ask("止めてよい？", waiting, stakes=["irreversible"])
+    _ask("止めてよい？", waiting, risks=["irreversible"])
     _sql("UPDATE activities SET last_heartbeat_at = NULL")
 
     stop = _stop(parent)
@@ -174,71 +171,163 @@ def test_reason_is_kept_when_the_window_did_not_die_after_it(case):
     assert (_stop(aid)["kind"], _stop(aid)["reason"]) == ("stalled", "返事を待つ")
 
 
-# ---- 人に聞くほどではない問い ----
+# ---- 人の手が要るものが人の番から落ちないこと ----
 
 
-def test_minor_question_is_settled_by_claude_and_never_reaches_the_human():
-    aid = _act("掃除を足す")
-    _goal(aid, ("掃除が動く", "claude"))
-    result = _ask("名前の頭は？", aid, stakes=[], recommended="tmp-")
+def _quiet() -> None:
     _sql("UPDATE activities SET last_heartbeat_at = NULL")
 
-    assert result["needs_human"] is False
-    assert f"answers_asks=[{result['id']}]" in result["next_step"]
-    assert result["goal_conditions"] == []
-    assert _sql("SELECT notify_wanted FROM asks")[0][0] == 0
+
+def _item(aid: int) -> dict:
+    return next(a for a in wb.get_work_board()["activities"] if a["id"] == aid)
+
+
+def _human_ids() -> list[int]:
+    return [a["id"] for a in wb.get_work_board_summary(holder="human")["activities"]]
+
+
+@pytest.mark.parametrize("other", ["untouched", "external", "human"])
+def test_question_comes_back_to_the_human_when_claude_can_only_wait(other):
+    """Claudeの条件が残っていても、待つ相手がClaudeの動かせない作業だけなら、人の問いを埋もれさせない。"""
+    aid, child = _act("切り替え"), _act("待つ相手", status="pending" if other == "untouched" else "in_progress")
+    _goal(aid, ("相手が済む", "claude", child))
+    if other != "untouched":
+        _goal(child, ("返事が来る", other))
+    _ask("切り替えてよい？", aid)
+    _quiet()
+
+    item = _item(aid)
+
+    assert (item["stop"]["kind"], item["stop"]["holder"], item["stop"]["reason"]) == ("ask", "human", "切り替えてよい？")
+    assert "human_waits" not in item["stop"]
+    assert aid in _human_ids()
+
+
+def test_question_comes_back_through_a_chain_of_waiting_works():
+    top, middle, last = _act("上"), _act("中"), _act("下", status="pending")
+    _goal(top, ("中が済む", "claude", middle))
+    _goal(middle, ("下が済む", "claude", last))
+    _ask("上の問い", top)
+    _ask("中の問い", middle)
+    _quiet()
+
+    assert [_stop(i)["kind"] for i in (top, middle)] == ["ask", "ask"]
+    # 下が動けば、どちらもClaudeの番（人の待ちは添える）
+    update_activity(last, status="in_progress")
+    _quiet()
+    assert [_stop(i)["holder"] for i in (top, middle)] == ["claude", "claude"]
+    assert _stop(top)["human_waits"]["first"] == "上の問い"
+
+
+def test_external_wait_does_not_hide_the_question_nor_claude_work():
+    aid = _act("申し込み")
+    _goal(aid, ("書類が揃う", "claude"), ("先方の返事が来る", "external"))
+    _ask("どの案で出す？", aid)
+    _quiet()
+    assert (_stop(aid)["kind"], _stop(aid)["holder"]) == ("working", "claude")
+
+    _sql("UPDATE goal_conditions SET state = 'satisfied', last_satisfied_at = CURRENT_TIMESTAMP WHERE actor = 'claude'")
+    assert (_stop(aid)["kind"], _stop(aid)["holder"]) == ("ask", "human")
+
+
+def test_child_the_human_does_is_the_humans_turn_and_counted():
+    parent, by_hand, plain = _act("[統合] 親"), _act("配線する", status="pending"), _act("後でやる", status="pending")
+    _goal(parent, ("配線が済む", "human", by_hand))
+    _quiet()
+
+    child = _item(by_hand)
+    assert (child["stop"]["kind"], child["stop"]["holder"], child["stop"]["reason"]) == ("idle", "human", "人がやる作業")
+    assert child["stuck"] is True and by_hand in _human_ids()
+    assert human_queue_total() == 1
+    # 着手していないだけの作業は人の番にしない
+    assert (_stop(plain)["holder"], _item(plain)["stuck"]) == ("none", False)
+
+    # 子に問いがあれば問いの側で1件。Claudeが着手したら人の作業ではない
+    ask_id = _ask("どの口につなぐ？", by_hand)["id"]
+    assert human_queue_total() == 1
+    ask_service.withdraw_ask(ask_id, "済んだ", session_id="s")
+    update_activity(by_hand, status="in_progress")
+    assert human_queue_total() == 0
+
+
+def test_human_reason_on_untouched_work_stays_in_the_default_list():
+    aid = _act("機械を開ける", status="pending")
+    _sql(
+        "UPDATE activities SET stop_reason = '電源を入れてもらう', stop_holder = 'human', stop_reason_source = 'worker', "
+        "stop_reason_at = datetime('now') WHERE id = ?",
+        (aid,),
+    )
+    _quiet()
+
+    assert _item(aid)["stuck"] is True
+    assert _human_ids() == [aid]
+    assert wb.get_work_board_summary()["stuck_by_holder"] == {"human": 1}
+
+
+def test_halted_window_keeps_that_the_reason_was_a_human_turn():
+    aid = _act("移す")
+    _stopped_window(aid, ended_reason="ttl")
+    _sql("UPDATE activities SET stop_holder = 'human', stop_reason = '許可を待つ' WHERE id = ?", (aid,))
+
     stop = _stop(aid)
-    assert (stop["kind"], stop["holder"], stop["reason"]) == ("settle", "claude", "名前の頭は？（おすすめ: tmp-）")
-    assert get_asks_tool()["asks"] == []
-    assert get_asks_tool()["human_waiting"] == {"total": 0, "asks": 0, "conditions": 0, "settle_by_claude": 1}
-    assert [a["id_raw"] for a in get_asks_tool(blocking_activity_id=aid)["asks"]] == [result["id"]]
-    assert overview_service.get_overview()["awaiting_human"]["items"] == []
 
-    topic = add_topic("t", "d", ["domain:test"])["topic_id"]
-    created = add_decisions([{
-        "topic_id": topic, "decision": "頭はtmp-にする", "reason": "ほかと揃う",
-        "answers_asks": [result["id"]], "ask": {"decided_by": "claude"},
-    }])
-    assert not created.get("errors"), created
-    row = _sql("SELECT status, decided_by FROM asks")[0]
-    assert (row["status"], row["decided_by"]) == ("promoted", "claude")
+    assert (stop["kind"], stop["holder"], stop["stale_reason"]) == ("halted", "external", "許可を待つ")
+    assert "止まる前は人の番: 許可を待つ" in stop["reason"]
 
 
-def test_minor_question_needs_a_recommendation_and_valid_values():
+def test_halted_window_does_not_hide_an_open_question():
+    aid = _act("移す")
+    _goal(aid, ("移る", "claude"))
+    _ask("古い方を消してよい？", aid, risks=["irreversible"])
+    _stopped_window(aid, ended_reason="ttl")
+
+    stop = _stop(aid)
+
+    assert (stop["kind"], stop["holder"], stop["reason"]) == ("ask", "human", "古い方を消してよい？")
+    assert "stale_reason" not in stop
+
+
+def test_reason_with_a_check_is_not_dropped_when_the_window_dies():
+    aid = _act("移す")
+    _stopped_window(aid, ended_reason="ttl")
+    _sql("UPDATE activities SET stop_check_target = 'pr:1', stop_check_done = 'merged' WHERE id = ?", (aid,))
+
+    assert (_stop(aid)["kind"], _stop(aid)["reason"]) == ("stalled", "返事を待つ")
+
+
+def test_human_condition_left_after_its_question_was_closed_is_counted():
+    aid = _act("見てもらう")
+    _goal(aid, ("動く", "claude"))
+    _sql("UPDATE goal_conditions SET state = 'satisfied', last_satisfied_at = CURRENT_TIMESTAMP")
+    ask_id = _ask("見た？", aid)["id"]  # 人の条件が足され、この問いに結ばれる
+    assert human_queue_total() == 1
+    _sql(
+        "UPDATE asks SET status = 'dismissed', triage = 'dismiss', answer_body = '見た', answered_at = CURRENT_TIMESTAMP, "
+        "triaged_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (ask_id,),
+    )
+    _quiet()
+
+    assert _stop(aid)["holder"] == "human"
+    assert human_queue_total() == 1
+
+
+# ---- 期限 ----
+
+
+def test_due_date_is_checked_and_a_repost_moves_it():
     aid = _act("作業")
-    for kwargs in (
-        {"stakes": []}, {"stakes": ["big"]}, {"stakes": "cost"}, {"due_on": "12/31"}, {"due_on": "2026-02-30"},
-        {"stakes": [], "recommended": "x", "kind": "meta"},
-    ):
-        result = ask_service.add_ask("問い", [aid], ["domain:test"], **kwargs)
-        assert result["error"]["code"] == "VALIDATION_ERROR", kwargs
+    for bad in ("12/31", "2026-02-30", "20261231", 20261231, ""):
+        result = ask_service.add_ask("問い", [aid], ["domain:test"], due_on=bad)
+        assert result["error"]["code"] == "VALIDATION_ERROR", bad
     assert _sql("SELECT COUNT(*) FROM asks")[0][0] == 0
 
-
-def test_an_open_question_can_be_reclassified_both_ways():
-    aid = _act("作業")
-    _goal(aid, ("動く", "claude"))
-    first = _ask("どっち？", aid, choices=["A", "B"])
-    assert "stakes_hint" in first
-    assert human_queue_total() == 1
-
-    # 積み直した側の選択肢に無い推奨は使わない
-    bad = ask_service.add_ask("どっち？", [aid], ["domain:test"], stakes=[], recommended="C")
-    assert bad["error"]["code"] == "VALIDATION_ERROR"
-
-    minor = _ask("どっち？", aid, stakes=[], recommended="A")
-    assert (minor["id"], minor["needs_human"]) == (first["id"], False)
-    assert _sql("SELECT actor FROM goal_conditions WHERE bound_type = 'ask'")[0][0] == "claude"
-    assert human_queue_total() == 0
-    # 分類を渡さない積み直しでは変わらない
-    assert _ask("どっち？", aid)["needs_human"] is False
-
-    back = _ask("どっち？", aid, stakes=["design"], due_on="2027-01-10")
-    assert "needs_human" not in back and "stakes_hint" not in back
-    assert _sql("SELECT actor FROM goal_conditions WHERE bound_type = 'ask'")[0][0] == "human"
-    row = _sql("SELECT notify_wanted, due_on, recommended FROM asks")[0]
-    assert tuple(row) == (1, "2027-01-10", "A")
-    assert human_queue_total() == 1
+    first = _ask("どっち？", aid, due_on="2027-01-10", risks=["cost"])["id"]
+    assert _ask("どっち？", aid)["id"] == first
+    assert _sql("SELECT due_on FROM asks")[0][0] == "2027-01-10"
+    _ask("どっち？", aid, due_on="2027-02-01")
+    row = _sql("SELECT due_on, risks FROM asks")[0]
+    assert tuple(row) == ("2027-02-01", '["cost"]')
 
 
 def human_queue_total() -> int:
@@ -263,7 +352,7 @@ def test_order_is_deadline_then_blocked_work_then_irreversible_then_waiting_days
         "new": _ask("新しい", works["new"])["id"],
         "old": _ask("古い", works["old"])["id"],
         "far": _ask("期限が先", works["far"], due_on=_day(30))["id"],
-        "undo": _ask("戻せない", works["undo"], stakes=["irreversible"])["id"],
+        "undo": _ask("戻せない", works["undo"], risks=["irreversible"])["id"],
         "wide": _ask("広く止める", works["wide"])["id"],
         "due": _ask("期限が近い", works["due"], due_on=_day(1))["id"],
     }
@@ -300,15 +389,14 @@ def test_overdue_question_says_so_and_resting_work_is_not_counted_as_blocked():
 def test_the_same_count_comes_from_board_asks_and_overview():
     asked, by_hand, both, closed = _act("聞いた"), _act("人の作業"), _act("両方"), _act("閉じた")
     _goal(asked, ("動く", "claude"))
-    _ask("聞く", asked, stakes=["cost"])  # 条件に結ばれても1件
+    _ask("聞く", asked, risks=["cost"])  # 条件に結ばれても1件
     _goal(by_hand, ("機械につなぐ", "human"))
     _goal(both, ("見てもらう", "human"))
     _ask("二つめ", both)
-    _ask("小さい", asked, stakes=[], recommended="x")
     _goal(closed, ("残った", "human"))
     update_activity(closed, status="shelved")
 
-    want = {"total": 4, "asks": 2, "conditions": 2, "settle_by_claude": 1}
+    want = {"total": 4, "asks": 2, "conditions": 2}
 
     assert wb.get_work_board()["human_waiting"] == want
     assert wb.get_work_board_summary()["human_waiting"] == want
@@ -319,22 +407,10 @@ def test_the_same_count_comes_from_board_asks_and_overview():
 
 def test_recent_stays_the_default_order_outside_open_questions():
     aid = _act("作業")
-    first = _ask("先", aid, stakes=["irreversible"])["id"]
+    first = _ask("先", aid, risks=["irreversible"])["id"]
     second = _ask("後", aid)["id"]
 
     assert [a["id_raw"] for a in get_asks_tool(status=None)["asks"]] == [second, first]
     assert [a["id_raw"] for a in get_asks_tool()["asks"]] == [first, second]
     page = get_asks_tool(limit=1, offset=1)
     assert ([a["id_raw"] for a in page["asks"]], page["total_count"]) == ([second], 2)
-
-
-def test_audit_does_not_age_questions_claude_settles():
-    aid = _act("作業")
-    _ask("小さい", aid, stakes=[], recommended="x")
-    conn = get_connection()
-    try:
-        window = workflow_audit_service._Window(now=datetime.now(UTC), days=30)
-        detection = workflow_audit_service._detect_human_wait_age(conn, window, None)
-    finally:
-        conn.close()
-    assert detection.values == {"human_wait_age": 0}

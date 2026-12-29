@@ -1,8 +1,7 @@
-"""migration 0138_add_ask_stakes_and_due のテスト: 既にある問いは未分類・期限なしのまま残る"""
+"""migration 0138_add_ask_due_on のテスト: 既にある問いは期限なしのまま残る"""
 import sqlite3
 from contextlib import closing
 
-import pytest
 from yoyo import default_migration_table, read_migrations
 from yoyo.connections import parse_uri
 from yoyo.migrations import MigrationList
@@ -11,7 +10,7 @@ from src.db import MIGRATIONS_DIR, _VecSQLiteBackend
 from test_migrations.conftest import db_before_migration
 
 
-def test_existing_asks_stay_unclassified_and_only_json_is_accepted():
+def test_existing_asks_stay_without_a_due_date():
     with db_before_migration("0138") as db_path:
         with closing(sqlite3.connect(db_path)) as conn:
             conn.execute("INSERT INTO asks (question, fingerprint) VALUES ('q', 'f')")
@@ -24,7 +23,4 @@ def test_existing_asks_stay_unclassified_and_only_json_is_accepted():
         backend.connection.close()
 
         with closing(sqlite3.connect(db_path)) as conn:
-            assert conn.execute("SELECT stakes, due_on FROM asks").fetchall() == [(None, None)]
-            conn.execute("UPDATE asks SET stakes = '[\"cost\"]'")
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute("UPDATE asks SET stakes = 'cost'")
+            assert conn.execute("SELECT question, due_on FROM asks").fetchall() == [("q", None)]

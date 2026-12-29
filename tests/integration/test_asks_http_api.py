@@ -611,25 +611,25 @@ class TestBoardRoutesOriginCheck:
         assert (ask["status"], ask["triage"]) == ("answered", None)
 
 
-def test_for_human_and_order_reach_the_listing(temp_db):
+def test_human_count_and_order_reach_the_listing(temp_db):
     aid = _make_activity()
     plain = ak.add_ask("ふつう", [aid], ["domain:test"])["id"]
-    undo = ak.add_ask("戻せない", [aid], ["domain:test"], stakes=["irreversible"])["id"]
-    minor = ak.add_ask("小さい", [aid], ["domain:test"], stakes=[], recommended="x")["id"]
+    undo = ak.add_ask("戻せない", [aid], ["domain:test"], risks=["irreversible"])["id"]
     ak.add_ask("ふつう", [aid], ["domain:test"])
 
     def listed(query: bytes):
         response = asyncio.run(http_get_asks(_make_get_request(query)))
         return response.status_code, json.loads(response.body)
 
-    status, body = listed(b"status=open&for_human=true&order=importance")
+    status, body = listed(b"status=open&with_human_waiting=true&order=importance")
     assert status == 200
     assert [a["id_raw"] for a in body["asks"]] == [undo, plain]
     assert body["human_waiting"]["total"] == 2
 
     status, body = listed(b"status=open")
-    assert {a["id_raw"] for a in body["asks"]} == {plain, undo, minor}
+    assert {a["id_raw"] for a in body["asks"]} == {plain, undo}
+    assert "order_reason" not in body["asks"][0]
     assert "human_waiting" not in body
 
-    assert listed(b"for_human=maybe")[0] == 400
+    assert listed(b"with_human_waiting=maybe")[0] == 400
     assert listed(b"order=sideways")[0] == 400

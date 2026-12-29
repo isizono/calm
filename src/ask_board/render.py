@@ -472,8 +472,6 @@ def status_text(ask: dict) -> str:
     status = ask.get("status", "?")
     if status == "answered" and ask.get("triage") is not None:
         return "回答済み"
-    if status == "open" and ask.get("stakes") == [] and ask.get("kind") != "meta":
-        return "AIが決める"
     return _STATUS_TEXT.get(status, status)
 
 

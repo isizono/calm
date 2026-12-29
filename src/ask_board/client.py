@@ -118,8 +118,8 @@ class AskClient:
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
         if view == VIEW_OPEN:
-            # 人に聞くほどではない問いは並べず、大事な順にする
-            params = {"status": "open", "for_human": "true", "order": "importance", "limit": _MAX_LIMIT}
+            # 大事な順にする
+            params = {"status": "open", "with_human_waiting": "true", "order": "importance", "limit": _MAX_LIMIT}
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
         elif view == VIEW_RECENT:
@@ -132,7 +132,7 @@ class AskClient:
     def count(self, view: str) -> int:
         """表示ごとの件数（見出しの数字用）。一覧より軽い問い合わせにする。"""
         if view == VIEW_OPEN:
-            params = {"status": "open", "for_human": "true", "limit": 1}
+            params = {"status": "open", "with_human_waiting": "true", "limit": 1}
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": 1}
         else:

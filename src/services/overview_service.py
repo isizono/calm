@@ -492,8 +492,8 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     が増える設計変更を型定義の変更なしに受け入れるため）。
     """
     # 人待ちの正本はgoalの人の条件。条件に束縛されたopenのaskはgoal_human_waiting/staleの側で
-    # 出すので、itemsには条件に束縛されていないaskだけを出す。人に聞くほどではないaskは出さない
-    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open", unbound_only=True, for_human=True, order="importance")
+    # 出すので、itemsには条件に束縛されていないaskだけを出す
+    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open", unbound_only=True, order="importance")
     if "error" in raw:
         return raw
     pending = _fetch_asks_with_guaranteed_meta(

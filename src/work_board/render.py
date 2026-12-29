@@ -61,7 +61,6 @@ KIND_GLYPHS = {
     "children": "↳",
     "close": "◆",
     "judge": "◆",
-    "settle": "◆",
     "stalled": "✕",
     "unstarted": "○",
     "live": "●",

@@ -20,22 +20,8 @@ AUTO_ASK_EXPECTED_WITHDRAW_REASONS = (USER_RETURNED_REASON, SUPERSEDED_REASON)
 # 自分の書き込みで閉じたaskを引く。
 RESOLVES_CLOSED_MARK = "resolvesで閉じた"
 
-# 問いの何が大事か（asks.stakes）と、並べた理由に出す言い方。どれかに当てはまる問いだけを人に聞く
-STAKE_LABELS = {
-    "irreversible": "取り消せない",
-    "external": "外に出る",
-    "cost": "費用がかかる",
-    "design": "設計に関わる",
-    "taste": "好みで決まる",
-}
-
-
-def minor_ask_sql(alias: str) -> str:
-    """aliasのaskが、人に聞くほどではない（どれにも当てはまらないと積んだ側が書いた）かのSQL式。
-
-    未分類（NULL）は偽。人の番から外す判定はすべてこの式を通す。
-    """
-    return f"({alias}.kind = 'ask' AND COALESCE({alias}.stakes, '') = '[]')"
+# 記録の書き込みで閉じたaskの回答本文に、題から作って入れる文の頭。人の言葉ではない
+ANSWER_RECORDED_PREFIXES = ("答えは決定「", "答えはログ「")
 
 
 def strip_auto_head(question: str) -> str:

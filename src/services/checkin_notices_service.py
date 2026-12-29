@@ -344,7 +344,7 @@ def _build_open_asks_section(conn, session_id: str | None = None) -> str:
     """
     open_result = _fetch_asks_with_guaranteed_meta(
         conn,
-        base_kwargs={"status": "open", "for_human": True},
+        base_kwargs={"status": "open"},
         non_meta_limit=_open_non_meta_display_limit(),
         order="importance",
     )

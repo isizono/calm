@@ -32,13 +32,13 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 
 | 記号 | 意味 |
 | --- | --- |
-| ◐ | 人の返事・判断待ち（回答待ちのask、人が満たす条件）。Claudeの条件がまだ残っている作業はClaudeの番として出し、行の頭に「人の待ちN件」と添える |
+| ◐ | 人の返事・判断待ち（回答待ちのask、人が満たす条件）。Claudeの条件がまだ残っている作業はClaudeの番として出し、行の頭に「人の待ちN件」と添える。残っていてもClaudeに今できることが無ければ人の番 |
 | ◒ | 外部待ち（外の人・外のサービスが満たす条件） |
 | ↳ | 依存先・子の作業待ち（根っこを辿って、本当に止めている作業と持ち主を出す） |
-| ◆ | Claudeが決める・閉じる・判定するだけ（人に聞くほどではない問いをおすすめで決める、条件が揃った、記録に結んだ条件を済みと記すだけ、子は閉じたが条件の判定がまだ） |
+| ◆ | 閉じる・判定するだけ（条件が揃った、記録に結んだ条件を済みと記すだけ、子は閉じたが条件の判定がまだ） |
 | ✕ | 進行中のはずが止まっている（in_progressのまま12時間、作業の更新もセッションのheartbeatも無い）。外部の色のものは、止まっている理由を書いた後に窓の心拍が途絶えた「窓が止まった」 |
 | ● | 誰かが作業中 |
-| ○ | 手が付いていない。親の作業の条件に結ばれて（子として振られて）6時間たってもcheck-inも記録も無いもの（振ったが未着手）はClaudeの色で、止まっている所にも出す。それ以外の手付かずは色を付けず、誰の番にもしない |
+| ○ | 手が付いていない。親の作業の条件に結ばれて（子として振られて）6時間たってもcheck-inも記録も無いもの（振ったが未着手）はClaudeの色で、止まっている所にも出す。人の条件に結ばれた子は人の色。それ以外の手付かずは色を付けず、誰の番にもしない |
 | ◌ | 寝かせている（snoozed / shelved） |
 | ✓ | 済み |
 
@@ -89,10 +89,10 @@ uv run --directory <calmのディレクトリ> python -m src.work_board
 
 | メソッド | パス | 中身 |
 | --- | --- | --- |
-| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数と、本人が答える件数（`human_waiting`）。人の番の`stop`には並び順`rank`と、上の3件に`order_reason`が付く。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、導いたなら`derived`、作業者や見回りが書いた理由を使ったなら`worker`・`patrol`）・Claudeが手を出せるか（`can_claude_act`、書かれた理由を使ったときだけ`true`/`false`、それ以外は`null`）も付く。書かれた理由は、ただ触られていないだけの止まり方（止まってる・未着手・振ったが未着手・寝かせ）のときだけ理由と持ち主を置き換え、書いた後に触られていれば使わない |
+| GET | `/api/activities/board?resting=false` | 作業ごとの止まり方・持ち主・根っこ・子の数・最後の記録・14日分の記録数と、本人が答える件数（`human_waiting`）。人の番の`stop`には並び順`rank`と、上の3件に`order_reason`が付く。止まり方（`stop`）には、いつからその止まり方か（`since`、目安）・理由の出どころ（`reason_source`、導いたなら`derived`、作業者や見回りが書いた理由を使ったなら`worker`・`patrol`）・Claudeが手を出せるか（`can_claude_act`、書かれた理由を使ったときだけ`true`/`false`、それ以外は`null`）も付く。書かれた理由は、ただ触られていないだけの止まり方（止まってる・未着手・振ったが未着手・寝かせ）のときだけ理由と持ち主を置き換え、書いた後に触られていれば使わない（確かめ方のある理由は、見た結果を書くまで使い続ける） |
 | GET | `/api/activities/{activity_id}/progress` | 記録（新しい順12件と本文の頭）・決めたこと・資材・セッション・拾ったPRとブランチ |
 | POST | `/api/activities/{activity_id}/status` | `{"status": "completed|snoozed|shelved|pending|in_progress", "reason": ...}`。reasonは完了のときだけ受け付ける |
-| POST | `/api/activities/{activity_id}/stop-reason` | `{"reason": ..., "holder": "human|claude|external", "seen_touch_at": ...}`。見回り（下の「見回り」）が止まっている理由と誰の手かを書き置く。書いた主体は`patrol`になる（bodyで主体は選べない）。reasonが空文字なら消す（holderは渡さない）。作業の最後に触った時刻は変えない。作業者の理由がまだ使われている、または`seen_touch_at`（ボードで読んだ`last_touch_at`）の後に作業が触られていれば409 |
+| POST | `/api/activities/{activity_id}/stop-reason` | `{"reason": ..., "holder": "human|claude|external", "seen_touch_at": ...}`。見回り（下の「見回り」）が止まっている理由と誰の手かを書き置く。確かめ方（`stop_check`）のある理由には409を返す。書いた主体は`patrol`になる（bodyで主体は選べない）。reasonが空文字なら消す（holderは渡さない）。作業の最後に触った時刻は変えない。作業者の理由がまだ使われている、または`seen_touch_at`（ボードで読んだ`last_touch_at`）の後に作業が触られていれば409 |
 | POST | `/api/goal-conditions/{condition_id}/resolve` | `{"state": "satisfied|waived", "note": ...}`。開いたgoalの、開いている人・外部の条件で、作業・記録・open askに結んでいないものだけ。それ以外は409 |
 
 ## 見回り
