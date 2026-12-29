@@ -446,7 +446,12 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
                  AND (w.asked_human_at IS NOT NULL OR w.missed_cause IN (?, ?, ?)) AS ended_turn,
                ? = w.delivered_session_id AND w.read_at IS NULL AS unread,
                w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due,
-               w.near_decision_id
+               w.near_decision_id,
+               -- 近い決定の欄を求め終えたか。返さずにターンを終えたら次のターンで1度だけ出し直し、
+               -- それ以外は初めて見せてから一定の時間まで出す
+               CASE WHEN COALESCE(w.missed_at, w.asked_human_at) IS NOT NULL
+                    THEN w.last_shown_at > COALESCE(w.missed_at, w.asked_human_at)
+                    ELSE w.delivered_at <= datetime('now', ?) END AS quiet
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
@@ -459,7 +464,7 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
         """,
         (
             session_id, *_ENDED_AFTER_DELIVERY, session_id, f"-{_SHOWN_INTERVAL_SECONDS} seconds",
-            activity_id, session_id, session_id,
+            f"-{near_decision_service.ASK_SECONDS} seconds", activity_id, session_id, session_id,
         ),
     ).fetchall()
     out = []
@@ -472,7 +477,7 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
         if r[7] is not None:
             item.update(human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10])
         if r[14] is not None:
-            item["near"] = near_decision_service.describe(conn, r[14])
+            item["near"] = {**near_decision_service.describe(conn, r[14]), "quiet": bool(r[15])}
             out.append(item)
             continue
         if r[1] == "writer":
@@ -720,8 +725,7 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
     if near_id is not None:
         from src.services import near_decision_service
 
-        if verdict not in near_decision_service.RELATIONS:
-            raise ValueError(f"近い決定との関係は {', '.join(near_decision_service.RELATIONS)} のどれかで返す")
+        near_decision_service.check_reply(conn, warning_id, verdict, session_id)
     if verdict == "supersede" and row[0] != "writer":
         raise ValueError("supersede を返せるのは決定を書いた窓だけ")
     # 呼び出し元が分からないときは確かめられないので通す

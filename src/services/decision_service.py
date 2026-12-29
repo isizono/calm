@@ -164,9 +164,9 @@ def add_decisions(
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
+            （呼び出し側が宛先を決めて欄を置くとき）
         ask_relations: Trueなら近い生きた決定ごとに返事の欄を置き、created要素のnear_decisionsに載せる。
             応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
-            （呼び出し側が宛先を決めて欄を置くとき）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -541,6 +541,7 @@ def add_decisions(
                         if near := near_decision_service.open_choices(
                             conn, c["decision_id"], c["topic_id"], embedding=rec["embedding"], human_voice=is_human,
                             writer_session_id=caller_session_id, exclude_ids=created_ids,
+                            explain=not any("near_decisions" in x for x in created),
                         ):
                             c["near_decisions"] = near
                         conn.commit()

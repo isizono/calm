@@ -20,12 +20,20 @@ NEAR_LIMIT = 3
 # 置き換え済みなどで落ちる分を見込んで、広めに引く件数
 _FETCH = 30
 _TITLE_LIMIT = 80
+# 1回の応答の先頭に並べる欄の数（新しい方から）。残りは、返した分だけ続きが出る
+SHOWN_LIMIT = 6
+# 初めて見せてからこの時間を過ぎた欄は、もう求めない（ターンの終わりを知らせない窓で出し続けないため）
+ASK_SECONDS = 3600
 
 _HOW_TO_RELATE = (
     "返し方: supersede（置き換える。この決定で古い方はもう使わない。返すと置き換えの印が張られ、後の窓には新しい方だけが渡る）・"
     "compatible（並び立つ。両方とも有効のまま）・off_target（関係ない。別の話）。古い決定の一部だけを変えるなら、"
     "supersede にすると残りの部分まで無効になるので compatible で返し、変えた所を reason に書く。"
-    "人が決めた古い決定を、人が変えると言っていないのに supersede にはしない。人の言葉から決められないときだけ、人に1つ聞く"
+    "人が決めた古い決定は、書いた決定にも人が決めた印が無ければ supersede にできない。人の言葉から決められないときだけ、人に1つ聞く"
+)
+_HOW_SHORT = (
+    f'返し方: reply_warning(warning_id=<番号>, verdict="{RELATION_FORMAT}", reason="<1文>")。'
+    "順に 置き換える・並び立つ（一部だけ変えるときも）・関係ない"
 )
 
 _LIVING = """
@@ -87,8 +95,12 @@ def open_choices(
     human_voice: bool,
     writer_session_id: str | None,
     exclude_ids: list[int],
+    explain: bool = True,
 ) -> dict | None:
-    """近い決定ごとに返事の欄を置き、書いた応答に載せる控えを返す（commit は呼び出し元）。候補が無ければ None。"""
+    """近い決定ごとに返事の欄を置き、書いた応答に載せる控えを返す（commit は呼び出し元）。候補が無ければ None。
+
+    explain: 窓の識別が無い呼び出しに返す文に、返し方の説明まで入れるか（同じ応答の2件目からは要らない）。
+    """
     near = find_near(conn, decision_id, topic_id, embedding, exclude_ids)
     if not near:
         return None
@@ -121,7 +133,7 @@ def open_choices(
         "candidates": [
             {"warning_id": i["warning_id"], "decision_id": i["near"]["decision_id"], "title": i["near"]["title"]} for i in items
         ],
-        "note": render(items) if writer_session_id is None
+        "note": render(items, explain=explain) if writer_session_id is None
         else f'1件ずつ reply_warning(warning_id=<番号>, verdict="{RELATION_FORMAT}", reason="<1文>") で関係を返す',
     }
 
@@ -132,15 +144,35 @@ def describe(conn: sqlite3.Connection, decision_id: int) -> dict:
         "WHERE a.promoted_decision_id = d.id AND a.decided_by = 'human') FROM decisions d WHERE d.id = ?",
         (decision_id,),
     ).fetchone()
-    title = " ".join(title.split())
     return {
         "decision_id": decision_id, "created_at": created_at, "human": bool(human),
-        "title": title if len(title) <= _TITLE_LIMIT else title[: _TITLE_LIMIT - 1] + "…",
+        "title": _short(title),
     }
 
 
-def render(items: list[dict]) -> str:
-    """近い決定との関係を求める文。items の near は describe の形。"""
+def _short(title: str) -> str:
+    title = " ".join(title.split())
+    return title if len(title) <= _TITLE_LIMIT else title[: _TITLE_LIMIT - 1] + "…"
+
+
+def to_show(items: list[dict]) -> list[dict]:
+    """返事待ちのうち、この応答で見せる分。近い決定の欄は、もう求めない分と SHOWN_LIMIT を超える古い分を落とす。"""
+    shown = [i for i in items if i.get("near") and not i["near"].get("quiet")][-SHOWN_LIMIT:]
+    return [i for i in items if not i.get("near") or i in shown]
+
+
+def render(items: list[dict], *, explain: bool = True) -> str:
+    """近い決定との関係を求める文。items の near は describe の形。
+
+    全部がもう見せた欄なら、読み方と返し方の説明を省いた短い形にする。
+    """
+    if all(it.get("delivered") for it in items):
+        return "\n".join([
+            f"⚠️ [近い決定との関係] まだ関係を返していない決定が{len(items)}件あります。",
+            *(f'  警告{it["warning_id"]}: 書いた「{_short(it["decision_title"])}」と'
+              f'「{it["near"]["title"]}」{"（人が決めた）" if it["near"]["human"] else ""}（id {it["near"]["decision_id"]}）' for it in items),
+            _HOW_SHORT,
+        ])
     lines = [
         f"⚠️ [近い決定との関係] あなたが書いた決定に近く、まだ有効な決定が{len(items)}件あります。"
         "読んで、1件ずつ reply_warning で関係を返してください。"
@@ -150,15 +182,35 @@ def render(items: list[dict]) -> str:
         near = it["near"]
         if it["decision_id"] != last:
             last = it["decision_id"]
-            lines.append(f'- 書いた決定「{it["decision_title"]}」')
+            lines.append(f'- 書いた決定「{_short(it["decision_title"])}」')
         who = "人が決めた・" if near["human"] else ""
         lines.append(
             f'  警告{it["warning_id"]}: 「{near["title"]}」（{who}{warning_service._local_time(near["created_at"])}。'
             f'読む: get_by_ids(items=[{{"type": "decision", "id": {near["decision_id"]}}}])）'
             f' → reply_warning(warning_id={it["warning_id"]}, verdict="{RELATION_FORMAT}", reason="<1文>")'
         )
-    lines.append(f"{_HOW_TO_RELATE}。reply_warning が読み込まれていなければ ToolSearch で読み込みます。")
+    if explain:
+        lines.append(f"{_HOW_TO_RELATE}。reply_warning が読み込まれていなければ ToolSearch で読み込みます。")
     return "\n".join(lines)
+
+
+def check_reply(conn: sqlite3.Connection, warning_id: int, verdict: str, session_id: str | None) -> None:
+    """欄に返せる返事か。「置き換える」は古い決定を無効にするので、番号の取り違えと人の決定をここで断る。"""
+    decision_id, near_id, writer, human_voice = conn.execute(
+        "SELECT decision_id, near_decision_id, session_id, human_voice FROM warnings WHERE id = ?", (warning_id,)
+    ).fetchone()
+    if verdict not in RELATIONS:
+        raise ValueError(f"近い決定との関係は {', '.join(RELATIONS)} のどれかで返す")
+    if session_id is None and writer is not None:
+        raise ValueError("この欄に返せるのは決定を書いた窓だけ")
+    if verdict == "supersede" and describe(conn, near_id)["human"] and not (
+        human_voice or describe(conn, decision_id)["human"]
+    ):
+        raise ValueError(
+            "古い方は人が決めた決定で、書いた決定には人が決めた印が無いので、置き換えられない。人が変えると言ったのなら、"
+            'ask={"decided_by": "human", ...} を付けて決定を書き直し、'
+            f"supersedes=[{decision_id}, {near_id}] を入れる。言っていないなら compatible で返すか、人に聞く"
+        )
 
 
 def apply_reply(

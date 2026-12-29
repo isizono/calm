@@ -295,3 +295,90 @@ def test_record_only_caller_is_not_asked(monkeypatch):
     result = _call("add_decisions", {"items": [{"topic_id": topic, "decision": "後", "reason": "r"}]})
 
     assert "near_decisions" not in result["created"][0]
+
+
+HUMAN = {"decided_by": "human", "question": "どうする？", "chosen": "この形"}
+
+
+def test_human_decision_is_replaced_only_by_a_human_decision():
+    topic = _topic()
+    old = _old(topic, "人の決めた形", ask=HUMAN)
+
+    (by_claude,) = _write(topic, "Claudeの決めた形")
+    wid = by_claude["near_decisions"]["candidates"][0]["warning_id"]
+    with pytest.raises(ValueError, match=rf"supersedes=\[{by_claude['decision_id']}, {old}\]"):
+        _reply(wid, "supersede")
+    assert not _replaced(by_claude["decision_id"], old)
+    _reply(wid, "compatible")
+
+    (by_human,) = _write(topic, "人が変えた形", ask=HUMAN)
+    slot = {c["decision_id"]: c["warning_id"] for c in by_human["near_decisions"]["candidates"]}
+    assert _reply(slot[old], "supersede")["supersedes"] == [old]
+
+
+def test_unidentified_caller_cannot_reply_to_another_windows_slot():
+    topic = _topic()
+    old = _old(topic, "前")
+    (created,) = _write(topic, "後")
+
+    with pytest.raises(ValueError, match="決定を書いた窓だけ"):
+        _reply(created["near_decisions"]["candidates"][0]["warning_id"], "supersede", session=None)
+    assert not _replaced(created["decision_id"], old)
+
+
+def test_asking_stops_after_one_more_time_once_the_turn_ended():
+    topic = _topic()
+    _old(topic, "前")
+    (created,) = _write(topic, "後")
+    _head()
+    _sql("UPDATE warnings SET delivered_at = datetime('now', '-300 seconds'), "
+         "last_shown_at = datetime('now', '-300 seconds')")
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.count_unanswered(conn, ["win"], None)
+        conn.commit()
+    _sql("UPDATE warnings SET missed_at = datetime('now', '-200 seconds')")
+
+    assert "「前」" in _head()
+    assert _head() == ""
+    wid = created["near_decisions"]["candidates"][0]["warning_id"]
+    assert _reply(wid, "compatible")["verdict"] == "compatible"
+
+
+def test_asking_stops_by_time_when_the_end_of_the_turn_is_unknown():
+    topic = _topic()
+    _old(topic, "前")
+    _write(topic, "後")
+    assert _head() != ""
+    _sql("UPDATE warnings SET delivered_at = datetime('now', '-61 minutes')")
+
+    assert _head() == ""
+
+
+def test_repeated_question_is_short_and_bounded():
+    topic = _topic()
+    for i in range(3):
+        _old(topic, f"前{i}")
+    created = []
+    for i in range(5):
+        created += add_decisions(
+            [{"topic_id": topic, "decision": f"後{i}" + "長い本文" * 500, "reason": "r"}],
+            caller_session_id="win", ask_relations=True,
+        )["created"]
+
+    first, again = _head(), _head()
+
+    limit = near_decision_service.SHOWN_LIMIT
+    newest = [c["warning_id"] for c in created[-1]["near_decisions"]["candidates"]]
+    assert all(f"警告{w}:" in first for w in newest)
+    assert first.count("  警告") == again.count("  警告") == limit
+    assert len(first) < 3000 and len(again) < 1500
+
+
+def test_unidentified_batch_explains_how_to_reply_once():
+    topic = _topic()
+    _old(topic, "前")
+
+    notes = [c["near_decisions"]["note"] for c in _write(topic, "後1", "後2", session=None)]
+
+    assert ["返し方:" in n for n in notes] == [True, False]
+    assert all("reply_warning(warning_id=" in n for n in notes)
