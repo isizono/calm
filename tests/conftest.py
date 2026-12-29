@@ -163,6 +163,14 @@ def _quiet_checkin_housekeeping(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_server_version(monkeypatch):
+    """起動の処理を通るテストが入れたサーバーの版を、後のテストのcheck_inの応答に残さない。"""
+    from src.services import checkin_notices_service
+
+    monkeypatch.setattr(checkin_notices_service, "server_version", None)
+
+
+@pytest.fixture(autouse=True)
 def _enable_telemetry(monkeypatch):
     """利用の記録は既定で無効なので、テスト中は有効にする。既定値を検証するテストは個別に外す。"""
     monkeypatch.setenv("CALM_TELEMETRY", "1")

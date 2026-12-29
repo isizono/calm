@@ -26,7 +26,7 @@ from src import beta, config_registry
 from src.config import CHECKIN_TAG_NOTES_CAP_CHARS
 from src.db import get_connection, get_db_path
 from src.env_compat import env_get
-from src.infra.server_version import running_version
+from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import get_caller_session_id
 from src.services import (
     activity_service,
@@ -488,24 +488,10 @@ HTTP_STATELESS = True
 _SERVER_STARTED_AT = datetime.now(UTC)
 
 
-def _version_id_for_root(root: Path) -> str | None:
-    """`root`のディレクトリ名を版識別子として返す。
-
-    プラグインキャッシュ配置では`.../plugins/cache/<marketplace>/<plugin>/<version>/`の
-    versionディレクトリ名がこれに当たり、installed_plugins.jsonのエントリと
-    直接比較できる。gitチェックアウト（開発用worktree含む）から直接実行して
-    いる場合はディレクトリ名がバージョンを意味しないため、Noneを返す
-    （呼び出し側は版不明として扱う）。
-    """
-    if (root / ".git").exists():
-        return None
-    return root.name
-
-
 # サーバー自身の起動元ルートと版識別子（/health で返す。起動中は不変なので
 # 一度だけ計算する）
 _SERVER_ROOT = Path(__file__).resolve().parent.parent
-_SERVER_VERSION_ID = _version_id_for_root(_SERVER_ROOT)
+_SERVER_VERSION_ID = version_id_for_root(_SERVER_ROOT)
 
 # セッション管理（HTTPモードで使用）
 _session_manager = None

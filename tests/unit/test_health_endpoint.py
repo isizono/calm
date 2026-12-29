@@ -9,7 +9,8 @@ import json
 import pytest
 from starlette.requests import Request
 
-from src.main import _version_id_for_root, health
+from src.infra.server_version import version_id_for_root
+from src.main import health
 
 
 @pytest.fixture
@@ -52,20 +53,20 @@ class TestHealthEndpoint:
         assert body["uptime_sec"] >= 0
 
     def test_includes_version_key(self, fake_request):
-        """versionキー自体は常に含む（値はNoneの場合がある。_version_id_for_root参照）"""
+        """versionキー自体は常に含む（値はNoneの場合がある。version_id_for_root参照）"""
         response = asyncio.run(health(fake_request))
         body = json.loads(response.body)
         assert "version" in body
 
 
 class TestVersionIdForRoot:
-    """版識別子の導出(_version_id_for_root)の分岐を検証する。"""
+    """版識別子の導出(version_id_for_root)の分岐を検証する。"""
 
     def test_returns_directory_name_when_not_a_git_checkout(self, tmp_path):
         version_dir = tmp_path / "4a4a61c14dde"
         version_dir.mkdir()
 
-        assert _version_id_for_root(version_dir) == "4a4a61c14dde"
+        assert version_id_for_root(version_dir) == "4a4a61c14dde"
 
     def test_returns_none_when_git_checkout(self, tmp_path):
         """gitチェックアウト(worktree含む)から直接実行している場合は版不明として扱う"""
@@ -73,4 +74,4 @@ class TestVersionIdForRoot:
         repo_root.mkdir()
         (repo_root / ".git").mkdir()
 
-        assert _version_id_for_root(repo_root) is None
+        assert version_id_for_root(repo_root) is None
