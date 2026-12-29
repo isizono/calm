@@ -35,6 +35,7 @@ from src.infra.session_identity import (
 )
 from src.services import (
     activity_service,
+    ask_lines,
     ask_service,
     backup_service,
     breach_service,
@@ -656,7 +657,7 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
+          recommended, chosen, answer=人の言葉そのまま}。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
@@ -2890,20 +2891,24 @@ def get_mechanism_status(name: str | None = None, days: int = mechanism_status_s
 
 
 @mcp.tool()
-def find_answers(question: str) -> dict:
+def find_answers(question: str, ask_type: str | None = None) -> dict:
     """Choose: ユーザーに質問する前に、記録で答えが分からないか確かめたいとき（find answers in records before asking）。
 
     質問の文から、答えになりそうな決定・資材・ログ・活動を最大5件（人が答えた決定が先、ほかは新しい順）と、
     同じ語の問いに過去に出た判断（誰が選んだか等）を返す。
-    語の一致で決定論的に引く。答えが分かれば聞かずに進める。
+    語の一致で決定論的に引く。答えが分かれば聞かずに進める。ask_type（add_ask参照）を渡すと、その型を人に聞くか（ask_line）も返す。
 
     Returns:
         {concepts, records: [{type, id_raw, title, updated_at, matched, excerpt}], past_judgments?,
-        not_checked?}
+        not_checked?, ask_line?}
     """
+    if (type_error := ask_lines.check_type(ask_type)) is not None:
+        return type_error
     conn = get_connection()
     try:
         result = coverage_line.for_find_answers(wait_evidence_service.find_answers(conn, question))
+        if ask_type is not None:
+            result["ask_line"] = ask_lines.preview(conn, ask_type)
         first_write_service.settle(get_caller_session_id())
         return result
     finally:
@@ -2926,39 +2931,40 @@ def add_ask(
     notify: bool = True,
     condition_ids: list[int] | None = None,
     recommended: str | None = None,
+    ask_type: str | None = None,
+    risks: list[str] | None = None,
 ) -> dict:
     """人間にしか決められない判断を問いとして1件積む（add an ask）。答え待ちの間、blocksで指定したactivityを止める。
 
     離席中・セッション跨ぎでしか答えられない判断に限る（その場で答えられるなら聞いてdecisionにする）。
-    question/contextは`ask-compose` skillで組み立てる（kind="meta"は`ask-distill`/`ask-watch`に従い直接呼ぶ）。
+    question/contextは`ask-compose` skillで組み立てる（kind="meta"は直接呼ぶ）。
+    人がおすすめに任せてきた型の問いは、積まずにおすすめで答え済みにして返す（status: "answered"。next_stepに従う）。
 
-    同じ問い（正規化後のquestionが一致）がopenで既にあれば新規行を作らずoccurrence_countを+1する
-    （blocks・要求元は追記、contextは上書き、kind/choicesは初回値を保持）。open以外の同一問いは新規行になる。
-    similar_asksで同型の問いに一貫した裁定が続いていれば、
-    `ask-distill` skillでメタaskの起票を検討する。
-
-    notify=Trueなら回答・処理済みでCALMのhookがこのセッションを起こす（Monitor不要、正はpull）。
+    同じ問いがopenで既にあればoccurrence_countを+1する（blocksは追記、contextは上書き、ほかは初回値）。
 
     Args:
         question: 問い本文（空不可、500字以内）
         tags: タグ配列（必須。`domain:`タグを1つ以上含む）
-        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須、kind="meta"は省略可。
-            存在するactivityに限り、全てcompletedならエラー
+        blocks: 止めるactivityのid一覧。kind="ask"では1件以上必須（全てcompletedならエラー）
         kind: "ask"（既定）|"meta"（メタask）
         context: 背景（8000字以内）
-        choices: 選択肢テンプレート（最大3件、各100字以内）。回答自体は自由文字列のまま
-        notify: Falseで通知・hookによる待機・起床をしない（後からresolve_ask(action="unsubscribe")でも外せる）
-        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。渡すとそれらを
-            このaskに結ぶ。省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
+        choices: 選択肢（最大3件、各100字以内）
+        notify: 回答でhookがこのセッションを起こす。Falseで通知・待機・起床をしない
+        condition_ids: この問いで答えを待つ既存のgoal条件（open・actor="human"・未束縛）のid。
+            省略時はblocksの作業のgoalごとに、問いを文にした人の条件を足して結ぶ（2.35節）
         recommended: 推奨（choicesがあればそのどれか）
+        ask_type: 問いの型（kind="ask"で必須、迷えばdesign_core）。merge|cleanup|proceed（着手・続行）|naming（命名・言い回し）|
+            design_detail|design_core（設計の根っこ）|taste（好み・見た目）|outside（外部・お金・私生活）|fact（事実の確認）
+        risks: irreversible|external（外への連絡・個人情報）|costのうち当てはまるもの。無ければ[]（省くと必ず人に聞く）
 
     Returns:
-        成功時: {id, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
-        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint。similar_*は
-        各最大3件、embedding不調時は空）
-        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。作成後の失敗は"id"も
-        含み（askは作成済み・タグは空）、同じquestionで再度add_askすればタグ解決が再試行される
+        成功時: {id, ask_line, deduped, occurrence_count, goal_conditions, notify_path, similar_precedents, similar_asks}
+        （goal_conditionsは結んだ人の条件。goalの無い作業にはgoal_unlinked・goal_hint）
+        失敗時: {"error": {"code": "VALIDATION_ERROR", "message": ...}}。"id"付きなら
+        作成済みで、同じquestionの再実行でタグだけ付け直す
     """
+    if (type_error := ask_lines.check_type(ask_type, kind=kind, required=True)) is not None:
+        return type_error
     return ask_service.add_ask(
         question,
         blocks,
@@ -2970,6 +2976,8 @@ def add_ask(
         notify=notify,
         condition_ids=condition_ids,
         recommended=recommended,
+        ask_type=ask_type,
+        risks=risks,
     )
 
 
@@ -2998,7 +3006,7 @@ def get_asks(
         ids: このask idだけに絞る（他フィルタとAND）。状態を問わず引くならstatus=nullも指定する
         limit: 件数上限（既定20、最大100）
         offset: 取得開始位置
-        include_stats: Trueでstatus別クロス集計と直近30日サマリを付与
+        include_stats: Trueでstatus別・型別の集計と直近30日サマリを付与
         order: "recent"（既定、最後に積まれた順）|"importance"（人に見せる順。動いている作業を止めている
             通常のaskが先頭、次に同じ問いが積まれた回数の多い順）。人に一度に見せる件数はget_configの
             ask_presentation.show_limitで、importanceの先頭からその件数を見せ、残りは件数だけにする
@@ -3010,9 +3018,6 @@ def get_asks(
         state}]。回答を決定に残すときadd_decisionsのresolvesに渡す）を持つ。作業が全部閉じた
         open askにはobsolete_hint（見せる前に要否判断）。
         失敗時: {"error": {"code": ..., "message": ...}}
-
-    既知の制約: このツールを直接呼んでもhookの通知消費済みマーク（tracked_ask_ids）は更新されないため、
-    同じ回答が次のUserPromptSubmitでもう一度表示されることがある。
     """
     result = ask_service.get_asks(
         status=status,
@@ -3101,8 +3106,7 @@ def resolve_ask(
     - withdraw: open askを取り下げblockを外す（誤り・判例で自己裁定）。用済みのask
       （作業が全部閉じた・決定で済んだ・重複）は聞かずobsolete=Trueで閉じる
     - reopen: 取り下げたaskをblockごとopenへ
-    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）。要求元セッションが
-      2件以上のaskは拒否
+    - unsubscribe: 以後の回答・dismissで通知・hook起床をしない（pullでは見える）
     詳細はdocs/spec/mcp-tools.mdの2.35節。
 
     Args:
@@ -3110,7 +3114,7 @@ def resolve_ask(
         decision_id / decided_by: answerで任意。答えた決定と誰が決めたか（human|claude）
         verdict: triageで必須
         decision / reason / topic_id: promoteで必須（生成するdecisionの内容・理由・トピック）。
-            title（35字以内）・tagsは任意。reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
+            reasonはwithdrawの取り下げ理由（必須。自己裁定なら根拠）にも使う
         dismiss_reason: dismissで必須。見送り理由
 
     Returns:
@@ -3349,7 +3353,7 @@ async def http_answer_ask(request: Request) -> JSONResponse:
     if isinstance(answer_body, JSONResponse):
         return answer_body
     result = ask_service.answer_ask(
-        ask_id, answer_body, session_id="dashboard", decided_by="human"
+        ask_id, answer_body, session_id=ask_service.DASHBOARD_SESSION_ID, decided_by="human"
     )
     return _ask_result_response(result, "http_answer_ask")
 
@@ -3366,7 +3370,7 @@ async def http_withdraw_ask(request: Request) -> JSONResponse:
     reason = await _read_string_field(request, "reason")
     if isinstance(reason, JSONResponse):
         return reason
-    result = ask_service.withdraw_ask(ask_id, reason, session_id="dashboard")
+    result = ask_service.withdraw_ask(ask_id, reason, session_id=ask_service.DASHBOARD_SESSION_ID)
     return _ask_result_response(result, "http_withdraw_ask")
 
 
@@ -3384,7 +3388,7 @@ async def http_dismiss_ask(request: Request) -> JSONResponse:
     if isinstance(dismiss_reason, JSONResponse):
         return dismiss_reason
     result = ask_service.triage_ask(
-        ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id="dashboard"
+        ask_id, "dismiss", dismiss_reason=dismiss_reason, session_id=ask_service.DASHBOARD_SESSION_ID
     )
     return _ask_result_response(result, "http_dismiss_ask")
 

@@ -211,7 +211,7 @@ def add_decisions(
         }
 
     # ask_service は decision_service を import しているため遅延 import にする
-    from src.services import ask_service
+    from src.services import ask_lines, ask_service
 
     created: list[dict[str, Any]] = []
     errors = []
@@ -365,6 +365,13 @@ def add_decisions(
                     )
                     if judgment else []
                 )
+                # 人が、聞かずにおすすめで決めたことを直したなら、その型をまた人に聞く側に戻す
+                asking_again = (
+                    ask_lines.record_correction_with_conn(
+                        conn, decision_id, [j["ask_id"] for j in judged_asks], judgment["chosen"]
+                    )
+                    if judgment and judgment["decided_by"] == "human" else []
+                )
 
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
@@ -430,6 +437,8 @@ def add_decisions(
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if asking_again:
+                    created_item["asking_again"] = asking_again
                 if supersedes:
                     created_item["supersedes"] = supersedes
                     if pins_transferred:
