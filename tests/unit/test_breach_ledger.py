@@ -9,7 +9,11 @@ import contextlib
 import pytest
 
 import src.services.embedding_service as emb
-from hooks.breach_cue import breach_cue_text, match_breach, unreturned_breach_line
+from hooks.breach_cue import (
+    breach_cue_text,
+    match_breach,
+    unreturned_breach_line,
+)
 from src.db import get_connection
 from src.services import breach_service
 from src.services import signal_service as ss
@@ -49,8 +53,16 @@ def _activity(title: str = "CSVの書き出しを足す") -> int:
     [
         ("それ前にも言ったよ。区切りはセミコロン", "precedent_miss"),
         ("さっき言ったじゃん", "precedent_miss"),
+        ("区切りはさっき答えたよ", "precedent_miss"),
+        ("宛先は昨日伝えたじゃん", "precedent_miss"),
+        ("保存先はもう決めたはず", "precedent_miss"),
+        ("何度も答えさせないで", "precedent_miss"),
+        ("また同じ質問？", "precedent_miss"),
+        ("宛先は記録に書いてあるから聞かないで", "precedent_miss"),
         ("それ勝手に決めないで", "custom:silent_decision"),
+        ("列の名前を勝手に変えてる", "custom:silent_decision"),
         ("それ前と逆だよね", "custom:human_found_conflict"),
+        ("さっき言ってたことと違う", "custom:human_found_conflict"),
     ],
 )
 def test_match_breach_finds_kind_from_human_phrase(prompt, kind):
@@ -60,6 +72,25 @@ def test_match_breach_finds_kind_from_human_phrase(prompt, kind):
 def test_match_breach_ignores_ordinary_request():
     assert match_breach("CSVの書き出し、ヘッダー行も付けて") is None
     assert match_breach(None) is None
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "前に伝えたとおり直して",
+        "さっき言ったやつをコミットして",
+        "前に言った件の続きをやって",
+        "番号は勝手に決めていいよ",
+        "古い出力は勝手に消して",
+        "そこは勝手に進めちゃって",
+        "前と違って読みやすくなった",
+        "前と違うやり方で書いて",
+        "期限を決めたら教えて",
+        "名前に言った人の列を足して",
+    ],
+)
+def test_match_breach_ignores_go_ahead_permission_and_praise(prompt):
+    assert match_breach(prompt) is None
 
 
 def test_breach_cue_text_asks_window_to_record_with_route():
