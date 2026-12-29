@@ -397,7 +397,8 @@ _HOW = {
     ),
     "C": (
         "同じ問いを人に聞く前に確かめが入るようにする。write_feedback_entry(timing=\"output\", strength=\"notify\") で、"
-        "その問いの語が自分の出力に出たら find_answers を引いて earlier の記録を使う、と知らせる"
+        "その問いの語が自分の出力に出たら find_answers を引いて earlier の記録を使う、と知らせる。"
+        "examples の hit に実際に聞いた文を入れる"
     ),
 }
 

@@ -379,3 +379,14 @@ def temp_db(_temp_db_template):
         if "DISCUSSION_DB_PATH" in os.environ:
             del os.environ["DISCUSSION_DB_PATH"]
         env_pop("CALM_DB_PATH")
+
+
+@pytest.fixture
+def lessons_without_examples(monkeypatch):
+    """教訓の例を求めずに書けるようにする。例の検査が主題でないテストで、任意の条件の教訓を用意するためのもの。
+
+    例の検査そのものは tests/unit/test_feedback_scenes.py で確かめる。
+    """
+    from src.services import feedback_service
+
+    monkeypatch.setattr(feedback_service, "_examples_json", lambda examples, condition, timing: None)
