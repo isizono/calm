@@ -149,6 +149,7 @@ graph TB
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
+- `src/services/lost_ask_service.py`: 断られた`add_ask`と、問いの無い人待ちの控え（`lost_asks`）。残す・片づいたか決める・見せる文を作る・数える。応答への出し入れは`src/middleware/lost_ask_middleware.py`
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
@@ -190,11 +191,12 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | hookファイル | 発火タイミング（matcher） | 主な仕事 |
 |---|---|---|
 | `hooks/hook_state.py`（`clear`サブコマンド） | SessionStart（`*`） | 前セッションの状態ファイルをクリア（compact時はcheck-in先などを残す） |
-| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置とtranscript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
+| `hooks/session_start_hook.py` | SessionStart（Claude Codeは`compact`、Codexは`*`） | compact時はcheck-in中のアクティビティの立ち位置・記録に結ばれていない人の言葉・transcript pathの表示。Codexでは常時の振る舞いの全文と、それ以外の題の一覧（9,000バイトを超えるときは件数だけ）も出す |
 | `hooks/sanitize_backfill_hook.py` | SessionStart（`*`） | 直近transcriptの差分backfill（生ID参照を`{{cite:...}}`へ変換） |
 | `hooks/recorder_session_hook.py` | SessionStart（`*`） | /clear・resumeで用済みになった古い記録役を止める。記録役を起動はしない（記録役は長い作業の引き継ぎのときだけ、ベータ機能`recorder`を有効にして`scripts/recorder.py start`で明示的に付ける） |
-| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入 |
-| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める |
+| `hooks/user_prompt_submit_hook.py` | UserPromptSubmit（`*`） | 未消費nudge・ask通知の system-reminder 注入。人の発話の控えと、結ばれていない言葉の1行の確かめ（`hooks/human_words_hook.py`、ベータ機能`human-words`） |
+| `hooks/human_words_hook.py` | PostToolUse（Claude Codeの`AskUserQuestion`） | 選択肢の画面で人が選んだ答えを、問いと一緒に控える（ベータ機能`human-words`を有効にしたときだけ） |
+| `hooks/feedback_hook.py` | UserPromptSubmit・PreToolUse・PostToolUseFailure（いずれも`*`） | フィードバック機構（1ファイルで3イベントを処理）。PreToolUseでは、前に配った教訓の結末（やめた・直した・そのまま）も決める。Codexには`PostToolUseFailure`が無いので、UserPromptSubmit・PreToolUseがtranscriptから前回以降の失敗を読み、ツール失敗の教訓を1手遅れで届ける |
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |

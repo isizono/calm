@@ -23,7 +23,11 @@ class TestAddAskUsesStableSessionIdentity:
         stub = MagicMock(return_value={"id": 1, "deduped": False})
         monkeypatch.setattr(main_module.ask_service, "add_ask", stub)
 
-        main_module.add_ask("q", blocks=[1], tags=["domain:test"], ask_type="merge")
+        main_module.add_ask(
+            "並び順の直しができた。", blocks=[1], tags=["domain:test"], ask_type="merge", to="human",
+            decide="検索の並び順の直しをマージしてよいか", choices=["する", "しない"],
+            effects=["新しい順に出る", "今のまま"], recommended="する", reason="戻せる",
+        )
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"
 

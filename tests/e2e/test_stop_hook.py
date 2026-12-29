@@ -1844,6 +1844,20 @@ class TestCodexHarness:
         # 実発話2ターンのみ → defer turn(3)未到達でapprove（空応答）
         assert result == {}
 
+    @pytest.mark.parametrize(("status", "blocked"), [("completed", True), ("failed", False)])
+    def test_checkin無しで書き換えたら最初の番の終わりでblockされる(self, env_setup, status, blocked):
+        transcript = env_setup["tmp_path"] / "rollout.jsonl"
+        patch = _rollout_user("", 2)
+        patch["payload"]["item"] = {
+            "type": "FileChange", "id": "p1", "status": status, "stdout": "", "stderr": "",
+            "changes": {"/repo/a.py": {"type": "add", "content": "x"}},
+        }
+        _write_transcript([_rollout_user("直して", 1), patch], transcript)
+
+        result = _run_stop_hook(str(transcript), "codex-session-write", self._codex_env(env_setup))
+
+        assert (stop_hook._CHECKIN_MISSING_AFTER_WRITE_MESSAGE in result.get("reason", "")) is blocked
+
 
 class TestCheckinBlockAfterFileWrite:
     """check-inしないままファイルを書き換えたら、猶予を待たずその発言の終わりでblockする"""

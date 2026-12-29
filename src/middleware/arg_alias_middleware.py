@@ -128,7 +128,8 @@ _USAGE: dict[str, tuple[tuple[str, ...], str]] = {
     ),
     "add_ask": (
         ("question", "tags"),
-        'add_ask(question="...", tags=["domain:x"], ask_type="merge", blocks=[123])（blocks は止める activity の id）',
+        'add_ask(question="...", tags=["domain:x"], ask_type="merge", blocks=[123], to="human", decide="...", '
+        'choices=["...", "..."], effects=["...", "..."], recommended="...", reason="...")（blocks は止める activity の id）',
     ),
     "add_material": (
         ("title", "content", "tags", "source"),

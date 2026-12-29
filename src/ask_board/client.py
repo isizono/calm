@@ -158,6 +158,11 @@ class _Unreachable(Exception):
         self.reason = reason
 
 
+def not_in_inbox(result: dict) -> int:
+    """一覧の応答から、受け箱に入らなかった問いの数を読む。数を返さない古いサーバーなら0。"""
+    return int((result.get("not_in_inbox") or {}).get("open", 0))
+
+
 def _is_refused(error: Exception) -> bool:
     """接続そのものを断られた（=サーバーに何も届いていない）か。"""
     if isinstance(error, ConnectionRefusedError):

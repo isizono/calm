@@ -60,7 +60,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | `/scribe` | CALMの記録からドキュメントを生成します |
 | `/db-recovery` | DBデータの異常減少を検知した際に、スナップショットから復旧します |
 | `/restart` | CALMのローカルMCPサーバー・embeddingサーバーを再起動します |
-| `/ask-compose` | `add_ask`のquestion/contextをテンプレートに沿って構成するようガイドします |
+| `/ask-compose` | `add_ask`の宛先・決めること・選択肢・おすすめ・背景の組み立てをガイドします |
 | `/ask-distill` | 繰り返し起票されている同型のaskをまとめてメタaskを起票します |
 | `/ask-answer` | open askを一覧して1件ずつ提示し、回答をresolve_ask(action="answer")で記録します |
 | `/ask-watch` | askストアを継続的に監視し、同型のaskが溜まっていたらメタaskとして起票します |

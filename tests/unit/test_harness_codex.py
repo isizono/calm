@@ -9,6 +9,8 @@ UserMessage・AgentMessage・McpToolCall）に基づく。
 import io
 import json
 
+import pytest
+
 from hooks.hook_transcript import extract_events, extract_last_activity_id
 from src.harness import ClaudeCodeHarness, CodexHarness, select_harness
 
@@ -121,6 +123,11 @@ class TestEmitDiffs:
     def test_transcript_rewriteをサポートしない(self):
         harness, _ = _make()
         assert harness.supports_transcript_rewrite is False
+
+    def test_ツール失敗のhookイベントが無い(self):
+        harness, _ = _make()
+        assert harness.has_tool_failure_hook is False
+        assert ClaudeCodeHarness().has_tool_failure_hook is True
 
     def test_additional_contextは継承したhookSpecificOutput形式(self):
         harness, stdout = _make(hook_event_name="SessionStart")
@@ -308,3 +315,102 @@ class TestSelectHarness:
         monkeypatch.setenv("CALM_HARNESS", "unknown-harness")
         harness = select_harness()
         assert type(harness) is ClaudeCodeHarness
+
+
+# ---------------------------------------------------------------------------
+# コマンド・ファイルの書き換え・失敗（形はCodexの公開ソースのprotocol/src/items.rsに合わせる）
+# ---------------------------------------------------------------------------
+
+
+def _command_item(command: list[str], **overrides) -> dict:
+    return {
+        "type": "CommandExecution", "id": "call-1", "command": command, "cwd": "/repo", "parsed_cmd": [],
+        "source": "agent", "status": "completed", "aggregated_output": "ok\n", "exit_code": 0, **overrides,
+    }
+
+
+def _patch_item(*paths: str, **overrides) -> dict:
+    return {
+        "type": "FileChange", "id": "patch-1", "status": "completed", "stdout": "Success", "stderr": "",
+        "changes": {p: {"type": "update", "unified_diff": "@@", "move_path": None} for p in paths}, **overrides,
+    }
+
+
+def _tool_output(text, type_: str = "custom_tool_call_output") -> dict:
+    return {"timestamp": "t", "type": "response_item", "payload": {"type": type_, "call_id": "c1", "output": text}}
+
+
+def _blocks(raw: dict) -> list[dict]:
+    return CodexHarness.to_entry(raw).content
+
+
+class TestToolItems:
+    @pytest.mark.parametrize(("argv", "script"), [
+        (["/bin/bash", "-lc", "ls | head"], "ls | head"),
+        ([r"C:\pwsh\pwsh.exe", "-NoProfile", "-Command", "dir"], "dir"),
+        ([r"C:\Windows\System32\cmd.exe", "/c", "dir"], "dir"),
+        (["python", "-c", "print(1)"], "python -c 'print(1)'"),
+        (["git", "status"], "git status"),
+    ])
+    def test_コマンドはシェルの起動引数を外してBashになる(self, argv, script):
+        call, result = _blocks(_rollout_item(_command_item(argv)))
+        assert (call["name"], call["input"]) == ("Bash", {"command": script})
+        assert (result["tool_use_id"], "is_error" in result) == (call["id"], False)
+
+    def test_失敗したコマンドは終了コードと出力を持つ(self):
+        _, result = _blocks(_rollout_item(_command_item(
+            ["bash", "-lc", "x"], status="failed", exit_code=127, aggregated_output="x: not found")))
+        assert result["is_error"] is True
+        assert result["content"] == [{"type": "text", "text": "Exit code 127\nx: not found"}]
+
+    @pytest.mark.parametrize("overrides", [
+        {"source": "user_shell"}, {"source": "unified_exec_interaction"}, {"status": "in_progress"},
+    ])
+    def test_エージェントの終わった呼び出しでないコマンドは読まない(self, overrides):
+        assert CodexHarness.to_entry(_rollout_item(_command_item(["bash", "-lc", "x"], **overrides))).kind == "other"
+
+    def test_パッチは書き換えたファイルを全部持つ(self):
+        call, result = _blocks(_rollout_item(_patch_item("/r/b.py", "/r/a.py")))
+        assert (call["name"], call["input"]) == (
+            "apply_patch", {"file_path": "/r/a.py", "file_paths": ["/r/a.py", "/r/b.py"]})
+        assert "is_error" not in result
+
+    @pytest.mark.parametrize("output", [
+        "apply_patch verification failed: no match", [{"type": "input_text", "text": "apply_patch verification failed: no match"}],
+    ])
+    @pytest.mark.parametrize("type_", ["custom_tool_call_output", "function_call_output"])
+    def test_適用前に断られたパッチは失敗として読む(self, output, type_):
+        call, result = _blocks(_tool_output(output, type_))
+        assert (call["name"], result["is_error"]) == ("apply_patch", True)
+        assert result["content"][0]["text"].endswith("no match")
+
+    def test_ほかのツールの返事は読まない(self):
+        assert CodexHarness.to_entry(_tool_output("Exit code: 1\napply_patch verification failed")).kind == "other"
+
+    def test_失敗したMCPの呼び出しはエラー文を持つ(self):
+        item = {**_mcp_item("s", "t", {}), "status": "failed", "error": {"message": "timed out"}}
+        _, result = _blocks(_rollout_item(item))
+        assert (result["is_error"], result["content"]) == (True, [{"type": "text", "text": "timed out"}])
+
+
+class TestFileWriteEvents:
+    @staticmethod
+    def _events(*items: dict) -> list[str]:
+        return [e["e"] for e in extract_events([CodexHarness.to_entry(_rollout_item(i)) for i in items], 1)[0]]
+
+    def test_書き換えの印が付く(self):
+        assert self._events(_patch_item("/r/a.py")) == ["file_write"]
+        assert self._events(_command_item(["bash", "-lc", "sed -i s/a/b/ a.py"])) == ["file_write"]
+        assert self._events(_command_item(["bash", "-lc", "cat a.py"])) == []
+
+    @pytest.mark.parametrize("status", ["failed", "declined"])
+    def test_通らなかった書き換えには付かない(self, status):
+        assert self._events(_patch_item("/r/a.py", status=status)) == []
+
+    def test_全部がclaudeディレクトリの下のときだけ数えない(self):
+        assert self._events(_patch_item("/h/.claude/a.md", "/h/.claude/b.md")) == []
+        assert self._events(_patch_item("/h/.claude/a.md", "/r/b.py")) == ["file_write"]
+
+    def test_失敗したcheck_inはcheck_in済みと数えない(self):
+        item = {**_mcp_item("calm", "check_in", {"activity_id": 1}), "status": "failed", "error": {"message": "x"}}
+        assert self._events(item) == []

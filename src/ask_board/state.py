@@ -78,6 +78,8 @@ class BoardState:
     deadline: float | None = None
     quit_armed: bool = False
     counts: dict[str, int | None] = field(default_factory=dict)
+    # 受け箱に入らなかったと分かっている問いの数
+    not_in_inbox: int = 0
     message: tuple[str, str] | None = None
 
     # ---- 参照 ----

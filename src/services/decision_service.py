@@ -10,6 +10,7 @@ from src.services import (
     conflict_service,
     done_check_service,
     human_voice,
+    human_words_service,
     near_decision_service,
     own_rule_writes,
     subject_service,
@@ -120,7 +121,12 @@ _ITEM_KEYS = (
 
 
 def add_decisions(
-    items: list[dict], caller_session_id: str | None = None, *, open_warnings: bool = True, ask_relations: bool = False
+    items: list[dict],
+    caller_session_id: str | None = None,
+    *,
+    open_warnings: bool = True,
+    ask_relations: bool = False,
+    require_words: bool = False,
 ) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -154,7 +160,9 @@ def add_decisions(
               recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
-              created要素に judged_asks [{ask_id, created}] が付く
+              created要素に judged_asks [{ask_id, created}] が付く。answerは人の言葉そのもの（一部でよい）で、
+              人の言葉の控えがあればそれと照らし、合えばその発言を結ばれたものにして、created要素に
+              quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける
             - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
               結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
               （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
@@ -174,6 +182,8 @@ def add_decisions(
             （呼び出し側が宛先を決めて欄を置くとき）
         ask_relations: Trueなら近い生きた決定ごとに返事の欄を置き、created要素のnear_decisionsに載せる。
             応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
+        require_words: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
+            ask.answer（人の言葉）が無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -231,6 +241,7 @@ def add_decisions(
 
     conn = get_connection()
     try:
+        conversation = human_words_service.caller_conversation(conn, caller_session_id)
         for i, item in enumerate(items):
             conn.execute(f"SAVEPOINT item_{i}")
             try:
@@ -250,6 +261,14 @@ def add_decisions(
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
                 reflect = done_check_service.parse_reflect(item.get("reflect"))
+
+                quote = judgment["answer"] if judgment else None
+                if (
+                    require_words and judgment and quote is None and judgment["decided_by"] == "human"
+                    and not resolves and not answers_asks
+                    and (refused := human_words_service.missing_quote(conn, conversation))
+                ):
+                    raise ValueError(refused)
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -386,6 +405,11 @@ def add_decisions(
                 if supersedes:
                     item_notify.extend(conflict_service.close_questions(conn, supersedes))
 
+                # 人の言葉を控えと照らし、合えばその発言を結ばれたものにする
+                quote_check = (
+                    human_words_service.bind(conn, conversation, "decision", decision_id, quote) if quote else None
+                )
+
                 closed_questions = board_service.close_questions_with_conn(
                     conn, closes_questions, "decision", decision_id, caller_session_id
                 )
@@ -479,6 +503,8 @@ def add_decisions(
                     created_item["answered_asks"] = answered_asks
                     if leftover := conflict_service.leftover_note(conn, decision_id):
                         created_item["conflict_leftover"] = leftover
+                if quote_check:
+                    created_item["quote_check"] = quote_check
                 if item.get("ask") is None:
                     created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)
