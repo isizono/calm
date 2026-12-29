@@ -64,7 +64,7 @@ def _hooks_ran(conn: sqlite3.Connection, row: sqlite3.Row, cli_session_id: str |
 
 
 def current_connection(conn: sqlite3.Connection) -> Connection | None:
-    """いまの呼び出し元のつなぎ方。台帳にまだ無い・会話が分からない窓は、決めつけずにNone。"""
+    """いまの呼び出し元のつなぎ方。台帳にまだ無い・会話が分からない・hookの跡を見分けられない窓は、決めつけずにNone。"""
     from src.middleware import warning_middleware
 
     if is_unidentified_http_caller():
@@ -83,7 +83,12 @@ def current_connection(conn: sqlite3.Connection) -> Connection | None:
     cli_session_id = (resolve_cli_session(session_id) or {}).get("cli_session_id") or row["cli_session_id"]
     if cli_session_id is None:
         return None
-    return Connection(CLAUDE_CODE, hooks_silent=not _hooks_ran(conn, row, cli_session_id), headless=headless)
+    ran = _hooks_ran(conn, row, cli_session_id)
+    if not ran and conn.execute("SELECT 1 FROM feedback_switch WHERE id = 1 AND mode = 'on'").fetchone() is None:
+        # 教訓の配達を切っていると通し番号の跡が残らず、機械の発話で始まった窓・台帳に載る前に人が話した窓を
+        # hookの無い窓と見分けられない
+        return None
+    return Connection(CLAUDE_CODE, hooks_silent=not ran, headless=headless)
 
 
 def limits_line(connection: Connection) -> str:

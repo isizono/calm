@@ -93,6 +93,10 @@ def ensure_version(conn: sqlite3.Connection, kind: str, name: str, body: str) ->
     ).fetchone()
     if row is not None and row["body"] == body:
         return row["version"]
+    if not conn.in_transaction:
+        # 別の呼び出しが同じ版を先に書いていると一意制約で落ちるので、書き込みの鍵を取ってから読み直す
+        conn.execute("BEGIN IMMEDIATE")
+        return ensure_version(conn, kind, name, body)
     version = row["version"] + 1 if row is not None else 1
     conn.execute(
         "INSERT INTO rule_versions (kind, name, version, body) VALUES (?, ?, ?, ?)", (kind, name, version, body)

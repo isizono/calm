@@ -272,7 +272,7 @@ ROWS: tuple[Row, ...] = (
             "hook:Stop:stop_hook.py",
         ),
         works_on=_on(YES, YES, NO, NO),
-        tell="人の止める指示は、次にCALMを呼ぶまで届かない",
+        tell="人の止める指示は、作業の途中では届かない（区切りごとにcheck_inし直して確かめる）",
     ),
     Row(
         "unattended-record", "誰も片づけない答えを、無人の記録へ渡す", HAND,

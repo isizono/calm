@@ -1,5 +1,7 @@
 """条件の表を返す道具・表が変わったときの知らせ・つなぎ方で動かない働きの1行を、道具の呼び出しで見る。"""
 import contextlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastmcp import Client
@@ -110,6 +112,21 @@ async def test_silent_window_is_told_that_hook_rows_do_not_work_here():
     assert here["answer-wakes-worker"] == "no" and here["close-activity"] == "yes"
 
 
+def test_windows_reading_at_the_same_time_all_get_the_table():
+    """新しい版を最初に書くのを取り合っても、道具がエラーを返さず、版も重ならない。"""
+    for round_ in range(5):
+        run("DELETE FROM session_rules")
+        run("DELETE FROM rule_versions")
+        start = threading.Barrier(8)
+
+        def read(_, start=start):
+            start.wait()
+            return handling_table_service.get_table("end")
+
+        with ThreadPoolExecutor(8) as pool:
+            assert [r.get("version") for r in pool.map(read, range(8))] == [1] * 8, round_
+
+
 # ---- 版が変わったときの知らせ ----
 
 
@@ -204,6 +221,15 @@ async def test_other_traces_of_the_same_conversation_count(trace):
 
 
 @pytest.mark.asyncio
+async def test_no_trace_proves_nothing_while_lessons_are_switched_off():
+    """教訓を切るとhookは人の発話の時刻しか残さない。機械の発話で始まった窓を、hookの無い窓と決めつけない。"""
+    run("UPDATE feedback_switch SET mode = 'off'")
+    window(spoke=False)
+    assert LIMITS_KEY not in await call()
+    assert "connection" not in await call("get_handling_table")
+
+
+@pytest.mark.asyncio
 async def test_window_not_known_yet_is_judged_later():
     assert LIMITS_KEY not in await call()
     window("claude_code", cli=None)
@@ -216,7 +242,7 @@ async def test_window_not_known_yet_is_judged_later():
 async def test_remote_window_through_the_launcher(monkeypatch):
     monkeypatch.setattr(warning_middleware, "HOOKS_CARRY_STOPS", False)
     line = (await call())[LIMITS_KEY]
-    assert "遠隔接続" in line and "止める指示は、次にCALMを呼ぶまで届かない" in line
+    assert "遠隔接続" in line and "止める指示は、作業の途中では届かない" in line
     assert LIMITS_KEY not in await call()
 
 
