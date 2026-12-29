@@ -24,7 +24,8 @@ askはその問いだけ読んで判断できるよう、ask-compose skillの形
 - セッションが先に終わった（CLAUDE_PIDが消えた）ら、その時点でaskにする（回答はこの作業で最後に動いた窓が拾う。ask_wake.py）。
   /exit等でhookごと止められた場合は absent_ask_session_end_hook.py が同じことをする
 - 同じセッションが前に自動で作ってまだ開いているaskは、新しいaskを作ったあとで取り下げる
-- 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）
+- 人がセッションに戻って発話したら、開いている自動askを取り下げる（on_user_returned）。
+  その番の終わりまでに答えに結ばれなかった分は、受け箱に戻す（restore_unanswered）
 - 自動で作ったaskは stop-escalation タグと、作ったセッション（first_seen_session_id）で
   見分ける。状態ファイルに持たないので、compact・resumeをまたいでも取り下げられる
 - 待ち時間0は無効。ベータ機能 absent-ask を CALM_BETA で有効にしていなければ動かない
@@ -426,7 +427,8 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
     """このセッションのために自動で作って、まだ開いているaskのid。
 
     同じ問いを別のセッションも待っている（重複としてまとめられた）askは、
-    そちらの待ちを消さないよう除く。
+    そちらの待ちを消さないよう除く。一度下げて受け箱に戻したaskも除く（人が戻るたびに
+    下げて戻すのを繰り返さない。手で積んだaskと同じ扱いにする）。
     """
     import sqlite3
 
@@ -442,7 +444,7 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
             SELECT a.id FROM asks a
             JOIN ask_tags at ON at.ask_id = a.id
             JOIN tags t ON t.id = at.tag_id
-            WHERE a.status = 'open' AND a.first_seen_session_id = ?
+            WHERE a.status = 'open' AND a.reopened_at IS NULL AND a.first_seen_session_id = ?
               AND t.namespace = '' AND t.name = ?
               AND NOT EXISTS (
                   SELECT 1 FROM ask_requesters r
@@ -462,22 +464,30 @@ def open_auto_ask_ids(session_id: str) -> list[int]:
 def _withdraw(ask_ids: list[int], reason: str, session_id: str) -> list[int]:
     """取り下げて、取り下げられたidを返す（回答済み等で取り下げられないものは除く）。
 
-    受け箱から下げるだけで答えは確かめていないので、goalの条件は待ちとして残し、
-    次に人が話したときに知らせられるように控える（hooks/ask_notify_section.py）。
+    受け箱から下げるだけで答えは確かめていないので、goalの条件は待ちとして残す。人が戻って
+    下げたaskは、番の終わりに受け箱へ戻せるように控え、置き換えで残った条件は、次に人が話した
+    ときに知らせられるように控える（hooks/ask_notify_section.py）。
     """
     from src.services import ask_service
 
     done = []
     kept = []
+    returned = {}
     for ask_id in ask_ids:
         result = ask_service.withdraw_ask(ask_id, reason, session_id=session_id, keep_wait=True)
         if "error" not in result:
             done.append(ask_id)
-            kept += [
+            waits = [
                 c["condition_id_raw"]
                 for c in result.get("goal_conditions_closed", [])
                 if c["state"] == "open"
             ]
+            if reason == USER_RETURNED_REASON:
+                returned[ask_id] = waits
+            else:
+                kept += waits
+    if returned:
+        HookState(session_id).add_returned_asks(returned)
     if kept:
         HookState(session_id).add_absent_ask_kept_waits(kept)
     return done
@@ -615,6 +625,57 @@ def on_user_returned(session_id: str) -> None:
     ids = open_auto_ask_ids(session_id)
     if ids:
         HookState(session_id).remove_tracked_ask_ids(_withdraw(ids, USER_RETURNED_REASON, session_id))
+
+
+def _still_unanswered(conn, ask_id: int, condition_ids: list[int]) -> bool:
+    """人が戻って下げたaskが、答えに結ばれず、まだ要るままか。"""
+    row = conn.execute(
+        "SELECT status, withdraw_reason, withdrawn_blocks FROM asks WHERE id = ?", (ask_id,)
+    ).fetchone()
+    if row is None or row["status"] != "withdrawn" or row["withdraw_reason"] != USER_RETURNED_REASON:
+        return False
+    if condition_ids:
+        marks = ",".join("?" * len(condition_ids))
+        waiting = conn.execute(
+            f"SELECT 1 FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id WHERE gc.id IN ({marks}) "
+            "AND gc.state = 'open' AND gc.bound_type IS NULL AND g.closed = 0 LIMIT 1",
+            condition_ids,
+        ).fetchone()
+        if waiting is None:
+            return False
+    # 止めていた作業がどれも閉じていれば、もう要らない問い
+    return conn.execute(
+        "SELECT 1 FROM activities WHERE status != 'completed' AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
+        (row["withdrawn_blocks"] or "[]",),
+    ).fetchone() is not None
+
+
+def restore_unanswered(session_id: str) -> None:
+    """人が戻って下げた自動askのうち、答えに結ばれなかった分を受け箱に戻す（番の終わり・セッションの終わり）。"""
+    if is_remote_connection():
+        return
+    state = HookState(session_id)
+    returned = state.get_returned_asks()
+    if not returned:
+        return
+    from src.db import get_connection
+    from src.services import ask_service
+
+    conn = get_connection()
+    try:
+        waiting = [a for a, conditions in returned.items() if _still_unanswered(conn, a, conditions)]
+    finally:
+        conn.close()
+    restored = []
+    failed = []
+    for ask_id in waiting:
+        result = ask_service.reopen_ask(ask_id, session_id=session_id)
+        if "error" not in result:
+            restored.append(ask_id)
+        elif result["error"]["code"] == "DATABASE_ERROR":
+            failed.append(ask_id)  # 次の番の終わりにもう一度試す
+    state.add_tracked_ask_ids(restored)
+    state.remove_returned_asks([a for a in returned if a not in failed])
 
 
 def _read_int_env(name: str) -> int | None:

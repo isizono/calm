@@ -232,3 +232,65 @@ class TestBuildOpenAskReminderLines:
         HookState(SESSION_ID).add_tracked_ask_ids([r1["id"]])
 
         assert build_open_ask_reminder_lines(SESSION_ID)[1] == [r1["id"]]
+
+
+class TestNearQuestions:
+    """人の発言に近い、まだ答えの出ていない問いを3件まで見せる。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, temp_db, hook_state_dir, disable_embedding):
+        self.act = _make_activity()
+
+    def _ask(self, question: str) -> int:
+        return ak.add_ask(question, tags=["domain:test"], blocks=[self.act])["id"]
+
+    def _lines(self, prompt: str):
+        from hooks.ask_notify_section import build_open_ask_reminder_lines
+
+        return build_open_ask_reminder_lines(SESSION_ID, prompt)
+
+    def test_question_from_another_window_is_shown_when_the_reply_is_near(self):
+        from hooks.ask_notify_section import mark_open_asks_reminded
+
+        near = self._ask("請求書をGmailで先方へ送ってよいか")
+        self._ask("ローカルLLMをKubernetesで動かしてよいか")
+        prompt = "請求書はGmailで送っておいて。" + "ついでに別の話もしたい。" * 6
+
+        lines, ids = self._lines(prompt)
+
+        assert ids == [near]
+        assert "別の窓の問い" in lines[1]
+        mark_open_asks_reminded(SESSION_ID, ids)
+        assert self._lines(prompt) == ([], [])
+
+    def test_unrelated_talk_shows_nothing(self):
+        self._ask("請求書をGmailで先方へ送ってよいか")
+        assert self._lines("観葉植物の水やりを手伝って") == ([], [])
+
+    def test_short_reply_is_read_with_the_request_it_answers(self):
+        near = self._ask("請求書をGmailで先方へ送ってよいか")
+        assert self._lines("Bでいいよ") == ([], [])
+        HookState(SESSION_ID).set_last_request("請求書をGmailで送るか決めてください")
+        assert self._lines("Bでいいよ")[1] == [near]
+
+    def test_only_three_are_listed_and_the_rest_are_counted(self):
+        for i in range(5):
+            self._ask(f"請求書をGmailで送ってよいか（{i}社目）")
+        lines, ids = self._lines("請求書はGmailで送って")
+        assert len(ids) == 3
+        assert len(lines) == 5
+        assert lines[-1].startswith("- ほか2件")
+
+    def test_own_question_told_before_is_shown_again_when_the_reply_is_near(self):
+        from hooks.ask_notify_section import mark_open_asks_reminded
+
+        own = self._ask("請求書をGmailで先方へ送ってよいか")
+        state = HookState(SESSION_ID)
+        state.add_tracked_ask_ids([own])
+        state.add_reminded_open_ask_ids([own])
+        assert self._lines("観葉植物の話")[1] == []
+        lines, ids = self._lines("請求書はGmailで送って")
+        assert ids == [own]
+        assert "別の窓の問い" not in lines[1]
+        mark_open_asks_reminded(SESSION_ID, ids)
+        assert self._lines("請求書はGmailで送って")[1] == []

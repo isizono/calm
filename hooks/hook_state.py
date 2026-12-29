@@ -270,7 +270,41 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
-    # absent_ask_kept_waits: 自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
+    # last_request: 直前の応答で人に頼んだこと（依頼欄の本文）。Stopが書き、次の人の発話が
+    # 「Bでいいよ」のように短いとき、何への返事かを知るのに使う
+
+    def set_last_request(self, request: str | None) -> None:
+        if request:
+            self._write(self._path("last_request"), request)
+        else:
+            self._delete(self._path("last_request"))
+
+    def get_last_request(self) -> str | None:
+        return self._read_str(self._path("last_request"))
+
+    # returned_asks: 人が戻ったので下げた自動askのidと、そのとき残したgoalの条件id。この番の
+    # 終わりまでに答えに結ばれなければStopが受け箱に戻す（compact・resumeでも残す）
+
+    def get_returned_asks(self) -> dict[int, list[int]]:
+        try:
+            value = json.loads(self._read_str(self._path("returned_asks")) or "{}")
+            return {int(k): [int(c) for c in v] for k, v in value.items()}
+        except (ValueError, TypeError, AttributeError):
+            return {}
+
+    def add_returned_asks(self, asks: dict[int, list[int]]) -> None:
+        with self._ask_ids_lock():
+            self._write(self._path("returned_asks"), json.dumps({**self.get_returned_asks(), **asks}))
+
+    def remove_returned_asks(self, ask_ids: list[int]) -> None:
+        with self._ask_ids_lock():
+            left = {k: v for k, v in self.get_returned_asks().items() if k not in ask_ids}
+            if left:
+                self._write(self._path("returned_asks"), json.dumps(left))
+            else:
+                self._delete(self._path("returned_asks"))
+
+    # absent_ask_kept_waits: 新しい依頼で置き換えた自動askを下げて残したgoalの条件id。次の人の発話で一度だけ知らせる
     # （知らせが出力されてから消す。compact・resumeでも残す）
 
     def add_absent_ask_kept_waits(self, condition_ids: list[int]) -> None:
@@ -380,6 +414,18 @@ class HookState:
     # 会話の中で片付いた可能性があるので一度だけ知らせる（hooks/ask_notify_section.py
     # build_open_ask_reminder_lines）。同じaskを発話のたびに出さないための印。compactでは残し、
     # resume（開き直し）では消す。翌日開き直して会話で答えた人のために、もう一度知らせる。
+
+    # near_ask_ids: 人の発言に近い問いとして見せたask_id一覧。発言に近いときは、上の知らせを
+    # 済ませた問いももう一度だけ見せるので、印を分ける
+
+    def get_near_ask_ids(self) -> set[int]:
+        return set(self._read_kept_waits(self._path("near_ask_ids")))
+
+    def add_near_ask_ids(self, ask_ids: list[int]) -> None:
+        if ask_ids:
+            with self._ask_ids_lock():
+                merged = sorted(self.get_near_ask_ids() | set(ask_ids))
+                self._write(self._path("near_ask_ids"), "\n".join(str(a) for a in merged))
 
     def get_reminded_open_ask_ids(self) -> set[int]:
         try:
@@ -589,7 +635,8 @@ class HookState:
         "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
-        "ask_waiter_gen", "reminded_open_ask_ids", "absent_ask_kept_waits",
+        "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
+        "returned_asks", "last_request",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -600,7 +647,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits",
+        "absent_ask_kept_waits", "returned_asks", "last_request",
     })
 
     @classmethod
