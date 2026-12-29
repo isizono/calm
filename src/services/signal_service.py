@@ -232,7 +232,7 @@ def get_signals(
         include_stats: Trueのとき kind×status のクロス集計と直近30日サマリを付与
 
     Returns:
-        {"signals": [...], "total_count": int, "stats": {...} (include_stats時のみ),
+        {"signals": [...], "total_count": int, "stats": {...} (include_stats時のみ。警告があれば warning_outcomes に結末の内訳),
          "next": [{"tool": "get_signals", "args": {"ids": [...], "status": None, "limit": N}}]
          (detail切り詰めが発生した行がある場合のみ)}
         失敗時: {"error": {"code": ..., "message": ...}}
@@ -274,6 +274,7 @@ def get_signals(
 
     conn = get_connection()
     try:
+        _settle_warnings(conn, kind)
         where_parts = []
         params: list[object] = []
         if status is not None:
@@ -418,10 +419,29 @@ def _compute_stats(conn: sqlite3.Connection) -> dict:
     ).fetchall():
         last_period[row["kind"]] = row["c"]
 
-    return {
+    from src.services import warning_service
+
+    stats: dict = {
         "by_kind_status": by_kind_status,
         f"last_{_STATS_RECENT_DAYS}d": last_period,
     }
+    if outcomes := warning_service.outcome_stats(conn):
+        stats["warning_outcomes"] = outcomes
+    return stats
+
+
+def _settle_warnings(conn: sqlite3.Connection, kind: str | None) -> None:
+    """返らない警告を読む前に、閉じたことを知らせてこない窓の分に結末を付ける。失敗しても一覧は返す。"""
+    from src.services import warning_service
+
+    if kind not in (None, warning_service.UNANSWERED_KIND):
+        return
+    try:
+        warning_service.settle_silent(conn)
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        logger.warning("settle_silent failed", exc_info=True)
 
 
 def update_signal(
