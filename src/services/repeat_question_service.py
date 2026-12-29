@@ -248,6 +248,7 @@ def queue(
         )
 
     context = breach_service.fill_activity_id(conn, kind, context, session_id) or context
+    context = breach_service.mark_connection(context) or {}
     if repo := _session_repo(conn, session_id):
         context["repo"] = repo
     if domains := _domains(conn, context.get("activity_id"), keys):
@@ -303,6 +304,10 @@ def _merge(
     if not candidate:
         for key in ("candidate", "route_inferred"):
             merged.pop(key, None)
+    mark = breach_service.WITHOUT_LAUNCHER
+    if not (old.get(mark) and (corrects or context.get(mark))):
+        # 手元の窓も積んだ件は、遠隔だけの申し出に数えない
+        merged.pop(mark, None)
     if reopened:
         fixed = {
             "cause": CAUSES.get(str(old.get("route"))),

@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -50,9 +51,31 @@ def _is_complete_json_line(data: bytes) -> bool:
     """
     try:
         json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         return False
     return True
+
+
+# 末尾から読むときに1回で読む大きさ
+_REVERSE_CHUNK_BYTES = 256 * 1024
+
+
+def _lines_from_end(path: Path) -> Iterator[bytes]:
+    """ファイルの行を、末尾から順に返す。使う側が止めれば、その手前は読まない。"""
+    with open(path, "rb") as f:
+        pos = f.seek(0, os.SEEK_END)
+        parts: list[bytes] = []  # 先頭側がまだ読めていない行の断片（後ろにあるものから順）
+        while pos > 0:
+            size = min(_REVERSE_CHUNK_BYTES, pos)
+            pos -= size
+            f.seek(pos)
+            pieces = f.read(size).split(b"\n")
+            if len(pieces) > 1:
+                yield b"".join([pieces[-1], *reversed(parts)])
+                yield from reversed(pieces[1:-1])
+                parts = []
+            parts.append(pieces[0])
+        yield b"".join(reversed(parts))
 
 
 class ClaudeCodeHarness(Harness):
@@ -157,6 +180,10 @@ class ClaudeCodeHarness(Harness):
         return True
 
     @property
+    def has_tool_failure_hook(self) -> bool:
+        return True
+
+    @property
     def supports_transcript_rewrite(self) -> bool:
         return True
 
@@ -215,20 +242,38 @@ class ClaudeCodeHarness(Harness):
             data = data[: last_nl + 1]
         new_offset = offset + len(data)
 
-        entries: list[TranscriptEntry] = []
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(raw, dict):
-                continue
-            entries.append(self.to_entry(raw))
-
+        entries = [entry for line in data.split(b"\n") if (entry := self._parse_line(line)) is not None]
         return entries, new_offset, offset_reset
+
+    def iter_transcript_entries_reversed(self, path: str) -> Iterator[TranscriptEntry]:
+        p = Path(path).expanduser() if path else None
+        if p is None or not p.exists():
+            return
+        for line in _lines_from_end(p):
+            entry = self._parse_line(line)
+            if entry is not None:
+                yield entry
+
+    def _parse_line(self, line: bytes) -> TranscriptEntry | None:
+        """transcript 1行をエントリにする。JSONのオブジェクトでなければNone。
+
+        行の区切りは改行だけにする（str.splitlinesは、JSONの文字列にそのまま入る
+        U+2028等でも行を割る）。知らない形で正規化できない行は kind="other" にする。
+        ここで例外を出すと、読んだ位置が進まず、以後のhookが毎回同じ行で止まる。
+        """
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        try:
+            raw = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return self.to_entry(raw)
+        except Exception:
+            return TranscriptEntry(kind="other", content=[], raw=raw)
 
     def rewrite_transcript_entry(self, path: str, entry: TranscriptEntry) -> bool:
         # Claude Codeのtranscriptエントリはuuidフィールドで同定する。

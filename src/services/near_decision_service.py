@@ -142,18 +142,28 @@ def open_choices(
     }
 
 
+def decided_by(conn: sqlite3.Connection, decision_id: int) -> str | None:
+    """決定を選んだ側。"human" / "claude" / None（印が無く、分からない。Claude が決めたことではない）。"""
+    marks = {r[0] for r in conn.execute("SELECT decided_by FROM asks WHERE promoted_decision_id = ?", (decision_id,))}
+    return next((by for by in ("human", "claude") if by in marks), None)
+
+
+def may_replace(conn: sqlite3.Connection, decision_id: int, old_id: int, *, human_voice: bool) -> bool:
+    """「置き換える」の返事だけで、decision_id が古い決定 old_id を無効にしてよいか。
+
+    人が決めた（かもしれない）決定を無効にできるのは、人が決めた決定だけ。
+    """
+    return human_voice or decided_by(conn, old_id) == "claude" or decided_by(conn, decision_id) == "human"
+
+
 def describe(conn: sqlite3.Connection, decision_id: int) -> dict:
-    """by は決定を選んだ側。"human" / "claude" / None（印が無く、分からない）。"""
-    title, created_at, human, claude = conn.execute(
-        "SELECT COALESCE(d.title, d.decision), d.created_at, "
-        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'human'), "
-        "EXISTS (SELECT 1 FROM asks a WHERE a.promoted_decision_id = d.id AND a.decided_by = 'claude') "
-        "FROM decisions d WHERE d.id = ?",
-        (decision_id,),
+    """by は決定を選んだ側（decided_by）。"""
+    title, created_at = conn.execute(
+        "SELECT COALESCE(title, decision), created_at FROM decisions WHERE id = ?", (decision_id,)
     ).fetchone()
     return {
         "decision_id": decision_id, "created_at": created_at,
-        "by": "human" if human else "claude" if claude else None,
+        "by": decided_by(conn, decision_id),
         "title": _short(title),
     }
 
@@ -214,16 +224,13 @@ def check_reply(conn: sqlite3.Connection, warning_id: int, verdict: str, session
         raise ValueError(f"近い決定との関係は {', '.join(RELATIONS)} のどれかで返す")
     if session_id is None and writer is not None:
         raise ValueError("この欄に返せるのは決定を書いた窓だけ")
-    if verdict != "supersede" or human_voice:
-        return
-    old_by = describe(conn, near_id)["by"]
-    if old_by == "claude" or describe(conn, decision_id)["by"] == "human":
+    if verdict != "supersede" or may_replace(conn, decision_id, near_id, human_voice=bool(human_voice)):
         return
     rewrite = (
         'ask={"decided_by": "human", ...} を付けて決定を書き直し、'
         f"supersedes=[{decision_id}, {near_id}] を入れる"
     )
-    if old_by == "human":
+    if decided_by(conn, near_id) == "human":
         raise ValueError(
             "古い方は人が決めた決定で、書いた決定には人が決めた印が無いので、置き換えられない。"
             f"人が変えると言ったのなら、{rewrite}。言っていないなら compatible で返すか、人に聞く"

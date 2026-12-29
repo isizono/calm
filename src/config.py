@@ -72,6 +72,17 @@ def telemetry_enabled() -> bool:
     return env_get("CALM_TELEMETRY", "false").lower() in ("true", "1")
 
 
+# --- 目印（セッションが今触っているリポジトリ・ブランチ・ファイル） ---
+def shared_awareness_excluded_repos() -> frozenset[str]:
+    """目印を出さないリポジトリ（小文字のowner/name）。既定は空で、全部出す。
+
+    呼ぶたびに環境変数を読む（launcherとサーバーの両方が読み、テストで差し替えられるように）。
+    """
+    from src.infra.marks_protocol import EXCLUDE_REPOS_ENV, parse_excluded_repos
+
+    return parse_excluded_repos(env_get(EXCLUDE_REPOS_ENV))
+
+
 # --- Search health（search_telemetryの直近記録からの縮退・クエリ拡張停止検知） ---
 # 集計対象ウィンドウ（日数）と、その中で見る最大件数（timestamp降順）
 SEARCH_HEALTH_WINDOW_DAYS: int = int(env_get("CALM_SEARCH_HEALTH_WINDOW_DAYS", "7"))
@@ -112,13 +123,6 @@ HABITS_RULES_EXPORT_ENABLED: bool = env_get("CALM_HABITS_RULES_EXPORT", "1") != 
 PROJECTION_MANIFEST_MAX_ITEMS: int = int(
     env_get("CALM_PROJECTION_MANIFEST_MAX_ITEMS", "30")
 )
-
-# --- Peer coordination ---
-# 既定OFF。ONにすると、boardタグ付きトピックへのadd_logsの応答に関連する
-# 他セッションへの声かけを勧める文言を添え、判定待ちgoalの宛先候補injection
-# （check_in/set_goal/update_goal/judge_goal/update_activity）の推奨文言にも
-# peer-nudgeスキルへの誘導を1行加える。Falseの間は両経路とも応答を変えない
-PEER_NUDGE_ENABLED: bool = env_get("CALM_PEER_NUDGE_ENABLED", "0") == "1"
 
 # --- Direction Layer ---
 # domainごとのactiveな方向性decision(layer:direction)件数がこの値以上になったら
@@ -243,6 +247,11 @@ _REMOVED_SETTINGS: dict[str, str] = {
     "CALM_RECORDER": (
         "記録役の自動起動は廃止した。記録は話しているセッションがその場で書く。"
         "長い作業を引き継ぐときだけ、CALM_BETAにrecorderを入れてscripts/recorder.py startで付ける"
+    ),
+    "CALM_PEER_NUDGE_ENABLED": (
+        "check_inの近傍・掲示板への投稿で他セッションを宛先候補に出す経路は廃止した。"
+        "近くのセッションはcheck_inのenv.nearby_sessionsに、同じものを触っている別のセッションは"
+        "次のツール呼び出しの応答の末尾の知らせに出る"
     ),
 }
 

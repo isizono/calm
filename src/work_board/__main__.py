@@ -49,7 +49,8 @@ def print_list(client: WorkClient, view: str, include_resting: bool, width: int 
     """一覧を文字で出す。端末の無い所で中身を確かめる用。"""
     state = BoardState(view=view, include_resting=include_resting)
     state.set_board(client.board(include_resting))
-    print(f"{VIEW_LABELS[view]}: {len(state.rows)}件")
+    human = f"  本人が答える: {state.human_total}件" if state.human_total is not None else ""
+    print(f"{VIEW_LABELS[view]}: {len(state.rows)}件{human}")
     for row in state.rows:
         item = state.items[row.id]
         line = render.row_line(item, row, width, tree=view == VIEW_TREE, labels=state.kind_labels)

@@ -125,7 +125,7 @@ def test_woken_window_can_reply_and_the_outcome_stays_on_the_row(scene):
     _wait("cli-b", lambda: made.append(_decide(scene)))
     row = _row(made[0], scene["b"])
     with contextlib.closing(get_connection()) as conn:
-        warning_service.reply(conn, row["id"], "conflict", "列の数を決め打ちしている", "win-b")
+        warning_service.reply(conn, row["id"], "conflict", "列の数を決め打ちしている", "win-b", 0)
         conn.commit()
 
     row = _row(made[0], scene["b"])

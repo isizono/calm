@@ -19,6 +19,8 @@ __all__ = [
     "parse_precedent_sections",
     "summarize_precedent",
     "attach_precedent",
+    "parse_evidence",
+    "evidence_missing",
 ]
 
 # 正規の節見出し語彙（行頭に置き、`:` で終える）
@@ -277,3 +279,74 @@ def attach_precedent(item: dict, reason: str | None) -> None:
     parsed = parse_precedent_sections(reason or "")
     if parsed is not None:
         item["precedent"] = summarize_precedent(parsed)
+
+
+# ---- 調べた結果の検証の行（資料の本文） ----
+# `- <結論> / <見た元> / <試した か 記事の主張> / <見た日> [/ 確かめ直す日 <日付>]`
+
+_RECHECK_RE = re.compile(r"確かめ直す日\s*[:：]?\s*(\d{4}-\d{2}-\d{2})")
+# 欄がその語で終わるか区切れるときだけ確かめ方と読む（「試した人のブログ」は見た元、「試した か 記事の主張」は型の写し）
+_BASIS_END = r"(?=$|[\s（(、。,:：])(?!\s*か(?:\s|$))"
+_BASIS_RE = (
+    ("tried", re.compile(r"(自分で)?(試した|動かした|動かして確かめた|確かめた|実測)" + _BASIS_END)),
+    ("claim", re.compile(r"((記事|資料|文書|公式)の(主張|記載|記述)|主張)" + _BASIS_END)),
+)
+_SEEN_RE = re.compile(r"(?:見た日\s*[:：]?\s*)?(\d{4}-\d{2}-\d{2})(?=$|[\s（(、。]|に(?:確認|見|試))")
+_URL_RE = re.compile(r"https?://\S+")
+# URLの中の / では切らないよう、前後に空白のある / だけを区切りにする（全角はいつも区切り）
+_FIELD_SEP_RE = re.compile(r"\s+/\s+|\s*／\s*")
+
+
+def parse_evidence(content: str) -> list[dict]:
+    """検証節の行を、結論ごとの見た元・確かめ方・日付に分ける。
+
+    Returns:
+        [{"raw": str, "source": bool, "basis": "tried" | "claim" | None,
+          "date": str | None, "recheck": str | None}, ...]
+        source は、結論のほかに見た元が書かれているか。検証節が無ければ空リスト。
+    """
+    parsed = parse_precedent_sections(content or "")
+    lines = []
+    for anchor in (parsed or {}).get("verification_anchors") or []:
+        raw = anchor["raw"]
+        recheck = _RECHECK_RE.search(raw)
+        fields = _FIELD_SEP_RE.split(_RECHECK_RE.sub("", raw))
+        # 先頭は結論なので、「試したが動かない」のような結論を確かめ方と読まない
+        parts = [p for f in fields[1:] if (p := f.strip(" *`")) and not p.startswith("確かめ直す")]
+        # 見た元が確かめ方と同じ語のこともある（「公式の記載 / 試した」）ので、後に書かれた方を採る
+        basis, basis_at = next(
+            ((name, i) for i in reversed(range(len(parts))) for name, pattern in _BASIS_RE if pattern.match(parts[i])),
+            (None, None),
+        )
+        rest = [
+            p for i, p in enumerate(parts)
+            if i != basis_at and _DATE_RE.sub("", p).strip(" 　見た日:：()（）")
+        ]
+        seen = [m.group(1) for p in parts if (m := _SEEN_RE.match(p))]
+        if seen:
+            date = seen[-1]
+        else:
+            # 結論・見た元の日付（記事の公開日やURLの中の日付）は見た日ではない。確かめ方の無い、
+            # 決定と同じ自由な書き方の行だけは、書かれた日付をそのまま採る
+            where = parts[basis_at] if basis_at is not None else " ".join(fields[1:]) or fields[0]
+            found = _DATE_RE.search(_URL_RE.sub(" ", where))
+            date = found.group(0) if found else None
+        lines.append({
+            "raw": raw,
+            "source": bool(rest) or "://" in raw,
+            "basis": basis,
+            "date": date,
+            "recheck": recheck.group(1) if recheck else None,
+        })
+    return lines
+
+
+def evidence_missing(line: dict) -> list[str]:
+    """parse_evidence の1行に欠けている物の名前。"""
+    return [
+        label
+        for label, present in (
+            ("見た元", line["source"]), ("試したか記事の主張か", line["basis"]), ("見た日", line["date"]),
+        )
+        if not present
+    ]

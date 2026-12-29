@@ -1273,6 +1273,8 @@ def update_activity(
         if written_description is not None:
             set_parts.append("description = ?")
             values.append(written_description)
+        if description is not None:
+            set_parts.append("description_updated_at = CURRENT_TIMESTAMP")
 
         if is_completing:
             set_parts.append("closed_at = CURRENT_TIMESTAMP")

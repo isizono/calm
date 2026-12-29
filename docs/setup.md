@@ -37,7 +37,7 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_DB_PATH` | `~/.claude/.claude-code-memory/discussion.db` | データベースファイルのパス |
 | `CALM_ABSENT_ASK_MINUTES` | `10` | 応答の最後に依頼欄を書いたまま人の返事がこの分数無ければ、依頼欄をaskにする。0で無効。ベータ機能 absent-ask を有効にしたときだけ効く |
 | `CALM_ASK_RECEIVER` | `auto` | 人に回すaskを誰が人に見せるか。`auto`はオーケストレーター（Duetのメインのチャット、/orchのセッション）がいればそこ、いなければ受け箱（askボード）。check_inで届く一覧は`CALM_ASK_SHOW_LIMIT`件ぶん中身を出す。`orchestrator`はオーケストレーターだけが出し、check_inで届く一覧は件数だけにする。`inbox`は受け箱だけが出し、オーケストレーターは件数だけ伝える。CALMサーバーが読む（check_inで届く一覧と`get_config`の`ask_presentation`）ため、変更はサーバーの再起動後に効く。サーバーを別に起動しているならその環境に置く |
-| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとcheck_inで届く一覧が一度に人に見せるaskの件数（作業を止めているもの・何度も積まれたものから。`get_asks`の`order="importance"`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
+| `CALM_ASK_SHOW_LIMIT` | `3` | オーケストレーターとcheck_inで届く一覧が一度に人に見せるaskの件数（期限の近いもの・多くの作業を止めているものから。`get_asks`の先頭）。残りは件数だけ。askボードは全件を並べる。0〜10。置き場所は`CALM_ASK_RECEIVER`と同じ |
 | `CALM_HEARTBEAT_TIMEOUT` | `20` | ホットアクティビティ判定の閾値（分） |
 | `CALM_GOAL_RECHECK_HOURS` | `6` | goalの担い手human/external条件で要確認フラグを立てるまでの経過時間（時間） |
 | `CALM_UNATTENDED_PICKUP` | `1` | 回答済みのaskと掲示板の返事が15分たっても片づいていないとき、CALMサーバーが記録だけをするClaude（`claude -p`、モデルは`sonnet`）を起動して記録する。Claudeの利用枠を使う（24時間に30件まで）。0で無効。CALMサーバーが読むため、変更はサーバーの再起動後に効く |
@@ -61,6 +61,7 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `CALM_SNAPSHOT_MAX_COUNT` | `5` | スナップショット最大保持数 |
 | `CALM_SNAPSHOT_ANOMALY_THRESHOLD` | `100` | 行数減少の異常検知閾値（件） |
 | `CALM_TELEMETRY` | `false` | 検索語・取得した記録・添付の提示・宛先候補・判例の引き当ての記録を、手元のDBに残すか（`true`か`1`で残す）。外部へは送らない。無効だと下の検索縮退・クエリ拡張停止の検知は、記録が足りず常に健全扱いになる（全文索引の不整合の検知は効く）。MCPサーバーが読むため、サーバーを別に起動しているならその環境にも置く |
+| `CALM_SHARED_AWARENESS_EXCLUDE_REPOS` | 未設定（全部記録する） | セッションが今触っているもの（リポジトリ・ブランチ・変更中のファイル）を記録しないリポジトリ。`owner/name`をカンマ区切りで並べる（例: `myorg/private-repo`）。ログから拾うエラーと外部リソースの記録は止めない（launcherとMCPサーバーの両方が読むため、サーバーを別に起動しているならその環境にも置く） |
 | `CALM_SEARCH_HEALTH_WINDOW_DAYS` | `7` | 検索縮退・クエリ拡張停止検知の集計対象ウィンドウ（日） |
 | `CALM_SEARCH_HEALTH_MAX_SAMPLE` | `100` | 同集計で見る最大件数（timestamp降順） |
 | `CALM_SEARCH_HEALTH_MIN_SAMPLE` | `20` | 同集計の判定に必要な最小サンプル数（未満なら常に健全扱い） |
@@ -87,3 +88,4 @@ SessionStart(4スクリプト。立ち位置の表示はcompact時のみ。Codex
 | `panes` | 子セッション・相談役を `scripts/spawn_pane.py` で tmux の新しいウィンドウに対話セッションとして起こせるようにする（窓口が tmux の中で動いているときだけ）。ペインの子は報告のあとも残り、続きを頼める。無効なら子は bg（`claude --bg`）の単発で振り、報告したら終わる |
 | `improvement-notes` | 最初のcheck_inの応答に、使っていて気づいた改善案を作業を止めずに `report_signal(kind="friction")` へ残すよう一言添える。リモート接続でも出る。残した案は定期の改善スキャンが拾う |
 | `skill-cards` | 手順カード（手順・ワークフロー・長めのルール）を、発話に関係するときだけそのターンに届ける（`hooks/skill_card_hook.py`）。当たったカードの見出し（短いものは本文ごと）が出て、何も当たらなければ何も出ない。sync-memory が、その場で通った手順をカードに書く。カードを書く・開く・アーカイブするツール（`write_skill_card` / `get_skill_cards`）はフラグに関係なく使える |
+| `human-words` | 人の発言を手元のDBに原文で控え（`human_words`）、決定か対象の事実に引用で結ばれるまで残す。名前・値・状態を言ったのに結ばれていない発言は、次の発話か次のCALMの応答で1行確かめる。結ばれないまま窓が閉じた分は、次に同じ作業を開いた窓と、人に聞く前の`find_answers`に出る。人が決めた決定には元の言葉の引用（`ask.answer`）が要るようになる。人のいない窓（`claude -p`・`claude --bg`・ペインで起こした子）の依頼文は控えない。控えは別の機械からの接続やコネクタには渡さない。鍵やパスワードらしい部分は伏せ、結ばれた発言の本文は1日、結ばれない発言は30日で消える |

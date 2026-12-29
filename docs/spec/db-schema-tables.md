@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0141）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0143）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -32,6 +32,7 @@
 | stop_reason_source | TEXT | YES | `NULL` | — |
 | stop_reason_at | TEXT | YES | `NULL` | — |
 | last_read_log_id | INTEGER | YES | `NULL` | — |
+| description_updated_at | TIMESTAMP | YES | `NULL` | — |
 | stop_check_target | TEXT | YES | `NULL` | — |
 | stop_check_done | TEXT | YES | `NULL` | — |
 | stop_check_seen | TEXT | YES | `NULL` | — |
@@ -57,7 +58,7 @@ CREATE TABLE "activities" (
     CHECK (closed_by IS NULL
            OR (closed_by IN ('goal_judge', 'user', 'claude', 'external', 'auto') AND closed_at IS NOT NULL)), stop_reason TEXT DEFAULT NULL, stop_holder TEXT DEFAULT NULL
     CHECK (stop_holder IS NULL OR stop_holder IN ('human', 'claude', 'external')), stop_reason_source TEXT DEFAULT NULL
-    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL, resumed_at TIMESTAMP DEFAULT NULL, idle_floor_at TIMESTAMP DEFAULT NULL)
+    CHECK (stop_reason_source IS NULL OR stop_reason_source IN ('worker', 'patrol')), stop_reason_at TEXT DEFAULT NULL, last_read_log_id INTEGER DEFAULT NULL, description_updated_at TIMESTAMP DEFAULT NULL, stop_check_target TEXT DEFAULT NULL, stop_check_done TEXT DEFAULT NULL, stop_check_seen TEXT DEFAULT NULL, stop_checked_at TIMESTAMP DEFAULT NULL, resumed_at TIMESTAMP DEFAULT NULL, idle_floor_at TIMESTAMP DEFAULT NULL)
 ```
 
 </details>
@@ -316,6 +317,7 @@ CREATE TABLE "ask_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 | answer_signal | TEXT | YES | — | — |
 | signal_at | TIMESTAMP | YES | — | — |
 | settled_by_line | INTEGER | NO | `0` | — |
+| due_on | TEXT | YES | — | — |
 
 インデックス:
 - `idx_asks_triage_pending` ON `asks`(last_seen_at)
@@ -358,7 +360,7 @@ CREATE TABLE asks (
   CHECK (origin IN ('inbox', 'inline')), recommended TEXT, chosen TEXT, decided_by TEXT
   CHECK (decided_by IS NULL OR decided_by IN ('human', 'claude')), withdraw_kind TEXT CHECK (withdraw_kind IN ('obsolete')), withdrawn_blocks TEXT, reopened_at TIMESTAMP NULL, reopened_session_id TEXT, reopened_from TEXT, ask_type TEXT CHECK (ask_type IS NULL OR ask_type IN (
   'merge', 'cleanup', 'proceed', 'naming', 'design_detail', 'design_core', 'taste', 'outside', 'fact')), risks TEXT, answer_signal TEXT CHECK (answer_signal IS NULL OR answer_signal IN (
-  'entrusted', 'as_recommended', 'already_done', 'needless', 'overrode')), signal_at TIMESTAMP, settled_by_line INTEGER NOT NULL DEFAULT 0 CHECK (settled_by_line IN (0, 1)),
+  'entrusted', 'as_recommended', 'already_done', 'needless', 'overrode')), signal_at TIMESTAMP, settled_by_line INTEGER NOT NULL DEFAULT 0 CHECK (settled_by_line IN (0, 1)), due_on TEXT,
 
     CHECK (
         (status IN ('open','withdrawn'))
@@ -619,6 +621,125 @@ CREATE TABLE close_answers (
 
 </details>
 
+### conflict_pairs
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| earlier_decision_id | INTEGER | NO | — | — |
+| later_decision_id | INTEGER | NO | — | — |
+| earlier_activity_id | INTEGER | YES | — | — |
+| later_activity_id | INTEGER | YES | — | — |
+| ask_id | INTEGER | YES | — | — |
+| aligned_at | TIMESTAMP | YES | — | — |
+| notice_verdict | TEXT | YES | — | — |
+| notice_reason | TEXT | YES | — | — |
+| notice_at | TIMESTAMP | YES | — | — |
+| notice_delivered_at | TIMESTAMP | YES | — | — |
+| notice_session_id | TEXT | YES | — | — |
+| turn_ended_at | TIMESTAMP | YES | — | — |
+| nudged_at | TIMESTAMP | YES | — | — |
+| nudged_session_id | TEXT | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_conflict_pairs_ask` ON `conflict_pairs`(ask_id)
+- `idx_conflict_pairs_later_activity` ON `conflict_pairs`(later_activity_id)
+- `idx_conflict_pairs_earlier_activity` ON `conflict_pairs`(earlier_activity_id)
+- `idx_conflict_pairs_later` ON `conflict_pairs`(later_decision_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_pairs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    earlier_decision_id INTEGER NOT NULL REFERENCES decisions(id),
+    later_decision_id   INTEGER NOT NULL REFERENCES decisions(id),
+    earlier_activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    later_activity_id   INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    ask_id              INTEGER REFERENCES asks(id) ON DELETE SET NULL,
+    aligned_at          TIMESTAMP,
+    notice_verdict      TEXT CHECK (notice_verdict IS NULL OR notice_verdict IN ('conflict', 'supersede')),
+    notice_reason       TEXT,
+    notice_at           TIMESTAMP,
+    notice_delivered_at TIMESTAMP,
+    notice_session_id   TEXT,
+    turn_ended_at       TIMESTAMP,
+    nudged_at           TIMESTAMP,
+    nudged_session_id   TEXT,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (earlier_decision_id, later_decision_id),
+    CHECK (earlier_decision_id < later_decision_id)
+)
+```
+
+</details>
+
+### conflict_rechecks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| decision_id | INTEGER | NO | — | PK |
+| cause | TEXT | NO | — | — |
+| writer_session_id | TEXT | YES | — | — |
+| human_voice | INTEGER | NO | — | — |
+| tries | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_rechecks (
+    decision_id       INTEGER PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+    cause             TEXT NOT NULL CHECK (cause IN ('unsearched', 'cut')),
+    writer_session_id TEXT,
+    human_voice       INTEGER NOT NULL CHECK (human_voice IN (0, 1)),
+    tries             INTEGER NOT NULL DEFAULT 0,
+    created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### conflict_replies
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| pair_id | INTEGER | NO | — | PK |
+| warning_id | INTEGER | NO | — | PK |
+| decision_id | INTEGER | NO | — | — |
+| activity_id | INTEGER | YES | — | — |
+| session_id | TEXT | YES | — | — |
+| verdict | TEXT | NO | — | — |
+| reason | TEXT | NO | — | — |
+| linked | INTEGER | NO | `0` | — |
+| replied_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_conflict_replies_session` ON `conflict_replies`(session_id)
+- `idx_conflict_replies_warning` ON `conflict_replies`(warning_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE conflict_replies (
+    pair_id     INTEGER NOT NULL REFERENCES conflict_pairs(id) ON DELETE CASCADE,
+    warning_id  INTEGER NOT NULL REFERENCES warnings(id) ON DELETE CASCADE,
+    decision_id INTEGER NOT NULL REFERENCES decisions(id),
+    activity_id INTEGER REFERENCES activities(id) ON DELETE SET NULL,
+    session_id  TEXT,
+    verdict     TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    linked      INTEGER NOT NULL DEFAULT 0 CHECK (linked IN (0, 1)),
+    replied_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (pair_id, warning_id)
+)
+```
+
+</details>
+
 ### decision_destabilization_resolutions
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -855,6 +976,8 @@ CREATE TABLE feedback_bootstrap_seen (
 | outcome_unchanged | INTEGER | NO | `0` | — |
 | reviewed_delivered | INTEGER | NO | `0` | — |
 | reviewed_overridden | INTEGER | NO | `0` | — |
+| attached_count | INTEGER | NO | `0` | — |
+| last_attached_at | TIMESTAMP | YES | — | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -876,7 +999,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0, attached_count INTEGER NOT NULL DEFAULT 0, last_attached_at TIMESTAMP,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))
@@ -1056,6 +1179,97 @@ CREATE TABLE feedback_turn_marks (
     created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (session_id, prompt_id, entry_id)
 )
+```
+
+</details>
+
+### feedback_vec
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | — | YES | — | — |
+| embedding | — | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE VIRTUAL TABLE feedback_vec USING vec0(
+  embedding float[384] distance_metric=cosine
+)
+```
+
+</details>
+
+### feedback_vec_chunks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| chunk_id | INTEGER | NO | — | PK |
+| size | INTEGER | NO | — | — |
+| validity | BLOB | NO | — | — |
+| rowids | BLOB | NO | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_chunks"(chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,size INTEGER NOT NULL,validity BLOB NOT NULL,rowids BLOB NOT NULL)
+```
+
+</details>
+
+### feedback_vec_info
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| key | TEXT | NO | — | PK |
+| value | ANY | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_info" (key text primary key, value any)
+```
+
+</details>
+
+### feedback_vec_rowids
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | INTEGER | NO | — | PK |
+| id | — | YES | — | — |
+| chunk_id | INTEGER | YES | — | — |
+| chunk_offset | INTEGER | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id,chunk_id INTEGER,chunk_offset INTEGER)
+```
+
+</details>
+
+### feedback_vec_vector_chunks00
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| rowid | — | NO | — | PK |
+| vectors | BLOB | NO | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "feedback_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL)
 ```
 
 </details>
@@ -1294,6 +1508,80 @@ CREATE TABLE hint_cooldowns (
 
 </details>
 
+### human_word_links
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| word_id | INTEGER | YES | `NULL` | — |
+| owner_type | TEXT | NO | — | — |
+| owner_id | INTEGER | NO | — | — |
+| quote | TEXT | NO | — | — |
+| state | TEXT | NO | — | — |
+| bulk | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_human_word_links_word` ON `human_word_links`(word_id)
+- `idx_human_word_links_owner` ON `human_word_links`(owner_type, owner_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE human_word_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    word_id INTEGER DEFAULT NULL REFERENCES human_words (id) ON DELETE SET NULL,
+    owner_type TEXT NOT NULL CHECK (owner_type IN ('decision', 'subject_fact')),
+    owner_id INTEGER NOT NULL,
+    quote TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('verified', 'not_found', 'unverified')),
+    bulk INTEGER NOT NULL DEFAULT 0 CHECK (bulk IN (0, 1)),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### human_words
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | `NULL` | — |
+| cwd | TEXT | YES | `NULL` | — |
+| said_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| body | TEXT | NO | — | — |
+| asked | TEXT | YES | `NULL` | — |
+| has_fact | INTEGER | NO | `0` | — |
+| nudged_at | TIMESTAMP | YES | `NULL` | — |
+| shown_count | INTEGER | NO | `0` | — |
+| settled_at | TIMESTAMP | YES | `NULL` | — |
+
+インデックス:
+- `idx_human_words_open` ON `human_words`(said_at)
+- `idx_human_words_session` ON `human_words`(cli_session_id, id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE human_words (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    activity_id INTEGER DEFAULT NULL,
+    cwd TEXT DEFAULT NULL,
+    said_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    body TEXT NOT NULL,
+    asked TEXT DEFAULT NULL,
+    has_fact INTEGER NOT NULL DEFAULT 0 CHECK (has_fact IN (0, 1)),
+    nudged_at TIMESTAMP DEFAULT NULL,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    settled_at TIMESTAMP DEFAULT NULL
+)
+```
+
+</details>
+
 ### import_provenance
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -1407,6 +1695,55 @@ CREATE TABLE log_tags (
   log_id INTEGER NOT NULL REFERENCES discussion_logs(id) ON DELETE CASCADE,
   tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
   PRIMARY KEY (log_id, tag_id)
+)
+```
+
+</details>
+
+### lost_asks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| kind | TEXT | NO | — | — |
+| session_id | TEXT | YES | — | — |
+| activity_ids | TEXT | NO | `'[]'` | — |
+| question | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| payload | TEXT | YES | — | — |
+| refusal | TEXT | YES | — | — |
+| retry_at | TIMESTAMP | YES | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| shown_at | TIMESTAMP | YES | — | — |
+| shown_session_id | TEXT | YES | — | — |
+| shown_count | INTEGER | NO | `0` | — |
+| settled_at | TIMESTAMP | YES | — | — |
+| settled_how | TEXT | YES | — | — |
+
+インデックス:
+- `idx_lost_asks_created_at` ON `lost_asks`(created_at)
+- `idx_lost_asks_open` UNIQUE ON `lost_asks`(kind, fingerprint)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE lost_asks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('refused', 'unasked_wait')),
+    session_id TEXT,
+    activity_ids TEXT NOT NULL DEFAULT '[]',
+    question TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    payload TEXT,
+    refusal TEXT,
+    retry_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    shown_at TIMESTAMP,
+    shown_session_id TEXT,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    settled_at TIMESTAMP,
+    settled_how TEXT CHECK (settled_how IS NULL OR settled_how IN ('recorded', 'cleared', 'dropped', 'expired')),
+    CHECK ((settled_at IS NULL) = (settled_how IS NULL))
 )
 ```
 
@@ -1564,6 +1901,41 @@ CREATE TABLE precedent_telemetry (
 
 </details>
 
+### record_validity
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| record_type | TEXT | NO | — | PK |
+| record_id | INTEGER | NO | — | PK |
+| as_of | TEXT | YES | `NULL` | — |
+| valid_until | TEXT | YES | `NULL` | — |
+| versions | TEXT | YES | `NULL` | — |
+| told_by | TEXT | YES | `NULL` | — |
+| session_id | TEXT | YES | `NULL` | — |
+| created_at | TEXT | NO | `strftime('%Y-%m-%d %H:%M:%S', 'now')` | — |
+| updated_at | TEXT | NO | `strftime('%Y-%m-%d %H:%M:%S', 'now')` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE record_validity (
+    record_type TEXT NOT NULL CHECK (record_type IN ('decision', 'log', 'material')),
+    record_id   INTEGER NOT NULL,
+    as_of       TEXT DEFAULT NULL,
+    valid_until TEXT DEFAULT NULL,
+    versions    TEXT DEFAULT NULL,
+    told_by     TEXT DEFAULT NULL,
+    session_id  TEXT DEFAULT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
+    PRIMARY KEY (record_type, record_id)
+)
+```
+
+</details>
+
 ### relations
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -1632,6 +2004,37 @@ CREATE VIEW relations_view AS
          created_at
   FROM decision_supersedes
 ```
+
+### research_runs
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| calls | INTEGER | NO | `1` | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_call_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| nudged_at | TIMESTAMP | YES | — | — |
+| saved_at | TIMESTAMP | YES | — | — |
+
+インデックス:
+- `idx_research_runs_open` ON `research_runs`(cli_session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE research_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 1,
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_call_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    nudged_at TIMESTAMP,
+    saved_at TIMESTAMP
+)
+```
+
+</details>
 
 ### rule_versions
 
@@ -1869,6 +2272,116 @@ CREATE TABLE session_handovers (
 
 </details>
 
+### session_mark_counters
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| day | TEXT | NO | — | PK |
+| harness | TEXT | NO | — | PK |
+| name | TEXT | NO | — | PK |
+| count | INTEGER | NO | `0` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE "session_mark_counters" (
+  day TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  name TEXT NOT NULL CHECK (name IN (
+    'marks_written', 'cwd_unavailable', 'cwd_read', 'header_rejected', 'write_failed',
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered',
+    'match_failed', 'deliver_failed', 'jobs_dropped')),
+  count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+  PRIMARY KEY (day, harness, name)
+)
+```
+
+</details>
+
+### session_marks
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | YES | — | — |
+| kind | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| label | TEXT | NO | — | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス:
+- `idx_session_marks_updated` ON `session_marks`(kind, updated_at)
+- `idx_session_marks_match` ON `session_marks`(kind, fingerprint)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_marks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  activity_id INTEGER,
+  kind TEXT NOT NULL CHECK (kind IN ('repo', 'branch', 'file', 'error', 'resource')),
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) BETWEEN 1 AND 600),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 300),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (session_id, kind, fingerprint)
+)
+```
+
+</details>
+
+### session_notes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| recipient_session_id | TEXT | YES | — | — |
+| recipient_activity_id | INTEGER | YES | — | — |
+| peer_session_id | TEXT | NO | — | — |
+| peer_activity_id | INTEGER | YES | — | — |
+| strength | TEXT | NO | — | — |
+| kind | TEXT | NO | — | — |
+| fingerprint | TEXT | NO | — | — |
+| label | TEXT | NO | — | — |
+| pair_key | TEXT | NO | — | — |
+| urgent | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| delivered_at | TIMESTAMP | YES | — | — |
+| capped_at | TIMESTAMP | YES | — | — |
+
+インデックス:
+- `idx_session_notes_delivered` ON `session_notes`(recipient_session_id, delivered_at)
+- `idx_session_notes_pending` ON `session_notes`(recipient_session_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  recipient_session_id TEXT,
+  recipient_activity_id INTEGER,
+  peer_session_id TEXT NOT NULL,
+  peer_activity_id INTEGER,
+  strength TEXT NOT NULL CHECK (strength IN ('strong')),
+  kind TEXT NOT NULL CHECK (kind IN ('file', 'error', 'resource', 'activity')),
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) BETWEEN 1 AND 600),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 300),
+  pair_key TEXT NOT NULL UNIQUE,
+  urgent INTEGER NOT NULL DEFAULT 0 CHECK (urgent IN (0, 1)),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  delivered_at TIMESTAMP,
+  capped_at TIMESTAMP,
+  CHECK (delivered_at IS NULL OR capped_at IS NULL)
+)
+```
+
+</details>
+
 ### session_rules
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -1919,6 +2432,7 @@ CREATE TABLE session_rules (
 | ended_reason | TEXT | YES | — | — |
 | last_human_prompt_at | TIMESTAMP | YES | `NULL` | — |
 | last_human_prompt | TEXT | YES | `NULL` | — |
+| activity_entered_at | TIMESTAMP | YES | `NULL` | — |
 
 インデックス:
 - `idx_sessions_cli_live` UNIQUE ON `sessions`(harness, cli_session_id)
@@ -1939,7 +2453,7 @@ CREATE TABLE sessions (
   last_tool_call_at TIMESTAMP,
   last_checkin_activity_id INTEGER, last_checkin_at TIMESTAMP,
   ended_at TIMESTAMP, ended_reason TEXT CHECK (ended_reason IS NULL
-    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL, last_human_prompt TEXT DEFAULT NULL,
+    OR ended_reason IN ('unregister','ttl','superseded','stale_on_startup')), last_human_prompt_at TIMESTAMP DEFAULT NULL, last_human_prompt TEXT DEFAULT NULL, activity_entered_at TIMESTAMP DEFAULT NULL,
   CHECK ((ended_at IS NULL) = (ended_reason IS NULL))
 )
 ```
@@ -2103,6 +2617,44 @@ CREATE TABLE skill_cards (
     created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK ((status = 'archived') = (archived_at IS NOT NULL))
+)
+```
+
+</details>
+
+### stop_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| warning_id | INTEGER | NO | — | PK |
+| remote | INTEGER | NO | `0` | — |
+| spread | INTEGER | NO | `1` | — |
+| quote | TEXT | YES | — | — |
+| scope | TEXT | YES | — | — |
+| update_kind | TEXT | YES | — | — |
+| update_words | TEXT | YES | — | — |
+| update_at | TIMESTAMP | YES | — | — |
+| update_seen_at | TIMESTAMP | YES | — | — |
+| reply_seen_at | TIMESTAMP | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE stop_notices (
+    warning_id     INTEGER PRIMARY KEY REFERENCES warnings(id) ON DELETE CASCADE,
+    remote         INTEGER NOT NULL DEFAULT 0 CHECK (remote IN (0, 1)),
+    spread         INTEGER NOT NULL DEFAULT 1 CHECK (spread IN (0, 1)),
+    quote          TEXT,
+    scope          TEXT,
+    update_kind    TEXT CHECK (update_kind IS NULL OR update_kind IN ('narrowed', 'changed', 'withdrawn', 'resumed')),
+    update_words   TEXT,
+    update_at      TIMESTAMP,
+    update_seen_at TIMESTAMP,
+    reply_seen_at  TIMESTAMP,
+    CHECK ((quote IS NULL) = (scope IS NULL)),
+    CHECK ((update_kind IS NULL) = (update_at IS NULL))
 )
 ```
 
@@ -2519,6 +3071,43 @@ CREATE TABLE "topic_vec_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 
 </details>
 
+### unrecorded_writes
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| id | INTEGER | NO | — | PK |
+| cli_session_id | TEXT | NO | — | — |
+| activity_id | INTEGER | NO | — | — |
+| write_count | INTEGER | NO | — | — |
+| files | TEXT | NO | `'[]'` | — |
+| started_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_write_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| closed_at | TIMESTAMP | YES | `NULL` | — |
+| closed_by | TEXT | YES | `NULL` | — |
+
+インデックス:
+- `idx_unrecorded_writes_activity` ON `unrecorded_writes`(activity_id)
+- `idx_unrecorded_writes_open` UNIQUE ON `unrecorded_writes`(cli_session_id, activity_id)
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE unrecorded_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cli_session_id TEXT NOT NULL,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    write_count INTEGER NOT NULL CHECK (write_count > 0),
+    files TEXT NOT NULL DEFAULT '[]',
+    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_write_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at TIMESTAMP DEFAULT NULL,
+    closed_by TEXT DEFAULT NULL CHECK (closed_by IS NULL OR closed_by IN ('self', 'successor')),
+    CHECK ((closed_at IS NULL) = (closed_by IS NULL))
+)
+```
+
+</details>
+
 ### vec_index
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -2644,6 +3233,7 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | obsolete_at | TIMESTAMP | YES | `NULL` | — |
 | obsolete_cause | TEXT | YES | `NULL` | — |
 | near_decision_id | INTEGER | YES | `NULL` | — |
+| rechecked | INTEGER | NO | `0` | — |
 
 インデックス:
 - `idx_warnings_near_decision` ON `warnings`(near_decision_id)
@@ -2672,7 +3262,7 @@ CREATE TABLE warnings (
     missed_cause         TEXT,
     created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL, off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1)), match_kind TEXT DEFAULT NULL
     CHECK (match_kind IS NULL OR match_kind IN ('line', 'superseded', 'near')), window_kind TEXT DEFAULT NULL, last_shown_at TIMESTAMP DEFAULT NULL, read_at TIMESTAMP DEFAULT NULL, obsolete_at TIMESTAMP DEFAULT NULL, obsolete_cause TEXT DEFAULT NULL
-    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')), near_decision_id INTEGER DEFAULT NULL REFERENCES decisions(id),
+    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')), near_decision_id INTEGER DEFAULT NULL REFERENCES decisions(id), rechecked INTEGER NOT NULL DEFAULT 0 CHECK (rechecked IN (0, 1)),
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))
