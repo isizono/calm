@@ -62,6 +62,7 @@ from src.services import (
     reask_detection_service,
     record_only,
     relation_service,
+    repeat_question_service,
     response_budget,
     retract_service,
     rule_update_service,
@@ -85,6 +86,7 @@ from src.services.checkin_tier_service import (
 from src.services.checkin_tier_service import (
     collect_and_assemble as _check_in,
 )
+from src.services.close_answer_service import CloseAnswer
 from src.services.tag_analysis_service import analyze_tags as _analyze_tags
 from src.services.tag_service import (
     collect_tag_notes_for_injection,
@@ -1008,11 +1010,10 @@ def detect_reask_candidates(
     """
     Choose: sync-memoryの聞き返し後追い検出ステップで、聞き返し候補を検出する（detect re-ask candidates）とき。
     transcriptから聞き返し候補（AskUserQuestion呼び出し・ユーザー訂正発話）を抽出し、
-    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。transcript_pathはコンテキストにある
-    「このセッションのtranscript path」の値をそのまま渡す。要否の判定はsync-memoryのステップ5が行う。
+    除外辞書適用後の上位N件について既存記録の類似searchまで一括で行う。要否の判定はsync-memoryのステップ5が行う。
 
     Args:
-        transcript_path: transcript JSONLのパス
+        transcript_path: コンテキストにある「このセッションのtranscript path」の値
         max_candidates: 抽出段階の上限件数（デフォルト50）
         search_top_n: search実行対象とする候補の上限件数（excluded_reason付きを除いた先頭N件、デフォルト8）
         search_limit: 候補1件あたりのsearch呼び出しのlimit（デフォルト10）
@@ -1026,8 +1027,6 @@ def detect_reask_candidates(
         total_extracted / excluded_count / searched_count / truncated_count: 抽出・除外・search・上限超過の件数
         degraded: いずれかのsearch呼び出しでdegraded=Trueだったか（Trueの候補は判定を保守側に倒す）
         score_threshold: 実際に使われた閾値
-
-        transcript_pathが存在しない場合は {"error": {"code": "TRANSCRIPT_NOT_FOUND", ...}}
     """
     return reask_detection_service.detect_reask_candidates(
         transcript_path,
@@ -1394,6 +1393,7 @@ def update_activity(
     move_ask_ids: list[int] | None = None,
     stop_reason: str | None = None,
     stop_holder: str | None = None,
+    human_answer: str | None = None,
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
@@ -1415,6 +1415,8 @@ def update_activity(
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
+        human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
+            hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
 
     Returns:
         更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
@@ -1428,11 +1430,20 @@ def update_activity(
         return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
         return err
+    if human_answer is not None and status != "completed":
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "human_answer is only accepted together with status='completed'",
+            }
+        }
+    answer = _close_answer(human_answer)
     result = activity_service.update_activity(
         activity_id, status, title, description, tags,
         closed_by=closed_by, closed_reason=closed_reason,
         move_asks_to=move_asks_to, move_ask_ids=move_ask_ids,
         stop_reason=stop_reason, stop_holder=stop_holder,
+        before_close=answer.check,
     )
     if "error" not in result:
         # 人の発話のターンで、別の窓が入っている作業を止めたら、人の言葉をその窓へ届ける
@@ -1450,7 +1461,12 @@ def update_activity(
                 f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
                 "その窓の次の書き換えの前に届けます。同じ指示の決定を重ねて書かなくてよい"
             )
-    return result
+    return answer.finish(result)
+
+
+def _close_answer(human_answer: str | None) -> CloseAnswer:
+    """作業を閉じる呼び出しの、人の答えの欄。答えを促すhookの無い接続でだけ必須にする。"""
+    return CloseAnswer(human_answer, required=is_unidentified_http_caller(), session_id=get_caller_session_id())
 
 
 # ----------------------------
@@ -1536,6 +1552,7 @@ def judge_goal(
     verdict: str,
     note: str | None = None,
     judged_by: str = "session",
+    human_answer: str | None = None,
 ) -> dict:
     """Choose: goalの終了を明示的に判定して閉じたいとき（judge and close a goal as achieved or failed）。紐づく未完了のactivityも
     同時にcompletedにする(closed_by="goal_judge")。判定はachieved(達成)か
@@ -1551,14 +1568,16 @@ def judge_goal(
             書いてよい
         judged_by: "session"(既定。セッション自身の判断) | "human"(ユーザーが同席して
             完了を明言・同意した)
+        human_answer: update_activityと同じ。閉じる作業があるときに使う
 
     Returns:
         成功時: {"goal": {...}, "closed_activities": [{id_raw, title}, ...]}
         情報応答: {"info": "GOAL_ALREADY_CLOSED", "goal": {...}}
         失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"GOAL_NOT_READY"
-            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"DATABASE_ERROR", ...}}
+            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"HUMAN_ANSWER_REQUIRED"|"DATABASE_ERROR", ...}}
     """
-    return goal_service.judge_goal(goal_id, verdict, note, judged_by)
+    answer = _close_answer(human_answer)
+    return answer.finish(goal_service.judge_goal(goal_id, verdict, note, judged_by, before_close=answer.check))
 
 
 @mcp.tool()
@@ -1695,22 +1714,16 @@ def update_material(
     source: str | None = None,
     mode: Literal["overwrite", "prepend", "append"] = "overwrite",
 ) -> dict:
-    """
-    既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
+    """既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
 
     contentはmodeで動作を選べる。"overwrite"（既定）は上書き、"prepend"は新content+区切り+既存content、
-    "append"は既存content+区切り+新content。区切りは改行2つ("\n\n")。既存contentが空の場合はoverwrite相当。
+    "append"は既存content+区切り+新content。区切りは改行2つ。既存contentが空の場合はoverwrite相当。
     contentを指定しない場合（None）はmodeは無視される。
     tagsは全置換（指定時は既存タグを全削除して新しいタグに置き換える）。
     少なくとも1つのパラメータ（content/title/tags/source）を指定する必要がある。
 
     典型的な使い方:
-    - 内容を改訂（上書き）: update_material(material_id=5, content="# 改訂版\n...")
-    - 末尾に追記: update_material(material_id=5, content="## 追記\n...", mode="append")
-    - 先頭に追記: update_material(material_id=5, content="## TL;DR\n...", mode="prepend")
-    - タイトル変更: update_material(material_id=5, title="新しいタイトル")
-    - タグ変更: update_material(material_id=5, tags=["domain:calm", "design"])
-    - ソース更新: update_material(material_id=5, source="公式ドキュメント")
+    - 末尾に追記: update_material(material_id=5, content="## 追記...", mode="append")
     - 複数同時: update_material(material_id=5, content="...", title="...", tags=["..."])
 
     Args:
@@ -1719,7 +1732,7 @@ def update_material(
         title: 新しいタイトル（optional、35字以内）
         tags: 新しいタグ配列（指定時は全置換。domain:必須。optional）
         source: 新しいソース（optional）
-        mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+"\n\n"+既存、"append"=既存+"\n\n"+新
+        mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+区切り+既存、"append"=既存+区切り+新
 
     Returns:
         更新された資材情報
@@ -1819,6 +1832,7 @@ def check_in(
         control.asks.awaiting_triageが1件以上あればresolve_ask(action="triage")で振り分ける。
         control.decision_candidatesは閉じていない決定事項の候補（閉じ方はguide）。
         control.title_checkは題を中身に合わせて付け直す案内。
+        control.repeat_questionsは直していない二度聞き。作業の前に直して閉じる。
         env.session.alias_collisionがtrueならユーザーに伝える。
     """
     flavor = _normalize_flavor(flavor)
@@ -2660,7 +2674,10 @@ def report_signal(
     - "contradiction": 既存記録と矛盾する結論を出した/検出した。refsに両側のidを必ず含め、summaryは
       「<新しい結論の要旨> ↔ <既存記録のtitle>」、detailにどちらの検証アンカーが強いかの観察、
       context.resolutionにexisting_correct / new_correct / unresolvedを書く
-    - "precedent_miss" / "precedent_misapplied": 判例の見落とし・誤類推の事後発覚（contextにmissed_ids / cited_id等）
+    - "precedent_miss"（人に二度言わせた）・"custom:human_found_conflict"（人が先に見つけた食い違い）:
+      context.routeに原因（A=記録に無かった / B=届いていなかった / C=見なかった）、refsに前の答えの記録
+      （Aはdetailに答え）が必須。似た件はまとめ、直した後の再発は前の直し方を付けて開き直す
+    - "precedent_misapplied": 判例の誤類推（contextにcited_id）
     - "boundary_case" / "rollback": 運用上の案件記録。summaryにPR番号等の案件識別子を含める（dedup単位を分ける）
     - "goal_rollback" / "guard_block": update_goal・PreToolUse hookが書く専用。手で報告しない
     - "custom:<名前>": 予約kindに当てはまらない観測（例: custom:external_rule_conflict）。既存kindへの流用は
@@ -2681,6 +2698,16 @@ def report_signal(
     """
     session_id = get_caller_session_id()
     try:
+        if kind in repeat_question_service.REPEAT_KINDS:
+            with contextlib.closing(get_connection(load_vec=False)) as conn:
+                # 似た行を探してから書くまでを、ほかの窓の報告と直列にする
+                conn.execute("BEGIN IMMEDIATE")
+                queued = repeat_question_service.queue(
+                    conn, kind, summary, detail=detail, refs=refs, context=context, session_id=session_id
+                )
+                conn.commit()
+            assert queued is not None  # None はサーバーが見つけた候補だけ
+            return queued
         if kind in breach_service.BREACH_KINDS:
             with contextlib.closing(get_connection()) as conn:
                 context = breach_service.fill_activity_id(conn, kind, context, session_id)
@@ -2759,28 +2786,24 @@ def update_signal(
     status: str,
     promoted_type: str | None = None,
     promoted_id: int | None = None,
+    fix: str | None = None,
 ) -> dict:
-    """シグナルのトリアージ状態を遷移する（update signal triage status、orch/親セッション専用）。
-
-    promoted_type/promoted_id は既存エンティティ（topic/activity/decision/log/material）
-    への参照であり、両方指定時のみ実在チェックの上でリンクする。実体の作成は行わない
-    （昇格実体は既存の add 系ツールで別途作成する）。
+    """シグナルのトリアージ状態を遷移する（update signal triage status）。
 
     Args:
         signal_id: 対象シグナルID
         status: 遷移先status（"new"|"triaged"|"promoted"|"dismissed"）
-        promoted_type: 昇格先エンティティ種別（"topic"|"activity"|"decision"|"log"|"material"）。
+        promoted_type: 昇格先の既存エンティティの種別（"topic"|"activity"|"decision"|"log"|"material"）。
             省略時は既存の紐付けを変更しない
         promoted_id: 昇格先エンティティID。promoted_typeと同時に指定する
+        fix: 二度聞きを直して閉じるとき、何をどう直したか
 
     Returns:
-        成功時: {"signal": {...}}（更新後の行。idはid_rawとして返り、
-            session_id/fingerprintは含まない。refs/promoted_id/context内参照の
-            id_raw化も含め、get_signalsと同じ整形）
+        成功時: {"signal": {...}}（更新後の行。get_signalsと同じ整形）
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     return signal_service.update_signal(
-        signal_id, status, promoted_type=promoted_type, promoted_id=promoted_id
+        signal_id, status, promoted_type=promoted_type, promoted_id=promoted_id, fix=fix
     )
 
 

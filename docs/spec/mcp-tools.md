@@ -107,7 +107,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
 - `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
-- `control`: `{goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
+- `control`: `{repeat_questions, goal, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
 - `context`: `{topics, activities, decisions, latest_log, materials}`
 - `catalog`: `{logs, map}`
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
@@ -117,6 +117,10 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
+`control.repeat_questions`は、まだ原因を直していない二度聞き（`precedent_miss`）と、人が先に見つけた食い違い（`custom:human_found_conflict`）。`{note, items: [{summary, cause, answer?, earlier?, count?, previous_fixes?, wrong_replies?, how_to_fix, close}], more?}`で、何日たっても直して閉じるまで出る。対象は、この作業に結ばれたものか、同じリポジトリ（worktreeは本体と同じとみなす）の窓が積んだもの。積んだ窓か見る窓の場所がサーバーから分からない接続では、同じ`domain:`タグの作業・記録に結ばれたもの。再発したもの、窓が確かめて積んだもの、回数の多いものの順に最大3件で、残りは`more`に件数だけ出す。サブエージェント・headlessの呼び出しには出さない。`how_to_fix`は原因ごとの直し方で、記録に無かったなら人の決定として残す、届いていなかったなら別名・タグ・つながり・ピンで届くようにする、見なかったなら聞く前の確かめをフィードバックエントリに足す。`close`は直したあとに呼ぶ`update_signal`の形。
+
+`report_signal`でこの2種を積むときは、`context.route`（`A`=記録に無かった / `B`=届いていなかった / `C`=見なかった）と、前の答えの記録`refs`（`A`では代わりに`detail`に人の答えでもよい）が無いと`VALIDATION_ERROR`になる。似た行（要約が同じ、同じ記録か置き換えた先の決定を指す、または同じ範囲で要約の語が重なる）がまだ直っていなければそこへまとめて`occurrence_count`を増やし、直して閉じてあれば`previous_fixes`（前の原因・直し方・閉じた時刻）を付けて`new`に戻し、応答に`reopened`が付く。見送った（`dismissed`）行は戻さない。`context.signal_id`を渡すと、その行の原因・記録だけを書き直す。食い違いのときは、`refs`の決定が前に食い違いの警告を出していて窓が「両立する」（`compatible`）と返していれば、その返事を誤りとして`context.wrong_replies`に残す。原因の付いた行を`update_signal`で閉じるには、記録に無かったものは人の決定（`decided_by="human"`）への`promoted`、ほかは直し方の`fix`が要る。確かめるのは人の決定・`fix`があることまでで、その決定や直し方がこの件に合っているかは見ない。
+
 `anchor.pinned.decisions`の各要素は、未resolveなdestabilizesエッジを持つ場合のみdestabilizationが付く。
 このactivityを`add_ask`のblocksでblockしているaskが1件以上あるときのみ`control.asks: {awaiting_answer, awaiting_triage}`が追加される（無ければキー自体が無い）。`awaiting_answer`はstatus='open'のask一覧（各`{id_raw, question, last_seen_at}`）、`awaiting_triage`はstatus='answered'かつ未トリアージのask一覧（各`{id_raw, question, answer_body, last_seen_at}`）。activities.statusがcompleted以外のときのみ配達され、promoted/dismissed/withdrawn済みのaskは配達されない。合わせて新しい順に最大5件、超過分は`more`（件数）と`next`（`get_asks`へのポインタ）に畳む。`awaiting_triage`の存在自体が「resolve_ask(action="triage")で振り分けるべき」という状態情報であり、`env.hints`にはこの旨のテキストを重複させない。activityが紐づくdomain:タグのnotesが推奨文字数の上限を超えている場合、`env.hints`に整理を促す文言（`notes_over_budget`）が1件追加される。他のimmediate hintと異なり恒久抑制マーカーは効かず、超過が解消するまで発火し続ける（`demote_tag_notes`でnotesを資材へ退避して縮めることを想定した設計）。
 `control.neighbor_asks`は、このactivityと隣の作業（goalの親子関係にある作業、`depends_on`でつながる作業。向きは問わない）を止めている、未決（open）または回答済み未トリアージのaskのうち、このactivity自身は止めていないもの。`{items: [{id_raw, question, status, activity}], more?, next?}`で、`activity`はどの作業のaskかを示す作業の題。回答本文は載せない。`control.recent_settled_asks`は、このactivityと隣の作業を止めていたaskのうちトリアージから7日以内のもの。`{items: [{id_raw, question, activity, outcome, detail}], more?, next?}`で、`outcome`は`promoted`|`dismissed`、`detail`はpromoteなら昇格先decisionの見出し、dismissなら却下理由。どちらも新しい順に最大3件、超過分は`more`（件数）と`next`（超過したaskを止めている作業ごとの`get_asks(blocking_activity_id=<その作業>, status=null)`へのポインタ。最大3件）に畳み、該当が無ければキー自体を省く。`control`は10,000字の予算に数えない枠なので、予算の切り詰め対象は変わらない。
@@ -439,6 +443,28 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - 会話を要約・消去した後に、一度届けた行を出し直すことはしない
 
 起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
+
+### 4.1j 閉じるときの人の答え（human_answer / close_answers）
+
+hookの無い接続（launcherを通らないHTTPの接続）には、人の答えを記録に残すよう促す知らせも、終わりに記録を拾う仕組みも届かない。答えを残さずに作業が閉じられると、次のセッションが同じことを聞くため、閉じる道具に「この作業で人が答えたこと」の欄`human_answer`を置く。
+
+- 要る呼び出し: hookの無い接続からの`update_activity(status="completed")`と`judge_goal`で、未完了の作業を実際に閉じるとき。launcherを通る接続・HTTPの外の接続では任意。寝かせる・見送る・自動クローズ・作業一覧の画面から閉じる操作では求めない
+- 空のとき: `HUMAN_ANSWER_REQUIRED`を返し、何も書かない（`judge_goal`の判定も、同じ呼び出しの題やaskの付け替えも残らない）。まだ答えの無い問いのうち、このセッションが`add_ask`で積んだものと閉じる作業を止めているものを、`error.open_questions`（`[{id_raw, question}]`、新しい順に5件まで。残りの件数は`error.open_questions_more`）に載せる
+- 「無し」（「なし」も同じ）: 何も残さずに閉じる
+- 書いたとき: 閉じた後に、人の決定（`ask.decided_by="human"`）として作業の話題に残す。話題の無い作業では説明の末尾に足す。`judge_goal`が複数の作業を閉じるときは、話題のある作業1つに1件だけ残す。残した先は`human_answer_saved`（`{type, id}`。残せなければ`{error}`で、作業は閉じたまま）
+- `status="completed"`以外と一緒に渡すと`VALIDATION_ERROR`。欄の中身が本当かは確かめない
+
+hookの無い接続で閉じた応答には、使われ方の数`close_answers`が付く。
+
+| キー | 中身 |
+|---|---|
+| `closes` / `none` / `none_share` | この欄を通して閉じた回数、そのうち「無し」の数と割合 |
+| `left_open_after_refusal` | 欄が空で断られ、いまも閉じていない作業の数 |
+| `slowed` | 閉じる数が減ったか。最初の20件を10件ずつに分け、後半の最初から最後までの時間が、前半の2倍を超えていればtrue（10件目と11件目の間はどちらにも数えない） |
+| `rework_reasons` | 20件目の応答にだけ付く。欄の作り直しが要ると見る理由（`none_share` / `slowed`）の列。空なら要らない |
+| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
+
+20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

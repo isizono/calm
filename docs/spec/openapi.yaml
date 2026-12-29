@@ -1732,6 +1732,11 @@ paths:
                 judged_by:
                   default: session
                   type: string
+                human_answer:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - goal_id
               - verdict
@@ -2582,6 +2587,11 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                human_answer:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - activity_id
               type: object
@@ -2753,7 +2763,7 @@ paths:
     post:
       tags:
       - misc
-      summary: シグナルのトリアージ状態を遷移する（update signal triage status、orch/親セッション専用）。
+      summary: シグナルのトリアージ状態を遷移する（update signal triage status）。
       requestBody:
         required: true
         content:
@@ -2773,6 +2783,11 @@ paths:
                 promoted_id:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+                fix:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:
