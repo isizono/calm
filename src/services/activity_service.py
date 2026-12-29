@@ -1167,6 +1167,14 @@ def update_activity(
             values.append(resolved_closed_by)
             set_parts.append("closed_reason = ?")
             values.append(resolved_closed_reason)
+        elif status == "shelved" and old_status != "shelved":
+            # 手で棚上げしたら、前回の自動クローズの記録（closed_by='auto'等）を消す。
+            # 残すと棚上げ件数の判定が「CALMが自分で片付けたもの」として除外してしまう。
+            # 既にshelvedの行への再指定（PATCHが同じstatusを送る等）では消さない。
+            # 消すと、CALMが棚上げしたまま誰も戻していないものが件数に戻ってしまう
+            set_parts.append("closed_at = NULL")
+            set_parts.append("closed_by = NULL")
+            set_parts.append("closed_reason = NULL")
 
         # タグの全置換（tags指定時のみ）
         if parsed_tags is not None:
