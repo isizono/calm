@@ -16,6 +16,7 @@ from src.ask_board.client import (
     VIEWS,
     AskBoardError,
     AskClient,
+    not_in_inbox,
 )
 from src.ask_board.state import (
     ANSWER,
@@ -43,6 +44,7 @@ HELP_TEXT = """\
 - PgDn PgUp（Space b）: 本文を送る・戻す
 - ← →（Tab h l）: 表示を切り替える（回答待ち → 振り分け待ち → 最近の全件）
 - r: 読み直す（30秒ごとにも読み直す）
+- 上の帯の「積み漏れ」: 人の答えを待っているのに、受け箱に積まれていないとサーバーが気づいた問いの数
 
 ## 答える
 - a か Enter: 回答を書く（日本語入力もそのまま打てる）
@@ -179,6 +181,7 @@ class BoardApp:
         try:
             result = self.client.list_asks(shown)
             self.state.set_asks(result.get("asks", []))
+            self.state.not_in_inbox = not_in_inbox(result)
             if shown in (VIEW_OPEN, VIEW_TRIAGE):
                 self.state.counts[shown] = int(result.get("total_count", 0))
         except AskBoardError as e:
@@ -295,6 +298,9 @@ class BoardApp:
             text = f"[{label}]" if view == self.state.view else f" {label} "
             style = render.BOLD if view == self.state.view else render.NORMAL
             x += self.painter.text(0, x, " " + text, style, curses.A_REVERSE)
+        missing = render.not_in_inbox_label(self.state.not_in_inbox)
+        if missing and x + render.text_width(missing) + 2 <= width:
+            x += self.painter.text(0, x, f"  {missing}", render.BOLD, curses.A_REVERSE)
         hint = " ?:ヘルプ q:終了 "
         hint_x = width - render.text_width(hint)
         if hint_x > x:

@@ -48,7 +48,10 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure", "SubagentSt
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
 # deferred_context_hook.py: Codexでは預けずに発話の時点で渡す（user_prompt_submit_hook）。
+# human_words_hook.py: 選択肢の画面（AskUserQuestion）で選んだ答えを控える。Codexにこの道具は
+# 無い（発話の控えは user_prompt_submit_hook.py が呼ぶので、Codexでも動く）。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
+    "human_words_hook.py",
     "ask_answer_rewake_hook.py",
     "absent_ask_hook.py",
     "absent_ask_session_end_hook.py",

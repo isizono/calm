@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from src.ask_board.__main__ import installed_board_root
+from src.ask_board.__main__ import installed_board_root, print_list
+from src.ask_board.client import VIEW_OPEN
 
 
 def _plugin_tree(root, *, with_board=True, with_venv=True):
@@ -36,3 +37,20 @@ def test_board_switches_to_the_installed_plugin_only_when_it_can_run_there(
 
     assert installed_board_root(checkout) == (installed if expected_installed else None)
     assert installed_board_root(installed) is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"not_in_inbox": {"open": 2}}, "積み漏れ 2件以上"),
+        ({"not_in_inbox": {"open": 0}}, None),
+        ({}, None),  # 数を返さない古いサーバー
+    ],
+)
+def test_list_says_how_many_questions_never_reached_the_inbox(capsys, reply, expected):
+    class Client:
+        def list_asks(self, _view):
+            return {"asks": [], "total_count": 0, **reply}
+
+    print_list(Client(), VIEW_OPEN)
+    assert capsys.readouterr().out.splitlines()[1:] == ([expected] if expected else [])
