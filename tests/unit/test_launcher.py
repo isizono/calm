@@ -71,9 +71,15 @@ class TestOpenBridgeRequest:
         assert calls == [("urlopen", 3)]
 
 
+_REAL_START_PARENT_WATCHDOG = launcher._start_parent_watchdog
+
+
 @pytest.fixture(autouse=True)
 def _no_process_exit_hooks(monkeypatch):
-    """main()が登録するatexit・SIGTERMハンドラをpytestプロセスに残さない。
+    """main()が登録するatexit・SIGTERMハンドラと親の見張りをpytestプロセスに残さない。
+
+    親の見張りはテストが終わっても回り続けるスレッドで、後のテストが
+    psutil.Processを差し替えると親が消えたと判断し、pytestのワーカーにSIGTERMを送る。
 
     atexitに登録されたlauncher._cleanupは、テスト後にmonkeypatchが戻った本物の
     _unregister_sessionをpytest終了時に呼び、起動中のcalmサーバーへ
@@ -81,6 +87,7 @@ def _no_process_exit_hooks(monkeypatch):
     """
     monkeypatch.setattr(launcher.atexit, "register", lambda *a, **kw: None)
     monkeypatch.setattr(launcher.signal, "signal", lambda *a, **kw: None)
+    monkeypatch.setattr(launcher, "_start_parent_watchdog", lambda targets: None)
 
 
 class TestIsServerRunning:
@@ -3096,7 +3103,7 @@ class TestParentWatch:
     def test_watchdog_without_targets_starts_no_thread(self, monkeypatch):
         started = []
         monkeypatch.setattr(launcher.threading, "Thread", lambda *a, **k: started.append(1))
-        launcher._start_parent_watchdog([])
+        _REAL_START_PARENT_WATCHDOG([])
         assert started == []
 
     def test_alive_even_if_clock_was_stepped(self, monkeypatch):
