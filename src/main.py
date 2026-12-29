@@ -657,8 +657,8 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
           新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
         - closes_questions (list[int]): add_logsと同じ
-        - reflect (dict): 仕組みを外す・変える決定に付ける反映の確かめ方 {target: 見る対象, done: 済んだ印,
-          activity_id?(省略時は開いている作業)}。反映を確かめる条件をその作業のgoalに足す
+        - reflect (dict): 仕組みを外す・変える決定に付ける {target: 反映されたか見る対象, done: 済んだ印,
+          activity_id?(省略時は開いている作業)}。確かめる条件をそのgoalに足す
 
     Returns: {created: [...], errors: [{index, error}], related_decisions: [...]}
         related_decisions（同topicの類似上位3件）は矛盾・重複の確認用。superseded_by付きは置き換え済み。
@@ -1447,7 +1447,7 @@ def update_activity(
         move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
-        stop_check: humanかexternalなら付ける、済んだと分かる確かめ方{target: 見る対象, done: 済んだ印}。
+        stop_check: human・externalなら付ける{target: 見る対象, done: 済んだ印}。
             見たら{seen: 見たもの}（消す・替えるときは必須）
         human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
             hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
@@ -2158,21 +2158,16 @@ def suggest_destabilized_candidates(
     include_already_resolved: bool = False,
 ) -> dict:
     """
-    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+    軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
 
-    候補は(a)sourceとタグが重なるdecisionと、(b)sourceのtopicにembeddingで近いtopicのdecisionの和集合
-    （取り消し済みは除く）。タグの重なり・embedding類似度・同一topicの加点を合わせたスコア降順で返す。
-    embeddingサーバー停止時は(a)だけをmode="tag_only"で返す。
-
-    エッジを張るかは候補を吟味した呼び出し側が決め、add_relation(relation_type="destabilizes")を呼ぶ。
-
+    sourceとタグが重なるdecisionと、近いtopicのdecisionを、スコア降順で返す（docs/spec/mcp-tools.mdの3.2節）。
+    候補を吟味し、張ると決めたらadd_relation(relation_type="destabilizes")を呼ぶ。
     タグの重なりが薄い間接的な影響は拾いにくい。監査(audit skill)の代わりではなく初手の絞り込みに使う。
 
     Args:
         source_decision_id: 軸変更decisionのID
         k: 返す候補数の上限（既定20）
-        include_already_resolved: Trueのとき、既にresolve_destabilizationで解消済みの
-            候補も含める（既定False）
+        include_already_resolved: resolve_destabilizationで解消済みの候補も含める（既定False）
 
     Returns:
         {"candidates": [{"decision_id", "title", "score", "match_reason",

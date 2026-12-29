@@ -21,6 +21,7 @@ from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
 from src.services.topic_service import add_topic
 from src.services.wait_evidence_service import later_records_for_conditions
+from src.work_board.patrol import pick_targets
 
 PULL = "https://github.com/acme/widget/pull/41"
 CHECK = {"target": PULL, "done": "merged になっている"}
@@ -193,6 +194,21 @@ class TestClosing:
         _set(goal_id, cond, state="satisfied", seen="merged")
         assert "unconfirmed" not in _condition(goal_id)["flags"]
 
+    def test_looking_after_a_claim_may_say_who_looked(self):
+        goal_id, [cond] = _goal(_human(check=CHECK))
+        work_board_service.resolve_condition(cond, "satisfied", "やった")
+        assert "error" not in _set(goal_id, cond, state="satisfied", seen="merged", checked_by="claude")
+        assert "unconfirmed" not in _condition(goal_id)["flags"]
+
+    def test_overdue_external_wait_tells_to_look_at_the_target(self):
+        goal_id, _ = _goal(
+            {"statement": "審査", "actor": "external", "check": CHECK},
+            {"statement": "出す", "actor": "claude", "state": "satisfied"},
+        )
+        _age_waits(30)
+        step = goal_service.get_goal(goal_id=goal_id)["next"]
+        assert step["rule"] == 13 and PULL in step["what"] and "seen" in step["what"]
+
     def test_not_done_after_all_goes_back_to_open(self):
         goal_id, [cond] = _goal(_human(check=CHECK))
         work_board_service.resolve_condition(cond, "satisfied", "やった")
@@ -262,6 +278,23 @@ class TestStopReason:
         result = activity_service.set_stop_reason(activity_id, "", source="patrol")
         assert result["error"]["code"] == "CONFLICT"
 
+    def test_patrol_does_not_keep_picking_up_work_whose_reason_it_may_not_write(self):
+        # 理由を書いた後に作業を開いても、確かめ方のある理由はボードに残る。残らないと見回りが毎回拾って断られる
+        activity_id = _activity()
+        update_activity(activity_id, status="in_progress")
+        update_activity(activity_id, stop_reason="審査待ち", stop_holder="external", stop_check=CHECK)
+        conn = get_connection()
+        conn.execute(
+            "UPDATE activities SET stop_reason_at = datetime('now', '-9 days'), "
+            "updated_at = datetime('now', '-5 days'), last_heartbeat_at = NULL"
+        )
+        conn.commit()
+        conn.close()
+        board = work_board_service.get_work_board()
+        assert pick_targets(board) == ([], 0)
+        [stop] = [a["stop"] for a in board["activities"] if a["id"] == activity_id]
+        assert (stop["reason"], stop["holder"]) == ("審査待ち", "external")
+
 
 class TestShownFirst:
     def test_check_in_shows_target_last_look_and_later_records(self):
@@ -292,7 +325,22 @@ class TestShownFirst:
         update_activity(activity_id, stop_reason=f"{PULL} の審査待ち", stop_holder="external")
         ask_service.add_ask("https://github.com/acme/widget/pull/7 を入れる？", [activity_id], ["domain:test"])
         text = _call("check_in", {"activity_id": activity_id})
-        assert "stop_check" in text and "withdraw" in text
+        assert "stop_check" in text and 'resolve_ask(ask_id=1, action="withdraw"' in text
+
+    def test_question_tied_to_a_wait_that_is_already_done_can_be_withdrawn_too(self):
+        activity_id = _activity()
+        ask_id = ask_service.add_ask(f"{PULL} をマージして", [activity_id], ["domain:test"])["id"]
+        goal_id, [cond] = _goal(_human(check=CHECK, bound={"type": "ask", "id": ask_id}), activity_id=activity_id)
+        assert f"resolve_ask(ask_id={ask_id}," in _call("check_in", {"activity_id": activity_id})
+        _set(goal_id, cond, state="satisfied", seen="merged")
+        assert "error" not in ask_service.withdraw_ask(ask_id, "merged を見た", obsolete=True)
+        assert goal_service.judge_goal(goal_id, "achieved")["goal"]["label"] == "closed"
+
+    def test_long_target_is_shown_whole(self):
+        activity_id = _activity()
+        target = "https://example.com/" + "a" * 270
+        _goal(_human(check={"target": target, "done": "OK"}), activity_id=activity_id)
+        assert target in _call("check_in", {"activity_id": activity_id})
 
     def test_claimed_wait_is_shown_until_someone_looks(self):
         activity_id = _activity()
@@ -326,6 +374,7 @@ class TestShownFirst:
         result = ask_service.add_ask(question, [activity_id], ["domain:test"])
         text = _call("add_ask", {"question": question, "blocks": [activity_id]}, result)
         assert "~/log.txt" in text and PULL not in text
+        assert f"resolve_ask(ask_id={result['id']}," in text
 
     def test_window_without_local_access_is_told_what_it_cannot_check(self, monkeypatch):
         activity_id = _activity()
@@ -424,6 +473,11 @@ class TestReflect:
     def test_mechanism_decision_without_reflect_is_asked_for_one(self):
         result = self._decide()
         assert str(result["created"][0]["decision_id"]) in result["reflect_request"]
+
+    def test_request_for_many_decisions_stays_short(self):
+        decisions = [(i, "見回りをやめる", "定期の見回りを廃止する") for i in range(1, 11)]
+        text = done_check_service.reflect_request(decisions)
+        assert text.count('"op": "add"') == 3 and "ほか7件" in text
 
     @pytest.mark.parametrize(("text", "hit"), [
         ("hookを外す", True),

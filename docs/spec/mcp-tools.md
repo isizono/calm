@@ -450,6 +450,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
   未resolveなdestabilizesエッジ（`add_relation(relation_type="destabilizes")`で登録、`resolve_destabilization`で解消）を
   1本以上持つ場合のみ付与され、無ければキー自体が無い。揺らぎ元のdecisionが取り下げられた辺は数えない（取り下げを戻せばまた数える）。`destabilized_by`と`sources`は`created_at`昇順、
   `latest_source`は最新のsource decisionのid。`is_superseded`/`supersede_chain`（結論の置き換え）とは独立に併記され、両方成立しうる）
+- `suggest_destabilized_candidates`は、揺らぐかもしれない決定の候補を出すだけで何も書かない。候補は、sourceとタグが重なるdecisionと、sourceのtopicにembeddingで近いtopicのdecisionの和集合（取り消し済みは除く）。タグの重なり（Jaccard係数）・embeddingの近さ・同じtopicの加点を合わせたスコアで並べる。embeddingサーバーが止まっていれば、タグが重なる候補だけを`mode="tag_only"`で返す
 
 ---
 
@@ -586,11 +587,12 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - `{"op": "set", "id", "state": "satisfied", "seen"}`で閉じる。`seen`が無ければ`VALIDATION_ERROR`。見て済みと分かった人の条件は、人の答えの記録に結ばなくてよい
 - まだなら`{"op": "set", "id", "checked": true, "seen"}`で、見たものと時刻（`checked_at`）だけを残す
 - `seen`無しで済みになる道（作業ボードで人が済みにした・`checked_by="human"`・`resolves`・問いを閉じた・子の作業が閉じた）では、条件はsatisfiedになるが「未確認」（2.35の「人の答え未確認」と同じ扱い。`flags`の`unconfirmed`・規則16・`judge_goal`の`GOAL_HUMAN_ANSWER_UNCONFIRMED`）のまま残り、次に開いた窓が見て確かめる。見て済んでいなければ`state="open"`に`seen`を付けて戻す。`resolves`の応答には`check`と`check_hint`が付く
-- 止まっている理由は、`stop_check={"seen"}`を渡さないと消すことも別の理由に替えることもできない。見回り（`/api/activities/{id}/stop-reason`）は対象を見ていないので、確かめ方のある理由には`CONFLICT`を返す
+- 止まっている理由は、`stop_check={"seen"}`を渡さないと消すことも別の理由に替えることもできない。見回り（`/api/activities/{id}/stop-reason`）は対象を見ていないので、確かめ方のある理由には`CONFLICT`を返す。作業ボードは、確かめ方のある理由を、後で作業が触られても古いものとして扱わず使い続ける（見回りが拾い直さない）
+- まだ開いた問いに結んだ条件を見て済みにしても、問いは自動では閉じない。`check_before_waiting`に、問いも`resolve_ask`で下げる呼び出しが付く
 
 **先頭に出す時**（`check_before_waiting`。`src/middleware/done_check_middleware.py`）: 待ちごとに、見る対象・済んだ印・前に確かめた時刻と見たもの・待ち始めより後の記録・書く呼び出しを3件まで出す。確かめられる待ちが無ければ付かない。
 - `check_in`: 開いた作業のgoalの条件（open、または未確認）、止まっている理由、止めているopenの問い
-- `find_answers`・`add_ask`: 問いと同じ話の待ち。対象を名指ししているか、`find_answers`と同じ規則で語が重なるもの。`add_ask`では止めた作業の待ちも足し、いま積んだ問い自身は除く
+- `find_answers`・`add_ask`: 問いと同じ話の待ち。対象を名指ししているか、`find_answers`と同じ規則で語が重なるもの。`add_ask`では止めた作業の待ちも足し、いま積んだ問い自身は除き、要らなくなったら下げる呼び出しを添える
 
 **確かめ方の無い古い待ち**: 人か外の待ちの文・note・止まっている理由・問いにGitHubのPRのアドレスがあれば、マージか取り下げかを見るよう添える。アドレスの無い古い待ちは今までどおり。
 
@@ -598,7 +600,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 
 **後の記録の当て方**: 確かめ方のある条件の`later_records`（4.1b）は、文の語ではなく見る対象で当てる。PRは`リポジトリ/pull/番号`か`#番号`、ほかのアドレスはその字面を含む記録だけ。アドレスの無い対象は、対象の語を2つ以上（1つしか無ければ1つ）含み、うち1つが珍しい語の記録だけ。対象に触れない言い換えの報告は拾えない。
 
-**決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（語で見分けるので、勝手には足さない）。
+**決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

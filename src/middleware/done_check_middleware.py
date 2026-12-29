@@ -60,6 +60,7 @@ class DoneCheckMiddleware(Middleware):
                     _waits(conn, tool, context.message.arguments or {}, structured),
                     asking=tool != "check_in",
                     remote=is_unidentified_http_caller(),
+                    posted_ask_id=structured.get("id_raw", structured.get("id")) if tool == "add_ask" else None,
                 )
             if text:
                 prepend(result, NOTICE_KEY, text)

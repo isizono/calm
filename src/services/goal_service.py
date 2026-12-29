@@ -541,7 +541,7 @@ def _apply_change_set(conn: sqlite3.Connection, goal_id: int, change: dict, sati
             f"condition {row['id']} has a check: look at {row['check_target']!r} for {row['check_done']!r} and pass "
             "what you saw as seen. Someone saying it is done is not enough"
         )
-    if "checked_by" in change and state == row["state"]:
+    if "checked_by" in change and state == row["state"] and seen is None:
         return _validation_error("changes[].checked_by applies only with checked=true or a state change")
 
     set_parts = ["state = ?", "note = ?", "updated_at = CURRENT_TIMESTAMP"]
@@ -1653,6 +1653,11 @@ def _rule13_recheck(ctx: dict) -> dict:
         "済んでいればsatisfiedに書いて事実をmaterialかlogに残す。未決着なら確認済み"
         "（state=open）を記録して待つ"
     )
+    if chosen["check"]:
+        what = (
+            f"「{chosen['statement']}」は最後の確認から時間が経っている。{chosen['check']['target']} を見て、"
+            f"済んだ印（{chosen['check']['done']}）があればsatisfiedに、無ければchecked=trueに、見たものをseenで付けて書く"
+        )
     return {"rule": 13, "what": what, "actor": "claude", "condition_id_raw": chosen["id"]}
 
 

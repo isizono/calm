@@ -2563,7 +2563,7 @@ paths:
     post:
       tags:
       - relation
-      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
       requestBody:
         required: true
         content:

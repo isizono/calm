@@ -31,6 +31,7 @@ _SHOWN_MAX = 3
 _TEXT_MAX = 80
 _CHECK_MAX = 160
 _LATER_SHOWN = 2
+_REFLECT_SHOWN = 3
 _SCAN_MAX = 500
 
 PULL_DONE = "マージ（merged）か取り下げ（closed）になっている"
@@ -98,6 +99,7 @@ class Wait:
     claimed: bool  # 済みと書かれたが、まだ見て確かめていない
     goal_id: int | None = None
     activity_id: int | None = None
+    open_ask_id: int | None = None  # 条件が結ばれている、まだ開いた問い
 
     @property
     def pulls(self) -> list[str]:
@@ -106,7 +108,9 @@ class Wait:
 
 _CONDITION_SQL = f"""
     SELECT gc.id, gc.goal_id, gc.statement, gc.note, gc.updated_at, gc.check_target, gc.check_done, gc.check_seen,
-           gc.checked_at, gc.state
+           gc.checked_at, gc.state,
+           (SELECT k.id FROM asks k WHERE gc.bound_type = 'ask' AND k.id = gc.bound_id AND k.status = 'open')
+               AS open_ask_id
     FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
     WHERE g.closed = 0
       AND (gc.check_target IS NOT NULL OR gc.actor IN ('human', 'external'))
@@ -131,7 +135,7 @@ def _conditions(rows) -> list[Wait]:
             kind="condition", id=r["id"], goal_id=r["goal_id"], since=r["updated_at"],
             text=r["statement"] + ("\n" + r["note"] if r["note"] else ""),
             target=r["check_target"], done=r["check_done"], seen=r["check_seen"], checked_at=r["checked_at"],
-            claimed=r["state"] == "satisfied",
+            claimed=r["state"] == "satisfied", open_ask_id=r["open_ask_id"],
         )
         for r in rows
     ]
@@ -215,6 +219,10 @@ def _later_records(conn: sqlite3.Connection, waits: list[Wait]) -> dict[tuple[st
     return found
 
 
+def _withdraw(ask_id: int) -> str:
+    return f'resolve_ask(ask_id={ask_id}, action="withdraw", obsolete=true, reason=見たもの)'
+
+
 def _how_to_write(w: Wait) -> str:
     check = {"target": w.pulls[0], "done": PULL_DONE} if not w.target else None
     if w.kind == "stop":
@@ -225,21 +233,28 @@ def _how_to_write(w: Wait) -> str:
             'もう止まっていなければ stop_reason="" も渡す'
         )
     if w.kind == "ask":
-        return "済んでいれば resolve_ask(action=\"withdraw\") で取り下げる"
+        return f"それで問いの答えも決まっていれば {_withdraw(w.id)}"
     edit = (
         json.dumps({"op": "edit", "id": w.id, "check": check}, ensure_ascii=False) + ", " if check else ""
     )
     still = '"state": "open"' if w.claimed else '"checked": true'
+    ask = (
+        f"。済みなら結んだ問いも {_withdraw(w.open_ask_id)} で下げる（それで答えが決まらない問いなら、条件も問いもそのまま待つ）"
+        if w.open_ask_id is not None else ""
+    )
     return (
         f'update_goal(goal_id={w.goal_id}, changes=[{edit}{{"op": "set", "id": {w.id}, "seen": 見たもの, '
-        f'済みなら "state": "satisfied"・まだなら {still}}}])'
+        f'済みなら "state": "satisfied"・まだなら {still}}}])' + ask
     )
 
 
-def render(conn: sqlite3.Connection, waits: list[Wait], *, asking: bool, remote: bool) -> str | None:
+def render(
+    conn: sqlite3.Connection, waits: list[Wait], *, asking: bool, remote: bool, posted_ask_id: int | None = None
+) -> str | None:
     """応答の先頭に置く文。待ちが無ければNone。
 
-    asking は人に聞く直前か。remote は手元のコマンドを打てない窓か（外から見える対象だけ確かめさせる）。
+    asking は人に聞く直前か。posted_ask_id は、いま積んだ問い（もう人の箱にあるので、要らなければ下げさせる）。
+    remote は手元のコマンドを打てない窓か（外から見える対象だけ確かめさせる）。
     """
     if not waits:
         return None
@@ -249,6 +264,11 @@ def render(conn: sqlite3.Connection, waits: list[Wait], *, asking: bool, remote:
         "人に聞く前に、同じ話の待ちがもう済んでいないか見て確かめ、見た結果を書いてから聞く。"
         if asking else "この作業の待ちが済んだか、先に見て確かめて結果を書く。人に聞くのは確かめた後。"
     )
+    if posted_ask_id is not None:
+        head = (
+            "いま積んだ問いと同じ話の待ちがある。もう済んでいないか見て確かめ、見た結果を書く。"
+            f"問いが要らなくなったら {_withdraw(posted_ask_id)} で下げる。"
+        )
     lines = [f"{head}誰かが「やった」と言っただけでは閉じない（{len(waits)}件）"]
     for n, w in enumerate(shown, 1):
         subject = "「" + _clip(w.text.split("\n", 1)[0], _TEXT_MAX) + "」"
@@ -256,7 +276,7 @@ def render(conn: sqlite3.Connection, waits: list[Wait], *, asking: bool, remote:
             subject += "は済みと言われただけで未確認"
         lines.append(f"{n}. {subject}")
         if w.target:
-            lines.append(f"   見る対象: {_clip(w.target, _CHECK_MAX)} / 済んだ印: {_clip(w.done or '', _CHECK_MAX)}")
+            lines.append(f"   見る対象: {w.target} / 済んだ印: {_clip(w.done or '', _CHECK_MAX)}")
         else:
             lines.append(f"   確かめ方の無い古い待ち。{' '.join(w.pulls[:2])} が{PULL_DONE}かを見る")
         if w.checked_at or w.seen:
@@ -372,9 +392,10 @@ def reflect_request(decisions: list[tuple[int, str | None, str]]) -> str | None:
             {"op": "add", **_reflect_condition(i, title, {"target": "見る対象", "done": "反映されたと分かる印"})},
             ensure_ascii=False,
         )
-        for i, title in hit
+        for i, title in hit[:_REFLECT_SHOWN]
     ]
+    more = f"ほか{len(hit) - _REFLECT_SHOWN}件の決定も同じ形で足す。" if len(hit) > _REFLECT_SHOWN else ""
     return (
-        f"{REFLECT_REQUEST}update_goalのchangesに [{', '.join(calls)}] を渡す（goalが無ければset_goalのconditionsに書く）。"
+        f"{REFLECT_REQUEST}update_goalのchangesに [{', '.join(calls)}] を渡す（goalが無ければset_goalのconditionsに書く）。{more}"
         "この作業の中でもう反映して見て確かめたか、実際に変わるものが無い決定なら要らない"
     )

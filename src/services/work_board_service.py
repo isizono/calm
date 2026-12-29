@@ -167,7 +167,7 @@ def _load_activities(conn: sqlite3.Connection, include_resting: bool) -> dict[in
         f"""
         SELECT id, title, description, status, created_at, updated_at, last_heartbeat_at,
                closed_at, closed_by, closed_reason,
-               stop_reason, stop_holder, stop_reason_source, stop_reason_at,
+               stop_reason, stop_holder, stop_reason_source, stop_reason_at, stop_check_target,
                MAX(updated_at, COALESCE(last_heartbeat_at, '')) AS last_touch_at
         FROM activities WHERE id IN ({id_list})
         """
@@ -448,9 +448,15 @@ def _written_stop(a: dict, stop: dict) -> dict | None:
     HEARTBEAT_TIMEOUT_MINUTES以内の触りは数えない。見回りの理由は外から書いたものなので、
     書いた後に一度でも触られれば古い。また、今の止まり方が書いた後に始まった（未着手が
     振ったが未着手になった等）ときも、別の止まり方について書いたものとして使わない。
+
+    確かめ方のある理由は、対象を見た結果を書くまで消えないので、触られても古くならない。古い扱いに
+    すると、見回りが毎回その作業を拾い直し、書けずに断られ続ける。
     """
     if not a.get("stop_reason") or not a.get("stop_holder") or not a.get("stop_reason_source"):
         return None
+    current = {"reason": a["stop_reason"], "holder": a["stop_holder"], "source": a["stop_reason_source"]}
+    if a.get("stop_check_target"):
+        return current
     written = _parse_time(a.get("stop_reason_at"))
     if written is None:
         return None
@@ -465,7 +471,7 @@ def _written_stop(a: dict, stop: dict) -> dict | None:
             onset = start.timestamp() + _ONSET_AFTER_HOURS.get(stop["kind"], 0) * 3600
             if onset > written.timestamp():
                 return None
-    return {"reason": a["stop_reason"], "holder": a["stop_holder"], "source": a["stop_reason_source"]}
+    return current
 
 
 def _root_causes(start: int, edges: dict[int, list[int]], stop: dict[int, dict]) -> list[int]:
