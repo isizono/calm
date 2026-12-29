@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import sqlite3
 import time
@@ -22,6 +23,8 @@ from src import config
 from src.services import signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
+
+logger = logging.getLogger(__name__)
 
 VERDICTS = ("conflict", "compatible", "unverifiable", "supersede")
 # 返事ではなく「人との会話で答えた」の印。verdict の列には入れず、answered_in_conversation_at に持つ
@@ -890,34 +893,63 @@ def settle_silent(conn: sqlite3.Connection) -> None:
 
     返らない警告を数えるとき・新しい警告を置くとき・集計を読むときに呼ぶ。台帳に無い窓は閉じる処理を
     通らず、サーバーの起動時に閉じた窓はそこで数えないので、どちらもここで拾う。
+
+    読み取りの道からも呼ばれるので、付ける欄が無ければ書き込みの鍵を取らない。失敗したらここで書いた分だけを
+    戻し、例外を出さない（呼び出し元の一覧・警告の作成・数え上げを巻き添えにしない）。
     """
-    conn.execute(
-        f"""
-        UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = 'unknown_unlisted', window_kind = 'unlisted'
-        WHERE role = 'writer' AND session_id IS NOT NULL AND replied_at IS NULL AND missed_at IS NULL
-          AND asked_human_at IS NULL AND answered_in_conversation_at IS NULL AND obsolete_at IS NULL
-          AND COALESCE(last_shown_at, created_at) <= datetime('now', '-{UNLISTED_HOURS} hours')
-          AND session_id NOT IN (SELECT session_id FROM sessions)
-        """
-    )
+    try:
+        unlisted = [r[0] for r in conn.execute(
+            f"""
+            SELECT id FROM warnings
+            WHERE role = 'writer' AND session_id IS NOT NULL AND replied_at IS NULL AND missed_at IS NULL
+              AND asked_human_at IS NULL AND answered_in_conversation_at IS NULL AND obsolete_at IS NULL
+              AND COALESCE(last_shown_at, created_at) <= datetime('now', '-{UNLISTED_HOURS} hours')
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """
+        )]
+        # 相手の欄は、窓が最後に入っていた作業の分だけを数えられる（count_on_close）
+        closed = [r[0] for r in conn.execute(
+            f"""
+            SELECT DISTINCT s.session_id FROM sessions s
+            JOIN warnings w ON (w.role = 'writer' AND w.session_id = s.session_id)
+                 OR (w.role = 'partner' AND w.delivered_session_id = s.session_id
+                     AND w.activity_id = s.last_checkin_activity_id)
+            WHERE s.ended_reason = 'stale_on_startup' AND s.ended_at <= datetime('now', '-{CLOSED_GRACE_HOURS} hours')
+              AND w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL
+              AND w.answered_in_conversation_at IS NULL AND w.obsolete_at IS NULL
+            """
+        )]
+    except sqlite3.Error:
+        logger.warning("settle_silent failed to read", exc_info=True)
+        return
+    if not unlisted and not closed:
+        return
     from src.services import session_ledger_service
 
-    for (sid,) in conn.execute(
-        f"""
-        SELECT DISTINCT s.session_id FROM sessions s
-        JOIN warnings w ON s.session_id = CASE w.role WHEN 'writer' THEN w.session_id ELSE w.delivered_session_id END
-        WHERE s.ended_reason = 'stale_on_startup' AND s.ended_at <= datetime('now', '-{CLOSED_GRACE_HOURS} hours')
-          AND w.replied_at IS NULL AND w.missed_at IS NULL AND w.asked_human_at IS NULL
-          AND w.answered_in_conversation_at IS NULL AND w.obsolete_at IS NULL
-        """
-    ).fetchall():
-        session_ledger_service.count_on_close(conn, sid, expired=True)
+    try:
+        conn.execute("SAVEPOINT settle_silent")
+        try:
+            conn.executemany(
+                "UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = 'unknown_unlisted', "
+                "window_kind = 'unlisted' WHERE id = ? AND missed_at IS NULL AND replied_at IS NULL",
+                [(i,) for i in unlisted],
+            )
+            for sid in closed:
+                session_ledger_service.count_on_close(conn, sid, expired=True)
+        except Exception:
+            conn.execute("ROLLBACK TO settle_silent")
+            raise
+        finally:
+            conn.execute("RELEASE settle_silent")
+    except Exception:  # noqa: BLE001 添え物。次に呼ばれたときにやり直す
+        logger.warning("settle_silent failed", exc_info=True)
 
 
 def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
     """決定の取り下げ・置き換えの今の状態に、返事の無い欄の用済みの印を合わせる（commit は呼び出し元）。
 
     数えた後の欄も用済みにし、積んだ見逃しを台帳から外す。取り下げや置き換えが戻れば、印も台帳も戻す。
+    人の止める指示の行（human_words）は、決定が書き直されても人の言葉は生きているので、取り下げでだけ用済みにする。
     """
     for did in dict.fromkeys(decision_ids):
         row = conn.execute(
@@ -935,18 +967,36 @@ def refresh_obsolete(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
             conn.execute(
                 "UPDATE warnings SET obsolete_at = COALESCE(obsolete_at, CURRENT_TIMESTAMP), obsolete_cause = ? "
                 "WHERE decision_id = ? AND obsolete_cause IS NOT ? AND replied_at IS NULL "
-                "AND answered_in_conversation_at IS NULL",
-                (cause, did, cause),
+                "AND answered_in_conversation_at IS NULL AND (? = 'retracted' OR human_words IS NULL)",
+                (cause, did, cause, cause),
             )
         else:
             conn.execute(
                 "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL WHERE decision_id = ? AND obsolete_at IS NOT NULL",
                 (did,),
             )
-        for (wid,) in conn.execute(
-            "SELECT id FROM warnings WHERE decision_id = ? AND missed_at IS NOT NULL", (did,)
+        if cause == "superseded":
+            conn.execute(
+                "UPDATE warnings SET obsolete_at = NULL, obsolete_cause = NULL "
+                "WHERE decision_id = ? AND human_words IS NOT NULL AND obsolete_at IS NOT NULL",
+                (did,),
+            )
+        for wid, is_stop in conn.execute(
+            "SELECT id, human_words IS NOT NULL FROM warnings WHERE decision_id = ? AND missed_at IS NOT NULL", (did,)
         ).fetchall():
-            _sync_signal(conn, wid, cause)
+            _sync_signal(conn, wid, None if is_stop and cause == "superseded" else cause)
+
+
+def refresh_after_retract(conn: sqlite3.Connection, decision_ids: list[int]) -> None:
+    """決定を取り下げた・戻した後に呼ぶ。その決定が置き換えていた決定も、置き換えが無くなる（戻せば逆）ので一緒に見直す。"""
+    if not decision_ids:
+        return
+    replaced = conn.execute(
+        "SELECT target_id FROM decision_supersedes WHERE kind = 'replaces' "
+        f"AND source_id IN ({','.join('?' * len(decision_ids))})",
+        decision_ids,
+    ).fetchall()
+    refresh_obsolete(conn, [*decision_ids, *(r[0] for r in replaced)])
 
 
 def _sync_signal(conn: sqlite3.Connection, warning_id: int, cause: str | None) -> None:

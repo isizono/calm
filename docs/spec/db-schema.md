@@ -781,7 +781,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `window_kind`は、書いた・届いた・返した・閉じた窓のうち最後に分かったものの種類: `claude_code`・`headless`・`codex`・`remote`（リモートサーバーに起動器でつないだ窓）・`unlisted`（`sessions`に無い窓）・`unidentified`（窓の識別が無い呼び出し）・`other`。まだ誰にも届いていない相手の欄はNULL
 - `last_shown_at`は返事待ちを最後に見せた時刻（1分に1回まで書く）。`read_at`は、届いた後にその窓が始めたCALMの呼び出しがあった時刻（読まれた印）。どちらも無返事の結末を分けるために使う
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
-- `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す
+- `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
 
 関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
 

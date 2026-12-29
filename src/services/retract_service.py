@@ -256,13 +256,7 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
         if entity_type == "decision" and success:
             from src.services import warning_service
 
-            # 取り下げた決定が置き換えていた決定は、置き換えが無くなる（戻せば逆）ので一緒に見直す
-            replaced = conn.execute(
-                "SELECT target_id FROM decision_supersedes WHERE kind = 'replaces' "
-                f"AND source_id IN ({','.join('?' * len(success))})",
-                success,
-            ).fetchall()
-            warning_service.refresh_obsolete(conn, [*success, *(r[0] for r in replaced)])
+            warning_service.refresh_after_retract(conn, success)
 
         conn.commit()
 

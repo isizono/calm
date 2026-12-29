@@ -337,3 +337,71 @@ def test_signal_context_keeps_what_is_needed_to_split_the_misses(line):
 
 def test_no_warnings_means_no_outcome_stats():
     assert _stats() is None
+
+
+# --- 読み取りの道・人の指示を壊さないこと ---
+
+
+def _stale_window(session: str = "win-b") -> None:
+    _sql(
+        "UPDATE sessions SET ended_at = datetime('now', '-2 hours'), ended_reason = 'stale_on_startup' WHERE session_id = ?",
+        session,
+    )
+
+
+def test_failing_to_settle_breaks_neither_the_list_nor_the_next_warning(line, monkeypatch):
+    did = _decide(line)["decision_id"]
+    _call("win-b")
+    _stale_window()
+
+    def boom(conn, sid, **_):
+        conn.execute("UPDATE warnings SET missed_at = CURRENT_TIMESTAMP, missed_cause = 'window_closed' WHERE delivered_session_id = ?", (sid,))
+        raise ValueError("boom")
+
+    monkeypatch.setattr(session_ledger_service, "count_on_close", boom)
+
+    assert "error" not in signal_service.get_signals()
+    assert _partner(did, "missed_cause") is None  # 途中まで書いた分は戻す
+    assert "conflict_check" in _decide(line, "別の決定")
+
+
+def test_reading_signals_does_not_wait_for_another_writer_when_nothing_is_to_settle(line):
+    _decide(line)
+    with contextlib.closing(get_connection()) as other:
+        other.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert "error" not in signal_service.get_signals(include_stats=True)
+        assert time.monotonic() - started < 2  # 鍵を待つと busy_timeout の5秒かかる
+        other.rollback()
+
+
+def test_settling_twice_counts_a_miss_once(line):
+    _decide(line)
+    _call("win-b")
+    _call("win-b", called_at=time.time() + 5)
+    _stale_window()
+
+    _stats()
+    _stats()
+
+    signals = _missed_signals()
+    assert [s["occurrence_count"] for s in signals] == [1]
+
+
+def test_human_stop_still_reaches_the_window_when_its_decision_is_rewritten(line):
+    did = _decide(line, human=False)["decision_id"]
+    _sql("DELETE FROM warnings")
+    _sql(
+        "INSERT INTO warnings (decision_id, role, activity_id, session_id, human_voice, human_words) "
+        "VALUES (?, 'partner', ?, 'win-a', 1, 'それは止めて')", did, line["b"],
+    )
+
+    def pending() -> list[str]:
+        with contextlib.closing(get_connection()) as conn:
+            return [i["human_words"] for i in warning_service.pending_for_session(conn, "win-b") if i.get("human_words")]
+
+    _decide(line, "書き直した決定", supersedes=[did], human=False)
+    assert pending() == ["それは止めて"]
+
+    retract("decision", [did])
+    assert pending() == []

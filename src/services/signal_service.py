@@ -441,7 +441,7 @@ def _settle_warnings(conn: sqlite3.Connection, kind: str | None) -> None:
         conn.commit()
     except sqlite3.Error:
         conn.rollback()
-        logger.warning("settle_silent failed", exc_info=True)
+        logger.warning("commit after settle_silent failed", exc_info=True)
 
 
 def update_signal(

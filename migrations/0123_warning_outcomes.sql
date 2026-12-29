@@ -1,6 +1,6 @@
 -- Migration 0123: 警告の行に、結末を分けるための列を足す
 --
--- depends: 0115_add_close_answers
+-- depends: 0109_stop_notice 0114_warnings_wake 0115_add_close_answers
 --
 -- 背景:
 --   返らなかった警告の中に、窓を見分けられず返事を待てない分・元の決定が取り下げられたか
@@ -14,7 +14,9 @@
 --   - last_shown_at: 返事待ちを最後に見せた時刻（初回は delivered_at。1分に1回まで書く）
 --   - read_at: 届いた後に、その窓がもう一度CALMを呼んだ時刻（読まれた印）
 --   - obsolete_at / obsolete_cause: 返事の無いまま、元の決定が取り下げられた・置き換えられた時刻と理由
---   - 既存の行: 窓の識別が無い書いた窓の欄を返事不明に、元の決定が消えた欄を用済みにする
+--   - 既存の行: 窓の識別が無い書いた窓の欄を返事不明に、元の決定が消えた欄を用済みにする。届いた後に
+--     CALMを呼んでいた窓の欄には読まれた印を付ける（付けないと、返さなかった分が読まれた印なしに落ちる）
+--   - 人の止める指示の行（human_words）は、決定が置き換えられただけでは用済みにしない
 
 ALTER TABLE warnings ADD COLUMN off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1));
 ALTER TABLE warnings ADD COLUMN match_kind TEXT DEFAULT NULL
@@ -27,6 +29,10 @@ ALTER TABLE warnings ADD COLUMN obsolete_cause TEXT DEFAULT NULL
     CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded'));
 
 UPDATE warnings SET last_shown_at = delivered_at WHERE delivered_at IS NOT NULL;
+
+UPDATE warnings SET read_at = (SELECT s.last_tool_call_at FROM sessions s WHERE s.session_id = warnings.delivered_session_id)
+WHERE delivered_at IS NOT NULL
+  AND (SELECT s.last_tool_call_at FROM sessions s WHERE s.session_id = warnings.delivered_session_id) > delivered_at;
 
 UPDATE warnings SET window_kind = COALESCE(
     (SELECT CASE WHEN s.harness = 'codex' THEN 'codex' WHEN s.mode = 'headless' THEN 'headless'
@@ -47,7 +53,8 @@ UPDATE warnings SET obsolete_at = CURRENT_TIMESTAMP, obsolete_cause =
          THEN 'retracted' ELSE 'superseded' END
 WHERE replied_at IS NULL AND answered_in_conversation_at IS NULL
   AND ((SELECT retracted_at FROM decisions d WHERE d.id = warnings.decision_id) IS NOT NULL
-       OR EXISTS (SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
+       OR human_words IS NULL AND EXISTS (
+                  SELECT 1 FROM decision_supersedes ds JOIN decisions n ON n.id = ds.source_id
                   WHERE ds.target_id = warnings.decision_id AND ds.kind = 'replaces' AND n.retracted_at IS NULL));
 
 UPDATE signal_events SET status = 'dismissed',
