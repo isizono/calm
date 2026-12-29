@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import time
 from typing import Any
 
 import mcp.types as mt
@@ -32,25 +33,29 @@ class WarningDeliveryMiddleware(Middleware):
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, Any],
     ) -> Any:
+        called_at = time.time()
         result = await call_next(context)
         try:
-            deliver(get_caller_session_id(), result, hooks=HOOKS_CARRY_STOPS and get_bridge_session_id() is not None)
+            hooks = HOOKS_CARRY_STOPS and get_bridge_session_id() is not None
+            deliver(get_caller_session_id(), result, hooks=hooks, called_at=called_at)
         except Exception as e:
             print(f"warning_middleware.on_call_tool error: {e}", file=sys.stderr)
         return result
 
 
-def deliver(session_id: str | None, result: Any, hooks: bool = True) -> None:
-    """hooks: 呼び出し元の窓に、止める指示を運ぶ hook（PreToolUse・Stop）があるか。"""
+def deliver(session_id: str | None, result: Any, hooks: bool = True, called_at: float | None = None) -> None:
+    """hooks: 呼び出し元の窓に、止める指示を運ぶ hook（PreToolUse・Stop）があるか。called_at: 呼び出しの始まり（epoch秒）。"""
     if session_id is None or delivery_key(session_id) != session_id:
         return
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         # 人の止める指示は hook（PreToolUse・Stop）だけで届ける。道具の結果に混ぜると、窓は
         # 道具の結果の中の指示として扱い、従わないことがある
-        items = [
-            i for i in warning_service.pending_for_session(conn, session_id) if not hooks or i.get("human_words") is None
-        ]
+        pending = warning_service.pending_for_session(conn, session_id)
+        read = warning_service.mark_read(conn, pending, session_id, time.time() if called_at is None else called_at)
+        items = [i for i in pending if not hooks or i.get("human_words") is None]
         if not items:
+            if read:
+                conn.commit()
             return
         warning_service.mark_items_delivered(conn, items, session_id)
         conn.commit()

@@ -29,7 +29,12 @@ from src.config import GOAL_RECHECK_HOURS, HEARTBEAT_TIMEOUT_MINUTES
 from src.db import get_connection, inserted_row_id
 from src.services import ask_service, wait_evidence_service
 from src.services.ask_constants import strip_auto_head
-from src.services.condition_resolution import VALID_CHECKED_BY
+from src.services.condition_resolution import (
+    UNCONFIRMED_HOW_TO_FIX,
+    UNCONFIRMED_HUMAN_WHERE,
+    VALID_CHECKED_BY,
+    unconfirmed_human_conditions_with_conn,
+)
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.signal_service import record_signal
 from src.services.supersede_service import (
@@ -692,6 +697,7 @@ def update_goal_with_conn(
         conn.execute("UPDATE goals SET statement = ? WHERE id = ?", (statement.strip(), goal_id))
 
     applied = 0
+    already_unconfirmed = {c["id_raw"] for c in unconfirmed_human_conditions_with_conn(conn, goal_id)}
     newly_satisfied: set[int] = set()
     for change in changes:
         applier = _CHANGE_APPLIERS[change["op"]]
@@ -706,6 +712,12 @@ def update_goal_with_conn(
     result: dict = {"goal_id": goal_id, "applied": applied}
     if reopened_info is not None:
         result["reopened"] = reopened_info
+    unconfirmed = [
+        c for c in unconfirmed_human_conditions_with_conn(conn, goal_id) if c["id_raw"] not in already_unconfirmed
+    ]
+    if unconfirmed:
+        result["unconfirmed_conditions"] = unconfirmed
+        result["unconfirmed_hint"] = UNCONFIRMED_HOW_TO_FIX
     strip_entity_id_inplace(result, "goal_id")
     return result
 
@@ -716,17 +728,22 @@ def update_goal(
     statement: str | None = None,
     reopen_reason: str | None = None,
     session_id: str | None = None,
+    build_changes: Callable[[sqlite3.Connection], list[dict]] | None = None,
 ) -> dict:
     """条件の追加・状態の書き込み・担い手と束縛の変更、goalの一文の修正、差し戻しを行う。
 
     成功時・GOAL_CLOSED・GOAL_ALREADY_OPENのいずれも、このgoal自身のブロック
     （規則5〜14から評価。activity単位の規則1〜4は評価しない）を添える。
+
+    build_changes: 同じトランザクションの中でほかの行も書いてからchangesを組み立てるときに渡す。
     """
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if build_changes is not None:
+            changes = build_changes(conn)
         result = update_goal_with_conn(conn, goal_id, changes, statement, reopen_reason, session_id)
-        if "error" in result:
+        if "error" in result or (build_changes is not None and "info" in result):
             conn.rollback()
             return result
         conn.commit()
@@ -875,6 +892,15 @@ def judge_goal_with_conn(
                     ],
                 }
             }
+        unconfirmed = unconfirmed_human_conditions_with_conn(conn, goal_id)
+        if unconfirmed:
+            return {
+                "error": {
+                    "code": "GOAL_HUMAN_ANSWER_UNCONFIRMED",
+                    "message": f"satisfied human conditions are not bound to a human answer: {UNCONFIRMED_HOW_TO_FIX}",
+                    "unconfirmed_conditions": unconfirmed,
+                }
+            }
 
     cursor = conn.execute(
         """
@@ -937,7 +963,8 @@ def judge_goal(
 
     成功時・GOAL_ALREADY_CLOSEDのいずれも、このgoal自身のブロック
     （label=closed。規則5〜14から評価）を添える。エラー
-    （GOAL_NOT_READY・GOAL_NOTHING_SATISFIED・GOAL_BINDING_BROKEN等）には
+    （GOAL_NOT_READY・GOAL_NOTHING_SATISFIED・GOAL_BINDING_BROKEN・
+    GOAL_HUMAN_ANSWER_UNCONFIRMED等）には
     goalブロックを添えない（同梱する条件一覧で十分なため）。
 
     before_close: 判定が通り、紐づく作業を閉じる直前に、接続と閉じる作業のidの列で呼ぶ。
@@ -1169,7 +1196,7 @@ def _fetch_bound_states(
 
 
 def _condition_flags(cond_row, bound_state: dict | None) -> list[str]:
-    """条件1行の5フラグ（reopened/broken/bound_done/bound_failed/recheck）を導く。
+    """条件1行のフラグ（reopened/broken/bound_done/bound_failed/recheck/unconfirmed）を導く。
 
     崩れ（broken）は、充足済みの条件が記録（decision/log/material）を束縛している場合だけ検査する
     （activity/askの束縛は、read-for-checkinが子activityをin_progressへ戻す
@@ -1198,19 +1225,23 @@ def _condition_flags(cond_row, bound_state: dict | None) -> list[str]:
     if cond_row["state"] == "open" and cond_row["is_recheck"]:
         flags.append("recheck")
 
+    if cond_row["is_unconfirmed"]:
+        flags.append("unconfirmed")
+
     return flags
 
 
 def _load_conditions(conn: sqlite3.Connection, goal_id: int):
-    """goalの全条件をid順で読む。recheck判定用にis_recheckをSQLで一緒に計算する。"""
+    """goalの全条件をid順で読む。フラグ用のis_recheckとis_unconfirmedをSQLで一緒に計算する。"""
     return conn.execute(
-        """
+        f"""
         SELECT *,
                CASE WHEN state = 'open' AND actor IN ('human', 'external')
                         AND MAX(updated_at, COALESCE(checked_at, updated_at))
                             < datetime('now', '-' || ? || ' hours')
-                    THEN 1 ELSE 0 END AS is_recheck
-        FROM goal_conditions
+                    THEN 1 ELSE 0 END AS is_recheck,
+               {UNCONFIRMED_HUMAN_WHERE} AS is_unconfirmed
+        FROM goal_conditions gc
         WHERE goal_id = ?
         ORDER BY id
         """,
@@ -1378,13 +1409,14 @@ def _rule6_what(cond: dict) -> str:
 
 
 def _rule_context(goal_row, conditions: list[dict], activity_scoped: bool) -> dict:
-    """規則5〜15の各一致条件が参照する集合を、条件リストから1回だけ切り出す。"""
+    """規則5〜16の各一致条件が参照する集合を、条件リストから1回だけ切り出す。"""
     open_conds = [c for c in conditions if c["state"] == "open"]
     return {
         "goal_row": goal_row,
         "activity_scoped": activity_scoped,
         "open": open_conds,
         "broken": [c for c in conditions if "broken" in c["flags"]],
+        "unconfirmed": [c for c in conditions if "unconfirmed" in c["flags"]],
         "reopened_claude": [c for c in conditions if c["actor"] == "claude" and "reopened" in c["flags"]],
         "satisfied": [c for c in conditions if c["state"] == "satisfied"],
         "bound_done": [c for c in conditions if "bound_done" in c["flags"]],
@@ -1511,6 +1543,17 @@ def _rule11_claude_turn(ctx: dict) -> dict:
     return {"rule": 11, "what": what, "actor": "claude", "condition_id_raw": chosen["id"]}
 
 
+def _rule16_unconfirmed(ctx: dict) -> dict:
+    """規則16（済みとした人の待ちを、人の答えに結ぶ）。結ぶのはClaudeの仕事なので人の番にはしない。"""
+    chosen = ctx["unconfirmed"][0]
+    return {
+        "rule": 16,
+        "what": f"「{chosen['statement']}」は人の答え未確認。{UNCONFIRMED_HOW_TO_FIX}",
+        "actor": "claude",
+        "condition_id_raw": chosen["id"],
+    }
+
+
 def _rule12_no_stop_line(ctx: dict) -> dict:
     return {
         "rule": 12,
@@ -1534,20 +1577,22 @@ def _rule14_waiting(ctx: dict) -> dict:
     return {"rule": 14, "what": f"待ち: {chosen['statement']}", "actor": chosen["actor"], "condition_id_raw": chosen["id"]}
 
 
-# 規則5〜14と規則15。上から順に評価し、最初に一致した1件だけを返す。各行は
+# 規則5〜14と規則15・16。上から順に評価し、最初に一致した1件だけを返す。各行は
 # (規則番号, 一致条件, 返すものの組み立て) の3つ組で、規則の追加・並べ替えは
 # ここに1行足すか動かすだけでよい。規則15（失敗した子の手当て）は既存の
 # 規則5〜14を詰め直さずに追加したため番号は末尾だが、評価の順番は規則6の
-# 直後・規則7の前に置く（子の崩れの手当てが先、差し戻しの手当てが次）。
+# 直後・規則7の前に置く（子の崩れの手当てが先、差し戻しの手当てが次）。規則16
+# （人の答え未確認）も同じく番号は末尾で、Claudeの手番（規則11）の次に置く。
 _GOAL_SCOPE_RULES: list[tuple[int, Callable[[dict], bool], Callable[[dict], dict]]] = [
     (5, lambda ctx: ctx["goal_row"]["closed"] == 1, _rule5_judged),
     (6, lambda ctx: bool(ctx["broken"]), _rule6_broken),
     (15, lambda ctx: bool(ctx["bound_failed"]), _rule15_bound_failed),
     (7, lambda ctx: bool(ctx["reopened_claude"]), _rule7_reopened),
-    (8, lambda ctx: not ctx["open"] and bool(ctx["satisfied"]), _rule8_achieved_ready),
+    (8, lambda ctx: not ctx["open"] and bool(ctx["satisfied"]) and not ctx["unconfirmed"], _rule8_achieved_ready),
     (9, lambda ctx: not ctx["open"] and not ctx["satisfied"], _rule9_nothing_satisfied),
     (10, lambda ctx: bool(ctx["bound_done"]), _rule10_bound_done),
     (11, lambda ctx: bool(ctx["claude_open"]) or bool(ctx["bound_child_closed_unjudged"]), _rule11_claude_turn),
+    (16, lambda ctx: bool(ctx["unconfirmed"]), _rule16_unconfirmed),
     (12, lambda ctx: not ctx["claude_total"], _rule12_no_stop_line),
     (13, lambda ctx: bool(ctx["recheck"]), _rule13_recheck),
     (14, lambda ctx: True, _rule14_waiting),
@@ -1555,7 +1600,7 @@ _GOAL_SCOPE_RULES: list[tuple[int, Callable[[dict], bool], Callable[[dict], dict
 
 
 def _select_next_goal_scope(goal_row, conditions: list[dict], *, activity_scoped: bool) -> dict:
-    """規則5〜14と規則15（図2）。goal_id/handleで指した読み出しはこの入口から評価し、
+    """規則5〜14と規則15・16（図2）。goal_id/handleで指した読み出しはこの入口から評価し、
     activity_idで指した読み出しは規則1〜4が一致しなかったときにこの入口へ進む。
     """
     ctx = _rule_context(goal_row, conditions, activity_scoped)
@@ -1759,10 +1804,14 @@ def _goal_core_fields(goal_row, conditions: list[dict], next_info: dict) -> tupl
     """
     open_conds = [c for c in conditions if c["state"] == "open"]
     broken_conds = [c for c in conditions if "broken" in c["flags"]]
-    terminal_conds = [c for c in conditions if c["state"] in ("satisfied", "waived")]
+    unconfirmed_conds = [c for c in conditions if "unconfirmed" in c["flags"]]
+    terminal_conds = [
+        c for c in conditions if c["state"] in ("satisfied", "waived") and "unconfirmed" not in c["flags"]
+    ]
     claude_conds = [c for c in conditions if c["actor"] == "claude"]
     claude_terminal = [c for c in claude_conds if c["state"] in ("satisfied", "waived")]
-    label = "closed" if goal_row["closed"] == 1 else ("judge_ready" if not open_conds and not broken_conds else "active")
+    ready = not open_conds and not broken_conds and not unconfirmed_conds
+    label = "closed" if goal_row["closed"] == 1 else ("judge_ready" if ready else "active")
 
     block: dict = {
         "goal_id": goal_row["id"],
@@ -1838,7 +1887,9 @@ def _assemble_goal_block(
     """
     block, label = _goal_core_fields(goal_row, conditions, next_info)
 
-    remaining_pool = [c for c in conditions if c["state"] == "open" or "broken" in c["flags"]]
+    remaining_pool = [
+        c for c in conditions if c["state"] == "open" or "broken" in c["flags"] or "unconfirmed" in c["flags"]
+    ]
     next_cid = next_info.get("condition_id_raw")
     remaining_sorted = sorted(
         remaining_pool,
@@ -1979,8 +2030,8 @@ def build_goal_hint(conn: sqlite3.Connection, activity_id: int) -> dict | None:
     next_info = _select_next_goal_scope(goal_row, enriched, activity_scoped=False)
 
     open_conds = [c for c in enriched if c["state"] == "open"]
-    broken_conds = [c for c in enriched if "broken" in c["flags"]]
-    label = "judge_ready" if not open_conds and not broken_conds else "active"
+    needs_repair = [c for c in enriched if "broken" in c["flags"] or "unconfirmed" in c["flags"]]
+    label = "judge_ready" if not open_conds and not needs_repair else "active"
 
     linked_rows = _linked_activity_rows(conn, goal_id)
     open_activities_left = sum(1 for r in linked_rows if r["status"] != "completed")

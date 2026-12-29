@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0120）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0123）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -792,6 +792,14 @@ CREATE TABLE feedback_bootstrap_seen (
 | deleted_at | TIMESTAMP | YES | — | — |
 | created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
 | updated_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+| last_delivered_at | TIMESTAMP | YES | — | — |
+| delivered_human | INTEGER | NO | `0` | — |
+| delivered_automatic | INTEGER | NO | `0` | — |
+| outcome_stopped | INTEGER | NO | `0` | — |
+| outcome_fixed | INTEGER | NO | `0` | — |
+| outcome_unchanged | INTEGER | NO | `0` | — |
+| reviewed_delivered | INTEGER | NO | `0` | — |
+| reviewed_overridden | INTEGER | NO | `0` | — |
 
 インデックス: なし（自動生成される主キー索引を除く）
 
@@ -813,7 +821,7 @@ CREATE TABLE "feedback_entries" (
     overridden_count  INTEGER NOT NULL DEFAULT 0,
     deleted_at        TIMESTAMP,
     created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_delivered_at TIMESTAMP, delivered_human INTEGER NOT NULL DEFAULT 0, delivered_automatic INTEGER NOT NULL DEFAULT 0, outcome_stopped INTEGER NOT NULL DEFAULT 0, outcome_fixed INTEGER NOT NULL DEFAULT 0, outcome_unchanged INTEGER NOT NULL DEFAULT 0, reviewed_delivered INTEGER NOT NULL DEFAULT 0, reviewed_overridden INTEGER NOT NULL DEFAULT 0,
     -- strength='block' は実行直前ブロック以外に配達経路を持たないため、
     -- timing='pre_tool' と常に対応させる（0079と同じ）
     CHECK ((strength = 'block') = (timing = 'pre_tool'))
@@ -869,6 +877,35 @@ CREATE TABLE feedback_notes (
     kind        TEXT NOT NULL CHECK (kind IN ('stumble', 'note')),
     body        TEXT NOT NULL CHECK (LENGTH(body) <= 500 AND LENGTH(TRIM(body)) > 0),
     created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### feedback_outcome_waits
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| entry_id | INTEGER | NO | — | PK |
+| fingerprint | TEXT | NO | — | — |
+| target | TEXT | NO | — | — |
+| later_calls | INTEGER | NO | `0` | — |
+| created_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE feedback_outcome_waits (
+    session_id    TEXT NOT NULL,
+    entry_id      INTEGER NOT NULL REFERENCES feedback_entries(id),
+    fingerprint   TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    later_calls   INTEGER NOT NULL DEFAULT 0,
+    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, entry_id)
 )
 ```
 
@@ -1365,6 +1402,26 @@ CREATE TABLE materials (
 
 </details>
 
+### mechanism_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| item | TEXT | NO | — | PK |
+| shown_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE mechanism_notices (
+    item      TEXT PRIMARY KEY,
+    shown_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
 ### migration_ledger
 
 | カラム名 | 型 | NULL | デフォルト | PK |
@@ -1725,6 +1782,29 @@ CREATE TABLE server_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     version TEXT NOT NULL,
     started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+```
+
+</details>
+
+### session_handovers
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| cli_session_id | TEXT | NO | `''` | PK |
+| given_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_handovers (
+    session_id TEXT NOT NULL,
+    cli_session_id TEXT NOT NULL DEFAULT '',
+    given_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, cli_session_id)
 )
 ```
 
@@ -2460,6 +2540,13 @@ CREATE TABLE "vec_index_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL
 | woken_session_id | TEXT | YES | `NULL` | — |
 | unreachable_reason | TEXT | YES | `NULL` | — |
 | answered_in_conversation_at | TIMESTAMP | YES | `NULL` | — |
+| off_target | INTEGER | NO | `0` | — |
+| match_kind | TEXT | YES | `NULL` | — |
+| window_kind | TEXT | YES | `NULL` | — |
+| last_shown_at | TIMESTAMP | YES | `NULL` | — |
+| read_at | TIMESTAMP | YES | `NULL` | — |
+| obsolete_at | TIMESTAMP | YES | `NULL` | — |
+| obsolete_cause | TEXT | YES | `NULL` | — |
 
 インデックス:
 - `idx_warnings_decision` ON `warnings`(decision_id)
@@ -2485,7 +2572,9 @@ CREATE TABLE warnings (
     delivered_session_id TEXT,
     missed_at            TIMESTAMP,
     missed_cause         TEXT,
-    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL,
+    created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, asked_human_at TIMESTAMP DEFAULT NULL, asked_human_text TEXT DEFAULT NULL, human_words TEXT DEFAULT NULL, woken_at TIMESTAMP DEFAULT NULL, woken_session_id TEXT DEFAULT NULL, unreachable_reason TEXT DEFAULT NULL, answered_in_conversation_at TIMESTAMP DEFAULT NULL, off_target INTEGER NOT NULL DEFAULT 0 CHECK (off_target IN (0, 1)), match_kind TEXT DEFAULT NULL
+    CHECK (match_kind IS NULL OR match_kind IN ('line', 'superseded', 'near')), window_kind TEXT DEFAULT NULL, last_shown_at TIMESTAMP DEFAULT NULL, read_at TIMESTAMP DEFAULT NULL, obsolete_at TIMESTAMP DEFAULT NULL, obsolete_cause TEXT DEFAULT NULL
+    CHECK (obsolete_cause IS NULL OR obsolete_cause IN ('retracted', 'superseded')),
     CHECK (role = 'writer' OR activity_id IS NOT NULL),
     CHECK ((verdict IS NULL) = (replied_at IS NULL)),
     CHECK ((missed_at IS NULL) = (missed_cause IS NULL))

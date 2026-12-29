@@ -434,6 +434,7 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
         ValueError: 循環が検出された場合
     """
     # pin_service との循環import回避のためローカルimport
+    from src.services import warning_service
     from src.services.pin_service import _transfer_pins_with_conn
 
     _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
@@ -459,6 +460,8 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
             added += 1
             # INSERT成功時のみpin付け替えを実行（superseded側=target_id, superseder側=source_id）
             pins_transferred += _transfer_pins_with_conn(conn, "decision", target_id, source_id)
+    if added:
+        warning_service.refresh_obsolete(conn, target_ids)
     return added, pins_transferred
 
 
@@ -547,6 +550,10 @@ def _remove_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, targe
             (source_id, target_id),
         )
         removed += conn.execute("SELECT changes()").fetchone()[0]
+    if removed:
+        from src.services import warning_service
+
+        warning_service.refresh_obsolete(conn, target_ids)
     return removed
 
 
