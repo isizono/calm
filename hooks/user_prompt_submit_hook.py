@@ -256,15 +256,17 @@ def main() -> None:
             mark_open_asks_reminded,
         )
 
-        # 人が戻ってきたターンだけ、このセッションが積んでまだ開いているaskを一度知らせる
-        # （会話の中で片付いていれば閉じてもらう）。隣の作業の行と同じ扱いで出す。
+        # 人の発話のターンだけ、その発言が答えになっていそうな、まだ開いている問いを見せる
+        # （会話の中で答えが出ていれば結んでもらう）。隣の作業の行と同じ扱いで出す。
         # 順序に注意: build_ask_notify_linesより先に呼ぶ。後にすると、そちらが通知を外したaskを
         # 追跡から外した後に読むことになり、そのaskの知らせが黙って消える。
         open_lines: list[str] = []
         open_ids: list[int] = []
         if not is_nonhuman_turn(data.get("prompt")):
+            whole_job = not data.get("agent_type") and not is_recorder_cwd(data.get("cwd"))
+            answer_text = data.get("prompt") if whole_job else None
             try:
-                open_lines, open_ids = build_open_ask_reminder_lines(session_id)
+                open_lines, open_ids = build_open_ask_reminder_lines(session_id, answer_text)
             except Exception as e:
                 print(f"user_prompt_submit_hook.py open ask reminder error: {e!r}", file=sys.stderr)
 

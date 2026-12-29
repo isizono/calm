@@ -21,6 +21,7 @@ from src.services import (
     goal_service,
     near_activity_service,
     session_ledger_service,
+    session_roster_service,
 )
 from src.services.activity_service import add_activity, update_activity
 from src.services.topic_service import add_topic
@@ -143,6 +144,16 @@ def test_nothing_is_attached_when_nothing_is_near_or_the_search_is_down(monkeypa
     assert "near_activities" not in result
 
 
+def test_nothing_is_attached_for_the_recorder(monkeypatch):
+    """記録だけを許された呼び出しは作業を進めないので、段取りの決め方を渡さない。"""
+    near = _make("書き出しを直す", "in_progress")
+    _window("other", near)
+    monkeypatch.setattr(main, "is_record_only_caller", lambda: True)
+
+    assert "near_activities" not in _create()
+    assert "near_activities" not in _call("check_in", {"activity_id": near})
+
+
 def test_the_same_activity_is_not_repeated_in_the_similar_records():
     near = [_make(f"書き出し{i}") for i in range(3)]
 
@@ -210,6 +221,10 @@ def test_a_live_window_on_the_near_activity_comes_with_how_to_reach_it():
     assert window["host"] == "linux-box"
     assert window["entered"] == "before_you"
     assert "board" in window["talk"]
+    # 出した別名は、掲示板がその窓として受け取る
+    assert f"question_to: {window['alias']}" in window["talk"]
+    with contextlib.closing(get_connection()) as conn:
+        assert session_roster_service.board_window(conn, window["alias"]) == ("codex", near)
     assert "先に入った窓が続け" in result["note"]
 
 
@@ -331,6 +346,17 @@ def test_decisions_added_after_the_description_are_counted_until_it_is_rewritten
 
     update_activity(mine, description="決定を入れて書き直した")
     assert "decisions_after_description" not in _call("check_in", {"activity_id": mine})["control"]
+
+
+def test_a_decision_without_a_title_shows_only_the_head_of_its_text():
+    topic = add_topic(title="形式", description="d", tags=["domain:test"])["topic_id"]
+    mine = _make("別の話", related=[{"type": "topic", "ids": [topic]}])
+    decision = add_decision(topic_id=topic, decision="長" * 3000, reason="r")
+    _sql("UPDATE decisions SET title = NULL WHERE id = ?", (decision["decision_id"],))
+    _sql("UPDATE activities SET created_at = datetime('now', '-1 hour') WHERE id = ?", (mine,))
+
+    (latest,) = _call("check_in", {"activity_id": mine})["control"]["decisions_after_description"]["latest"]
+    assert latest["title"] == "長" * 80
 
 
 @pytest.mark.parametrize(

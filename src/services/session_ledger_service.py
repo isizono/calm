@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import sqlite3
@@ -224,18 +225,20 @@ def mark_ended(session_id: str, reason: Literal["unregister", "ttl", "stale_on_s
         raise
     finally:
         conn.close()
-    _count_unanswered_safely(session_id)
+    _count_unanswered_safely(session_id, expired=reason != "unregister")
 
 
-def _count_unanswered_safely(session_id: str) -> None:
+def _count_unanswered_safely(session_id: str, *, expired: bool) -> None:
     try:
-        _count_unanswered_on_close(session_id)
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            count_on_close(conn, session_id, expired=expired)
+            conn.commit()
     except Exception:
         logger.warning("count unanswered warnings on session close failed", exc_info=True)
 
 
-def _count_unanswered_on_close(session_id: str) -> None:
-    """閉じた窓が返さなかった警告を数える。同じ作業にほかの生きた窓がいれば、作業宛ての分はその窓に残す。
+def count_on_close(conn: sqlite3.Connection, session_id: str, *, expired: bool) -> None:
+    """閉じた窓が返さなかった警告を数える（commit は呼び出し元）。expired は心拍の期限で閉じたこと。同じ作業にほかの生きた窓がいれば、作業宛ての分はその窓に残す。
 
     殺された窓の行は心拍の期限まで ended_at が空のまま残る。ended_at だけで見ると、その行のせいで
     作業宛ての分を数えずに飛ばすので、心拍の期限と、同じマシンの行ならCLIのプロセスが生きているかも見る。
@@ -243,24 +246,19 @@ def _count_unanswered_on_close(session_id: str) -> None:
     from src.services import warning_service
     from src.services.ask_handover_service import live_session_rows
 
-    conn = get_connection(load_vec=False)
-    try:
-        row = conn.execute("SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        activity_id = row[0] if row else None
-        if activity_id is not None:
-            live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
-            if any(not cli_dead_here(pid, host) for sid, pid, host in conn.execute(
-                "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
-                (activity_id,),
-            ) if sid in live):
-                activity_id = None
-        warning_service.count_unanswered(conn, [session_id], activity_id, closing=True)
-        conn.commit()
-    finally:
-        conn.close()
+    row = conn.execute("SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    activity_id = row[0] if row else None
+    if activity_id is not None:
+        live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
+        if any(not _cli_dead_here(pid, host) for sid, pid, host in conn.execute(
+            "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
+            (activity_id,),
+        ) if sid in live):
+            activity_id = None
+    warning_service.count_unanswered(conn, [session_id], activity_id, closing=True, expired=expired)
 
 
-def cli_dead_here(cli_pid: int | None, host: str | None) -> bool:
+def _cli_dead_here(cli_pid: int | None, host: str | None) -> bool:
     """このマシンの行で、CLIのプロセスがもう無いと分かるか。別のマシンの行や pid の無い行は分からないので False。"""
     return isinstance(cli_pid, int) and host == socket.gethostname() and not is_process_alive(cli_pid)
 
@@ -278,7 +276,7 @@ def is_cli_session_gone(conn, cli_session_id: str) -> bool:
     if not rows:
         return False
     live = {r[0] for r in live_session_rows(conn)}
-    return not any(sid in live and not cli_dead_here(pid, host) for sid, pid, host in rows)
+    return not any(sid in live and not _cli_dead_here(pid, host) for sid, pid, host in rows)
 
 
 def close_stale_sessions(liveness_timeout_sec: float) -> int:
@@ -547,7 +545,7 @@ def close_idle_sessions(idle_timeout_sec: float = IDLE_TIMEOUT_SEC) -> int:
     finally:
         conn.close()
     for session_id in closed:
-        _count_unanswered_safely(session_id)
+        _count_unanswered_safely(session_id, expired=True)
     return len(closed)
 
 

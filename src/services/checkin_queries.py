@@ -178,6 +178,10 @@ def _count_decisions_from_topics(conn: sqlite3.Connection, topic_ids: list[int])
     return row[0] if row else 0
 
 
+# 題の無い決定は本文の頭を題の代わりに出す。本文はいくらでも長くなりうる
+_TITLE_FALLBACK_CHARS = 80
+
+
 def _get_decisions_after(
     conn: sqlite3.Connection, topic_ids: list[int], since: str, limit: int
 ) -> tuple[int, list[dict]]:
@@ -186,7 +190,7 @@ def _get_decisions_after(
         return 0, []
     rows = conn.execute(
         f"""
-        SELECT DISTINCT d.id AS id_raw, COALESCE(d.title, d.decision) AS title
+        SELECT DISTINCT d.id AS id_raw, COALESCE(d.title, substr(d.decision, 1, {_TITLE_FALLBACK_CHARS})) AS title
         FROM decisions d
         JOIN relations r ON r.source_type = 'decision' AND r.source_id = d.id
                         AND r.target_type = 'topic' AND r.relation_type = 'belongs_to'

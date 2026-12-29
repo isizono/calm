@@ -451,7 +451,7 @@ def test_remote_session_checking_in_first_shows_up_as_nearby_for_launcher_sessio
     assert local_env["nearby_sessions"] == [
         {
             "harness": None, "host": None, "activity_title": "[作業] 付け方の確認", "idle_min": 0,
-            "relation": "same_activity", "activity_id_raw": activity_id,
+            "alias": "[作業] 付け方の確認@remote", "relation": "same_activity", "activity_id_raw": activity_id,
         }
     ]
     import contextlib

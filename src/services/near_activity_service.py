@@ -92,7 +92,7 @@ def _similar(activity_id: int) -> list[int]:
 def _records(
     conn: sqlite3.Connection, activity_id: int, near: list[int], session_id: str | None, include_same: bool
 ) -> list[dict]:
-    hidden = session_roster_service.orch_family(conn, activity_id, except_tag=AUTO_BUNDLE_TAG)
+    hidden = session_roster_service._orch_family(conn, activity_id, except_tag=AUTO_BUNDLE_TAG)
     hidden |= _tagged(conn, near, AUTO_BUNDLE_TAG)
     near = [i for i in near if i not in hidden]
     wanted = [activity_id, *near] if include_same else near
@@ -139,7 +139,7 @@ def _record(conn: sqlite3.Connection, activity_id: int, windows: list[dict], *, 
         record["relation"] = session_roster_service.RELATION_SAME_ACTIVITY
     else:
         record["snippet"] = row["description"][: config.RELATED_RECORDS_SNIPPET_MAX_LEN]
-        moved = session_roster_service.parse_ts(row["moved"])
+        moved = session_roster_service._parse_ts(row["moved"])
         if moved is not None:
             record["last_moved_at"] = moved.strftime("%Y-%m-%dT%H:%M:%SZ")
             record["last_moved"] = _ago(datetime.now(UTC) - moved)
@@ -180,16 +180,18 @@ def _windows(
         )
         if r["session_id"] != session_id
         and not own_reconnect(r["id_kind"], r["last_checkin_activity_id"], r["harness"], r["host"])
-        and not session_ledger_service.cli_dead_here(r["cli_pid"], r["host"])
+        and not session_ledger_service._cli_dead_here(r["cli_pid"], r["host"])
     ]
     if not rows:
         return {}
-    aliases = session_roster_service.alias_entries()
+    aliases = session_roster_service.window_aliases(
+        conn.execute(session_roster_service._LIVE_ROWS_SQL).fetchall(), session_roster_service.read_alias_entries()
+    )
     result: dict[int, list[dict]] = {}
     for r in rows:
         name = _window_name(r)
-        alias = (aliases.get(r["cli_session_id"]) or {}).get("alias")
-        moved = session_roster_service.last_moved(r)
+        alias = aliases.get(r["session_id"], (None,))[0]
+        moved = session_roster_service._last_moved(r)
         # 自分の入った時刻が分からない窓（見分けられない接続）は、今入ったものとして後に数える。
         # 同じ時刻なら識別子で決め、両方の窓から見て同じ順にする
         after = me is not None and me["entered"] and (r["entered"], r["session_id"]) > (me["entered"], session_id)
@@ -219,7 +221,10 @@ def _how_to_talk(me: sqlite3.Row | None, other: sqlite3.Row, name: str | None, a
         and me["harness"] == other["harness"] == claude and me["host"] == other["host"]
     ):
         return f"SendMessageで「{name}」へ送る"
-    return f"直接は話せない。boardタグの話題にadd_logsで問いを置く（question_to: {alias or 'なし'}）"
+    return (
+        f"ここからは直接話せない。boardタグの話題にadd_logsで問いを置く（question_to: {alias or 'なし'}。"
+        "相手が次にCALMを呼んだときに届く）"
+    )
 
 
 def _linked(conn: sqlite3.Connection, activity_id: int) -> set[int]:

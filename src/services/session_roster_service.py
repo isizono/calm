@@ -6,7 +6,11 @@ CLIのセッションファイルやプロセスの生死には頼らないの�
 セッションも同じ扱いで載る。
 
 - nearby_sessions: check_inの応答に添える「近くにいるセッション」
-- list_sessions: get_sessionsの返り値（Claude Codeの別名は別名ファイルから引けるときだけ）
+- list_sessions: get_sessionsの返り値
+- board_window: 掲示板の問い（question_to）でだけ呼べるセッションを、別名から引く
+
+Claude Codeの別名は別名ファイルから引く。別名ファイルに載らないセッション（Codex・リモート）には、
+check_inしている作業の題とランタイムから別名を作る（window_aliases）。
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from src.db import get_connection
-from src.services.session_ledger_service import last_active_sql, live_condition_sql
+from src.services.session_ledger_service import live_condition_sql
 
 logger = logging.getLogger(__name__)
 
@@ -26,17 +30,17 @@ RELATION_SAME_ACTIVITY = "same_activity"
 RELATION_NEAR_TOPIC = "near_topic"
 
 _LIVE_ROWS_SQL = f"""
-    SELECT s.session_id, s.id_kind, s.harness, s.host, s.cwd, s.cli_session_id, s.cli_pid,
+    SELECT s.session_id, s.id_kind, s.harness, s.host, s.cwd, s.cli_session_id, s.cli_pid, s.mode,
            s.last_heartbeat_at, s.last_tool_call_at, s.last_checkin_at,
            s.last_checkin_activity_id AS activity_id,
-           a.title AS activity_title, a.status AS activity_status,
-           {last_active_sql('s')} AS last_active_at
+           a.title AS activity_title, a.status AS activity_status
     FROM sessions s LEFT JOIN activities a ON a.id = s.last_checkin_activity_id
     WHERE {live_condition_sql('s')}
+    ORDER BY s.rowid
 """
 
 
-def parse_ts(value: str | None) -> datetime | None:
+def _parse_ts(value: str | None) -> datetime | None:
     """台帳の時刻（CURRENT_TIMESTAMPの形式、UTC）を読む。読めなければNone。"""
     if not value:
         return None
@@ -48,14 +52,76 @@ def parse_ts(value: str | None) -> datetime | None:
 
 
 def _iso(value: str | None) -> str | None:
-    ts = parse_ts(value)
+    ts = _parse_ts(value)
     return ts.strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
 
 
-def last_moved(row: sqlite3.Row) -> datetime | None:
+def _last_moved(row: sqlite3.Row) -> datetime | None:
     """最後に動いた時刻（ツール呼び出しかcheck_in。launcherの心拍は動きに数えない）。"""
-    times = [t for t in (parse_ts(row["last_tool_call_at"]), parse_ts(row["last_checkin_at"])) if t]
+    times = [t for t in (_parse_ts(row["last_tool_call_at"]), _parse_ts(row["last_checkin_at"])) if t]
     return max(times) if times else None
+
+
+def _alias_entry(row: sqlite3.Row, alias_entries: dict[str, dict]) -> dict:
+    entry = alias_entries.get(row["cli_session_id"]) if row["cli_session_id"] else None
+    return entry if isinstance(entry, dict) and entry.get("alias") else {}
+
+
+def window_aliases(rows: list[sqlite3.Row], alias_entries: dict[str, dict]) -> dict[str, tuple[str, str | None]]:
+    """生きている行（_LIVE_ROWS_SQL、台帳に載った順）の別名と、その付き方。session_id → (alias, source)。
+
+    別名ファイルに行があればそれ。無ければ、check_inしている作業の題の後ろに@ランタイムを付けて作る
+    （同じ作業のClaude Codeの別名と重ならないように）。無人実行は問いを受け取らないので付けない。
+    """
+    from src.services.session_registry_service import derive_alias
+
+    result: dict[str, tuple[str, str | None]] = {}
+    taken = set()
+    for row in rows:
+        entry = _alias_entry(row, alias_entries)
+        if entry:
+            result[row["session_id"]] = (entry["alias"], entry.get("alias_source"))
+            taken.add(entry["alias"])
+    for row in rows:
+        if row["session_id"] in result or row["activity_title"] is None or row["mode"] == "headless":
+            continue
+        base = f"{derive_alias(row['activity_title'], row['activity_id'])}@{row['harness'] or 'remote'}"
+        alias, n = base, 2
+        while alias in taken:
+            alias, n = f"{base}-{n}", n + 1
+        taken.add(alias)
+        result[row["session_id"]] = (alias, "derived")
+    return result
+
+
+def read_alias_entries() -> dict[str, dict]:
+    """別名ファイルの生きている行。読めなければ空（台帳だけで名簿を出す）。"""
+    try:
+        from src.services import session_registry_service
+
+        return session_registry_service.live_alias_entries()
+    except Exception:
+        logger.debug("session alias registry unreadable", exc_info=True)
+        return {}
+
+
+def board_window(conn: sqlite3.Connection, asked_to: str) -> tuple[str, int] | None:
+    """別名で呼ばれた、別名ファイルに載らない生きたセッションの (session_id, 入っている作業)。
+
+    SendMessageでも待機でも起こせず、次にCALMを呼んだときにしか届かない相手。Claude Codeの
+    別名と、もういないセッションの別名はNone。
+    """
+    if "@" not in asked_to:
+        return None
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row  # hookの接続は列名で引けない
+    rows = cursor.execute(_LIVE_ROWS_SQL).fetchall()
+    entries = read_alias_entries()
+    aliases = window_aliases(rows, entries)
+    for row in rows:
+        if aliases.get(row["session_id"], ("",))[0] == asked_to and not _alias_entry(row, entries):
+            return row["session_id"], row["activity_id"]
+    return None
 
 
 def _ids_sql(ids: set[int]) -> str:
@@ -126,7 +192,7 @@ def _parents_of(conn: sqlite3.Connection, activity_id: int) -> set[int]:
     }
 
 
-def orch_family(conn: sqlite3.Connection, activity_id: int, *, except_tag: str | None = None) -> set[int]:
+def _orch_family(conn: sqlite3.Connection, activity_id: int, *, except_tag: str | None = None) -> set[int]:
     """名簿に出さない作業: 自分のorch（親）とその子（兄弟）、自分の子。自分の作業は含めない。
 
     except_tag: この素タグの付いた親は数えない（自動の束は手分けではないので、その子同士は隠さない）。
@@ -173,6 +239,7 @@ def nearby_sessions(
     activity_id: int,
     self_session_id: str | None,
     limit: int = NEARBY_MAX,
+    alias_entries: dict[str, dict] | None = None,
 ) -> list[dict]:
     """activity_idへcheck_inした呼び出し元から見た「近くにいるセッション」（最大limit件）。
 
@@ -180,15 +247,13 @@ def nearby_sessions(
     「同じトピックか1段relatedなトピックの作業」→ その他、同じ段の中は最後に
     動いた（ツール呼び出し・check_in）のが新しい順。orchの親子（goalの条件の束縛で
     つながる作業）にいるセッションと、リモートのつなぎ直しで残った自分の古い行は出さない。各件は内部の識別子を出さず、
-    ランタイム・機械・作業のタイトル・最後に動いてからの分を返す。
+    ランタイム・機械・作業のタイトル・最後に動いてからの分・別名（get_sessionsと同じ値）を返す。
     """
-    rows = [
-        row for row in conn.execute(_LIVE_ROWS_SQL).fetchall()
-        if row["session_id"] != self_session_id
-    ]
+    all_rows = conn.execute(_LIVE_ROWS_SQL).fetchall()
+    rows = [row for row in all_rows if row["session_id"] != self_session_id]
     if not rows:
         return []
-    family = orch_family(conn, activity_id)
+    family = _orch_family(conn, activity_id)
     own_reconnect = own_reconnect_filter(conn, self_session_id, activity_id)
     rows = [
         row for row in rows
@@ -202,6 +267,7 @@ def nearby_sessions(
     topics = _topics_of(conn, other_ids | {activity_id})
     near_topics = _with_related_topics(conn, topics.get(activity_id, set()))
     now = datetime.now(UTC)
+    aliases = window_aliases(all_rows, alias_entries or {})
 
     entries = []
     for row in rows:
@@ -212,13 +278,15 @@ def nearby_sessions(
             rank, relation = 1, RELATION_NEAR_TOPIC
         else:
             rank, relation = 2, None
-        moved = last_moved(row)
+        moved = _last_moved(row)
         entry = {
             "harness": row["harness"],
             "host": row["host"],
             "activity_title": row["activity_title"],
             "idle_min": max(0, int((now - moved).total_seconds() // 60)) if moved else None,
         }
+        if row["session_id"] in aliases:
+            entry["alias"] = aliases[row["session_id"]][0]
         if relation is not None:
             entry["relation"] = relation
         if other is not None and row["activity_title"] is not None:
@@ -236,55 +304,48 @@ def list_sessions(
 ) -> list[dict]:
     """get_sessionsの行: 台帳の生きているセッション全部（Codex・リモートも含む）。
 
-    name・alias・alias_sourceは、Claude Codeの別名ファイル（alias_entries、
-    cli_session_id → 行）に引ける行があるときだけ埋め、無ければNone。
-    updated_at（最後のcheck_in）の新しい順、同じなら last_active_at の新しい順。
+    nameは、Claude Codeの別名ファイル（alias_entries、cli_session_id → 行）に引ける行が
+    あるときだけ埋める（SendMessageの宛先）。aliasはwindow_aliases。
+    last_active_at（ツール呼び出しかcheck_in）の新しい順。launcherの心拍は、窓を使って
+    いなくても60秒ごとに届くので含めない。
     """
     alias_entries = alias_entries or {}
     items = []
-    for row in conn.execute(_LIVE_ROWS_SQL).fetchall():
-        alias = alias_entries.get(row["cli_session_id"]) if row["cli_session_id"] else None
-        alias = alias if isinstance(alias, dict) else {}
+    rows = conn.execute(_LIVE_ROWS_SQL).fetchall()
+    aliases = window_aliases(rows, alias_entries)
+    for row in rows:
+        entry = _alias_entry(row, alias_entries)
+        alias, alias_source = aliases.get(row["session_id"], (None, None))
+        moved = _last_moved(row)
         items.append(
             {
-                "name": alias.get("name"),
-                "alias": alias.get("alias"),
-                "alias_source": alias.get("alias_source") if alias.get("alias") else None,
+                "name": entry.get("name"),
+                "alias": alias,
+                "alias_source": alias_source,
                 "activity_id": row["activity_id"],
                 "activity_title": row["activity_title"],
                 "activity_status": row["activity_status"],
-                "cwd": row["cwd"] or alias.get("cwd"),
+                "cwd": row["cwd"] or entry.get("cwd"),
                 "cli_session_id": row["cli_session_id"],
                 "cli_pid": row["cli_pid"],
                 "is_self": self_session_id is not None and row["session_id"] == self_session_id,
                 "updated_at": _iso(row["last_checkin_at"]),
                 "harness": row["harness"],
                 "host": row["host"],
-                "last_active_at": _iso(row["last_active_at"]),
+                "last_active_at": moved.strftime("%Y-%m-%dT%H:%M:%SZ") if moved else None,
                 "id_kind": row["id_kind"],
             }
         )
-    items.sort(key=lambda item: (item["updated_at"] or "", item["last_active_at"] or ""), reverse=True)
+    items.sort(key=lambda item: (item["last_active_at"] or "", item["updated_at"] or ""), reverse=True)
     return items
-
-
-def alias_entries() -> dict[str, dict]:
-    """Claude Codeの別名ファイルの生きている行（cli_session_id → 行）。読めなければ空。"""
-    try:
-        from src.services import session_registry_service
-
-        return session_registry_service.live_alias_entries()
-    except Exception:
-        logger.debug("session alias registry unreadable", exc_info=True)
-        return {}
 
 
 def get_sessions_result(self_session_id: str | None) -> dict:
     """get_sessionsツールの返り値 {sessions, count}。別名ファイルが読めなくても台帳の行は返す。"""
-    aliases = alias_entries()
+    alias_entries = read_alias_entries()
     conn = get_connection(load_vec=False)
     try:
-        sessions = list_sessions(conn, self_session_id, aliases)
+        sessions = list_sessions(conn, self_session_id, alias_entries)
     finally:
         conn.close()
     return {"sessions": sessions, "count": len(sessions)}
