@@ -15,7 +15,7 @@ from src.middleware import human_words_middleware
 from src.services import checkin_notices_service
 from src.services import human_words_service as words
 from src.services.activity_service import add_activity
-from src.services.ask_service import add_ask, answer_ask
+from src.services.ask_service import DASHBOARD_SESSION_ID, add_ask, answer_ask
 from src.services.topic_service import add_topic
 
 KEY = words.NOTICE_KEY
@@ -25,7 +25,9 @@ KEY = words.NOTICE_KEY
 def _env(temp_db, disable_embedding, monkeypatch, tmp_path):
     monkeypatch.setenv("CALM_DB_PATH", temp_db)
     monkeypatch.setenv("CALM_BETA", "human-words")
-    monkeypatch.delenv("CALM_URL", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ATTENDED", "1")
+    for name in ("CALM_URL", "CLAUDECODE", "CLAUDE_JOB_DIR", "CLAUDE_CODE_ENTRYPOINT", human_words_hook.ORDERED_WINDOW_ENV):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(main, "_remote_servers", [])
     monkeypatch.setattr(HookState, "BASE_DIR", tmp_path / "hook-state")
     checkin_notices_service._shown_callers.clear()
@@ -34,7 +36,7 @@ def _env(temp_db, disable_embedding, monkeypatch, tmp_path):
 @pytest.fixture
 def window(monkeypatch):
     """呼び出し元の窓。talkは会話の識別子（Noneなら会話の分からない接続）。"""
-    state = {"id": "window-A", "talk": "talk-A", "cwd": "/work/shop", "headers": {}}
+    state = {"id": "window-A", "talk": "talk-A", "cwd": "/work/shop", "headers": {}, "local": True}
     monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
     monkeypatch.setattr(
         "fastmcp.server.dependencies.get_http_headers",
@@ -46,6 +48,7 @@ def window(monkeypatch):
 
     monkeypatch.setattr(words, "resolve_cli_session", resolve)
     monkeypatch.setattr(human_words_middleware, "resolve_cli_session", resolve)
+    monkeypatch.setattr(words, "find_launcher_registration", lambda _id: {} if state["local"] else None)
     return state
 
 
@@ -86,7 +89,7 @@ def topic() -> int:
 def item(topic_id: int, decision: str, quote: str | None = None, **ask) -> dict:
     ask = {"decided_by": "human", "question": f"{decision}？", "chosen": decision, **ask}
     return {"topic_id": topic_id, "title": decision, "decision": decision, "reason": "人が答えた",
-            "ask": {**ask, "quote": quote} if quote else ask}
+            "ask": {**ask, "answer": quote} if quote else ask}
 
 
 async def call(tool: str, **args) -> dict:
@@ -131,10 +134,28 @@ def test_nothing_is_kept_unless_turned_on_or_when_remote(monkeypatch):
     assert bodies() == []
 
 
-def test_unattended_windows_are_not_kept():
-    sql("INSERT INTO sessions (session_id, id_kind, cli_session_id, mode) VALUES ('b', 'bridge', 'talk-A', 'headless')")
+@pytest.mark.parametrize("env", [
+    {"CLAUDE_CODE_SESSION_ATTENDED": "0"},
+    {"CLAUDE_CODE_SESSION_ATTENDED": None, "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"},
+    {"CLAUDE_CODE_SESSION_ATTENDED": None, "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_JOB_DIR": "/jobs/1"},
+    {"CALM_ORDERED_WINDOW": "1"},
+])
+def test_orders_written_by_claude_are_not_kept_as_a_persons_words(monkeypatch, env):
+    for name, value in env.items():
+        monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
     say("公開はしない")
+    human_words_hook.on_choice({"session_id": "talk-A", "tool_response": {"answers": {"公開しますか？": "しない"}}})
     assert bodies() == []
+
+
+def test_codex_started_by_claude_is_not_kept_but_a_persons_codex_is(monkeypatch):
+    data = {"session_id": "talk-A", "prompt": "公開はしない", "cwd": "/work/shop"}
+    monkeypatch.setenv("CLAUDECODE", "1")
+    human_words_hook.on_prompt(data, CodexHarness(), show=True)
+    assert bodies() == []
+    monkeypatch.delenv("CLAUDECODE")
+    human_words_hook.on_prompt(data, CodexHarness(), show=True)
+    assert len(bodies()) == 1
 
 
 def test_no_database_file_is_created_by_the_hook(monkeypatch, tmp_path):
@@ -193,7 +214,7 @@ async def test_human_mark_without_a_quote_is_refused_while_the_words_are_kept(wi
     t = topic()
     result = await decide(item(t, "公開しない"), item(t, "名前は倉庫", decided_by="claude"))
     assert len(result["created"]) == 1 and [e["index"] for e in result["errors"]] == [0]
-    assert "ask.quote" in result["errors"][0]["error"]["message"]
+    assert "ask.answer" in result["errors"][0]["error"]["message"]
     assert "公開はしない" in result["errors"][0]["error"]["message"]
 
 
@@ -279,13 +300,54 @@ async def test_a_fact_about_a_subject_can_bind_the_words(window):
     assert "quote" in bad["error"]
 
 
+@pytest.mark.asyncio
+async def test_nothing_changes_or_is_stored_when_the_feature_is_off(window, monkeypatch):
+    monkeypatch.delenv("CALM_BETA")
+    say("公開はしない")
+    t = topic()
+    result = await decide(item(t, "公開しない"), item(t, "名前は倉庫", "倉庫と呼ぶことにした"))
+    fact = await call("set_subject", handle="mothership", kind="machine",
+                      facts=[{"key": "memory", "value": "64GB", "quote": "メモリは64GB"}])
+    assert result["errors"] == [] and KEY not in result
+    assert all("quote_check" not in c for c in [*result["created"], *fact["facts"]])
+    assert not sql("SELECT 1 FROM human_words") and not sql("SELECT 1 FROM human_word_links")
+    found = await call("find_answers", question="名前は倉庫か")
+    assert "元の言葉" not in found["records"][0]["human_answer"] and "unrecorded_words" not in found
+
+
+@pytest.mark.asyncio
+async def test_an_answer_copied_by_claude_is_no_proof_but_one_typed_on_the_board_is(window):
+    say("次に進んで")
+    t, activity_id = topic(), work()
+    copied = add_ask(question="公開しますか", tags=["domain:shop"], blocks=[activity_id])["id"]
+    result = await decide({
+        "topic_id": t, "decision": "公開しない", "reason": "人が答えた", "answers_asks": [copied],
+        "ask": {"decided_by": "human", "answer": "公開はしないと言われた"},
+    })
+    assert result["created"][0]["quote_check"]["state"] == "not_found"
+    typed = add_ask(question="通知はどうしますか", tags=["domain:shop"], blocks=[activity_id])["id"]
+    answer_ask(typed, "通知はメールだけで送る", session_id=DASHBOARD_SESSION_ID, decided_by="human")
+    result = await decide(item(t, "通知はメール", "通知はメールだけ"))
+    assert result["created"][0]["quote_check"] == {"state": "verified"}
+
+
+@pytest.mark.asyncio
+async def test_words_whose_body_is_gone_do_not_accuse_a_later_quote(window):
+    say("公開はしない")
+    t = topic()
+    await decide(item(t, "公開しない", "公開はしない"))
+    sql("UPDATE human_words SET body = '', settled_at = datetime('now', '-2 days')")
+    result = await decide(item(t, "公開は見送る", "公開はしない"))
+    assert result["created"][0]["quote_check"] == {"state": "unverified"}
+
+
 # ---- 1行の確かめ ----
 
 
 def test_next_utterance_asks_once_about_the_words_before_it():
     assert say("区切りはセミコロンだよ") is None
     line = say("次に進んで")
-    assert "「区切りはセミコロンだよ」" in line and "ask.quote" in line and "\n" not in line
+    assert "「区切りはセミコロンだよ」" in line and "ask.answer" in line and "\n" not in line
     assert say("次に進んで") is None
 
 
@@ -385,6 +447,29 @@ async def test_looking_for_an_answer_finds_unbound_words(window, tmp_path):
     assert "棚卸し" in found["unrecorded_words"][0]["asked"]
     assert "unrecorded_words_hint" in found
     assert "unrecorded_words" not in await call("find_answers", question="配送の締め切りはいつか")
+
+
+@pytest.mark.asyncio
+async def test_words_do_not_leave_this_machine(window):
+    activity_id = work()
+    say("棚卸しの結果はサイトで公開しない", talk="talk-old")
+    close("talk-old", activity_id)
+    window.update(local=False, talk=None)
+    assert KEY not in await call("check_in", activity_id=activity_id)
+    assert "unrecorded_words" not in await call("find_answers", question="棚卸しの結果は公開するか")
+    window["id"] = None
+    assert "unrecorded_words" not in await call("find_answers", question="棚卸しの結果は公開するか")
+    window.update(id="window-A", local=True)
+    assert "unrecorded_words" in await call("find_answers", question="棚卸しの結果は公開するか")
+    assert KEY in await call("check_in", activity_id=activity_id)
+
+
+@pytest.mark.asyncio
+async def test_expired_words_go_when_work_is_opened_even_after_turning_it_off(window):
+    say("公開はしない", talk="talk-old")
+    sql("UPDATE human_words SET said_at = datetime('now', '-31 days')")
+    assert KEY not in await call("check_in", activity_id=work())
+    assert bodies() == []
 
 
 # ---- hookの入口 ----

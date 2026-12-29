@@ -11,7 +11,7 @@ import re
 import sqlite3
 import unicodedata
 
-from src.infra.session_identity import resolve_cli_session
+from src.infra.session_identity import find_launcher_registration, resolve_cli_session
 
 BETA_FEATURE = "human-words"
 NOTICE_KEY = "human_words"
@@ -36,13 +36,15 @@ _SCAN_MAX = 500
 
 # 秘密らしい部分。控えにも引用にも残さない
 _SECRETS = re.compile(
-    r"\b(?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|AIza|glpat-)[\w-]{8,}"
-    r"|\beyJ[\w-]{10,}\.[\w-]+\.[\w-]+"
+    # 日本語の文字は \b の単語の内側に数えられ、「鍵はsk-…」を見落とすので、英数字だけを前後の区切りに見る
+    r"(?<![A-Za-z0-9])(?:sk-|[srp]k_(?:live|test)_|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|AIza|glpat-|hf_|npm_)[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?<=[Bb]earer )[A-Za-z0-9._~+/=-]{12,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|(?<=://)[^\s/:@]+:[^\s/@]+(?=@)"
 )
 _SECRET_VALUE = re.compile(
-    r"((?:password|passwd|secret|token|api[_-]?key|パスワード|暗証番号|認証コード)\s*(?:は|[:=：＝])\s*)[^\s、。]+",
+    r"((?:password|passwd|secret|token|api[_-]?key|パスワード|暗証番号|認証コード)[\"']?\s*(?:は|[:=：＝])\s*)[^\s、。]+",
     re.IGNORECASE,
 )
 _COMMAND = re.compile(r"^\s*(?:/[\w:-]+(?:\s|$)|<(?:command-|local-command|bash-))")
@@ -81,6 +83,8 @@ def question_tail(text: str | None) -> str | None:
     """Claudeの返事が問いで終わっていれば、その問いのところ。問いでなければNone。"""
     if not text:
         return None
+    # 切り出すと鍵の頭が落ちて見分けられなくなるので、先に伏せる
+    text = redact(text)
     at = text.rfind("決めてほしいこと")
     tail = text[at:][:_ASKED_MAX] if at >= 0 else text.strip()[-_ASKED_MAX:]
     if at < 0 and not re.search(r"[？?]", tail):
@@ -88,10 +92,20 @@ def question_tail(text: str | None) -> str | None:
     return " ".join(tail.split()) or None
 
 
+class _Kept(dict[int, int | None]):
+    """照合に残す文字の表。初めて見た文字だけ種類を調べる（控え全部を1件ずつ整えるので速さが要る）。"""
+
+    def __missing__(self, code: int) -> int | None:
+        self[code] = code if unicodedata.category(chr(code))[0] in "LNS" else None
+        return self[code]
+
+
+_KEPT = _Kept()
+
+
 def _norm(text: str) -> str:
     """引用の照合に使う形。全角半角・大文字小文字・空白・句読点の違いを消す。"""
-    folded = unicodedata.normalize("NFKC", text).casefold()
-    return "".join(c for c in folded if unicodedata.category(c)[0] in "LNS")
+    return unicodedata.normalize("NFKC", text).casefold().translate(_KEPT)
 
 
 def excerpt(text: str, limit: int = 80) -> str:
@@ -106,22 +120,20 @@ def record(
     conn: sqlite3.Connection, cli_session_id: str, body: str, *,
     cwd: str | None = None, activity_id: int | None = None, asked: str | None = None,
 ) -> int | None:
-    """人の発言を1件控える（commitは呼び出し元）。空・コマンド・人のいない窓の発言は控えずNone。"""
+    """人の発言を1件控える（commitは呼び出し元）。空・コマンドは控えずNone。人の発言かは呼び出し元が見る。"""
     if not body.strip() or _COMMAND.match(body):
         return None
     ledger = conn.execute(
-        "SELECT mode, last_checkin_activity_id FROM sessions WHERE cli_session_id = ? "
+        "SELECT last_checkin_activity_id FROM sessions WHERE cli_session_id = ? "
         "ORDER BY (ended_at IS NULL) DESC, rowid DESC LIMIT 1",
         (cli_session_id,),
     ).fetchone()
-    if ledger is not None and ledger[0] == "headless":
-        return None
     kept = redact(body)[:BODY_MAX]
     prune(conn)
     return conn.execute(
         "INSERT INTO human_words (cli_session_id, activity_id, cwd, body, asked, has_fact) VALUES (?, ?, ?, ?, ?, ?)",
         (
-            cli_session_id, activity_id or (ledger[1] if ledger else None), cwd, kept,
+            cli_session_id, activity_id or (ledger[0] if ledger else None), cwd, kept,
             redact(asked)[:_ASKED_MAX] if asked else None, int(has_fact(kept)),
         ),
     ).lastrowid
@@ -144,6 +156,11 @@ def prune(conn: sqlite3.Connection) -> None:
 def is_kept(conn: sqlite3.Connection) -> bool:
     """控えが1件でもあるか。無ければ、控えに関わる処理をすべて飛ばす。"""
     return conn.execute("SELECT 1 FROM human_words LIMIT 1").fetchone() is not None
+
+
+def is_local_window(session_id: str | None) -> bool:
+    """この機械で起動器を通して開いた窓か。言葉は、別の機械からの接続やコネクタには渡さない。"""
+    return session_id is not None and find_launcher_registration(session_id) is not None
 
 
 def caller_conversation(conn: sqlite3.Connection, session_id: str | None) -> str | None:
@@ -178,8 +195,8 @@ def missing_quote(conn: sqlite3.Connection, conversation: str | None) -> str | N
         return None
     said = "".join(f"「{excerpt(r[0], 60)}」" for r in rows)
     return (
-        "ask.quote is required when decided_by is human: 人が決めた印には、元の言葉をそのまま（一部でよい）"
-        f"ask.quote に入れて書き直す。この会話の直近の発言: {said}。人の言葉が無ければ decided_by は claude"
+        "ask.answer is required when decided_by is human: 人が決めた印には、元の言葉をそのまま（一部でよい）"
+        f"ask.answer に入れて書き直す。この会話の直近の発言: {said}。人の言葉が無ければ decided_by は claude"
     )
 
 
@@ -199,33 +216,43 @@ def _find(conn: sqlite3.Connection, conversation: str | None, quote: str) -> int
     return max(hits)[2] if hits else None
 
 
-def _said_to_an_ask(conn: sqlite3.Connection, quote: str) -> bool:
-    """受け箱など、発言でない道で人が書いた答えの中にあるか。"""
+def _said_on_a_board(conn: sqlite3.Connection, quote: str) -> bool:
+    """人が受け箱か作業ボードに自分で書いた答えの中にあるか。Claudeが書き写した答えは証拠にしない。"""
+    from src.services.ask_service import DASHBOARD_SESSION_ID
+
     wanted = _norm(quote)
     if len(wanted) < _SHORT_QUOTE:
         return False
     rows = conn.execute(
-        "SELECT answer_body FROM asks WHERE answer_body IS NOT NULL AND origin = 'inbox' ORDER BY id DESC LIMIT ?",
-        (_SCAN_MAX,),
+        "SELECT answer_body FROM asks WHERE answer_body IS NOT NULL AND (answered_session_id = ? "
+        "OR (origin = 'inline' AND status = 'dismissed' AND decided_by = 'human')) ORDER BY id DESC LIMIT ?",
+        (DASHBOARD_SESSION_ID, _SCAN_MAX),
     )
     return any(wanted in _norm(r[0]) for r in rows)
 
 
 def _keeps_words(conn: sqlite3.Connection, conversation: str | None) -> bool:
-    """この会話の発言が、照らし合わせられる形で控えられているか。長くて切った発言があれば、無いとは言えない。"""
+    """この会話の発言が、照らし合わせられる形で控えられているか。
+
+    長くて切った発言や、結ばれて本文を消した発言があれば、無いとは言えない。
+    """
     row = conn.execute(
-        "SELECT COUNT(*), MAX(LENGTH(body)) FROM human_words WHERE cli_session_id = ?", (conversation,)
+        "SELECT COUNT(*), MAX(LENGTH(body)), MIN(LENGTH(body)) FROM human_words WHERE cli_session_id = ?", (conversation,)
     ).fetchone()
-    return bool(row[0]) and row[1] < BODY_MAX
+    return bool(row[0]) and row[1] < BODY_MAX and row[2] > 0
 
 
-def bind(conn: sqlite3.Connection, conversation: str | None, owner_type: str, owner_id: int, quote: str) -> dict:
+def bind(conn: sqlite3.Connection, conversation: str | None, owner_type: str, owner_id: int, quote: str) -> dict | None:
     """記録に引用を付け、控えにあればその発言を結ばれたものにする（commitは呼び出し元）。
 
     控えに無い引用も断らずに残す。応答で知らせ、後で読む窓にも照らせていないと分かるようにする。
+    控えが1件も無い（ベータ機能を使っていない）ときは、何も残さずNone。
     """
+    if not is_kept(conn) or not _norm(quote):
+        return None
+    quote = redact(quote.strip())[:QUOTE_MAX]
     word_id = _find(conn, conversation, quote)
-    if word_id is not None or _said_to_an_ask(conn, quote):
+    if word_id is not None or _said_on_a_board(conn, quote):
         state = "verified"
     else:
         state = "not_found" if _keeps_words(conn, conversation) else "unverified"
@@ -240,7 +267,7 @@ def bind(conn: sqlite3.Connection, conversation: str | None, owner_type: str, ow
             result["bulk"] = True
     if state == "not_found":
         result["note"] = (
-            "この言葉はこの会話の控えに無い。人が言ったとおりの言葉か確かめ、言い換えていたら原文を付けて書き直す"
+            "この言葉はこの会話の控えに無い。人が言ったとおりの言葉か確かめ、言い換えていたらask.answer に原文を入れて書き直す"
             "（supersedes にこの記録）。人が言っていないなら decided_by は claude"
         )
     return result
@@ -309,7 +336,7 @@ def _open_rows(conn: sqlite3.Connection, where: str, params: tuple, order: str =
     return [r for r in rows if not answered(r)]
 
 
-_HOW_TO_KEEP = "add_decisions の ask.quote（機械やリポジトリの事実なら set_subject の facts の quote）に元の言葉を入れて残す"
+_HOW_TO_KEEP = "add_decisions の ask.answer（機械やリポジトリの事実なら set_subject の facts の quote）に元の言葉を入れて残す"
 
 
 def take_nudge(conn: sqlite3.Connection, conversation: str) -> str | None:
@@ -395,7 +422,7 @@ def after_compact(conn: sqlite3.Connection, conversation: str) -> list[str]:
 
 WORDS_HINT = (
     "unrecorded_wordsは、人が言ったのに記録に結ばれていない言葉のうち、同じ語を含むもの。"
-    "読んで答えになっていれば、聞かずにその答えで進め、その言葉を ask.quote に入れて決定に残す。"
+    "読んで答えになっていれば、聞かずにその答えで進め、その言葉を ask.answer に入れて決定に残す。"
     "語が重なっただけで、別の話や、貼り付けた他人の文のこともある"
 )
 

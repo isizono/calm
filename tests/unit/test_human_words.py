@@ -40,11 +40,19 @@ def test_question_tail():
     ("鍵は sk-abcdefghij0123456789 です", "abcdefghij"),
     ("password: hunter2 で入る", "hunter2"),
     ("パスワードは himitsu、あとは任せる", "himitsu"),
+    ("鍵はsk-abcdefghij0123456789です", "abcdefghij"),
+    ('{"password": "hunter2"}', "hunter2"),
+    ("Authorization: Bearer abcdefghij0123456789", "abcdefghij"),
     ("postgres://me:pw123@db/x を使う", "pw123"),
 ])
 def test_secrets_are_not_kept(text, secret):
     kept = words.redact(text)
     assert secret not in kept and "（伏せた）" in kept
+
+
+def test_a_secret_cut_at_the_start_of_the_question_is_still_hidden():
+    text = "sk-" + "a1B2" * 80 + " を使いますか？"
+    assert "a1B2" not in (words.question_tail(text) or "")
 
 
 def test_ordinary_words_are_kept_as_said():

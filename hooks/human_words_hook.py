@@ -4,11 +4,12 @@
 - 選択肢の画面（AskUserQuestion）で選んだ答え: 発話にならないので、PostToolUse でこのファイルが控える
 - 圧縮の直後: session_start_hook.py が after_compact_lines を呼ぶ
 
-リモート接続・サブエージェント・記録役の窓では何もしない。DBのファイルや表がまだ無ければ黙って抜ける。
+リモート接続・サブエージェント・人のいない窓・記録役の窓では何もしない。DBのファイルや表がまだ無ければ黙って抜ける。
 """
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -23,20 +24,41 @@ from hooks.recorder_marker import is_recorder_cwd  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from hooks.signal_capture import try_capture_signal  # noqa: E402
 from src.beta import is_enabled  # noqa: E402
-from src.harness import select_harness  # noqa: E402
+from src.harness import CodexHarness, select_harness  # noqa: E402
 from src.services import human_words_service as words  # noqa: E402
 
 # 直前の問いを探すのに読む、transcriptの末尾の量
 _TAIL_BYTES = 256 * 1024
 
 
-def _applies(data: dict) -> bool:
+# spawn_pane.py が、Claudeの依頼文で始める窓に付ける印
+ORDERED_WINDOW_ENV = "CALM_ORDERED_WINDOW"
+
+
+def _nobody_here(harness=None) -> bool:
+    """この窓の発話が、人でなくClaudeの依頼文か（claude -p・claude --bg・ペインの子・Claudeが起こしたCodex）。
+
+    Claude Codeは、対話の窓なら 1、人のいない窓なら 0 を CLAUDE_CODE_SESSION_ATTENDED でhookに渡す。
+    渡さない古い版では、起動のしかたで見分ける。
+    """
+    if os.environ.get(ORDERED_WINDOW_ENV):
+        return True
+    if isinstance(harness, CodexHarness):
+        return bool(os.environ.get("CLAUDECODE"))
+    attended = os.environ.get("CLAUDE_CODE_SESSION_ATTENDED")
+    if attended is not None:
+        return attended == "0"
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk-") or bool(os.environ.get("CLAUDE_JOB_DIR"))
+
+
+def _applies(data: dict, harness=None) -> bool:
     return (
         is_enabled(words.BETA_FEATURE)
         and bool(data.get("session_id"))
         and not data.get("agent_type")
         and not is_recorder_cwd(data.get("cwd"))
         and not is_remote_connection()
+        and not _nobody_here(harness)
     )
 
 
@@ -81,7 +103,7 @@ def on_prompt(data: dict, harness, *, show: bool) -> str | None:
 
     show=False なら確かめは出さず、次の機会（次の発話か道具の応答）に残す。
     """
-    if not _applies(data):
+    if not _applies(data, harness):
         return None
     session_id, prompt = data["session_id"], data.get("prompt")
     if not isinstance(prompt, str):

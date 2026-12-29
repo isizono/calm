@@ -6,8 +6,10 @@ from typing import Any, cast
 from src.db import get_connection, inserted_row_id, row_to_dict
 from src.services import (
     board_service,
+    done_check_service,
     human_voice,
     human_words_service,
+    near_decision_service,
     own_rule_writes,
     subject_service,
     wait_evidence_service,
@@ -112,7 +114,7 @@ _ACTIVITY_TOPICS_MAX = 10
 
 _ITEM_KEYS = (
     "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
-    "supersedes", "ask", "answers_asks", "closes_questions",
+    "supersedes", "ask", "answers_asks", "closes_questions", "reflect",
 )
 
 
@@ -121,7 +123,8 @@ def add_decisions(
     caller_session_id: str | None = None,
     *,
     open_warnings: bool = True,
-    require_quote: bool = False,
+    ask_relations: bool = False,
+    require_words: bool = False,
 ) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
@@ -155,9 +158,9 @@ def add_decisions(
               recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
-              created要素に judged_asks [{ask_id, created}] が付く。quoteは人の言葉そのもの（一部でよい）で、
-              人の言葉の控えと照らし、合えばその発言を結ばれたものにする。created要素に
-              quote_check {state: verified|not_found|unverified, bulk?, note?} が付く
+              created要素に judged_asks [{ask_id, created}] が付く。answerは人の言葉そのもの（一部でよい）で、
+              人の言葉の控えがあればそれと照らし、合えばその発言を結ばれたものにして、created要素に
+              quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける
             - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
               結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
               （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
@@ -167,12 +170,18 @@ def add_decisions(
               created要素に answered_asks [ask_id] が付く
             - closes_questions (list[int], optional): この決定で答えを受け入れて閉じる、掲示板の
               問い（add_logsのquestion_to）のログid。問いでない・閉じているときはitemエラー
+            - reflect (dict, optional): 仕組みを外す・変える決定の、反映の確かめ方
+              {target, done, activity_id?}。その作業（省略時は呼び出した窓が開いている作業）の未判定の
+              goalに、反映を確かめるclaudeの条件を1つ足す。created要素に reflect_wait が付く。
+              無いのに仕組みを外す・変えると読める決定には、応答トップレベルの reflect_request で求める
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
         open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
             （呼び出し側が宛先を決めて欄を置くとき）
-        require_quote: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
-            quoteが無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
+        ask_relations: Trueなら近い生きた決定ごとに返事の欄を置き、created要素のnear_decisionsに載せる。
+            応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
+        require_words: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
+            ask.answer（人の言葉）が無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -217,10 +226,11 @@ def add_decisions(
         }
 
     # ask_service は decision_service を import しているため遅延 import にする
-    from src.services import ask_service
+    from src.services import ask_lines, ask_service
 
     created: list[dict[str, Any]] = []
     errors = []
+    without_reflect: list[tuple[int, str | None, str]] = []
     notify_asks: list[int] = []
     inline_ask_ids: list[int] = []
     habit_propagated = False
@@ -248,10 +258,11 @@ def add_decisions(
                 closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
+                reflect = done_check_service.parse_reflect(item.get("reflect"))
 
-                quote = judgment["quote"] if judgment else None
+                quote = judgment["answer"] if judgment else None
                 if (
-                    require_quote and judgment and quote is None and judgment["decided_by"] == "human"
+                    require_words and judgment and quote is None and judgment["decided_by"] == "human"
                     and not resolves and not answers_asks
                     and (refused := human_words_service.missing_quote(conn, conversation))
                 ):
@@ -380,6 +391,13 @@ def add_decisions(
                     )
                     if judgment else []
                 )
+                # 人が、聞かずにおすすめで決めたことを直したなら、その型をまた人に聞く側に戻す
+                asking_again = (
+                    ask_lines.record_correction_with_conn(
+                        conn, decision_id, [j["ask_id"] for j in judged_asks], judgment["chosen"]
+                    )
+                    if judgment and judgment["decided_by"] == "human" else []
+                )
 
                 # 人の言葉を控えと照らし、合えばその発言を結ばれたものにする
                 quote_check = (
@@ -425,7 +443,16 @@ def add_decisions(
                             failure_entry["tag"] = propagate_to.get("tag")
                         propagation_failures.append(failure_entry)
 
+                reflect_wait = (
+                    done_check_service.add_reflect_wait(
+                        conn, decision_id, title or decision, reflect, caller_session_id
+                    )
+                    if reflect else None
+                )
+
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                if reflect is None:
+                    without_reflect.append((decision_id, title, decision))
                 notify_asks.extend(item_notify)
                 inline_ask_ids.extend(a["ask_id"] for a in judged_asks if a["created"])
                 created_item = {
@@ -450,6 +477,8 @@ def add_decisions(
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if asking_again:
+                    created_item["asking_again"] = asking_again
                 if supersedes:
                     created_item["supersedes"] = supersedes
                     if pins_transferred:
@@ -462,6 +491,8 @@ def add_decisions(
                     created_item["closed_questions"] = closed_questions
                 if judged_asks:
                     created_item["judged_asks"] = judged_asks
+                if reflect_wait:
+                    created_item["reflect_wait"] = reflect_wait
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
                 if quote_check:
@@ -558,6 +589,19 @@ def add_decisions(
                 if is_human:
                     from src.services import repeat_question_service
                     repeat_question_service.attach_from_answer(conn, c, c["decision_id"], caller_session_id)
+                if ask_relations:
+                    try:
+                        if near := near_decision_service.open_choices(
+                            conn, c["decision_id"], c["topic_id"], embedding=rec["embedding"], human_voice=is_human,
+                            writer_session_id=caller_session_id, exclude_ids=created_ids,
+                            explain=not any("near_decisions" in x for x in created),
+                        ):
+                            c["near_decisions"] = near
+                        conn.commit()
+                    except Exception:  # noqa: BLE001 添え物。候補探しに失敗しても応答は返す
+                        conn.rollback()
+                        c.pop("near_decisions", None)
+                        logger.warning("near_decision_service.open_choices failed", exc_info=True)
                 if not open_warnings:
                     continue
                 try:
@@ -574,7 +618,8 @@ def add_decisions(
                     c["conflict_check"] = {"state": "確かめ中", "partners": partners}
                     # 人が置き換えた決定では書いた窓の返事は作った時点で済んでいる。済んだ返事を求めない
                     if conn.execute(
-                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND replied_at IS NULL",
+                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL "
+                        "AND replied_at IS NULL",
                         (c["decision_id"],),
                     ).fetchone():
                         # 窓の識別が無い接続には次からの応答で届けられないので、返事待ちの文をここに置く
@@ -612,6 +657,8 @@ def add_decisions(
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
         if unknown := unknown_key_warnings(items, _ITEM_KEYS):
             response["warnings"] = unknown
+        if request := done_check_service.reflect_request(without_reflect):
+            response["reflect_request"] = request
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる

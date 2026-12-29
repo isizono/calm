@@ -23,7 +23,7 @@ class TestAddAskUsesStableSessionIdentity:
         stub = MagicMock(return_value={"id": 1, "deduped": False})
         monkeypatch.setattr(main_module.ask_service, "add_ask", stub)
 
-        main_module.add_ask("q", blocks=[1], tags=["domain:test"])
+        main_module.add_ask("q", blocks=[1], tags=["domain:test"], ask_type="merge")
 
         assert stub.call_args.kwargs["session_id"] == "sess-1"
 

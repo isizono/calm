@@ -56,6 +56,7 @@ user-invocable: false
 ## 呼び出し時の品質基準
 
 - **title**: 付与を強く推奨する。check-in・timeline・search 等の一覧表示で decision 本文の代わりに見出しとして使われ、可読性が大きく上がる。文字数上限は `add_decisions` のdocstringに従う。`tags` に `layer:direction` を含める場合は title が必須になる（省略・空文字はエラー）
+- **reflect**: hook・定期の処理・スクリプト・設定などの仕組みを外す・変える決定には `{"target": 見る対象, "done": 反映された印}` を付ける。反映を確かめる条件がいま開いている作業のgoalに1つ足され、対象を見るまで閉じない。応答に `reflect_request` が出たときも、その呼び出しで足す（もう反映して確かめた・変わるものが無い決定なら要らない）
 - **topic_id**: 必須。適切な topic が無ければ、まず `add_topic` で作成してから紐づける
 - **tags**: `domain:` を必ず付け、内容を表す素タグも追加する。省略した場合は topic のタグを継承するが、内容が topic より具体的なら明示的に追加する
 - **reason**: 「なぜそう決めたか」を書く。`decision`（結論）と `reason`（理由）を混ぜずに分離する
@@ -106,7 +107,7 @@ user-invocable: false
 選択肢を出して人に選んでもらった決定と、人に「任せる」と委ねられてClaudeが選んだ決定には、`add_decisions` の item に `ask` を付ける。似た問いが次に出たとき、過去に誰が選んだか・推奨が覆されたかを引けるようにするため。自分で決めてよい運用判断や、選択肢の無い単純な承認には付けない。
 
 - `decided_by`（必須）: 人が選んだら `"human"`、委ねられてClaudeが選んだら `"claude"`
-- `quote`: 人の言葉をそのまま写す（長ければ要る所だけ。言い換えない）。人が選んだ・答えた・教えたなら付ける。1つの返事で複数の問いに答えたときは、それぞれの決定に同じ言葉を入れる。応答の `quote_check` が `not_found` なら、人が本当にそう言ったかを確かめ、言い換えていたら原文を付けて書き直す（`supersedes` にその決定）
+- `answer`: 人の言葉をそのまま写す（長ければ要る所だけ。言い換えない）。人が選んだ・答えた・教えたなら付ける。1つの返事で複数の問いに答えたときは、それぞれの決定に同じ言葉を入れる。応答の `quote_check` が `not_found` なら、人が本当にそう言ったかを確かめ、言い換えていたら原文を付けて書き直す（`supersedes` にその決定）
 - `recommended`: 選ぶ前に勧めた案。`chosen`: 選ばれた案。`choices` を渡すなら両方ともそのどれかと一字一句同じにする
 - `resolves` でaskに結ばれた条件を閉じるとき・`answers_asks` でaskを閉じるとき（受け箱のaskへの答えを記録するとき）は `decided_by`・`chosen`（と、ask側に無ければ `recommended`）だけを渡す。問い・選択肢はask側にあるので渡さない
 - それ以外（その場で聞いて決めた）は `question`（何を決めたかを問いの形で）と、出した選択肢を `choices` に書く。振り分け済みのaskが1件作られ、応答の `judged_asks` に返る
@@ -117,6 +118,7 @@ user-invocable: false
 
 - **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる。応答の `created` の要素に `supersedes` が返らなければ、つないでいるサーバーがこの引数を知らない古い版で、印は張られていない。下の `add_relation` で張り直す
 - **記録した後に分かったとき**（応答の `related_decisions` や `existing_direction_decisions` を見て気づいた、など）: `add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")` で張る
+- **応答の先頭か `created` の `near_decisions` で、近い有効な決定が並んだとき**: 読んで、1件ずつ `reply_warning` で関係を返す。`supersede` を返すと置き換えの印が張られるので、`add_relation` は要らない。人が決めた決定は、書いた決定にも人が決めた印（`ask` の `decided_by: "human"`）が無ければ `supersede` にできない
 - 印を張るのに人の確認は要らない（`remove_relation` で外せる、戻せる変更なので）
 - 覆したのが古い決定の一部だけ、または新旧のどちらが今の合意か決めきれないときは印を張らない。その場で `report_signal(kind="contradiction")` を呼び、どちらが今の合意かをユーザーと確かめる（中身の問いであり、運用の承認ではない）
 - 古い決定が覆されたのではなく、最初から誤りだった・前提ごと無くなったのなら、置き換えではなく撤回である。[forget](../forget/SKILL.md) skillに従う
