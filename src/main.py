@@ -1374,12 +1374,15 @@ def update_activity(
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
+    例: update_activity(activity_id, status="completed", closed_by="user", closed_reason="完了")
+
     snoozedをstatus指定なしで更新するとstatus="pending"へ復活する。
     goalが判定済みのactivityを閉じ直すときはclosed_byを渡さない（自動でgoal_judge）。
 
     Args:
+        activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
-        title: 新しい題（35字以内）。前の題は説明の末尾に残る
+        title: 新しいタイトル（35字以内）。前の題は説明の末尾に残る
         description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
             書き換え前にget_by_idsで全文を取る
         tags: 新しいタグ配列（全置換、domain:必須）
@@ -1390,11 +1393,12 @@ def update_activity(
         stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
         human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
-            hookの無い接続では必須
+            hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
 
     Returns:
         更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
-        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint、
+        closed_fields_unchanged=trueが付く。status="completed"では、未判定goalがあればgoal_hint
+        （{goal_id_raw, handle, label, next, open_activities_left, open_questions?, warning?}）、
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     # 引数を足しても記録だけの呼び出しに開かないよう、並べて書かずにここで全部拾う
@@ -1535,15 +1539,19 @@ def judge_goal(
     残った条件はwaivedになる(update_goalの差し戻しでopenに戻る)。
 
     Args:
+        goal_id: 対象goal
         verdict: "achieved" | "failed"
-        note: 判定理由。failedでは必須、achievedでは達成の根拠を1文で
-        judged_by: "session"(既定。セッション自身の判断) | "human"(ユーザーが完了を明言・同意した)
+        note: 判定理由。failedでは必須、achievedでは何をもって達成としたかを1文で
+            書いてよい
+        judged_by: "session"(既定。セッション自身の判断) | "human"(ユーザーが同席して
+            完了を明言・同意した)
         human_answer: update_activityと同じ。閉じる作業があるときに使う
 
     Returns:
         成功時: {"goal": {...}, "closed_activities": [{id_raw, title}, ...]}
         情報応答: {"info": "GOAL_ALREADY_CLOSED", "goal": {...}}
-        失敗時: {"error": {"code": ..., "message": ...}}
+        失敗時: {"error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"|"GOAL_NOT_READY"
+            |"GOAL_NOTHING_SATISFIED"|"GOAL_BINDING_BROKEN"|"HUMAN_ANSWER_REQUIRED"|"DATABASE_ERROR", ...}}
     """
     answer = _close_answer(human_answer)
     return answer.finish(goal_service.judge_goal(goal_id, verdict, note, judged_by, before_close=answer.check))
@@ -1683,22 +1691,16 @@ def update_material(
     source: str | None = None,
     mode: Literal["overwrite", "prepend", "append"] = "overwrite",
 ) -> dict:
-    """
-    既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
+    """既存の資材の内容・タイトル・タグ・出典を更新する（update/edit a material）。content、title、tags、sourceを個別または同時に更新できる。
 
     contentはmodeで動作を選べる。"overwrite"（既定）は上書き、"prepend"は新content+区切り+既存content、
-    "append"は既存content+区切り+新content。区切りは改行2つ("\n\n")。既存contentが空の場合はoverwrite相当。
+    "append"は既存content+区切り+新content。区切りは改行2つ。既存contentが空の場合はoverwrite相当。
     contentを指定しない場合（None）はmodeは無視される。
     tagsは全置換（指定時は既存タグを全削除して新しいタグに置き換える）。
     少なくとも1つのパラメータ（content/title/tags/source）を指定する必要がある。
 
     典型的な使い方:
-    - 内容を改訂（上書き）: update_material(material_id=5, content="# 改訂版\n...")
-    - 末尾に追記: update_material(material_id=5, content="## 追記\n...", mode="append")
-    - 先頭に追記: update_material(material_id=5, content="## TL;DR\n...", mode="prepend")
-    - タイトル変更: update_material(material_id=5, title="新しいタイトル")
-    - タグ変更: update_material(material_id=5, tags=["domain:calm", "design"])
-    - ソース更新: update_material(material_id=5, source="公式ドキュメント")
+    - 末尾に追記: update_material(material_id=5, content="## 追記...", mode="append")
     - 複数同時: update_material(material_id=5, content="...", title="...", tags=["..."])
 
     Args:
@@ -1707,7 +1709,7 @@ def update_material(
         title: 新しいタイトル（optional、35字以内）
         tags: 新しいタグ配列（指定時は全置換。domain:必須。optional）
         source: 新しいソース（optional）
-        mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+"\n\n"+既存、"append"=既存+"\n\n"+新
+        mode: content指定時の結合動作。"overwrite"=上書き(既定、後方互換)、"prepend"=新+区切り+既存、"append"=既存+区切り+新
 
     Returns:
         更新された資材情報

@@ -81,6 +81,7 @@ class CloseAnswer:
             return result
         result["close_answers"] = stats
         if stats["closes"] == NOTICE_AT:
+            stats["rework_reasons"] = _rework_reasons(stats)
             return {NOTICE_KEY: _notice(stats), **result}
         return result
 
@@ -217,9 +218,11 @@ def stats_with_conn(conn: sqlite3.Connection) -> dict:
 
 
 def _slowed(conn: sqlite3.Connection) -> bool:
-    """閉じる数が減ったか。最初の知らせまでの後半の半数に、前半の2倍を超える時間がかかったかで見る。
+    """閉じる数が減ったか。最初の知らせまでの前半10件と後半10件の、それぞれ最初から最後までの時間を比べる。
 
-    欄を置く前の、hookの無い接続だけの閉じた数は残っていないので、置いた後の中で比べる。
+    後半が前半の2倍を超えていればTrue。どちらも同じ件数の間隔で測り、10件目と11件目の間は
+    どちらにも数えない。欄を置く前の、hookの無い接続だけの閉じた数は残っていないので、
+    置いた後の中で比べる。
     """
     times = [
         datetime.fromisoformat(r[0]) for r in conn.execute(
@@ -228,17 +231,29 @@ def _slowed(conn: sqlite3.Connection) -> bool:
     ]
     if len(times) < NOTICE_AT:
         return False
-    half = times[NOTICE_AT // 2 - 1]
-    return (times[-1] - half) > 2 * (half - times[0])
+    first, second = times[: NOTICE_AT // 2], times[NOTICE_AT // 2 :]
+    return (second[-1] - second[0]) > 2 * (first[-1] - first[0])
+
+
+def _rework_reasons(stats: dict) -> list[str]:
+    """欄の作り直しが要ると見る理由。statsの、目安に当たったキーの名。"""
+    reasons = []
+    if stats["none_share"] > NONE_SHARE_LIMIT:
+        reasons.append("none_share")
+    if stats["slowed"]:
+        reasons.append("slowed")
+    return reasons
+
+
+_REASON_TEXT = {
+    "none_share": f"「無し」が{NONE_SHARE_LIMIT:.0%}を超えた",
+    "slowed": "閉じる数が減った",
+}
 
 
 def _notice(stats: dict) -> str:
     repeats = stats["repeat_questions"]
-    reasons = []
-    if stats["none_share"] > NONE_SHARE_LIMIT:
-        reasons.append(f"「無し」が{NONE_SHARE_LIMIT:.0%}を超えた")
-    if stats["slowed"]:
-        reasons.append("閉じる数が減った")
+    reasons = [_REASON_TEXT[r] for r in stats["rework_reasons"]]
     verdict = (
         f"{'・'.join(reasons)}ので、この欄は作り直しが要る" if reasons
         else "「無し」の割合も閉じる数も、作り直しの目安には当たっていない"

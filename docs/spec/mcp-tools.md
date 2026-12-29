@@ -435,10 +435,11 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 |---|---|
 | `closes` / `none` / `none_share` | この欄を通して閉じた回数、そのうち「無し」の数と割合 |
 | `left_open_after_refusal` | 欄が空で断られ、いまも閉じていない作業の数 |
-| `slowed` | 閉じる数が減ったか。最初の20件の後半10件に、前半10件の2倍を超える時間がかかっていればtrue |
+| `slowed` | 閉じる数が減ったか。最初の20件を10件ずつに分け、後半の最初から最後までの時間が、前半の2倍を超えていればtrue（10件目と11件目の間はどちらにも数えない） |
+| `rework_reasons` | 20件目の応答にだけ付く。欄の作り直しが要ると見る理由（`none_share` / `slowed`）の列。空なら要らない |
 | `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
 
-20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書く。
+20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
 
 ### 4.2 取り消し済みエンティティの扱い
 `retract` で論理削除されたdecision/logは、`search` / `get_logs` / `get_decisions` でデフォルト除外される。`include_retracted=true` で明示的に含められる。

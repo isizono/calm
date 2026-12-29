@@ -5,6 +5,7 @@ hookの無い接続でだけ必須になること、答えが次のセッショ�
 """
 import asyncio
 import contextlib
+from datetime import datetime, timedelta
 
 import pytest
 from fastmcp import Client
@@ -301,24 +302,50 @@ def test_the_twentieth_close_carries_the_notice_once(hookless):
 
     assert "close_answer_notice" not in nineteenth
     assert next(iter(twentieth)) == "close_answer_notice"
-    assert "20件" in twentieth["close_answer_notice"]
-    assert "作り直しの目安には当たっていない" in twentieth["close_answer_notice"]
+    assert twentieth["close_answers"]["closes"] == 20
+    assert twentieth["close_answers"]["rework_reasons"] == []
     assert "close_answer_notice" not in after
+    assert "rework_reasons" not in nineteenth["close_answers"]
+    assert "rework_reasons" not in after["close_answers"]
 
 
-@pytest.mark.parametrize(("nones", "rework"), [(15, False), (16, True)])
-def test_the_notice_asks_for_rework_when_none_exceeds_eighty_percent(hookless, nones, rework):
+@pytest.mark.parametrize(("nones", "reasons"), [(15, []), (16, ["none_share"])])
+def test_rework_is_needed_when_none_exceeds_eighty_percent(hookless, nones, reasons):
     # 20件目も「無し」なので、16/20=80%は超えておらず、17/20で超える
     _seed_closes(["none"] * nones + ["answered"] * (19 - nones), [float(h) for h in range(19, 0, -1)])
 
-    notice = _close(_activity(), human_answer="無し")["close_answer_notice"]
+    stats = _close(_activity(), human_answer="無し")["close_answers"]
 
-    assert ("作り直しが要る" in notice) is rework
+    assert stats["rework_reasons"] == reasons
 
 
-def test_the_notice_asks_for_rework_when_closing_slowed_down(hookless):
+def test_rework_is_needed_when_closing_slowed_down(hookless):
     _seed_closes(["answered"] * 19, [100 + float(h) for h in range(19, 0, -1)])
 
-    notice = _close(_activity(), human_answer="タブ")["close_answer_notice"]
+    stats = _close(_activity(), human_answer="タブ")["close_answers"]
 
-    assert "閉じる数が減ったので、この欄は作り直しが要る" in notice
+    assert stats["rework_reasons"] == ["slowed"]
+
+
+@pytest.mark.parametrize(
+    ("second_half_minutes", "slowed"),
+    [(90, False), (180, False), (181, True)],
+    ids=["same-pace", "exactly-double", "just-over-double"],
+)
+def test_slowdown_compares_the_two_halves_over_the_same_number_of_closes(hookless, second_half_minutes, slowed):
+    """前半10件は90分。後半10件がその2倍を超えたときだけ、減ったと見る。"""
+    start = datetime(2026, 1, 1)
+    first = [start + timedelta(minutes=10 * i) for i in range(10)]
+    second_start = first[-1] + timedelta(minutes=10)
+    second = [second_start + timedelta(minutes=second_half_minutes * i / 9) for i in range(10)]
+    with contextlib.closing(get_connection()) as conn:
+        conn.executemany(
+            "INSERT INTO close_answers (outcome, created_at) VALUES ('answered', ?)",
+            [(t.strftime("%Y-%m-%d %H:%M:%S"),) for t in first + second],
+        )
+        conn.commit()
+
+    # 比べるのは最初の20件だけなので、21件目を閉じても判定は変わらない
+    stats = _close(_activity(), human_answer="無し")["close_answers"]
+
+    assert stats["slowed"] is slowed
