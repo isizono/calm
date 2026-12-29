@@ -44,13 +44,13 @@ def test_opens_a_detached_window_running_claude_with_the_prompt(ready, calls, ca
     (cmd,) = calls
     assert cmd[:3] == ["tmux", "new-window", "-d"]
     assert cmd[cmd.index("-n") + 1] == "child-a"
-    assert shlex.split(cmd[-1]) == ["exec", "claude", "活動 'x' を進めて。終えたら報告する"]
+    assert shlex.split(cmd[-1]) == ["exec", "env", "CALM_ORDERED_WINDOW=1", "claude", "活動 'x' を進めて。終えたら報告する"]
     assert '"pane_id": "%7"' in capsys.readouterr().out
 
 
 def test_model_is_passed_to_claude(ready, calls):
     assert spawn_pane.main([*ready, "--model", "opus"]) == 0
-    assert shlex.split(calls[0][-1])[:4] == ["exec", "claude", "--model", "opus"]
+    assert shlex.split(calls[0][-1])[:6] == ["exec", "env", "CALM_ORDERED_WINDOW=1", "claude", "--model", "opus"]
 
 
 def test_refused_while_panes_beta_is_off(ready, calls, monkeypatch):

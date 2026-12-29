@@ -4,6 +4,8 @@ import sqlite3
 
 from src.config import PRECEDENT_ROUTING_K_MAX, PRECEDENT_ROUTING_MISS_DISTANCE
 from src.db import get_connection
+from src.services import conflict_service
+from src.services.condition_resolution import notify_answered_asks
 from src.services.precedent_pull_service import route_topics
 from src.services.relation_service import (
     RelationEndpointNotFoundError,
@@ -174,6 +176,7 @@ def resolve_destabilization(
                     }
                 }
 
+        settled: list[int] = []
         result: dict = {"resolved": not already_resolved, "already_resolved": already_resolved}
         if not already_resolved:
             conn.execute(
@@ -189,8 +192,10 @@ def resolve_destabilization(
                 result["supersedes_added"] = added
                 if pins_transferred:
                     result["pins_transferred"] = pins_transferred
+                settled = conflict_service.close_questions(conn, [target_decision_id])
 
         conn.commit()
+        notify_answered_asks(settled)
         return result
     except RelationEndpointNotFoundError as e:
         conn.rollback()

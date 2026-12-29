@@ -23,6 +23,7 @@ from src.middleware.arg_alias_middleware import is_known_alias
 from src.services.ask_constants import (
     AUTO_ASK_EXPECTED_WITHDRAW_REASONS,
     AUTO_ASK_TAG,
+    strip_auto_head,
 )
 from src.services.material_service import add_material
 from src.services.signal_service import record_signal
@@ -158,7 +159,7 @@ def _one_line(text: str) -> str:
 
 
 def _example(type_: str, id_: int | None, title: str, age_days: int) -> dict:
-    return {"type": type_, "id_raw": id_, "title": _one_line(title), "age_days": age_days}
+    return {"type": type_, "id_raw": id_, "title": _one_line(strip_auto_head(title)), "age_days": age_days}
 
 
 def _by_threshold(value: float, *, medium: float, high: float) -> str:

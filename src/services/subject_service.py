@@ -19,6 +19,7 @@ import sqlite3
 from collections.abc import Iterator
 
 from src.db import get_connection
+from src.services import human_words_service
 from src.services.tag_service import resolve_tag_ids, validate_and_parse_tags
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,26 @@ def link_with_conn(conn: sqlite3.Connection, subject_id: int, entity_type: str, 
 
 
 def _set_fact_with_conn(
+    conn: sqlite3.Connection,
+    subject_id: int,
+    fact: dict,
+    default_verifier: str,
+    conversation: str | None = None,
+) -> dict:
+    """事実を1つ書く。quote（人の言葉そのもの）があれば、控えと照らして結ぶ。"""
+    try:
+        quote = human_words_service.parse_quote(fact.get("quote"), f"facts の quote（{fact.get('key')}）")
+    except ValueError as e:
+        raise SubjectError(str(e)) from None
+    result = _write_fact_with_conn(conn, subject_id, fact, default_verifier)
+    if quote and result.get("fact_id") is not None:
+        check = human_words_service.bind(conn, conversation, "subject_fact", result["fact_id"], quote)
+        if check:
+            result["quote_check"] = check
+    return result
+
+
+def _write_fact_with_conn(
     conn: sqlite3.Connection,
     subject_id: int,
     fact: dict,
@@ -238,6 +259,7 @@ def set_subject(
     verified_by: str = "claude",
     link: list[dict] | None = None,
     unlink: list[dict] | None = None,
+    caller_session_id: str | None = None,
 ) -> dict:
     """対象を作る・更新する。handle が未登録なら新規作成（kind 必須）。
 
@@ -287,7 +309,8 @@ def set_subject(
 
         if verified_by not in _VERIFIERS:
             raise SubjectError(f"verified_by は {sorted(_VERIFIERS)} のいずれかです: {verified_by}")
-        fact_results = [_set_fact_with_conn(conn, subject_id, f, verified_by) for f in facts or []]
+        conversation = human_words_service.caller_conversation(conn, caller_session_id) if facts else None
+        fact_results = [_set_fact_with_conn(conn, subject_id, f, verified_by, conversation) for f in facts or []]
 
         linked = 0
         for item in link or []:

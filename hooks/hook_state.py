@@ -270,6 +270,38 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # --- 手伝い役（サブエージェント）ごとの状態（hooks/stop_notice_hook.py） ---
+    #
+    # 手伝い役は親と同じ session_id で動くので、同じ名前の状態を手伝い役ごとに分けて持つ。ファイル名の
+    # 末尾は親と同じなので、会話の終わりの掃除で一緒に消える
+
+    def for_agent(self, agent_id: str) -> "HookState":
+        return _AgentHookState(self, agent_id)
+
+    def get_agent_seen(self) -> dict | None:
+        """この手伝い役が動き始めた時刻（first、epoch秒）と、見せた止める指示（shown: 警告の番号 → 見せたときの一節）。"""
+        raw = self._read_str(self._path("agent_seen"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) and isinstance(value.get("first"), (int, float)) else None
+
+    def set_agent_seen(self, seen: dict) -> None:
+        self._write(self._path("agent_seen"), json.dumps(seen, ensure_ascii=False))
+
+    def clear_agent_seen(self) -> None:
+        self._delete(self._path("agent_seen"))
+
+    def live_agents(self, since: float) -> int:
+        """この会話で、since（epoch秒）より後に道具を使い、まだ終わっていない手伝い役の数。"""
+        count = 0
+        for path in self.BASE_DIR.iterdir():
+            if path.name.startswith("agent_seen.") and path.name.endswith(f"_{self._session_id_safe}"):
+                with contextlib.suppress(OSError):
+                    count += path.stat().st_mtime > since
+        return count
+
     # warning_checked_at: 道具の前で、作業宛ての警告を最後に確かめた時刻（epoch秒。hooks/stop_notice_hook.py）
 
     def get_warning_checked_at(self) -> int:
@@ -277,6 +309,22 @@ class HookState:
 
     def set_warning_checked_at(self, at: float) -> None:
         self._write(self._path("warning_checked_at"), str(int(at)))
+
+    # touched_folders: この会話がファイルを書き換えたgitの作業ツリー → 最後に書き換えた時刻（epoch秒）
+    # （hooks/touched_folders.py が書き、launcherが読む）
+
+    def get_touched_folders(self) -> dict[str, int]:
+        raw = self._read_str(self._path("touched_folders"))
+        try:
+            value = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        return {k: v for k, v in value.items() if isinstance(v, int)}
+
+    def set_touched_folders(self, folders: dict[str, int]) -> None:
+        self._write(self._path("touched_folders"), json.dumps(folders, ensure_ascii=False))
 
     # last_request: 直前の応答で人に頼んだこと（依頼欄の本文）。Stopが書き、次の人の発話が
     # 「Bでいいよ」のように短いとき、何への返事かを知るのに使う
@@ -663,12 +711,14 @@ class HookState:
     # checked_in_activity / checked_in_at は、compact直後のSessionStart hookが立ち位置を
     # 出すのに読む。SessionStartのhookは並列に走るため、消してからStopに復元させる順序には
     # 頼れない。
+    # agent_seen（手伝い役が動き始めた時刻と見せた止める指示）も保持する。消すと、動いている手伝い役が
+    # compactの後に始まったことになり、その前に人が止めた指示が届かない。
     COMPACT_PRESERVE = frozenset({
         "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
-        "returned_asks", "last_request", "rechecked_ask_ids",
+        "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "agent_seen",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -679,7 +729,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids",
+        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders",
     })
 
     @classmethod
@@ -697,7 +747,8 @@ class HookState:
         suffix = f"_{session_id_safe}"
         for f in cls.BASE_DIR.glob(f"*{suffix}"):
             prefix = f.name[: -len(suffix)]
-            if prefix in preserve:
+            # 手伝い役ごとの状態は「<種類>.<手伝い役>」
+            if prefix.split(".", 1)[0] in preserve:
                 continue
             # 他プロセスが開いている瞬間と重なるとOSErrorになりうる
             # （Windowsの共有違反）。1ファイルの失敗で残りの削除を止めない。
@@ -749,6 +800,17 @@ class HookState:
         cls.clear_session(session_id, preserve=preserve)
         if pending:
             cls(session_id).append_events(pending)
+
+
+class _AgentHookState(HookState):
+    """手伝い役1つ分の状態。ファイル名は「<種類>.<手伝い役>_<親の会話>」。"""
+
+    def __init__(self, parent: HookState, agent_id: str):
+        super().__init__(parent._session_id_safe)
+        self._agent = "".join(c if c.isalnum() or c in "-_" else "_" for c in agent_id)[:128]
+
+    def _path(self, prefix: str) -> Path:
+        return super()._path(f"{prefix}.{self._agent}")
 
 
 if __name__ == "__main__":
