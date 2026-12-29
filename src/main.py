@@ -1483,7 +1483,7 @@ def update_activity(
         if notice:
             result["stop_notice"] = (
                 f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
-                "その窓の次の書き換えの前に届けます。同じ指示の決定を重ねて書かなくてよい"
+                "その窓が次に書き換える前か、読んでいる間の数分おきの確かめで届けます。同じ指示の決定を重ねて書かなくてよい"
             )
     return answer.finish(result)
 

@@ -45,9 +45,6 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # 固有のサブコマンドで、Codexには対応するbg起動・一覧機構が無い。
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
-# stop_notice_hook.py: 書き換えの道具の名前（Edit・Write等）で絞るClaude Code向けの
-# matcherで登録している。Codexの書き換えの道具の名前と、PreToolUseで文脈の追加・拒否が
-# 窓に見えるかは確かめていない。
 # deferred_context_hook.py: Codexでは預けずに発話の時点で渡す（user_prompt_submit_hook）。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "ask_answer_rewake_hook.py",
@@ -59,7 +56,6 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "recorder_session_hook.py",
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
-    "stop_notice_hook.py",
     "deferred_context_hook.py",
 }
 
@@ -247,6 +243,16 @@ def test_calm_only_hook_matcher_covers_calm_tools_only(script):
             assert re.fullmatch(matcher, name), f"matcher {matcher!r} が {name} にマッチしない"
         for name in ("Bash", "Read", "Edit", "mcp__github__create_issue", "mcp__plugin_other_tools__calmness"):
             assert not re.search(matcher, name), f"matcher {matcher!r} が CALM 以外の {name} にマッチする"
+
+
+def test_stop_notice_hook_matcher_covers_writing_and_paced_reading_tools():
+    """hookが間を空けて確かめる読む道具は、matcherに無ければ一度も確かめられない。CALMの道具は応答で届くので含めない。"""
+    from hooks.stop_notice_hook import _PACED_TOOLS
+
+    [matcher] = _matchers_of("stop_notice_hook.py")
+    for name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"} | _PACED_TOOLS:
+        assert re.fullmatch(matcher, name), name
+    assert not re.search(matcher, "mcp__plugin_calm_calm__search")
 
 
 class TestCodexHooksJsonConsistency:
