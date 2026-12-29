@@ -414,3 +414,97 @@ def test_recent_stays_the_default_order_outside_open_questions():
     assert [a["id_raw"] for a in get_asks_tool()["asks"]] == [first, second]
     page = get_asks_tool(limit=1, offset=1)
     assert ([a["id_raw"] for a in page["asks"]], page["total_count"]) == ([second], 2)
+
+
+# ---- 作業ボードの人の番と、askの一覧の並びが揃うこと ----
+
+
+def _human_reason(aid: int, reason: str, days: int) -> None:
+    at = f"-{days} days"
+    _sql(
+        "UPDATE activities SET updated_at = datetime('now', ?), last_heartbeat_at = NULL, stop_reason = ?, "
+        "stop_holder = 'human', stop_reason_source = 'worker', stop_reason_at = datetime('now', ?) WHERE id = ?",
+        (at, reason, at, aid),
+    )
+
+
+def _board_order(*aids: int) -> list[int]:
+    """人の番の並びから、指定の作業だけを抜き出す。"""
+    return [i for i in _human_ids() if i in aids]
+
+
+def test_question_blocking_two_works_weighs_the_same_on_the_board_as_in_the_list():
+    older, first, second = _act("前から聞いている"), _act("片方"), _act("もう片方")
+    old = _ask("古い問い", older)["id"]
+    shared = _ask("2つに効く問い", first, second)["id"]
+    _wait_since(old, 9)
+
+    listed = get_asks_tool()["asks"]
+
+    assert [a["id_raw"] for a in listed] == [shared, old]
+    assert _human_ids() == [first, second, older]
+    assert _stop(first)["order_reason"] == _stop(second)["order_reason"] == listed[0]["order_reason"] == "2件を止めている"
+
+
+def test_board_leads_with_the_question_that_decides_the_rank():
+    both, other = _act("問いが2つ"), _act("もう片方")
+    alone = _ask("古い問い", both)["id"]
+    _ask("2つに効く問い", both, other)
+    _wait_since(alone, 9)
+
+    item = _item(both)
+
+    assert (item["stop"]["rank"], item["stop"]["reason"]) == (1, "2つに効く問い")
+    assert [a["question"] for a in item["asks"]] == ["2つに効く問い", "古い問い"]
+
+
+def test_equally_heavy_questions_keep_the_list_order_on_the_board():
+    works = [_act(f"作業{n}") for n in range(3)]
+    asks = {_ask(f"問い{n}", aid)["id"]: aid for n, aid in enumerate(works)}
+
+    assert _human_ids() == [asks[a["id_raw"]] for a in get_asks_tool()["asks"]]
+
+
+def test_asked_work_comes_before_work_that_only_has_a_reason_or_a_condition():
+    noted, by_hand, asked = _act("急がない"), _act("見てもらう"), _act("聞いた")
+    _goal(by_hand, ("見る", "human"))
+    _sql("UPDATE goal_conditions SET created_at = datetime('now', '-20 days')")
+    _ask("どっち？", asked)
+    _quiet()
+    _human_reason(noted, "急がない。話が出たら再開", 30)
+
+    assert _human_ids() == [asked, noted, by_hand]
+
+
+def test_work_holding_up_others_still_comes_before_a_question_that_holds_up_one():
+    noted, waiting, asked = _act("機械を開ける"), _act("待つ作業"), _act("聞いた")
+    relation_service.add_relation(
+        "activity", waiting, [{"type": "activity", "ids": [noted]}], relation_type="depends_on",
+    )
+    _ask("どっち？", asked)
+    _human_reason(noted, "電源を入れてもらう", 1)
+
+    assert _board_order(noted, asked) == [noted, asked]
+
+
+def test_an_old_condition_beside_a_new_question_does_not_lift_the_work_over_older_questions():
+    mixed, older = _act("条件と問い"), _act("前から聞いている")
+    _goal(mixed, ("見てもらう", "human"))
+    _sql("UPDATE goal_conditions SET created_at = datetime('now', '-30 days')")
+    _ask("新しい問い", mixed)
+    _wait_since(_ask("古い問い", older)["id"], 5)
+    _quiet()
+
+    assert _board_order(mixed, older) == [older, mixed]
+
+
+def test_work_sharing_a_goal_with_the_asked_one_counts_as_asked():
+    asked, partner, noted = _act("聞いた"), _act("goalを分け合う"), _act("急がない")
+    _goal(asked, ("動く", "claude"))
+    _sql("UPDATE goal_conditions SET state = 'satisfied', last_satisfied_at = CURRENT_TIMESTAMP")
+    _sql("INSERT INTO goal_activities (goal_id, activity_id) SELECT goal_id, ? FROM goal_activities", (partner,))
+    _ask("どっち？", asked)
+    _quiet()
+    _human_reason(noted, "急がない", 30)
+
+    assert _human_ids() == [asked, partner, noted]

@@ -46,8 +46,10 @@ claude。親の人の条件に結ばれた子は、人がやる作業なのでhu
 本人が答えることが無いので誰の番でもない（none）。
 
 人の番（holder=human）の作業には、並び順 rank（1から）を付け、上の数件には並べた理由 order_reason を
-付ける。並べ方は human_queue が決め、askの一覧と同じ。根っこを待つだけの作業は、人が直接手を打てる
-作業の後に並べる。本人が答える件数 human_waiting も human_queue が数え、askの一覧・全体の一覧と同じ。
+付ける。並べ方は human_queue が決め、問いのある作業どうしはaskの一覧と同じ順になる（問いが止める作業は、
+その問いが止める全部で数える）。急ぎ具合が同じなら、問いのある作業を無い作業より先に出す。
+根っこを待つだけの作業は、人が直接手を打てる作業の後に並べる。本人が答える件数 human_waiting も
+human_queue が数え、askの一覧・全体の一覧と同じ。
 
 stopには止まり方と並べて次を付ける:
 - since: 今の止まり方がいつ始まったかの目安（_classify の注釈）。分からなければNone
@@ -288,7 +290,10 @@ def _load_dependencies(conn: sqlite3.Connection, ids: list[int]) -> list[tuple[i
     ]
 
 
-def _load_open_asks(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict]]:
+def _load_open_asks(
+    conn: sqlite3.Connection, ids: list[int], ranked_asks: dict[int, human_queue.RankedAsk]
+) -> dict[int, list[dict]]:
+    """作業ごとの、それを止める開いた問い。人に見せる順に並べる。"""
     if not ids:
         return {}
     id_list = ",".join(str(i) for i in ids)
@@ -301,6 +306,8 @@ def _load_open_asks(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[
         ORDER BY k.id
         """
     ):
+        if r["id"] not in ranked_asks:
+            continue  # 並べた後に積まれた問い。次に読むときに出る
         result.setdefault(r["activity_id"], []).append(
             {
                 "id": r["id"],
@@ -311,6 +318,8 @@ def _load_open_asks(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[
                 "occurrence_count": r["occurrence_count"],
             }
         )
+    for rows in result.values():
+        rows.sort(key=lambda k: ranked_asks[k["id"]].position)
     return result
 
 
@@ -649,8 +658,9 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
     ids = sorted(acts)
     goals, children = _load_goals(conn, ids)
     deps = _load_dependencies(conn, ids)
-    asks = _load_open_asks(conn, ids)
     blocked_counts = human_queue.BlockedCounts(conn)
+    ranked_asks = human_queue.rank_open_asks(conn, blocked_counts, now)
+    asks = _load_open_asks(conn, ids, ranked_asks)
     tags = get_entity_tags_batch(conn, "activity_tags", "activity_id", ids)
     last_logs = _load_last_logs(conn, ids)
     log_days = _load_log_days(conn, ids, now)
@@ -696,16 +706,11 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
     def _under_orch(i: int) -> bool:
         return any(_is_orch(acts[p], tags.get(p, [])) for p in waiting_parents.get(i, ()))
 
-    def _ask_order(owner: int, rows: list[dict]) -> list[dict]:
-        return sorted(rows, key=lambda k: human_queue.order_key(_ask_wait(owner, k), 0, now))
-
     lost_windows = _load_lost_windows(conn, [i for i in ids if acts[i]["stop_reason"]])
     stop: dict[int, dict] = {}
     own_waits: dict[int, list[dict]] = {}
     for i in ids:
         a = acts[i]
-        if i in asks:
-            asks[i] = _ask_order(i, asks[i])
         stop[i] = _classify(
             a,
             goal=goals.get(i),
@@ -789,7 +794,7 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
             # 輪になった依存など、たどっても開いた根っこに着かない
             stop[i]["reason"] = "依存か親子が輪になっていて根っこが無い"
 
-    _rank_human_turns(acts, stop, asks, goals, blocked_counts, now)
+    _rank_human_turns(acts, stop, asks, goals, ranked_asks, blocked_counts, now)
 
     counts: dict[str, int] = {}
     items = []
@@ -842,43 +847,39 @@ def build_board_with_conn(conn: sqlite3.Connection, *, include_resting: bool = F
     }
 
 
-def _ask_wait(activity_id: int, ask: dict) -> human_queue.Wait:
-    return human_queue.Wait(
-        activity_ids=(activity_id,),
-        since=ask["first_seen_at"],
-        irreversible=ask["irreversible"],
-        due_on=ask["due_on"],
-        repeats=ask["occurrence_count"] or 1,
-    )
-
-
 def _rank_human_turns(
     acts: dict[int, dict],
     stop: dict[int, dict],
     asks: dict[int, list[dict]],
     goals: dict[int, dict],
+    ranked_asks: dict[int, human_queue.RankedAsk],
     blocked_counts: human_queue.BlockedCounts,
     now: datetime,
 ) -> None:
     """人の番の作業に rank と、上の数件に order_reason を付ける（stopへ書く）。
 
-    1つの作業に人の待ちが複数あれば、いちばん先に来るものの重さで並べる。
+    1つの作業に人の待ちが複数あれば、いちばん先に来るものの重さで並べる。問いの重さと同点の順は
+    askの一覧のものをそのまま使うので、問いのある作業どうしの順はaskの一覧とずれない。
     """
     ranked = []
     for i, st in stop.items():
         if st["holder"] != "human" or acts[i]["status"] not in OPEN_STATUSES:
             continue
-        waits = [_ask_wait(i, k) for k in asks.get(i, [])]
-        waits += [
-            human_queue.Wait(activity_ids=(i,), since=c["created_at"]) for c in _open_conditions(goals.get(i), "human")
-        ]
+        conditions = _open_conditions(goals.get(i), "human")
+        # 問いは、この作業を止めるものと、goalを分け合う作業の問いに人の条件が結ばれているもの
+        ask_ids = {k["id"] for k in asks.get(i, [])}
+        ask_ids |= {c["bound_id"] for c in conditions if c["bound_type"] == "ask" and c["bound_id"] in ranked_asks}
+        turns = [(r.key, r.position, r.reason) for r in (ranked_asks[k] for k in ask_ids)]
+        waits = [human_queue.Wait(activity_ids=(i,), since=c["created_at"]) for c in conditions]
+        if not turns and not waits:
+            waits = [human_queue.Wait(activity_ids=(i,), since=st["since"])]
         blocked = blocked_counts.count([i])
-        wait = min(
-            waits or [human_queue.Wait(activity_ids=(i,), since=st["since"])],
-            key=lambda w: human_queue.order_key(w, blocked, now),
-        )
-        key = (st["kind"] in _CHAINED_KINDS, human_queue.order_key(wait, blocked, now), i)
-        ranked.append((key, i, human_queue.order_reason(wait, blocked, now)))
+        turns += [
+            (human_queue.order_key(w, blocked, now), len(ranked_asks), human_queue.order_reason(w, blocked, now))
+            for w in waits
+        ]
+        key, position, why = min(turns)
+        ranked.append(((st["kind"] in _CHAINED_KINDS, key, position, i), i, why))
     ranked.sort()
     for n, (_, i, why) in enumerate(ranked, start=1):
         stop[i]["rank"] = n

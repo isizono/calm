@@ -12,7 +12,12 @@
 2. 止めている作業の数が多い順。問いが止める作業に加え、依存で待つ作業と上の計画までたどって数える
 3. 取り消せないもの（問いを積む時の risks に irreversible があるもの）
 4. 期限のあるもの（近い順）
-5. 待った日数の長い順
+5. 本人に聞いた問いのあるもの（作業ボードだけで効く。askの一覧は全部が問い）。問いの無い人の番は、
+   「急がない」「話が出たら再開」のような書かれた理由だけのものが多く、待った日数が長くても
+   答えれば進む問いより先に出さないため
+6. 待った日数の長い順
+
+作業ボードは、問いのある作業をaskの一覧の並び（rank_open_asks）のまま並べる。
 
 件数で順が決まる理由は order_reason が短い言葉にする。
 """
@@ -40,6 +45,17 @@ class Wait:
     irreversible: bool = False
     due_on: str | None = None
     repeats: int = 1
+    asked: bool = False
+
+
+@dataclass(frozen=True)
+class RankedAsk:
+    """人に見せる順に並べた問い1件。position は並びの中の位置（0から）。"""
+
+    id: int
+    position: int
+    key: tuple
+    reason: str
 
 
 def parse_due_on(value: object) -> str | None:
@@ -113,6 +129,7 @@ def order_key(wait: Wait, blocked: int, now: datetime) -> tuple:
         -blocked,
         not wait.irreversible,
         (1, 0) if left is None else (0, left),
+        not wait.asked,
         -days_waited(wait.since, now),
         -wait.repeats,
     )
@@ -165,8 +182,18 @@ def rank_asks(conn: sqlite3.Connection, rows: list[sqlite3.Row], now: datetime |
 
     行には id・risks・due_on・first_seen_at・last_seen_at・occurrence_count が要る。
     """
-    now = now or datetime.now(UTC)
-    counts = BlockedCounts(conn)
+    return [(r.id, r.reason) for r in _rank(conn, rows, BlockedCounts(conn), now or datetime.now(UTC))]
+
+
+def rank_open_asks(conn: sqlite3.Connection, counts: BlockedCounts, now: datetime) -> dict[int, RankedAsk]:
+    """openの問い全部を rank_asks と同じ順に並べ、問いのidから引けるようにして返す。"""
+    rows = conn.execute(
+        "SELECT id, risks, due_on, first_seen_at, last_seen_at, occurrence_count FROM asks WHERE status = 'open'"
+    ).fetchall()
+    return {r.id: r for r in _rank(conn, rows, counts, now)}
+
+
+def _rank(conn: sqlite3.Connection, rows: list[sqlite3.Row], counts: BlockedCounts, now: datetime) -> list[RankedAsk]:
     blocks: dict[int, list[int]] = {}
     for ask_id, activity_id in conn.execute("SELECT ask_id, activity_id FROM ask_blocks"):
         blocks.setdefault(ask_id, []).append(activity_id)
@@ -178,10 +205,11 @@ def rank_asks(conn: sqlite3.Connection, rows: list[sqlite3.Row], now: datetime |
             irreversible=is_irreversible(r["risks"]),
             due_on=r["due_on"],
             repeats=r["occurrence_count"] or 1,
+            asked=True,
         )
         blocked = counts.count(wait.activity_ids)
         ranked.append((order_key(wait, blocked, now), r["last_seen_at"] or "", r["id"], order_reason(wait, blocked, now)))
     # 同じ重さなら、これまでどおり最後に積まれたものから
     ranked.sort(key=lambda x: (x[1], x[2]), reverse=True)
     ranked.sort(key=lambda x: x[0])
-    return [(ask_id, reason) for _, _, ask_id, reason in ranked]
+    return [RankedAsk(ask_id, n, key, reason) for n, (key, _, ask_id, reason) in enumerate(ranked)]

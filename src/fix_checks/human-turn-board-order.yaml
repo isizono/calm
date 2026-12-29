@@ -1,0 +1,3 @@
+fixes: 作業ボードの人の番で、複数の作業を止める問いや聞いてある問いが、理由を書いただけの作業の下に沈むのを直した
+trace: get_work_board(holder="human") の stop.kind が ask の作業の並びが、get_asks() の並びでその作業を止める問いの順と同じ
+try: get_asks() と get_work_board(holder="human") を1回ずつ引き、先頭の問いが止める作業が人の番なら、問いのある作業の中で先頭に出るかを見る
