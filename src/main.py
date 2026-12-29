@@ -29,6 +29,7 @@ from src.env_compat import env_get
 from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
+    get_bridge_session_id,
     get_caller_session_id,
     is_unidentified_http_caller,
 )
@@ -492,9 +493,9 @@ from src.middleware.arg_alias_middleware import ArgAliasMiddleware  # noqa: E402
 mcp.add_middleware(ArgAliasMiddleware())
 
 # 食い違いの警告の返事待ちを、応答の先頭に置く middleware を登録する
-from src.middleware.warning_middleware import WarningDeliveryMiddleware  # noqa: E402
+from src.middleware import warning_middleware  # noqa: E402
 
-mcp.add_middleware(WarningDeliveryMiddleware())
+mcp.add_middleware(warning_middleware.WarningDeliveryMiddleware())
 
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
@@ -1418,6 +1419,8 @@ def update_activity(
     stop_reason: str | None = None,
     stop_holder: str | None = None,
     human_answer: str | None = None,
+    stop_quote: str = "",
+    stop_scope: str = "",
 ) -> dict:
     """アクティビティのステータス・タイトル・説明・タグを更新する（update activity status, complete or snooze a task）。
 
@@ -1429,18 +1432,19 @@ def update_activity(
     Args:
         activity_id: アクティビティID
         status: pending/in_progress/completed/snoozed/shelved
-        title: 新しいタイトル（35字以内）。前の題は説明の末尾に残る
-        description: 新しい説明。get_activitiesが切った値（先頭200字＋…）はVALIDATION_ERROR。
-            書き換え前にget_by_idsで全文を取る
-        tags: 新しいタグ配列（全置換、domain:必須）
-        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。status="completed"と同時のときだけ
-        closed_reason: 閉じた理由（自由文）。status="completed"と同時のときだけ
-        move_asks_to: このactivityを止めている未決着askの付け替え先（完了済み不可）
-        move_ask_ids: move_asks_toと併用し、そのaskだけ付け替える（省略時は全件）
-        stop_reason: 止まっている理由の一行（get_work_boardに出る。""で消す）
+        title: タイトル（35字以内）
+        description: 説明。get_activitiesが切った値は不可（get_by_idsで全文を取る）
+        tags: タグ配列（全置換、domain:必須）
+        closed_by: 閉じた意思の主体（"user"|"claude"|"external"）。completedと同時のみ
+        closed_reason: 閉じた理由。同上
+        move_asks_to: これを止めるaskの付け替え先（完了済み不可）
+        move_ask_ids: 付け替えるask（省略時は全件）
+        stop_reason: 止まっている理由（get_work_boardに出る。""で消す）
         stop_holder: 誰の手か（human|claude|external、stop_reasonと併用）
         human_answer: 完了にするとき、この作業で人が答えたこと（人の決定として残す。無ければ「無し」）。
-            hookの無い接続では必須（空ならHUMAN_ANSWER_REQUIRED）
+            hookの無い接続では必須
+        stop_quote: 人が止めた・再開したと言った発言の一節（そのまま）。別の窓に届く
+        stop_scope: 止める範囲の1文、か"全部"|"取り下げ"|"再開"
 
     Returns:
         更新後のアクティビティ。再度completedにしてもclosed_*は1回目の値を保ち
@@ -1449,7 +1453,10 @@ def update_activity(
         付け替え後に残る未決着askをpending_asks、付け替えたaskをmoved_asksに返す
     """
     # 引数を足しても記録だけの呼び出しに開かないよう、並べて書かずにここで全部拾う
-    others = {k: v for k, v in locals().items() if k not in ("activity_id", "description")}
+    others = {
+        k: v for k, v in locals().items()
+        if k not in ("activity_id", "description") and (v or k not in ("stop_quote", "stop_scope"))
+    }
     if refused := record_only.check_update_activity(others):
         return refused
     if tags is not None and (err := require_domain_tag(tags, replacing=("activity", activity_id))):
@@ -1461,6 +1468,20 @@ def update_activity(
                 "message": "human_answer is only accepted together with status='completed'",
             }
         }
+    from src.services import stop_notice_service
+
+    caller = get_caller_session_id()
+    hookless = not warning_middleware.HOOKS_CARRY_STOPS or get_bridge_session_id() is None
+    if stop_quote or stop_scope:
+        if bad := stop_notice_service.check_scope(caller, activity_id, stop_quote, stop_scope, hookless=hookless):
+            return {"error": {"code": "VALIDATION_ERROR", "message": bad}}
+        if description is None and all(v is None for k, v in others.items() if k not in ("stop_quote", "stop_scope")):
+            # 範囲を返すだけの呼び出し。作業の行は変えない
+            notice = stop_notice_service.capture(
+                caller, activity_id, status=None, description=None,
+                quote=stop_quote, scope=stop_scope, hookless=hookless,
+            )
+            return {"activity_id": activity_id, "stop_notice": notice["note"] if notice else "届ける知らせはありません"}
     answer = _close_answer(human_answer)
     result = activity_service.update_activity(
         activity_id, status, title, description, tags,
@@ -1470,21 +1491,17 @@ def update_activity(
         before_close=answer.check,
     )
     if "error" not in result:
-        # 人の発話のターンで、別の窓が入っている作業を止めたら、人の言葉をその窓へ届ける
-        from src.services import stop_notice_service
-
+        # 人の発話のターンで、別の窓や手伝い役が進めている作業を止めたら、人の言葉をそこへ届ける
         try:
             notice = stop_notice_service.capture(
-                get_caller_session_id(), activity_id, status=status, description=description
+                caller, activity_id, status=status, description=description,
+                quote=stop_quote, scope=stop_scope, hookless=hookless,
             )
         except Exception:  # noqa: BLE001 添え物。拾えなくても更新は成功のまま
             logger.warning("stop_notice_service.capture failed", exc_info=True)
             notice = None
         if notice:
-            result["stop_notice"] = (
-                f"作業「{notice['activity_title']}」には別の窓が入っています。人の言葉を人の決定として残し、"
-                "その窓が次に書き換える前か、読んでいる間の数分おきの確かめで届けます。同じ指示の決定を重ねて書かなくてよい"
-            )
+            result["stop_notice"] = notice["note"]
     return answer.finish(result)
 
 

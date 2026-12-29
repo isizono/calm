@@ -270,6 +270,38 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # --- 手伝い役（サブエージェント）ごとの状態（hooks/stop_notice_hook.py） ---
+    #
+    # 手伝い役は親と同じ session_id で動くので、同じ名前の状態を手伝い役ごとに分けて持つ。ファイル名の
+    # 末尾は親と同じなので、会話の終わりの掃除で一緒に消える
+
+    def for_agent(self, agent_id: str) -> "HookState":
+        return _AgentHookState(self, agent_id)
+
+    def get_agent_seen(self) -> dict | None:
+        """この手伝い役が動き始めた時刻（first、epoch秒）と、見せた止める指示（shown: 警告の番号 → 見せたときの一節）。"""
+        raw = self._read_str(self._path("agent_seen"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) and isinstance(value.get("first"), (int, float)) else None
+
+    def set_agent_seen(self, seen: dict) -> None:
+        self._write(self._path("agent_seen"), json.dumps(seen, ensure_ascii=False))
+
+    def clear_agent_seen(self) -> None:
+        self._delete(self._path("agent_seen"))
+
+    def live_agents(self, since: float) -> int:
+        """この会話で、since（epoch秒）より後に道具を使い、まだ終わっていない手伝い役の数。"""
+        count = 0
+        for path in self.BASE_DIR.iterdir():
+            if path.name.startswith("agent_seen.") and path.name.endswith(f"_{self._session_id_safe}"):
+                with contextlib.suppress(OSError):
+                    count += path.stat().st_mtime > since
+        return count
+
     # warning_checked_at: 道具の前で、作業宛ての警告を最後に確かめた時刻（epoch秒。hooks/stop_notice_hook.py）
 
     def get_warning_checked_at(self) -> int:
@@ -725,6 +757,17 @@ class HookState:
         cls.clear_session(session_id, preserve=preserve)
         if pending:
             cls(session_id).append_events(pending)
+
+
+class _AgentHookState(HookState):
+    """手伝い役1つ分の状態。ファイル名は「<種類>.<手伝い役>_<親の会話>」。"""
+
+    def __init__(self, parent: HookState, agent_id: str):
+        super().__init__(parent._session_id_safe)
+        self._agent = "".join(c if c.isalnum() or c in "-_" else "_" for c in agent_id)[:128]
+
+    def _path(self, prefix: str) -> Path:
+        return super()._path(f"{prefix}.{self._agent}")
 
 
 if __name__ == "__main__":

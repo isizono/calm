@@ -26,7 +26,9 @@ _CODEX_HOOKS_JSON_PATH = _PROJECT_ROOT / ".codex" / "hooks.json"
 # PostToolUseFailure: Codexのhooks.jsonスキーマ（codex-rs/config/src/hook_config.rs
 # HookEventsToml）に対応キーが無く、登録しても未知キーとして無視され発火しない
 # （codex-cli 0.149.0で確認。#608, #610）。
-_CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
+# SubagentStop: 手伝い役が終わった印を消すために使う。印は入力の agent_id ごとに持つが、
+# Codexの道具の前の入力には agent_id が無く、消す印ができない。
+_CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure", "SubagentStop"}
 
 # イベント自体はCodexに存在するが、スクリプトが依存するハーネス機構が
 # Codexに無いため、Codex側登録の期待値導出から除外するスクリプト。
@@ -249,7 +251,7 @@ def test_stop_notice_hook_matcher_covers_writing_and_paced_reading_tools():
     """hookが間を空けて確かめる読む道具は、matcherに無ければ一度も確かめられない。CALMの道具は応答で届くので含めない。"""
     from hooks.stop_notice_hook import _PACED_TOOLS
 
-    [matcher] = _matchers_of("stop_notice_hook.py")
+    [matcher] = [m for m in _matchers_of("stop_notice_hook.py") if m != "*"]  # "*" は SubagentStop の登録
     for name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"} | _PACED_TOOLS:
         assert re.fullmatch(matcher, name), name
     assert not re.search(matcher, "mcp__plugin_calm_calm__search")

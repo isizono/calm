@@ -5,7 +5,7 @@
 <!-- 再生成: uv run python scripts/dump_db_schema.py -->
 
 `migrations/` を通し番号順に全適用した結果として得られる、現在のテーブル/ビュー構造の機械的な写しである。
-カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0123）。
+カラム名・型・NULL可否・デフォルト値・インデックスは常に本ファイルが最新（生成時点で最新migrationは 0135）。
 
 「なぜこの形なのか」（設計判断の背景・変遷・既知の課題）は `docs/spec/db-schema.md` を参照。
 本ファイルは現在値のみを扱い、変遷の経緯（旧カラムの削除理由等）は記載しない。
@@ -2044,6 +2044,42 @@ CREATE TABLE skill_cards (
     created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK ((status = 'archived') = (archived_at IS NOT NULL))
+)
+```
+
+</details>
+
+### stop_notices
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| warning_id | INTEGER | NO | — | PK |
+| remote | INTEGER | NO | `0` | — |
+| quote | TEXT | YES | — | — |
+| scope | TEXT | YES | — | — |
+| update_kind | TEXT | YES | — | — |
+| update_words | TEXT | YES | — | — |
+| update_at | TIMESTAMP | YES | — | — |
+| update_seen_at | TIMESTAMP | YES | — | — |
+| reply_seen_at | TIMESTAMP | YES | — | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE stop_notices (
+    warning_id     INTEGER PRIMARY KEY REFERENCES warnings(id) ON DELETE CASCADE,
+    remote         INTEGER NOT NULL DEFAULT 0 CHECK (remote IN (0, 1)),
+    quote          TEXT,
+    scope          TEXT,
+    update_kind    TEXT CHECK (update_kind IS NULL OR update_kind IN ('narrowed', 'withdrawn', 'resumed')),
+    update_words   TEXT,
+    update_at      TIMESTAMP,
+    update_seen_at TIMESTAMP,
+    reply_seen_at  TIMESTAMP,
+    CHECK ((quote IS NULL) = (scope IS NULL)),
+    CHECK ((update_kind IS NULL) = (update_at IS NULL))
 )
 ```
 

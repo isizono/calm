@@ -80,6 +80,17 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "python", "-X", "utf8", "hooks/stop_notice_hook.py"]
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "matcher": "*",

@@ -69,7 +69,7 @@ def _run_stop_hook(monkeypatch, tmp_path, cli: str) -> dict:
 def _stop_rows(activity_id: int):
     return _sql(
         "SELECT w.role, w.session_id, w.human_voice, w.human_words, d.decision FROM warnings w "
-        "JOIN decisions d ON d.id = w.decision_id WHERE w.activity_id = ?",
+        "JOIN decisions d ON d.id = w.decision_id WHERE w.activity_id = ? AND w.role = 'partner'",
         activity_id,
     )
 
@@ -94,10 +94,11 @@ def test_nonhuman_turn_does_not_capture(two_windows):
     assert _stop_rows(two_windows) == []
 
 
-def test_activity_without_other_live_window_is_not_captured(two_windows):
+def test_stop_with_nobody_to_deliver_to_is_told_to_the_stopping_window(two_windows):
     session_ledger_service.mark_ended("win-b", "unregister")
 
-    assert stop_notice_service.capture("win-a", two_windows, status="shelved", description=None) is None
+    notice = stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
+    assert "誰にも届けていません" in notice["note"] and "decision_id" not in notice
     assert _stop_rows(two_windows) == []
 
 
@@ -170,6 +171,8 @@ def test_same_words_said_again_after_delivery_are_delivered_again(two_windows):
     assert stop_notice_hook.take("cli-b") is not None
 
     # 後のターンで人が同じ言葉をもう一度言った
+    _sql("UPDATE warnings SET created_at = datetime('now', '-5 minutes')")
+    session_ledger_service.record_human_prompt("cli-a", WORDS)
     stop_notice_service.capture("win-a", two_windows, status="shelved", description=None)
     assert stop_notice_hook.take("cli-b") is not None
 
@@ -186,7 +189,7 @@ def test_take_shows_once_to_live_window_and_never_to_sender(two_windows):
     assert "作業「summaryを作る」" in text and "「棚上げ」" in text
     assert "あなたの窓が書いた物ではなく" in text
     assert stop_notice_hook.take("cli-b") is None
-    assert [tuple(r) for r in _sql("SELECT delivered_session_id FROM warnings WHERE activity_id = ?", two_windows)] == [
+    assert [tuple(r) for r in _sql("SELECT delivered_session_id FROM warnings WHERE role = 'partner' AND activity_id = ?", two_windows)] == [
         ("win-b",)
     ]
 
@@ -240,7 +243,7 @@ def test_activity_without_topic_gets_a_topic_for_the_human_decision(temp_db):
         b,
     )
     assert topic_title == "作業「トピックなしの作業」への人の指示"
-    assert [tuple(r) for r in _sql("SELECT activity_id, human_words FROM warnings WHERE decision_id = ?", notice["decision_id"])] == [
+    assert [tuple(r) for r in _sql("SELECT activity_id, human_words FROM warnings WHERE role = 'partner' AND decision_id = ?", notice["decision_id"])] == [
         (b, WORDS)
     ]
 
@@ -613,7 +616,7 @@ def test_parallel_checks_show_the_same_stop_to_one_call_only(two_windows):
     with ThreadPoolExecutor(4) as pool:
         taken = list(pool.map(lambda _: stop_notice_hook.take_items("cli-b"), range(4)))
 
-    assert sorted(len(t) for t in taken) == [0, 0, 0, 1]
+    assert sorted(len(items) for items, _ in taken) == [0, 0, 0, 1]
 
 
 def test_codex_denies_only_the_first_call(two_windows, monkeypatch, tmp_path):

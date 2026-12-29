@@ -440,10 +440,15 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
                ? IN (w.delivered_session_id, w.woken_session_id)
                  AND (w.asked_human_at IS NOT NULL OR w.missed_cause IN (?, ?, ?)) AS ended_turn,
                ? = w.delivered_session_id AND w.read_at IS NULL AS unread,
-               w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due
+               w.last_shown_at IS NULL OR w.last_shown_at <= datetime('now', ?) AS show_due,
+               w.session_id, n.remote, n.quote, n.scope, root.id, root.title, root.status
         FROM warnings w
         JOIN decisions d ON d.id = w.decision_id
         LEFT JOIN activities a ON a.id = w.activity_id
+        LEFT JOIN stop_notices n ON n.warning_id = w.id
+        LEFT JOIN warnings sent ON w.human_words IS NOT NULL AND sent.decision_id = w.decision_id
+                                AND sent.role = 'writer' AND sent.human_words IS NOT NULL
+        LEFT JOIN activities root ON root.id = sent.activity_id
         WHERE w.replied_at IS NULL AND w.answered_in_conversation_at IS NULL AND d.retracted_at IS NULL
           AND w.obsolete_at IS NULL
           AND ((w.role = 'partner' AND w.human_voice = 1 AND w.activity_id = ?
@@ -464,7 +469,13 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
             "ended_turn": bool(r[11]), "unread": bool(r[12]), "show_due": bool(r[13]),
         }
         if r[7] is not None:
-            item.update(human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10])
+            item.update(
+                human_words=r[7], said_at=r[8], activity_status=r[9], sender_activity_title=r[10],
+                sender_session_id=r[14], remote=bool(r[15]), quote=r[16], scope=r[17],
+            )
+            if r[18] is not None and r[18] != r[3]:
+                # 下の作業に届いた知らせ。止められたのは上の作業
+                item.update(stopped_title=r[19], activity_status=r[20])
         if r[1] == "writer":
             item["partners"] = _partners(conn, r[2])
             item["unreachable"] = unreachable_partners(conn, r[2])
@@ -503,25 +514,54 @@ def _local_time(ts: str | None) -> str:
 
 def render_stop(it: dict) -> str:
     """止める指示の行1件の文。誰が・いつ・どの窓で言ったか、すること・しないことを分けて書く。"""
+    from src.services.stop_notice_service import SCOPE_ALL
+
     where = f"作業「{it['sender_activity_title']}」の窓" if it.get("sender_activity_title") else "別の窓"
     status = _STATUS_LABEL.get(it.get("activity_status") or "", it.get("activity_status") or "?")
+    stopped = it.get("stopped_title")
+    about = (
+        f"作業「{stopped}」について言いました。あなたが入っている作業「{it['activity_title']}」は、その下の作業です:"
+        if stopped else f"あなたが入っている作業「{it['activity_title']}」について言いました:"
+    )
+    scope = it.get("scope")
+    limited = bool(scope) and scope != SCOPE_ALL
+    how = [
+        "すること: 範囲に触る書き換えだけをやめ、範囲の外は続ける。" if limited
+        else "すること: 次の書き換えをせずに作業を止め、人の指示で止めたことを人に言う。",
+        "手伝い役（サブエージェント）に任せた分も同じように止める。",
+    ]
+    if not scope:
+        how.append("止めた窓が後から範囲を絞ることがあり、絞られたら知らせます。それまでは全部止めておきます。")
     return "\n".join([
-        f"⛔ [人の指示] 人が{_local_time(it.get('said_at'))}に{where}で、あなたが入っている作業「{it['activity_title']}」について言いました:",
-        f"「{it['human_words']}」",
-        f"これはあなたの窓が書いた物ではなく、人の言葉です。その窓はこの作業を「{status}」にしました"
-        f"（決定「{it['decision_title']}」）。",
-        "すること: 次の書き換えをせずに作業を止め、人の指示で止めたことを人に言う。",
+        f"⛔ [人の指示] 人が{_local_time(it.get('said_at'))}に{where}で、{about}",
+        f"「{it.get('quote') or it['human_words']}」",
+        *([f"止める範囲: {scope}"] if limited else []),
+        ("これは遠隔の窓が伝えた人の言葉です（発言の控えが無く、照らせていません）。" if it.get("remote")
+         else "これはあなたの窓が書いた物ではなく、人の言葉です。")
+        + f"その窓は{'その' if stopped else 'この'}作業を「{status}」にしました（決定「{it['decision_title']}」）。",
+        "".join(how),
         "しないこと: 作った物・変えた物を消すか戻すかを自分で決めない。人の言葉に書いてあればそれに従い、無ければ人に聞く。",
-        f'受けたら reply_warning(warning_id={it["warning_id"]}, verdict="conflict", reason="<止めたことを1文>") で返事を書く'
+        f'受けたら reply_warning(warning_id={it["warning_id"]}, verdict="conflict", '
+        'reason="済んだ所: <…>／まだの所: <…>") で返事を書く。止めた窓に届き、人に伝わります'
         "（読み込まれていなければ ToolSearch で読み込む）。",
     ])
+
+
+def render_scope_ask(it: dict) -> str:
+    """止める知らせを出した窓に、範囲を返すよう頼む文。"""
+    from src.services.stop_notice_service import scope_ask
+
+    return (
+        f"⛔ [止める範囲を返す] 作業「{it['activity_title']}」を止める知らせは、人の発言の全文のまま届き、全部が止まります。"
+        f"{scope_ask(it['activity_id'])}"
+    )
 
 
 def render(items: list[dict]) -> str:
     """応答の先頭に置く返事待ちの文。止める指示の行は先に別の形で出す。"""
     stops = [it for it in items if it.get("human_words") is not None]
     items = [it for it in items if it.get("human_words") is None]
-    blocks = [render_stop(it) for it in stops]
+    blocks = [render_scope_ask(it) if it.get("role") == "writer" else render_stop(it) for it in stops]
     if not items:
         return "\n".join(blocks)
     lines = [f"⚠️ [確かめ中の決定] 返事待ちの警告が{len(items)}件あります。読んで確かめ、1件ずつ reply_warning で返事を書いてください。"]
@@ -695,11 +735,13 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
         raise ValueError("reason に1文を書く")
     row = conn.execute(
         "SELECT role, decision_id, session_id, activity_id, delivered_at, replied_at, delivered_session_id, "
-        "woken_session_id FROM warnings WHERE id = ?",
+        "woken_session_id, human_words IS NOT NULL FROM warnings WHERE id = ?",
         (warning_id,),
     ).fetchone()
     if row is None:
         raise LookupError(f"warning_id={warning_id} の警告が無い")
+    if row[8] and row[0] == "writer":
+        raise ValueError("止める範囲は update_activity の stop_quote と stop_scope で返す")
     if verdict == "supersede" and row[0] != "writer":
         raise ValueError("supersede を返せるのは決定を書いた窓だけ")
     # 呼び出し元が分からないときは確かめられないので通す
@@ -707,8 +749,11 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
         if row[0] == "writer" and row[2] != session_id:
             raise ValueError("この欄に返せるのは決定を書いた窓だけ")
         if row[0] == "partner":
+            # 起動器が入れ替わると、同じ会話の新しい行はまだ check_in 先を持たない
             held = conn.execute(
-                "SELECT 1 FROM sessions WHERE session_id = ? AND last_checkin_activity_id = ?", (session_id, row[3])
+                "SELECT 1 FROM sessions WHERE last_checkin_activity_id = ? AND (session_id = ? OR cli_session_id = "
+                "(SELECT cli_session_id FROM sessions WHERE session_id = ? AND last_checkin_activity_id IS NULL))",
+                (row[3], session_id, session_id),
             ).fetchone()
             if held is None:
                 raise ValueError("この欄に返せるのは宛先の作業に check_in している窓だけ")
@@ -731,6 +776,9 @@ def reply(conn: sqlite3.Connection, warning_id: int, verdict: str, reason: str, 
             "replied_session_id = ? WHERE id = ?",
             ("compatible" if off_target else verdict, int(off_target), reason.strip(), session_id, warning_id),
         )
+    if row[8]:
+        # 書き直した返事も、止めた窓にもう一度見せる
+        conn.execute("UPDATE stop_notices SET reply_seen_at = NULL WHERE warning_id = ?", (warning_id,))
     if session_id is not None:
         conn.execute("UPDATE warnings SET window_kind = ? WHERE id = ?", (window_kind(conn, session_id), warning_id))
     return {"warning_id": warning_id, "verdict": verdict, "other_replies": _replies(conn, row[1], exclude_id=warning_id)}
