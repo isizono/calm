@@ -529,6 +529,14 @@ def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target
     return added
 
 
+def unsupersede_decisions_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
+    """置き換えの辺を、呼び出し側のトランザクションで外す（移ったピンは戻さない）。外した件数を返す。"""
+    removed = _remove_supersedes_with_conn(conn, source_id, target_ids)
+    if removed > 0:
+        _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
+    return removed
+
+
 def _remove_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
     """supersedesリレーションをdecision_supersedesテーブルから削除する。
 

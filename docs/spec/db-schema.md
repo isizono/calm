@@ -789,7 +789,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
 - `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
+- `near_decision_id`は、書いた窓の欄（`role='writer'`）のうち、近い決定1件との関係を返してもらう欄が指す決定（`mcp-tools.md` 4.1t節）。新しい決定1件に近い決定の数だけ行を置く。`verdict`は`supersede`か`compatible`だけで、「関係ない」は`off_target`の印で分ける。`match_kind`はNULL。`obsolete_*`は、2つの決定のどちらかが取り下げか置き換えになれば付く。NULLの行が、食い違うかもしれない作業の欄
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes, 0132_warnings_near_decision
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 
@@ -803,9 +805,12 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 閉じた記録は`closed_by_type`（`log` / `decision`）と`closed_by_id`。その記録が取り下げられている間、問いは開いているものとして扱う（もう一度閉じられる）。取り下げられた問いは、返事先にも閉じる対象にもできない
 - 持つのは最後に閉じた記録だけ。取り下げと閉じ直しを重ねた後に古い閉じた記録を戻しても、閉じた状態には戻らない（開いている側に倒れる）
 - エクスポート/インポートでは印を運ばない（取り込んだ先ではふつうのログになる）
+- `reply_by`は返事を待つ期限（0129より前の問いはNULLで、期限も答えの頼みも無い）。`reply_by_told_at`は期限を過ぎたと知らせた時刻
+- `routed_activity_id`・`routed_match`・`routed_at`は、返事の無い問いの答えを頼む作業と、選んだ理由・時刻。近い作業が無ければ`routed_at`だけが入る。頼みを届けた時刻と窓は`request_delivered_at`・`request_delivered_session_id`
+- `board_replies`の`session_id`は返事を書いたセッション、`delivered_at`・`delivered_session_id`は問いの側に届けた時刻と窓（窓を見分けられない接続なら空文字。0129より前の返事は時刻だけを埋めてあり、応答には載せないが、待っている窓を起こす・記録役が引き取る対象には残る）。知らせの中身は`mcp-tools.md` §4.1q
 - 誰が閉じてよいかはDBでもツールでも縛らない（問いを出した側か作業を引き継いだ側が閉じるという決まりは`skills/board`）。閉じたセッションは`closed_session_id`に残る
 
-関連 migration: 0111_add_board_questions
+関連 migration: 0111_add_board_questions, 0129_board_deliveries
 
 カラム一覧・インデックス: `db-schema-tables.md` の `board_questions`・`board_replies` 節参照。
 

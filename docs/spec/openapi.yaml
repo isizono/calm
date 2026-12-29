@@ -1991,7 +1991,7 @@ paths:
     post:
       tags:
       - decision
-      summary: 食い違いの警告に返事を書く。
+      summary: 食い違いの警告・近い決定との関係に返事を書く。
       requestBody:
         required: true
         content:

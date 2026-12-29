@@ -116,6 +116,7 @@ user-invocable: false
 
 - **記録する前に分かっているとき**: 覆す相手の decision を手元の文脈か `search` で特定し、`add_decisions` の item に `supersedes: [<古いdecisionのid>]` を付ける。同じ書き込みで置き換えの関係が張られる。応答の `created` の要素に `supersedes` が返らなければ、つないでいるサーバーがこの引数を知らない古い版で、印は張られていない。下の `add_relation` で張り直す
 - **記録した後に分かったとき**（応答の `related_decisions` や `existing_direction_decisions` を見て気づいた、など）: `add_relation("decision", <新しいdecisionのid>, [{"type": "decision", "ids": [<古いdecisionのid>]}], relation_type="supersedes")` で張る
+- **応答の先頭か `created` の `near_decisions` で、近い有効な決定が並んだとき**: 読んで、1件ずつ `reply_warning` で関係を返す。`supersede` を返すと置き換えの印が張られるので、`add_relation` は要らない。人が決めた決定は、書いた決定にも人が決めた印（`ask` の `decided_by: "human"`）が無ければ `supersede` にできない
 - 印を張るのに人の確認は要らない（`remove_relation` で外せる、戻せる変更なので）
 - 覆したのが古い決定の一部だけ、または新旧のどちらが今の合意か決めきれないときは印を張らない。その場で `report_signal(kind="contradiction")` を呼び、どちらが今の合意かをユーザーと確かめる（中身の問いであり、運用の承認ではない）
 - 古い決定が覆されたのではなく、最初から誤りだった・前提ごと無くなったのなら、置き換えではなく撤回である。[forget](../forget/SKILL.md) skillに従う
