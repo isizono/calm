@@ -16,15 +16,10 @@ from mcp.types import TextContent
 
 from src.db import get_connection
 from src.infra.session_identity import current_agent_id, get_bridge_session_id
-from src.services import rule_update_service
+from src.services import own_rule_writes, rule_update_service
 from src.services.rule_update_service import Change, GuideFor
 
 logger = logging.getLogger(__name__)
-
-# 決まりを書き換えるツール。自分で書いた行を書いた窓に送り返さないよう、呼ぶ前に比べておく
-_RULE_WRITING_TOOLS = frozenset(
-    {"add_decisions", "add_habit", "demote_tag_notes", "import_bundle", "update_habit", "update_tag"}
-)
 
 
 class RuleBaselineMiddleware(Middleware):
@@ -61,29 +56,19 @@ class RuleUpdateMiddleware(Middleware):
         session_id = get_bridge_session_id() if current_agent_id() is None else None
         if session_id is None:
             return await call_next(context)
-        writes = context.message.name in _RULE_WRITING_TOOLS
-        # 呼び出しが失敗したときに届けた印だけが残らないよう、呼ぶ前の分はcommitしない
-        before = self._take(session_id, None, commit=False) if writes else []
-        result = await call_next(context)
-        changes = self._take(session_id, result, commit=True)
-        try:
-            attach(result, before if writes else changes)
-        except Exception:  # noqa: BLE001
-            logger.warning("attaching rule changes failed", exc_info=True)
-        return result
-
-    def _take(self, session_id: str, result: Any, *, commit: bool) -> list[Change]:
+        with own_rule_writes.collect() as own_writes:
+            result = await call_next(context)
         try:
             with contextlib.closing(get_connection(load_vec=False)) as conn:
-                changes = rule_update_service.take_changes(conn, session_id, self.guide_for, _tag_notes_in(result))
-                if commit:
-                    conn.commit()
-                else:
-                    conn.rollback()
-                return changes
+                changes = rule_update_service.take_changes(
+                    conn, session_id, self.guide_for, _tag_notes_in(result), own_writes
+                )
+                # 応答に置いてから届けた印を確定する。途中で落ちたら印は残らず、次の呼び出しでまた比べる
+                attach(result, changes)
+                conn.commit()
         except Exception:  # noqa: BLE001
-            logger.warning("comparing the rules given to a session failed", exc_info=True)
-            return []
+            logger.warning("delivering rule changes to a session failed", exc_info=True)
+        return result
 
 
 def _tag_notes_in(result: Any) -> list[dict]:

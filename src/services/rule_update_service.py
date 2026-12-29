@@ -15,12 +15,11 @@ import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from src.services.habit_service import get_active_habit_contents_with_conn
-from src.services.tag_service import parse_tag
+from src.services.habit_service import always_habits_text
+from src.services.own_rule_writes import HABITS, TAG_NOTES, RuleWrite
+from src.services.tag_service import is_notes_pointer, parse_tag
 
 GUIDE = "guide"
-HABITS = "habits"
-TAG_NOTES = "tag_notes"
 
 # 台帳のharness（分からなければNone）→ (配り先の種類の名, その窓が受け取る利用ガイド)
 GuideFor = Callable[[str | None], tuple[str, str]]
@@ -68,6 +67,15 @@ def changed_lines(old: str, new: str) -> tuple[list[str], list[str]]:
     return added, removed
 
 
+def _with_own_edits(body: str, edits: Iterable[tuple[str, str]]) -> str:
+    """渡した文に、その窓が自分で書いた（前, 後）の違いだけを当てた文。並びは保たない（比較は並びを見ない）。"""
+    units = _units(body)
+    for before, after in edits:
+        old, new = set(_units(before)), set(_units(after))
+        units = [u for u in units if u not in old or u in new] + [u for u in _units(after) if u not in old]
+    return "\n".join(units)
+
+
 # ---- 版 ----
 
 
@@ -86,10 +94,6 @@ def ensure_version(conn: sqlite3.Connection, kind: str, name: str, body: str) ->
     return version
 
 
-def _habits_body(conn: sqlite3.Connection) -> str:
-    return "\n".join(" ".join(c.split()) for c in get_active_habit_contents_with_conn(conn))
-
-
 def _tag_notes(conn: sqlite3.Connection, tag: str) -> str | None:
     """今配っている注意書き。タグが無い・しまわれている（もう配らない）ときはNone。"""
     row = conn.execute(
@@ -102,7 +106,7 @@ def _always_given(conn: sqlite3.Connection, session_id: str, guide_for: GuideFor
     """どの窓にも開いたときに渡る決まりの、今の文。"""
     row = conn.execute("SELECT harness FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
     name, text = guide_for(row["harness"] if row is not None else None)
-    return {(GUIDE, name): text, (HABITS, ""): _habits_body(conn)}
+    return {(GUIDE, name): text, (HABITS, ""): always_habits_text(conn)}
 
 
 def _given(conn: sqlite3.Connection, session_id: str) -> dict[Key, str]:
@@ -125,42 +129,68 @@ def record_opened(conn: sqlite3.Connection, session_id: str, guide_for: GuideFor
         _record(conn, session_id, key, body)
 
 
+def _now_given(
+    conn: sqlite3.Connection, session_id: str, guide_for: GuideFor, given: dict[Key, str], shown: dict[Key, str]
+) -> tuple[dict[Key, str], list[Key]]:
+    """(この窓に配っている決まりの今の文, もう配らないので忘れる決まり)。"""
+    current = _always_given(conn, session_id, guide_for)
+    gone: list[Key] = []
+    for key in {k for k in given if k[0] == TAG_NOTES} | shown.keys():
+        notes = _tag_notes(conn, key[1])
+        if notes is not None:
+            current[key] = notes
+        elif key in given:
+            gone.append(key)
+    return current, gone
+
+
 def take_changes(
-    conn: sqlite3.Connection, session_id: str, guide_for: GuideFor, shown_notes: Iterable[dict] = ()
+    conn: sqlite3.Connection,
+    session_id: str,
+    guide_for: GuideFor,
+    shown_notes: Iterable[dict] = (),
+    own_writes: Iterable[RuleWrite] = (),
 ) -> list[Change]:
     """渡した文と違う決まりの変わった行を返し、今の文を渡したことにする。commitは呼び出し元が行う。
 
-    shown_notes: この応答が運ぶtag_notes（[{tag, notes}]）。全文が載っているタグは今渡ったと数え、
-    変わった行を重ねて出さない。1行の案内に畳まれたものは渡ったことにしない。
+    同時に走る呼び出しが同じ変更を二重に取らないよう、違いがあれば書き込みの鍵を取ってから読み直す。
+    違いが無い（ほとんどの）ときは読むだけで終え、鍵を取らない。
+
+    shown_notes: この応答が運ぶtag_notes（[{tag, notes}]）。全文が載っているタグは、その文を今渡したと
+    数える。1行の案内に畳まれたものは渡ったことにしない。
+    own_writes: この呼び出しが自分で書いた分。返す行から除く。
     """
-    given = _given(conn, session_id)
-    current = _always_given(conn, session_id, guide_for)
-    for kind, name in given:
-        if kind != TAG_NOTES:
-            continue
-        notes = _tag_notes(conn, name)
-        if notes is None:
-            conn.execute(
-                "DELETE FROM session_rules WHERE session_id = ? AND kind = ? AND name = ?",
-                (session_id, kind, name),
-            )
-        else:
-            current[(kind, name)] = notes
-    shown: set[Key] = set()
+    shown: dict[Key, str] = {}
     for item in shown_notes:
         tag, text = item.get("tag"), item.get("notes")
-        if isinstance(tag, str) and text and _tag_notes(conn, tag) == text:
-            shown.add((TAG_NOTES, tag))
-            current[(TAG_NOTES, tag)] = text
+        if isinstance(tag, str) and isinstance(text, str) and text and not is_notes_pointer(tag, text):
+            shown[(TAG_NOTES, tag)] = text
+
+    given = _given(conn, session_id)
+    current, gone = _now_given(conn, session_id, guide_for, given, shown)
+    if not gone and all(given.get(key) == body for key, body in current.items()):
+        return []
+    conn.execute("BEGIN IMMEDIATE")
+    given = _given(conn, session_id)
+    current, gone = _now_given(conn, session_id, guide_for, given, shown)
+
+    for key in gone:
+        conn.execute(
+            "DELETE FROM session_rules WHERE session_id = ? AND kind = ? AND name = ?", (session_id, *key)
+        )
+    edits: dict[Key, list[tuple[str, str]]] = {}
+    for write in own_writes:
+        edits.setdefault((write.kind, write.name), []).append((write.before, write.after))
 
     changes = []
     for key, body in current.items():
         if given.get(key) == body:
             continue
         _record(conn, session_id, key, body)
-        if key not in given or key in shown:
+        read = shown.get(key, given.get(key))
+        if read is None:
             continue
-        added, removed = changed_lines(given[key], body)
+        added, removed = changed_lines(_with_own_edits(read, edits.get(key, ())), body)
         if added or removed:
             changes.append(Change(*key, added, removed))
     return changes
@@ -230,7 +260,7 @@ def render(changes: list[Change]) -> str:
 def version_line(conn: sqlite3.Connection, guide_name: str, guide_text: str) -> str:
     """窓を見分けられない接続のcheck_inに置く1行。今の版と、最近の変更。commitは呼び出し元が行う。"""
     parts, recent = [], []
-    for kind, name, body in ((GUIDE, guide_name, guide_text), (HABITS, "", _habits_body(conn))):
+    for kind, name, body in ((GUIDE, guide_name, guide_text), (HABITS, "", always_habits_text(conn))):
         version = ensure_version(conn, kind, name, body)
         parts.append(f"{_title(kind, name)} 第{version}版")
         row = conn.execute(

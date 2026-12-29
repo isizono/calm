@@ -29,9 +29,8 @@ from src.env_compat import env_get
 from src.infra.server_version import running_version, version_id_for_root
 from src.infra.session_identity import (
     HARNESS_CODEX,
-    _in_http_request,
-    get_bridge_session_id,
     get_caller_session_id,
+    is_unidentified_http_caller,
 )
 from src.services import (
     activity_service,
@@ -1829,7 +1828,7 @@ def _attach_rules_version(result: dict) -> None:
 
     渡した版を覚えておけず、変わった行を一度だけ届けることができないため。
     """
-    if not _in_http_request() or get_bridge_session_id() is not None:
+    if not is_unidentified_http_caller():
         return
     try:
         remote = bool(_remote_servers)

@@ -4,16 +4,21 @@
 サーバーの入れ替えは、メモリ内の接続を張り直さずに利用ガイドの文だけを差し替えて表す
 （渡した版はDBにあり、サーバーのメモリには何も持たない）。
 """
+import asyncio
 import contextlib
+import threading
+import time
 
 import pytest
 from fastmcp import Client
+from fastmcp.server.middleware import Middleware
 
 import src.main as main
 from src.db import get_connection
 from src.infra import session_identity
 from src.services import rule_update_service
 from src.services.activity_service import add_activity
+from src.services.decision_service import add_decisions
 from src.services.habit_service import add_habit, update_habit
 from src.services.tag_service import update_tag
 from src.services.topic_service import add_topic
@@ -30,8 +35,7 @@ def _env(temp_db, disable_embedding, monkeypatch):
 def connect_as(monkeypatch, bridge_id: str | None):
     """以後の呼び出しの起動器ヘッダを差し替える。NoneはヘッダのないHTTPの接続。"""
     headers = {session_identity.BRIDGE_SESSION_HEADER: bridge_id} if bridge_id else {}
-    for module in (session_identity, main):
-        monkeypatch.setattr(module, "_in_http_request", lambda: True)
+    monkeypatch.setattr(session_identity, "_in_http_request", lambda: True)
     monkeypatch.setattr("fastmcp.server.dependencies.get_http_headers", lambda **_kw: headers)
 
 
@@ -55,6 +59,32 @@ def one(sql: str, *params):
 
 async def call(client, tool="get_habits", **args):
     return await client.call_tool(tool, args)
+
+
+def during_call(monkeypatch, tool: str, action):
+    """toolの本体が終わり、応答が決まりと比べられる前に、一度だけactionを挟む。"""
+    done = []
+
+    class During(Middleware):
+        async def on_call_tool(self, context, call_next):
+            result = await call_next(context)
+            if context.message.name == tool and not done:
+                done.append(True)
+                await action()
+            return result
+
+    monkeypatch.setattr(main.mcp, "middleware", [*main.mcp.middleware, During()])
+
+
+def by_another_window(fn, *args, **kwargs):
+    """ほかの窓の書き込み。いまの呼び出しの文脈を持たないスレッドで書く。"""
+    async def action():
+        results = []
+        thread = threading.Thread(target=lambda: results.append(fn(*args, **kwargs)))
+        thread.start()
+        thread.join()
+        assert "error" not in results[0], results[0]
+    return action
 
 
 OLD = "一言で答えて終わる質問では、アクティビティも記録も作りません。"
@@ -120,6 +150,136 @@ async def test_writer_still_gets_what_changed_before_its_own_write(monkeypatch):
         written = await call(client, "update_habit", habit_id=habit_id, content="返事は三行までで書く")
         text = written.structured_content[KEY]
         assert NEW in text and "三行" not in text
+
+
+@pytest.mark.asyncio
+async def test_change_by_another_window_during_a_writing_call_reaches_the_writer(monkeypatch):
+    own = always_habit("返事は短く書く")
+    others = always_habit("図は小さく描く")
+    always_habit("色は二つまで使う")
+    async with Client(main.mcp) as client:
+        during_call(monkeypatch, "update_habit", by_another_window(update_habit, others, content="図は大きく描く"))
+        text = (await call(client, "update_habit", habit_id=own, content="返事は三行までで書く")).structured_content[KEY]
+        assert "＋ 図は大きく描く" in text
+        # 自分で書いた行と変わっていない行は載らない
+        assert "返事は" not in text and "色は" not in text
+        assert KEY not in (await call(client)).structured_content
+
+
+@pytest.mark.asyncio
+async def test_writer_is_told_when_its_own_line_is_rewritten_during_the_call(monkeypatch):
+    habit_id = always_habit("返事は短く書く")
+    async with Client(main.mcp) as client:
+        during_call(monkeypatch, "update_habit", by_another_window(update_habit, habit_id, content="箇条書きを使わない"))
+        text = (await call(client, "update_habit", habit_id=habit_id, content="返事は三行までで書く")).structured_content[KEY]
+        assert "＋ 箇条書きを使わない" in text and "－ 返事は三行までで書く" in text
+
+
+async def _read_fruit_notes(client, notes: str) -> int:
+    """domain:fruitの注意書きの全文を窓に渡し、使ったトピックを返す。"""
+    topic = add_topic("果物の仕入れ", "説明", ["domain:fruit"])["topic_id"]
+    update_tag("domain:fruit", notes=notes)
+    result = await call(client, "add_logs", items=[{"topic_id": topic, "content": "数えた", "tags": ["domain:fruit"]}])
+    assert result.structured_content["tag_notes"] == [{"tag": "domain:fruit", "notes": notes}]
+    return topic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["update_tag", "add_decisions", "demote_tag_notes"])
+async def test_own_tag_notes_write_hides_only_the_own_lines(monkeypatch, tool):
+    """別の窓が呼び出しの間に足した行だけが届く。書き込みの入口ごとに確かめる。"""
+    notes = "りんごは箱で数える\n\n## 古い話\n昔は手で数えた"
+    async with Client(main.mcp) as client:
+        topic = await _read_fruit_notes(client, notes)
+        args = {
+            "update_tag": {"tag": "domain:fruit", "notes": "りんごは箱で数える\nみかんは袋で数える"},
+            "add_decisions": {"items": [{
+                "topic_id": topic, "decision": "みかんは袋で数える", "reason": "崩れるため",
+                "propagate_to": {"type": "tag_note", "tag": "domain:fruit", "content": "みかんは袋で数える"}}]},
+            "demote_tag_notes": {"tag": "domain:fruit", "sections": ["古い話"]},
+        }[tool]
+
+        def append_line():
+            return add_decisions([{
+                "topic_id": topic, "decision": "ぶどうは房で数える", "reason": "粒は数えきれないため",
+                "propagate_to": {"type": "tag_note", "tag": "domain:fruit", "content": "ぶどうは房で数える"}}])
+
+        during_call(monkeypatch, tool, by_another_window(append_line))
+        structured = (await call(client, tool, **args)).structured_content
+        assert "error" not in structured, structured
+        changed = [line for line in structured[KEY].splitlines() if line.startswith(("＋", "－"))]
+        assert changed == ["＋ ぶどうは房で数える"]
+        assert KEY not in (await call(client)).structured_content
+
+
+@pytest.mark.asyncio
+async def test_notes_rewritten_while_they_are_first_shown_are_followed_by_the_change(monkeypatch):
+    topic = add_topic("果物の仕入れ", "説明", ["domain:fruit"])["topic_id"]
+    update_tag("domain:fruit", notes="りんごは箱で数える")
+    async with Client(main.mcp) as client:
+        during_call(monkeypatch, "add_logs", by_another_window(update_tag, "domain:fruit", notes="りんごは重さで量る"))
+        result = await call(client, "add_logs", items=[
+            {"topic_id": topic, "content": "数えた", "tags": ["domain:fruit"]}])
+        assert result.structured_content["tag_notes"][0]["notes"] == "りんごは箱で数える"
+        assert "＋ りんごは重さで量る" in result.structured_content[KEY]
+
+
+@pytest.mark.asyncio
+async def test_change_is_delivered_once_when_another_call_overlaps_a_writing_call(monkeypatch):
+    habit_id = always_habit("返事は短く書く")
+    async with Client(main.mcp) as client:
+        overlapping = []
+
+        async def read_at_the_same_time():
+            overlapping.append(await call(client))
+
+        rewrite_guide(monkeypatch, OLD, NEW)
+        during_call(monkeypatch, "update_habit", read_at_the_same_time)
+        written = await call(client, "update_habit", habit_id=habit_id, content="返事は三行までで書く")
+        results = [written, *overlapping, await call(client)]
+        assert [NEW in r.structured_content.get(KEY, "") for r in results].count(True) == 1
+
+
+@pytest.mark.asyncio
+async def test_parallel_calls_deliver_a_change_once(monkeypatch):
+    async with Client(main.mcp) as client:
+        rewrite_guide(monkeypatch, OLD, NEW)
+        results = await asyncio.gather(*(call(client) for _ in range(5)))
+        assert [KEY in r.structured_content for r in results].count(True) == 1
+
+
+@pytest.mark.asyncio
+async def test_comparison_waits_for_the_one_already_delivering_the_change(monkeypatch):
+    """別のサーバーのプロセスが同じ窓の変更を届けている最中でも、二重に取らない。"""
+    async with Client(main.mcp):
+        pass
+    rewrite_guide(monkeypatch, OLD, NEW)
+    second = []
+
+    def take_second():
+        with contextlib.closing(get_connection()) as conn:
+            second.append(rule_update_service.take_changes(conn, "window-A", main.guide_for))
+            conn.commit()
+
+    with contextlib.closing(get_connection()) as conn:
+        first = rule_update_service.take_changes(conn, "window-A", main.guide_for)
+        thread = threading.Thread(target=take_second)
+        thread.start()
+        time.sleep(0.3)
+        conn.commit()
+        thread.join()
+    assert [c.added for c in first] == [[NEW]]
+    assert second == [[]]
+
+
+@pytest.mark.asyncio
+async def test_call_without_a_change_does_not_wait_for_the_write_lock():
+    async with Client(main.mcp):
+        pass
+    with contextlib.closing(get_connection()) as writer, contextlib.closing(get_connection()) as conn:
+        writer.execute("BEGIN IMMEDIATE")
+        conn.execute("PRAGMA busy_timeout=0")
+        assert rule_update_service.take_changes(conn, "window-A", main.guide_for) == []
 
 
 @pytest.mark.asyncio
@@ -221,13 +381,32 @@ async def test_broken_comparison_does_not_break_the_call(monkeypatch):
         assert "habits" in (await call(client)).structured_content
 
 
-def test_codex_window_is_compared_with_the_short_guide(monkeypatch):
-    from src.launcher import CODEX_INSTRUCTIONS
+def _register(session_id: str, harness: str) -> None:
+    with contextlib.closing(get_connection()) as conn:
+        conn.execute(
+            "INSERT INTO sessions (session_id, id_kind, harness) VALUES (?, 'bridge', ?)", (session_id, harness))
+        conn.commit()
 
-    assert main.guide_for("codex") == ("local-codex", CODEX_INSTRUCTIONS)
-    assert main.guide_for(None) == ("local", main.build_instructions())
+
+@pytest.mark.asyncio
+async def test_codex_window_is_compared_with_the_short_guide(monkeypatch):
+    from src import launcher
+
+    _register("window-A", session_identity.HARNESS_CODEX)
+    async with Client(main.mcp) as client:
+        rewrite_guide(monkeypatch, OLD, NEW)
+        assert KEY not in (await call(client)).structured_content
+        monkeypatch.setattr(launcher, "CODEX_INSTRUCTIONS", launcher.CODEX_INSTRUCTIONS + "\n- 箱は三つまで積みます")
+        assert "＋ - 箱は三つまで積みます" in (await call(client)).structured_content[KEY]
+
+
+@pytest.mark.asyncio
+async def test_codex_window_on_the_remote_server_is_compared_with_the_long_guide(monkeypatch):
     monkeypatch.setattr(main, "_remote_servers", [object()])
-    assert main.guide_for("codex") == ("remote", main.build_instructions(remote=True))
+    _register("window-A", session_identity.HARNESS_CODEX)
+    async with Client(main.mcp) as client:
+        rewrite_guide(monkeypatch, OLD, NEW)
+        assert f"＋ {NEW}" in (await call(client)).structured_content[KEY]
 
 
 # ---- 窓を見分けられない接続 ----
