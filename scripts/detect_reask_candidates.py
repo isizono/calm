@@ -18,7 +18,8 @@ Claude Code の transcript と Codex の rollout の両方を読める（行の�
     {"kind": "ask", "turn": 8, "text": "...", "context_snippet": "...", "excluded_reason": "opinion_request"}
 
 text_question は、本文に書いた質問（「？」「〜か。」で終わる行、「決めてほしいこと:」の行）のうち、
-人が次に返事をしたもの。user_correction には、直前に本文で聞いていた質問があれば asked に付ける。
+人が次に返事をしたもの。1回の応答に質問が複数あれば、どれへの返事かは見分けず同じ reply を全部に付ける
+（合わない組は判定する側が外す）。user_correction には、直前に本文で聞いていた質問があれば asked に付ける。
 """
 from __future__ import annotations
 
@@ -259,12 +260,12 @@ def extract_candidates(
                     if asked:
                         correction["asked"] = asked
                     _try_add(correction)
-                for line in asked:
+                for asked_line in asked:
                     question = {
-                        "kind": "text_question", "turn": turn, "text": line,
+                        "kind": "text_question", "turn": turn, "text": asked_line,
                         "reply": reply[:REPLY_MAX_CHARS], "context_snippet": asked_snippet,
                     }
-                    if reason := _match_exclusion(line, exclusion_rules):
+                    if reason := _match_exclusion(asked_line, exclusion_rules):
                         question["excluded_reason"] = reason
                     _try_add(question)
                 asked = []

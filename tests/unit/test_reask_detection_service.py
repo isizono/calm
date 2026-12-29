@@ -169,3 +169,19 @@ def test_clear_complaints_are_searched_before_questions_with_what_was_asked(temp
     assert queries == ["保存先はどこにしますか？ 保存先は昨日答えたでしょ", "設定0の値は?"]
     assert result["candidates"][0]["kind"] == "user_correction"
     assert result["truncated_count"] == 4
+
+
+def test_complaint_of_silent_decision_and_conflict_is_not_cut_off(temp_db, monkeypatch):
+    """黙って決めたという訴えを兼ねていても、食い違いの訴えは上限で落とさない。"""
+    from src.services import search_service
+
+    monkeypatch.setattr(search_service, "search", lambda q, **kw: {"results": []})
+    complaint = "勝手に決めないで。前の決定と矛盾してるよ"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = _write_transcript(tmpdir, [
+            _ask_entry("保存先の値は?"),
+            {"type": "user", "message": {"content": [{"type": "text", "text": complaint}]}},
+        ])
+        result = reask_detection_service.detect_reask_candidates(path, search_top_n=0)
+
+    assert [c["text"] for c in result["candidates"]] == [complaint]

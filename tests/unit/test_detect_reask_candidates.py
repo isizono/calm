@@ -638,3 +638,23 @@ class TestTextQuestions:
         kinds = [c["kind"] for c in extract_candidates(path, max_candidates=3)]
 
         assert kinds == ["ask", "ask", "ask", "user_correction"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "それは聞かないで進めて", "保存先は前に話した", "前に決めたこと忘れてるよ", "記録を見て",
+            "それはもう済んだ", "同じことを何度も聞かれる", "そんなこと言わせないで",
+        ],
+    )
+    def test_loose_complaint_is_picked_up_for_judging(self, make_transcript, text):
+        assert [c["kind"] for c in extract_candidates(make_transcript([_user_text(text)]))] == ["user_correction"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "忘れたら教えて", "忘れずにテストも足して", "もう終わったら知らせて", "もう一度テストを回して",
+            "名前に書いた文字を直して", "記録を残して", "ヘッダー行も付けて",
+        ],
+    )
+    def test_ordinary_request_is_not_a_complaint(self, make_transcript, text):
+        assert extract_candidates(make_transcript([_user_text(text)])) == []

@@ -8,11 +8,9 @@ report_signal(kind="precedent_miss")の呼び出しは、本サービスの範�
 """
 from pathlib import Path
 
-from hooks.breach_cue import match_breach
+from hooks.breach_cue import is_repeat_complaint
 from scripts.detect_reask_candidates import extract_candidates
 from src.services import search_service
-
-_REPEAT_KINDS = ("precedent_miss", "custom:human_found_conflict")
 
 DEFAULT_MAX_CANDIDATES = 50
 DEFAULT_SEARCH_TOP_N = 8
@@ -70,8 +68,15 @@ def detect_reask_candidates(
     excluded_count = total_extracted - len(eligible)
 
     # はっきり訴えた発話（合図の型に当たるもの）は全部引き、残りの枠で緩い型の発話・質問の順に引く
-    clear = [c for c in eligible if c["kind"] == "user_correction" and match_breach(c["text"]) in _REPEAT_KINDS]
-    rest = sorted((c for c in eligible if c not in clear), key=lambda c: c["kind"] != "user_correction")
+    clear: list[dict] = []
+    loose: list[dict] = []
+    questions: list[dict] = []
+    for c in eligible:
+        if c["kind"] != "user_correction":
+            questions.append(c)
+        else:
+            (clear if is_repeat_complaint(c["text"]) else loose).append(c)
+    rest = loose + questions
     to_search = clear + rest[: max(0, search_top_n - len(clear))]
     truncated_count = len(eligible) - len(to_search)
 
