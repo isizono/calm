@@ -168,9 +168,7 @@ def _section_text_len(lines: list[str]) -> int:
 _ORPHAN_MARK = " ［拾い手なし］"
 _ORPHAN_CTA = (
     "→ ［拾い手なし］は質問した窓も、止めている作業とその上の統合の作業の窓も残っていない。"
-    "人とやり取りしている窓ならこの窓で引き取る: get_asks(ids=[...], status=null)で回答を読み、"
-    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
-    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）。"
+    f"人とやり取りしている窓ならこの窓で引き取る: {ask_handover_service.ORPHAN_STEPS}。"
     "範囲の決まった仕事を任された窓は手を出さない"
 )
 

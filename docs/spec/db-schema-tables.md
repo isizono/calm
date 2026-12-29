@@ -1675,6 +1675,29 @@ CREATE TABLE search_telemetry (
 
 </details>
 
+### session_handovers
+
+| カラム名 | 型 | NULL | デフォルト | PK |
+|---|---|---|---|---|
+| session_id | TEXT | NO | — | PK |
+| cli_session_id | TEXT | NO | `''` | PK |
+| given_at | TIMESTAMP | NO | `CURRENT_TIMESTAMP` | — |
+
+インデックス: なし（自動生成される主キー索引を除く）
+
+<details><summary>CREATE文（生成元migration）</summary>
+
+```sql
+CREATE TABLE session_handovers (
+    session_id TEXT NOT NULL,
+    cli_session_id TEXT NOT NULL DEFAULT '',
+    given_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, cli_session_id)
+)
+```
+
+</details>
+
 ### session_rules
 
 | カラム名 | 型 | NULL | デフォルト | PK |
