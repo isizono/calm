@@ -70,7 +70,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     # --- internal: 検索・表示・予算の調整 ---
     EnvVar("CALM_SNOOZE_DURATION_DAYS", "3", "snoozeの既定期間（日）", "internal"),
-    EnvVar("CALM_STOP_NOTICE_MODE", "deny", "人が別の窓で止めた作業に入っている窓へ、道具の前で指示を見せる形。deny=最初の1回だけ道具を拒否して見せる、context=文脈を足すだけ", "internal"),
+    EnvVar("CALM_STOP_NOTICE_MODE", "deny", "人が別の窓で止めた作業に入っている窓（手伝い役を含む）へ、道具の前で指示を見せる形。deny=最初の1回だけ道具を拒否して見せる、context=文脈を足すだけ", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR", "0.15", "検索のrecency boost下限", "internal"),
     EnvVar("CALM_RECENCY_DECAY_FLOOR_DECISION_LIVE", "0.7", "現役decisionのrecency boost下限", "internal"),
     EnvVar("CALM_ARCHIVED_DEMOTION_FACTOR", "0.3", "全タグがarchivedのアイテムのfinal_score降格係数", "internal"),
@@ -132,6 +132,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("CALM_BASE_URL", None, "リモートサーバーの公開URL（リモート起動時に必須）", "internal"),
     EnvVar("CALM_ALLOWED_USERS", None, "リモートサーバーに入れるGitHubユーザー（リモート起動時に必須）", "internal"),
     EnvVar("CALM_UNATTENDED_PICKUP", "1", "0で、誰も片づけていない回答・掲示板の返事を記録するClaude（claude -p）を起動しない", "user"),
+    EnvVar("CALM_ORDERED_WINDOW", None, "1で、Claudeの依頼文で始まる窓とみなし、発話を人の言葉として控えない。ペインで起こす子に付ける", "session"),
     EnvVar("CALM_RECORD_ONLY", None, "1で、このlauncher経由の呼び出しを記録だけに絞る。記録用に起動するClaudeに付ける", "internal"),
     EnvVar("CALM_PENDING_DIR", None, "bg依頼文ラッパーが、CALMに書けない内容を退避する場所", "internal"),
     EnvVar("CALM_PATROL_LLM_URL", None, "見回りの定期ジョブ（scripts/patrol.py）が止まっている理由の分類に使う、OpenAI互換のチャットAPIの宛先（例: http://192.0.2.10:8080）。未設定なら分類せず件数だけ数える", "internal"),

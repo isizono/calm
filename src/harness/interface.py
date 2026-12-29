@@ -47,6 +47,9 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 | message_display_id_titles.py | stdin JSON (delta/assistant_message) | read_hook_input |
 | | hookSpecificOutput.displayContent | emit_display_content（未サポート系統） |
 | hook_transcript.py | フラット`type`/`message.content`のJSONL解析 | read_transcript_entries(_from_offset) + TranscriptEntry |
+| feedback_hook.py | PostToolUseFailureの有無 | has_tool_failure_hook |
+| | transcriptの自分の文・失敗の差分読み | read_transcript_entries_from_offset |
+| absent_ask_hook.py | transcriptの最後のassistantの文 | iter_transcript_entries_reversed |
 | src/infra/session_identity.py | HTTPヘッダ / 祖先pid探索によるidentity解決 | resolve_session_identity |
 
 現時点ではインターフェース定義とClaude Code実装
@@ -56,6 +59,7 @@ Codex側に対応する仕組みが無い操作（`updatedToolOutput`相当の�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -192,6 +196,15 @@ class Harness(ABC):
 
     @property
     @abstractmethod
+    def has_tool_failure_hook(self) -> bool:
+        """ツールが失敗したときだけ動くhookイベントの有無。
+
+        Falseのハーネスでは、失敗をきっかけにする処理（失敗の教訓の配達）を、
+        次に動くhookがtranscriptから前回以降の失敗を読んで行う。
+        """
+
+    @property
+    @abstractmethod
     def supports_transcript_rewrite(self) -> bool:
         """実行中セッションのtranscriptをファイル書き換えできるか。
 
@@ -213,6 +226,14 @@ class Harness(ABC):
 
         ファイル不在は空リスト。解析できない行は読み飛ばす
         （append中の書きかけ行を許容するため）。
+        """
+
+    @abstractmethod
+    def iter_transcript_entries_reversed(self, path: str) -> Iterator[TranscriptEntry]:
+        """transcriptのエントリを末尾から順に返す。
+
+        末尾の近くだけ見れば足りる処理が、大きいtranscriptを全部読まずに済むようにする。
+        ファイル不在・解析できない行の扱いは read_transcript_entries と同じ。
         """
 
     @abstractmethod

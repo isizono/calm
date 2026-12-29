@@ -1779,9 +1779,7 @@ def demote_tag_notes(
     notes_length: {before, after, ceiling, over_budget}, citations_converted}。
     over_budgetがTrueの間は縮む更新以外の追記が拒否され続ける(ラチェット則)。整理の終了はdemote回数でなく
     over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
-    件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
-
-    失敗時: {"error": {"code": str, "message": str}}
+    件数。
     """
     # NOTE: 上記docstringは main.py の demote_tag_notes ツールdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。

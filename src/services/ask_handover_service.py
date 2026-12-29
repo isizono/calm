@@ -12,6 +12,7 @@ from __future__ import annotations
 import sqlite3
 
 from src.infra.session_manager import read_liveness_timeout_sec
+from src.services.ask_constants import strip_auto_head
 from src.services.readable_id import strip_entity_id_inplace
 
 RECENT_SETTLED_DAYS = 7
@@ -342,7 +343,7 @@ def format_orphaned_rows(rows: list, limit: int, *, answer_chars: int) -> tuple[
         body = r["answer_body"] or ""
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "answer_body": body[:answer_chars],
             "activity": r["title"],
         }
@@ -395,7 +396,7 @@ def get_pending_asks_blocking(conn: sqlite3.Connection, activity_id: int) -> lis
     ).fetchall()
     items = []
     for r in rows:
-        item = {"id": r["id"], "question": _preview(r["question"], QUESTION_PREVIEW_CHARS), "status": r["status"]}
+        item = {"id": r["id"], "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS), "status": r["status"]}
         if r["no_open_work_left"]:
             item["no_open_work_left"] = True
         strip_entity_id_inplace(item)
@@ -439,7 +440,7 @@ def get_neighbor_pending_asks(
     for r in rows[:limit]:
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "status": r["status"],
             "activity": r["title"],
         }
@@ -485,7 +486,7 @@ def get_recent_settled_asks(
             detail = r["triage_reason"]
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "activity": r["title"],
             "outcome": r["status"],
             "detail": _preview(detail, SETTLED_DETAIL_CHARS),
@@ -528,7 +529,7 @@ def get_asks_answered_since(
     for r in rows:
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "status": r["status"],
             "activity": r["title"],
         }
