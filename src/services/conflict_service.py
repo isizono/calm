@@ -13,7 +13,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 
-from src.services import warning_service
+from src.handling_table import amount
+from src.services import instruction_scope_service, warning_service
 from src.services.breach_service import activity_for_session
 from src.services.near_decision_service import decided_by, may_replace
 from src.services.tag_service import get_effective_tags_batch_by_ids
@@ -22,13 +23,13 @@ logger = logging.getLogger(__name__)
 
 NEEDS_AGAINST = ("conflict", "supersede")
 # ターンの終わりが分からない窓（hookの無いつなぎ方）と、長いターンの途中の窓には、この間隔で促す
-NUDGE_SECONDS = 1800
+NUDGE_SECONDS = amount("conflict_nudge_minutes") * 60
 _TITLE = 60
 _BODY = 600
 _REASON = 300
 _STORY_HEAD = "■ それぞれの作業の事情"
 _FOR_RECORDER = (
-    "（記録する側へ: 答えを決定に残すときは answers_asks にこの問いを、supersedes に合わせない方の決定を入れる）"
+    "（記録する側へ: 答えを決定に残すときは ask の scope に効く範囲を、answers_asks にこの問いを、supersedes に合わせない方の決定を入れる）"
 )
 
 _COLUMNS = (
@@ -157,7 +158,7 @@ def check_against(
         verdict == "supersede" and decision_id not in _replaced_by(conn, against)
         and not may_replace(conn, decision_id, against, human_voice=human_voice)
     ):
-        rewrite = '人が変えると言ったのなら、ask={"decided_by": "human", ...} を付けて決定を書き直す'
+        rewrite = '人が変えると言ったのなら、ask={"decided_by": "human", "scope": "<効く範囲>", ...} を付けて決定を書き直す'
         if is_human(conn, against):
             raise ValueError(
                 "相手は人が決めた決定で、この決定には人が決めた印が無いので置き換えられない。"
@@ -296,6 +297,8 @@ def _record_one(
             out["next"] = _how_to_fix(conn, pair, mine)
     elif verdict == "supersede":
         out["next"] = "置き換えの印を張りました。後の窓には新しい決定だけが渡ります"
+        if note := instruction_scope_service.replaced_unscoped_note(conn, decision_id, [other]):
+            out["supersedes_note"] = note
         out["_notify"] = close_questions(conn, [other])
     else:
         _align_if_done(conn, pair["id"], warning_id)
@@ -512,9 +515,13 @@ def leftover_note(conn: sqlite3.Connection, decision_id: int) -> str | None:
     ).fetchall():
         pair = [d for d in r if d != decision_id]
         if pair and not any(_gone(conn, d) for d in pair):
+            # 答えの範囲の外にも効く決定は置き換えられず、並べて残す
+            pair = [d for d in pair if instruction_scope_service.supersede_refusal(conn, decision_id, d) is None]
+            if not pair:
+                continue
             names = "、".join(f"決定 {d}「{_title(conn, d)}」" for d in pair)
             return (
-                f"食い違っていた{names}がまだ両方有効です。合わせない方を "
+                f"食い違っていた{names}がまだ有効です。合わせない方を "
                 f'add_relation("decision", {decision_id}, [{{"type": "decision", "ids": [<番号>]}}], relation_type="supersedes") '
                 "で置き換えます（両方を生かす答えならそのまま）"
             )

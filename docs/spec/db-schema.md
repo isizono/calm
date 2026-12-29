@@ -110,6 +110,7 @@ erDiagram
 | `relations` | — | 5エンティティ間の related 関係 + topic への belongs_to 帰属 + 記録と subject をつなぐ about（ポリモーフィック、about は relations_view に出さない） |
 | `activity_dependencies` | — | activity 間の有向 depends_on |
 | `decision_supersedes` | — | decision 間の有向 supersedes/destabilizes（kind列で区別） |
+| `decision_scopes` | — | 人の指示が効く範囲（その作業・そのリポジトリ・どの作業でも） |
 | `decision_destabilization_resolutions` | — | destabilizesエッジ単位の解消記録（reaffirmed/revised/retracted） |
 | `pins` | — | 任意エンティティ間の有向 pin（注意フラグ） |
 | `search_index` | — | 全エンティティ統一の検索インデックス中間テーブル |
@@ -126,8 +127,10 @@ erDiagram
 | `ask_requesters` | — | ask ↔ 要求元session_id junction（UNION蓄積） |
 | `ask_tags` | — | ask ↔ tag junction |
 | `ask_vec` | — | asks と rowid 連動する sqlite-vec 仮想テーブル（384次元、cosine距離） |
+| `feedback_vec` | — | feedback_entries と rowid 連動する sqlite-vec 仮想テーブル（384次元、cosine距離） |
 | `injection_telemetry` | — | 記録=クエリ添付（記録系ツールの関連既存記録top3提示）の追随カウンタ present側台帳 |
 | `destination_telemetry` | — | 宛先候補（📮）を算出した呼び出しの台帳（呼び出したツール・経路・候補数・出さなかった理由） |
+| `write_receipts` | — | 起動器が付けた番号ごとの、その書き込みで作った記録の控え（送り直しで二重に書かないため） |
 | `instance_meta` | — | 自インスタンスを識別する識別子（export/importバンドルの複合キー発行の基盤）を保持する単一行テーブル |
 | `import_provenance` | — | importしたエンティティの出自（出生インスタンス・出生ID・content_hash）を保持する台帳 |
 | `unrecorded_writes` | — | 最後の記録の後にファイルを書き換えた回数と触ったファイル（会話とactivityの組ごと） |
@@ -173,10 +176,12 @@ erDiagram
 - closed_by の値 auto は 0093 で追加。14日以上動きの無い一回きりの相談・調査、30日以上動きの無い止まった作業、60日以上動きの無い開発の作業、子がどれも完了せずに閉じた自動の束を、サーバーが check_in の応答を組むときに自動で閉じた場合に書く（サーバー専用、`update_activity` の引数では受けない）。テーブルの作り直しを避け、closed_by 列だけを足し直した（列の並びは closed_by が末尾に移る）
 - stop_reason・stop_holder・stop_reason_source・stop_reason_at は 0102 で追加。止まっている作業について、作業者（`update_activity` の `stop_reason`・`stop_holder`、主体は worker）や見回り（patrol）が書く理由の一行・誰の手にあるか（human/claude/external）・誰が書いたか・書いた時刻。4列とも NULL 許容の ADD COLUMN で、消すときは4列とも NULL に戻す。書いても updated_at は進めない（理由を書き置くことは作業を進めたことにならないため）。作業ボード（get_work_board・/api/activities/board）は、導いた止まり方がただ触られていないだけのもの（stalled・idle・unstarted・resting）で、書いた後に触られていないときだけ使う
 - stop_check_target・stop_check_done・stop_check_seen・stop_checked_at は 0131 で追加（§3.54）
+- resumed_at は 0141 で追加。作業を始めた（in_progressにした）か、閉じた作業を動かし直した時刻。NULL 許容の ADD COLUMN で、前からある行は、自動で閉じた後に開いているものだけ updated_at を入れた。期限切れの snoozed が pending に戻るときは書かない（§3.55）
+- idle_floor_at は 0141 で追加。自動クローズの日数を、これより前からは数えない時刻。0141 を当てたときに開いていた行に、その時点の updated_at を入れた（測り方を行の時刻から仕事の進みへ変えた直後に、まとめて閉じないため）。後から書く処理は無く、新しい行は NULL
 - last_read_log_id は 0103 で追加。子を持つactivity（判定前のgoalに別のactivityへ結んだ条件があるもの）の check_in で、どこまで読んだか。読んだ時点の discussion_logs 全体の最大のidを入れ、次の check_in ではこのactivityに直接関連するtopicに属する、それより大きいidのログを「届いたログ」として出す。NULL 許容の ADD COLUMN で、NULL の間は次の check_in でその時点の最大のidから数え始める。check_in の応答を最後まで組み立てられたときだけ進め、戻さない。updated_at は変えない
 - description_updated_at は 0125 で追加。説明を最後に書き換えた時刻（`update_activity`の`description`と取り込みで進む。題の変更で「前の題」の行が足されるだけでは進めない）。NULL 許容の ADD COLUMN で、NULL なら created_at で代える。check_in が、説明より後に増えた決定を数えるのに使う
 
-関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）
+関連 migration: 0001 / 0007 / 0010 / 0011 / 0016 / 0017 / 0021 / 0026 / 0027 / 0040（last_heartbeat_session_id）/ 0045（orch_managed追加、のち0080で削除）/ 0048（caller_session_id追加、のち0057で削除）/ 0077（closed_at・closed_by・closed_reason追加）/ 0093（closed_byの値autoを追加）/ 0102（stop_reason・stop_holder・stop_reason_source・stop_reason_at追加）/ 0103（last_read_log_id追加）/ 0131（stop_check_target・stop_check_done・stop_check_seen・stop_checked_at追加）/ 0141（resumed_at・idle_floor_at追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `activities` 節参照。
 
@@ -643,7 +648,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `id_kind`は起動器の識別子が取れたか(`bridge`)/取れず揮発識別子で代替したか(`ephemeral`)の2値。`/session/register`は起動器が自身のUUIDを送る前提のため常に`bridge`。ツール呼び出しでも行を作る(`session_ledger_service.touch_tool_calls`、起動器の登録が届かない接続のため): 起動器のヘッダ(`X-Calm-Bridge-Session-Id`)があればその値で`bridge`、無くて従来の初期化で張った接続の`Mcp-Session-Id`があればその値をそのまま`session_id`にして`ephemeral`(リモートサーバーの再起動で変わる)。どちらも無い呼び出しは行を作らない。ツール呼び出しで作った行の`harness`・`host`・`cwd`はNULLで、後から起動器の登録が届けばそれが埋める。登録の届かない別の機械の起動器も、ツール呼び出しに添える目印のヘッダー(`X-Calm-Marks`、§3.41)で`harness`・`host`を送り、空いていれば埋める。サブエージェントの呼び出しは親の行として扱う。`/session/register`に`"ledger": false`を付けた登録（askボード等、エージェントでないクライアントがサーバーを起こしておくためのもの）は、サーバーの生存管理にだけ数えて台帳には行を作らない
 - `mode`列は無人実行かどうかを表す想定だが、判定条件を持つ既存コードが無いため現状は常に`interactive`を書き込む
 - `last_heartbeat_at`は起動器の心拍(60秒間隔)、`last_tool_call_at`は全ツール呼び出しのtouch(セッションごとにプロセス内で60秒に1回まで間引き、応答の外の別スレッドでまとめて書く)をそれぞれ別経路で更新する。ツール呼び出しは`ttl`・`stale_on_startup`で閉じた行を生き返らせる(同じharness・同じ`cli_session_id`の別の行が生きているときを除く)。`unregister`・`superseded`の行は戻さない（プロセスの生存を確かめる下の`repair_alive_sessions`だけが戻す）
-- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う
+- `last_human_prompt_at`は人の最後の発話の時刻。UserPromptSubmit hookが会話識別子で生きている行に書く（サブエージェント・機械の発話・記録係の窓では書かない）。人がいる窓を見分ける目安に使う。Codexの行は会話識別子を持たないので、同じhookが起動器の識別子で書く。hookが動いた跡としても見る（`src/services/handling_table_service.py`）
 - 生きている判定は「閉じておらず、`last_heartbeat_at`と`last_tool_call_at`の新しい方が1時間(`session_ledger_service.IDLE_TIMEOUT_SEC`)以内」。どちらも1時間無い行は、ツール呼び出しの書き込みのついでに5分に1回まで走る掃除(`close_idle_sessions`)が`ended_reason='ttl'`で閉じ、返していない警告を窓が閉じたときと同じく数える(心拍を送らない接続の行はin-memoryのliveness reaperが見ないため)
 - `ended_reason='stale_on_startup'`: サーバー起動時(`session_ledger_service.close_stale_sessions`)に、前のサーバープロセスの時代からheartbeatがliveness TTLを超えて途絶したまま`ended_at IS NULL`で残っていた行を閉じる。ただし最後のツール呼び出しが1時間以内の行は閉じない(心拍を送らないリモートの行を誤って閉じないため)。旧サーバーが生きている間はin-memoryのliveness reaperが同じ基準で処理するが、reaperが処理しきれないうちにサーバー自体が終了すると行が永久に残るため、新サーバーの起動時に同じ基準で1回だけ掃除する
 - `activity_entered_at`は`last_checkin_activity_id`の作業に入った時刻（ミリ秒まで）。同じ作業に入り直しても進めず、つなぎ直しで替わった行は同じ会話の前の行から引き継ぐ（`last_checkin_at`は入り直すたびに進むので、どちらの窓が先に入ったかを決められない）。NULLの行は`last_checkin_at`で代える
@@ -660,6 +665,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 補足:
 - `strength`（notify/block）と`timing`（utterance/tool_fail/pre_tool/output）はCHECKで双方向対応させる（`strength='block'`は必ず`timing='pre_tool'`）。block強度は実行直前ブロック以外に配達経路を持たないため
 - `condition_json`は`{"tool": str|null, "all": [{"field","op","value"}, ...]}`形状のJSON文字列。評価規則（フィールドの予約名・ドットパス解決・正規表現/長さ比較）はDB制約では持たず`src/services/feedback_rules.py`で検証・評価する
+- `examples_json`は、当たる場面と当たらない場面の例（`{"hit": [...], "miss": [...]}`）のJSON文字列。形と照合は`src/services/feedback_scenes.py`。NULLは、例を求める前に書かれたまま条件を直していない教訓
 - `deleted_at`は論理削除。物理削除しないため`feedback_notes`・カウンタ（delivered_count/overridden_count）は削除後も保持される
 - `read_mark`（変更前に必ず最新ノートを読ませる仕組み）はDBカラムではなく、`get_feedback_entries`が返す`MAX(feedback_notes.id)`をアプリ層で都度計算する形で実現している
 
@@ -670,7 +676,9 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 - `reviewed_delivered`・`reviewed_overridden`は、最後に手入れしたとき（エントリの更新・復活、`kind='note'`のノート）の通算の回数。今の回数との差が、手入れの後の回数になる
 - `outcome_stopped`・`outcome_fixed`・`outcome_unchanged`は、最後の手入れの後の結末の回数。手入れで0に戻す（決め方は`mcp-tools.md` §2.45）
 
-関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status
+- `attached_count`・`last_attached_at`は、起動器を通らない窓が作業を開いた応答に添えた回数と最後の時刻（`mcp-tools.md` §4.1ac）。添えた後の結末は見られないので`delivered_count`には混ぜない
+
+関連 migration: 0079_add_feedback_entries, 0092_feedback_output_timing, 0121_add_mechanism_status, 0143_add_feedback_vec, 0147_feedback_entry_examples
 
 カラム一覧・インデックス: `db-schema-tables.md` の `feedback_entries`・`feedback_output_cursor`・`feedback_output_cooldowns` 節参照。
 
@@ -827,7 +835,7 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 
 ### 3.43 rule_versions / session_rules
 
-配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
+配っている決まり（利用ガイド・常時の振る舞い・タグの注意書き・起こす/渡す/終える条件の表）の版と、各セッションに最後に渡した版。開いたままのセッションに、書き換わった行だけを一度届けるために使う（`src/services/rule_update_service.py`）。
 
 補足:
 - `rule_versions`は文をそのまま持つ。ハッシュだけでは、サーバーが替わった後に変わった行を出せない
@@ -836,8 +844,9 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - 注意書きの版は、いずれかのセッションに全文を渡した文だけが残る
 - `session_rules`には`sessions`への外部キーを張らない。台帳への登録ができなかったセッションにも渡した版を残すため
 - サーバーの起動時に、渡してから30日を過ぎ、台帳で終わって30日たった（または台帳に無い）セッションの行と、どのセッションからも引かれない版を消す。最新と1つ前の版は残す
+- `kind='handling'`は`get_handling_table`の表で、読んだセッションにだけ`session_rules`の行がある。`kind='limits'`は、つなぎ方で動かない働きの1行を出した印（`name`はつなぎ方、文は出した1行。出す物が無かったら空文字）。この2つは、つなぎ直しても消さない
 
-関連 migration: 0112_add_rule_versions
+関連 migration: 0112_add_rule_versions / 0144_rule_versions_handling_table（kindの値handling・limitsを追加）
 
 カラム一覧・インデックス: `db-schema-tables.md` の `rule_versions`・`session_rules` 節参照。
 
@@ -1088,6 +1097,75 @@ hookの無い接続が作業を閉じたときの、人の答えの欄（`human_
 関連 migration: 0140_add_research_runs
 
 カラム一覧・インデックス: `db-schema-tables.md` の `research_runs` 節参照。
+
+### 3.65 record_validity
+
+資材・決定・ログの1件ごとに、いつ時点の話か・終わりの日・前提の版を持つ（`src/services/validity_service.py`、使い方は`mcp-tools.md` §4.1ab）。欄を付けた記録にだけ行がある。
+
+補足:
+- `record_type`・`record_id`の組が主キーで、記録1件に高々1行。記録の種類をまたぐのでFKは張らない（記録は取り下げるだけで消えない）
+- `as_of`・`valid_until`は`YYYY-MM-DD`。`valid_until`の日まで有効で、過ぎたかはサーバーのある機械の日付で見る
+- `versions`は`{道具の名前: 版}`のJSON。CALM自身の名前は`calm`に揃え、`current`と書かれた版は書いたときに動いていた版（`server_versions.version`と同じ文字列）に置き換えて残す
+- `told_by`は外の人の話を写したときの、その人や場所。`session_id`は最後に書いた窓
+- 欄が全部空になったら行を消す
+- バンドルのエクスポート/インポートでは運ばない（`export_material`のfrontmatterには載る）
+
+関連 migration: 0142_add_record_validity
+
+カラム一覧・インデックス: `db-schema-tables.md` の `record_validity` 節参照。
+
+### 3.63 feedback_vec
+
+教訓を意味の近さで引くための仮想テーブル（rowid = `feedback_entries.id`）。埋め込む文は名前（ハイフンを空白に替えたもの）・本文・`ref`で、ノートは入れない。
+
+補足:
+- 仮想テーブルは外部キーを持てない。教訓の作成・文の変更・削除・復活のたびに、サービス層が古い行を消して作り直す（削除済みの教訓の行は持たない）
+- 埋め込みを作れなかった教訓と、0143より前からある教訓の分は、サーバーが埋め込みサーバーに繋がったときのバックフィルが埋める
+
+関連 migration: 0143_add_feedback_vec
+
+カラム一覧・インデックス: `db-schema-tables.md` の `feedback_vec` 節参照。
+
+### 3.66 auto_closes / tidy_handouts
+
+- `auto_closes`: 動きの無さで作業を自動で閉じた1回につき1行。`kind` は閉じた判定（oneoff / stale / project、0141 より前に閉じた分で見分けられないものは unknown）、`idle_days` は閉じたときの、仕事が進んでいなかった日数。誰かが入り直すと、その作業の最後の行の `reopened_at` に時刻が入る（check_in が失敗したら戻す）。自動の束を閉じた分は入らない
+- 0141 より前の分は、作業の行に残っていた最後の1回だけを写した。`idle_days` は NULL、開き直した時刻は残っていないので `updated_at` を入れた。自動で閉じた後に別の理由で閉じ直した作業は数に入らない
+- `tidy_handouts`: 作業を開いた窓に渡した片付け1件につき1行（使い方は `mcp-tools.md` §4.1ad）。`target_id` は `kind` ごとに、goal（judge・confirm）・ask（ask）・activity（stop・close）・警告（unsettled）・揺らがせた側の決定（conflict、`other_id` が揺らいだ側）の id。相手が消えても渡した記録は残すので、外部キーは張らない
+- `outcome` は、結果待ちが NULL、`done`・`shelved`・`kept` なら `done_at` に時刻が入る。`unhandled` は7日動かなかったもので、`done_at` は NULL のまま
+
+関連 migration: 0141_tidy_handouts
+
+カラム一覧・インデックス: `db-schema-tables.md` の `auto_closes`・`tidy_handouts` 節参照。
+
+### 3.67 decision_scopes
+
+人の指示が効く範囲（`src/services/instruction_scope_service.py`、`mcp-tools.md` §4.1ae）。
+
+補足:
+- 決定1件につき1行まで。範囲を選ばずに残した決定には行が無く、範囲の無いものとして今までどおり扱う
+- `scope`は`activity`（その作業だけ）・`repo`（そのリポジトリだけ）・`all`（どの作業でも）
+- `activity_id`は`scope='activity'`のときの作業。NULLは、書いた窓が作業を開いていなかったもので、どの作業の範囲にも入らない。FKは張らない（作業が消えても、言われた範囲の外へ広がらないよう行を残す）
+- `repo`は`scope='repo'`のときだけ入る。`origin`の`owner/name`、`origin`が無ければ本体のフォルダ、または書いた窓が渡した名前
+- エクスポート/インポートでは運ばない（誰が決めたかを持つ`asks`も運ばないため）
+
+関連 migration: 0145_add_decision_scopes
+
+カラム一覧・インデックス: `db-schema-tables.md` の `decision_scopes` 節参照。
+
+### 3.68 write_receipts
+
+接続が切れて返事の無かった書き込みを送り直すとき、もう入っているかを確かめる控え（使い方は`mcp-tools.md` §4.1af）。`src/launcher.py`が書き込み1回ごとに付けた番号`write_id`と、その呼び出しで作った記録を、記録と同じトランザクションで残す。記録が取り消されれば控えも残らず、控えがあれば記録も必ずある。
+
+補足:
+- 1回の呼び出しで複数の記録を作ったら、作った順に`seq`を振って1行ずつ置く
+- 同じ番号で2度目に書こうとすると主キーの違反になり、記録ごと取り消される。普段はその前に`write_receipt_service.run_once`が控えを見て、書かずに前の記録を返す
+- 番号の無い呼び出し（起動器を通らない接続）では何も置かない
+- `entity_type`は記録の種別のほかに`ask`・`habit`・`feedback_note`を取る。記録を後で消しても控えは残す
+- 本文は持たない。行は消さない
+
+関連 migration: 0148_add_write_receipts
+
+カラム一覧: `db-schema-tables.md` の `write_receipts` 節参照。
 
 ## 4. 関係メカニズム
 

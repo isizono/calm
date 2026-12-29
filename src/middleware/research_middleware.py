@@ -22,7 +22,7 @@ from src.infra.session_identity import (
     is_record_only_caller,
 )
 from src.middleware.response_head import prepend
-from src.services import research_service
+from src.services import research_service, validity_service
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,17 @@ def _question(conn: sqlite3.Connection, tool: str, args: dict, material_id: Any,
         return None
     row = conn.execute("SELECT content FROM materials WHERE id = ?", (material_id,)).fetchone()
     return research_service.missing_evidence_text(material_id, row["content"]) if row else None
+
+
+def _drop_validity_request(structured: dict) -> None:
+    """確かめ直す日を行ごとに頼んだ応答では、期限の欄を頼む文を重ねない。版の欠けの頼みは残す。"""
+    request = structured.get("validity_request")
+    if not request:
+        return
+    if request.startswith(validity_service.VERSION_MISSING):
+        structured["validity_request"] = validity_service.VERSION_MISSING
+    else:
+        del structured["validity_request"]
 
 
 class ResearchMiddleware(Middleware):
@@ -77,6 +88,7 @@ class ResearchMiddleware(Middleware):
                     conn.commit()
             if text:
                 prepend(result, research_service.NOTICE_KEY, text)
+                _drop_validity_request(result.structured_content)
         except Exception:  # noqa: BLE001
             logger.warning("asking for the evidence of a research material failed", exc_info=True)
         return result

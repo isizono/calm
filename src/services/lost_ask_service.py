@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable
 
 from src.db import get_connection
+from src.handling_table import amount
 from src.services import ask_lines, ask_service, ask_shape, wait_evidence_service
 from src.services.dedup_helpers import compute_fingerprint16, normalize_text
 
@@ -24,13 +25,13 @@ UNASKED_WAIT = "unasked_wait"
 
 RECENT_DAYS = 30
 # 誰も拾わない控えを閉じるまでの日数
-_EXPIRE_DAYS = 14
+_EXPIRE_DAYS = amount("lost_ask_days")
 # 1つの応答に出す件数の上限
 _SHOW_MAX = 3
 # 同じ窓が同じ作業を開き直したとき、もう一度見せるまでの分
 _REPEAT_MINUTES = 60
 # 窓を見分けられない接続で、直前に断られた問いを「さっきの」とみなす分
-_ANONYMOUS_MINUTES = 30
+_ANONYMOUS_MINUTES = amount("lost_ask_anonymous_minutes")
 # どの作業の問いか分からない控えを、作業を開いた窓に見せる回数の上限
 _UNBOUND_SHOWS = 3
 # 書き直した問いを同じ問いとみなす、2字の並びの重なりの割合

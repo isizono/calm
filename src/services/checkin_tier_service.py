@@ -40,11 +40,13 @@ from src.services import (
     condition_resolution,
     goal_service,
     hint_service,
+    instruction_scope_service,
     previous_window_service,
     repeat_question_service,
     response_budget,
     session_ledger_service,
     subject_service,
+    validity_service,
 )
 from src.services.ask_service import get_pending_asks_with_conn
 from src.services.checkin_queries import (
@@ -398,10 +400,12 @@ def _build_decision_candidates(candidates: list[dict], total: int) -> dict | Non
 ALWAYS_INJECT_NAMESPACES = ["intent"]
 
 
-def _decisions_after_description(conn: sqlite3.Connection, activity: dict, topic_ids: list[int]) -> dict | None:
+def _decisions_after_description(
+    conn: sqlite3.Connection, activity: dict, topic_ids: list[int], window: instruction_scope_service.Window
+) -> dict | None:
     """説明を書いた後（書き換えの記録が無ければ作った後）に増えた決定の件数と、新しい3件の題。"""
     count, items = _get_decisions_after(
-        conn, topic_ids, activity["description_updated_at"] or activity["created_at"], DECISIONS_AFTER_DESCRIPTION_MAX
+        conn, topic_ids, activity["description_updated_at"] or activity["created_at"], DECISIONS_AFTER_DESCRIPTION_MAX, window
     )
     if not count:
         return None
@@ -439,7 +443,12 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     )
 
     materials = get_materials_by_relation_with_conn(conn, activity_id, limit=MATERIALS_MAX)
-    recent_decisions = _get_decisions_from_topics(conn, direct["topic"])
+    window = instruction_scope_service.Window.of(conn, session_id, activity_id=activity_id)
+    recent_decisions = _get_decisions_from_topics(conn, direct["topic"], window)
+    # 話題をまたいで効く、この窓のリポジトリに限った人の決まり
+    repo_rules = instruction_scope_service.repo_rules(conn, window, [d["id_raw"] for d in recent_decisions])
+    for item in repo_rules["items"] if repo_rules else []:
+        strip_entity_id_inplace(item)
     latest_log, logs_catalog_full = _get_logs_catalog_from_topics(conn, direct["topic"])
 
     total_decisions = _count_decisions_from_topics(conn, direct["topic"])
@@ -457,6 +466,15 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
     catalog_map_full = _get_map_with_conn(conn, "activity", activity_id, min_depth=1, max_depth=2)
     # 作業に関わる機械・repoの現行の事実（タグnotesに書かれていた環境の事実の置き場）
     subjects = subject_service.subjects_for_activity_with_conn(conn, activity_id)
+
+    # 終わりの日を過ぎた・版の古い記録に1行添える
+    for kind, rows in (
+        ("decision", [*recent_decisions, *pinned_targets.get("decisions", [])]),
+        ("log", [*([latest_log] if latest_log else []), *logs_catalog_full[:CATALOG_LOGS_MAX], *(new_logs or {}).get("items", []),
+                 *pinned_targets.get("logs", [])]),
+        ("material", [*materials, *pinned_targets.get("materials", [])]),
+    ):
+        validity_service.attach(conn, rows, kind)
 
     # 仮登録は読み取りの最後に行う（ここより前で例外が出たとき、外す控えが呼び出し側に
     # 渡らないまま登録だけが残らないように）
@@ -476,9 +494,10 @@ def _collect_static(conn: sqlite3.Connection, activity_id: int, session_id: str 
         "pinned_targets": pinned_targets,
         "decision_candidates": decision_candidates,
         "board_questions": board_questions,
-        "decisions_after_description": _decisions_after_description(conn, activity, direct["topic"]),
+        "decisions_after_description": _decisions_after_description(conn, activity, direct["topic"], window),
         "materials": materials,
         "recent_decisions": recent_decisions,
+        "repo_rules": repo_rules,
         "latest_log": latest_log,
         "logs_catalog": logs_catalog_full[:CATALOG_LOGS_MAX],
         "new_logs": new_logs,
@@ -533,11 +552,11 @@ def _touch_heartbeat(conn: sqlite3.Connection, activity_id: int, session_id: str
         logger.warning("Failed to touch heartbeat of activity %d", activity_id, exc_info=True)
 
 
-_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id")
+_CHECKIN_MARK_COLUMNS = ("status", "updated_at", "last_heartbeat_at", "last_heartbeat_session_id", "resumed_at")
 
 
 def _read_checkin_marks(conn: sqlite3.Connection, activity_id: int) -> dict | None:
-    """check_inが書き換える列（status・updated_at・heartbeat）の今の値を読む。
+    """check_inが書き換える列（status・updated_at・heartbeat・resumed_at）の今の値を読む。
 
     statusの遷移とheartbeatは応答の組み立てより先にコミットする（再オープンした
     activityのブロックaskを拾うため）。組み立てが例外で終わったときに元へ戻す
@@ -558,29 +577,31 @@ def _restore_checkin_marks(conn: sqlite3.Connection, activity_id: int, before: d
     """check_inが失敗したとき、先にコミットしたstatusの遷移とheartbeatを元に戻す。
 
     呼び手には失敗を返すので、activityが「作業中」に変わったまま・生存印が今のまま
-    残ると、宣言と実態が食い違う。status・updated_at・heartbeatの4列を、check_in
-    前に読んだ値(before)へ書き戻す。戻すのは4列がcheck_inの書いた直後の値(after)の
-    ままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
+    残ると、宣言と実態が食い違う。status・updated_at・heartbeat・resumed_atを、check_in
+    前に読んだ値(before)へ書き戻し、自動で閉じた作業の「戻された」印も外す。戻すのは
+    全部の列がcheck_inの書いた直後の値(after)のままのときだけで、その間に別の書き込みがstatusかheartbeatのどれかを変えていれば
     そちらを優先して触らない。戻しに失敗してもエラー応答は変えない。
     """
     if before == after:
         return
     try:
-        conn.execute(
+        restored = conn.execute(
             f"""
             UPDATE activities
-            SET status = ?, updated_at = ?, last_heartbeat_at = ?, last_heartbeat_session_id = ?
+            SET {", ".join(f"{c} = ?" for c in _CHECKIN_MARK_COLUMNS)}
             WHERE id = ? AND {" AND ".join(f"{c} IS ?" for c in _CHECKIN_MARK_COLUMNS)}
             """,
             (
-                before["status"],
-                before["updated_at"],
-                before["last_heartbeat_at"],
-                before["last_heartbeat_session_id"],
+                *(before[c] for c in _CHECKIN_MARK_COLUMNS),
                 activity_id,
                 *(after[c] for c in _CHECKIN_MARK_COLUMNS),
             ),
         )
+        if restored.rowcount == 1 and before["resumed_at"] != after["resumed_at"]:
+            conn.execute(
+                "UPDATE auto_closes SET reopened_at = NULL WHERE activity_id = ? AND reopened_at = ?",
+                (activity_id, after["resumed_at"]),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -822,6 +843,7 @@ def collect_and_assemble(
                 "topics": static["related_topics"],
                 "activities": static["related_activities"],
                 "decisions": static["recent_decisions"],
+                "repo_rules": static["repo_rules"],
                 "latest_log": static["latest_log"],
                 "materials": static["materials"],
             }
@@ -1022,7 +1044,7 @@ TIER_FORM_BUDGET_POLICY = BudgetPolicy(
     coverage_path="env.coverage",
     activity_path="anchor.activity",
     protected_paths=frozenset({
-        "anchor.activity", "context.topics", "env.hints", "env.session",
+        "anchor.activity", "context.topics", "context.repo_rules", "env.hints", "env.session",
         "env.coverage", "env.flow_guide",
     }),
     capped_sections=(

@@ -38,6 +38,7 @@ TOOL_TAGS: dict[str, str] = {
     "get_logs": "log",
     "add_decisions": "decision",
     "reply_warning": "decision",
+    "set_validity": "decision",
     "get_decisions": "decision",
     "add_activity": "activity",
     "get_activities": "activity",
@@ -96,6 +97,7 @@ TOOL_TAGS: dict[str, str] = {
     "write_feedback_entry": "feedback",
     "add_feedback_note": "feedback",
     "get_mechanism_status": "misc",
+    "get_handling_table": "misc",
     "get_skill_cards": "skill_card",
     "write_skill_card": "skill_card",
 }

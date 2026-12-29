@@ -11,6 +11,7 @@ import re
 import sqlite3
 import unicodedata
 
+from src.handling_table import amount
 from src.infra.session_identity import find_launcher_registration, resolve_cli_session
 
 BETA_FEATURE = "human-words"
@@ -20,13 +21,13 @@ BODY_MAX = 4000
 QUOTE_MAX = 2000
 _ASKED_MAX = 300
 # 結ばれなかった控えを残す日数と、結ばれた控えの本文を残す日数
-KEEP_DAYS = 30
+KEEP_DAYS = amount("human_words_days")
 _SETTLED_BODY_DAYS = 1
 # これより短い引用（「はい」など）は、同じ会話の控えとだけ照らす
 _SHORT_QUOTE = 6
 # 次の窓に見せる件数・1件を見せる回数・台帳に無い窓を閉じたとみなす時間
 OPENING_MAX = 3
-SHOWN_MAX = 3
+SHOWN_MAX = amount("human_words_shows")
 _GONE_HOURS = 24
 COMPACT_MAX = 5
 _MATCH_MAX = 3

@@ -8,6 +8,7 @@ stdinからのJSON-RPCメッセージをStreamable HTTP経由で転送する。
 import asyncio
 import atexit
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -17,8 +18,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import psutil
@@ -32,6 +35,14 @@ from src.env_compat import env_get, env_names, env_set
 from src.infra import lock_file
 from src.infra.detached_process import popen_detached
 from src.infra.git_repo import resolve_main_repo_root
+from src.infra.held_writes import (
+    HELD_ERROR,
+    WRITE_ID_HEADER,
+    HeldWrite,
+    HeldWriteStore,
+    Outcome,
+    WriteKeeper,
+)
 from src.infra.loopback_http import NO_PROXY_OPENER
 from src.infra.marks_protocol import MARKS_HEADER
 from src.infra.plugin_install import resolve_installed_plugin_root, venv_python
@@ -125,6 +136,14 @@ MAX_RETRIES: int | None = _read_max_retries()
 # backoff 上限（秒）。指数的に伸びる sleep を一定でキャップし、
 # 長時間のHTTPサーバー復旧待ちでもリトライ間隔を上限内に抑える。
 BACKOFF_CAP_SEC = 60
+
+# 預かった記録の送り直し。1件の待ち時間は、埋め込みサーバーの起動待ち（最大30秒）より長くする
+RESEND_TIMEOUT_SEC = 90
+# 前の窓の預かりを引き取るまでの秒数。起動直後は窓の最初の呼び出しを先に通す
+TAKE_OVER_DELAY_SEC = 5.0
+# 送り直しがこの回数続けて届かなければ、サーバーが止まったままとみて起こす。
+# 入れ替えの作業中に古いコードで起こさないよう、すぐには起こさない
+RESEND_FAILURES_BEFORE_START = 4
 
 # bridgeの接続時間を測る時計（テストで差し替えられるよう名前を介して呼ぶ）
 _monotonic = time.monotonic
@@ -266,11 +285,15 @@ else:
 
 SESSION_REGISTER_URL = f"{_base}/session/register"
 SESSION_UNREGISTER_URL = f"{_base}/session/unregister"
+RESEND_WRITE_URL = f"{_base}/session/resend-write"
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 
 # セッションID（プロセスごとにユニーク）
 _session_id = str(uuid.uuid4())
+
+# つないでいるサーバーが、記録の書き込みに付けた番号の控えを残すか（登録の応答で知る）
+_server_keeps_receipts = False
 
 # クリーンアップ状態
 _cleanup_done = False
@@ -543,6 +566,7 @@ def _register_session() -> bool:
     harness/hostはセッション台帳(sessionsテーブル)向けの申告値。launcher自身の
     envと実行ホストでしか判定できない値のため、ここでPOSTボディに含める。
     """
+    global _server_keeps_receipts
     try:
         data = json.dumps({
             "session_id": _session_id,
@@ -556,6 +580,7 @@ def _register_session() -> bool:
         )
         with _open_bridge_request(req, timeout=5) as resp:
             result = json.loads(resp.read())
+            _server_keeps_receipts = result.get("write_receipts") is True
             logger.info(f"Session registered: {result}")
             return True
     except Exception as e:
@@ -596,6 +621,106 @@ def _cleanup():
 # =============================================
 
 
+def _open_held_write_store() -> HeldWriteStore:
+    return HeldWriteStore(Path(db.get_db_path()).parent / "held-writes", _held_write_target())
+
+
+def _held_write_target() -> str:
+    """預かった記録の送り先。別のサーバー・別のDBの窓が引き取って送らないために照らす。"""
+    return f"{MCP_ENDPOINT}|{Path(db.get_db_path()).resolve()}" if _IS_LOCAL else MCP_ENDPOINT
+
+
+def _resend_write(held: HeldWrite) -> Outcome:
+    """預かった書き込みを1件送り直す。書いた窓の識別子と番号をそのまま使う。"""
+    headers = {
+        "Content-Type": "application/json",
+        BRIDGE_SESSION_HEADER: held.session_id,
+        WRITE_ID_HEADER: held.write_id,
+    }
+    if held.record_only:
+        headers[RECORD_ONLY_HEADER] = "1"
+    req = urllib.request.Request(
+        RESEND_WRITE_URL,
+        data=json.dumps({"tool": held.tool, "arguments": held.arguments, "sent_at": held.sent_at}).encode("utf-8"),
+        headers=headers,
+    )
+    try:
+        with _open_bridge_request(req, timeout=RESEND_TIMEOUT_SEC) as resp:
+            body = json.loads(resp.read())
+        return Outcome(body["status"], body["records"], body.get("message", ""))
+    except urllib.error.HTTPError as e:
+        logger.warning("The server refused a held write: HTTP %d", e.code)
+        # 404は受け口の無い古いサーバー。入れ替わるまで待つ
+        return Outcome("unreachable") if e.code == 404 else Outcome("retry", message=f"HTTP {e.code}")
+    except Exception as e:
+        # 届いたかは分からないが、番号の控えがあるので次に送っても二重にはならない
+        logger.warning("Failed to resend a held write: %s", type(e).__name__)
+        return Outcome("unreachable")
+
+
+async def _in_daemon_thread[T](fn: Callable[[], T]) -> T:
+    """fnを別スレッドで動かして待つ。待つのをやめても、launcherの終了を引き止めない。"""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.create_future()
+
+    def _finish(set_result: Callable[[], None]) -> None:
+        if not future.done():
+            set_result()
+
+    def _run() -> None:
+        try:
+            value = fn()
+        except Exception as e:
+            error = e
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish, lambda: future.set_exception(error))
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish, lambda: future.set_result(value))
+
+    threading.Thread(target=_run, daemon=True).start()
+    return await future
+
+
+async def _resend_loop(state: "_StdinBridgeState") -> None:
+    """預かった記録を、書いた順に送り直し続ける。bridgeがつながっている間だけ動く。
+
+    自分の預かりはすぐ、書いた窓がもう無い預かりは起動直後の接続を妨げないよう少し置いてから送る。
+    サーバーが止まったままなら、間を空けて待ち、それでも戻らなければ起こす。
+    """
+    while True:
+        try:
+            await _resend_held(state)
+        except Exception as e:
+            # 送り直しの不具合で、窓とサーバーの接続まで切らない
+            logger.warning("Resending held writes failed: %s", type(e).__name__)
+            await asyncio.sleep(BACKOFF_CAP_SEC)
+
+
+async def _resend_held(state: "_StdinBridgeState") -> None:
+    if not state.writes.has_held:
+        await asyncio.sleep(TAKE_OVER_DELAY_SEC)
+    if _server_keeps_receipts:
+        state.writes.adopt(await _in_daemon_thread(state.writes.find_orphans))
+    failures = 0
+    while True:
+        state.held_changed.clear()
+        stuck = False
+        for held in state.writes.to_send():
+            outcome = await _in_daemon_thread(functools.partial(_resend_write, held))
+            if not state.writes.settle(held, outcome):
+                stuck = True
+                break
+        if not stuck:
+            failures = 0
+            await state.held_changed.wait()
+            continue
+        failures += 1
+        await asyncio.sleep(min(2**failures, BACKOFF_CAP_SEC))
+        if _IS_LOCAL and failures >= RESEND_FAILURES_BEFORE_START:
+            await _in_daemon_thread(_ensure_server_running)
+
+
 class _StdinBridgeState:
     """stdin読み取りとサーバー転送キューの、bridgeリトライを跨いだ永続状態。
 
@@ -622,6 +747,30 @@ class _StdinBridgeState:
         # 以降の送信に MCP-Protocol-Version ヘッダを付けるのに使う。
         self.initialize_id: int | str | None = None
         self.protocol_version: str | None = None
+        # 返事待ちの書き込みと、接続切れで預かった書き込み
+        self.writes = WriteKeeper(
+            _session_id,
+            open_store=_open_held_write_store,
+            target=_held_write_target(),
+            supported=lambda: _server_keeps_receipts,
+            record_only=os.environ.get(RECORD_ONLY_ENV) == "1",
+        )
+        self.held_changed = asyncio.Event()
+
+    def hold(self, request_id) -> bool:
+        """返事を受け取れなかった書き込みを預かる。預かれたらTrue。"""
+        held = self.writes.lost(request_id)
+        if held:
+            self.held_changed.set()
+        return held
+
+    def forget_cancelled(self, message) -> None:
+        """取り消しの通知なら、その書き込みを返事待ちから外す（取り消した書き込みは預からない）。"""
+        if getattr(message, "method", None) != "notifications/cancelled":
+            return
+        request_id = (message.params or {}).get("requestId")
+        if request_id is not None and self.writes.cancelled(request_id):
+            self.held_changed.set()
 
 
 def _message_id(message):
@@ -658,8 +807,29 @@ def _fail_pending_requests(state: "_StdinBridgeState", message: str) -> None:
     通知（idの無いメッセージ）はそもそも`pending_ids`に載らないため対象外。
     """
     for request_id in list(state.pending_ids):
-        _write_jsonrpc_error(request_id, -32603, message)
+        _write_jsonrpc_error(request_id, -32603, HELD_ERROR if state.hold(request_id) else message)
     state.pending_ids.clear()
+
+
+def _is_lost_response(error) -> bool:
+    """サーバーの返事ではなく、返事が来ないまま切れたことをSDKが知らせるエラーか。"""
+    return error.code == _CONNECTION_CLOSED or (
+        error.code == -32603 and error.message == "Server returned an error response"
+    )
+
+
+def _hold_unanswered(state: "_StdinBridgeState") -> None:
+    """launcherが終わるとき、返事待ちと未送信の書き込みを預かり、次の窓に送ってもらう。"""
+    from mcp import types
+
+    while not state.outbound.empty():
+        session_msg = state.outbound.get_nowait()
+        message = session_msg.message if session_msg is not None else None
+        if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
+            state.writes.headers_for(message.id, message.params)
+        else:
+            state.forget_cancelled(message)
+    state.writes.lose_all()
 
 
 def _handle_stdin_line(line: bytes, state: "_StdinBridgeState") -> None:
@@ -689,6 +859,9 @@ def _handle_stdin_line(line: bytes, state: "_StdinBridgeState") -> None:
 
     state.outbound.put_nowait(SessionMessage(message))
 
+
+# MCP SDKが、返事の無いまま閉じた接続のリクエストに付けるエラーコード（CONNECTION_CLOSED）
+_CONNECTION_CLOSED = -32000
 
 _ERROR_BROKEN_PIPE = 109
 _FILE_TYPE_PIPE = 3
@@ -966,6 +1139,9 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                                 marks_value = _marks_header_for_tool_call(message.params)
                                 if marks_value:
                                     extra_headers[MARKS_HEADER] = marks_value
+                                extra_headers |= state.writes.headers_for(message.id, message.params)
+                        else:
+                            state.forget_cancelled(message)
                         if state.protocol_version and not is_initialize:
                             extra_headers[MCP_PROTOCOL_VERSION_HEADER] = state.protocol_version
                         if extra_headers:
@@ -1007,6 +1183,15 @@ async def _bridge(state: "_StdinBridgeState") -> None:
                             continue
                         if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)):
                             state.pending_ids.discard(message.id)
+                            if message.id is None:
+                                pass
+                            elif isinstance(message, types.JSONRPCError) and _is_lost_response(message.error):
+                                if state.hold(message.id):
+                                    message.error.message = HELD_ERROR
+                            else:
+                                answer = message.result if isinstance(message, types.JSONRPCResponse) else None
+                                if state.writes.answered(message.id, answer):
+                                    state.held_changed.set()
                         if (
                             isinstance(message, types.JSONRPCResponse)
                             and message.id == state.initialize_id
@@ -1094,6 +1279,7 @@ async def _bridge(state: "_StdinBridgeState") -> None:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(io_tasks)
                 tg.start_soon(heartbeat_loop)
+                tg.start_soon(_resend_loop, state)
 
 
 async def _run_retry_loop() -> None:
@@ -1210,6 +1396,7 @@ async def _run_retry_loop() -> None:
                     logger.error("Bridge failed, max retries (%d) exceeded: %s", max_retries, e)
                     break
     finally:
+        _hold_unanswered(state)
         reader_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await reader_task

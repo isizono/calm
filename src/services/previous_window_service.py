@@ -230,11 +230,13 @@ def _add_names(conn: sqlite3.Connection, live: list[tuple[sqlite3.Row, dict]], *
         entry.update(_drop_none({"name": name, "alias": aliases.get(row["session_id"], (None,))[0]}))
 
 
-def close_unrecorded(session_id: str | None) -> None:
+def close_unrecorded(session_id: str | None, until: float | None = None) -> None:
     """記録を書いた窓の作業の「まだ記録の無い書き換え」を閉じる。
 
     自分の分に加え、終わった窓が残した分のうち、自分が入る前に書かれたものも閉じる（check_in の応答で受け取り、
     確かめてから記録したとみなす）。生きている窓の分は、その窓の記録を待つ。
+
+    until: 記録が書かれた時刻（epoch秒）。後から送り直した記録では、それより後の書き換えを閉じない。
     """
     if session_id is None:
         return
@@ -261,6 +263,10 @@ def close_unrecorded(session_id: str | None) -> None:
             for cli, row in writes.items()
             if cli == me["cli_session_id"] or (cli not in alive and row["last_write_at"] <= (me["last_checkin_at"] or ""))
         ]
+        if until is not None:
+            cutoff = conn.execute("SELECT datetime(?, 'unixepoch')", (until,)).fetchone()[0]
+            late = {row["id"] for row in writes.values() if row["last_write_at"] > cutoff}
+            closing = [c for c in closing if c[1] not in late]
         if not closing:
             return
         conn.executemany(

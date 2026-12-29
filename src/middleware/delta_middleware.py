@@ -24,7 +24,7 @@ from src.infra.session_identity import (
     evict_for_new_key,
     get_caller_session_id,
 )
-from src.services import delta_service
+from src.services import delta_service, instruction_scope_service
 from src.services.checkin_queries import checkin_scope
 
 # セッション別watermark。キーはdelivery_key(get_caller_session_id())の解決結果（サブエージェントは親と別キー）。Noneが
@@ -235,6 +235,7 @@ def _handle_write(session_key: str, tool_name: str, result: Any) -> None:
             # ここでは何もしない（他セッション分の配達は次のツール呼び出しに委ねる）
             return
         delta = delta_service.compute_delta(conn, topic_ids, wm["activity_id"], wm)
+        reaching = _reaching(conn, delta, wm["activity_id"])
 
     # 注入する内容だけ、自分が今回作成したid（＝この呼び出し自身の自己通知抑制対象）を
     # 取り除く。他の2種別（例: decisionを書いた呼び出しでのlog/material）はこの
@@ -242,7 +243,7 @@ def _handle_write(session_key: str, tool_name: str, result: Any) -> None:
     # watermarkの前進にはフィルタ前のdeltaを使う（自分のid分もまとめて前進させる。
     # _handle_otherと同じ_advance_watermarkを共有する）。
     list_key = _DELTA_LIST_KEYS[entity_type]
-    notify_delta = {**delta, list_key: [item for item in delta[list_key] if item["id"] not in scoped_ids]}
+    notify_delta = {**reaching, list_key: [item for item in reaching[list_key] if item["id"] not in scoped_ids]}
 
     if notify_delta["new_decisions"] or notify_delta["new_logs"] or notify_delta["new_materials"]:
         _inject(result, notify_delta)
@@ -270,17 +271,38 @@ def _handle_other(session_key: str, result: Any) -> None:
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         topic_ids = delta_service.derive_scope(conn, wm["activity_id"])
         delta = delta_service.compute_delta(conn, topic_ids, wm["activity_id"], wm)
+        reaching = _reaching(conn, delta, wm["activity_id"])
 
     if not (delta["new_decisions"] or delta["new_logs"] or delta["new_materials"]):
         return
 
-    _inject(result, delta)
+    if reaching["new_decisions"] or reaching["new_logs"] or reaching["new_materials"]:
+        _inject(result, reaching)
 
     with _watermarks_lock:
         current = _watermarks.get(session_key)
         if current is None:
             return
         _advance_watermark(current, delta)
+
+
+def _reaching(conn, delta: dict, activity_id: int | None) -> dict:
+    """この窓に知らせる分。別のリポジトリに限った決定は落とし、範囲のある決定には範囲を添える。
+
+    既読位置は落とす前の delta で進める（落とした決定を次の呼び出しで見直さない）。
+    """
+    decisions = delta["new_decisions"]
+    scopes = instruction_scope_service.rows_of(conn, [d["id"] for d in decisions])
+    if not scopes:
+        return delta
+    window = instruction_scope_service.Window.of(conn, get_caller_session_id(), activity_id=activity_id)
+    kept = [
+        dict(d) for d in decisions
+        if (s := scopes.get(d["id"])) is None or s["scope"] != "repo"
+        or instruction_scope_service.covers(s, window) is not False
+    ]
+    instruction_scope_service.attach(conn, kept, window)
+    return {**delta, "new_decisions": kept}
 
 
 def _advance_watermark(current: dict, delta: dict) -> None:
@@ -348,7 +370,7 @@ def _scoped_ids(
 def _inject(result: Any, delta: dict) -> None:
     lines = ["📨 [デルタ通知] check-in以降、関連トピックに新しい記録が追加されました。"]
     for d in delta["new_decisions"]:
-        lines.append(f"  - decision: {d['title']}{_topic_label(d)}（get_decisionsで取得可）")
+        lines.append(f"  - decision: {d['title']}{_topic_label(d)}{_scope_label(d)}（get_decisionsで取得可）")
     for log in delta["new_logs"]:
         lines.append(f"  - log: {log['title']}{_topic_label(log)}")
     for m in delta["new_materials"]:
@@ -363,6 +385,10 @@ def _inject(result: Any, delta: dict) -> None:
     result.content.append(TextContent(type="text", text="\n".join(lines)))
     if result.structured_content is not None:
         result.structured_content["delta"] = delta
+
+
+def _scope_label(item: dict) -> str:
+    return f"［{item['scope']}］" if item.get("scope") else ""
 
 
 def _topic_label(item: dict) -> str:

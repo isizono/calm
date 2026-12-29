@@ -28,6 +28,7 @@ from src.services import (
     habit_projection,
     oneoff_autoclose_service,
     session_roster_service,
+    tidy_service,
 )
 from src.services.injection_compositor import Section, compose
 from src.services.search_health_service import (
@@ -623,6 +624,30 @@ def _build_auto_bundle_section(
     return "\n".join(lines) + "\n"
 
 
+_TIDY_HEADER = (
+    "# 溜まった片付けを1件\n"
+    "CALMが選んだこの1件だけを、いまの作業の区切りで片付ける（ほかは探さない）。\n"
+)
+
+
+def _build_tidy_section(conn, session_id: str | None = None, *, exclude_id: int | None = None) -> str:
+    """溜まった片付けを1件だけ渡す。範囲の決まった仕事を任された窓には渡さない。"""
+    caller = session_identity.get_caller_session_id()
+    if (
+        not config.TIDY
+        or session_identity.is_record_only_caller()
+        or not ask_handover_service.caller_takes_orphans(conn, caller)
+    ):
+        return ""
+    try:
+        item = tidy_service.take_with_conn(conn, datetime.now(UTC), caller, exclude_id=exclude_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return f"{_TIDY_HEADER}{item.text}\n" if item else ""
+
+
 IMPROVEMENT_NOTES_BETA_FEATURE = "improvement-notes"
 
 _IMPROVEMENT_NOTES_TEXT = (
@@ -649,7 +674,7 @@ _NOTICE_SECTIONS: list[Section] = [
 
 
 def _notice_sections(activity_id: int | None) -> list[Section]:
-    """noticesの節。自動クローズと自動の束ねは、check_in中のアクティビティを外すためにここで足す。"""
+    """noticesの節。自動クローズ・自動の束ね・片付けの1件は、check_in中のアクティビティを外すためにここで足す。"""
     autoclose = Section(
         "oneoff_autoclose",
         functools.partial(_build_oneoff_autoclose_section, exclude_id=activity_id),
@@ -663,7 +688,14 @@ def _notice_sections(activity_id: int | None) -> list[Section]:
         config.INJECTION_BUDGET_AUTO_BUNDLE_CHARS,
         priority=8,
     )
-    return [autoclose, auto_bundle, *_NOTICE_SECTIONS]
+    # 閉じた・束ねた後に残ったものから選ぶ
+    tidy = Section(
+        "tidy",
+        functools.partial(_build_tidy_section, exclude_id=activity_id),
+        config.INJECTION_BUDGET_TIDY_CHARS,
+        priority=9,
+    )
+    return [autoclose, auto_bundle, tidy, *_NOTICE_SECTIONS]
 
 _DASHBOARD_SECTIONS: list[Section] = [
     Section("activities", dashboard_service._build_activities_section, config.INJECTION_BUDGET_ACTIVITIES_CHARS, priority=10),

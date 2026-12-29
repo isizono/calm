@@ -271,6 +271,16 @@ def set_current_agent_id(agent_id: str | None) -> Token[str | None]:
     return _current_agent_id.set(agent_id)
 
 
+# 預かった記録を送り直す間だけ使う呼び出し元の印。窓ごとに1回だけ出す物の既出管理を、書いた窓のものと分ける
+RESEND_AGENT_ID = "resend"
+RESEND_SUBAGENT_ID = "resend-subagent"
+
+
+def is_main_window_call() -> bool:
+    """サブエージェントでなく窓そのものの呼び出しか。窓が書いて預けた記録の送り直しも、窓の呼び出しとして数える。"""
+    return current_agent_id() in (None, RESEND_AGENT_ID)
+
+
 def reset_current_agent_id(token: Token[str | None]) -> None:
     _current_agent_id.reset(token)
 

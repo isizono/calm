@@ -43,14 +43,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from src.db import get_connection, get_db_path
+from src.handling_table import amount
 from src.services import peer_matching, session_marks_service, session_roster_service
 from src.services.peer_matching import Match, Peer
 from src.services.session_ledger_service import live_condition_sql
 
 logger = logging.getLogger(__name__)
 
-PER_RESPONSE_MAX = 2
-PER_DAY_MAX = 5
+PER_RESPONSE_MAX = amount("overlap_per_response")
+PER_DAY_MAX = amount("overlap_per_day")
 # この秒数に1回まで、DBが書き換わったかを確かめる
 DATA_VERSION_CHECK_SEC = 1.0
 NOTE_RETENTION_DAYS = 30

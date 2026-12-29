@@ -51,11 +51,12 @@ from hooks.hook_db_path import resolve_db_path  # noqa: E402
 from hooks.hook_state import HookState  # noqa: E402
 from hooks.remote_mode import is_remote_connection  # noqa: E402
 from src.env_compat import env_get  # noqa: E402
+from src.handling_table import amount  # noqa: E402
 from src.harness import CodexHarness, select_harness  # noqa: E402
 
 # 間を空けて確かめる、読むだけの道具（hooks/hooks.json の matcher と揃える）
 _PACED_TOOLS = frozenset({"Read", "Grep", "Glob", "WebFetch", "WebSearch"})
-_PACE_SEC = 180
+_PACE_SEC = amount("stop_pace_seconds")
 
 # この会話の台帳の行と、今入っている作業（stop_notice_service.current_window と同じ選び方）
 _OWN = """
@@ -77,9 +78,9 @@ _UNDELIVERED = (
     SELECT 1 FROM stop_notices n JOIN warnings w ON w.id = n.warning_id
     WHERE w.role = 'partner'
       AND (n.update_kind IS NOT NULL AND n.update_seen_at IS NULL
-             AND n.update_at >= datetime('now', '-7 days')
+             AND n.update_at >= datetime('now', '-{amount("stop_followup_days")} days')
              AND w.delivered_session_id IN (SELECT session_id FROM own)
-           OR w.replied_at IS NOT NULL AND n.reply_seen_at IS NULL AND w.replied_at >= datetime('now', '-7 days')
+           OR w.replied_at IS NOT NULL AND n.reply_seen_at IS NULL AND w.replied_at >= datetime('now', '-{amount("stop_followup_days")} days')
              AND w.session_id IN (SELECT session_id FROM own))
     LIMIT 1
     """,
@@ -90,7 +91,7 @@ _AGENT_STOPS = (
     SELECT 1 FROM warnings w
     WHERE (w.activity_id = (SELECT act FROM cur) OR w.role = 'writer' AND w.session_id IN (SELECT session_id FROM own))
       AND w.human_words IS NOT NULL
-      AND w.created_at >= datetime('now', '-1 day')
+      AND w.created_at >= datetime('now', '-{amount("stop_agent_days")} days')
     LIMIT 1
     """,
 )

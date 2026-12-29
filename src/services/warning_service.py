@@ -24,7 +24,8 @@ import time
 from collections.abc import Collection
 
 from src import config
-from src.services import signal_service
+from src.handling_table import amount
+from src.services import instruction_scope_service, signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
 
@@ -37,9 +38,9 @@ IN_CONVERSATION = "in_conversation"
 OFF_TARGET = "off_target"
 _ACCEPTED = (*VERDICTS, OFF_TARGET, IN_CONVERSATION)
 # 人が話しかけてからこの間は、その窓を警告で起こさない（次の発話か次の呼び出しで届く）
-HUMAN_RECENT_SECONDS = 300
+HUMAN_RECENT_SECONDS = amount("human_recent_seconds")
 # これより古い警告では起こさない
-WAKE_DAYS = 7
+WAKE_DAYS = amount("pickup_days")
 # 待機していない窓がこれだけ使われていなければ、ターンの途中ではなく中断などで止まったとみなす
 # （道具1回の実行はふつうこれより短い）
 QUIET_SECONDS = 600
@@ -162,12 +163,16 @@ def find_partners(
     """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）と、見つけた条件（match_kind）。
 
     同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（near_limit 件まで）。
+    Xの効く範囲の外の作業は、置き換える決定の作業を除いて相手にしない。
     known の作業は相手にしない（照らし直すとき、もう欄のある作業を除く）。report を渡すと、記録の近さで探せなかった
     （unsearched）か、上限で切って見ていない作業の数（cut。外れが多くて絞ったときは数えない）を入れる。
     """
     exclude = {writer_activity_id, *known} - {None}
     report = {} if report is None else report
-    report.update(unsearched=embedding is None, cut=0)
+    scope = instruction_scope_service.rows_of(conn, [decision_id]).get(decision_id)
+    # 1つの作業に限った指示は、ほかの線の外の作業とは食い違わないので、記録の近さでは探さない
+    one_work = scope is not None and scope["scope"] == "activity"
+    report.update(unsearched=embedding is None and not one_work, cut=0)
     partners: dict[int, str] = {}
 
     def take(kind: str, ids: list[int], limit: int | None = None) -> None:
@@ -179,9 +184,14 @@ def find_partners(
             n += 1
 
     if writer_activity_id:
-        take("line", get_line_activity_ids(conn, writer_activity_id))
+        line = get_line_activity_ids(conn, writer_activity_id)
+        elsewhere = instruction_scope_service.in_other_repo(conn, scope, line)
+        take("line", [i for i in line if i not in elsewhere])
     take("superseded", _activities_of_decisions(conn, supersedes or []))
-    if embedding is not None:
+    if scope and one_work and scope["activity_id"]:
+        # ほかの作業を名指しした指示は、線の外でもその作業に知らせる
+        take("near", [scope["activity_id"]])
+    if embedding is not None and not one_work:
         from src.services.search_service import find_related_records
 
         near = [
@@ -192,6 +202,8 @@ def find_partners(
         for r in near:
             ids = [r["id"]] if r["type"] == "activity" else _activities_of_decisions(conn, [r["id"]])
             ordered.extend(i for i in ids if i not in ordered)
+        elsewhere = instruction_scope_service.in_other_repo(conn, scope, ordered)
+        ordered = [i for i in ordered if i not in elsewhere]
         limit = near_limit(conn)
         take("near", ordered, limit)
         if limit == OUTSIDE_LINE_LIMIT:
@@ -528,6 +540,10 @@ def pending_for_session(conn: sqlite3.Connection, session_id: str | None) -> lis
         item["replies"] = _replies(conn, r[2], exclude_id=r[0])
         item["questions"] = conflict_service.question_lines(conn, r[2])
         out.append(item)
+    instruction_scope_service.attach(
+        conn, [i for i in out if "human_words" not in i], instruction_scope_service.Window.of(conn, session_id),
+        id_key="decision_id",
+    )
     return out
 
 
@@ -557,6 +573,10 @@ def _local_time(ts: str | None) -> str:
         return datetime.fromisoformat(str(ts)).replace(tzinfo=UTC).astimezone().strftime("%m/%d %H:%M")
     except (TypeError, ValueError):
         return str(ts)
+
+
+def _scope_note(it: dict) -> str:
+    return f"［{it['scope']}］" if it.get("scope") else ""
 
 
 def render_stop(it: dict) -> str:
@@ -629,13 +649,13 @@ def render(items: list[dict]) -> str:
             # 照らし直しは、書いた窓が閉じていれば別の窓に頼む
             whose = "前に書かれた決定" if it.get("rechecked") else "あなたが書いた決定"
             lines.append(
-                f'- 警告{it["warning_id"]}: {whose}「{it["decision_title"]}」と食い違うかもしれない作業があります: {targets}。'
+                f'- 警告{it["warning_id"]}: {whose}「{it["decision_title"]}」{_scope_note(it)}と食い違うかもしれない作業があります: {targets}。'
                 "相手の決定と理由を読み、両方が同時に成り立つかを確かめます"
             )
             verdicts = "conflict | compatible | off_target | unverifiable | supersede"
         else:
             lines.append(
-                f'- 警告{it["warning_id"]}: 人が決めた決定「{it["decision_title"]}」（読む: {read_x}）が、'
+                f'- 警告{it["warning_id"]}: 人が決めた決定「{it["decision_title"]}」{_scope_note(it)}（読む: {read_x}）が、'
                 f'この作業「{it["activity_title"]}」の前提と食い違うかもしれません。自分の作業の前提と照らします'
             )
             verdicts = "conflict | compatible | off_target | unverifiable"

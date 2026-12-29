@@ -29,6 +29,7 @@ from pathlib import Path
 
 from hooks.breach_cue import STOP_WORDS
 from src.db import get_connection
+from src.handling_table import amount
 from src.infra.session_identity import delivery_key
 
 STOP_STATUSES = frozenset({"pending", "snoozed", "shelved", "completed"})
@@ -39,10 +40,10 @@ SCOPE_WITHDRAW = "取り下げ"
 SCOPE_RESUME = "再開"
 
 # これより古い知らせは、絞る・再開する・返事を運ぶ相手にしない
-ACTIVE_DAYS = 7
+ACTIVE_DAYS = amount("stop_followup_days")
 # 手伝い役が最後に道具を使ってからこの間は、まだ動いているとみなす（終わればhookが印を消す）
 AGENT_LIVE_SEC = 1800
-_AGENT_STOP_DAYS = 1
+_AGENT_STOP_DAYS = amount("stop_agent_days")
 _TITLE_LIMIT = 35
 _NAMES = 3
 
@@ -533,7 +534,10 @@ def capture(
                 f"人の発話で始まったターンで、窓がこの作業{did_what}。この作業か下の作業を別の窓か手伝い役が進めているので、"
                 "人の言葉をそのまま残して届ける"
             ),
-            "ask": {"decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": text},
+            "ask": {
+                "decided_by": "human", "question": f"作業「{activity_title}」をこのまま続けるか", "chosen": text,
+                "scope": f"activity:{activity_id}",
+            },
         }],
         caller_session_id=session_id,
         open_warnings=False,

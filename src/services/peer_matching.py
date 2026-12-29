@@ -28,6 +28,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from src.handling_table import amount
 from src.services import session_roster_service
 from src.services.session_ledger_service import live_condition_sql
 
@@ -40,7 +41,7 @@ HOT_FILE_MIN_SESSIONS = 5
 COMMON_ERROR_WINDOW_DAYS = 7
 COMMON_ERROR_MIN_ACTIVITIES = 3
 # この分数より長く動いていない（ツール呼び出しもcheck_inも無い）相手とは突き合わせない
-PEER_MOVED_WITHIN_MIN = 60
+PEER_MOVED_WITHIN_MIN = amount("overlap_moved_minutes")
 
 URGENT_TAG_NAMES = frozenset({"incident", "outage", "障害"})
 

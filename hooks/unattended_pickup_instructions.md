@@ -5,7 +5,7 @@
 回答済みのask:
 
 1. `get_asks`か`get_by_ids`で、問い・選択肢・回答・止めていた作業を読む。すでに振り分け済みなら何もしない
-2. 回答が方針や選択を決めるものなら、`add_decisions`に`answers_asks`でそのaskを渡して決定に写す。理由には回答の本文をそのまま引く
+2. 回答が方針や選択を決めるものなら、`add_decisions`に`answers_asks`でそのaskを渡して決定に写す。理由には回答の本文をそのまま引く。`decided_by`が`human`のaskなら`ask`に`{"decided_by": "human", "scope": ...}`を付け、`scope`は、回答が効く範囲を言っていればそれ（`"all"`か`"repo:<owner/name>"`）、言っていなければ止めていた作業の`"activity:<id>"`にする
 3. 決定にするほどでない回答（用事を済ませた報告など）は、`resolve_ask(action="triage", verdict="dismiss", dismiss_reason=...)`で閉じ、理由に回答の中身を書く
 4. 次にやることがあれば、止めていた作業の説明の末尾に1行足す。`get_by_ids`で説明の全文を読み、全文はそのままで末尾に足して`update_activity`する。状態・題・タグは変えない
 

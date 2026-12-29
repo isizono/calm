@@ -92,7 +92,7 @@ _FIRST_USE_REMINDER_BODY = (
 # 書き換えに入りやすくなる。はじめの一言に続く頼みと発話への一言は、その間だけ
 # deferred_context_hook に預け、窓が最初にCALMの道具を呼ぶ直前に出す
 _FIRST_USE_FOLLOWUP = (
-    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）と問いを付けて残し、"
+    "人が決めた・指示した・教えたことは、誰が決めたかの印（ask.decided_by=\"human\"）・効く範囲（ask.scope）・問いを付けて残し、"
     "前の決定と食い違って聞き返すときも先に残します。"
 )
 # stop_hookの_CHECKIN_DEFER_TURNSと同じ値（テストで揃いを守る）。current_turnがこれ未満の間だけ出す
@@ -229,9 +229,16 @@ def main() -> None:
             # 窓が別の窓の作業を止めたとき、人の言葉としてその窓へ届けるのに使う
             if not data.get("agent_type") and not is_recorder_cwd(data.get("cwd")) and not is_remote_connection():
                 try:
-                    from src.services.session_ledger_service import record_human_prompt
+                    from src.services.session_ledger_service import (
+                        record_human_prompt,
+                        record_human_turn_of_window,
+                    )
 
                     record_human_prompt(session_id, data.get("prompt"))
+                    if isinstance(harness, CodexHarness):
+                        # Codexの行は会話の識別子を持たないので、起動器の識別子で時刻だけを残す
+                        # （hookが動いた跡として、動かない働きの1行を出すかの判断に使う）
+                        record_human_turn_of_window(harness.resolve_session_identity())
                 except Exception as e:
                     print(f"user_prompt_submit_hook.py record_human_prompt error: {e!r}", file=sys.stderr)
         elif not data.get("agent_type"):

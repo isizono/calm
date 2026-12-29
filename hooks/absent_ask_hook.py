@@ -54,6 +54,7 @@ from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
+from src.handling_table import amount
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 from src.services.ask_constants import (
@@ -62,10 +63,10 @@ from src.services.ask_constants import (
     USER_RETURNED_REASON,
 )
 
-DEFAULT_MINUTES = 10
-POLL_INTERVAL_SECONDS = 15
+DEFAULT_MINUTES = amount("absent_ask_minutes")
+POLL_INTERVAL_SECONDS = ask_wake.POLL_INTERVAL_SECONDS
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 
 QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
@@ -218,6 +219,7 @@ _ANSWERED_TEMPLATE = (
     "CALM: 返事待ちの依頼から自動で作ったask #{id} に回答がありました(status: {status})。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
     "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
+    'と、人の答えなら ask（decided_by="human" と効く範囲の scope）'
     "を付けて記録し、残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
 

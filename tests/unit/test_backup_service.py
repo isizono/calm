@@ -360,6 +360,37 @@ class TestRestoreRoundTrip:
         bs.restore_snapshot(result.prerestore_path, temp_db)
         assert bs.get_row_counts(temp_db)["activities"] == 0
 
+    def test_restores_snapshot_without_lock_table(self, temp_db, caplog):
+        """migrationのロックの表が無いスナップショットからも戻せること"""
+        _seed_activities(temp_db, 5)
+        snapshot_path = bs.take_snapshot(temp_db, kind="manual")
+        conn = sqlite3.connect(str(snapshot_path))
+        conn.execute("DROP TABLE yoyo_lock")
+        conn.commit()
+        conn.close()
+        _delete_activities(temp_db)
+
+        bs.restore_snapshot(str(snapshot_path), temp_db)
+
+        assert bs.get_row_counts(temp_db)["activities"] == 5
+        assert "yoyo_lock" not in caplog.text
+
+    def test_restore_finishes_when_lock_cannot_be_cleared(self, temp_db, caplog):
+        """ロックの行を消せなくても、復元は最後まで終わり、外し方を知らせること"""
+        snapshot_path = bs.take_snapshot(temp_db, kind="manual")
+        conn = sqlite3.connect(str(snapshot_path))
+        conn.execute("INSERT INTO yoyo_lock (locked, pid) VALUES (1, 1)")
+        conn.execute(
+            "CREATE TRIGGER keep_lock BEFORE DELETE ON yoyo_lock BEGIN SELECT RAISE(ABORT, 'locked'); END"
+        )
+        conn.commit()
+        conn.close()
+
+        result = bs.restore_snapshot(str(snapshot_path), temp_db)
+
+        assert result.baseline_snapshot_path is not None
+        assert "DELETE FROM yoyo_lock" in caplog.text
+
     def test_repeated_restore_from_prerestore_survives_quota_rotation(self, temp_db):
         """prerestore退避のquota超過ローテーションが復元元を消してDBを空にしないこと。
 

@@ -128,6 +128,7 @@ graph TB
 | `repeat_question_service` | 二度聞き・人が先に見つけた食い違いの列。人の答えを残したとき、前にも答えていた問いなら候補を積む。積むときに原因と前の答えの記録を求め、似た件をまとめ、直した後の再発を前の直し方つきで開き直す。直していない件と直し方を check_in の応答に渡す |
 | `fix_check_service` | 版の切り替わりを起動時に記録し、版に同梱された直し（`src/fix_checks/*.yaml`）と見直し日を過ぎた試しの機能を、動いたか確かめるまで追う。件数の知らせ・一覧・結果の記録 |
 | `done_check_service` | 待ちの済んだと分かる確かめ方。無い待ちに書かせ、作業を開いた時と人に聞く直前に見せ、決定の反映を確かめる条件を足す（形と対象の読み取りは`check_target`、応答の先頭に置くのは`src/middleware/done_check_middleware.py`） |
+| `validity_service` | 資材・決定・ログの、いつ時点の話か・終わりの日・前提の版。書いたときに足りなければ頼み、読む応答に過ぎた物・古い版の物の1行を添える |
 | `wait_evidence_service` | 人に聞く項目（人担当のgoal条件・ask・人の返事で止まっている活動）に待ち始めより後の別の記録を、自由な質問に答えになりそうな記録を、語で突き合わせる（読み取り専用） |
 
 ### 3.3 横断クエリ・読み出し
@@ -153,6 +154,7 @@ graph TB
 - `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
 - `src/services/lost_ask_service.py`: 断られた`add_ask`と、問いの無い人待ちの控え（`lost_asks`）。残す・片づいたか決める・見せる文を作る・数える。応答への出し入れは`src/middleware/lost_ask_middleware.py`
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
+- `src/handling_table.py`: 窓を起こす・仕事を渡す・終える条件の表と、待つ時間などの数。手元のhook・起動器・サーバーが数をここから読む。`src/services/handling_table_service.py`が`get_handling_table`で返し、`src/middleware/connection_limits_middleware.py`が窓の最初の応答に、つなぎ方で動かない働きを1行置く。hook・起こし役を作る・直すときは、先にこの表を引き、変えたら表の行も直す（登録と食い違えば`tests/unit/test_handling_table.py`が落ちる）
 - `src/services/restart_service.py`: calm MCPサーバー・embeddingサーバーの強制再起動（`calm:restart` skillから利用）
 - `src/services/backup_service.py`: DBスナップショットの取得・ヘルスチェック・ローテーション・復元
 - `src/services/work_board_service.py`: 作業ボード（`src/work_board/`）向けの読み出し。開いているactivityごとに止まり方（ask待ち・人/外部の条件待ち・依存先/子待ち・閉じるだけ・止まった作業中・振ったが未着手）と持ち主を分類し、依存を辿って根っこを出す。選んだactivityの記録・資材・セッションと、そこから拾ったPR・ブランチもまとめる
@@ -260,6 +262,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 
 - `src/services/checkin_tier_service.py`: check-inの本体実装。アクティビティに紐づく tag-notes・資材カタログ・pinned・関連decisions・recent logs を anchor/control/context/catalog/env の5枠に分けて一括取得し、coverage と recompose hints を計算する (recompose hint は HintService 経由)。`src/services/checkin_queries.py` はこのモジュールと差分通知middlewareが共有するクエリヘルパーと`checkin_scope`のみを持つ
 - `src/services/oneoff_autoclose_service.py`: 動きの無い一回きりの相談・調査、止まった作業（続いているプロジェクトでないdomainのin_progress・pending）、開発の作業（続いているプロジェクトのdomain、既定60日）のactivityを判定して閉じる（`closed_by='auto'`）。check_inの通知を組むとき、一覧より前に呼ぶ（check_in中のアクティビティは閉じない）。未判定のgoalには触れない。`CALM_AUTOCLOSE_KEEP_DOMAINS`のdomainは止まった作業として閉じない
+- `src/services/tidy_service.py`: 溜まった片付け（判定だけ・人の確認だけが残ったgoal、返事の無い人待ち、食い違ったままの決定、止まっているのに自動では閉じられない作業）をその場で導き、check_inの通知に1件だけ添える。片付けるのは渡された窓で、`src/middleware/tidy_middleware.py`が道具の後に相手の状態を見て結果を`tidy_handouts`に付ける（応答には何も足さない）
 - `src/services/auto_bundle_service.py`: 同じ記録を共有する・依存でつながる未完了の作業の群（goalの条件で親子になった作業は木の頂点にまとめて数える）を、「[統合]」のactivityとgoal（子ごとの条件、noteに束ねた理由）へ自動で束ね、子が全部閉じた束を閉じる。人が立てた「[統合]」には触らない。自動の束はgoalのhandleの頭`auto-bundle-`とタグ`auto-bundle`で見分ける。check_inの通知を組むとき、自動クローズの後に呼ぶ
 - `src/services/hint_service.py`: hint一元化（`get_hints(scope, target_id) -> list[Hint]`）。recompose_bootstrap / recompose_delta / logs_sparse / direction_overflow / activity_cleanup / notes_over_budget を統一フォーマット（`Hint`型）で返す。follow_up_after_decision / record_missingはevents.jsonl状態が必要なため本module自体では判定せず、Stop hookが生成しつつtype名だけ本moduleに合わせて統一する。delivery_hint で immediate (check_in 同期注入) と deferred (Stop hook → events.jsonl → UserPromptSubmit 注入) を分岐する
 - `src/services/habit_service.py`: habitのCRUD。書き込み後は`habit_projection`経由で`~/.claude/rules`配下の自動生成ファイルへ投影する。`trigger_mode='always'`は全文、`'intelligently'`はタイトルのみのマニフェストとして投影される
@@ -317,6 +320,7 @@ v1通信系（`ow_service` / `src/relay/`のvendoringされたSSE+SQLite中継�
 - `src/ask_board/`: askを人が裁く端末のボード（curses）。`/api/asks`系のHTTP APIだけを使い、DBは開かない。既定の手元URLにつなぐときはlauncherと同じ手順でサーバーを起こし、開いている間は`/session/register`（`ledger: false`）を再送してサーバーを止めない。使い方は`docs/ask-board.md`
 - `src/work_board/`: 作業（activity）がどこで止まっているか・誰の番か・どこまで進んだかを見て、状態変更や人が判定する条件の解決をする端末のボード（curses）。`/api/activities/board`・`/api/activities/{id}/progress` などのHTTP APIだけを使い、DBは開かない。止まり方の分類は`src/services/work_board_service.py`。サーバーの起こし方と登録はask_boardの`ServerKeeper`を共有する。使い方は`docs/work-board.md`
 - `src/launcher.py`: stdio ↔ HTTPブリッジ。Claude Codeがstdioで接続してくる入口で、HTTPサーバー未起動なら自動でデーモン起動し、stdin JSON-RPCをStreamable HTTP経由で転送する。stdin EOFでセッション解除。`/session/register`の再送間隔は`CALM_LAUNCHER_HEARTBEAT_SEC`（既定60秒）。ツール呼び出しには、起動元のエージェントCLIの作業フォルダと、その会話で書き換えたgitの作業ツリー（`hooks/touched_folders.py`が手元に控える）から集めた目印（`src/infra/workspace_marks.py`、ヘッダーの形は`src/infra/marks_protocol.py`）を、変わったとき・接続し直したとき・10分ごとに`X-Calm-Marks`ヘッダーで添える
+- `src/infra/held_writes.py`: 接続が切れて返事の無かった記録の書き込みを、DBと同じ階層の`held-writes/`（本人だけが読める）に預かる。`launcher.py`が使い、つながり直したら`/session/resend-write`へ送り直す。二重に書かないための控えは`src/services/write_receipt_service.py`、応答の先頭の知らせは`src/middleware/held_writes_middleware.py`（`docs/spec/mcp-tools.md` §4.1af）
 - `src/main.py`: FastMCPサーバーエントリ（HTTPモード起動の本体）
 - `src/http_config.py`: HTTPサーバー設定
 - `src/infra/session_manager.py`: HTTPセッションカウントと自動停止ウォッチドッグ。セッション数0で猶予期間後にshutdown。heartbeat途絶からliveness TTL失効までの猶予は`CALM_SESSION_LIVENESS_TIMEOUT_SEC`（既定300秒、0で無効化）

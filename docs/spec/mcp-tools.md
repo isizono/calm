@@ -38,10 +38,11 @@ last-synced-migration: 0077
 - `answers_asks`: このdecisionが答えになったaskのidの配列。人どうしの話し合いなどaskの外で決まったことを記録するとき、答えを待っていたaskを開いたまま残さないために渡す。goalの条件に結ばれていないaskでも、同じitemのSAVEPOINTの中で`resolves`の束縛先askと同じ進め方（openなら回答本文を記録の題から作ってanswered、続けてpromoted・`promoted_decision_id`にこのdecision、`triage_reason`に「resolvesで閉じた」、そのaskに結ばれたgoalの条件も`satisfied`にして束縛をこのdecisionへ）で振り分け済みまで進める。通知を希望したaskは回答として通知する。askが無い・openでも振り分け待ち（answeredで未triage）でもない・メタask（`kind='meta'`。一般化ルールの発効は人のpromote裁定と配置を経るため）なら当該itemが`ITEM_ERROR`になり、decisionも作られない。確かめるのは`resolves`より前なので、同じitemの`resolves`で同じaskが先に閉じた場合は二重に振り分けない。同じ呼び出しの別のitemにも同じaskを渡したときは、先のitemの決定に振り分けたまま、後のitemでは閉じ直さずエラーにもしない（後のitemの`answered_asks`には出ない）。語が似ているだけのaskを自動では閉じない（どのaskの答えかは呼んだ側が問いを読んで決める）。created要素に`answered_asks`（閉じたaskのidの配列）が付く。決定を記録した後に気づいたときは`resolve_ask(action="answer", decision_id=...)`（2.35）で閉じる。
 - `supersedes`: このdecisionが置き換える古いdecisionのidの配列。同じitemのSAVEPOINTの中で置き換えの辺（`add_relation(relation_type="supersedes")`と同じ`decision_supersedes`の`replaces`の行）を張り、古いdecisionのpinを新しいdecisionへ移す。無いidを含むと当該itemが`ITEM_ERROR`になり、decisionも作られない。新しい合意が古い決定を覆すと分かっているときは、作成と同時にここで印を付ける（作成後に分かったときは`add_relation`で張る）。
 
-- `ask`: この決定で答えた判断の履歴。`{decided_by, question?, context?, choices?, recommended?, chosen?, answer?}`。`answer`は人の言葉そのもの（言い換えない）で、askに結ぶときは決定の題から作った回答本文をこの言葉に置き換え、型のあるaskではここから答え方を読む（4.1r）。`decided_by`は必須で`"human"`（人が選んだ）か`"claude"`（人に委ねられてClaudeが選んだ）。`choices`は最大4件・各100字以内で、`choices`があれば`recommended`（選ぶ前に勧めた答え）と`chosen`（選ばれた答え）はそのどれかと一致しなければならない（推奨が覆されたかを比べるため、言い換えを許さない）。選択肢が無いときは`recommended`・`chosen`は自由文（500字以内）。知らないキーを渡すと当該itemが`ITEM_ERROR`になる。
+- `ask`: この決定で答えた判断の履歴。`{decided_by, scope?, question?, context?, choices?, recommended?, chosen?, answer?}`。`answer`は人の言葉そのもの（言い換えない）で、askに結ぶときは決定の題から作った回答本文をこの言葉に置き換え、型のあるaskではここから答え方を読む（4.1r）。`decided_by`は必須で`"human"`（人が選んだ）か`"claude"`（人に委ねられてClaudeが選んだ）。`choices`は最大4件・各100字以内で、`choices`があれば`recommended`（選ぶ前に勧めた答え）と`chosen`（選ばれた答え）はそのどれかと一致しなければならない（推奨が覆されたかを比べるため、言い換えを許さない）。選択肢が無いときは`recommended`・`chosen`は自由文（500字以内）。知らないキーを渡すと当該itemが`ITEM_ERROR`になる。
   - `resolves`がaskに結ばれた条件を閉じるとき・`answers_asks`でaskを閉じるとき: そのask（取り下げ・見送り済みのものを除く）に`decided_by`・`chosen`を書き、`recommended`はaskにまだ無いときだけ埋める（問いを立てた側の推奨を上書きしない）。`chosen`・`decided_by`は回答時に残った値より優先する（人の回答を書き写しただけのaskを、委ねられてClaudeが選んだと直すのもここで行う）。`chosen`を省くと回答時に残った値を保つ。問い・背景・選択肢はaskにもうあるので、`question`/`context`/`choices`を渡すと`ITEM_ERROR`。askの選択肢にない`chosen`と、askにまだ推奨が無いときの選択肢にない`recommended`も`ITEM_ERROR`。同じaskの別の条件を先の`resolves`で一緒に閉じていた（`already_resolved`で返る）条件を渡したときも、そのaskに書く
   - 結ばれたaskが無いとき: その場で聞いて決めた判断として、askを1件作る。`question`必須。作るaskは`origin='inline'`、振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id`にこのdecision、回答・振り分けの時刻は今）、`notify_wanted=0`。同じ問い（fingerprint一致）が受け箱で答えを待っている（openか、回答済みで振り分け前）なら、別の行を作らず`ITEM_ERROR`にして、そのaskのidを示して`answers_asks`に渡させる。回答本文は`chosen`、無ければdecisionの題（無ければ本文）。タグはdecisionの有効タグ（topicの継承込み）を`ask_tags`に写し、問いのembeddingはcommit後に足す。振り分け済みなので、同じ問いを後から`add_ask`で受け箱に積むと別の行になる
   - `answer`は、人の言葉の控えがあればそれと照らし、結果がcreated要素の`quote_check`に付く。控えのある会話で`decided_by="human"`なのに無ければ`ITEM_ERROR`（4.1u）
+  - `scope`: 人の指示が効く範囲。`"activity"`（この窓が開いている作業）・`"activity:<id>"`・`"repo"`（この窓の作業場所のリポジトリ）・`"repo:<owner/name>"`・`"all"`（どの作業でも）。`decided_by="human"`のitemに無ければ`ITEM_ERROR`（`"claude"`なら任意）。created要素の`scope`に範囲の文が返る（4.1ae）
   - どちらも同じitemのSAVEPOINTの中で書くので、itemがエラーならaskも書かれない。created要素に`judged_asks`（`[{ask_id, created}]`。`created`は新しく作ったか）が付く
   - 人に選んでもらった決定・人に委ねられて選んだ決定に付ける。似た問いの過去の判断（誰が選んだか、推奨を覆したか）を後から引くための記録になる
   - 食い違うかもしれない作業（同じ線の終わっていない作業、`supersedes`の決定のトピックの作業、線の外で記録が近い作業3件まで。書いた窓の作業は除く）を探し、結果をcreated要素の`conflict_check.result`に「いた」「いなかった」「照らせなかった」の3通りで返す（4.1v）。見つかれば`conflict_check`に`{state: "確かめ中", partners: [作業の題], note}`も付き（`note`は書いた窓の返事が残っているときだけ付き、人が前の決定を置き換えた決定では付かない）、返事の欄（warnings）を置く。返事待ちはその応答から先頭に出続け、`reply_warning`で返す。人の声の決定なら相手の作業にも欄を置き、相手の窓の次の呼び出しの先頭に出す
@@ -112,23 +113,25 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 **返り値**: 5つの枠（`anchor`/`control`/`context`/`catalog`/`env`）に分けて返す。中身が空の枠・キーは省く（`anchor.activity`・`control.goal`・`env.coverage`・`env.session`は常に置く）。
 
 - `anchor`: `{activity, breaches, pinned}`。`breaches`はこの作業に結ばれた人とのやりとりの破れ（二度聞き・黙って決めた・人が先に見つけた食い違い。signal_eventsの`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`で`context.activity_id`がこの作業のもの）を新しい順に5件まで`{note, items: [{kind, summary, route?, at, count?}]}`で返す。積んだ窓と別の窓が受け取ると、その破れに次の窓へ返した印（`context.returned_at`）が付く
-- `control`: `{repeat_questions, reopened_waits, goal, previous_windows, title_check, confirm_still_happens, decisions_after_description, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
-- `context`: `{topics, activities, decisions, latest_log, materials}`
+- `control`: `{remote_window, repeat_questions, reopened_waits, goal, previous_windows, title_check, confirm_still_happens, decisions_after_description, new_logs, asks, neighbor_asks, recent_settled_asks, orphan_asks, board_questions, decision_candidates, dependencies}`
+- `context`: `{topics, activities, decisions, repo_rules, latest_log, materials}`。`repo_rules`はこの窓のリポジトリに限った人の決まり（`{repo, items: [{id_raw, title}], more?}`、4.1ae）
 - `catalog`: `{logs, map}`
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, nearby_sessions, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 
-`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
+`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、溜まった片付けの1件（4.1ad節）、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
 `env.nearby_sessions`は、セッション台帳（`sessions`）で生きている他のセッションを最大5件、check_inのたびに付ける（全体予算の外。サブエージェントの呼び出しには付けず、該当が無ければキーを省く）。生きているとは、閉じておらず、起動器の心拍と最後のツール呼び出しの新しい方が1時間以内であること。台帳の列だけで決めるので、Codexやリモート接続のセッションも同じ扱いで載る。並びは、このactivityにcheck_inしている（`relation: "same_activity"`）→ このactivityと同じトピックか1段relatedなトピックの作業（`"near_topic"`）か、目印の一致（`reasons`）がある → その他、同じ段の中は最後に動いたのが新しい順。goalの条件の束縛でつながるorchの親子（このactivityの親、親の他の子、このactivityの子）にいるセッションは出さない。各件は`{harness, host, activity_title, idle_min, alias?, relation?, reasons?, activity_id_raw?}`で、`alias`は`get_sessions`と同じ別名（作業にcheck_inしていないセッションには付かない）、`reasons`は目印の強い・中くらいの一致を短い文で並べたもの（同じ外部リソース・同じエラー・同じファイルの重なり・同じブランチ。知らせの1日の上限を超えて届けなかった強い一致もここに出る。`docs/spec/db-schema.md`の`session_notes`節）、`idle_min`は最後に動いて（ツール呼び出しかcheck_in。起動器の心拍は数えない）からの分（動いた記録が無ければnull）。harness・hostは起動器が登録で申告した値で、申告の無い接続はnull。呼び出し元自身の行は出さず、セッションの識別子は載せない。
 
 **共有意識の知らせ（全ツール共通）**: 呼び出し元のセッション宛てに、同じものを触っている別のセッションの知らせ（`session_notes`）が積まれていれば、応答の末尾に1件1〜2行のテキストを足し、`structured_content.shared_awareness`にも同じものを`[{text, harness, host, activity_title, kind, label, idle_min, peer_active, urgent}]`で入れる。例: 「共有意識: Codexのセッション（mac-mini）が「見回りの試走」で同じファイル2件（src/work_board/patrol.py ほか）を変更中。12分前に動いた。中身はその作業の記録へ。」。障害の対応が重なった急ぎの知らせ（`urgent`）は両方のセッションに届き、2行目で、どちらが続けるかを相手のセッションと決めてログに残すよう促す（人の受け箱には積まない）。1回の応答に2件まで、急ぎを除いて1セッション1日5件まで。内部の識別子は出さない。サブエージェントの呼び出しには載せず、親の呼び出しで届く。接続IDの無い呼び出し元には、`check_in`の応答でだけ、作業・日付ごとに1回渡す。積み方・届け方は`docs/spec/db-schema.md`の`session_notes`節。
 
 応答の最初のキー`near_activities`は、題と説明の近い作業と、そこやこのactivityにいる別の窓（4.1p節）。
 
-`control.decisions_after_description`は、このactivityの話題に、説明を最後に書いた時刻（`activities.description_updated_at`。書き換えの記録が無い作業は作った時刻）より後に残された決定があるときに付く`{count, latest, guide}`。`count`は取り下げ・置き換え済みを除いた件数、`latest`は新しい3件の`{id_raw, title}`（題の無い決定は本文の先頭80字）。説明を書き直すと数え直す（題や状態だけの変更では数え直さない）。`control.confirm_still_happens`は、直しの作業（`intent:debug`、または`intent:implement`で題に「直す」「修正」「不具合」「バグ」などを含むもの）に付く、今のコードでまだ起きるかを先に確かめるよう促す案内文。
+`control.decisions_after_description`は、このactivityの話題に、説明を最後に書いた時刻（`activities.description_updated_at`。書き換えの記録が無い作業は作った時刻）より後に残された決定があるときに付く`{count, latest, guide}`。`count`は取り下げ・置き換え済みと、効く範囲（4.1ae）の外の決定を除いた件数、`latest`は新しい3件の`{id_raw, title}`（題の無い決定は本文の先頭80字）。説明を書き直すと数え直す（題や状態だけの変更では数え直さない）。`control.confirm_still_happens`は、直しの作業（`intent:debug`、または`intent:implement`で題に「直す」「修正」「不具合」「バグ」などを含むもの）に付く、今のコードでまだ起きるかを先に確かめるよう促す案内文。
 
 `control.goal`は、そのactivityのgoal機構上の現在状態と次の一手を1件返す（goal機構自体は `get_goal` 等のdocstring参照）。未定義（`label="undefined"`）・不要印（`label="not_needed"`）・goal付き（`label="active"|"judge_ready"|"closed"`）のいずれかで、goal付きなら`next`（今やるべきこと1件）を含む。組み立てで例外が出ても他のキーは失われず、`goal`キーに`{"error": {"code": "DATABASE_ERROR", ...}}`が入る。flavor指定時はremaining/terminal内の束縛先表示とopen_questionsのtitleだけが展開され、goalの文（statement・条件文・note等）は展開されない。
 activity束縛の条件が1件以上あるgoalには`children`（内訳を1行にした文字列、例「子4: 達成1・進行中1・失敗未処理1・停止1」）が付く。手を打つべき子（失敗して未処理・止まっている）があれば`attention`（各`{condition_id_raw, title, mark, hint}`、markは`失敗`\|`止まっている`、最大3件）も付き、超過分は`attention_more`（`"他 N 件"`）に畳む。「止まっている」は、束縛先activityのgoalが未判定で、子を止めているopen askがある・heartbeatが`HEARTBEAT_TIMEOUT_MINUTES`（既定20分）を超えて途切れている・判定せずに完了している、のいずれかに当たること。`remaining`/`other_activities`/`terminal`はgoalブロックが目安の800字を超えると件数表示に畳まれるが、`children`・`attention`はこの畳み込みの対象外で、どれだけ子が多くても畳まれない。
+`control.remote_window`は、起動器を通らない接続（リモート接続など）にだけ付く、二度聞きの申し出方と近い教訓（4.1ac）。
+
 `control.repeat_questions`は、まだ原因を直していない二度聞き（`precedent_miss`）と、人が先に見つけた食い違い（`custom:human_found_conflict`）。`{note, items: [{summary, cause, answer?, earlier?, count?, previous_fixes?, wrong_replies?, how_to_fix, close}], more?}`で、何日たっても直して閉じるまで出る。対象は、この作業に結ばれたものか、同じリポジトリ（worktreeは本体と同じとみなす）の窓が積んだもの。積んだ窓か見る窓の場所がサーバーから分からない接続では、同じ`domain:`タグの作業・記録に結ばれたもの。再発したもの、窓が確かめて積んだもの、回数の多いものの順に最大3件で、残りは`more`に件数だけ出す。サブエージェント・headlessの呼び出しには出さない。`how_to_fix`は原因ごとの直し方で、記録に無かったなら人の決定として残す、届いていなかったなら別名・タグ・つながり・ピンで届くようにする、見なかったなら聞く前の確かめをフィードバックエントリに足す。`close`は直したあとに呼ぶ`update_signal`の形。
 
 `control.reopened_waits`は、答えとして結んでいた記録が取り下げられて開き直した人の待ち（4.2）のうち、まだ何にも結ばれていないもの。`{note, items: [{condition_id_raw, statement, reason}], more?}`で3件まで、残りは`more`に件数。結び直す・見送るまで毎回出る。
@@ -344,12 +347,19 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `tool`はconditionの`tool`がその名前に当たるエントリに絞る（`tool`がnullのエントリは含めない）。`timing`・`strength`は完全一致。
 - `needs_attention`は手入れの目安で絞る。`"stumble"`は最後のnoteより後のstumbleがあるもの、`"undelivered"`は一度も配達されていないもの、`"overridden"`は10回以上配達して半分を超えて押し切られているもの。`true`は3つのどれかに当たるもの。作ったばかりのエントリも`"undelivered"`に当たるので、躓きの手入れでは`"stumble"`を使う。
 - `detail="summary"`の各件は `{"name", "body", "strength", "timing", "tool", "delivered_count", "overridden_count", "pending_stumbles", "notes_count", "read_mark"}`（ref・notes・conditionを省く）。`read_mark`はfullと同じ値なので、そのままupdate・deleteに使える。
+- `examples`（場面の例。無ければ`null`）は、`name`で1件を引いたときだけ付く。1件で数千字になりうるため、一覧には載せない。
 - `updated_at`はエントリを書き換えた時刻（作成・更新・削除・復活）。配達・押し切りでは動かない。
 
 **write_feedback_entry**:
-- create（復活を含む）は`body`・`strength`・`timing`・`condition`を全て渡す。`condition`を渡さないと`VALIDATION_ERROR`（そのtimingのすべてに当てるなら明示的に`{}`を渡す）。
+- create（復活を含む）は`body`・`strength`・`timing`・`condition`・`examples`を全て渡す。`condition`を渡さないと`VALIDATION_ERROR`（そのtimingのすべてに当てるなら明示的に`{}`を渡す）。
 - updateは渡した項目だけを変え、渡さなかった項目は今の値を保つ（`ref=""`はrefを消す）。`strength`・`timing`だけを変えたときも、保った`condition`を新しい`timing`で検査し直す。変える項目を1つも渡さないと`VALIDATION_ERROR`。
+- `examples`は`{"hit": [...], "miss": [...]}`。hitは出てほしい場面、missは語が似ているが出ては困る場面で、それぞれ2〜5個。無条件の教訓（`condition`が`{}`）はどの場面にも当たるので、missは空にする。
+  - 1つの場面は、`utterance`・`output`なら文、`pre_tool`・`tool_fail`なら`{"tool", "input", "error", "cwd", "repo"}`（`tool`だけ必須。`error`は`tool_fail`だけ）。`$repo`は`repo`の値で確かめ、gitは動かさない。1つ500字まで（`len_gt`の条件があれば、その値だけ長くてよい）
+  - 書く時に条件を例に当て、1つでも合わなければ`EXAMPLE_MISMATCH`で登録しない。`error.mismatches`に`[{"side", "example", "reason"}]`が付く。人の発話でないターンの文は`utterance`のhitにならない
+  - updateで`condition`か`timing`が変わるときは、前に付けた例に当て直す。例の無い古い教訓では`examples`が要る。本文やrefだけの更新では要らない。渡した`examples`は前の例と丸ごと入れ替わる
+  - 照合は別プロセスで行い、5秒で終わらない重い正規表現は拒否する。別プロセスを動かせなければ`CHECK_FAILED`
 - 成功時の任意キー:
+  - `past`: 条件を手元のClaude Codeの過去の会話に当てた結果 `{"scanned", "hits", "since", "samples", "hint"}`。`samples`は当たった場面の抜き書き（新しい順に3件）。`utterance`は人の発話、`output`は自分の出力、`pre_tool`はツール呼び出し、`tool_fail`は失敗した呼び出しに当てる。新しい会話から2秒ぶんだけ読む（`since`は読んだ中でいちばん古い日付）。`hint`は、20件以上見て一度も当たらないか1割を超えて当たるときに付く。条件を試したときだけ付き、起動器を通らない接続（コネクタ・別の機械）・サブエージェント・無人で動く窓、Claude Codeの会話が無い機械、無条件の教訓では付かない。6秒で終わらなければ`hint`だけになる
   - `warnings`: 書き込みは通したが当たらない見込みの条件の説明（hookが受け取らない出力側のfield、`pre_tool`の`"error"`、組み込みツールを名指ししたときにそのtool_inputに無いキー、人の発話でないターンの目印を含む`utterance`の正規表現）
   - `similar`: createのとき、似た有効なエントリ（name・body・refの文字3-gramのJaccardが0.5以上）を最大3件 `[{"name", "body", "score"}]`。重複していないかを確かめ、同じ内容なら既存へnoteを足して新しい方を消す
 - 失敗時の添え物（`error`の中）:
@@ -408,6 +418,7 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `reaches_this_connection`: 今のつなぎ方で届くか。`connection.kind`は`remote`（リモートサーバー）・`hookless`（起動器を通らないHTTPの接続）・`claude_code`・`codex`・`local`（手元で種類が分からない）
 - `counting`: 数えているか。`false`なら以下の数のキーは無い（0件とは書かない）
 - `last_run_at`・`delivered: {recent, total, recent_by: {human, automatic, unknown}}`・`used: {recent, total}`（使われたかを残していなければ`null`）。`recent`は`days`日の間の数。`recent_by`は届いた先の窓で分ける。`human`は人の発話があった窓、`automatic`は無人実行・サブエージェントと自動で動いた分、`unknown`はどちらとも言えない窓。`skill-cards`には本文ごと届けた回数`inlined_total`も付く（開く必要が無い分なので、開かれた数と比べるときは除く）
+- `remote-lessons`は、起動器を通らない窓に添えた教訓の通算（4.1ac）。`lessons`と同じく履歴を持たないので、期間内に添えていれば`recent`は`null`。`lessons`の数には入らない
 - `lessons`は、いつ・どの窓に届いたかの履歴を持たないので、期間内に届いていれば`recent`は`null`で`recent_by`は無い。代わりに`total_by`（通算の回数を窓で分けたもの。分け始める前の分は`unknown`）と`since_review`（最後の手入れの後の回数）を返す。`used.total`は、手入れの後にやめた・直した回数
 - `enough_data`: 期間内に20回以上届いたか（`lessons`は手入れの後に20回以上届いたか）。`false`の間は外す判断に使わない
 - `zero_reason`・`detail`: 期間内に0件のとき、または数えていないときの訳
@@ -430,9 +441,9 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - `answer-handover`: 答えてから1日以上たち、止めていた作業を対話の窓がその後に開いたのに、片づいていない
 
 数の出どころ:
-- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）
+- いつも数える（機能のために残している記録）: `lessons`・`skill-cards`・`human-words`（どちらも行は30日で消えるので、期間内の数は最大30日分）・`warnings`・`decision-relations`（近い決定との関係の欄。4.1t節）・`conflict-nudges`（1組で最後の1回だけ残る。使われたかは残さない）・`asks`・`answer-handover`・`auto-close`・`auto-bundle`・`board-questions`・`board-replies`・`close-answers`・`research-saves`（調べものの要点を残す促し。4.1aa節）・`record-validity`（欄を書いた記録の数。4.1ab節）・`tidy`（4.1ad節）
 - 利用の記録（`CALM_TELEMETRY`）を入れたときだけ数える: `search`・`related-records`・`destination-candidates`・`precedents`
-- 数えていない: `new-records`・`rule-updates`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
+- 数えていない: `new-records`・`rule-updates`・`connection-limits`・`preblock`・`past-answers`・`answer-wake`・`unattended-pickup`・`absent-ask`・`idle-sweep`・`improvement-notes`
 
 ベータ機能の`enabled`はサーバーのプロセスの`CALM_BETA`で見る。窓の環境だけに書いた分は分からない（`skill-cards`と`human-words`だけは、最近動いた跡があれば有効とみなす）。
 
@@ -447,8 +458,32 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - 躓きのノートが1日以上見直されていない教訓がある
 - 手順カードが、直してから20回以上案内されて一度も開かれていない
 - 前は動いていた教訓のhookが、手元のClaude Codeの窓で7日動いていない
+- 動きの無さで自動で閉じた作業が20件以上あり、その3割以上が開き直されている（日数を延ばすか、閉じない領域を足す案を人に1件だけ聞く）
+
+**自動で閉じた当たり外れ**（`auto-close`の追加の欄）: `reopened`は`{recent, total, closed_total}`で、閉じた回数のうち誰かが入り直した回数。`kept_domains_stalled`は、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域ごとの、閉じる日数を過ぎても止まっている作業の件数（閉じずに溜まっている量）。
 
 **1行の知らせ**（`mechanism_notice`）: 手入れする物があれば、作業を開いた応答（`check_in`・`add_activity`の中のcheck_in）と新着の付いた応答の先頭に1行置く。全体で1週間に1行だけで、まだ知らせていない物から順に出す。サブエージェント・無人実行・記録だけの窓には出さない。どのつなぎ方でも届く。
+
+### 2.46 get_handling_table
+
+窓を起こす・仕事を渡す・終える条件を、1つの表で返す。別のつなぎ方の起こし役やhookを作る・直す人が、条件を実装から探さずに写すための読み口。表の正は`src/handling_table.py`で、待つ時間などの数は手元のhook・起動器・サーバーも同じ表から読む。表は条件を読めるようにするだけで、守らせはしない。
+
+引数: `phase`（`wake`・`hand`・`end`のどれかに絞る。ほかは`VALIDATION_ERROR`）。
+
+返り値: `{version, connection?: {kind, label, hooks?}, rows, values, marks, note}`
+- `rows`の1行: `name`・`title`・`phase`・`when`（条件）・`hands`（渡す物）・`forbids`（禁止）・`evidence`（動いたと分かる証拠）・`runs_by`（担う側）・`bound_to`（担う実装。`hook:<イベント>:<ファイル>`・`tool:<道具>`・`server:<モジュール>:<名前>`。起動器の処理も`server:`で書く）・`works_on`（つなぎ方ごとに動くか）・`works_here`（いまの窓で動くか）・`switch?`（入れた人だけの働き）・`gap?`（条件の矛盾と空き）
+- つなぎ方: `claude_code`（手元のClaude Code）・`codex`（手元のCodex）・`remote`（起動器を通す遠隔接続）・`hookless`（起動器を通らない接続。コネクタ・Duet）。印は`yes`・`part`（一部だけ）・`no`・`na`（対象が無い）
+- `values`: 待つ時間・日数・回数の既定の値と、変えられる環境変数。サーバーが読むもので今の値が既定と違えば`amount_here`が付く。hookが読むものは窓の環境で変わるので、サーバーからは分からない
+- `connection`は、台帳に無い窓など、つなぎ方が分からないときは付かない
+
+**版**: 表の文が変わるたびに`version`が1つ上がる。起動器を通る窓が読むと、読んだ版を窓ごとに残し、変われば次の道具の応答で変わった行だけを一度届ける（4.1i）。読んだことの無い窓には届けない。起動器を通らない接続は、`check_in`の`rules_version`に載る今の版と見比べて読み直す。
+
+**つなぎ方で動かない働きの1行**（`connection_limits`）: 窓の最初の道具の応答の先頭に、そのつなぎ方では当てにできない働きを1行だけ置く（「人の答えが来ても、止まった窓は起きない」など）。文は表の行から組む。
+- 起動器を通らない接続・起動器を通す遠隔接続・手元のCodex: いつも出す
+- 手元のClaude Code・Codexで、hookが動いた跡（人の発話で台帳に書く時刻か、教訓の通し番号）が無い窓: hookの担う働きを全部、動いていないものとして出す
+- hookの動いている手元のClaude Codeには、知らせる物が無いので出さない。会話の分からない窓と、教訓の配達を切っていて（`feedback_switch`）人の発話の時刻も無い手元のClaude Codeの窓には決めつけずに出さず、分かった呼び出しで決める
+- 窓ごとに一度だけで、サーバーが替わっても出し直さない。起動器の識別子も接続のidも無い接続は最初の1回を決められないので、作業を開いた応答と`add_ask`の応答に毎回置く
+- サブエージェント・無人実行・記録だけの窓には出さない。足すと応答が上限を超えるときは、次の呼び出しで出す
 
 ## 3. 共通エンティティ型
 
@@ -511,11 +546,11 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 
 ### 4.1e 人の言葉を残す一言（human_voice_hint）
 
-`add_activity`の応答と、結果に決定を含む`search`の応答に、人が決めた前提・指示・教えた事実を`add_decisions`に誰が決めたかの印（`ask.decided_by`）と問いを付けて残すよう促す1文`human_voice_hint`を付ける。それぞれ同じ呼び出し元セッションで最初の1回だけ付け（サーバーのメモリに持つので、サーバーを起動し直すと出し直す）、呼び出し元を特定できないときは毎回付ける。`add_activity`の文は前提を説明にだけ書くのを、`search`の文は食い違いに気づいて問いだけ返して止まり人の指示が残らないのを防ぐ。
+`add_activity`の応答と、結果に決定を含む`search`の応答に、人が決めた前提・指示・教えた事実を`add_decisions`に誰が決めたかの印（`ask.decided_by`）・効く範囲（`ask.scope`）・問いを付けて残すよう促す1文`human_voice_hint`を付ける。それぞれ同じ呼び出し元セッションで最初の1回だけ付け（サーバーのメモリに持つので、サーバーを起動し直すと出し直す）、呼び出し元を特定できないときは毎回付ける。`add_activity`の文は前提を説明にだけ書くのを、`search`の文は食い違いに気づいて問いだけ返して止まり人の指示が残らないのを防ぐ。
 
 ### 4.1f 人が答えた決定の印（human_answer）
 
-`search`の結果・`check_in`の`context.decisions`・`find_answers`の`records`のうち決定の行に、その決定に結ばれた誰が選んだかが人（`decided_by="human"`）のask（振り分け済み・回答済み）があれば、`human_answer`に「人が答えた: <問いの1行> → <選ばれた答え>」を付ける。元の言葉の引用があれば、後ろに「／ 元の言葉「…」」を足す（4.1u）。`search`では、付いた行があれば`human_answer_hint`（その値は確定として扱い、依頼の欄の決めてほしいことや選択肢にも「変えたければ言ってください」の一言にも入れず、そのとおりに進める。今の頼みが食い違うときだけ聞く）を同じ呼び出し元セッションで最初の1回だけ付ける。
+`search`の結果・`check_in`の`context.decisions`・`find_answers`の`records`のうち決定の行に、その決定に結ばれた誰が選んだかが人（`decided_by="human"`）のask（振り分け済み・回答済み）があれば、`human_answer`に「人が答えた: <問いの1行> → <選ばれた答え>」を付ける。元の言葉の引用があれば、後ろに「／ 元の言葉「…」」を足す（4.1u）。効く範囲が付いていれば、その後ろに「／ 範囲: …」を足す（4.1ae）。`search`では、付いた行があれば`human_answer_hint`（その値は確定として扱い、依頼の欄の決めてほしいことや選択肢にも「変えたければ言ってください」の一言にも入れず、そのとおりに進める。今の頼みが食い違うときだけ聞く。範囲に「参考まで」とある答えは背景として読むだけにする）を同じ呼び出し元セッションで最初の1回だけ付ける。
 
 置き換え済みの決定の行には`human_answer`を付けない。`check_in`と`find_answers`では代わりに`superseded_by: {id, title}`（置き換えを辿った先の現行の決定）を足す。`search`の`superseded_by`は直接置き換えた決定のidのまま。
 
@@ -549,12 +584,13 @@ CALMの仕組みごとの状態を、呼ばれたときにその場で組んで�
 - 対象: 起動器を通る窓。渡した版は`session_rules`に残る。注意書きは、全文を渡したタグだけを比べる（1行の案内に畳んだものは渡したことにしない）
 - 書き直した行と新しい行は`＋`、無くなった行は`－`。並べ替えは変更に数えない。200字を超える段落は文ごとに比べる。全体で約3,000字を超えたら残りの行数と全文の読み方に畳む
 - 出さないとき: サブエージェントの呼び出し、自分の呼び出しで書き換えた分（同じ呼び出しの間にほかの窓が書いた行は出る）、同じ応答で全文が届くタグ、しまわれたタグ、失敗した呼び出し（次の呼び出しで出る）
+- 起こす・渡す・終える条件の表（2.46）は、`get_handling_table`で読んだことのある窓にだけ、同じ形で届ける
 - Codexの手元の接続は、短い利用ガイドの方で比べる
 - 渡した記録がまだ無い窓は、今の文を渡したものとして数え始め、知らせは出さない
 - ツールの説明文は接続したときにしか読まれないので届かない。利用ガイドの変更を知らせるときに、そのことも書く
 - 会話を要約・消去した後に、一度届けた行を出し直すことはしない
 
-起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`（`near_activities`も付くときはその次）に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。注意書きは元から毎回全文が届く。
+起動器を通らないHTTPの接続（コネクタなど）は窓を見分けられないので、`check_in`（`add_activity`の`check_in_result`も）の最初のキー`rules_version`（`near_activities`や動かない働きの1行〔2.46〕も付くときはその後）に、利用ガイドと常時の振る舞いの今の版と、14日以内の変更の要点（1つにつき200字まで）を1行で毎回置く。条件の表は版だけを並べる。注意書きは元から毎回全文が届く。
 
 ### 4.1j 閉じるときの人の答え（human_answer / close_answers）
 
@@ -574,7 +610,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 | `left_open_after_refusal` | 欄が空で断られ、いまも閉じていない作業の数 |
 | `slowed` | 閉じる数が減ったか。最初の20件を10件ずつに分け、後半の最初から最後までの時間が、前半の2倍を超えていればtrue（10件目と11件目の間はどちらにも数えない） |
 | `rework_reasons` | 20件目の応答にだけ付く。欄の作り直しが要ると見る理由（`none_share` / `slowed`）の列。空なら要らない |
-| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`） |
+| `repeat_questions` | 二度聞きの記録（`precedent_miss`のシグナル）の数。最初に欄を通した時刻の前と後で、同じ長さの期間（`days`日）を比べる（`before` / `after`）。起動器を通らない窓だけが申し出た分は下限なので混ぜず、`remote_at_least: {before, after}`に分ける |
 
 20件目を閉じた応答にだけ、最初のキー`close_answer_notice`に数のまとめが載る。「無し」が80%を超えているか`slowed`なら、欄の作り直しが要ると書き、同じ判定を`close_answers.rework_reasons`に載せる。
 
@@ -583,7 +619,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 作業を開かず検索だけで答える窓にも前の窓の続きが渡るよう、起動器を通る窓が会話で最初にCALMのツールを呼んだ応答の先頭（最初のキー`handover`とcontentの先頭。食い違いの警告と`rules_changed`があればその下）に、要点を一度だけ置く。ツールの種類は問わない。`check_in`の`env.dashboard`・`env.notices`はそのまま残る。
 
 - 直近の作業: 窓が最後に`check_in`した時刻の新しい順に3件。状態、何時間前か、ほかに開いている窓があるかを添える。同じリポジトリ（worktreeは片付けた後でも本体に数える。リポジトリでなければ同じフォルダ）で開いた窓の作業に絞り、無ければ作業は出さない。窓の場所が分からないとき（Codexなど）だけ、場所を問わず出してそう書く
-- 人が決めたこと: 作業ごとに3件まで。作業に直接つないだ決定とその作業を止めていた問いの答えを先に、足りなければ作業の話題の決定で埋める。取り消し・置き換え済みは出さない
+- 人が決めたこと: 作業ごとに3件まで。作業に直接つないだ決定とその作業を止めていた問いの答えを先に、足りなければ作業の話題の決定で埋める。取り消し・置き換え済みと、効く範囲がこの場所に及ばないものは出さない。範囲を限った決定には範囲を添える（4.1ae）
 - 題が近い作業が並んだときだけ、迷うなら題を並べて人に聞くよう一言添える
 - 開いた問い: `get_asks(order="importance")`と同じ順で3件まで（食い違いの組について積んだ問いは除く。4.1v。`CALM_ASK_SHOW_LIMIT`が小さければその件数、`CALM_ASK_RECEIVER=orchestrator`なら出さない）
 - 拾い手の無い答え: 新しい順に3件と、引き取る手順。起きた窓か記録役が引き取って10分以内のものは除く
@@ -711,6 +747,36 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - **絞り込み**: 直近30日の返事が10件以上で「関係ない」が半分以上なら、いちばん近い1件だけにする（`limit`）
 - **出さない書き込み**: 記録だけを許された呼び出しと、道具の応答として返らない決定（`resolve_ask`の`promote`・作業を閉じるときの人の答え・人の止める指示）
 
+### 4.1ae 人の指示が効く範囲（ask.scope）
+
+人の指示を決定に残すとき、どこまで効くかを必ず選ばせる。範囲が無いと、その場の指示（「今日はテストを省いていい」）が決まりとして残り、別の作業の窓も従ってしまうため。範囲は言葉を聞いた窓が選び、サーバーは中身から推さない。迷ったら狭い方を選ぶ。判定は`src/services/instruction_scope_service.py`、置き場は`decision_scopes`表。
+
+**付ける**（どの接続でも同じ）
+
+- `add_decisions`のitemの`ask.scope`。`decided_by="human"`なら必須で、無いitemは選び方を添えて`ITEM_ERROR`にする
+- `resolve_ask(action="triage", verdict="promote")`の`scope`。人が答えたask（`decided_by="human"`）の昇格では必須
+- `add_decisions`の`answers_asks`・`resolves`で人が答えたaskを閉じるitemも、`ask`を省けば`ITEM_ERROR`（`ask: {decided_by: "human", scope}`を付けさせる）。開いているaskを閉じるときは、誰の答えか分からないので求めない
+- `"activity"`は、書いた窓が作業を開いていなければどの作業にも効かないものとして残し、そのことを応答に書く。最後に開いた作業がもう閉じていれば、それも書く。`"repo"`は、窓の作業場所のリポジトリが分からなければ（リモート接続・リポジトリの外）エラーにし、名前を書かせる。リポジトリの名前は`origin`の`owner/name`、`origin`が無ければ本体のフォルダ。worktreeは本体と同じに数える。大文字小文字は区別せず、ownerの無い名前は後ろの部分だけで比べる。URLで渡された名前は`owner/name`にして残す。フォルダと`owner/name`は比べられないので、内とも外とも決めない（`origin`を足す前に残した決まりなど）
+- 別の窓が入っている作業を人の言葉で止めたときにサーバーが残す決定には、その作業の範囲を付ける
+
+**窓が範囲の中か**: `"all"`はいつも中。`"activity"`は、その作業か、goalの親子でその下にある作業を開いていれば中。`"repo"`は、窓の作業場所が同じリポジトリなら中。窓が作業を開いていない・作業場所が分からないときは決めず、範囲だけを見せる。範囲の無い決定（範囲を選ばせる前の決定・作業を閉じるときに残した人の答えなど）は、印を付けずに今までどおり扱う。
+
+**見せる**: `human_answer`の後ろ、`past_judgments`の`scope`、`get_decisions`・`get_by_ids`の決定の`scope`、食い違いの警告と近い決定の行に、「範囲: この作業だけ」「範囲: リポジトリ acme/shop だけ（この窓は別のリポジトリ。参考まで）」のように付ける。「参考まで」とある答えは、答えとして流用せず背景として読む。`find_answers`では、範囲の外の人の答えを先頭に出さない。問いを出す前の照らし合わせ（4.1n）と二度聞きの候補は、中と言えない答えを数えない。
+
+**リポジトリに限った決まりを届ける**
+
+- `check_in`の`context.repo_rules`: 窓の作業場所のリポジトリに限った、生きている人の決定。話題が違っても出す。新しい順に5件まで、残りは`more`に件数。`context.decisions`にもう出ているものは重ねない。作業場所が分からない窓には出さない
+- 新しい記録の知らせ（check-in以降に関連する話題へ足された記録）と、会話で最初の応答の引き継ぎでは、別のリポジトリに限った決定を出さない
+- `check_in`の`control.decisions_after_description`は、範囲の外と分かる決定（別のリポジトリ・別の作業に限ったもの）を数えない
+- 食い違いの警告: リポジトリに限った決定は、最後に入った窓が別のリポジトリにいた作業を相手にしない。1つの作業に限った決定は、名指しした作業のほかは、作業のつながりの外の作業を相手にしない（記録の近さで探す必要が無いので、意味の検索が止まっていても`conflict_check.result`を「照らせなかった」にしない）。`supersedes`で置き換えられた決定の作業には、範囲を問わず知らせる
+
+**消さない・広げない**
+
+- 狭い範囲の決定で広い範囲の決定は、また別のリポジトリや、続いている別の作業に限った決定は、置き換えられない（`supersedes`・`add_relation`・`reply_warning`のどれでも断る。範囲の外でも決まりが消えるため）。どちらかに範囲が無ければ断らない。範囲を限った決定で、範囲の無い人の決定を置き換えたときは、範囲の外でも効かなくなったことと外し方を`supersedes_note`で返す（`add_decisions`のcreated要素・`reply_warning`。食い違いの警告への返事では`conflict`の中）。食い違いの問いに答えた決定で、答えの範囲の外にも効く方は`conflict_leftover`（4.1v）に挙げない
+- `propagate_to`の振る舞いへは`"all"`だけ、タグの注記へは`"activity"`以外を写せる。それ以外は`propagation_failed`になる（決定は残る）
+
+**直し方と限り**: 選び違えた範囲は直すまでそのまま効く。広げるなら、範囲を直した決定で`supersedes`する。狭めるなら、元の決定を`retract`して書き直す。リポジトリで絞る配達は、サーバーが窓の作業場所を読める接続だけで働く。リモート接続では範囲の文だけが付く。
+
 ### 4.1s 待ちが済んだと分かる確かめ方（check / seen / stop_check / reflect）
 待ちに「何を見れば済んだと分かるか」を持たせ、見た結果を書いて閉じる（`src/services/done_check_service.py`）。サーバーは対象を見に行かず、時刻で回る処理も持たない。見るのは応答を読んだ窓。
 
@@ -739,6 +805,58 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 
 **決定の反映**: `add_decisions`のitemの`reflect`（`{target, done, activity_id?}`）は、「決定『…』の反映を確かめる」というClaudeの条件を、その作業（省略時は呼び出した窓が開いている作業）の未判定のgoalに1つ足す。created要素に`reflect_wait`（足したら`{added: true, condition_id_raw, goal_handle}`、足せるgoalが無ければ`{added: false, next: 書く呼び出し}`。決定は残る）が付く。`reflect`が無く、題か本文の同じ文に仕組みの名と外す・変える言い方があれば、応答トップレベルの`reflect_request`で足すよう求める（呼び出しの形は3件まで。語で見分けるので、勝手には足さない）。
 
+### 4.1ab 記録がいつまで・どの版で通じるか（validity / validity_note / validity_request）
+
+資材・決定・ログに持たせる欄。`add_material`の引数`validity`と、`add_logs`・`add_decisions`の`items[].validity`で書くときに付け、もう書いた記録には`set_validity`で付ける・直す・消す。
+
+| キー | 値 |
+|---|---|
+| `as_of` | いつ時点の話か（`YYYY-MM-DD`） |
+| `valid_until` | 終わりの日（`YYYY-MM-DD`。この日まで有効） |
+| `versions` | 前提の版。`{道具の名前: 版}`で5つまで。CALMの版に`"current"`と書くと、いま動いているサーバーの版に置き換えて残す |
+| `told_by` | 外の人の話を写したとき、誰・どこの話か（60字まで） |
+
+知らないキー・日付でない値・`as_of`より前の`valid_until`は`VALIDATION_ERROR`（一括の道具ではitemエラー）で、記録も作らない。`set_validity`は渡さなかった欄を前のまま残し、`""`か`{}`を渡した欄を消す。取り下げた記録には`NOT_FOUND`。
+
+**読むとき**（`validity_note`）: 次に当たる記録の行の先頭に1行を付ける。検索の順位は変えず、隠しもしない。
+- 終わりの日を過ぎている
+- 前提のCALMの版が、いま動いている版と違う。`1.12.0`のような番号どうしなら、書いた版の方が古いときだけ。前に動いていた版なら、いつまで動いていたかも出す。commitの番号のように新旧を比べられない版は更新のたびに変わるので、動かなくなって30日たつまでは⚠を付けず、版が違うことだけを出す
+- 外の人の話で、どの版でのことか書かれていない（「今の版では未確認」）
+- ほかの道具の版が書いてある。今の版と比べられないので、書いてあることを出すだけで、⚠は付けない
+
+付くのは`get_material`・`get_by_ids`・`search`・`find_answers`・`check_in`（`context`の資材・決定・最新のログ、`anchor.pinned`、`catalog.logs`、`control.new_logs`）・`get_decisions`・`get_logs`・`get_timeline`・`pull_precedents`の行。`check_in`で本文を省いてスタブにした行にも残す。`get_material`と`get_by_ids`は、欄の値`validity`も返す。`get_map`と、書き込みに添える`related_records`には付かない。
+
+**書いたとき**（`validity_request`）: 欄を付けずに書いた記録（`update_material`は`content`を直したとき）の文に、後で変わりそうな言い回しがあれば、当たった語と対象を並べて`set_validity`で付けるよう頼む。書き込みは断らない。
+- どの種類でも: まだ来ていない日を指す「〜まで」（「〜までに」は仕事の締め切りなので除く）、「来週まで」「復旧するまで」など、「〜さんによると」など
+- 資材だけ: 題の「手順」「やり方」など、本文の`1.2.3`の形の版、外の記事・issue・投稿などを指す`source`
+- `told_by`があるのに`versions`が無い記録には、分かれば版を書くよう頼む
+
+`update_material`で本文を直しても欄は前のまま残る。過ぎた日や古い版が残っていれば、応答の`validity_note`で欄も直すよう知らせる。記録だけの呼び出しには頼まない。
+
+### 4.1ad 溜まった片付けを開いた窓に1件渡す（env.notices）
+
+判定だけが残った作業や返事の無い人待ちは、見に行く担い手がいないと溜まり続ける。作業を開いた窓に1件ずつ渡し、その窓に片付けさせる。
+
+- **出し方**: check_inの`env.notices`の「溜まった片付けを1件」の節に、対象の題と、片付ける道具の書き方を出す。自動クローズと自動の束ねの後に残ったものから選ぶ。サブエージェント・headless・記録だけの窓には出さない。`CALM_TIDY=0`で切る
+- **渡すもの**: いま開いた作業とそのgoalは除く。自動の束のgoalも除く
+
+| 種類 | 何か | 渡すまで |
+|---|---|---|
+| judge | 条件が全部終わり、判定だけが残った未判定のgoal | 7日進まない |
+| confirm | 残りが人の条件か未確認の条件だけの未判定のgoal（ほかの人・外を待つもの、開いた問いに結ばれたものは除く） | 7日進まない |
+| ask | 受け箱の開いた問い | `CALM_WAIT_RECHECK_DAYS`（既定30日、0で出さない）、最後に積まれてから返事が無い |
+| stop | 人の手を待つと書かれ、開いた問いが無い作業 | 同じ日数、書かれたまま |
+| conflict | `destabilizes`の辺が解消されず、両方の決定が有効な組 | 7日 |
+| unsettled | 食い違いの警告に、相手の作業の窓が`conflict`と返したまま、決定も作業も残っているもの | 7日 |
+| close | 自動クローズの日数を過ぎて進んでいないのに、条件に合わず閉じられなかった作業（pin・依存・返事待ちの問いがあるもの、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域は除く） | 自動クローズと同じ日数 |
+
+- **選び方**: 最後に渡したのが一番古い種類から見て、種類の中では長く止まっているもの。同じものは7日、残すと決まったものと3回渡して動かないものは30日、もう一度渡さない。呼び出し元を特定できない接続には、まとめて1時間に1件まで
+- **古い人待ち**: 大事なもの（問いの型が線を引けない型か、危なさが付いている。型の無い問いは窓が見て決める）だけ、人に「まだ要る・済んだ・やめる」で聞く。ほかは人に聞かずに取り下げる。人に出すのをオーケストレーターに固定した設定では、窓は聞かずに問いを積み直す。止めていた作業は棚上げにするが、`CALM_AUTOCLOSE_KEEP_DOMAINS`の領域の作業は棚上げにさせず、次にすることを書かせる
+- **結果**: サーバーは渡した相手の状態を変えない。判定・取り下げ・更新などの道具の後と、次に渡す前に、相手の今の状態から読んで付ける。`done`（済んだ・決まった）・`shelved`（棚上げ）・`kept`（残すと決めた。理由の書き直し・積み直し・仕事の進み）・`unhandled`（7日動かない）。別の窓が片付けた分も入る
+- **数**: `get_mechanism_status`の`tidy`。届いた数が渡した数、`used`が片付いた数、`outcomes`が結果ごとの件数（`waiting`は結果待ち）、`last_tidied_at`が最後に片付いた時刻（自動クローズを含む）
+
+時刻で回る処理は無い。どの窓も作業を開かない日は進まない。
+
 ### 4.1n 問いを出すときの、人の前の答えとの照らし合わせ
 
 人が前に答えたことをもう一度聞かないよう、hookが問いを人の前の答えと照らし、見つかれば1回だけ止めて答えを見せる（`src/services/past_answer_check_service.py`。止める口は`hooks/stop_hook.py`と`hooks/ask_recheck_hook.py`）。
@@ -747,7 +865,7 @@ hookの無い接続で閉じた応答には、使われ方の数`close_answers`�
 - 照らす相手: 人が答えた（`decided_by="human"`）askの新しい方から500件。Claudeが選んだ答えは見ない。同じ問いへの答えが複数あれば一番新しいものだけを見て、それを書いた決定が置き換え済み・取り消し済みなら止めない
 - 同じ問いとみなす条件: 問いの1行の語が2語以上重なり、短い方の7.5割・長い方の5割以上を占め、数字の組が同じこと。登録済みの別名は同じ語に数える。意味の近さは使わないので、言い方を大きく変えた問いは通り抜ける。入っている作業（この番で開いたものも含む）とdomainタグが重ならない答えは別の問いとみなす。作業に入っていないときは分野で分けられないので、答えに分野を添えて見せる
 - 許しの問い（「〜てよいか」「〜しますか」のようにはい・いいえで答えるものと、マージ・削除・送信のような取り消しにくい行いのもの）: その都度の許しなので、前に許した答えでは止めない。断った・使えないと答えたときだけ止める
-- 使わないもの: 「このPR」「今回の変更」のように指す物が文から分からない問い、「〜してください」のような作業の頼み、「あとで決める」のように決めなかった答え
+- 使わないもの: 効く範囲がこの窓に及ぶと言えない答え（4.1ae）、「このPR」「今回の変更」のように指す物が文から分からない問い、「〜してください」のような作業の頼み、「あとで決める」のように決めなかった答え
 - 「変えたければ言って」の型: その段落が人の答えで決まったことを指すときだけ止める（前の問いの語の7.5割以上か、選んだ答えそのものと問いの語の半分以上が段落にある）。Claudeが自分で決めた細部に添えた一言では止めない
 - 1回だけ: 見せた答えは会話ごとに覚え、どちらの口でも同じ答えでは二度止めない（compact・resumeでも残る）。別の問いだったときや状況が変わったときは、そのまま出し直せば通る。返事の終わりでは、続けて二度止めない決まりとも両立する。check-inの催促と重なれば1つにまとめる
 - 依頼の欄の問いは、止める前に一度画面に出る。書き直した返事に依頼が無ければ、止めた依頼は受け箱に積まない
@@ -947,6 +1065,36 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 **確かめない経路**: 不在時の自動ask（`hooks/absent_ask_hook.py`）は会話の末尾から機械で切り出すので、欠けがあっても断らずに積む。宛先は今までどおり`宛先:`の行で見分ける。
 
 **見分けられないもの**: 1つの問いに決めることを2つ詰めたもの、外の人の文をそのまま写したもの。
+
+### 4.1ac 起動器を通らない窓が作業を開いた応答の節（remote_window）
+
+リモート接続などの起動器を通らない窓ではCALMのhookが動かず、人に「前に言った」と返されても合図が出ず、躓きの教訓も届かない。そこで`check_in`と`add_activity(check_in=True)`の`control`の先頭に`remote_window`を置く。接続を覚えておけないので、開くたびに付く。起動器を通る窓（Claude Code・Codex。`CALM_URL`でリモートのサーバーにつなぐ窓も含む）には付かない。
+
+- `when_told_again`: 人に「前に言った」と返されたら二度聞きを1件残す、という1行。`report_signal`の形には開いた作業の番号を入れてあるので、そのまま積めば次に同じ作業を開いた窓の`breaches`と`repeat_questions`に出る
+- `lessons`: `{note, items: [{name, body, ref?}]}`。作業の題と説明に意味の近い教訓を、近い順に2件まで。近さの下限は無く、当てはまるかは受け取ったAIが決める。教訓の配達が切ってある（`feedback_switch`）・教訓が無い・埋め込みをすぐに作れない（埋め込みサーバーの起動は待たず、裏で始める）・足すと応答が実用上限を超えるときは付かない（`when_told_again`は残る）
+
+添えた回数は`feedback_entries.attached_count`に足し、hookの配達（`delivered_count`）には混ぜない。
+
+起動器を通らない接続から積まれた破れ（`precedent_miss`・`custom:silent_decision`・`custom:human_found_conflict`）には、サーバーが`context.without_launcher`の印を付ける（渡された値は使わない）。手元の窓も同じ件を積めば外す。`get_signals(include_stats=True)`の`stats.breaches`は、直近30日の件数を種類ごとに`{days, by_kind: {種類: {local, remote_at_least}}, note}`で返す（1件も無ければキーごと無い）。AIが申し出なかった分は分からないので、`remote_at_least`は下限。
+
+### 4.1af 接続が切れて返事の無かった記録（resent_writes / already_recorded）
+
+サーバーの入れ替えなどで書き込みの途中に接続が切れると、Claudeには失敗に見えるが、記録は入っていることも抜けていることもある。手元の起動器（`src/launcher.py`）が中身を預かり、つながり直したら送り直す。
+
+- **預かる道具**: `add_logs`・`add_decisions`・`add_material`・`add_topic`・`add_activity`・`add_ask`・`add_habit`・`add_feedback_note`。書き換える道具（`update_*`など）は、送り直すまでに入った新しい変更を古い中身で上書きしうるので預からない
+- **預かったとき**: 呼び出しはエラーのまま返り、文面で「手元に預かったので書き直さなくてよい」と伝える。作った記録の番号がすぐ要るときは、同じ中身でもう一度呼べば番号が返る
+- **二重に書かない**: 起動器は書き込みごとに番号を付け、送り直しでも同じ番号を使う。サーバーは番号の控え（`write_receipts`）を記録と一緒に残し、控えのある番号では書かずに前の記録を返す。預かった中身と同じ中身を30分以内にやり直した呼び出しも同じ番号になり、もう入っていれば応答は`already_recorded: [{type, id}]`と`message`になる。言い回しを変えて書き直した物は別の記録になる
+- **まとめ書きの一部だけが入っていたとき**: `add_logs`・`add_decisions`の`items`のうち検査で落ちた分は控えに無い。`items`より控えが少なければ「N件のうちM件だけが入っている」と伝える（落ちた理由は、受け取れなかった応答にしか無い）
+- **やり直しが途中で失敗したとき**: 取り消されたか、`isError`か`DATABASE_ERROR`で終わったやり直しでは預かりを消さず、また送り直す
+- **知らせ**: その窓の次の応答の先頭に`resent_writes`の1行で、送り直した件数（うち既に入っていた件数と記録の番号）、預かっている件数、入らなかった件数と理由を1回だけ出す。食い違いの警告があればその下に置く。応答が`CALM_CHECKIN_HARD_MAX_CHARS`を超えるときは次の応答に回す
+- **置き場**: DBと同じ階層の`held-writes/`に1件1ファイル。中身が入るので、ディレクトリは本人だけが開ける0700、ファイルは0600にする。本人のものでないディレクトリやリンクなら預からない。送れたら消す。検査で落ちた物と、一時的なエラーが5回続いた物は`held-writes/rejected/`へ移して場所を知らせ、30日で消す
+- **窓が閉じたとき**: 預かりは残り、同じDBにつなぐ別の窓の起動器が、書いた窓のプロセスがもう無いことを確かめて送る。すでに入っていただけの物は知らせない
+- **サーバーが止まったまま**: 間を空けて送り直し、4回届かなければ起動器がサーバーを起こす
+- **送り直しにも同じ検査がかかる**: 人の決定の`ask.scope`と人の言葉（`ask.answer`）、問いの宛先と形などが欠けていれば、書かずに断られた理由を知らせる。`add_logs`・`add_decisions`のitemが落ちた理由がDBの混雑なら`DATABASE_ERROR`、中身なら`ITEM_ERROR`で、送り直すのは前者だけ。断られた`add_ask`は`lost_ask`（4.1y）には控えず、この知らせと`rejected/`だけに残す
+- **「この作業」**: `ask.scope="activity"`と`activity_id`の無い`reflect`は、窓が開いている作業から決まる。書いた後に窓が別の作業へ移っていたら、違う作業に付けないよう断り、作業の番号で書き直すよう知らせる
+- **片づけ**: 送り直して入った記録でも、まだ記録の無い書き換え（書いた時刻まで）・続いていた調べもの・渡した片付けを閉じる。応答にしか出ない頼み（調べた結果の見た元、期限や版の欄など）は出ない
+- 送り直した記録の作成時刻は、送り直した時刻になる。`add_activity`は作るだけで、作業には入らない（知らせに`check_in`の案内を付ける）
+- 起動器を通らない接続（コネクタなど）と、リモートサーバーへつなぐ起動器には効かない
 
 ## 5. 既知の課題
 

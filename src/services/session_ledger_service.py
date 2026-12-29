@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from src.db import get_connection, get_db_path
+from src.handling_table import amount
 from src.infra.cli_session import read_cli_session
 from src.infra.lock_file import is_process_alive
 from src.infra.session_identity import resolve_cli_session
@@ -27,7 +28,7 @@ _REVIVABLE_REASONS = frozenset({"stale_on_startup", "ttl"})
 # heartbeatもツール呼び出しもこの秒数無い行は動いていないとみなす（生きている判定の窓・
 # close_idle_sessionsでttlとして閉じる境目）。heartbeatを送らない接続（リモート）は
 # ツールを呼ばない間も生きているため、launcherの心拍のTTLより長くとる。
-IDLE_TIMEOUT_SEC = 3600
+IDLE_TIMEOUT_SEC = amount("window_idle_minutes") * 60
 
 
 def last_active_sql(alias: str = "") -> str:
@@ -353,6 +354,16 @@ def _entered_at_sql(activity_id: str) -> str:
         ELSE {_NOW_MS_SQL} END"""
 
 
+def moved_activity_since(session_id: str | None, sent_at: float) -> bool:
+    """この窓が、sent_at（epoch秒）より後に別の作業へ移ったか。同じ作業への入り直しは数えない。"""
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        return conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ? "
+            "AND COALESCE(activity_entered_at, last_checkin_at) > strftime('%Y-%m-%d %H:%M:%f', ?, 'unixepoch')",
+            (session_id, sent_at),
+        ).fetchone() is not None
+
+
 def repair_alive_sessions(activity_ids: list[int]) -> int:
     """activity_idsに最後にいた窓のうち、台帳では終わり扱いだがプロセスは生きているものを直す。
 
@@ -581,6 +592,16 @@ def record_human_prompt(cli_session_id: str | None, prompt: str | None = None) -
         "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP, last_human_prompt = ? "
         "WHERE cli_session_id = ? AND ended_at IS NULL",
         ((prompt or "")[:_HUMAN_PROMPT_LIMIT] or None, cli_session_id),
+    )
+
+
+def record_human_turn_of_window(session_id: str | None) -> None:
+    """人の発話の時刻だけを、起動器の識別子の行に書く（hookから呼ぶ）。会話の識別子を台帳に持たない窓（Codex）で使う。"""
+    if not session_id:
+        return
+    _update_hook_ledger(
+        "UPDATE sessions SET last_human_prompt_at = CURRENT_TIMESTAMP WHERE session_id = ? AND ended_at IS NULL",
+        (session_id,),
     )
 
 

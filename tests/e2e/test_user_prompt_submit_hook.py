@@ -962,3 +962,35 @@ class TestFirstUseDefersFollowup:
         assert user_prompt_submit_hook._FIRST_USE_FOLLOWUP in ctx
         assert _REQUEST_BODY in ctx
         assert HookState(_SESSION_ID).get_deferred_context() is None
+
+    def test_codex_prompt_leaves_only_the_time_on_the_row_of_its_window(self, state_dir, temp_db, tmp_path):
+        """Codexの行は会話の識別子を持たない。起動器の登録から窓を引き、hookが動いた跡として時刻だけを残す。"""
+        import contextlib
+
+        from src.db import get_connection
+
+        with contextlib.closing(get_connection()) as conn:
+            conn.executemany(
+                "INSERT INTO sessions (session_id, id_kind, harness) VALUES (?, 'bridge', 'codex')",
+                [("codex-1",), ("codex-2",)],
+            )
+            conn.commit()
+        registrations = tmp_path / "relay" / "sessions"
+        registrations.mkdir(parents=True)
+        (registrations / f"launcher-{os.getpid()}.json").write_text(json.dumps({
+            "session_id": "codex-1", "pid": os.getpid(), "ancestor_pids": [os.getpid()], "harness": "codex",
+        }))
+        env = {"CALM_HARNESS": "codex", "RELAY_STATE_DIR": str(tmp_path / "relay")}
+
+        def ledger():
+            with contextlib.closing(get_connection()) as conn:
+                return [tuple(r) for r in conn.execute(
+                    "SELECT last_human_prompt_at IS NOT NULL, last_human_prompt FROM sessions ORDER BY session_id"
+                )]
+
+        _run_hook(
+            {"session_id": _SESSION_ID, "prompt": "Another Claude session sent a message: 進めて"}, state_dir, extra_env=env
+        )
+        assert ledger() == [(0, None), (0, None)]
+        _run_hook({"session_id": _SESSION_ID, "prompt": "summary を直して"}, state_dir, extra_env=env)
+        assert ledger() == [(1, None), (0, None)]

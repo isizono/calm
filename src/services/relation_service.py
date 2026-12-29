@@ -432,10 +432,10 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
         (追加件数, pin付け替え件数)
 
     Raises:
-        ValueError: 循環が検出された場合
+        ValueError: 循環が検出された場合・狭い範囲の指示で広い範囲の決まりを置き換えようとした場合
     """
     # pin_service との循環import回避のためローカルimport
-    from src.services import warning_service
+    from src.services import instruction_scope_service, warning_service
     from src.services.pin_service import _transfer_pins_with_conn
 
     _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
@@ -452,6 +452,7 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
                 f"Circular supersedes detected: adding {source_id}→{target_id} "
                 f"would create a cycle"
             )
+        instruction_scope_service.check_supersede_with_conn(conn, source_id, target_id)
 
         conn.execute(
             "INSERT OR IGNORE INTO decision_supersedes (source_id, target_id, kind) VALUES (?, ?, 'replaces')",
