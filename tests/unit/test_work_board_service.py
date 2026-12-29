@@ -314,14 +314,40 @@ def test_resolve_condition_refuses_a_closed_goal_instead_of_reporting_success(db
     _goal(aid, "closed1", [{"statement": "見る", "actor": "human"}, {"statement": "作る", "actor": "claude"}])
     conditions = _board()[aid]["goal"]["conditions"]
     goal_id = _goal_id(aid)
-    goal_service.update_goal(goal_id, changes=[
-        {"op": "set", "id": c["id"], "state": "satisfied", "note": "済んだ"} for c in conditions
-    ])
-    assert "error" not in goal_service.judge_goal(goal_id, "achieved", note="もう十分")
+    assert "error" not in goal_service.judge_goal(goal_id, "failed", note="やめた")
 
     result = wb.resolve_condition(conditions[0]["id"], "satisfied", "見た")
 
     assert result["error"]["code"] == "CONFLICT"
+    assert ask_service.get_asks(status=None)["asks"] == []
+
+
+def test_a_wait_the_person_marks_done_on_the_board_counts_as_answered(db):
+    aid = _act("見てもらう", status="in_progress")
+    condition_id = _single_condition(aid, "board-answer", {"statement": "色を決める", "actor": "human"})
+
+    result = wb.resolve_condition(condition_id, "satisfied", "青で")
+
+    assert "unconfirmed_conditions" not in result
+    assert result["goal"]["label"] == "judge_ready"
+    [ask] = ask_service.get_asks(status=None)["asks"]
+    assert (ask["question"], ask["answer_body"], ask["status"], ask["decided_by"]) == (
+        "色を決める", "青で", "dismissed", "human",
+    )
+    assert "error" not in goal_service.judge_goal(_goal_id(aid), "achieved")
+
+
+def test_a_wait_closed_with_only_a_note_is_claudes_to_bind(db):
+    aid = _act("見てもらう", status="in_progress")
+    condition_id = _single_condition(aid, "note-only", {"statement": "色を決める", "actor": "human"})
+    goal_service.update_goal(_goal_id(aid), changes=[
+        {"op": "set", "id": condition_id, "state": "satisfied", "note": "青でと言われた"}
+    ])
+
+    stop = _board()[aid]["stop"]
+
+    assert (stop["kind"], stop["holder"]) == ("judge", "claude")
+    assert "未確認" in stop["reason"]
 
 
 def test_resting_relatives_are_not_counted_when_resting_is_hidden(db):

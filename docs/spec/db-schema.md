@@ -601,7 +601,8 @@ goalの終わりを判定する材料の1行。真偽が付く文、担い手（
 補足:
 - `statement`は作成後に変えない。書き換えは「waivedにして新規追加」で表す（旧行を消さない）
 - `bound_type`/`bound_id`はactivity/decision/ask/log/materialへの多相参照で、FKは張らない（束縛先の実在はアプリ層で確認する。削除経路が無いため、束縛先の消失はretract・置き換え・ask取り下げの書き込み経路でのみ起こる）
-- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）
+- 束縛は条件が指す記録の唯一のポインタで、「何がこの待ちを閉じたか」も束縛で表す（閉じた記録を指す別の列は持たない。2本のポインタが食い違いうるため）。add_logs/add_decisionsの`resolves`は条件をsatisfiedにすると同時に束縛を新しいlog/decisionへ向ける。log/material束縛は、記録が実在し取り消されていなければ済、消えた・取り消されたら崩れと読み出し時に導出する（decisionと同じく、充足済み条件の崩れはjudge_goalのachievedを拒む）。人の条件は、記録のretractと同じ書き込みでopenに戻して束縛を外すので、崩れとしては残らない
+- 人の条件が`satisfied`でも、答えの入ったaskか記録（decision/log/material）に束縛されていなければ「人の答え未確認」と読み出し時に導く（列は持たない）。judge_goalのachievedを拒む
 - `checked_at`/`checked_by`は、誰かが待ちを最後に確認した（まだ待ちと確かめた、または状態を変えた）時刻と主体（claude=セッション自身、human=人間本人の確認をセッションが代わりに記録）。両方を一緒に書くことはサービス層で守る。judge_goalが判定時に残りのopenの条件をwaivedにするときも、状態を変えた確認として判定の時刻と判定者（session→claude、human→human）を書く。要確認（recheck）は`updated_at`と`checked_at`の遅い方から数える。待ち始めからの経過日数（get_overview・audit_workflow）は従来どおり`updated_at`から数える
 - `state='satisfied'`は`last_satisfied_at`必須、`state='waived'`は`note`必須をCHECK制約で強制する
 - `goal_id`はON DELETE CASCADE（goalsが消えれば条件も消える。ただしgoalsを削除する経路は今のコードに無い）
@@ -776,7 +777,14 @@ hint_serviceが自動で発火に伴い付与する日次クールダウンの�
 - `unreachable_reason`は、人の声の決定を書いた時点で、相手の作業に止まっていても起こせる窓が無かった理由: `no_window`（入った窓が無い）・`window_closed`（閉じた）・`headless`（無人実行の窓）・`no_hook`（hookの無いつなぎ方かCodexの窓）・`waiter_expired`（待機の上限を過ぎて使われていない窓）・`not_waiting`（待機しておらず、10分以上使われていない窓。中断で止まったか、長い処理の途中）。起こせる窓が1つでもあればNULL。生きた窓がいない3つの場合は`missed_cause='no_live_window'`も付く
 - `answered_in_conversation_at`は、返事の道具を使わずに人との会話で答えた窓が、後の呼び出しで付けた印。付けられるのは警告が届いた窓だけ。`verdict`・`replied_at`は空のままで、伝えたことは`reason`、付けた窓は`replied_session_id`に持つ。以後は返事待ちに出さない
 
-関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake
+- `off_target`は、返事が「当たっていない」（関係ない作業に当たった警告）の印。`verdict`は`compatible`のまま持つので、両立するかだけを見る読み手は変えなくてよい
+- `match_kind`は、相手の欄を見つけた条件: `line`（同じ線の作業）・`superseded`（置き換える決定の作業）・`near`（記録の近さ）。人の指示で止めた行と、この列を足す前の行はNULL
+- `window_kind`は、書いた・届いた・返した・閉じた窓のうち最後に分かったものの種類: `claude_code`・`headless`・`codex`・`remote`（リモートサーバーに起動器でつないだ窓）・`unlisted`（`sessions`に無い窓）・`unidentified`（窓の識別が無い呼び出し）・`other`。まだ誰にも届いていない相手の欄はNULL
+- `last_shown_at`は返事待ちを最後に見せた時刻（1分に1回まで書く）。`read_at`は、届いた後にその窓が始めたCALMの呼び出しがあった時刻（読まれた印）。どちらも無返事の結末を分けるために使う
+- `missed_cause`には、返事不明の`unknown_no_identity`・`unknown_unlisted`・`unknown_codex_closed`（台帳には積まない）と、読まれた印の無いまま閉じた`no_read_mark`もある。返事不明と`no_live_window`の行は、後から窓に届いてその窓がターンを終えれば、その結末に書き換える
+- `obsolete_*`は、返事の無いまま元の決定が取り下げられた（`retracted`）・置き換えられた（`superseded`）時刻と理由。`missed_*`は残す。取り下げや置き換えが戻ればNULLに戻す。人の止める指示の行（`human_words`）は、置き換えでは付けず、取り下げでだけ付ける
+
+関連 migration: 0107_add_warnings, 0108_warnings_asked_human, 0109_stop_notice, 0114_warnings_wake, 0123_warning_outcomes
 
 カラム一覧・インデックス: `db-schema-tables.md` の `warnings` 節参照。
 

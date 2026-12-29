@@ -49,6 +49,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
 
@@ -1055,30 +1056,9 @@ def open_asks_answered_by(
     }
     every_word = set().union(*record_words.values())
 
-    candidates: list[tuple[int, str, dict[str, str]]] = []
-    rows = conn.execute(
-        "SELECT id, question FROM asks WHERE status = 'open' ORDER BY id DESC LIMIT ?",
-        (_SETTLES_SCAN_MAX,),
-    )
-    for row in rows:
-        line = _strip_work_head(_question_line(row[1]))
-        words: dict[str, str] = {}
-        for c in _concepts(line):
-            words.setdefault(c.lower(), c)
-        if len(every_word.intersection(words)) >= _MIN_MATCHED:
-            candidates.append((row[0], line, words))
-    if not candidates:
-        return {}
-
     index = _index_for(conn)
-    if index.total == 0:
-        return {}
     result: dict[tuple[str, int], list[dict]] = {}
-    for ask_id, line, words in candidates:
-        own = [c for c in words.values() if not index.is_stop(c)]
-        rare = {c for c in own if not index.is_common(c)}
-        if len(rare) < _MIN_MATCHED:
-            continue
+    for ask_id, line, own, rare in _waiting_asks_sharing(conn, index, every_word):
         plan = _Plan(own=own, subject=[], rare=rare, all_concepts=own)
         for record, rwords in record_words.items():
             matched = [c for c in own if c in rare and c.lower() in rwords]
@@ -1099,6 +1079,53 @@ def open_asks_answered_by(
         for a in asks:
             a.pop("_score")
     return result
+
+
+def _waiting_asks_sharing(
+    conn: sqlite3.Connection, index: _Index, words: set[str]
+) -> list[tuple[int, str, list[str], set[str]]]:
+    """答えを待っているaskのうち、words（小文字）と語が2つ以上重なり、珍しい語を2つ以上持つもの。
+
+    人が窓に戻ったので下げたばかりのaskも、答えはまだ確かめていないので含める（1日以内）。
+    各要素は (ask id, 問いの1行, 止め語を除いた語, そのうち珍しい語)。
+    """
+    if index.total == 0:
+        return []
+    rows = conn.execute(
+        "SELECT id, question FROM asks WHERE kind = 'ask' AND (status = 'open' OR (status = 'withdrawn' "
+        "AND withdraw_reason = ? AND withdrawn_at >= datetime('now', '-1 day'))) ORDER BY id DESC LIMIT ?",
+        (USER_RETURNED_REASON, _SETTLES_SCAN_MAX),
+    )
+    found = []
+    for row in rows:
+        line = _strip_work_head(_question_line(row[1]))
+        concepts: dict[str, str] = {}
+        for c in _concepts(line):
+            concepts.setdefault(c.lower(), c)
+        if len(words.intersection(concepts)) < _MIN_MATCHED:
+            continue
+        own = [c for c in concepts.values() if not index.is_stop(c)]
+        rare = {c for c in own if not index.is_common(c)}
+        if len(rare) >= _MIN_MATCHED:
+            found.append((row[0], line, own, rare))
+    return found
+
+
+def waiting_asks_near(conn: sqlite3.Connection, text: str) -> list[int]:
+    """文と珍しい語を2つ以上共有する、答えを待っているaskのid。近い順。
+
+    人の発言が答えになっていそうな問いを、窓に見せるために使う。答えかどうかは読んだ側が決める。
+    """
+    words = {c.lower() for c in _concepts(text)}
+    if len(words) < _MIN_MATCHED:
+        return []
+    index = _index_for(conn)
+    scored = []
+    for ask_id, _line, own, rare in _waiting_asks_sharing(conn, index, words):
+        matched = [c for c in own if c in rare and c.lower() in words]
+        if len(matched) >= _MIN_MATCHED:
+            scored.append((sum(index.idf(c) for c in matched), ask_id))
+    return [ask_id for _score, ask_id in sorted(scored, reverse=True)]
 
 
 def _question_line(question: str) -> str:

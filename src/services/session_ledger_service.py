@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -199,13 +200,15 @@ def mark_ended(session_id: str, reason: Literal["unregister", "ttl", "stale_on_s
     finally:
         conn.close()
     try:
-        _count_unanswered_on_close(session_id)
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            count_on_close(conn, session_id, expired=reason != "unregister")
+            conn.commit()
     except Exception:
         logger.warning("count unanswered warnings on session close failed", exc_info=True)
 
 
-def _count_unanswered_on_close(session_id: str) -> None:
-    """閉じた窓が返さなかった警告を数える。同じ作業にほかの生きた窓がいれば、作業宛ての分はその窓に残す。
+def count_on_close(conn: sqlite3.Connection, session_id: str, *, expired: bool) -> None:
+    """閉じた窓が返さなかった警告を数える（commit は呼び出し元）。expired は心拍の期限で閉じたこと。同じ作業にほかの生きた窓がいれば、作業宛ての分はその窓に残す。
 
     殺された窓の行は心拍の期限まで ended_at が空のまま残る。ended_at だけで見ると、その行のせいで
     作業宛ての分を数えずに飛ばすので、心拍の期限と、同じマシンの行ならCLIのプロセスが生きているかも見る。
@@ -213,21 +216,16 @@ def _count_unanswered_on_close(session_id: str) -> None:
     from src.services import warning_service
     from src.services.ask_handover_service import live_session_rows
 
-    conn = get_connection(load_vec=False)
-    try:
-        row = conn.execute("SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        activity_id = row[0] if row else None
-        if activity_id is not None:
-            live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
-            if any(not _cli_dead_here(pid, host) for sid, pid, host in conn.execute(
-                "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
-                (activity_id,),
-            ) if sid in live):
-                activity_id = None
-        warning_service.count_unanswered(conn, [session_id], activity_id, closing=True)
-        conn.commit()
-    finally:
-        conn.close()
+    row = conn.execute("SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    activity_id = row[0] if row else None
+    if activity_id is not None:
+        live = {r[0] for r in live_session_rows(conn) if r[1] == activity_id and r[0] != session_id}
+        if any(not _cli_dead_here(pid, host) for sid, pid, host in conn.execute(
+            "SELECT session_id, cli_pid, host FROM sessions WHERE last_checkin_activity_id = ? AND ended_at IS NULL",
+            (activity_id,),
+        ) if sid in live):
+            activity_id = None
+    warning_service.count_unanswered(conn, [session_id], activity_id, closing=True, expired=expired)
 
 
 def _cli_dead_here(cli_pid: int | None, host: str | None) -> bool:

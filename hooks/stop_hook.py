@@ -145,7 +145,10 @@ def main() -> None:
         if in_skill_span:
             state.reset_block_count()
             harness.emit_approve(approve_message or "Skill Span中のためチェックをスキップします。")
-            _safe_post_approve(state, all_events, transcript_path, session_id=session_id)
+            _safe_post_approve(
+                state, all_events, transcript_path, session_id=session_id,
+                last_message=data.get("last_assistant_message"),
+            )
             return
 
         # 6. check-in判定
@@ -176,6 +179,7 @@ def main() -> None:
             state, all_events, transcript_path, current_turn,
             run_nudges=True,
             session_id=session_id,
+            last_message=data.get("last_assistant_message"),
         )
 
     except Exception as e:
@@ -367,13 +371,16 @@ def _safe_post_approve(
     *,
     run_nudges: bool = False,
     session_id: str | None = None,
+    last_message: str | None = None,
 ) -> None:
     """approve出力後の状態更新。例外はstderrログのみ（double-output防止）。
 
     各処理は独立したtryブロックで囲み、一方の失敗が他方を阻害しないようにする。
     """
     try:
-        _update_state_on_approve(state, events, transcript_path, session_id=session_id)
+        _update_state_on_approve(
+            state, events, transcript_path, session_id=session_id, last_message=last_message
+        )
     except Exception as e:
         print(
             f"stop_hook.py post-approve error (state): {e}\n{traceback.format_exc()}",
@@ -393,8 +400,9 @@ def _update_state_on_approve(
     state: HookState, events: list[dict], transcript_path: str,
     *,
     session_id: str | None = None,
+    last_message: str | None = None,
 ) -> None:
-    """approve時の状態更新（heartbeat）"""
+    """approve時の状態更新（heartbeat、返らない警告の数え、答えに結ばれなかった問いの戻し）"""
     # heartbeat更新
     activity_id = state.get_checked_in_activity()
     if activity_id is not None:
@@ -402,11 +410,23 @@ def _update_state_on_approve(
     # 返事を書かないままターンを終えた警告を、返らない警告として数える（画面には何も出さない）。
     # 最後の出力で人に頼みを出していれば、その本文を渡して「人に問うた」と見分けさせる
     if session_id:
+        request = None
         try:
-            from hooks.absent_ask_hook import extract_request, last_assistant_text
+            from hooks.absent_ask_hook import (
+                extract_request,
+                last_assistant_text,
+                restore_unanswered,
+            )
+
+            request = extract_request(last_message or last_assistant_text(transcript_path))
+            state.set_last_request(request)
+            restore_unanswered(session_id)
+        except Exception as e:
+            print(f"stop_hook.py restore unanswered asks error: {e!r}", file=sys.stderr)
+        try:
             from src.services.warning_service import count_unanswered_for_cli
 
-            count_unanswered_for_cli(session_id, activity_id, extract_request(last_assistant_text(transcript_path)))
+            count_unanswered_for_cli(session_id, activity_id, request)
         except Exception as e:
             print(f"stop_hook.py count unanswered warnings error: {e!r}", file=sys.stderr)
 
