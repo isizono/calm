@@ -20,6 +20,7 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -33,6 +34,8 @@ from src.infra.session_identity import ancestor_pids, nearest_agent_cli_pid
 logger = logging.getLogger(__name__)
 
 GIT_TIMEOUT_SEC = 2.0
+# Windowsでgitを呼ぶたびにコンソールの窓が開かないようにする（CREATE_NO_WINDOW）
+_NO_WINDOW_FLAGS = 0x08000000 if sys.platform == "win32" else 0
 # 集め直しの間隔の下限（ツール呼び出しのたびにgitを呼ばない）
 REFRESH_INTERVAL_SEC = 15.0
 # 中身が変わらなくても送り直す間隔
@@ -47,11 +50,14 @@ def run_git(cwd: str, args: list[str]) -> str | None:
         result = subprocess.run(
             ["git", *args],
             cwd=cwd,
+            # launcherのstdinはMCPの入力なので、子に渡さない
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=GIT_TIMEOUT_SEC,
+            creationflags=_NO_WINDOW_FLAGS,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
         )
     except (OSError, subprocess.TimeoutExpired):

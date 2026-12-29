@@ -1,4 +1,4 @@
-"""migration 0106_add_session_notes のテスト
+"""migration 0117_add_session_notes のテスト
 
 - 適用前: session_notes が無い。session_mark_counters の名前は4つだけ
 - 適用後: session_notes と索引ができ、session_mark_counters の既存の行はそのまま残り、
@@ -16,9 +16,9 @@ from src.db import MIGRATIONS_DIR, _VecSQLiteBackend
 from test_migrations.conftest import db_before_migration
 
 
-def _apply_migration_0106(db_path: str) -> None:
+def _apply_migration_0117(db_path: str) -> None:
     backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{db_path}"), default_migration_table)
-    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0106")])
+    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0117")])
     with backend.lock():
         backend.apply_migrations(only)
     backend.connection.close()
@@ -33,7 +33,7 @@ def _note(conn, key: str, **over) -> None:
 
 
 def test_creates_notes_and_keeps_counter_rows():
-    with db_before_migration("0106") as db_path:
+    with db_before_migration("0117") as db_path:
         conn = sqlite3.connect(db_path)
         conn.execute(
             "INSERT INTO session_mark_counters (day, harness, name, count) VALUES ('2026-12-16', 'codex', 'marks_written', 4)"
@@ -46,7 +46,7 @@ def test_creates_notes_and_keeps_counter_rows():
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'session_notes'").fetchone() is None
         conn.close()
 
-        _apply_migration_0106(db_path)
+        _apply_migration_0117(db_path)
 
         conn = sqlite3.connect(db_path)
         try:
@@ -54,7 +54,7 @@ def test_creates_notes_and_keeps_counter_rows():
                 ("2026-12-16", "codex", "marks_written", 4)
             ]
             for name in (
-                "matched_strong", "matched_medium", "notes_queued", "notes_delivered", "urgent_asks",
+                "matched_strong", "matched_medium", "notes_queued", "notes_delivered",
                 "match_failed", "deliver_failed", "jobs_dropped",
             ):
                 conn.execute(
@@ -74,8 +74,8 @@ def test_creates_notes_and_keeps_counter_rows():
 
 
 def test_notes_constraints():
-    with db_before_migration("0106") as db_path:
-        _apply_migration_0106(db_path)
+    with db_before_migration("0117") as db_path:
+        _apply_migration_0117(db_path)
         conn = sqlite3.connect(db_path)
         try:
             _note(conn, "a1|a2|file|o/r")

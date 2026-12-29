@@ -12,13 +12,15 @@
 
 - 同じ組（自分の作業・相手の作業・目印の種類と指紋。作業が無ければセッションで代用）では
   1回だけ積む（pair_key の一意制約）。接続IDが変わっても作業が同じなら鳴り直さない
-- 1回の応答に PER_RESPONSE_MAX 件、1セッション1日（UTC）PER_DAY_MAX 件まで届ける。
+- 1回の応答に PER_RESPONSE_MAX 件、1セッション1日（UTC）PER_DAY_MAX 件まで届ける（急ぎを除く）。
   あふれた分は次の呼び出しへ回し、日の上限を超えた分は capped にして届けない
   （その一致は check_in の名簿 nearby_sessions の reasons に出る）
 - 相手は1時間以内に動いた、終わっていないセッションだけ。積んだ後に相手が止まったり
   終わったりしたら「さっきまで」と書いて届ける
-- 急ぎ（どちらかの作業か、もとになったログに incident・outage・障害 のタグ）は ask にも
-  1件積む（同じ組の知らせは1回だけなので、askも組ごとに1件）
+- 急ぎ（どちらかの作業か、もとになったログに incident・outage・障害 のタグ）は相手にも積み、
+  両方のセッションに、相手が誰か・どう話すか・どちらが続けるかを2者で決めて残すことを
+  知らせる。人の受け箱（ask）には積まない。人に聞くのは方針や望みが要るときだけで、
+  それは知らせを受けたセッションが判断する。急ぎは日の上限で捨てない
 - 接続IDの無いリモートは受け手を区別できないので、作業・日付ごとに1回だけ、その作業への
   check_inの応答で渡す（anon_notes_for_checkin）
 - 接続IDの変わったリモートの、未配達の知らせは、同じ作業にcheck_inした新しい行へ
@@ -58,7 +60,6 @@ COUNTER_MATCHED_STRONG = "matched_strong"
 COUNTER_MATCHED_MEDIUM = "matched_medium"
 COUNTER_NOTES_QUEUED = "notes_queued"
 COUNTER_NOTES_DELIVERED = "notes_delivered"
-COUNTER_URGENT_ASKS = "urgent_asks"
 # 突き合わせ・届けの失敗（黙って止まっていないかを見回りが読む）
 COUNTER_MATCH_FAILED = "match_failed"
 COUNTER_DELIVER_FAILED = "deliver_failed"
@@ -240,18 +241,46 @@ def flush_match_counts() -> None:
         conn.close()
 
 
+def _insert_note(
+    conn: sqlite3.Connection,
+    key: str,
+    recipient: tuple[str, int | None],
+    peer: tuple[str, int | None],
+    match: Match,
+    urgent: bool,
+) -> bool:
+    """知らせを1件積む。recipient・peer は (セッション, 作業)。同じ組がもうあれば積まずFalse。"""
+    return bool(
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO session_notes (
+                recipient_session_id, recipient_activity_id, peer_session_id, peer_activity_id,
+                strength, kind, fingerprint, label, pair_key, urgent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                *recipient, *peer, match.strength, match.kind, match.fingerprint[:600],
+                match.label[:300], key, 1 if urgent else 0,
+            ),
+        ).rowcount
+    )
+
+
 def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[str] = frozenset()) -> int:
     """そのセッションの目印を他の生きているセッションと突き合わせ、強い一致を知らせとして積む。
 
     urgent_fingerprints: いま書いたログに急ぎのタグがあったとき、そのログから抜いた
     error・resource の指紋（その目印での一致を急ぎにする）。
 
+    急ぎの一致は相手宛てにも積む（誰が続けるかを2者で決めるには、両方が知っている必要がある）。
+    急ぎでない一致は、突き合わせたセッション（後から来た方）にだけ積む。
+
     新しく積むものが無ければ書き込みのトランザクションを開かない。
 
     Returns:
-        新しく積んだ知らせの数。
+        新しく積んだ知らせの数（相手宛ての分を含む）。
     """
-    queued: list[tuple[Peer, Match, bool]] = []
+    queued: list[tuple[str, str | None]] = []  # (宛先, 宛先のランタイム)
     row: sqlite3.Row | None = None
     conn = _matcher_connection()
     try:
@@ -291,32 +320,28 @@ def match_and_queue(session_id: str, urgent_fingerprints: frozenset[str] | set[s
                 or peer.activity_id in urgent_acts
                 or (match.kind in ("error", "resource") and match.fingerprint in urgent_fingerprints)
             )
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO session_notes (
-                    recipient_session_id, recipient_activity_id, peer_session_id, peer_activity_id,
-                    strength, kind, fingerprint, label, pair_key, urgent)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session_id, activity_id, peer.session_id, peer.activity_id, match.strength,
-                    match.kind, match.fingerprint[:600], match.label[:300], key, 1 if urgent else 0,
-                ),
+            if _insert_note(conn, key, (session_id, activity_id), (peer.session_id, peer.activity_id), match, urgent):
+                queued.append((session_id, row["harness"]))
+            if urgent:
+                back_key = pair_key(peer.activity_id, peer.session_id, activity_id, session_id, match)
+                if back_key == key:  # 同じ作業にいる2つは作業で数えると鍵が同じになる
+                    back_key = f"{key}|{_ref(None, peer.session_id)}"
+                if _insert_note(
+                    conn, back_key, (peer.session_id, peer.activity_id), (session_id, activity_id), match, urgent
+                ):
+                    queued.append((peer.session_id, peer.harness))
+        for recipient_harness in {h for _, h in queued}:
+            session_marks_service._bump(
+                conn, recipient_harness, COUNTER_NOTES_QUEUED, sum(1 for _, h in queued if h == recipient_harness)
             )
-            if cur.rowcount:
-                queued.append((peer, match, urgent))
-        session_marks_service._bump(conn, row["harness"], COUNTER_NOTES_QUEUED, len(queued))
         _flush_counts(conn)
         conn.commit()
     except Exception:
         conn.rollback()
         session_marks_service.bump_counter(row["harness"] if row is not None else None, COUNTER_MATCH_FAILED)
         raise
-    if queued:
-        _index.add(session_id)
-    for peer, match, urgent in queued:
-        if urgent:
-            _file_urgent_ask(session_id, row["harness"], activity_id, row["activity_title"], peer, match)
+    for recipient, _ in queued:
+        _index.add(recipient)
     _maybe_cleanup()
     return len(queued)
 
@@ -338,65 +363,6 @@ def after_log_marks(session_id: str, texts: list[str], tags: list[str]) -> int:
     return match_and_queue(session_id, urgent)
 
 
-def _domain_tags(conn: sqlite3.Connection, activity_id: int) -> list[str]:
-    return [
-        f"domain:{r[0]}"
-        for r in conn.execute(
-            "SELECT t.name FROM activity_tags at JOIN tags t ON t.id = at.tag_id "
-            "WHERE at.activity_id = ? AND t.namespace = 'domain' ORDER BY t.name",
-            (activity_id,),
-        )
-    ]
-
-
-def _open_activity(conn: sqlite3.Connection, activity_id: int | None) -> bool:
-    if activity_id is None:
-        return False
-    row = conn.execute("SELECT status FROM activities WHERE id = ?", (activity_id,)).fetchone()
-    return row is not None and row["status"] != "completed"
-
-
-def _file_urgent_ask(
-    recipient_session_id: str | None,
-    harness: str | None,
-    activity_id: int | None,
-    activity_title: str | None,
-    peer: Peer,
-    match: Match,
-) -> None:
-    """急ぎの一致を ask にも1件積む。止める作業は宛先の作業（無ければ相手の作業）。"""
-    from src.services import ask_service
-
-    conn = get_connection(load_vec=False)
-    try:
-        blocks = activity_id if _open_activity(conn, activity_id) else peer.activity_id
-        if blocks is None or not _open_activity(conn, blocks):
-            return
-        tags = _domain_tags(conn, blocks)
-    finally:
-        conn.close()
-    if not tags:
-        return
-    own = f"「{activity_title}」" if activity_title else "この作業"
-    their = f"「{peer.activity_title}」" if peer.activity_title else "作業を登録していないセッション"
-    question = (
-        f"{own}と{their}で、同じ障害らしきもの（{_what_label(match)}）を同時に扱っています。"
-        "どちらで対応を続けるか決めてください。"
-    )
-    context = f"{_who(peer.harness, peer.host)}が{_what(match)}。もう一方の作業の記録を読んでから決めてください。"
-    try:
-        result = ask_service.add_ask(
-            question[:500], [blocks], tags, context=context, session_id=recipient_session_id
-        )
-    except Exception:
-        logger.warning("urgent shared-awareness ask failed", exc_info=True)
-        return
-    if "error" in result:
-        logger.warning("urgent shared-awareness ask rejected: %s", result["error"])
-        return
-    session_marks_service.bump_counter(harness, COUNTER_URGENT_ASKS)
-
-
 # --- 届ける ----------------------------------------------------------------
 
 
@@ -404,16 +370,6 @@ def _who(harness: str | None, host: str | None) -> str:
     runtime = _HARNESS_NAMES.get(harness or "", harness)
     base = f"{runtime}のセッション" if runtime else "別のセッション"
     return f"{base}（{host}）" if host else base
-
-
-def _what_label(match: Match) -> str:
-    if match.kind == "file":
-        return f"ファイル{match.label}"
-    if match.kind == "error":
-        return f"エラー {match.label[:60]}"
-    if match.kind == "resource":
-        return f"外部リソース {match.label}"
-    return "作業"
 
 
 def _what(match: Match) -> str:
@@ -426,6 +382,18 @@ def _what(match: Match) -> str:
     return "同じ作業にcheck_inしている"
 
 
+# 急ぎの知らせの2行目。どちらが続けるかはセッション同士で決める
+_URGENT_ACTIVE = (
+    "どちらが対応を続けるかは相手のセッションと決める。get_sessionsで相手の行を見つけて直接話し"
+    "（SendMessage）、使えない・届かないならboardのトピックで話して、決めたことをログに残す。"
+    "人に聞くのは、方針や人の望みが要るときだけ。"
+)
+_URGENT_STOPPED = (
+    "相手は止まっているので、残っている記録を読み、対応を引き取ることをログに残してから続ける。"
+    "人に聞くのは、方針や人の望みが要るときだけ。"
+)
+
+
 def format_note(
     *,
     harness: str | None,
@@ -436,7 +404,10 @@ def format_note(
     peer_active: bool,
     urgent: bool,
 ) -> str:
-    """知らせの1件（1〜2行）。内部の識別子（番号・セッションID）は出さない。"""
+    """知らせの1件（1〜2行）。内部の識別子（番号・セッションID）は出さない。
+
+    急ぎの2行目は、どちらが続けるかを相手のセッションと決めて残すことを促す。
+    """
     head = "共有意識（急ぎ）" if urgent else "共有意識"
     where = f"「{activity_title}」で" if activity_title else ""
     if not peer_active:
@@ -448,7 +419,10 @@ def format_note(
     else:
         when = f"{idle_min}分前に動いた"
     tail = "中身はその作業の記録へ。" if activity_title else ""
-    return f"{head}: {_who(harness, host)}が{where}{_what(match)}。{when}。{tail}"
+    text = f"{head}: {_who(harness, host)}が{where}{_what(match)}。{when}。{tail}"
+    if urgent:
+        text += "\n" + (_URGENT_ACTIVE if peer_active else _URGENT_STOPPED)
+    return text
 
 
 _PENDING_SQL = f"""
@@ -489,7 +463,7 @@ def deliver(session_id: str) -> list[dict]:
     """そのセッション宛ての未配達の知らせを、上限まで取り出して届けた印を付ける。
 
     1回に PER_RESPONSE_MAX 件、その日（UTC）届けた数と合わせて PER_DAY_MAX 件まで。
-    日の上限に達したら残りは capped にする。未配達が残らなければ集合から外す。
+    日の上限に達したら残りは capped にする。急ぎは日の上限に関わらず届ける（先に並ぶ）。未配達が残らなければ集合から外す。
 
     Returns:
         届ける知らせ [{text, harness, host, activity_title, kind, label, idle_min, peer_active, urgent}]。
@@ -512,8 +486,10 @@ def deliver(session_id: str) -> list[dict]:
             "SELECT COUNT(*) FROM session_notes WHERE recipient_session_id = ? AND delivered_at >= ?",
             (session_id, _today()),
         ).fetchone()[0]
-        room = max(0, min(PER_RESPONSE_MAX, PER_DAY_MAX - delivered_today))
-        take = pending[:room]
+        # 急ぎが先に並ぶ（_PENDING_SQL）ので、先頭から取ればよい
+        take = [
+            r for i, r in enumerate(pending[:PER_RESPONSE_MAX]) if r["urgent"] or delivered_today + i < PER_DAY_MAX
+        ]
         claimed: set[int] = set()
         if take:
             ids = [r["id"] for r in take]
@@ -526,14 +502,15 @@ def deliver(session_id: str) -> list[dict]:
                     ids,
                 )
             }
-        rest = [r["id"] for r in pending[room:]]
-        if rest and delivered_today + len(claimed) >= PER_DAY_MAX:
+        rest = [r["id"] for r in pending[len(take):]]
+        over = [r["id"] for r in pending[len(take):] if not r["urgent"]]
+        if over and delivered_today + len(claimed) >= PER_DAY_MAX:
             conn.execute(
                 f"UPDATE session_notes SET capped_at = CURRENT_TIMESTAMP "
-                f"WHERE id IN ({','.join('?' * len(rest))}) AND delivered_at IS NULL",
-                rest,
+                f"WHERE id IN ({','.join('?' * len(over))}) AND delivered_at IS NULL",
+                over,
             )
-            rest = []
+            rest = [i for i in rest if i not in over]
         if claimed:
             harness_row = conn.execute(
                 "SELECT harness FROM sessions WHERE session_id = ?", (session_id,)

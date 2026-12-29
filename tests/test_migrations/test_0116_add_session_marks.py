@@ -1,4 +1,4 @@
-"""migration 0105_add_session_marks のテスト
+"""migration 0116_add_session_marks のテスト
 
 - 適用前: session_marks・session_mark_counters が無い
 - 適用後: 両方の表と索引ができ、既存の sessions の行はそのまま
@@ -15,9 +15,9 @@ from src.db import MIGRATIONS_DIR, _VecSQLiteBackend
 from test_migrations.conftest import db_before_migration
 
 
-def _apply_migration_0105(db_path: str) -> None:
+def _apply_migration_0116(db_path: str) -> None:
     backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{db_path}"), default_migration_table)
-    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0105")])
+    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0116")])
     with backend.lock():
         backend.apply_migrations(only)
     backend.connection.close()
@@ -28,7 +28,7 @@ def _tables(conn) -> set[str]:
 
 
 def test_creates_tables_and_keeps_sessions():
-    with db_before_migration("0105") as db_path:
+    with db_before_migration("0116") as db_path:
         conn = sqlite3.connect(db_path)
         assert {"session_marks", "session_mark_counters"} & _tables(conn) == set()
         conn.execute(
@@ -37,7 +37,7 @@ def test_creates_tables_and_keeps_sessions():
         conn.commit()
         conn.close()
 
-        _apply_migration_0105(db_path)
+        _apply_migration_0116(db_path)
 
         conn = sqlite3.connect(db_path)
         try:
@@ -52,8 +52,8 @@ def test_creates_tables_and_keeps_sessions():
 
 
 def test_constraints():
-    with db_before_migration("0105") as db_path:
-        _apply_migration_0105(db_path)
+    with db_before_migration("0116") as db_path:
+        _apply_migration_0116(db_path)
         conn = sqlite3.connect(db_path)
         try:
             conn.execute(

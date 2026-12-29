@@ -244,7 +244,8 @@ _REMOVED_SETTINGS: dict[str, str] = {
     ),
     "CALM_PEER_NUDGE_ENABLED": (
         "check_inの近傍・掲示板への投稿で他セッションを宛先候補に出す経路は廃止した。"
-        "近くのセッションはcheck_inのenv.nearby_sessionsに出る"
+        "近くのセッションはcheck_inのenv.nearby_sessionsに、同じものを触っている別のセッションは"
+        "次のツール呼び出しの応答の末尾の知らせに出る"
     ),
 }
 

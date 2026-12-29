@@ -1,6 +1,6 @@
--- Migration 0106: 同じものを触っている別のセッションの知らせ(session_notes)を積む表を足し、数え上げの名前を増やす
+-- Migration 0117: 同じものを触っている別のセッションの知らせ(session_notes)を積む表を足し、数え上げの名前を増やす
 --
--- depends: 0105_add_session_marks
+-- depends: 0116_add_session_marks
 -- destructive: session_mark_countersの名前のCHECKを広げるため新しい表へ全行を写したうえで旧表をDROP TABLEする（行はそのまま）
 --
 -- 背景:
@@ -23,11 +23,11 @@
 --                            （fingerprint はリポジトリ、label は件数と代表のファイル）
 --     pair_key               同じ組では1回だけにするための鍵（自分の作業・相手の作業・目印の種類と指紋。
 --                            作業が無ければセッションで代用）。一意
---     urgent                 incident・outage・障害のタグが付いた一致（askも1件積む）
+--     urgent                 incident・outage・障害のタグが付いた一致（相手のセッションにも積む）
 --     created_at / delivered_at  積んだ時刻・届けた時刻
 --     capped_at              1日の上限を超えて届けなかった時刻（その分は名簿の理由にだけ出る）
 --   session_mark_counters  name に matched_strong・matched_medium（突き合わせで見つけた一致の相手数）、
---                          notes_queued（積んだ数）、notes_delivered（届けた数）、urgent_asks（積んだask）、
+--                          notes_queued（積んだ数）、notes_delivered（届けた数）、
 --                          match_failed・deliver_failed（突き合わせ・届けの失敗）、jobs_dropped（書き手の
 --                          別スレッドの待ちがあふれて捨てた仕事）を足す
 
@@ -57,7 +57,7 @@ CREATE TABLE session_mark_counters_new (
   harness TEXT NOT NULL,
   name TEXT NOT NULL CHECK (name IN (
     'marks_written', 'cwd_unavailable', 'header_rejected', 'write_failed',
-    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks',
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered',
     'match_failed', 'deliver_failed', 'jobs_dropped')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
   PRIMARY KEY (day, harness, name)

@@ -1,6 +1,6 @@
--- Migration 0107: 数え上げ(session_mark_counters)の名前に cwd_read を足す
+-- Migration 0118: 数え上げ(session_mark_counters)の名前に cwd_read を足す
 --
--- depends: 0106_add_session_notes
+-- depends: 0117_add_session_notes
 -- destructive: session_mark_countersの名前のCHECKを広げるため新しい表へ全行を写したうえで旧表をDROP TABLEする（行はそのまま）
 --
 -- 背景:
@@ -16,7 +16,7 @@ CREATE TABLE session_mark_counters_new (
   harness TEXT NOT NULL,
   name TEXT NOT NULL CHECK (name IN (
     'marks_written', 'cwd_unavailable', 'cwd_read', 'header_rejected', 'write_failed',
-    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered', 'urgent_asks',
+    'matched_strong', 'matched_medium', 'notes_queued', 'notes_delivered',
     'match_failed', 'deliver_failed', 'jobs_dropped')),
   count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
   PRIMARY KEY (day, harness, name)

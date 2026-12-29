@@ -3,7 +3,7 @@
 台帳の行は session_ledger_service の書き込み関数と時刻をずらす直接のUPDATEで、
 目印は session_marks に直接入れて作る。積む（match_and_queue）・届ける（deliver）を
 実際に通し、同じ組で1回だけ・1回2件・1日5件・動いていない相手・終わった相手・
-急ぎのask・接続IDの無いリモート・リモートの引き継ぎ・別の接続の書き込みの検知を確かめる。
+急ぎを両方へ知らせること・接続IDの無いリモート・リモートの引き継ぎ・別の接続の書き込みの検知を確かめる。
 """
 import contextlib
 import re
@@ -183,33 +183,87 @@ class TestQueueAndDeliver:
 
 
 class TestUrgent:
-    def test_urgent_match_files_one_ask(self, temp_db):
+    def test_both_sessions_are_told_to_settle_it_between_themselves(self, temp_db):
         mine = _activity("決済の障害調査", tags=["domain:test", "incident"])
         theirs = _activity("決済APIの修正")
         _session("me", mine)
         _session("peer", theirs, harness="codex")
         _resource("me", "payments-api")
         _resource("peer", "payments-api")
-        assert session_notes_service.match_and_queue("me") == 1
-        asks = ask_service.get_asks(status="open")["asks"]
-        assert len(asks) == 1
-        question = asks[0]["question"]
-        assert "「決済の障害調査」と「決済APIの修正」" in question
-        assert not re.search(r"\d", question)
+        assert session_notes_service.match_and_queue("me") == 2
+        assert session_notes_service.get_index().has("peer")
         [note] = session_notes_service.deliver("me")
-        assert note["text"].startswith("共有意識（急ぎ）: ")
-        # 同じ組はもう積まないので、askも増えない
+        [back] = session_notes_service.deliver("peer")
+        assert note["urgent"] and back["urgent"]
+        first, second = note["text"].split("\n")
+        assert first.startswith("共有意識（急ぎ）: Codexのセッション（mac-mini）が「決済APIの修正」で")
+        assert back["text"].startswith("共有意識（急ぎ）: Claude Codeのセッション（mac-mini）が「決済の障害調査」で")
+        for word in ("相手のセッションと決める", "get_sessions", "SendMessage", "board", "ログに残す"):
+            assert word in second
+        assert back["text"].split("\n")[1] == second
+        # 内部の番号・識別子は出さない
+        assert not re.search(r"\d", second)
+        # 人の受け箱には積まない
+        assert ask_service.get_asks(status="open")["asks"] == []
+        # どちらから突き合わせても、同じ組はもう積まない
         assert session_notes_service.match_and_queue("me") == 0
-        assert len(ask_service.get_asks(status="open")["asks"]) == 1
-        assert _counters()[("claude_code", "urgent_asks")] == 1
+        assert session_notes_service.match_and_queue("peer") == 0
+        counters = _counters()
+        assert counters[("claude_code", "notes_queued")] == 1
+        assert counters[("codex", "notes_queued")] == 1
+
+    def test_both_sessions_on_the_same_activity_are_told(self, temp_db):
+        work = _activity("障害の対応", tags=["domain:test", "障害"])
+        _session("me", work)
+        _session("peer", work, harness="codex")
+        assert session_notes_service.match_and_queue("me") == 2
+        assert len(session_notes_service.deliver("me")) == 1
+        assert len(session_notes_service.deliver("peer")) == 1
+        assert session_notes_service.match_and_queue("peer") == 0
+
+    def test_stopped_peer_is_taken_over_not_negotiated_with(self, temp_db):
+        _session("me", _activity("A", tags=["domain:test", "outage"]))
+        _session("peer", _activity("B"))
+        _resource("me", "prod-db")
+        _resource("peer", "prod-db")
+        session_notes_service.match_and_queue("me")
+        session_ledger_service.mark_ended("peer", "unregister")
+        [note] = session_notes_service.deliver("me")
+        assert "引き取る" in note["text"]
+        assert "SendMessage" not in note["text"]
+
+    def test_urgent_is_not_dropped_by_the_daily_limit(self, temp_db):
+        _session("me", _activity("mine"))
+        for i in range(6):
+            _session(f"p{i}", _activity(f"peer work {i}"))
+            _resource(f"p{i}", f"bucket-{i}")
+            _resource("me", f"bucket-{i}")
+        assert session_notes_service.match_and_queue("me") == 6
+        assert [len(session_notes_service.deliver("me")) for _ in range(3)] == [2, 2, 1]
+        for i in range(3):
+            _session(f"u{i}", _activity(f"障害 {i}", tags=["domain:test", "incident"]))
+            _resource(f"u{i}", f"queue-{i}")
+            _resource("me", f"queue-{i}")
+        session_notes_service.match_and_queue("me")
+        delivered = [session_notes_service.deliver("me") for _ in range(3)]
+        assert [len(d) for d in delivered] == [2, 1, 0]
+        assert all(n["urgent"] for d in delivered for n in d)
 
     def test_urgent_tag_on_the_source_log(self, temp_db):
         _session("me", _activity("A"))
         _session("peer", _activity("B"))
         _resource("peer", "prod-db")
         queued = session_notes_service.after_log_marks("me", ["prod-db が落ちた"], ["domain:test", "res:prod-db", "outage"])
-        assert queued == 1
-        assert _sql("SELECT urgent FROM session_notes") == [(1,)]
+        assert queued == 2
+        assert _sql("SELECT recipient_session_id, urgent FROM session_notes ORDER BY 1") == [("me", 1), ("peer", 1)]
+
+    def test_ordinary_match_is_queued_only_for_the_later_session(self, temp_db):
+        _session("me", _activity("A"))
+        _session("peer", _activity("B"))
+        _resource("me", "prod-db")
+        _resource("peer", "prod-db")
+        assert session_notes_service.match_and_queue("me") == 1
+        assert _sql("SELECT recipient_session_id FROM session_notes") == [("me",)]
 
 
 class TestRemote:

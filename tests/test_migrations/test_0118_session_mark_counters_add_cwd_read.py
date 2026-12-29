@@ -1,4 +1,4 @@
-"""migration 0107_session_mark_counters_add_cwd_read のテスト
+"""migration 0118_session_mark_counters_add_cwd_read のテスト
 
 - 適用前: session_mark_counters は cwd_read を受け付けない
 - 適用後: 既存の行はそのまま残り、cwd_read を受け付け、知らない名前は断る
@@ -14,16 +14,16 @@ from src.db import MIGRATIONS_DIR, _VecSQLiteBackend
 from test_migrations.conftest import db_before_migration
 
 
-def _apply_migration_0107(db_path: str) -> None:
+def _apply_migration_0118(db_path: str) -> None:
     backend = _VecSQLiteBackend(parse_uri(f"sqlite:///{db_path}"), default_migration_table)
-    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0107")])
+    only = MigrationList([m for m in read_migrations(str(MIGRATIONS_DIR)) if m.id.startswith("0118")])
     with backend.lock():
         backend.apply_migrations(only)
     backend.connection.close()
 
 
 def test_accepts_cwd_read_and_keeps_counter_rows():
-    with db_before_migration("0107") as db_path:
+    with db_before_migration("0118") as db_path:
         conn = sqlite3.connect(db_path)
         conn.execute(
             "INSERT INTO session_mark_counters (day, harness, name, count) VALUES ('2026-12-16', 'codex', 'cwd_unavailable', 3)"
@@ -38,7 +38,7 @@ def test_accepts_cwd_read_and_keeps_counter_rows():
         conn.commit()
         conn.close()
 
-        _apply_migration_0107(db_path)
+        _apply_migration_0118(db_path)
 
         conn = sqlite3.connect(db_path)
         try:
