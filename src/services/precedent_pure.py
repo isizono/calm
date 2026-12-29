@@ -40,6 +40,8 @@ _LIST_HEADING_RE = re.compile(r"^(却下案|適用条件|適用外|隣接確認)
 _VERIFY_HEADING_RE = re.compile(r"^検証\s*[:：]\s*(.*)$")
 # 節本文の箇条書き項目
 _ITEM_RE = re.compile(r"^-\s+(.*)$")
+# 文書の見出し。資料では節の後ろに別の章が続くので、その章の箇条書きを節の項目に入れない
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}\s")
 
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # 7〜40 桁の hex 文字列（コミット SHA）。word boundary で区切って抽出する。
@@ -87,7 +89,7 @@ def parse_precedent_sections(reason: str) -> dict | None:
     """reason（または material の content）本文から定型節をパースする。
 
     行単位の状態機械で処理する。`^(却下案|適用条件|適用外|隣接確認)\\s*[:：]\\s*$`
-    （見出し行のみ）で節を開き、次の見出しか本文終端で閉じる。`^検証\\s*[:：]` は同一行に
+    （見出し行のみ）で節を開き、次の見出し（Markdown の `#` 見出しを含む）か本文終端で閉じる。`^検証\\s*[:：]` は同一行に
     内容を取り、行ごとに独立したアンカーとして扱う（複数行許容）。見出しのみの `検証:` は
     節を開き、続く箇条書き項目を 1 項目 1 アンカーとして扱う。見出しのコロンは半角・
     全角どちらも許容する。見出し行より前・節の外にあるテキストは自由記述本文として
@@ -190,6 +192,10 @@ def parse_precedent_sections(reason: str) -> dict | None:
                 f"near-miss heading '{near_hit}:' is not a recognized precedent "
                 f"section header (expected one of {SECTION_HEADERS})"
             )
+            continue
+
+        if _MARKDOWN_HEADING_RE.match(raw_line):
+            _close_section()
             continue
 
         if current_section is not None:

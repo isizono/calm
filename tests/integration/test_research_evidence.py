@@ -138,6 +138,9 @@ class TestQuestion:
     def test_complete_evidence_is_not_asked(self, window):
         assert KEY not in _add(source="公式ドキュメント", content=GOOD)
 
+    def test_bullets_of_a_later_chapter_are_not_evidence_lines(self, window):
+        assert KEY not in _add(source="公式ドキュメント", content=f"{GOOD}\n\n## 次にすること\n- 設定を変える\n- 担当に渡す")
+
     def test_names_what_a_line_lacks(self, window):
         text = _add(source="Web検索", content="検証:\n- Xは使えない / https://example.com/a")[KEY]
         assert "試したか記事の主張か・見た日" in text and "「Xは使えない" in text
@@ -212,6 +215,14 @@ class TestAge:
     @pytest.mark.parametrize("content", ["", "本文だけ", "検証: 目視", "検証: 目視 / 2026-13-45"])
     def test_no_line_without_a_real_date(self, content):
         assert research_service.age_line(content) is None
+
+    def test_a_chapter_added_later_does_not_change_the_age(self, window):
+        made = _add(source="公式ドキュメント", content=GOOD)["material_id"]
+        before = _call("get_material", material_id=made)[research_service.FRESHNESS_KEY]
+        _call("update_material", material_id=made, content="## 経緯\n- 2025-08-24 に話が出た", mode="append")
+        after = _call("get_material", material_id=made)
+        assert "2025-08-24" in after["content"]
+        assert after[research_service.FRESHNESS_KEY] == before
 
     def test_every_reading_response_carries_it(self, window):
         seen = datetime.now(UTC).date() - timedelta(days=10)
