@@ -76,7 +76,11 @@ jobs:
 
   merge:
     needs: [judge, e2e]
-    if: ${{ !cancelled() && needs.judge.outputs.merge == 'true' && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
+    # E2E を飛ばしてよいのは GitHub Actions の更新だけ
+    if: >-
+      !cancelled() && needs.judge.outputs.merge == 'true' &&
+      (needs.e2e.result == 'success' ||
+       (needs.e2e.result == 'skipped' && needs.judge.outputs.ecosystem == 'github_actions'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -89,15 +93,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          result=""
+          # PR の本文が書き換わると、同じ commit に Test が2つ走る。全部終わるまで待ち、
+          # 後の実行に置き換えられた cancelled 以外が1つでも失敗していれば取り込まない
+          result="wait"
           for _ in $(seq 80); do
-            result="$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$HEAD_SHA&event=pull_request" \
-              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
-            [[ "$result" == completed* ]] && break
+            result="$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
+              --jq '.workflow_runs
+                | if length == 0 or any(.status != "completed") then "wait"
+                  elif any(.conclusion != "success" and .conclusion != "cancelled") then "failed"
+                  elif any(.conclusion == "success") then "ok"
+                  else "cancelled" end')"
+            [ "$result" != wait ] && break
             sleep 30
           done
-          if [ "$result" != "completed success" ]; then
-            echo "::error::$HEAD_SHA の Test が通っていないので取り込みません: ${result:-実行が見つかりません}"
+          if [ "$result" != ok ]; then
+            echo "::error::$HEAD_SHA の Test が通っていないので取り込みません: $result"
             exit 1
           fi
 
