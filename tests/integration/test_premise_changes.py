@@ -10,7 +10,7 @@ import threading
 from http.client import BadStatusLine
 from urllib.error import URLError
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastmcp import Client
 
