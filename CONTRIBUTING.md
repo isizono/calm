@@ -140,6 +140,10 @@ uv run python scripts/lint_doc_cochange.py --base origin/main --head HEAD
 - レビューで直してほしい点があれば PR にコメントします。直したらコメントで知らせてください
 - 方向が合わない PR は、理由を添えて閉じることがあります。あなたの作業を否定するものではありません
 
+## Release
+
+GitHub release は `.github/workflows/release.yml` が出します。前の release から13日以上たっていて変更があるとき、月曜の定期実行が E2E（`scripts/release_e2e.py`）を通し、通ったら版の minor を1つ上げて公開します。公開を止めたい不具合があるときは、その issue に `release-blocker` ラベルを付けてください。
+
 ## AI エージェントと一緒に開発する場合
 
 Claude Code などのエージェントを使っての開発を歓迎します。[CLAUDE.md](CLAUDE.md) にエージェント向けの規約があり、人間が書く場合もコミット・ブランチ・PR の書き方は同じです。
