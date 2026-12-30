@@ -1,0 +1,160 @@
+name: Release
+
+# 2週間ごとの GitHub release。前の release から変更があれば E2E を通し、通ったときだけ公開する。
+# 版は前の release の minor を1つ上げる。別の版にしたいときは手で release を作れば、次はそこから数える。
+# 公開を止めたいときは、issue に release-blocker ラベルを付ける。
+on:
+  schedule:
+    # 毎週月曜 10:17 JST。前の release から13日以上たった回だけ出すので、間隔は2週間になる
+    - cron: "17 1 * * 1"
+  # 手で実行すると、間隔を待たずに出す
+  workflow_dispatch:
+  # この仕組み自体を変える PR では E2E まで走らせる。公開はしない
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release_e2e.py
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      previous: ${{ steps.plan.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          latest="$(gh api "repos/$REPO/releases/latest")"
+          previous="$(jq -r .tag_name <<<"$latest")"
+          if ! [[ "$previous" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            echo "::error::前の release のタグ $previous が X.Y.Z の形でないので、次の版を決められません"
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+          echo "previous=$previous" >>"$GITHUB_OUTPUT"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+          skip() {
+            echo "release=false" >>"$GITHUB_OUTPUT"
+            echo "公開しません: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          if [ "$EVENT" != pull_request ]; then
+            commits="$(git rev-list --count "$previous..$SHA")"
+            [ "$commits" -gt 0 ] || skip "$previous から変更がありません"
+
+            if [ "$EVENT" = schedule ]; then
+              published="$(jq -r .published_at <<<"$latest")"
+              days=$((($(date +%s) - $(date -d "$published" +%s)) / 86400))
+              [ "$days" -ge 13 ] || skip "$previous から ${days} 日しかたっていません"
+            fi
+
+            blockers="$(gh api "repos/$REPO/issues?labels=release-blocker&state=open" --jq 'map("#\(.number)") | join(" ")')"
+            if [ -n "$blockers" ]; then
+              echo "::error::release-blocker の付いた issue が開いています: $blockers"
+              exit 1
+            fi
+
+            # 同じコミットの Test が通っていること。実行中なら最大30分待つ
+            for _ in $(seq 60); do
+              result="$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$SHA&event=push" \
+                --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
+              [[ "$result" == completed* ]] && break
+              sleep 30
+            done
+            if [ "$result" != "completed success" ]; then
+              echo "::error::$SHA の Test が通っていません: ${result:-実行が見つかりません}"
+              exit 1
+            fi
+          fi
+
+          echo "release=true" >>"$GITHUB_OUTPUT"
+          echo "$previous の次の $version を $SHA から出します" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  e2e:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+          save-cache: false # 保存は test.yml の doc-gen-drift のみ
+          python-version: "3.12"
+
+      - name: Run release E2E
+        env:
+          SHA: ${{ github.sha }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          # 版ごとの venv を uv キャッシュと同じディスクに置く(test.yml の test-pyramid と同じ理由)
+          TMPDIR: ${{ runner.temp }}
+        run: python3 scripts/release_e2e.py . "$SHA" "$PREVIOUS"
+
+  publish:
+    needs: [plan, e2e]
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+        run: |
+          gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" \
+            --generate-notes --notes-start-tag "$PREVIOUS"
+
+  # 定期実行が止まったら issue で知らせる
+  notify:
+    needs: [plan, e2e, publish]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="定期リリースが止まった"
+          open="$(gh api "repos/$REPO/issues?state=open&per_page=100" --jq "[.[] | select(.title == \"$title\")] | length")"
+          if [ "$open" = 0 ]; then
+            gh api "repos/$REPO/issues" -f title="$title" -f body="公開せずに止まりました。原因は実行ログにあります: $RUN_URL" >/dev/null
+          else
+            echo "同じ題の issue が開いたままです"
+          fi
