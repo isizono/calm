@@ -139,13 +139,22 @@ def _public_url_guard(base_url: str) -> dict[str, Any]:
     明示した引数は環境変数 FASTMCP_HTTP_ALLOWED_* を上書きするため、その値も引き継ぐ。
     """
     url = urlsplit(base_url)
-    if not url.scheme or not url.hostname:
+    if url.scheme not in ("http", "https") or not url.hostname:
         raise SystemExit(f"CALM_BASE_URL は https://ホスト名 の形で書いてください: {base_url}")
     settings = fastmcp.settings
     return {
         "allowed_hosts": [*(settings.http_allowed_hosts or []), url.hostname],
         "allowed_origins": [*(settings.http_allowed_origins or []), f"{url.scheme}://{url.netloc}"],
     }
+
+
+def _serve(server: FastMCP) -> None:
+    server.run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=REMOTE_PORT,
+        **_public_url_guard(_require_calm_env("CALM_BASE_URL")),
+    )
 
 
 def _start_staleness_watchdog() -> None:
@@ -187,9 +196,4 @@ if __name__ == "__main__":
     server = create_remote_server()
     _start_staleness_watchdog()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")
-    server.run(
-        transport="streamable-http",
-        host="127.0.0.1",
-        port=REMOTE_PORT,
-        **_public_url_guard(_require_calm_env("CALM_BASE_URL")),
-    )
+    _serve(server)

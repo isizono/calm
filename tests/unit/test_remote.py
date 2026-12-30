@@ -264,23 +264,29 @@ class TestPublicUrlGuard:
 
     @pytest.fixture
     def post_mcp(self, monkeypatch):
-        """トンネル越しと同じく、localhostの口へ公開ホスト名のHostヘッダで POST する"""
+        """トンネル越しと同じく、localhostの口へ公開ホスト名のHostヘッダで POST する
+
+        検査が掛かるかどうかは server.run() の既定で決まるので、起動と同じ道で組んだアプリに送る。
+        """
+        import uvicorn
         from starlette.testclient import TestClient
 
-        from src.remote import _public_url_guard, create_remote_server
+        from src.remote import _serve, create_remote_server
 
-        base_url = "https://calm.example.invalid"
         monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
-        monkeypatch.setenv("CALM_BASE_URL", base_url)
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
         monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
         monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
-        app = create_remote_server().http_app(
-            transport="streamable-http",
-            host_origin_protection="auto",  # server.run() の既定。http_app() の既定では検査が掛からない
-            **_public_url_guard(base_url),
-        )
 
-        with TestClient(app, base_url="http://127.0.0.1:8001") as client:
+        apps = []
+
+        async def capture(self, sockets=None):
+            apps.append(self.config.app)
+
+        monkeypatch.setattr(uvicorn.Server, "serve", capture)
+        _serve(create_remote_server())
+
+        with TestClient(apps[0], base_url="http://127.0.0.1:8001") as client:
             yield lambda **headers: client.post("/mcp", json={}, headers=headers).status_code
 
     def test_public_host_reaches_authentication(self, post_mcp):
@@ -314,12 +320,13 @@ class TestPublicUrlGuard:
         assert guard["allowed_hosts"] == ["second.example", "calm.example.invalid"]
         assert guard["allowed_origins"] == ["https://second.example", "https://calm.example.invalid"]
 
-    def test_base_url_without_scheme_stops_startup(self):
-        """ホストを読み取れない公開URLは、起動の段で止める"""
+    @pytest.mark.parametrize("base_url", ["calm.example.invalid", "ftp://calm.example.invalid", "https://"])
+    def test_unreadable_base_url_stops_startup(self, base_url):
+        """公開URLとして読めない値は、起動の段で止める"""
         from src.remote import _public_url_guard
 
         with pytest.raises(SystemExit, match="CALM_BASE_URL"):
-            _public_url_guard("calm.example.invalid")
+            _public_url_guard(base_url)
 
 
 def test_start_staleness_watchdog_watches_project_root(monkeypatch):
