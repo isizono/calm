@@ -259,6 +259,76 @@ class TestRemoteHttpRoutes:
             assert client.post("/mcp", json={}).status_code == 401
 
 
+class TestPublicUrlGuard:
+    """localhostで待ち受けたまま、公開URLのホスト宛の要求だけを受け付ける"""
+
+    @pytest.fixture
+    def post_mcp(self, monkeypatch):
+        """トンネル越しと同じく、localhostの口へ公開ホスト名のHostヘッダで POST する
+
+        検査が掛かるかどうかは server.run() の既定で決まるので、起動と同じ道で組んだアプリに送る。
+        """
+        import uvicorn
+        from starlette.testclient import TestClient
+
+        from src.remote import _serve, create_remote_server
+
+        monkeypatch.setenv("CALM_ALLOWED_USERS", "alice")
+        monkeypatch.setenv("CALM_BASE_URL", "https://calm.example.invalid")
+        monkeypatch.setenv("GITHUB_CLIENT_ID", "dummy-id")
+        monkeypatch.setenv("GITHUB_CLIENT_SECRET", "dummy-secret")
+
+        apps = []
+
+        async def capture(self, sockets=None):
+            apps.append(self.config.app)
+
+        monkeypatch.setattr(uvicorn.Server, "serve", capture)
+        _serve(create_remote_server())
+
+        with TestClient(apps[0], base_url="http://127.0.0.1:8001") as client:
+            yield lambda **headers: client.post("/mcp", json={}, headers=headers).status_code
+
+    def test_public_host_reaches_authentication(self, post_mcp):
+        """公開ホスト名の要求はHost検査を通り、認証の401まで届く"""
+        assert post_mcp(host="calm.example.invalid") == 401
+        assert post_mcp(host="calm.example.invalid", origin="https://calm.example.invalid") == 401
+
+    def test_other_hosts_and_origins_are_refused(self, post_mcp):
+        """知らないHostは421、よそのOriginは403で断る"""
+        assert post_mcp(host="evil.example") == 421
+        assert post_mcp(host="calm.example.invalid", origin="https://evil.example") == 403
+
+    def test_port_and_path_are_dropped_from_host(self):
+        """ホスト名だけを許可し、Originはポートまで含める"""
+        from src.remote import _public_url_guard
+
+        assert _public_url_guard("https://calm.example.invalid:8443/base") == {
+            "allowed_hosts": ["calm.example.invalid"],
+            "allowed_origins": ["https://calm.example.invalid:8443"],
+        }
+
+    def test_env_allowlists_are_kept(self, monkeypatch):
+        """FASTMCP_HTTP_ALLOWED_* で足したホストとOriginも残る"""
+        import fastmcp
+
+        from src.remote import _public_url_guard
+
+        monkeypatch.setattr(fastmcp.settings, "http_allowed_hosts", ["second.example"])
+        monkeypatch.setattr(fastmcp.settings, "http_allowed_origins", ["https://second.example"])
+        guard = _public_url_guard("https://calm.example.invalid")
+        assert guard["allowed_hosts"] == ["second.example", "calm.example.invalid"]
+        assert guard["allowed_origins"] == ["https://second.example", "https://calm.example.invalid"]
+
+    @pytest.mark.parametrize("base_url", ["calm.example.invalid", "ftp://calm.example.invalid", "https://"])
+    def test_unreadable_base_url_stops_startup(self, base_url):
+        """公開URLとして読めない値は、起動の段で止める"""
+        from src.remote import _public_url_guard
+
+        with pytest.raises(SystemExit, match="CALM_BASE_URL"):
+            _public_url_guard(base_url)
+
+
 def test_start_staleness_watchdog_watches_project_root(monkeypatch):
     """リモートも陳腐化検知を回し、起動元のプロジェクトルートを見張る"""
     from pathlib import Path
