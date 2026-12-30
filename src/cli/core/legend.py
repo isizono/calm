@@ -98,7 +98,7 @@ KEY_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
             ("R", "rename"),
             ("m", "message its session"),
             ("/", "search"),
-            ("O", "old work"),
+            ("O", "old work (in Your tasks: old tasks)"),
             ("r", "reload"),
             ("h ?", "this help"),
             ("q", "quit"),

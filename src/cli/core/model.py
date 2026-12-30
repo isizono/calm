@@ -10,14 +10,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from src.cli.core import glyphs
-from src.cli.core.text import _parse_utc, plain_title, summarize
+from src.cli.core.text import parse_utc, plain_title, summarize
 from src.cli.core.work import (
     KIND_LABELS,
     RESTING_STATUSES,
     RUNNING_KINDS,
+    STALE_DAYS,
     is_stale,
     resolvable_conditions,
     stale_sort_key,
@@ -85,7 +86,7 @@ def node_glyph(activity: dict) -> str:
 
 def elapsed_text(utc_text: str | None, now: datetime | None = None) -> str:
     """経った時間を「12m」「1h」「3d」にする。読めなければ空文字。"""
-    moment = _parse_utc(utc_text)
+    moment = parse_utc(utc_text)
     if moment is None:
         return ""
     seconds = max(((now or datetime.now(UTC)) - moment).total_seconds(), 0)
@@ -264,7 +265,22 @@ class Snapshot:
         return [q for q in self.home_queue() if q.kind == "ask"]
 
     def your_tasks(self) -> list[QueueItem]:
-        return [q for q in self.home_queue() if q.kind == "human"]
+        """あなたの作業待ちの条件を、新しく積まれた順に。"""
+        tasks = [q for q in self.home_queue() if q.kind == "human"]
+        tasks.sort(key=lambda q: (_invert(q.age or ""), q.key))
+        return tasks
+
+    def split_tasks(self, now: datetime | None = None) -> tuple[list[QueueItem], list[QueueItem]]:
+        """あなたの作業待ちを、STALE_DAYS以内に積まれたものと、それより古いものに分ける（どちらも新しい順）。
+
+        古いものはDashboardで畳む。いつ積まれたか読めないものは新しい側に置く。"""
+        cutoff = (now or datetime.now(UTC)) - timedelta(days=STALE_DAYS)
+        recent: list[QueueItem] = []
+        old: list[QueueItem] = []
+        for q in self.your_tasks():
+            moment = parse_utc(q.age)
+            (old if moment is not None and moment < cutoff else recent).append(q)
+        return recent, old
 
     def is_standalone(self, activity_id: int) -> bool:
         """どの統合にも入っていない（自分も統合でない）作業か。"""

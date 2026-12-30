@@ -95,6 +95,19 @@ def test_your_asks_and_tasks_split_the_queue():
     assert [q.title for q in snap.your_tasks()] == ["DNSにレコードを足す"]
 
 
+def test_your_tasks_come_newest_first_and_split_at_two_weeks():
+    w = sample_world()
+    day = 24 * 60
+    w.human_task(31, "去年の宿題", minutes=60 * day)
+    w.human_task(31, "けさの作業", minutes=30)
+    w.human_task(31, "先月の作業", minutes=20 * day)
+    snap = _snap(w)
+    assert [q.title for q in snap.your_tasks()] == ["けさの作業", "DNSにレコードを足す", "先月の作業", "去年の宿題"]
+    recent, old = snap.split_tasks()
+    assert [q.title for q in recent] == ["けさの作業", "DNSにレコードを足す"]
+    assert [q.title for q in old] == ["先月の作業", "去年の宿題"]
+
+
 def test_standalone_recent_keeps_open_work_outside_orchs_touched_within_a_day_newest_first():
     w = sample_world()
     for n in range(12):

@@ -1,6 +1,7 @@
 """Dashboard: ひと目で見る画面。
 
-左: Asks（あなたの答え待ち）・Your tasks（あなたの作業待ちの条件）・Other work（どの統合にも
+左: Asks（あなたの答え待ち）・Your tasks（あなたの作業待ちの条件。新しく積まれた順で、14日より
+前に積まれたものは1行に畳む。押すかOで開く）・Other work（どの統合にも
 入っていない、最近触った作業と、その後ろのセッション）。右: 選んだものの概要。下: 統合ごとの鎖。
 
 統合を使っていないとき（統合も条件の付いたgoalも無い）は、Your tasks と統合の鎖を出さず、
@@ -40,7 +41,8 @@ if TYPE_CHECKING:
 
 ORCH_TITLE_WIDTH = 24
 LISTS = ("dash-asks", "dash-tasks", "dash-standalone")
-# 畳んだ行の鍵（作業のidは数）
+# Your tasks の畳んだ行を押したときの行き先
+TASKS_FOLD = "tasks-fold"
 # 統合を使っていないときの Asks の欄の高さ（枠を含む）の上限
 PLAIN_ASKS_MAX = 12
 
@@ -62,6 +64,14 @@ def queue_row(q: QueueItem, width: int) -> Row:
         segments.append(("  " + where + " " * max(18 - text_width(where), 0), "faint"))
     segments.append(("  " + age, "dim"))
     return Row(segments, key=q.key)
+
+
+def tasks_fold_row(count: int, shown: bool, width: int) -> Row:
+    """古いあなたの作業待ちを畳んだ行。押すと開く・畳む。"""
+    mark = "▾" if shown else "▸"
+    action = "O to fold" if shown else "click or O to show"
+    text = f"{mark} {count} older than {STALE_DAYS} days · {action}"
+    return Row([(text, "faint")], hits=[(0, max(width, text_width(text)), TASKS_FOLD)])
 
 
 def standalone_row(act: dict, width: int, *, faded: bool = False) -> Row:
@@ -136,6 +146,9 @@ class DashboardTab(Vertical):
         self.current: tuple[str, object] | None = None
         # 統合を使っていない形で出しているか（update_fromで決まる）
         self.plain = False
+        self._old_tasks = 0
+        # Your tasks の古いものを開いているか
+        self.show_old_tasks = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="dash-main"):
@@ -167,14 +180,21 @@ class DashboardTab(Vertical):
     def update_from(self, snapshot: Snapshot) -> None:
         width = max(self.query_one("#dash-left").size.width - 4, 32)
         asks = snapshot.your_asks()
-        tasks = snapshot.your_tasks()
+        recent_tasks, old_tasks = snapshot.split_tasks()
+        tasks = recent_tasks + old_tasks if self.show_old_tasks else recent_tasks
         self._queue = {q.key: q for q in asks + tasks}
         self.plain = not snapshot.integrated
         self.rows("dash-asks").border_title = f"Asks · {len(asks)}"
         self.rows("dash-asks").set_rows([queue_row(q, width) for q in asks])
-        self.rows("dash-tasks").border_title = f"Your tasks · {len(tasks)}"
-        self.rows("dash-tasks").set_rows([queue_row(q, width) for q in tasks])
-        self._apply_shape(len(asks), len(tasks))
+        self.rows("dash-tasks").border_title = f"Your tasks · {len(recent_tasks) + len(old_tasks)}"
+        task_rows = [queue_row(q, width) for q in recent_tasks]
+        if old_tasks:
+            task_rows.append(tasks_fold_row(len(old_tasks), self.show_old_tasks, width))
+            if self.show_old_tasks:
+                task_rows.extend(queue_row(q, width) for q in old_tasks)
+        self.rows("dash-tasks").set_rows(task_rows)
+        self._old_tasks = len(old_tasks)
+        self._apply_shape(len(asks), len(recent_tasks) + len(old_tasks))
         if self.plain:
             first_work = self._fill_work(snapshot, width)
         else:
@@ -282,7 +302,30 @@ class DashboardTab(Vertical):
         elif event.rows.id == "dash-orchs" and isinstance(event.key, int):
             self.calm.show_in_graph(event.key)
 
+    def current_list(self) -> str | None:
+        """いま手元にある左の欄（フォーカスのある欄、無ければ最後に選んだ欄）。"""
+        focused = self.app.focused
+        if isinstance(focused, RowList) and focused.id in LISTS:
+            return focused.id
+        return self.current[0] if self.current else None
+
+    def toggle_old_tasks(self) -> bool:
+        """Your tasks の古いものを開く・畳む。畳むものが無ければ何もせず False。"""
+        if not self._old_tasks:
+            return False
+        self.show_old_tasks = not self.show_old_tasks
+        if not self.show_old_tasks and self.current is not None and self.current[0] == "dash-tasks":
+            q = self._queue.get(self.current[1])
+            if q is not None and q not in self.calm.snapshot.split_tasks()[0]:
+                self.current = None  # 開いた中のものを選んだまま畳んだ
+        self.update_from(self.calm.snapshot)
+        return True
+
     def on_row_list_cell_clicked(self, event: RowList.CellClicked) -> None:
+        if event.target == TASKS_FOLD:
+            event.stop()
+            self.toggle_old_tasks()
+            return
         if event.rows.id != "dash-orchs" or not isinstance(event.target, int):
             return
         event.stop()

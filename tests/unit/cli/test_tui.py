@@ -205,6 +205,59 @@ async def test_selecting_a_task_shows_its_overview_and_double_click_opens_list_d
         assert app.list_tab.selected_activity == 31
 
 
+def _world_with_old_tasks():
+    from tests.unit.cli.fake import sample_world
+
+    w = sample_world()
+    for n, days in enumerate((20, 40, 70)):
+        w.human_task(31, f"{days}日前の作業{n}", minutes=days * 24 * 60)
+    return w
+
+
+@pytest.mark.asyncio
+async def test_old_tasks_fold_into_one_row_that_opens_on_click(tmp_path):
+    _, app = make_app(tmp_path, FakeClient(_world_with_old_tasks()))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        dash = app.dashboard_tab
+        tasks = dash.rows("dash-tasks")
+        assert tasks.border_title == "Your tasks · 4"
+        texts = row_texts(tasks)
+        assert texts[0].startswith("◐ DNSにレコードを足す")
+        assert texts[1].startswith("▸ 3 older than 14 days")
+        assert len(texts) == 2
+        top, left = tasks.gutter.top, tasks.gutter.left
+        await pilot.click(tasks, offset=(left + 4, top + 1))
+        await settle(app, pilot)
+        texts = row_texts(tasks)
+        assert texts[1].startswith("▾ 3 older than 14 days")
+        assert [t.split()[1] for t in texts[2:]] == ["20日前の作業0", "40日前の作業1", "70日前の作業2"]
+        await pilot.click(tasks, offset=(left + 4, top + 1))
+        await settle(app, pilot)
+        assert len(row_texts(tasks)) == 2
+
+
+@pytest.mark.asyncio
+async def test_o_folds_old_tasks_when_your_tasks_has_focus(tmp_path):
+    _, app = make_app(tmp_path, FakeClient(_world_with_old_tasks()))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(app, pilot)
+        tasks = app.dashboard_tab.rows("dash-tasks")
+        await click_row(pilot, tasks, tasks.rows[0].key)
+        await pilot.press("O")
+        await settle(app, pilot)
+        assert app.active_tab == "dashboard"
+        assert len(row_texts(tasks)) == 5
+        await pilot.press("O")
+        await settle(app, pilot)
+        assert len(row_texts(tasks)) == 2
+        # ほかの欄では、前と同じく古い作業をListで開く
+        await click_row(pilot, app.dashboard_tab.rows("dash-asks"), "ask:102")
+        await pilot.press("O")
+        await settle(app, pilot)
+        assert app.active_tab == "list"
+
+
 @pytest.mark.asyncio
 async def test_double_click_on_an_ask_jumps_to_the_asks_tab_with_it_open(tmp_path):
     _, app = make_app(tmp_path)

@@ -143,7 +143,7 @@ class World:
         """ownerのゴールに、別の作業（多くは別のゴールを持つ作業）を条件として結ぶ。"""
         self.goal_links.setdefault(owner, []).append(activity_id)
 
-    def human_task(self, activity_id: int, statement: str) -> dict:
+    def human_task(self, activity_id: int, statement: str, *, minutes: float = 300) -> dict:
         self._cond_id += 1
         cond = {
             "id": self._cond_id,
@@ -155,8 +155,8 @@ class World:
             "bound_id": None,
             "bound_title": None,
             "bound_status": None,
-            "created_at": utc(300),
-            "updated_at": utc(300),
+            "created_at": utc(minutes),
+            "updated_at": utc(minutes),
         }
         self.conditions.setdefault(activity_id, []).append(cond)
         return cond

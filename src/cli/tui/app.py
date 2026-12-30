@@ -646,8 +646,12 @@ class CalmApp(App):
         self.exit()
 
     def action_older(self) -> None:
-        """しばらく触られていない作業を開く・畳む（Listはタブの中で受ける）。"""
+        """しばらく触られていない作業を開く・畳む（Listはタブの中で受ける）。
+
+        DashboardでYour tasksの欄にいるときは、その欄の古い作業待ちを開く・畳む。"""
         tab = self.active_tab
+        if tab == "dashboard" and self.dashboard_tab.current_list() == "dash-tasks" and self.dashboard_tab.toggle_old_tasks():
+            return
         if tab in ("dashboard", "graph"):
             self.open_older_in_list()
         elif tab == "list":

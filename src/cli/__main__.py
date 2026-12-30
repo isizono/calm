@@ -130,10 +130,12 @@ def print_list(client: CalmClient, tab: str, width: int = 110) -> int:
         if old:
             print(f"  {len(old)} more untouched for {STALE_DAYS}+ days")
         return 0
-    tasks = snapshot.your_tasks()
-    print(f"Your tasks: {len(tasks)}")
+    tasks, old_tasks = snapshot.split_tasks()
+    print(f"Your tasks: {len(tasks) + len(old_tasks)}")
     for q in tasks:
         print(f"  {truncate(q.title, width - 20)}")
+    if old_tasks:
+        print(f"  {len(old_tasks)} more waiting for {STALE_DAYS}+ days")
     recent, more = snapshot.standalone_recent()
     print(f"Other work: {len(recent) + more}")
     for act in recent:

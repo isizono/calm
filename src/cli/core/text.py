@@ -438,7 +438,7 @@ def local_time(utc_text: str | None) -> str:
     return moment.astimezone().strftime("%m-%d %H:%M")
 
 
-def _parse_utc(utc_text: str | None) -> datetime | None:
+def parse_utc(utc_text: str | None) -> datetime | None:
     if not utc_text:
         return None
     try:
@@ -449,7 +449,7 @@ def _parse_utc(utc_text: str | None) -> datetime | None:
 
 def age_text(utc_text: str | None, now: datetime | None = None) -> str:
     """DBのUTC時刻から今までの経過を「12m ago」「5h ago」「3d ago」の形にする。読めなければ空文字。"""
-    moment = _parse_utc(utc_text)
+    moment = parse_utc(utc_text)
     if moment is None:
         return ""
     seconds = max(((now or datetime.now(UTC)) - moment).total_seconds(), 0)
