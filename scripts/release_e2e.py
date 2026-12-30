@@ -6,6 +6,7 @@
 
 一時ディレクトリに専用の HOME と DB を作って動かす。CALM のポートが使われていれば
 何もせず終了するので、動いている CALM は止めない。最後に "E2E PASSED" と出れば合格。
+環境変数 E2E_REQUIRE_MEANING_SEARCH を立てると、出すコミットで意味の検索が動かないときも不合格にする。
 """
 import asyncio
 import glob
@@ -67,6 +68,8 @@ def client(mode: str, root: str):
                 await call("add_logs", items=[{"topic_id": st["tid"], "title": "e2e-after", "content": "更新後に書いたログ"}])
                 assert "更新後に書いたログ" in await call("get_logs", entity_type="topic", entity_id=st["tid"]), "write after upgrade"
             meaning = "vector" in found and '"degraded": true' not in found and "意味の検索は停止中" not in found
+            if mode != "seed" and os.environ.get("E2E_REQUIRE_MEANING_SEARCH"):
+                assert meaning, "meaning search did not run: " + found[:300]
             print(f"RESULT {mode}: ok (tools={len(await c.list_tools())}, meaning_search={'ok' if meaning else 'NOT CHECKED'})")
 
     asyncio.run(main())
