@@ -9,7 +9,7 @@ dependencies = [
     "httpx2>=2.10.0",
     "psutil>=7.2.2",
     "pyyaml>=6.0",
-    "sentence-transformers>=5.6.0,<6",
+    "sentence-transformers>=6.3.0,<7",
     "sqlite-vec>=0.1.6,<0.2",
     "yoyo-migrations>=9,<10",
 ]
