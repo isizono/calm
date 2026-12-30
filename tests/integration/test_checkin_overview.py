@@ -922,7 +922,8 @@ def test_oneoff_autoclose_follows_env_var(temp_db, days, status):
     conn = get_connection()
     try:
         conn.execute(
-            "UPDATE activities SET updated_at = datetime('now', '-20 days') WHERE id = ?",
+            "UPDATE activities SET updated_at = datetime('now', '-20 days'), "
+            "created_at = datetime('now', '-20 days'), resumed_at = NULL WHERE id = ?",
             (activity_id,),
         )
         conn.commit()

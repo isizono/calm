@@ -271,9 +271,10 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
                 })
 
         if entity_type == "decision" and success:
-            from src.services import warning_service
+            from src.services import conflict_service, warning_service
 
             warning_service.refresh_after_retract(conn, success)
+            conflict_service.close_questions(conn, success)
 
         conn.commit()
 

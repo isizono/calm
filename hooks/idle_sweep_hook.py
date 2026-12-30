@@ -48,14 +48,15 @@ from hooks.hook_transcript import _extract_user_content_text, is_user_message
 from hooks.recorder_marker import is_recorder_attached
 from hooks.turn_origin import is_nonhuman_turn
 from src.env_compat import env_get
+from src.handling_table import amount
 from src.harness import select_harness
 from src.harness.claude_code import ClaudeCodeHarness
 from src.infra.lock_file import is_process_alive
 
-DEFAULT_MINUTES = 30
+DEFAULT_MINUTES = amount("idle_sweep_minutes")
 POLL_INTERVAL_SECONDS = 30
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = amount("wait_limit_seconds")
 
 SKILL_NAME = "sync-memory"
 _SWEEP_COMMAND_RE = re.compile(r"<command-name>/?(?:[\w-]+:)?sync-memory</command-name>")

@@ -167,6 +167,50 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                risks:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                due_on:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                to:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                decide:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                effects:
+                  anyOf:
+                  - items:
+                      type: string
+                    type: array
+                  - type: 'null'
+                  default: null
+                reason:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                same_as:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - question
               - tags
@@ -333,6 +377,12 @@ paths:
                       additionalProperties: true
                       type: object
                     type: array
+                  - type: 'null'
+                  default: null
+                validity:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
                   - type: 'null'
                   default: null
               required:
@@ -883,6 +933,11 @@ paths:
               properties:
                 question:
                   type: string
+                ask_type:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               required:
               - question
               type: object
@@ -1001,8 +1056,10 @@ paths:
                   default: false
                   type: boolean
                 order:
-                  default: recent
-                  type: string
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
               type: object
       responses:
         '200':
@@ -1257,6 +1314,33 @@ paths:
                 habit_id:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
+  /tools/get_handling_table:
+    post:
+      tags:
+      - misc
+      summary: 'Choose: 窓を起こす・渡す・終える条件を知りたいとき（get handling table）。'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                phase:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               type: object
@@ -1974,7 +2058,7 @@ paths:
     post:
       tags:
       - decision
-      summary: 食い違いの警告に返事を書く。
+      summary: 食い違いの警告・近い決定との関係に返事を書く。
       requestBody:
         required: true
         content:
@@ -1988,6 +2072,11 @@ paths:
                   type: string
                 reason:
                   type: string
+                against:
+                  anyOf:
+                  - type: integer
+                  - type: 'null'
+                  default: null
               required:
               - warning_id
               - verdict
@@ -2054,7 +2143,7 @@ paths:
     post:
       tags:
       - ask
-      summary: 'askを処理する（resolve an ask: answer/triage/withdraw/reopen/unsubscribe）。'
+      summary: 'askを処理する（resolve an ask: answer/triage/withdraw/reopen）。'
       requestBody:
         required: true
         content:
@@ -2071,6 +2160,7 @@ paths:
                   - withdraw
                   - reopen
                   - unsubscribe
+                  - discard
                   type: string
                 answer_body:
                   anyOf:
@@ -2130,6 +2220,11 @@ paths:
                 obsolete:
                   anyOf:
                   - type: boolean
+                  - type: 'null'
+                  default: null
+                scope:
+                  anyOf:
+                  - type: string
                   - type: 'null'
                   default: null
               required:
@@ -2559,11 +2654,65 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
+  /tools/set_validity:
+    post:
+      tags:
+      - decision
+      summary: もう書いた記録に、いつまで・どの版で通じる話かを付ける・延ばす・消す（set validity of a record）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              additionalProperties: false
+              properties:
+                entity_type:
+                  enum:
+                  - decision
+                  - log
+                  - material
+                  type: string
+                entity_id:
+                  type: integer
+                as_of:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                valid_until:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+                versions:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
+                told_by:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+                  default: null
+              required:
+              - entity_type
+              - entity_id
+              type: object
+      responses:
+        '200':
+          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                - $ref: '#/components/schemas/ErrorResponse'
   /tools/suggest_destabilized_candidates:
     post:
       tags:
       - relation
-      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、候補提示のみ、read-only）。
+      summary: 軸変更decisionからdestabilizeされそうな候補decisionを提示する（suggest destabilized decision candidates、read-only）。
       requestBody:
         required: true
         content:
@@ -2659,11 +2808,23 @@ paths:
                   - type: string
                   - type: 'null'
                   default: null
+                stop_check:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: 'null'
+                  default: null
                 human_answer:
                   anyOf:
                   - type: string
                   - type: 'null'
                   default: null
+                stop_quote:
+                  default: ''
+                  type: string
+                stop_scope:
+                  default: ''
+                  type: string
               required:
               - activity_id
               type: object
@@ -2990,6 +3151,13 @@ paths:
                 read_mark:
                   anyOf:
                   - type: integer
+                  - type: 'null'
+                  default: null
+                examples:
+                  anyOf:
+                  - additionalProperties: true
+                    type: object
+                  - type: string
                   - type: 'null'
                   default: null
               required:

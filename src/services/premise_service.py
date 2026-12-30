@@ -66,7 +66,15 @@ class Change:
     left: frozenset[int] = frozenset()  # moved で外れた話題
 
 
+@dataclass(frozen=True)
+class Notice:
+    text: str
+    changes: list[Change]
+
+
 _reads: dict[str, dict[int, State]] = {}
+# 控えの消えた窓に、まだ知らせていない変化（前の呼び出しの時刻は次の呼び出しで書き換わるので、引き直せない）
+_gaps: dict[str, list[Change]] = {}
 _lock = threading.Lock()
 
 
@@ -195,6 +203,38 @@ def changed(conn: sqlite3.Connection, key: str, only: Iterable[int] | None = Non
     return [c for d, then in reads.items() if d in now and (c := _compare(d, then, now[d]))]
 
 
+def hold_gap(conn: sqlite3.Connection, key: str, gap: list[Change]) -> None:
+    """控えの消えた窓の控えを作り直し、知らせるまで gap を持っておく。もう作り直されていれば何もしない。"""
+    if is_known(key):
+        return
+    note_read(conn, key, [])
+    with _lock:
+        _gaps.pop(key, None)
+        if gap:
+            evict_for_new_key(_gaps, _MAX_WINDOWS)
+            _gaps[key] = gap
+
+
+def knows_replacement(key: str, old_id: int, new_id: int) -> bool:
+    """old が new に置き換わったことを、もうこの窓に知らせたか（置き換わった後に読んだときを含む）。"""
+    with _lock:
+        state = _reads.get(key, {}).get(old_id)
+    return state is not None and state.head == new_id
+
+
+def named_by_reply(conn: sqlite3.Connection, warning_id: Any) -> set[int]:
+    """警告・近い決定への返事が指す決定。返事の引数には警告の番号しか無くても、置き換えの印が張られる。"""
+    row = conn.execute("SELECT decision_id, near_decision_id FROM warnings WHERE id = ?", (warning_id,)).fetchone()
+    return {i for i in row if i is not None} if row else set()
+
+
+def settle_resent(conn: sqlite3.Connection, session_id: str, named: set[int]) -> None:
+    """窓が書いて送り直された記録が変えた決定を、窓が自分で変えたものとして覚え直す。"""
+    if not is_known(session_id):
+        hold_gap(conn, session_id, [c for c in gap_changes(conn, session_id) if c.decision_id not in named])
+    settle(session_id, changed(conn, session_id, only=named))
+
+
 def settle(key: str, changes: list[Change]) -> None:
     """知らせた（または自分で変えた）決定を、今の状態で覚え直す。"""
     _settle(key, {c.decision_id: c.now for c in changes})
@@ -321,37 +361,37 @@ def _read_call(ids: list[int]) -> str:
     return "get_by_ids(items=[" + ", ".join(f'{{"type": "decision", "id": {i}}}' for i in ids) + "])"
 
 
-def take(
-    conn: sqlite3.Connection, key: str, gap: list[Change] | None = None, own: Iterable[int] = ()
-) -> str | None:
-    """この窓にまだ知らせていない変化の文を取り、知らせたものとして覚え直す。無ければ None。
-
-    gap は控えの消えた窓にだけ渡す。own は窓が今の呼び出しで自分で変えた決定で、知らせずに覚え直す。
-    """
+def unread(conn: sqlite3.Connection, key: str) -> Notice | None:
+    """この窓にまだ知らせていない変化の文。見せたら told を呼ぶ（呼ばなければ次の機会に残る）。無ければ None。"""
     found = changed(conn, key)
-    mine = set(own)
-    changes = _without_repeats(key, [c for c in found if c.decision_id not in mine])
+    with _lock:
+        gap = _gaps.get(key)
     blocks = []
-    if changes:
+    if changes := _without_repeats(key, found):
         blocks.append("\n".join([_HEAD_READ, *_lines(conn, changes)]))
     if gap:
         blocks.append("\n".join([_HEAD_GAP, *_lines(conn, gap)]))
-    settle(key, found)
-    return "\n".join(blocks) or None
+    return Notice("\n".join(blocks), found) if blocks else None
+
+
+def told(key: str, notice: Notice) -> None:
+    settle(key, notice.changes)
+    with _lock:
+        _gaps.pop(key, None)
 
 
 def take_before_write(conn: sqlite3.Connection, cli_session_id: str) -> str | None:
-    """書き換えの道具を使う前に、この会話の窓へ知らせる文。サブエージェントの控えは見ない。"""
+    """道具を使う前に、この会話の窓へ知らせる文。渡したものは知らせ済みにする。サブエージェントの控えは見ない。"""
     texts = []
     for (session_id,) in conn.execute(
         "SELECT session_id FROM sessions WHERE cli_session_id = ? AND ended_at IS NULL", (cli_session_id,)
     ).fetchall():
-        gap = None
         if not is_known(session_id):
-            gap = gap_changes(conn, session_id)
-            note_read(conn, session_id, [])
-        texts.append(take(conn, session_id, gap))
-    return "\n".join(t for t in texts if t) or None
+            hold_gap(conn, session_id, gap_changes(conn, session_id))
+        if notice := unread(conn, session_id):
+            told(session_id, notice)
+            texts.append(notice.text)
+    return "\n".join(texts) or None
 
 
 def attach_to_answers(conn: sqlite3.Connection, asks: list[dict], key: str | None) -> None:

@@ -149,10 +149,10 @@ class TestAddAskChoices:
         listed = ak.get_asks()
         assert listed["asks"][0]["choices"] == ["A案", "B案", "C案"]
 
-    def test_four_choices_rejected(self, temp_db):
+    def test_five_choices_rejected(self, temp_db):
         act = _make_activity()
         result = ak.add_ask(
-            "q", tags=["domain:test"], blocks=[act], choices=["A", "B", "C", "D"]
+            "q", tags=["domain:test"], blocks=[act], choices=["A", "B", "C", "D", "E"]
         )
         assert result["error"]["code"] == "VALIDATION_ERROR"
 

@@ -36,7 +36,6 @@ askはその問いだけ読んで判断できるよう、ask-compose skillの形
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -55,6 +54,7 @@ from hooks import ask_wake
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from src.env_compat import env_get
+from src.handling_table import amount
 from src.harness import select_harness
 from src.infra.lock_file import is_process_alive
 from src.services.ask_constants import (
@@ -63,16 +63,16 @@ from src.services.ask_constants import (
     USER_RETURNED_REASON,
 )
 
-DEFAULT_MINUTES = 10
-POLL_INTERVAL_SECONDS = 15
+DEFAULT_MINUTES = amount("absent_ask_minutes")
+POLL_INTERVAL_SECONDS = ask_wake.POLL_INTERVAL_SECONDS
 # ask_answer_rewake_hook.pyと同じ理由で、hooks.jsonのtimeout(86400)より先に自分から終わる
-WAIT_LIMIT_SECONDS = 86400 - 300
+WAIT_LIMIT_SECONDS = ask_wake.WAIT_LIMIT_SECONDS
 
 QUESTION_MAX_LEN = 500
 CONTEXT_MAX_LEN = 8000
 CONTEXT_MESSAGE_MAX_LEN = 6000
 DESCRIPTION_MAX_LEN = 1200
-CHOICES_MAX = 3
+CHOICES_MAX = 4
 CHOICE_MAX_LEN = 100
 GIT_TIMEOUT_SECONDS = 2
 # git_location 全体でかける時間の上限。待ち始めを遅らせすぎないよう、呼び出しごとの上限とは別に持つ
@@ -219,6 +219,7 @@ _ANSWERED_TEMPLATE = (
     "CALM: 返事待ちの依頼から自動で作ったask #{id} に回答がありました(status: {status})。"
     "get_asks(ids=[{id}], status=null) で回答を読み、回答に沿って作業を続けてください。"
     "答えを決定として残すなら add_decisions の item に resolves=[get_asksのgoal_conditionsにある条件id] "
+    'と、人の答えなら ask（decided_by="human" と効く範囲の scope）'
     "を付けて記録し、残さないなら resolve_ask(action='triage', verdict='dismiss', dismiss_reason=...) で閉じてください。"
 )
 
@@ -388,33 +389,15 @@ def last_assistant_text(transcript_path: str | None) -> str | None:
     if not transcript_path:
         return None
     try:
-        raw_lines = Path(transcript_path).read_text(encoding="utf-8").splitlines()
+        for entry in select_harness().iter_transcript_entries_reversed(transcript_path):
+            texts = [b["text"] for b in entry.content if b.get("type") == "text" and isinstance(b.get("text"), str)]
+            if entry.kind == "user" and texts:
+                return None
+            text = "\n".join(t for t in texts if t)
+            if entry.kind == "assistant" and text.strip():
+                return text
     except OSError:
         return None
-    for raw in reversed(raw_lines):
-        try:
-            entry = json.loads(raw)
-        except ValueError:
-            continue
-        etype = entry.get("type")
-        content = (entry.get("message") or {}).get("content")
-        if etype == "user":
-            is_prompt = isinstance(content, str) or (
-                isinstance(content, list)
-                and any(isinstance(c, dict) and c.get("type") == "text" for c in content)
-            )
-            if is_prompt:
-                return None
-            continue
-        if etype != "assistant":
-            continue
-        if isinstance(content, str) and content.strip():
-            return content
-        if isinstance(content, list):
-            parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-            text = "\n".join(p for p in parts if p)
-            if text.strip():
-                return text
     return None
 
 
@@ -857,6 +840,9 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
                     "minutes": minutes,
                     "since": now(),
                 }
+            elif previous and (previous.get("request") or "").strip() == state.get_rechecked_request():
+                # 人の前の答えがあるので返事の終わりに止めた依頼。書き直して外したので、もう待たない
+                pending = None
             elif previous and not remote:
                 # 人以外のターン（裏の作業の報告、文章を出さない放置時の掃除など）をはさんだ。
                 # 人が戻ればUserPromptSubmitが先に消しているので、残っていれば引き継ぐ

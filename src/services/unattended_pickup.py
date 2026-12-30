@@ -28,6 +28,7 @@ from pathlib import Path
 from hooks import ask_wake
 from hooks.hook_state import HookState
 from src.db import get_connection
+from src.handling_table import amount
 from src.infra.session_identity import RECORD_ONLY_ENV
 from src.services import recorder_launcher_service, session_ledger_service
 from src.services.board_service import OPEN_QUESTION_SQL
@@ -36,14 +37,14 @@ logger = logging.getLogger(__name__)
 
 ENABLE_ENV = "CALM_UNATTENDED_PICKUP"
 # 回答からこの時間は、待っている窓に任せる
-DELAY_SECONDS = 15 * 60
+DELAY_SECONDS = amount("unattended_delay_minutes") * 60
 # 引き取った窓が片づけるのを待つ時間
 CLAIM_FRESH_SECONDS = 10 * 60
 RUN_TIMEOUT_SECONDS = 10 * 60
 # これより古い回答は拾わない
-PICKUP_DAYS = 7
+PICKUP_DAYS = amount("pickup_days")
 MAX_PER_RUN = 10
-MAX_ITEMS_PER_DAY = 30
+MAX_ITEMS_PER_DAY = amount("unattended_per_day")
 BACKOFF_SECONDS = 60 * 60
 # 窓と取り合って負けたときに数え直すまでの時間
 RETRY_SECONDS = 60
@@ -164,7 +165,7 @@ def _unsettled(conn, pickup_from: float) -> list[tuple[str, int, float]]:
           FROM board_replies r
           JOIN board_questions q ON q.log_id = r.question_log_id
           JOIN discussion_logs p ON p.id = r.log_id
-         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL
+         WHERE {OPEN_QUESTION_SQL} AND p.retracted_at IS NULL AND r.delivered_session_id IS NULL
            AND p.created_at >= {since} AND p.created_at >= datetime(?, 'unixepoch')
          ORDER BY p.id
         """,

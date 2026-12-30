@@ -361,6 +361,12 @@ class TestVerificationBullets:
         assert len(parsed["verification_anchors"]) == 1
         assert parsed["adjacent_check"] == [{"axis": "実行時", "note": "問題なし"}]
 
+    def test_sections_end_at_a_markdown_heading(self):
+        reason = "適用条件:\n- 新しい接続\n\n### 補足\n- 別の話\n\n検証:\n- 確認 / 2026-07-04\n\n## 経緯\n- 2025-01-01 に始めた\n"
+        parsed = parse_precedent_sections(reason)
+        assert parsed["scope_in"] == ["新しい接続"]
+        assert [a["raw"] for a in parsed["verification_anchors"]] == ["確認 / 2026-07-04"]
+
     def test_one_line_form_unchanged(self):
         parsed = parse_precedent_sections("検証: 実機確認 / 2026-07-04\n")
         assert [a["raw"] for a in parsed["verification_anchors"]] == ["実機確認 / 2026-07-04"]

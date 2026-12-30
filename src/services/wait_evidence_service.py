@@ -37,6 +37,9 @@ relationsで2段以内にある記録。待ち始めから6時間以内の記録
 （待ちを言い直している）、かつ待ちを表す語（待ち・未確認・残り など）を含む記録も除く
 （実例: 親goalの状況報告が「残りは人の条件（朝用スクリプトの実行・再起動・サスペンド
 再試験）待ち」と書いていた。解消の証拠になった記録は、項目の文の語を半分程度しか含まない）。
+
+見る対象（check_target）が書かれた待ちには、文の語ではなくその対象に触れている記録だけを当てる
+（_records_naming_target）。期間・同じスレッド・言い直しの除外は同じ。
 """
 from __future__ import annotations
 
@@ -46,9 +49,16 @@ import math
 import re
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+from src.services import (
+    check_target,
+    human_words_service,
+    instruction_scope_service,
+    validity_service,
+)
+from src.services.alias_words import AliasWords, mentions_any
 from src.services.ask_constants import USER_RETURNED_REASON
 from src.services.supersede_service import get_current_heads
 from src.services.title_history import strip_previous_titles
@@ -125,7 +135,8 @@ class WaitItem:
     text は項目そのものの文（askの問い・条件の文）、context は語を補う文脈（活動の題名）。
     since は待ち始めの時刻（askは初出、条件は最終更新）。thread_activity_ids は項目が属する
     活動で、そこから2段以内の記録を同じスレッドとして除く。require_subject は、文脈の
-    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。
+    珍しい語が記録の冒頭に出る記録だけに絞るか（goal条件はTrue）。target は、待ちに書かれた
+    見る対象。あれば文の語ではなく、その対象に触れている記録だけを当てる。
     """
 
     key: tuple[str, int]
@@ -134,6 +145,7 @@ class WaitItem:
     since: str
     thread_activity_ids: tuple[int, ...]
     require_subject: bool = False
+    target: str | None = None
 
 
 def _concepts(text: str) -> list[str]:
@@ -151,7 +163,21 @@ def _concepts(text: str) -> list[str]:
     return list(seen)
 
 
+class _AliasedWord(str):
+    """登録済みの別名でも引く語。文字列としては元の語のまま（数え方・表示は変わらない）。"""
+
+    __slots__ = ("forms",)
+    forms: tuple[str, ...]
+
+    def __new__(cls, word: str, forms: tuple[str, ...]) -> _AliasedWord:
+        self = super().__new__(cls, word)
+        self.forms = forms
+        return self
+
+
 def _forms(concept: str) -> tuple[str, ...]:
+    if isinstance(concept, _AliasedWord):
+        return tuple(dict.fromkeys((*_forms(str(concept)), *concept.forms)))
     for group in _SYNONYMS:
         if group[0] == concept:
             return group
@@ -199,6 +225,8 @@ class _Index:
         self.conn = conn
         self.total = conn.execute("SELECT COUNT(*) FROM search_index").fetchone()[0]
         self._hits: dict[str, dict[tuple[str, int], str]] = {}
+        self._aliased_hits: dict[tuple[str, ...], dict[tuple[str, int], str]] = {}
+        self._aliases: AliasWords | None = None
         self._counts: dict[str, int] = {}
 
     def _scan(self, word: str) -> dict[tuple[str, int], str]:
@@ -220,6 +248,11 @@ class _Index:
 
     def hits(self, concept: str) -> dict[tuple[str, int], str]:
         """語（同義語のどれか）を含む記録 -> 作成日時。"""
+        if isinstance(concept, _AliasedWord):
+            forms = _forms(concept)
+            if forms not in self._aliased_hits:
+                self._aliased_hits[forms] = {k: v for f in forms for k, v in self.hits(f).items()}
+            return self._aliased_hits[forms]
         if concept not in self._hits and len(concept) < 3:
             self._hits[concept] = self._scan(concept)
         if concept not in self._hits:
@@ -247,8 +280,10 @@ class _Index:
         止め語・ありふれた語・珍しさの判定は件数しか使わないので、ありふれた語で数千行を
         取り出さずに済ませる。search_index は (source_type, source_id) が UNIQUE なので、
         FTSの一致rowidの和集合と search_index の結合件数は、hits() の辞書の件数
-        （記録の異なり数）と等しい。
+        （記録の異なり数）と等しい。別名でも引く語は、元の語だけで数える（別名の件数まで
+        足すと、珍しい語がありふれた語に変わり、これまで引けていた記録が落ちる）。
         """
+        concept = str(concept)
         if concept in self._hits or len(concept) < 3:
             return len(self.hits(concept))
         if concept not in self._counts:
@@ -266,6 +301,28 @@ class _Index:
                 n = len(self.hits(concept))
             self._counts[concept] = n
         return self._counts[concept]
+
+    def with_aliases(self, text: str, words: list[str]) -> list[str]:
+        """文に別名が出ていれば、その部分の語を、同じものを指すほかの言い方でも引くようにする。
+
+        別名の部分から語が取れているときは、その語に言い方を足すだけで語の数は増やさない。取れて
+        いないとき（「母艦」など）は、言い方の1つを語として加える。ありふれた言い方では広げない
+        （ほとんどの記録が合ってしまうため）。
+        """
+        if self._aliases is None:
+            self._aliases = AliasWords.load(self.conn)
+        found = list(words)
+        for alias, others in self._aliases.mentioned(text):
+            forms = tuple(f for f in others if len(f) >= 3 and not self.is_common(f))
+            if not forms:
+                continue
+            inside = {w.lower() for w in _concepts(alias) + _short_words(alias)}
+            covered = [i for i, w in enumerate(found) if w.lower() in inside]
+            for i in covered:
+                found[i] = _AliasedWord(found[i], forms)
+            if not covered:
+                found.append(_AliasedWord(forms[0], forms))
+        return found
 
     def is_stop(self, concept: str) -> bool:
         return self.count(concept) > max(self.total * _STOP_RATIO, _STOP_MIN)
@@ -374,12 +431,14 @@ def _short_words(text: str) -> list[str]:
 def _question_plan(index: _Index, question: str) -> _Plan:
     """自由な質問の文の引き方。3字以上の珍しい語が無いときは、2字の語も足して引く。"""
     item = WaitItem(key=("question", 0), text=question, context="", since="", thread_activity_ids=())
-    plan = _plan(index, item)
-    return plan if plan.rare else _plan(index, item, short_words=True)
+    plan = _plan(index, item, aliases=True)
+    return plan if plan.rare else _plan(index, item, short_words=True, aliases=True)
 
 
-def _plan(index: _Index, item: WaitItem, *, short_words: bool = False) -> _Plan:
+def _plan(index: _Index, item: WaitItem, *, short_words: bool = False, aliases: bool = False) -> _Plan:
     found = _concepts(item.text) + (_short_words(item.text) if short_words else [])
+    if aliases:
+        found = index.with_aliases(item.text, found)
     own = [c for c in found if not index.is_stop(c)]
     context = [c for c in _concepts(item.context) if not index.is_stop(c)]
     rare = {c for c in own + context if not index.is_common(c)}
@@ -447,6 +506,41 @@ def _passing(
     }
 
 
+def _records_naming_target(
+    conn: sqlite3.Connection, index: _Index, item: WaitItem, target: str, after: str
+) -> list[dict]:
+    """待ち始めより後の別の記録のうち、見る対象に触れているもの（新しい順に最大5件）。
+
+    PRやアドレスはその字面を含む記録だけ、ほかの対象は対象の語を2つ以上（1つしか無ければ1つ）
+    含み、うち1つは珍しい語である記録だけを当てる。
+    """
+    marks = check_target.exact_marks(target)
+    words = marks or [c for c in _concepts(target) if not index.is_stop(c)]
+    matched: dict[tuple[str, int], list[str]] = {}
+    created: dict[tuple[str, int], str] = {}
+    for word in words:
+        for record, created_at in index.hits(word).items():
+            if created_at > after:
+                matched.setdefault(record, []).append(word)
+                created[record] = created_at
+    thread = _thread(conn, item.thread_activity_ids)
+    if not marks:
+        needed = min(_MIN_MATCHED, len(words))
+        matched = {
+            r: ws for r, ws in matched.items() if len(ws) >= needed and any(not index.is_common(w) for w in ws)
+        }
+    live = _passing(conn, index, _plan(index, item), replace(item, require_subject=False), thread, matched)
+    if marks:
+        live = {
+            r: e for r, e in live.items()
+            if any(check_target.names_mark(e[0] + "\n" + e[1], m) for m in marks)
+        }
+    return [
+        {"type": r[0], "id_raw": r[1], "title": _short(live[r][0]), "created_at": created[r], "matched": matched[r]}
+        for r in sorted(live, key=lambda r: (created[r], r), reverse=True)[:MAX_RECORDS]
+    ]
+
+
 def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[tuple[str, int], list[dict]]:
     """待ち項目ごとに、待ち始めより後の別の記録を最大5件返す（手順はモジュールのdocstring）。
     見つからない項目はキーごと含めない。
@@ -462,10 +556,14 @@ def find_later_records(conn: sqlite3.Connection, items: list[WaitItem]) -> dict[
 
     result: dict[tuple[str, int], list[dict]] = {}
     for item in items:
+        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
+        if item.target is not None:
+            if named := _records_naming_target(conn, index, item, item.target, after):
+                result[item.key] = named
+            continue
         plan = _plan(index, item)
         if not plan.own:
             continue
-        after = (datetime.strptime(item.since, _TIME_FORMAT) + _SAME_SESSION).strftime(_TIME_FORMAT)
         matched: dict[tuple[str, int], list[str]] = {}
         created: dict[tuple[str, int], str] = {}
         for concept in plan.all_concepts:
@@ -524,7 +622,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
     placeholders = ",".join("?" * len(condition_ids))
     rows = conn.execute(
         f"""
-        SELECT gc.id, gc.statement, gc.updated_at, g.id AS goal_id, g.statement AS goal_statement
+        SELECT gc.id, gc.statement, gc.updated_at, gc.check_target, g.id AS goal_id, g.statement AS goal_statement
         FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
         WHERE gc.id IN ({placeholders})
         """,
@@ -546,6 +644,7 @@ def condition_items(conn: sqlite3.Connection, condition_ids: list[int]) -> list[
             since=row["updated_at"],
             thread_activity_ids=tuple(a["id"] for a in activities),
             require_subject=True,
+            target=row["check_target"],
         ))
     return items
 
@@ -608,7 +707,7 @@ def ask_bound_to_human_wait_sql(alias: str) -> str:
 
 # 人の返事で止まっている活動の印。題名の頭の[未合意]などと、説明の言い回し。実データでは
 # この種の活動は status=pending で作られていた（in_progressだけを見ると取りこぼす）。
-_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|回答待ち|承認待ち|保留)\]")
+_WAITING_TITLE = re.compile(r"^\[(?:未合意|確認|確認待ち|返答待ち|返事待ち|回答待ち|承認待ち|人待ち|本人待ち|保留)\]")
 _WAITING_DESCRIPTION = re.compile(
     r"未合意|承認待ち|回答待ち|返答待ち|返事待ち|確認待ち|聞いたが(?:まだ)?(?:未回答|返事|返答)|"
     r"ブロッカー: ?ユーザー|ユーザーの(?:承認|返事|返答|回答)待ち"
@@ -618,9 +717,15 @@ _WAITING_STATUSES = ("pending", "in_progress")
 
 
 UNRECORDED_WAIT_HINT = (
-    "題名・説明は人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
-    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない"
+    "題名・説明・止まっている理由のどれかは人の返事待ちを示すが、openのaskもgoalの人の条件も無い。"
+    "待ちはadd_askで聞くか、goalの人の条件（update_goal）にする。印だけでは人待ちの一覧に出ない。"
+    "もう待っていなければ、印を外す（理由は update_activity(stop_reason=\"\")）"
 )
+
+
+def has_waiting_mark(title: str) -> bool:
+    """題名の頭に人待ちの印があるか。"""
+    return bool(_WAITING_TITLE.match(title))
 
 
 def is_waiting_activity(title: str, description: str) -> bool:
@@ -664,18 +769,27 @@ def _activities_with_recorded_wait(conn: sqlite3.Connection, activity_ids: list[
     return {row["id"] for row in rows}
 
 
-def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) -> list[sqlite3.Row]:
+def has_recorded_wait(conn: sqlite3.Connection, activity_id: int) -> bool:
+    return bool(_activities_with_recorded_wait(conn, [activity_id]))
+
+
+def _unrecorded_waiting_rows(
+    conn: sqlite3.Connection, activity_ids: list[int], *, with_stop_holder: bool = False
+) -> list[sqlite3.Row]:
     if not activity_ids:
         return []
     placeholders = ",".join("?" * len(activity_ids))
     rows = conn.execute(
         f"""
-        SELECT id, title, description, created_at FROM activities
+        SELECT id, title, description, created_at, stop_holder FROM activities
         WHERE id IN ({placeholders}) AND status IN {_WAITING_STATUSES!r}
         """,
         activity_ids,
     ).fetchall()
-    marked = [row for row in rows if is_waiting_activity(row["title"], row["description"])]
+    marked = [
+        row for row in rows
+        if (with_stop_holder and row["stop_holder"] == "human") or is_waiting_activity(row["title"], row["description"])
+    ]
     if not marked:
         return []
     recorded = _activities_with_recorded_wait(conn, [row["id"] for row in marked])
@@ -683,12 +797,12 @@ def _unrecorded_waiting_rows(conn: sqlite3.Connection, activity_ids: list[int]) 
 
 
 def unrecorded_waiting_activity_ids(conn: sqlite3.Connection, activity_ids: list[int]) -> list[int]:
-    """印で人待ちを示すのに、待ちがaskにもgoalの人の条件にも記録されていない活動。
+    """印か止まっている理由（stop_holderが人）で人待ちを示すのに、待ちがaskにもgoalの人の条件にも無い活動。
 
     人待ちの真実源はaskとgoalの人の条件で、題名の印は移行前の名残り。印だけの活動は
     check_inで条件にするよう案内する（UNRECORDED_WAIT_HINT）。
     """
-    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids)]
+    return [row["id"] for row in _unrecorded_waiting_rows(conn, activity_ids, with_stop_holder=True)]
 
 
 def activity_items(conn: sqlite3.Connection, activity_ids: list[int]) -> list[WaitItem]:
@@ -727,10 +841,14 @@ _ANSWER_TYPES = ("decision", "material", "log", "activity")
 _EXCERPT_CHARS = 160
 
 
-def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS) -> dict:
+def find_answers(
+    conn: sqlite3.Connection, question: str, limit: int = MAX_RECORDS, *,
+    unrecorded_words: bool = False, window: instruction_scope_service.Window | None = None,
+) -> dict:
     """自由な質問の文から、答えになりそうな決定・資材・ログ・活動を返す。
 
-    並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。
+    並びは人が答えた問いの付いた決定が先、ほかは新しい順、置き換え済みの決定は最後。window は聞こうと
+    している窓で、効く範囲がその窓に及ばない人の答えは先に出さず、範囲の文に参考と書く。
 
     照合の規則は待ち項目と同じ（同義語・捨てる語・ありふれた語・待ちの状況報告の除外）。
     待ち始めもスレッドも無いので、時期と結び付きでは絞らない。質問から使える語が1つしか
@@ -739,12 +857,19 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
 
     Returns:
         {"concepts": [質問から使った語], "records": [{type, id_raw, title, updated_at, matched,
-        excerpt}], "total_count": 件数で切る前の数}。見つからなければ records は空。照合できなかったときは not_checked が付く。
+        excerpt}], "total_count": 件数で切る前の数}。unrecorded_words=True のときは、人の言葉の控えに、記録に結ばれていないまま
+        同じ語を含むものがあれば unrecorded_words [{said_at, words, matched, asked?}] と読み方も付く。見つからなければ records は空。照合できなかったときは not_checked が付く。
     """
     index = _index_for(conn)
     plan = _question_plan(index, question)
     result: dict = {"concepts": plan.own, "records": [], "total_count": 0}
-    _attach_past_judgments(conn, index, plan, question, result)
+    _attach_past_judgments(conn, index, plan, question, result, window=window)
+    words = human_words_service.matching(
+        conn, {c: _forms(c) for c in plan.own}, plan.rare, min(_MIN_MATCHED, len(plan.own))
+    ) if unrecorded_words else []
+    if words:
+        result["unrecorded_words"] = words
+        result["unrecorded_words_hint"] = human_words_service.WORDS_HINT
     if index.total == 0:
         return result
     if not plan.rare:
@@ -763,7 +888,7 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
         if not _restates_the_wait(index, plan, candidates[r], title + "\n" + text)
     }
     result["total_count"] = len(kept)
-    for r in _rank_answers(conn, kept)[:limit]:
+    for r in _rank_answers(conn, kept, window)[:limit]:
         title, text, ts = kept[r]
         result["records"].append({
             "type": r[0],
@@ -773,11 +898,14 @@ def find_answers(conn: sqlite3.Connection, question: str, limit: int = MAX_RECOR
             "matched": candidates[r],
             "excerpt": _excerpt(text, candidates[r]),
         })
-    attach_human_answers(conn, result["records"])
+    attach_human_answers(conn, result["records"], window=window)
+    validity_service.attach(conn, result["records"])
     return result
 
 
-def _rank_answers(conn: sqlite3.Connection, kept: dict) -> list:
+def _rank_answers(
+    conn: sqlite3.Connection, kept: dict, window: instruction_scope_service.Window | None
+) -> list:
     """find_answersの候補を、件数で切る前に並べる。"""
     decision_ids = [rid for kind, rid in kept if kind == "decision"]
     superseded = set(get_current_heads(conn, decision_ids))
@@ -785,6 +913,7 @@ def _rank_answers(conn: sqlite3.Connection, kept: dict) -> list:
         row["decision_id"]
         for row in _human_answer_rows(conn, [i for i in decision_ids if i not in superseded])
     }
+    answered -= instruction_scope_service.outside(conn, answered, window)
 
     def is_in(ids: set, r: tuple) -> bool:
         return r[0] == "decision" and r[1] in ids
@@ -810,13 +939,18 @@ def _human_answer_rows(conn: sqlite3.Connection, decision_ids: list[int]) -> lis
     ).fetchall()
 
 
-def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_decisions: bool = False) -> bool:
+def attach_human_answers(
+    conn: sqlite3.Connection, rows: list[dict], *,
+    all_decisions: bool = False, window: instruction_scope_service.Window | None = None,
+) -> bool:
     """決定の行に、置き換えの印と、人が答えた問いとその答えを足す（in-place）。答えを足した行があればTrue。
 
     決定の行は type が "decision" の行（all_decisions=True なら全部の行）。置き換え済みの決定には
     答え（human_answer）を足さず、superseded_by（置き換えを辿った先の現行の決定の id と題。
     行に superseded_by が既にあればそのまま）を足す。答えは、その決定に結ばれた誰が選んだかが
-    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。
+    人（decided_by="human"）のask（振り分け済み・回答済み）から取る。元の言葉の引用があれば、
+    控えに無い・まとめて了承したという印と一緒に後ろへ付ける。その後ろに、答えの効く範囲を付ける
+    （window は読む窓。範囲の外なら参考と書く）。
     """
     by_id: dict[int, list[dict]] = {}
     for r in rows:
@@ -830,11 +964,18 @@ def attach_human_answers(conn: sqlite3.Connection, rows: list[dict], *, all_deci
         for r in by_id.pop(decision_id):
             r.setdefault("superseded_by", head)
     found = _human_answer_rows(conn, list(by_id))
+    quotes = human_words_service.quotes_of(conn, [row["decision_id"] for row in found])
+    scopes = instruction_scope_service.rows_of(conn, {row["decision_id"] for row in found})
     for row in found:
         answer = row["chosen"] if row["chosen"] is not None else " ".join((row["answer_body"] or "").split())
         line = _short(_strip_work_head(_question_line(row["question"])))
         for r in by_id[row["decision_id"]]:
             r["human_answer"] = f"人が答えた: {line} → {answer[:_ANSWER_CHARS]}"
+            # 答えそのものが元の言葉なら、同じ文を2度並べない
+            if (quote := quotes.get(row["decision_id"])) and quote != f"元の言葉「{answer}」":
+                r["human_answer"] += f" ／ {quote}"
+            if scope := scopes.get(row["decision_id"]):
+                r["human_answer"] += f" ／ {instruction_scope_service.label(conn, scope, window)}"
     return bool(found)
 
 
@@ -845,8 +986,10 @@ PAST_JUDGMENTS_HINT = (
     "聞かずにその答えで進める（add_askで積んだ後ならresolve_ask(action=\"withdraw\")で取り下げる）。"
     "Claudeが選んだ（claude）・誰が選んだか分からない（null）判断や、別の問いの判断は、答えとして流用しない。"
     "聞くなら、勧める答えを過去の選ばれ方に照らして決める（覆されてきた推奨を繰り返さない）。"
-    "委ねられ続けている型でも、以後Claudeが自分で決めてよいかは人に聞く（自分で一般化しない）。"
-    "superseded_byのある判断は後の決定で置き換えられた古い答えなので使わず、置き換えた先の決定を読む"
+    "委ねられ続けている種類でも、自分で決めてよいと一般化しない（ask_typeを付けてadd_askすれば、"
+    "聞かずに進めてよい型かをサーバーが判定する）。"
+    "superseded_byのある判断は後の決定で置き換えられた古い答えなので使わず、置き換えた先の決定を読む。"
+    "scopeは答えの効く範囲で、参考までとある答えはこの窓に及ばないので、答えとして流用しない"
 )
 _PAST_JUDGMENTS_MAX = 3
 # 突き合わせる答えの出たaskの数の上限（新しい順）
@@ -881,12 +1024,14 @@ def _attach_past_judgments(
     question: str,
     result: dict,
     limit: int = _PAST_JUDGMENTS_MAX,
+    *,
+    window: instruction_scope_service.Window | None = None,
 ) -> None:
     """past_judgmentsの本体（in-place）。合うaskが無ければ何も足さない。
 
     問いから使える語（大文字・小文字の違いはまとめる）が1つしか無ければ1語、それ以外は2語以上が
     askの問いの1行に出て、うち1語以上がありふれていない語なら合ったとみなす。
-    same_questionは問いの指紋（add_askの重複判定と同じ正規化）が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
+    same_questionは問いの指紋（add_askの重複判定と同じ正規化）か「決めてほしいこと」の行が一致するもので、語が合わなくても含める。並びは同じ問いを先に、
     次に合った語の珍しさ（IDF）の合計が大きい順、同点は新しい順。答えの決定が置き換え済みの判断は
     superseded_by を足して後ろに回す。最大limit件を返し、内訳は合った全件で数える。
     """
@@ -899,7 +1044,8 @@ def _attach_past_judgments(
     # 使える語が無い・珍しい語が無い問いでも、同じ問い（指紋が一致）だけは引く
     by_words = bool(own_lower) and bool(plan.rare)
     needed = min(_MIN_MATCHED, len(own_lower))
-    fingerprint = compute_fingerprint16(normalize_text(question))
+    normalized = normalize_text(question)
+    fingerprint = compute_fingerprint16(normalized)
     rows = conn.execute(
         """
         SELECT a.id, a.question, a.fingerprint
@@ -915,8 +1061,11 @@ def _attach_past_judgments(
     for order, row in enumerate(rows):
         line = _strip_work_head(_question_line(row["question"]))
         words = {c.lower() for c in _concepts(line) + _short_words(line)}
-        matched = [c for w, c in own_lower.items() if w in words]
-        same = row["fingerprint"] == fingerprint
+        matched = [
+            c for w, c in own_lower.items()
+            if w in words or (isinstance(c, _AliasedWord) and mentions_any(line, c.forms))
+        ]
+        same = row["fingerprint"] == fingerprint or normalize_text(line) == normalized
         if not same and (not by_words or len(matched) < needed or not plan.rare.intersection(matched)):
             continue
         hits[row["id"]] = ((same, sum(index.idf(c) for c in matched), -order), line, matched, same)
@@ -935,6 +1084,9 @@ def _attach_past_judgments(
         )
     }
     replaced = get_current_heads(
+        conn, [r["promoted_decision_id"] for r in details.values() if r["promoted_decision_id"] is not None]
+    )
+    scopes = instruction_scope_service.rows_of(
         conn, [r["promoted_decision_id"] for r in details.values() if r["promoted_decision_id"] is not None]
     )
     entries = []
@@ -961,6 +1113,8 @@ def _attach_past_judgments(
         head = replaced.get(row["promoted_decision_id"])
         if head:
             entries[-1]["superseded_by"] = head
+        if scope := scopes.get(row["promoted_decision_id"]):
+            entries[-1]["scope"] = instruction_scope_service.label(conn, scope, window)
     by: dict[str, int] = {"human": 0, "claude": 0, "unknown": 0}
     for e in entries:
         by[e["decided_by"] if e["decided_by"] in by else "unknown"] += 1
@@ -1126,6 +1280,20 @@ def waiting_asks_near(conn: sqlite3.Connection, text: str) -> list[int]:
         if len(matched) >= _MIN_MATCHED:
             scored.append((sum(index.idf(c) for c in matched), ask_id))
     return [ask_id for _score, ask_id in sorted(scored, reverse=True)]
+
+
+def texts_near(conn: sqlite3.Connection, question: str, texts: list[str]) -> list[int]:
+    """質問の文と同じ語を持つ文の番号。語の選び方はfind_answersと同じ（珍しい語を1つ以上含むこと）。"""
+    index = _index_for(conn)
+    plan = _question_plan(index, question)
+    needed = min(_MIN_MATCHED, len(plan.own))
+    found = []
+    for i, text in enumerate(texts):
+        lowered = text.lower()
+        shared = [c for c in plan.own if any(form.lower() in lowered for form in _forms(c))]
+        if shared and len(shared) >= needed and plan.rare.intersection(shared):
+            found.append(i)
+    return found
 
 
 def _question_line(question: str) -> str:

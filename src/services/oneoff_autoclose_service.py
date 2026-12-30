@@ -9,6 +9,12 @@
 
 staleとprojectは、CALM_AUTOCLOSE_KEEP_DOMAINSに挙げたdomainの作業を閉じない。
 
+動きの無い日数は、仕事が進んだ時刻（PROGRESS_SQL）から数える。説明・題・タグの書き直しや関連の整理では
+巻き戻らない。ただし行がTOUCH_GRACE_DAYS日以内に触られた作業は、進んでいなくても閉じず、
+窓に見てもらう（tidy_service）。作業者が止まっているわけを書いてから閾値の日数がたっていない作業と、
+進みで測る前から開いていて、行を触った時刻（idle_floor_at）から閾値の日数がたっていない作業も閉じない。
+閉じた1回ごとにauto_closesへ1行残し、入り直されたらそこに時刻を書く。
+
 どちらも判定（find_*、読み取りのみ）と、閉じる処理（close_*）を分ける。判定は保守的で、
 閉じてよいと言い切れないものは閉じない。未判定のgoalには触れない（goalの判定は
 judge_goalだけが行う）。閉じ方（completed/shelved）の決め方は共通。
@@ -17,7 +23,8 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from src import config
-from src.services.condition_resolution import UNCONFIRMED_HUMAN_WHERE
+from src.handling_table import amount
+from src.services.condition_resolution import UNCONFIRMED_WHERE
 from src.services.signal_service import capture_signal_safe
 
 # activityのintentタグがすべてこの集合に入るときだけ、一回きりの相談・調査とみなす
@@ -38,6 +45,29 @@ AUTO_BUNDLE_HANDLE_PREFIX = "auto-bundle-"
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"  # activitiesの時刻列の形（UTC、文字列のまま比べる）
 _LAST_TOUCH = "MAX(updated_at, COALESCE(last_heartbeat_at, ''))"
+# 行がこの日数以内に触られた作業は、仕事が進んでいなくても自動では閉じない（閾値がこれより短ければ閾値）
+TOUCH_GRACE_DAYS = amount("touch_grace_days")
+
+# 進んでいなくても自動では閉じない印が、閾値の日数以内に無い（引数は閾値の時刻を2回）。見回り（patrol）が書いた
+# わけは、溜まった作業に一括で付くので数えない
+_NOT_HELD = """COALESCE(a.idle_floor_at, '') <= ?
+              AND NOT (COALESCE(a.stop_reason_source, '') = 'worker' AND COALESCE(a.stop_reason_at, '') > ?)"""
+
+# 仕事が進んだ時刻（activitiesを a の名で引く文に埋める）。起票・開始や再開・窓の動き・結んだ記録の作成・
+# 止めていた問いへの答え・goalの条件の充足のうち一番新しいもの
+PROGRESS_SQL = """MAX(
+    a.created_at, COALESCE(a.resumed_at, ''), COALESCE(a.last_heartbeat_at, ''),
+    COALESCE((SELECT MAX(x.created_at) FROM relations r JOIN decisions x ON x.id = r.target_id
+              WHERE r.source_type = 'activity' AND r.source_id = a.id AND r.target_type = 'decision'), ''),
+    COALESCE((SELECT MAX(x.created_at) FROM relations r JOIN materials x ON x.id = r.target_id
+              WHERE r.source_type = 'activity' AND r.source_id = a.id AND r.target_type = 'material'), ''),
+    COALESCE((SELECT MAX(x.created_at) FROM relations r JOIN discussion_logs x ON x.id = r.target_id
+              WHERE r.source_type = 'activity' AND r.source_id = a.id AND r.target_type = 'log'), ''),
+    COALESCE((SELECT MAX(k.answered_at) FROM ask_blocks b JOIN asks k ON k.id = b.ask_id
+              WHERE b.activity_id = a.id), ''),
+    COALESCE((SELECT MAX(gc.last_satisfied_at) FROM goal_activities ga JOIN goal_conditions gc ON gc.goal_id = ga.goal_id
+              WHERE ga.activity_id = a.id), '')
+)"""
 
 
 # 成果とみなす記録: 取り消されておらず、activityの作成以降に作られたもの。
@@ -59,8 +89,17 @@ _RECORD_MADE_DURING_ACTIVITY = " UNION ALL ".join(
 )
 
 
-def _cutoff(now: datetime, days: int) -> str:
+def cutoff(now: datetime, days: int) -> str:
     return (now.astimezone(UTC) - timedelta(days=days)).strftime(_TIMESTAMP_FORMAT)
+
+
+def _touch_cutoff(now: datetime, days: int) -> str:
+    return cutoff(now, min(days, TOUCH_GRACE_DAYS))
+
+
+def days_since(now: datetime, timestamp: str) -> int:
+    """DBの時刻（UTC）から今までの日数。"""
+    return (now - datetime.strptime(timestamp[:19], _TIMESTAMP_FORMAT).replace(tzinfo=UTC)).days
 
 
 def _exists(conn: sqlite3.Connection, query: str, params: dict) -> bool:
@@ -76,7 +115,7 @@ def _tags(conn: sqlite3.Connection, activity_id: int) -> set[tuple[str, str]]:
     return {(r[0], r[1]) for r in rows}
 
 
-def _non_project_domains(conn: sqlite3.Connection) -> set[str]:
+def find_non_project_domains(conn: sqlite3.Connection) -> set[str]:
     """intent付きactivityがあり、作る仕事の割合が閾値未満のdomain名を返す。"""
     intents = sorted(PROJECT_INTENTS)
     placeholders = ",".join("?" * len(intents))
@@ -249,6 +288,26 @@ def _blockers(
     return blockers
 
 
+CLOSED_STATUSES = ("completed", "shelved")
+
+
+def is_resuming(old_status: str, new_status: str | None) -> bool:
+    """作業を始めた、または閉じた作業を動かし直した遷移か。"""
+    if new_status is None or new_status == old_status or new_status in CLOSED_STATUSES:
+        return False
+    return new_status == "in_progress" or old_status in CLOSED_STATUSES
+
+
+def note_reopened_with_conn(conn: sqlite3.Connection, activity_id: int, old_status: str) -> None:
+    """閉じた作業が動かし直されたとき、自動で閉じた記録があれば戻された時刻を書く（resumed_atを書いた後に呼ぶ）。"""
+    if old_status in CLOSED_STATUSES:
+        conn.execute(
+            "UPDATE auto_closes SET reopened_at = (SELECT resumed_at FROM activities WHERE id = ?) "
+            "WHERE id = (SELECT MAX(id) FROM auto_closes WHERE activity_id = ?) AND reopened_at IS NULL",
+            (activity_id, activity_id),
+        )
+
+
 def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tuple[str, str]:
     """閉じ方（completed/shelved）と、そう見た根拠を返す。
 
@@ -264,7 +323,7 @@ def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tupl
                (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'open') AS open,
                (SELECT COUNT(*) FROM goal_conditions c WHERE c.goal_id = g.id AND c.state = 'satisfied') AS satisfied,
                (SELECT COUNT(*) FROM goal_conditions gc
-                WHERE gc.goal_id = g.id AND {UNCONFIRMED_HUMAN_WHERE}) AS unconfirmed
+                WHERE gc.goal_id = g.id AND {UNCONFIRMED_WHERE}) AS unconfirmed
         FROM goal_activities ga JOIN goals g ON g.id = ga.goal_id
         WHERE ga.activity_id = ?
         """,
@@ -276,7 +335,7 @@ def decide_outcome_with_conn(conn: sqlite3.Connection, activity_id: int) -> tupl
         if goal["open"]:
             return "shelved", "goalの条件が残っている"
         if goal["unconfirmed"]:
-            return "shelved", "goalに人の答え未確認の条件がある"
+            return "shelved", "goalに未確認の条件がある"
         if goal["satisfied"]:
             return "completed", "goalの条件が終端"
         return "shelved", "goalに充足した条件が無い"
@@ -320,40 +379,41 @@ _BLOCKERS = {
 
 
 def _find(conn: sqlite3.Connection, now: datetime, days: int, *, kind: str) -> list[dict]:
-    status_clause, status_params = _status_clause(kind, now)
+    clause, status_params = status_clause(kind, now)
     blockers = _BLOCKERS[kind]
+    before = cutoff(now, days)
     stale = conn.execute(
         f"""
-        SELECT id, title, {_LAST_TOUCH} AS last_touch FROM activities
-        WHERE {status_clause} AND {_LAST_TOUCH} <= ?
-        ORDER BY id
+        SELECT id, title, progress_at FROM (
+            SELECT a.id, a.title, {PROGRESS_SQL} AS progress_at FROM activities a
+            WHERE {clause} AND {_LAST_TOUCH} <= ? AND a.created_at <= ? AND {_NOT_HELD}
+        ) WHERE progress_at <= ? ORDER BY id
         """,
-        (*status_params, _cutoff(now, days)),
+        (*status_params, _touch_cutoff(now, days), before, before, before, before),
     ).fetchall()
     if not stale:
         return []
 
-    non_project_domains = _non_project_domains(conn)
+    non_project_domains = find_non_project_domains(conn)
     found = []
     for row in stale:
         if blockers(conn, row["id"], non_project_domains):
             continue
         status, evidence = decide_outcome_with_conn(conn, row["id"])
-        last_touch = datetime.strptime(row["last_touch"], _TIMESTAMP_FORMAT).replace(tzinfo=UTC)
         found.append(
             {
                 "id": row["id"],
                 "title": row["title"],
                 "status": status,
                 "evidence": evidence,
-                "idle_days": (now - last_touch).days,
+                "idle_days": days_since(now, row["progress_at"]),
                 "kind": kind,
             }
         )
     return found
 
 
-def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
+def status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
     """閉じてよいstatusのWHERE句（列名はstatus・updated_at）と、その引数を返す。"""
     statuses = _statuses(kind)
     clause = f"status IN ({','.join('?' * len(statuses))})"
@@ -361,7 +421,7 @@ def _status_clause(kind: str, now: datetime) -> tuple[str, tuple[str, ...]]:
         return clause, statuses
     return (
         f"{clause} AND (status <> 'snoozed' OR updated_at <= ?)",
-        (*statuses, _cutoff(now, config.SNOOZE_DURATION_DAYS)),
+        (*statuses, cutoff(now, config.SNOOZE_DURATION_DAYS)),
     )
 
 
@@ -390,22 +450,27 @@ def close_candidates_with_conn(
     closed = []
     for c in candidates:
         kind = c.get("kind", "oneoff")
-        status_clause, status_params = _status_clause(kind, now)
+        clause, status_params = status_clause(kind, now)
         what = "一回きりの相談・調査で、" if kind == "oneoff" else ""
         label = "済み" if c["status"] == "completed" else "途中"
         reason = (
             f"{what}{c['idle_days']}日動きが無かったため自動で閉じた（{label}: {c['evidence']}）"
         )
-        now_text = _cutoff(now, 0)
+        now_text = cutoff(now, 0)
         try:
             cursor = conn.execute(
                 f"""
                 UPDATE activities
                 SET status = ?, closed_at = ?, closed_by = 'auto', closed_reason = ?, updated_at = ?
-                WHERE id = ? AND {status_clause} AND {_LAST_TOUCH} <= ?
+                WHERE id = ? AND {clause} AND {_LAST_TOUCH} <= ?
                 """,
-                (c["status"], now_text, reason, now_text, c["id"], *status_params, _cutoff(now, days)),
+                (c["status"], now_text, reason, now_text, c["id"], *status_params, _touch_cutoff(now, days)),
             )
+            if cursor.rowcount == 1:
+                conn.execute(
+                    "INSERT INTO auto_closes (activity_id, kind, status, idle_days, closed_at) VALUES (?, ?, ?, ?, ?)",
+                    (c["id"], kind, c["status"], c["idle_days"], now_text),
+                )
             conn.commit()
         except Exception as e:  # 閉じ終えた分を呼び出し元へ必ず返すため、ここで握る
             conn.rollback()

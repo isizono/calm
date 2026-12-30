@@ -4,10 +4,11 @@ SIGINT直後に処理中だった呼び出しは、DB書き込みが完了して
 切れて失敗に見え、クライアントのリトライで二重書き込みになる。これを避けるため、
 シャットダウンは処理中が0件のときにだけ行う。
 """
+import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
@@ -25,18 +26,25 @@ def inflight_count() -> int:
         return _count
 
 
+@contextlib.contextmanager
+def counted_inflight() -> Iterator[None]:
+    """MCPの外から来た書き込みを、処理中の件数に数える。"""
+    global _count
+    with _lock:
+        _count += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _count -= 1
+
+
 class InflightMiddleware(Middleware):
     """MCPリクエストの処理中件数を数える。最も外側に登録する。"""
 
     async def on_message(self, context: MiddlewareContext, call_next: CallNext):
-        global _count
-        with _lock:
-            _count += 1
-        try:
+        with counted_inflight():
             return await call_next(context)
-        finally:
-            with _lock:
-                _count -= 1
 
 
 def shutdown_when_idle(

@@ -16,7 +16,8 @@ from sqlite_vec import serialize_float32
 from src import config
 from src.db import execute_query, get_connection, get_db_path, row_to_dict
 from src.infra.session_identity import delivery_key, evict_for_new_key
-from src.services import embedding_service, precedent_pure
+from src.services import embedding_service, precedent_pure, research_service
+from src.services.alias_words import AliasWords
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.supersede_service import (
     compute_destabilization_info_batch,
@@ -144,6 +145,8 @@ class SearchContext:
     date_after: str | None
     date_before: str | None
     domain: str | None
+    # 元キーワードごとの、登録済みの別名での言い方（keywords と同じ並び。FTSだけが使う）
+    alias_forms: tuple[tuple[str, ...], ...] = ()
 
 
 def build_common_where(
@@ -200,6 +203,29 @@ def _escape_fts5_query(keyword: str) -> str:
     # ダブルクォート内のダブルクォートは2つ重ねてエスケープ
     escaped = keyword.replace('"', '""')
     return f'"{escaped}"'
+
+
+def _keyword_forms(ctx: SearchContext) -> list[list[str]]:
+    """元キーワードごとの、FTSで引ける言い方（元の語と登録済みの別名）。"""
+    aliases = ctx.alias_forms or ((),) * len(ctx.keywords)
+    return [
+        [f for f in dict.fromkeys((kw, *forms)) if len(f) >= 3]
+        for kw, forms in zip(ctx.keywords, aliases, strict=True)
+    ]
+
+
+def _any_form(forms: list[str]) -> str:
+    """どの言い方でも合うFTSの式。"""
+    parts = [_escape_fts5_query(f) for f in forms]
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _fts_usable(ctx: SearchContext) -> bool:
+    """FTSで引けるか。AND時は全キーワード、OR時はどれか1つに、3文字以上の言い方があればよい。"""
+    usable = [bool(forms) for forms in _keyword_forms(ctx)]
+    if ctx.keyword_mode == "or":
+        return any(usable) or any(len(kw) >= 3 for kw in ctx.fts_keywords)
+    return all(usable)
 
 
 def _expand_query_with_tags(keywords: list[str]) -> list[str]:
@@ -326,6 +352,11 @@ def _attach_snippets(results: list[dict]) -> None:
             snippet_map = {r["id"]: (r[column] or "")[:SNIPPET_MAX_LEN] for r in rows}
         for item in items:
             item["snippet"] = snippet_map.get(item["id"], "")
+
+        if type_name == "material":
+            content_map = {r["id"]: r[column] for r in rows}
+            for item in items:
+                research_service.attach_age(item, content_map.get(item["id"]))
 
         # log: titleが空の場合にcontentの先頭50文字をフォールバック
         if type_name == "log":
@@ -775,27 +806,29 @@ def fts_retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> list[dict]:
         conn: 呼出元 (orchestrator) が開いた共有 SQLite コネクション。
     """
     keywords = list(ctx.fts_keywords)
+    # 元キーワードと、その別名での言い方のうち、3文字以上（trigramで引ける）のもの
+    originals = _keyword_forms(ctx)
 
     # OR時: 3文字以上のキーワードだけでFTS5クエリを組む（2文字はフィルタ除外）
     if ctx.keyword_mode == "or":
         fts_keywords = [kw for kw in keywords if len(kw) >= 3]
+        fts_keywords += [f for forms in originals for f in forms if f not in fts_keywords]
         if not fts_keywords:
             return []
         escaped_parts = [_escape_fts5_query(kw) for kw in fts_keywords]
         escaped_keyword = " OR ".join(escaped_parts)
     else:
         original_kw_count = ctx.original_keyword_count
+        original_parts = [_any_form(forms or [kw]) for kw, forms in zip(ctx.keywords, originals, strict=True)]
         if original_kw_count is not None and original_kw_count < len(keywords):
             # QE拡張あり: 元キーワードをAND結合し、拡張タグをOR追加
-            original_parts = [_escape_fts5_query(kw) for kw in keywords[:original_kw_count]]
             expanded_parts = [_escape_fts5_query(kw) for kw in keywords[original_kw_count:]]
             original_query = " AND ".join(original_parts)
             # (元kw1 AND 元kw2) OR 拡張1 OR 拡張2
             all_parts = [f"({original_query})"] + expanded_parts
             escaped_keyword = " OR ".join(all_parts)
         else:
-            escaped_parts = [_escape_fts5_query(kw) for kw in keywords]
-            escaped_keyword = " AND ".join(escaped_parts)
+            escaped_keyword = " AND ".join(original_parts)
 
     common_where, common_params = build_common_where(ctx, si_alias="si")
     common_where_indented = textwrap.indent(common_where, " " * 10).lstrip()
@@ -1864,8 +1897,8 @@ def _normalize(
     return ctx, tag_ids, tags
 
 
-def _expand(ctx: SearchContext) -> SearchContext:
-    """Query Expansion: tag_vec KNN で fts_keywords を構築した新 ctx を返す。
+def _expand(ctx: SearchContext, conn: sqlite3.Connection) -> SearchContext:
+    """Query Expansion: tag_vec KNN で fts_keywords を、登録済みの別名で alias_forms を構築した新 ctx を返す。
 
     元キーワードは ctx.keywords に保持されたまま。ベクトル検索・タグ LIKE 検索は
     元キーワードを使い、FTS のみが拡張済み fts_keywords を使う。
@@ -1880,10 +1913,18 @@ def _expand(ctx: SearchContext) -> SearchContext:
         )
         original_kw_count = len(ctx.keywords)
 
+    try:
+        aliases = AliasWords.load(conn)
+        alias_forms = tuple(aliases.other_forms(kw) for kw in ctx.keywords)
+    except sqlite3.Error:
+        logger.warning("Alias expansion failed, using original keywords", exc_info=True)
+        alias_forms = ()
+
     return dataclasses.replace(
         ctx,
         fts_keywords=tuple(fts_keywords),
         original_keyword_count=original_kw_count,
+        alias_forms=alias_forms,
     )
 
 
@@ -1898,23 +1939,14 @@ def _retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> dict:
         _SearchEarlyReturn: 2 文字以下キーワード + ベクトル無効 + tag_like 空、で
             ハイブリッド検索が成立しないとき KEYWORD_TOO_SHORT を投げる。
     """
-    keywords = list(ctx.keywords)
-    fts_keywords = list(ctx.fts_keywords)
-    min_len = min(len(kw) for kw in keywords)
     methods_used: list[str] = []
 
     fts_results: list[dict] = []
-    if ctx.keyword_mode == "or":
-        # OR時: 3文字以上のキーワードが1つでもあればFTSを使う
-        if any(len(kw) >= 3 for kw in fts_keywords):
-            fts_results = fts_retrieve(ctx, conn)
-            methods_used.append("fts5")
-    else:
-        # AND時: 全キーワードが3文字以上のときのみ FTS を使う
-        # (QE 拡張分は OR 結合で追加されるので、元キーワードの文字数で判定する)
-        if min_len >= 3:
-            fts_results = fts_retrieve(ctx, conn)
-            methods_used.append("fts5")
+    # QE 拡張分はAND時には OR 結合で追加されるので、元キーワードの側で引けるかを判定する
+    fts_available = _fts_usable(ctx)
+    if fts_available:
+        fts_results = fts_retrieve(ctx, conn)
+        methods_used.append("fts5")
 
     vec_results = vector_retrieve(ctx, conn)
     if vec_results is not None:
@@ -1924,10 +1956,6 @@ def _retrieve(ctx: SearchContext, conn: sqlite3.Connection) -> dict:
     if tag_like_results:
         methods_used.append("tag_like")
 
-    fts_available = (
-        any(len(kw) >= 3 for kw in keywords) if ctx.keyword_mode == "or"
-        else min_len >= 3
-    )
     if not fts_available and vec_results is None and not tag_like_results:
         raise _SearchEarlyReturn({
             "error": {
@@ -2199,7 +2227,7 @@ def search(
                 keywords, tags, entity_type, domain, date_after, date_before,
                 limit, offset, keyword_mode, include_details, conn,
             )
-            ctx = _expand(ctx)
+            ctx = _expand(ctx, conn)
             retrieval = _retrieve(ctx, conn)
             vec_hits = len(retrieval["vec"]) if retrieval["vec"] is not None else 0
             adaptive_weights = _compute_adaptive_weights(len(retrieval["fts"]), vec_hits)
@@ -2876,6 +2904,7 @@ def _format_row(
             "tags": tags,
             "created_at": data["created_at"],
         }
+        research_service.attach_age(result, data["content"])
         if data.get("retracted_at"):
             result["retracted_at"] = data["retracted_at"]
         strip_entity_id_inplace(result, id_key="material_id")

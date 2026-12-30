@@ -278,6 +278,81 @@ class HookState:
     def set_premise_timeout_at(self, at: float) -> None:
         self._write(self._path("premise_timeout"), str(int(at)))
 
+    # --- write_tally（最後の記録の後の書き換えの数。hooks/write_tally.py） ---
+    #
+    # DBへまだ写していない分だけを持つ: {activity_id, row_id, pending, files, copied_at}
+
+    def get_write_tally(self) -> dict | None:
+        raw = self._read_str(self._path("write_tally"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def set_write_tally(self, tally: dict) -> None:
+        self._write(self._path("write_tally"), json.dumps(tally, ensure_ascii=False))
+
+    def write_tally_lock(self):
+        """1つの応答に並んだ書き換えの hook は同時に走るので、数の読み直し→書き込みを重ねない。"""
+        return self._lock("write_tally", timeout=2)
+
+    # --- 手伝い役（サブエージェント）ごとの状態（hooks/stop_notice_hook.py） ---
+    #
+    # 手伝い役は親と同じ session_id で動くので、同じ名前の状態を手伝い役ごとに分けて持つ。ファイル名の
+    # 末尾は親と同じなので、会話の終わりの掃除で一緒に消える
+
+    def for_agent(self, agent_id: str) -> "HookState":
+        return _AgentHookState(self, agent_id)
+
+    def get_agent_seen(self) -> dict | None:
+        """この手伝い役が動き始めた時刻（first、epoch秒）と、見せた止める指示（shown: 警告の番号 → 見せたときの一節）。"""
+        raw = self._read_str(self._path("agent_seen"))
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) and isinstance(value.get("first"), (int, float)) else None
+
+    def set_agent_seen(self, seen: dict) -> None:
+        self._write(self._path("agent_seen"), json.dumps(seen, ensure_ascii=False))
+
+    def clear_agent_seen(self) -> None:
+        self._delete(self._path("agent_seen"))
+
+    def live_agents(self, since: float) -> int:
+        """この会話で、since（epoch秒）より後に道具を使い、まだ終わっていない手伝い役の数。"""
+        count = 0
+        for path in self.BASE_DIR.iterdir():
+            if path.name.startswith("agent_seen.") and path.name.endswith(f"_{self._session_id_safe}"):
+                with contextlib.suppress(OSError):
+                    count += path.stat().st_mtime > since
+        return count
+
+    # warning_checked_at: 道具の前で、作業宛ての警告を最後に確かめた時刻（epoch秒。hooks/stop_notice_hook.py）
+
+    def get_warning_checked_at(self) -> int:
+        return self._read_int(self._path("warning_checked_at"), 0)
+
+    def set_warning_checked_at(self, at: float) -> None:
+        self._write(self._path("warning_checked_at"), str(int(at)))
+
+    # touched_folders: この会話がファイルを書き換えたgitの作業ツリー → 最後に書き換えた時刻（epoch秒）
+    # （hooks/touched_folders.py が書き、launcherが読む）
+
+    def get_touched_folders(self) -> dict[str, int]:
+        raw = self._read_str(self._path("touched_folders"))
+        try:
+            value = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        return {k: v for k, v in value.items() if isinstance(v, int)}
+
+    def set_touched_folders(self, folders: dict[str, int]) -> None:
+        self._write(self._path("touched_folders"), json.dumps(folders, ensure_ascii=False))
+
     # last_request: 直前の応答で人に頼んだこと（依頼欄の本文）。Stopが書き、次の人の発話が
     # 「Bでいいよ」のように短いとき、何への返事かを知るのに使う
 
@@ -435,6 +510,30 @@ class HookState:
                 merged = sorted(self.get_near_ask_ids() | set(ask_ids))
                 self._write(self._path("near_ask_ids"), "\n".join(str(a) for a in merged))
 
+    # rechecked_ask_ids: 同じことを聞こうとしたときに、人の前の答えとして見せて止めたask_id一覧
+    # （hooks/past_answer_recheck.py）。同じ答えで二度止めないため、compact・resumeでも残す
+
+    def get_rechecked_ask_ids(self) -> set[int]:
+        return set(self._read_kept_waits(self._path("rechecked_ask_ids")))
+
+    def add_rechecked_ask_ids(self, ask_ids: list[int]) -> None:
+        if ask_ids:
+            with self._ask_ids_lock():
+                merged = sorted(self.get_rechecked_ask_ids() | set(ask_ids))
+                self._write(self._path("rechecked_ask_ids"), "\n".join(str(a) for a in merged))
+
+    # rechecked_request: 人の前の答えがあるので直前のStopが止めた依頼の文。書き直した返事に依頼が無いとき、
+    # absent_ask_hook が止めた依頼を引き継いで受け箱へ積まないために使う
+
+    def get_rechecked_request(self) -> str | None:
+        return self._read_str(self._path("rechecked_request"))
+
+    def set_rechecked_request(self, request: str | None) -> None:
+        if request and request.strip():
+            self._write(self._path("rechecked_request"), request)
+        else:
+            self._delete(self._path("rechecked_request"))
+
     def get_reminded_open_ask_ids(self) -> set[int]:
         try:
             content = self._path("reminded_open_ask_ids").read_text(encoding="utf-8")
@@ -455,12 +554,16 @@ class HookState:
             merged = sorted(self.get_reminded_open_ask_ids() | set(ask_ids))
             self._write(self._path("reminded_open_ask_ids"), "\n".join(str(a) for a in merged))
 
-    @contextlib.contextmanager
     def _ask_ids_lock(self):
         """askのid一覧（追跡・知らせ済み）の読み直し→書き込みを、同じセッションの
-        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。
+        hook同士（Stop・発話・裏で待つhook）で重ねないためのロック。"""
+        return self._lock("ask_ids", timeout=10)
 
-        取れなければ（10秒）ロック無しで進める（状態ファイルの更新を止めない）。
+    @contextlib.contextmanager
+    def _lock(self, name: str, timeout: float):
+        """同じセッションのhook同士で、状態ファイルの読み直し→書き込みを重ねないためのロック。
+
+        timeout秒で取れなければロック無しで進める（状態ファイルの更新を止めない）。
         filelockが無い環境でもロック無しで動く（このモジュールは標準ライブラリだけで動く）。
         """
         try:
@@ -470,7 +573,7 @@ class HookState:
             return
         lock_dir = self.BASE_DIR / "locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
-        lock = filelock.FileLock(str(lock_dir / f"ask_ids_{self._session_id_safe}.lock"), timeout=10)
+        lock = filelock.FileLock(str(lock_dir / f"{name}_{self._session_id_safe}.lock"), timeout=timeout)
         try:
             lock.acquire()
         except filelock.Timeout:
@@ -639,12 +742,14 @@ class HookState:
     # checked_in_activity / checked_in_at は、compact直後のSessionStart hookが立ち位置を
     # 出すのに読む。SessionStartのhookは並列に走るため、消してからStopに復元させる順序には
     # 頼れない。
+    # agent_seen（手伝い役が動き始めた時刻と見せた止める指示）も保持する。消すと、動いている手伝い役が
+    # compactの後に始まったことになり、その前に人が止めた指示が届かない。
     COMPACT_PRESERVE = frozenset({
         "checked_in_activity", "checked_in_at",
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "sanitize_offset",
         "sanitize_failure_count", "checkin_block_fired", "idle_sweep_fired",
         "ask_waiter_gen", "reminded_open_ask_ids", "near_ask_ids", "absent_ask_kept_waits",
-        "returned_asks", "last_request",
+        "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "agent_seen", "write_tally",
     })
 
     # resume（同じセッションを開き直す）でも、このセッションが積んだaskの追跡と
@@ -655,7 +760,7 @@ class HookState:
     # resumeのたびに同じ注意がもう一度出る。
     RESUME_PRESERVE = frozenset({
         "tracked_ask_ids", "notified_ask_ids", "delivered_ask_ids", "recording_obligation_fired",
-        "absent_ask_kept_waits", "returned_asks", "last_request",
+        "absent_ask_kept_waits", "returned_asks", "last_request", "rechecked_ask_ids", "touched_folders", "write_tally",
     })
 
     @classmethod
@@ -673,7 +778,8 @@ class HookState:
         suffix = f"_{session_id_safe}"
         for f in cls.BASE_DIR.glob(f"*{suffix}"):
             prefix = f.name[: -len(suffix)]
-            if prefix in preserve:
+            # 手伝い役ごとの状態は「<種類>.<手伝い役>」
+            if prefix.split(".", 1)[0] in preserve:
                 continue
             # 他プロセスが開いている瞬間と重なるとOSErrorになりうる
             # （Windowsの共有違反）。1ファイルの失敗で残りの削除を止めない。
@@ -725,6 +831,17 @@ class HookState:
         cls.clear_session(session_id, preserve=preserve)
         if pending:
             cls(session_id).append_events(pending)
+
+
+class _AgentHookState(HookState):
+    """手伝い役1つ分の状態。ファイル名は「<種類>.<手伝い役>_<親の会話>」。"""
+
+    def __init__(self, parent: HookState, agent_id: str):
+        super().__init__(parent._session_id_safe)
+        self._agent = "".join(c if c.isalnum() or c in "-_" else "_" for c in agent_id)[:128]
+
+    def _path(self, prefix: str) -> Path:
+        return super()._path(f"{prefix}.{self._agent}")
 
 
 if __name__ == "__main__":

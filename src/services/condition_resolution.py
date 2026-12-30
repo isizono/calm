@@ -13,15 +13,19 @@ from typing import Literal
 
 VALID_CHECKED_BY = ("claude", "human")
 
-# 済みと書かれているのに、人の答えの在り処に結ばれていない人の待ち（人の答え未確認）。
-# 答えの在り処は、答えの入った問いか、答えを書いた記録。列に持たず読み出すたびに導く。
+# 済みと書かれているのに、済んだと確かめられていない待ち（未確認）。列に持たず読み出すたびに導く。
+# - 確かめ方（check_target）のある待ち: 見て済みと確かめた時刻が、済みにした時刻より前か無い。
+#   誰かの言葉や答えの記録だけでは確かめたことにしない
+# - 無い人の待ち: 答えの在り処（答えの入った問いか、答えを書いた記録）に結ばれていない
 # goal_conditions を gc の名で引く文に埋めて使う。
-UNCONFIRMED_HUMAN_WHERE = """(
-    gc.actor = 'human' AND gc.state = 'satisfied'
+UNCONFIRMED_WHERE = """(
+    gc.state = 'satisfied' AND CASE WHEN gc.check_target IS NOT NULL
+    THEN COALESCE(gc.check_passed_at, '') < gc.last_satisfied_at
+    ELSE gc.actor = 'human'
     AND COALESCE(gc.bound_type, '') NOT IN ('decision', 'log', 'material')
     AND NOT (COALESCE(gc.bound_type, '') = 'ask' AND EXISTS (
         SELECT 1 FROM asks WHERE id = gc.bound_id AND status IN ('answered', 'promoted', 'dismissed')
-    ))
+    )) END
 )"""
 
 UNCONFIRMED_HOW_TO_FIX = (
@@ -30,17 +34,35 @@ UNCONFIRMED_HOW_TO_FIX = (
     "要らなくなったならwaivedにする。どれでもなければopenに戻す（このためだけに人へ聞き直さない）"
 )
 
+CHECK_HOW_TO_FIX = (
+    "済みと言われただけで、まだ見て確かめていない。確かめ方（check）の対象を見て、済んだ印があれば"
+    "update_goalのset（state='satisfied'）に、無ければset（state='open'）に、見たものをseenで付けて書く"
+)
 
-def unconfirmed_human_conditions_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:
-    """goalの条件のうち、人の答え未確認のもの。"""
-    return [
-        {"id_raw": r["id"], "statement": r["statement"]}
-        for r in conn.execute(
-            f"SELECT gc.id, gc.statement FROM goal_conditions gc "
-            f"WHERE gc.goal_id = ? AND {UNCONFIRMED_HUMAN_WHERE} ORDER BY gc.id",
-            (goal_id,),
-        )
-    ]
+
+def unconfirmed_conditions_with_conn(conn: sqlite3.Connection, goal_id: int) -> list[dict]:
+    """goalの条件のうち、済みと確かめられていないもの。確かめ方のあるものにはcheckを付ける。"""
+    items = []
+    for r in conn.execute(
+        f"SELECT gc.id, gc.statement, gc.check_target, gc.check_done FROM goal_conditions gc "
+        f"WHERE gc.goal_id = ? AND {UNCONFIRMED_WHERE} ORDER BY gc.id",
+        (goal_id,),
+    ):
+        item: dict = {"id_raw": r["id"], "statement": r["statement"]}
+        if r["check_target"] is not None:
+            item["check"] = {"target": r["check_target"], "done": r["check_done"]}
+        items.append(item)
+    return items
+
+
+def how_to_confirm(items: list[dict]) -> str:
+    """未確認の条件の直し方。確かめ方のあるものと無いものが混ざれば両方。"""
+    texts = []
+    if any("check" in i for i in items):
+        texts.append(f"checkのある条件は、{CHECK_HOW_TO_FIX}")
+    if any("check" not in i for i in items):
+        texts.append(UNCONFIRMED_HOW_TO_FIX)
+    return "。".join(texts)
 
 
 def _is_int(value: object) -> bool:
@@ -66,7 +88,7 @@ def resolve_conditions_with_conn(
 ) -> list[dict]:
     """open の条件を satisfied にし、束縛を（record_type, record_id）に向ける。
 
-    人の答え未確認の条件（済みだが答えの在り処に結ばれていない人の待ち）も、同じように記録へ
+    未確認の条件（済みだが、答えの在り処に結ばれていないか、見て確かめていない待ち）も、同じように記録へ
     結び直せる。
 
     呼び出し側の SAVEPOINT の中で呼ぶ前提で、エラーは ValueError を投げて
@@ -84,7 +106,10 @@ def resolve_conditions_with_conn(
     印（ask_service.SETTLED_BY_RESOLVES_NOTE）で行うので、そのあと update_goal の set で note を
     書き換えた条件は見分けられず、従来どおり「open でない」のエラーになる（印を note でなく列で持てば見分けられるが、表の変更が要る）。
 
-    Returns: [{"id_raw": 条件id, "goal_handle": str, "already_resolved"?: True}, ...]
+    確かめ方（check）のある条件は、答えの記録に結んでも見て確かめるまで未確認のまま残る。その要素には
+    check と check_hint を付ける。
+
+    Returns: [{"id_raw": 条件id, "goal_handle": str, "already_resolved"?: True, "check"?, "check_hint"?}, ...]
     """
     if record_type not in ("log", "decision"):
         raise ValueError(f"resolves: unsupported record type {record_type!r}")
@@ -99,8 +124,9 @@ def resolve_conditions_with_conn(
     for cond_id in dict.fromkeys(condition_ids):
         row = conn.execute(
             f"""
-            SELECT gc.state, gc.bound_type, gc.bound_id, gc.note, g.closed, g.handle,
-                   {UNCONFIRMED_HUMAN_WHERE} AS unconfirmed
+            SELECT gc.state, gc.bound_type, gc.bound_id, gc.note, gc.check_target, gc.check_done,
+                   g.closed, g.handle,
+                   {UNCONFIRMED_WHERE} AS unconfirmed
             FROM goal_conditions gc JOIN goals g ON g.id = gc.goal_id
             WHERE gc.id = ?
             """,
@@ -149,7 +175,12 @@ def resolve_conditions_with_conn(
             raise ValueError(f"resolves: condition {cond_id} is no longer open")
         if row["bound_type"] == "ask" and row["bound_id"] not in asks_to_settle:
             asks_to_settle.append(row["bound_id"])
-        resolved.append({"id_raw": cond_id, "goal_handle": row["handle"]})
+        entry: dict = {"id_raw": cond_id, "goal_handle": row["handle"]}
+        if row["check_target"] is not None:
+            # 答えの記録ができても、済んだことは見て確かめるまで未確認のまま残す
+            entry["check"] = {"target": row["check_target"], "done": row["check_done"]}
+            entry["check_hint"] = CHECK_HOW_TO_FIX
+        resolved.append(entry)
     # 2段目: 束縛先の ask を1件につき1回だけ振り分ける。渡された条件はもう記録に向いているので、
     # 閉じるのは同じ ask に束縛されたほかの goal の条件だけになる
     for ask_id in asks_to_settle:

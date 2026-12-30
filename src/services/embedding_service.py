@@ -2,11 +2,13 @@
 import contextlib
 import json
 import logging
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from sqlite_vec import serialize_float32
@@ -283,7 +285,16 @@ def _ensure_server_running() -> bool:
         return False
 
 
-def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
+_ENCODE_TIMEOUT_SEC = 60.0
+
+
+def _is_timeout(error: Exception) -> bool:
+    return isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+
+
+def _encode_batch(
+    texts: list[str], prefix: str, timeout: float = _ENCODE_TIMEOUT_SEC
+) -> list[list[float]] | None:
     """POST /encode にバッチリクエストを送信する。
 
     各テキストは `TEXT_MAX_CHARS` 文字に切り詰めてから送る。日本語テキストは
@@ -293,6 +304,7 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
     Args:
         texts: エンコードするテキストのリスト（prefix付与はサーバー側で行う）
         prefix: "document" or "query"
+        timeout: 待つ秒数。既定より短いときの時間切れは、サーバーが止まった扱いにしない
 
     Returns:
         embeddingのリスト、失敗時はNone
@@ -307,11 +319,13 @@ def _encode_batch(texts: list[str], prefix: str) -> list[list[float]] | None:
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        with _NO_PROXY_OPENER.open(req, timeout=60) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             result = json.loads(resp.read())
             return result["embeddings"]
     except Exception as e:
         logger.warning(f"encode_batch failed: {e}")
+        if timeout < _ENCODE_TIMEOUT_SEC and _is_timeout(e):
+            return None
         global _server_initialized, _backfill_rearm
         _server_initialized = False
         # バックフィル自身の失敗では立てない。立てると、同じチャンクが毎回失敗する
@@ -327,8 +341,8 @@ def _run_backfill() -> None:
 
     _ensure_initialized から daemon thread に切り出して呼ばれる。呼び出し元の
     encode_document/encode_query 等のリクエスト経路をバックフィル完了までブロック
-    させないため。backfill_embeddings/backfill_topic_embeddings/backfill_tag_embeddings
-    は内部で例外を握りつぶし整数を返す契約のためここでは再送出しないが、想定外の例外で
+    させないため。backfill_embeddings/backfill_topic_embeddings/backfill_tag_embeddings/
+    backfill_feedback_embeddings は内部で例外を握りつぶし整数を返す契約のためここでは再送出しないが、想定外の例外で
     `_backfill_done` の更新が漏れないよう finally で確実に立てる。
     """
     global _backfill_done
@@ -336,6 +350,7 @@ def _run_backfill() -> None:
         backfill_embeddings()
         backfill_topic_embeddings()
         backfill_tag_embeddings()
+        backfill_feedback_embeddings()
     finally:
         _backfill_done = True
 
@@ -387,6 +402,17 @@ def encode_document(text: str) -> list[float] | None:
     return result[0]
 
 
+def encode_document_if_running(text: str, timeout: float) -> list[float] | None:
+    """サーバーがいま応答するときだけembeddingを作る。起動はせず、timeout秒で諦めてNoneを返す。
+
+    書き込む前に使う。起動やモデルの読み込みを待つと、書く前に呼び出し側が時間切れになりうるため。
+    """
+    if not _is_server_running():
+        return None
+    result = _encode_batch([text], "document", timeout=timeout)
+    return result[0] if result else None
+
+
 def encode_query(text: str) -> list[float] | None:
     """クエリ用embedding生成。"""
     if not _ensure_initialized():
@@ -395,6 +421,28 @@ def encode_query(text: str) -> list[float] | None:
     if result is None:
         return None
     return result[0]
+
+
+_NO_WAIT_TIMEOUT_SEC = 3.0
+
+
+def start_in_background() -> None:
+    """埋め込みサーバーの起動を裏で始める。起動を待っている処理が既にあれば何もしない。"""
+    global _server_initialized, _backfill_rearm
+    if _init_lock.locked():
+        return
+    _server_initialized = False
+    _backfill_rearm = True
+    threading.Thread(target=_ensure_initialized, name="embedding-start", daemon=True).start()
+
+
+def encode_query_without_waiting(text: str) -> list[float] | None:
+    """クエリ用embedding生成。サーバーが動いていなければ起動を待たず（裏で始めて）None、混んでいても数秒で諦める。"""
+    if not _is_server_running():
+        start_in_background()
+        return None
+    result = _encode_batch([text], "query", timeout=_NO_WAIT_TIMEOUT_SEC)
+    return result[0] if result else None
 
 
 def encode_queries(texts: list[str]) -> list[list[float]] | None:
@@ -800,8 +848,10 @@ def search_similar_tags(query_text: str, k: int = 10) -> list[tuple[int, float]]
         return []
 
 
-def backfill_tag_embeddings() -> int:
-    """tag_vecが空のタグにembeddingを一括生成する。
+def _backfill_texts(
+    label: str, missing_sql: str, insert_row: Callable[[sqlite3.Connection, int, list[float]], None]
+) -> int:
+    """missing_sql が返す (id, text) のうちembeddingの無い行を埋め、insert_row で書く。
 
     backfill_embeddingsと同じ理由(数百〜千件超を1リクエストにまとめて送ると
     _encode_batchの60秒固定timeoutをCPU推論が超え結果が破棄される)でチャンク分割する。
@@ -815,47 +865,97 @@ def backfill_tag_embeddings() -> int:
     conn = get_connection()
     total = 0
     try:
-        rows = conn.execute(
-            """
-            SELECT t.id, t.name
-            FROM tags t
-            LEFT JOIN tag_vec tv ON tv.rowid = t.id
-            WHERE tv.rowid IS NULL
-            """
-        ).fetchall()
-
+        rows = conn.execute(missing_sql).fetchall()
         if not rows:
             return 0
 
-        items: list[tuple[int, str]] = [(row["id"], row["name"]) for row in rows if row["name"]]
+        items: list[tuple[int, str]] = [(row["id"], row["text"]) for row in rows if row["text"]]
 
         for chunk in _chunk_backfill_items(items):
-            chunk_ids = [tag_id for tag_id, _ in chunk]
+            chunk_ids = [item_id for item_id, _ in chunk]
             chunk_texts = [text for _, text in chunk]
             try:
                 embeddings = _encode_batch(chunk_texts, "document")
             except Exception as e:
-                logger.warning(f"Failed to backfill tag embeddings: {e}")
+                logger.warning(f"Failed to backfill {label} embeddings: {e}")
                 embeddings = None
             if embeddings is None:
                 logger.warning(
-                    f"Backfill chunk failed for tags ({len(chunk_ids)} items); "
+                    f"Backfill chunk failed for {label} ({len(chunk_ids)} items); "
                     "giving up on remaining chunks"
                 )
                 break
-            for tag_id, embedding in zip(chunk_ids, embeddings, strict=False):
-                _insert_tag_embedding_row(conn, tag_id, embedding)
+            for item_id, embedding in zip(chunk_ids, embeddings, strict=False):
+                insert_row(conn, item_id, embedding)
                 total += 1
             conn.commit()
 
-        logger.info(f"Backfilled {total} tag embeddings")
+        logger.info(f"Backfilled {total} {label} embeddings")
         return total
 
     except Exception as e:
-        logger.warning(f"Tag embedding backfill failed: {e}")
+        logger.warning(f"{label} embedding backfill failed: {e}")
         return total
     finally:
         conn.close()
+
+
+def backfill_tag_embeddings() -> int:
+    """tag_vecが空のタグにembeddingを一括生成する。Returns: 生成したembedding数"""
+    return _backfill_texts(
+        "tag",
+        "SELECT t.id, t.name AS text FROM tags t LEFT JOIN tag_vec tv ON tv.rowid = t.id WHERE tv.rowid IS NULL",
+        _insert_tag_embedding_row,
+    )
+
+
+# ========================================
+# 教訓（feedback_entries）の embedding ヘルパー
+#
+# feedback_vec は feedback_entries と rowid で対応する vec0 仮想テーブル（cosine距離、migration 0143）。
+# 論理削除した教訓の行は持たない。
+# ========================================
+
+# 埋め込む文。名前は「no-force-push」のような英語の要約なので、語に分けて足す
+FEEDBACK_TEXT_SQL = "REPLACE(name, '-', ' ') || ' ' || body || ' ' || COALESCE(ref, '')"
+
+
+def _insert_feedback_embedding_row(conn: sqlite3.Connection, entry_id: int, embedding: list[float]) -> None:
+    conn.execute("DELETE FROM feedback_vec WHERE rowid = ?", (entry_id,))
+    conn.execute(
+        "INSERT INTO feedback_vec(rowid, embedding) VALUES (?, ?)", (entry_id, serialize_float32(embedding))
+    )
+
+
+def refresh_feedback_embedding(entry_id: int) -> None:
+    """教訓を書き換えた・消した後に呼ぶ。失敗してもraiseしない。
+
+    古い文の行を先に消す。埋め込みを作れなかったときも、行が無いのでバックフィルが後で拾う。
+    """
+    try:
+        with contextlib.closing(get_connection()) as conn:
+            conn.execute("DELETE FROM feedback_vec WHERE rowid = ?", (entry_id,))
+            conn.commit()
+            row = conn.execute(
+                f"SELECT {FEEDBACK_TEXT_SQL} AS text FROM feedback_entries WHERE id = ? AND deleted_at IS NULL",
+                (entry_id,),
+            ).fetchone()
+            embedding = encode_document(row["text"]) if row else None
+            if embedding is not None:
+                _insert_feedback_embedding_row(conn, entry_id, embedding)
+                conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to refresh feedback embedding for entry_id={entry_id}: {e}")
+
+
+def backfill_feedback_embeddings() -> int:
+    """feedback_vecに行の無い教訓のembeddingを一括生成する。Returns: 生成したembedding数"""
+    return _backfill_texts(
+        "feedback",
+        f"SELECT id, {FEEDBACK_TEXT_SQL} AS text FROM feedback_entries "
+        "WHERE deleted_at IS NULL AND id NOT IN (SELECT rowid FROM feedback_vec)",
+        _insert_feedback_embedding_row,
+    )
 
 
 # ========================================

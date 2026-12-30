@@ -18,7 +18,15 @@ import src.main as main
 from hooks import stop_notice_hook
 from src.db import get_connection
 from src.infra import session_identity
-from src.services import ask_service, premise_service, retract_service
+from src.infra.held_writes import WRITE_ID_HEADER
+from src.middleware import premise_middleware
+from src.services import (
+    ask_service,
+    conflict_recheck_service,
+    premise_service,
+    retract_service,
+    warning_service,
+)
 from src.services import embedding_service as emb
 from src.services.activity_service import add_activity
 from src.services.decision_service import add_decisions
@@ -31,6 +39,7 @@ KEY = premise_service.NOTICE_KEY
 @pytest.fixture(autouse=True)
 def _env(temp_db, disable_embedding, monkeypatch, tmp_path):
     monkeypatch.setattr(premise_service, "_reads", {})
+    monkeypatch.setattr(premise_service, "_gaps", {})
     monkeypatch.setenv("HOOK_STATE_DIR", str(tmp_path / "hook-state"))
     connect_as(monkeypatch, "win-a")
 
@@ -44,6 +53,7 @@ def connect_as(monkeypatch, bridge_id: str | None):
 
 def restart_server():
     premise_service._reads.clear()
+    premise_service._gaps.clear()
 
 
 def sql(query: str, *params):
@@ -289,7 +299,122 @@ def test_new_window_is_not_told_about_old_changes():
     assert notice(call()) is None
 
 
-# --- 書き換えの道具の前 ---
+def add_warning(decision: int, role: str, near: int | None = None, session: str = "win-a", activity: int | None = None) -> int:
+    sql(
+        "INSERT INTO warnings (decision_id, role, activity_id, session_id, near_decision_id, human_voice, delivered_at) "
+        "VALUES (?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)",
+        decision, role, activity, session, near,
+    )
+    return sql("SELECT MAX(id) FROM warnings")[0][0]
+
+
+def test_replacing_by_a_reply_to_a_near_decision_is_the_windows_own_change():
+    """返事の引数には警告の番号しか無くても、置き換えたのは返した窓自身。"""
+    t = topic()
+    old, new = decide(t, "A案", "claude"), decide(t, "B案", "claude", session="win-a")
+    read(old)
+    # 決定の番号と重ならない警告の番号にする
+    sql("INSERT INTO sqlite_sequence (name, seq) VALUES ('warnings', 900)")
+    warning = add_warning(new, "writer", near=old)
+
+    replied = call("reply_warning", warning_id=warning, verdict="supersede", reason="考え直した")
+
+    assert replied.structured_content["supersedes"] == [old]
+    assert notice(replied) is None
+    assert notice(call()) is None
+
+
+def test_a_replacement_already_told_is_not_repeated_as_a_conflict_result():
+    t = topic()
+    a = add_activity("先の作業", "d", ["domain:test"], check_in=False)["activity_id"]
+    session_row("win-a", activity=a)
+    old, new = decide(t, "A案", "claude"), decide(t, "B案", "claude", session="win-b")
+    read(old)
+    warning = add_warning(new, "writer", session="win-b")
+    sql(
+        "INSERT INTO conflict_pairs (earlier_decision_id, later_decision_id, earlier_activity_id) VALUES (?, ?, ?)",
+        old, new, a,
+    )
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, warning, "supersede", "形が変わる", "win-b", old)
+        conn.commit()
+
+    first = call()
+
+    assert "「A案」（Claudeが決めた） → 「B案」（Claudeが決めた）" in notice(first)
+    assert "conflict_text" not in first.structured_content
+    assert "conflict_text" not in call().structured_content
+
+
+def test_conflict_result_still_reaches_a_window_that_did_not_read_the_old_decision():
+    t = topic()
+    a = add_activity("先の作業", "d", ["domain:test"], check_in=False)["activity_id"]
+    session_row("win-a", activity=a)
+    old, new = decide(t, "A案", "claude"), decide(t, "B案", "claude", session="win-b")
+    warning = add_warning(new, "writer", session="win-b")
+    sql(
+        "INSERT INTO conflict_pairs (earlier_decision_id, later_decision_id, earlier_activity_id) VALUES (?, ?, ?)",
+        old, new, a,
+    )
+    with contextlib.closing(get_connection()) as conn:
+        warning_service.reply(conn, warning, "supersede", "形が変わる", "win-b", old)
+        conn.commit()
+
+    assert "形が変わる" in call().structured_content["conflict_text"]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_notice_waits_for_a_response_it_fits_in(monkeypatch, restarted):
+    session_row("win-a", last_call="2026-01-10 00:00:00")
+    d = decide(topic(), "A案")
+    sql("UPDATE decisions SET created_at = '2026-01-01 00:00:00'")
+    read(d)
+    retract_service.retract("decision", [d])
+    if restarted:
+        restart_server()
+        sql("UPDATE sessions SET last_tool_call_at = '2026-01-10 00:00:00'")
+    with monkeypatch.context() as m:
+        m.setattr(premise_middleware, "fits", lambda _result, _text: False)
+        assert notice(call()) is None
+
+    assert "取り下げ: 「A案」" in notice(call())
+    assert notice(call()) is None
+
+
+def test_record_only_window_gets_nothing(monkeypatch):
+    d = decide(topic(), "A案")
+    monkeypatch.setattr(premise_middleware, "is_record_only_caller", lambda: True)
+    read(d)
+    retract_service.retract("decision", [d])
+
+    assert notice(call()) is None
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_resent_write_counts_as_the_windows_own_change(restarted):
+    session_row("win-a", last_call="2026-01-10 00:00:00")
+    t = topic()
+    old = decide(t, "A案")
+    sql("UPDATE decisions SET created_at = '2026-01-01 00:00:00'")
+    read(old)
+    if restarted:
+        restart_server()
+        sql("UPDATE sessions SET last_tool_call_at = '2026-01-10 00:00:00'")
+    item = {"topic_id": t, "title": "B案", "decision": "B案にする", "reason": "r", "supersedes": [old]}
+
+    async def resend():
+        transport = httpx.ASGITransport(app=main.mcp.http_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as c:
+            return await c.post(
+                "/session/resend-write", json={"tool": "add_decisions", "arguments": {"items": [item]}},
+                headers={WRITE_ID_HEADER: "w-1", session_identity.BRIDGE_SESSION_HEADER: "win-a"},
+            )
+
+    assert asyncio.run(resend()).json()["status"] == "recorded"
+    assert notice(call()) is None
+
+
+# --- 道具の前 ---
 
 
 @pytest.fixture
@@ -335,6 +460,42 @@ def test_change_is_shown_before_the_next_edit_without_blocking_it(server, monkey
     assert notice(call()) is None
 
 
+def test_codex_shows_the_change_before_its_next_command(server, monkeypatch):
+    monkeypatch.setenv("CALM_HARNESS", "codex")
+    session_row("win-a", cli="cli-a")
+    d = decide(topic(), "A案")
+    read(d)
+    retract_service.retract("decision", [d])
+
+    assert "取り下げ: 「A案」" in run_hook(monkeypatch, "cli-a", tool_name="Bash")["additionalContext"]
+
+
+def test_reading_tools_ask_only_once_in_a_while(server, monkeypatch):
+    session_row("win-a", cli="cli-a")
+    d = decide(topic(), "A案")
+    read(d)
+    assert run_hook(monkeypatch, "cli-a", tool_name="Read") == {}
+    retract_service.retract("decision", [d])
+
+    assert run_hook(monkeypatch, "cli-a", tool_name="Read") == {}
+    assert "取り下げ: 「A案」" in run_hook(monkeypatch, "cli-a", tool_name="Edit")["additionalContext"]
+
+
+def test_a_denied_call_leaves_the_change_for_the_next_one(server, monkeypatch):
+    session_row("win-a", cli="cli-a")
+    d = decide(topic(), "A案")
+    read(d)
+    retract_service.retract("decision", [d])
+    monkeypatch.setenv("CALM_STOP_NOTICE_MODE", "deny")
+    with monkeypatch.context() as m:
+        m.setattr(stop_notice_hook, "take_items", lambda _cli: ([{"role": "partner"}], None, True))
+        m.setattr("src.services.warning_service.render", lambda _items: "人の言葉")
+        denied = run_hook(m, "cli-a")
+
+    assert denied["permissionDecision"] == "deny" and "前提の変化" not in json.dumps(denied, ensure_ascii=False)
+    assert "取り下げ: 「A案」" in run_hook(monkeypatch, "cli-a")["additionalContext"]
+
+
 def test_edit_goes_on_silently_when_the_server_is_not_there(monkeypatch):
     class Refused:
         def open(self, request, timeout):
@@ -378,7 +539,7 @@ def test_warning_is_still_shown_when_the_server_answers_garbage(monkeypatch):
             raise BadStatusLine("x")
 
     monkeypatch.setattr("src.infra.loopback_http.NO_PROXY_OPENER", Garbage())
-    monkeypatch.setattr(stop_notice_hook, "take_items", lambda _cli: [{"role": "partner"}])
+    monkeypatch.setattr(stop_notice_hook, "take_items", lambda _cli: ([{"role": "partner"}], None, False))
     monkeypatch.setattr("src.services.warning_service.render", lambda _items: "警告の文")
 
     assert run_hook(monkeypatch, "cli-a")["additionalContext"] == "警告の文"
@@ -465,3 +626,24 @@ def test_human_decision_warns_the_window_that_read_a_near_decision(monkeypatch, 
 
     rows = sql("SELECT activity_id FROM warnings WHERE decision_id = ? AND role = 'partner'", x)
     assert ([r[0] for r in rows] == [a]) is reaches
+
+
+def test_reader_is_found_when_a_human_decision_is_rechecked(monkeypatch):
+    """書いた時に近さで探せなかった人の決定も、照らし直しで読んだ窓の作業に届く。"""
+    a = add_activity("離れた作業", "d", ["domain:test"], check_in=False)["activity_id"]
+    session_row("win-a", activity=a)
+    near = decide(topic("保存"), "保存先はSQLite")
+    read(near)
+    x = decide(topic("別"), "保存先はPostgres", "human")
+    assert sql("SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'partner'", x) == []
+    monkeypatch.setattr(conflict_recheck_service, "_embedding", lambda _d: [0.0])
+    monkeypatch.setattr(
+        "src.services.search_service.find_related_records",
+        lambda *_a, **_k: [{"type": "decision", "id": near, "distance": 0.0}],
+    )
+
+    with contextlib.closing(get_connection()) as conn:
+        conflict_recheck_service.run(conn, exclude=[], caller_session_id="win-b")
+
+    rows = sql("SELECT activity_id FROM warnings WHERE decision_id = ? AND role = 'partner'", x)
+    assert [r[0] for r in rows] == [a]

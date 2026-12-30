@@ -569,6 +569,7 @@ class TestUpdateActivityStopReason:
             "レビュー待ち で止めた", "human", "worker",
         )
         assert cols["stop_reason_at"] is not None
+        assert result.pop("check_request")
         assert result == {
             "activity_id": aid,
             "stop_reason": {

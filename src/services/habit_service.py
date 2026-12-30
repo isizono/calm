@@ -4,7 +4,7 @@ from typing import Any
 
 from src.config import ALWAYS_POOL_CAPACITY, HABIT_MANIFEST_DECAY_DAYS
 from src.db import get_connection, row_to_dict
-from src.services import own_rule_writes
+from src.services import own_rule_writes, write_receipt_service
 from src.services.decay_utils import is_decay_eligible
 
 logger = logging.getLogger(__name__)
@@ -166,6 +166,7 @@ def add_habit(content: str, importance_score: int = 3, status: str = "active") -
         habit_id = _add_habit_with_conn(
             conn, content, importance_score=importance_score, status=status
         )
+        write_receipt_service.mark_with_conn(conn, [("habit", habit_id)])
         conn.commit()
 
         result = {"habit_id": habit_id}
