@@ -96,7 +96,7 @@ def test_rows_are_complete():
         assert set(row.works_on.values()) <= set(MARKS), row.name
         assert all((row.when, row.hands, row.forbids, row.evidence, row.runs_by)), row.name
         if row.beta:
-            assert row.beta in beta.BETA_REVIEW_ON
+            assert row.beta in beta.BETA_FEATURES
         # 動かないつなぎ方があるのに何も知らせない行は、入れた人だけの働きに限る
         assert NO not in row.works_on.values() or row.tell or row.beta, row.name
 

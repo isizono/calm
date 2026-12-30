@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import difflib
-from datetime import date
 
 from src.env_compat import env_get
 
@@ -53,18 +52,6 @@ BETA_FEATURES: dict[str, str] = {
         "人の発言を手元のDBに原文で控え、決定か対象の事実に引用で結ばれるまで残す。"
         "結ばれないまま窓が閉じた言葉は、次に同じ作業を開いた窓へ渡す"
     ),
-}
-
-# 機能名 → 見直し日。過ぎると、有効にしている利用者のcheck_inに出て、使われているかを確かめさせる。
-# 続けるなら日付を延ばす。Noneは、日付ではなく別の条件で見直すもの。
-BETA_REVIEW_ON: dict[str, date | None] = {
-    "recorder": None,
-    "absent-ask": date(2027, 3, 31),
-    "idle-sweep": date(2027, 3, 31),
-    "panes": date(2027, 3, 31),
-    "skill-cards": date(2027, 3, 31),
-    "improvement-notes": date(2027, 3, 31),
-    "human-words": date(2027, 3, 31),
 }
 
 
