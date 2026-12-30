@@ -248,6 +248,16 @@ def _note(conn: sqlite3.Connection, values: dict, today: date | None = None) -> 
 # ---- CALMの版 ----
 
 
+def record_startup_version(conn: sqlite3.Connection, version: str) -> None:
+    """起動したサーバーの版を、前の起動と違うときだけserver_versionsに1行足す。commitまで行う。"""
+    # 並んで起動したサーバーが同じ切り替わりを二重に書かないよう、読む前に書き込みの鍵を取る
+    conn.execute("BEGIN IMMEDIATE")
+    last = conn.execute("SELECT version FROM server_versions ORDER BY id DESC LIMIT 1").fetchone()
+    if last is None or last[0] != version:
+        conn.execute("INSERT INTO server_versions (version) VALUES (?)", (version,))
+    conn.commit()
+
+
 def _running_version(conn: sqlite3.Connection) -> str | None:
     from src.services import checkin_notices_service
 

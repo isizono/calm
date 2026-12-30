@@ -615,48 +615,6 @@ paths:
                 oneOf:
                 - type: object
                 - $ref: '#/components/schemas/ErrorResponse'
-  /tools/check_fixes:
-    post:
-      tags:
-      - misc
-      summary: 'Choose: check_inやget_overviewに、動いたか確かめる直しの件数が出たとき（check shipped fixes）。'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              additionalProperties: false
-              properties:
-                name:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-                result:
-                  anyOf:
-                  - enum:
-                    - worked
-                    - not_working
-                    - not_applicable
-                    - not_yet
-                    type: string
-                  - type: 'null'
-                  default: null
-                note:
-                  anyOf:
-                  - type: string
-                  - type: 'null'
-                  default: null
-              type: object
-      responses:
-        '200':
-          description: ツール実行結果。正確な形状は該当ツールのdocstring（src/main.py）を参照
-          content:
-            application/json:
-              schema:
-                oneOf:
-                - type: object
-                - $ref: '#/components/schemas/ErrorResponse'
   /tools/check_in:
     post:
       tags:

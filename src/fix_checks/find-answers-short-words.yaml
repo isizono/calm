@@ -1,3 +1,0 @@
-fixes: 人に聞く前の照合（find_answers）が、2文字の語しか無い問いで、何も引かずに空を返すのを直した
-trace: 2文字の語だけの問いを渡したfind_answersの応答に、記録かnot_checkedのどちらかがある
-try: find_answersに、記録の題に出てくる2文字の語を使った短い問いを1つ渡し、記録かnot_checkedが返るかを見る
