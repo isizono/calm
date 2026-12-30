@@ -4,8 +4,6 @@ import pytest
 from src.db import get_connection
 from src.services import feedback_service as fs
 
-pytestmark = pytest.mark.usefixtures("lessons_without_examples")
-
 
 def _create(name="stump-1", **overrides) -> dict:
     fields = {
@@ -803,3 +801,24 @@ class TestWriteFeedbackEntryRecoveryHints:
         result = fs.add_feedback_note("kubernetes", "stumble", "踏んだ")
         assert result["error"]["code"] == "NOT_FOUND"
         assert "candidates" not in result["error"]
+
+
+def test_a_lesson_with_stored_examples_can_be_read_and_changed(temp_db):
+    """場面の例が必須だった間に書かれた教訓も、例を渡さずに引けて条件を直せる。例の値は消さない。"""
+    stored = '{"hit": ["push --force", "push -f"], "miss": ["push", "pull"]}'
+    assert _create()["ok"]
+    conn = get_connection()
+    conn.execute("UPDATE feedback_entries SET examples_json = ?", (stored,))
+    conn.commit()
+    conn.close()
+
+    changed = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "reset --hard"}]}
+    result = fs.write_feedback_entry(name="stump-1", action="update", condition=changed, read_mark=0)
+    assert result["ok"], result
+    entry = fs.get_feedback_entries(name="stump-1")["entries"][0]
+    assert entry["condition"] == changed
+    assert "examples" not in entry
+    conn = get_connection()
+    kept = conn.execute("SELECT examples_json FROM feedback_entries").fetchone()[0]
+    conn.close()
+    assert kept == stored
