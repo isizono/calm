@@ -3939,8 +3939,7 @@ def get_feedback_entries(
 
     Returns:
         {ok, entries: [{id, name, body, ref, strength, timing, condition, delivered_count,
-        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark,
-        examples(name指定時だけ)}]}
+        overridden_count, deleted_at, created_at, updated_at, notes: [{kind, body, created_at}], read_mark}]}
     """
     return feedback_service.get_feedback_entries(
         name=name,
@@ -3964,30 +3963,29 @@ def write_feedback_entry(
     timing: Literal["utterance", "tool_fail", "pre_tool", "output"] | None = None,
     condition: dict | str | None = None,
     read_mark: int | None = None,
-    examples: dict | str | None = None,
 ) -> dict:
     """Choose: フィードバックエントリを作る・直す・消すとき（write/create/update/delete a feedback entry）。
 
-    createはbody/strength/timing/condition/examplesを全て渡す(全件ならcondition={})。updateは
-    渡した項目だけ変える(ref=""で消す)。update・delete・復活はread_mark必須。
-    例に合わなければ登録しない。
+    createはbody/strength/timing/conditionを全て渡す(全件ならcondition={})。updateは
+    渡した項目だけ変える(ref=""で消す)。update・delete・削除済み名前へのcreate(復活)は
+    get_feedback_entriesのread_mark必須。
 
     Args:
         name: 英小文字・数字・ハイフンのみ
+        action: "create" | "update" | "delete"
         body: 50字以内の一言(長い説明はrefへ)
         ref: 参照(500字以内)
-        strength: "block"(止める)はtiming='pre_tool'専用
-        timing: "utterance"(人の発話) | "tool_fail" | "pre_tool"(実行直前)
-            | "output"(自分の直前の出力文)
+        strength: "notify"(知らせる) | "block"(止める、timing='pre_tool'必須)
+        timing: "utterance"(発話時) | "tool_fail"(ツール失敗時) | "pre_tool"(実行直前)
+            | "output"(自分の直前の出力文。notify専用)
         condition: {"tool": str|None, "all": [{"field","op":"regex"|"len_gt","value"}, ...]}
             (allは0〜3要素)。toolはツール名全体への正規表現。fieldの規則は docs/spec/mcp-tools.md 2.39
-        read_mark: get_feedback_entriesで得た最新の値
-        examples: {"hit": [出てほしい場面], "miss": [語は似るが困る場面]}。各2つ以上。
-            場面は文、ツールなら{"tool","input","error"}
+        read_mark: 対象エントリの最新read_mark
 
     Returns:
-        成功時: {"ok": true, "entry"}。任意でpast(過去の当たり)・warnings・similar(2.39)
-        失敗時: {"ok": false, "error"}
+        成功時: {"ok": true, "entry": {...}(get_feedback_entriesの1件と同形)}。任意でwarnings・similar(2.39)
+        失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
+            |"CONFLICT"|"DUPLICATE"|"DATABASE_ERROR", "message", "fix"}}
     """
     return feedback_service.write_feedback_entry(
         name=name,
@@ -3998,7 +3996,6 @@ def write_feedback_entry(
         timing=timing,
         condition=condition,
         read_mark=read_mark,
-        examples=examples,
     )
 
 
@@ -4015,8 +4012,9 @@ def add_feedback_note(name: str, kind: Literal["stumble", "note"], body: str) ->
 
     Returns:
         成功時: {"ok": true, "note": {"kind","body","created_at"}, "read_mark": int,
-            "hint": str(任意。最後のnoteより後に躓きがあると付く)}
-        失敗時: {"ok": false, "error"}
+            "hint": str(任意。最後のnoteより後の躓きが1件以上で付く)}
+        失敗時: {"ok": false, "error": {"code": "VALIDATION_ERROR"|"NOT_FOUND"
+            |"DATABASE_ERROR", "message", "fix"}}
     """
     return feedback_service.add_feedback_note(name=name, kind=kind, body=body)
 

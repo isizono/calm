@@ -3111,13 +3111,6 @@ paths:
                   - type: integer
                   - type: 'null'
                   default: null
-                examples:
-                  anyOf:
-                  - additionalProperties: true
-                    type: object
-                  - type: string
-                  - type: 'null'
-                  default: null
               required:
               - name
               - action

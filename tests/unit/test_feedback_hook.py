@@ -22,8 +22,6 @@ import feedback_hook as hook  # type: ignore  # noqa: E402
 from src.db import get_connection  # noqa: E402
 from src.services import feedback_service as fs  # noqa: E402
 
-pytestmark = pytest.mark.usefixtures("lessons_without_examples")
-
 
 @pytest.fixture
 def db(monkeypatch, temp_db):

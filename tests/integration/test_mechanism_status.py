@@ -15,8 +15,6 @@ from src.services.activity_service import add_activity
 from src.services.discussion_log_service import add_logs
 from src.services.topic_service import add_topic
 
-pytestmark = pytest.mark.usefixtures("lessons_without_examples")
-
 BRIDGE = "bridge-1"
 CLI = "cli-1"
 

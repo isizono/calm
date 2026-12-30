@@ -665,7 +665,7 @@ activityとgoalの紐づけ、または不要印（このactivityには終了条
 補足:
 - `strength`（notify/block）と`timing`（utterance/tool_fail/pre_tool/output）はCHECKで双方向対応させる（`strength='block'`は必ず`timing='pre_tool'`）。block強度は実行直前ブロック以外に配達経路を持たないため
 - `condition_json`は`{"tool": str|null, "all": [{"field","op","value"}, ...]}`形状のJSON文字列。評価規則（フィールドの予約名・ドットパス解決・正規表現/長さ比較）はDB制約では持たず`src/services/feedback_rules.py`で検証・評価する
-- `examples_json`は、当たる場面と当たらない場面の例（`{"hit": [...], "miss": [...]}`）のJSON文字列。形と照合は`src/services/feedback_scenes.py`。NULLは、例を求める前に書かれたまま条件を直していない教訓
+- `examples_json`は、いまは読み書きしない列。書く時に場面の例を必須にしていた間に付いた例（`{"hit": [...], "miss": [...]}`のJSON文字列）が残っていることがあり、値はそのまま置いておく。条件を直しても例は変わらない
 - `deleted_at`は論理削除。物理削除しないため`feedback_notes`・カウンタ（delivered_count/overridden_count）は削除後も保持される
 - `read_mark`（変更前に必ず最新ノートを読ませる仕組み）はDBカラムではなく、`get_feedback_entries`が返す`MAX(feedback_notes.id)`をアプリ層で都度計算する形で実現している
 

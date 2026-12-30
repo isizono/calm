@@ -52,7 +52,7 @@ def http(temp_db):
 
 
 @pytest.fixture
-def arguments(temp_db, lessons_without_examples):
+def arguments(temp_db):
     """道具ごとの、そのまま通る引数。"""
     topic = add_topic("店の方針", "d", ["domain:shop"])["topic_id"]
     activity = add_activity(title="棚を直す", description="d", tags=TAGS, check_in=False)["activity_id"]
