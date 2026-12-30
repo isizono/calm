@@ -35,11 +35,18 @@ _RENAMES: dict[str, dict[str, str]] = {
     "judge_goal": {"judge_note": "note"},
 }
 
-# 配列を JSON 文字列のまま渡されたときに配列へ戻す引数名。名前だけで判定するので、
-# 同名で str 型の引数を持つツールが増えたらツール別に持つ。entity_type は search 専用の
+# 配列・オブジェクトを JSON 文字列のまま渡されたときに元へ戻す引数名。接続した後に増えた引数は、
+# 呼ぶ側が持つツールの説明に型が無いので文字列で届く。どのツールでも文字列を受けない名前だけを置く
+# （report_signal の context は add_ask では str なので入れない）。entity_type は search 専用の
 # 分岐で扱う（他ツールの str 型 entity_type には触れない）。search の keyword は
 # str | list[str] で、"[abc]" のような文字列が正当な検索語でもありうるため復元しない。
-_LIST_ARGS = {"items", "tags", "related", "targets", "changes"}
+_LIST_ARGS = {
+    "aliases", "archive_tags", "blocks", "changes", "choices", "condition_ids", "detectors", "effects",
+    "entity_types", "facts", "ids", "include_types", "items", "link", "move_ask_ids", "pins", "refs",
+    "related", "remove_aliases", "risks", "roots", "sections", "tag_roots", "tags", "targets",
+    "topic_ids", "unlink",
+}
+_DICT_ARGS = {"goal", "resolutions", "selection", "stop_check", "validity", "versions"}
 
 # get_by_ids の items に文字列で書かれた要素を dict に直す。"decision:123" / "decision#123"
 # と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
@@ -216,15 +223,17 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
                 renamed[right] = wrong
             args.setdefault(right, value)
 
-    list_keys = _LIST_ARGS | ({"entity_type"} if tool == "search" else set())
-    for key in list_keys & args.keys():
+    json_types: dict[str, type] = {k: list for k in _LIST_ARGS} | {k: dict for k in _DICT_ARGS}
+    if tool == "search":
+        json_types["entity_type"] = list
+    for key in json_types.keys() & args.keys():
         value = args[key]
-        if isinstance(value, str) and value.lstrip().startswith("["):
+        if isinstance(value, str) and value.lstrip().startswith(("[", "{")):
             try:
                 decoded = json.loads(value)
             except ValueError:
                 continue
-            if isinstance(decoded, list):
+            if isinstance(decoded, json_types[key]):
                 args[key] = decoded
 
     # entity_type は単一値。1要素の配列だけ中身を取り出す（複数はそのままエラーにする）。

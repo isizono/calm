@@ -6,6 +6,8 @@ import pytest
 from fastmcp.exceptions import ToolError
 
 from src.middleware.arg_alias_middleware import (
+    _DICT_ARGS,
+    _LIST_ARGS,
     _RENAMES,
     _WRONG_TOOL_HINTS,
     ArgAliasMiddleware,
@@ -208,6 +210,33 @@ async def test_get_by_ids_json_string_items_are_decoded():
 @pytest.mark.parametrize("tool", ["add_logs", "add_decisions"])
 async def test_json_string_items_are_decoded(tool):
     assert await _run(tool, {"items": '[{"topic_id": 1}]'}) == {"items": [{"topic_id": 1}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,args,expected",
+    [
+        ("add_ask", {"effects": '["a", "b"]', "risks": "[]"}, {"effects": ["a", "b"], "risks": []}),
+        ("update_activity", {"stop_check": '{"done": "x"}'}, {"stop_check": {"done": "x"}}),
+        ("add_ask", {"effects": '{"a": 1}'}, {"effects": '{"a": 1}'}),
+        ("update_activity", {"stop_check": '["x"]'}, {"stop_check": '["x"]'}),
+        ("add_ask", {"context": '["a"]'}, {"context": '["a"]'}),
+    ],
+)
+async def test_args_sent_as_json_strings_are_decoded_to_the_type_the_tool_takes(tool, args, expected):
+    required = {"question": "q", "tags": ["domain:x"]} if tool == "add_ask" else {}
+    assert await _run(tool, required | args) == required | expected
+
+
+def test_every_list_or_object_arg_can_be_sent_as_a_json_string():
+    """接続した後に増えた引数は文字列で届く。戻す対象から漏れると、その接続からは使えない。"""
+    kinds: dict[str, set[str]] = {}
+    for schema in all_tool_schemas().values():
+        for name, prop in schema["properties"].items():
+            types = {t.get("type") for t in prop.get("anyOf", [prop])} - {"null"}
+            kinds.setdefault(name, set()).update(types)
+    assert _LIST_ARGS == {k for k, v in kinds.items() if v == {"array"}}
+    assert _DICT_ARGS == {k for k, v in kinds.items() if v == {"object"}}
 
 
 @pytest.mark.asyncio
