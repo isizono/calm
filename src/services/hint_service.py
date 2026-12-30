@@ -613,6 +613,9 @@ def _count_stale_activities(conn: sqlite3.Connection) -> int:
     ACTIVITY_CLEANUP_STALE_DAYS日を超えて更新されていない件数を返す。
 
     completedのactivityは母集団から除外する。
+    CALMが自動で棚上げ（closed_by='auto'）し、その後だれも戻していないshelvedも
+    除外する。人が手で棚上げすると閉じた記録は消えるため（update_activity）、
+    手で棚上げしたものは従来どおり数える。
     last_heartbeat_atがNULLの行はCOALESCEで''に正規化する。これを外すと
     MAX()の結果がNULLになり、当該行が誤ってカウントから漏れる。
     """
@@ -620,6 +623,7 @@ def _count_stale_activities(conn: sqlite3.Connection) -> int:
         """
         SELECT COUNT(*) FROM activities a
         WHERE a.status IN ('pending', 'in_progress', 'shelved', 'snoozed')
+          AND NOT (a.status = 'shelved' AND COALESCE(a.closed_by, '') = 'auto')
           AND MAX(a.updated_at, COALESCE(a.last_heartbeat_at, ''))
               < datetime('now', '-' || ? || ' days')
         """,

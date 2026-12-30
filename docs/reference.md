@@ -13,6 +13,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | 決定事項 | `add_decisions`, `get_decisions`, `pull_precedents` | 合意内容の記録・取得、設計判断前の近傍トピック判例の網羅確認 |
 | アクティビティ | `add_activity`, `get_activities`, `update_activity` | 作業タスクの作成・取得・状態更新 |
 | check-in | `check_in` | アクティビティにcheck-inし、tag notes・資材・関連decisionsを集約取得 |
+| 記録の終わりの日と版 | `set_validity` | もう書いた資材・決定・ログに、いつ時点の話か・終わりの日・前提の版を付ける・延ばす・消す。過ぎた物と古い版の物には、開いた時と検索で1行が付く |
 | 資材 | `add_material`, `update_material`, `get_material`, `export_material` | セッション中の成果物をタグ付き独立エンティティとして保存・更新・取得・md出力 |
 | リレーション | `add_relation`, `remove_relation`, `get_map` | エンティティ間の関連の追加・削除・グラフ探索 |
 | 前提の揺らぎ管理 | `resolve_destabilization`, `suggest_destabilized_candidates` | 軸変更によりdestabilizeされたdecisionの解消・候補提示 |
@@ -23,9 +24,10 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | 対象 | `set_subject`, `get_subject` | 機械・repoなど対象と、その事実・別名・記録とのつながりの登録・参照 |
 | 取り消し | `retract` | 決定事項・ログ・資材の論理削除 |
 | 検索・横断参照 | `search`, `get_by_ids`, `get_timeline`, `get_overview`, `get_work_board`, `find_answers` | キーワード横断検索、詳細情報の一括取得、時系列表示、進行中/止まった作業/直近完了/裁定待ち/残件の内訳を一望取得、開いている作業がどこで誰の手（人・外部・Claude）で止まっているかの一覧、ユーザーに質問する前に記録から答えを探す |
-| セッション | `get_sessions`, `set_session_alias` | 稼働中セッションの表示名→別名の対応表取得、自セッションの別名の付け替え |
-| シグナル・計測 | `report_signal`, `get_signals`, `update_signal`, `detect_reask_candidates`, `audit_workflow` | calm自身への故障報告・矛盾検出・聞き返し候補検出・詰まりの点検等の運用計測 |
+| セッション | `get_sessions`, `set_session_alias` | 稼働中セッション（Claude Code・Codex・リモート接続）の一覧と別名の取得、自セッションの別名の付け替え |
+| シグナル・計測 | `report_signal`, `get_signals`, `update_signal`, `detect_reask_candidates`, `audit_workflow`, `get_mechanism_status`, `get_handling_table` | calm自身への故障報告・矛盾検出・聞き返し候補検出・詰まりの点検・仕組みごとの状態（動いているか、0件なのはなぜか）・窓を起こす/渡す/終える条件の表等の運用計測 |
 | Ask（人間への判断委譲） | `add_ask`, `get_asks`, `resolve_ask` | 離席中・セッション跨ぎの判断待ち問いの起票・取得・回答・振り分け・取り下げ・通知解除 |
+| 食い違いの警告 | `reply_warning` | 新しい決定と別の作業の決定が食い違うかもしれないときに届く警告への返事（食い違う・両立する・当たっていない・確かめられない・置き換える）と理由、食い違う・置き換える相手の決定。書いた決定に近い、まだ有効な決定が並んだときの関係（置き換える・並び立つ・関係ない）も同じ道具で返す |
 | インスタンス間連携 | `set_instance_identity`, `collect_export_candidates`, `export_bundle`, `import_bundle` | 自インスタンス識別子の設定、export候補の洗い出し、バンドルの書き出し、他インスタンスのバンドルの取り込み |
 | フィードバック | `get_feedback_entries`, `write_feedback_entry`, `add_feedback_note` | 発話・ツール失敗・実行直前・自分の出力文に配達するフィードバックエントリの取得・作成/変更/削除・ノート追加 |
 | 手順カード | `get_skill_cards`, `write_skill_card` | 発話に関係するときだけ届く手順カードの検索・取得（開く）・作成/変更/アーカイブ/復帰・skillやルールのファイルからの取り込み |
@@ -59,7 +61,7 @@ MCPツールの詳細仕様は `src/main.py` の各ツールのdocstringにあ�
 | `/scribe` | CALMの記録からドキュメントを生成します |
 | `/db-recovery` | DBデータの異常減少を検知した際に、スナップショットから復旧します |
 | `/restart` | CALMのローカルMCPサーバー・embeddingサーバーを再起動します |
-| `/ask-compose` | `add_ask`のquestion/contextをテンプレートに沿って構成するようガイドします |
+| `/ask-compose` | `add_ask`の宛先・決めること・選択肢・おすすめ・背景の組み立てをガイドします |
 | `/ask-distill` | 繰り返し起票されている同型のaskをまとめてメタaskを起票します |
 | `/ask-answer` | open askを一覧して1件ずつ提示し、回答をresolve_ask(action="answer")で記録します |
 | `/ask-watch` | askストアを継続的に監視し、同型のaskが溜まっていたらメタaskとして起票します |

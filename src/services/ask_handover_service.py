@@ -12,11 +12,18 @@ from __future__ import annotations
 import sqlite3
 
 from src.infra.session_manager import read_liveness_timeout_sec
+from src.services.ask_constants import strip_auto_head
 from src.services.readable_id import strip_entity_id_inplace
 
 RECENT_SETTLED_DAYS = 7
 QUESTION_PREVIEW_CHARS = 80
 SETTLED_DETAIL_CHARS = 80
+# 拾い手のいない回答を引き取る手順
+ORPHAN_STEPS = (
+    "get_asks(ids=[...], status=null)で回答を読み、"
+    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
+    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）"
+)
 
 
 def _preview(text: str | None, limit: int) -> str:
@@ -142,12 +149,32 @@ def get_descendant_activity_ids(
     return sorted({int(r[0]) for r in rows if int(r[0]) != int(activity_id)})
 
 
-def _live_session_rows(conn: sqlite3.Connection) -> list:
+def get_line_activity_ids(conn: sqlite3.Connection, activity_id: int) -> list[int]:
+    """activityと同じ線（goalの親子でつながる木）にある、終わっていない作業のid一覧（自身は含まない）。
+
+    いちばん上の統合の作業から下をたどる。木の外の作業（依存関係だけでつながる作業）は含めない。
+    """
+    levels = get_ancestor_levels(conn, [activity_id])
+    root = levels[-1][0] if levels else activity_id
+    ids = {root, *get_descendant_activity_ids(conn, root)} - {activity_id}
+    if not ids:
+        return []
+    rows = conn.execute(
+        f"SELECT id FROM activities WHERE id IN ({_in_clause(sorted(ids))}) AND status IN ('pending', 'in_progress')",
+        sorted(ids),
+    ).fetchall()
+    return sorted(int(r[0]) for r in rows)
+
+
+def live_session_rows(conn: sqlite3.Connection) -> list:
     """生きているセッションの (session_id, last_checkin_activity_id, mode)。
 
     閉じていないセッションのうち、起動器の心拍が途絶えたまま台帳の失効が追いついて
-    いないものは除く。心拍の無いつなぎ方（リモート接続）は台帳が閉じるまで生きているとみなす。
+    いないものは除く。心拍の無いつなぎ方（リモート接続）は、最後のツール呼び出しから台帳の
+    失効（IDLE_TIMEOUT_SEC）までは生きているとみなす（閉じる掃除は次のツール呼び出しまで走らない）。
     """
+    from src.services.session_ledger_service import IDLE_TIMEOUT_SEC
+
     timeout = read_liveness_timeout_sec()
     beat_cutoff = f"-{int(timeout)} seconds" if timeout > 0 else None
     return conn.execute(
@@ -155,8 +182,9 @@ def _live_session_rows(conn: sqlite3.Connection) -> list:
         SELECT session_id, last_checkin_activity_id, mode FROM sessions
          WHERE ended_at IS NULL
            AND (? IS NULL OR last_heartbeat_at IS NULL OR last_heartbeat_at > datetime('now', ?))
+           AND (last_heartbeat_at IS NOT NULL OR last_tool_call_at IS NULL OR last_tool_call_at >= datetime('now', ?))
         """,
-        (beat_cutoff, beat_cutoff),
+        (beat_cutoff, beat_cutoff, f"-{IDLE_TIMEOUT_SEC} seconds"),
     ).fetchall()
 
 
@@ -175,7 +203,7 @@ def _asked_by(conn: sqlite3.Connection, ask_ids: list[int], sessions: set) -> se
 
 def get_asks_with_live_requester(conn: sqlite3.Connection, ask_ids: list[int]) -> set[int]:
     """ask_idsのうち、質問したセッションが生きているもののid。列は位置で読む。"""
-    return _asked_by(conn, ask_ids, {r[0] for r in _live_session_rows(conn)})
+    return _asked_by(conn, ask_ids, {r[0] for r in live_session_rows(conn)})
 
 
 def get_orphaned_ask_ids(
@@ -217,7 +245,7 @@ def get_orphaned_ask_ids(
     if not candidates:
         return set()
     excluded = {s for s in (exclude_session_ids or []) if s}
-    live_rows = _live_session_rows(conn)
+    live_rows = live_session_rows(conn)
     live_sessions = {r[0] for r in live_rows}
     live_on: set[int] = {
         int(r[1])
@@ -315,7 +343,7 @@ def format_orphaned_rows(rows: list, limit: int, *, answer_chars: int) -> tuple[
         body = r["answer_body"] or ""
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "answer_body": body[:answer_chars],
             "activity": r["title"],
         }
@@ -368,7 +396,7 @@ def get_pending_asks_blocking(conn: sqlite3.Connection, activity_id: int) -> lis
     ).fetchall()
     items = []
     for r in rows:
-        item = {"id": r["id"], "question": _preview(r["question"], QUESTION_PREVIEW_CHARS), "status": r["status"]}
+        item = {"id": r["id"], "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS), "status": r["status"]}
         if r["no_open_work_left"]:
             item["no_open_work_left"] = True
         strip_entity_id_inplace(item)
@@ -412,7 +440,7 @@ def get_neighbor_pending_asks(
     for r in rows[:limit]:
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "status": r["status"],
             "activity": r["title"],
         }
@@ -458,7 +486,7 @@ def get_recent_settled_asks(
             detail = r["triage_reason"]
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "activity": r["title"],
             "outcome": r["status"],
             "detail": _preview(detail, SETTLED_DETAIL_CHARS),
@@ -501,7 +529,7 @@ def get_asks_answered_since(
     for r in rows:
         item = {
             "id": r["id"],
-            "question": _preview(r["question"], QUESTION_PREVIEW_CHARS),
+            "question": _preview(strip_auto_head(r["question"]), QUESTION_PREVIEW_CHARS),
             "status": r["status"],
             "activity": r["title"],
         }

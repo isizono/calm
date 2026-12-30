@@ -16,7 +16,8 @@ jobs:
     # fork PRをレビューしたい場合はworkflow_dispatchからPR番号を指定して手動起動する。詳細: #645
     # 手動起動のcheckoutは起動時の--refの中身になる。fork PRはデフォルトブランチから起動し、fork由来のコードをsecretsのある環境に取り込まない。ただしPRのdiffはエージェントに読ませるため、起動前にPR内容を確認すること。
     # draft PRは除外する。workflow_dispatchにはpull_requestコンテキストが無いため別扱いにする。
-    if: github.event_name == 'workflow_dispatch' || (!github.event.pull_request.head.repo.fork && !github.event.pull_request.draft)
+    # Dependabot の PR にも同じ secrets が配布されないため除外する。
+    if: github.event_name == 'workflow_dispatch' || (!github.event.pull_request.head.repo.fork && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]')
 
     # Optional: Filter by PR author
     # if: |
@@ -84,6 +85,13 @@ jobs:
             - 規約§3のアンチパターン（assertion-weak / no-assertion / implementation-mirror / constant-mirror / pr-diff-echo / phrase-pinning）に該当するテストがないか。該当する場合はパターン名を挙げて指摘してください
 
             skills/ 配下のSKILL.mdのdescription行を変更するPRでは、既存のトリガーフレーズや非発動条件の言及が意図せず失われていないかをdiffで確認してください（この確認はテストではなくレビューの責務です）。
+
+            ### MCPツール・hookを足すPRの確認
+
+            MCPツールかhookを足すPRでは、PR本文の「呼ばれ方」の欄を `gh pr view` で読み、次を確認してください（欄が空かどうかはCIが見るので、中身を見るのはレビューの責務です）:
+            - 「道」に書かれた文が、足したツール自身の説明以外の場所（サーバーの案内文、skills/ 配下のSKILL.md、他のツールの説明や応答、hookが出す文など）に実際に書かれているか。変更後のファイルとdiffで確かめ、無ければ、どの場面のClaudeも呼ぶきっかけを持たないことを指摘してください
+            - hookなら、登録したイベントとmatcherが「呼ばれる時」の場面で実際に起動するか
+            - 「hookが無い時」の記述が、hookの動かないリモート接続での実際の振る舞いと合っているか
 
             ## 出力
 

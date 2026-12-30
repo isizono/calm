@@ -2,16 +2,18 @@
 
 V1-V10 の受け入れ基準をカバーする。
 """
+import re
 
 import numpy as np
 import pytest
 
 import src.services.embedding_service as emb
 from src.db import execute_query, get_connection
+from src.services import decision_service, discussion_log_service
 from src.services.decision_service import add_decisions
 from src.services.discussion_log_service import add_logs
 from src.services.topic_service import add_topic
-from tests.helpers import assert_no_write_errors
+from tests.helpers import all_tool_descriptions, assert_no_write_errors
 
 EMBEDDING_DIM = 384
 DEFAULT_TAGS = ["domain:test"]
@@ -262,6 +264,49 @@ class TestV4PartialSuccessInvalidTags:
         assert len(result["created"]) == 1
         assert len(result["errors"]) == 1
         assert result["errors"][0]["index"] == 1
+
+
+# ========================================
+# 知らないキー
+# ========================================
+
+
+class TestUnknownItemKeys:
+    """どの引数でもないキーは保存されないので、黙って捨てずに応答で知らせる"""
+
+    @pytest.mark.parametrize(
+        ("write", "body"),
+        [(add_decisions, {"decision": "d", "reason": "r"}), (add_logs, {"content": "c"})],
+        ids=["decisions", "logs"],
+    )
+    def test_unknown_keys_are_reported_and_the_item_is_still_created(self, topic, write, body):
+        item = {"topic_id": topic["topic_id"], **body}
+        result = write([item, {**item, "related": [], "titel": "x"}])
+
+        assert_no_write_errors(result)
+        assert len(result["created"]) == 2
+        [warning] = result["warnings"]
+        assert warning["index"] == 1
+        assert warning["unknown_keys"] == ["related", "titel"]
+        assert "add_relation" in warning["message"]
+
+    def test_failed_item_is_reported_too_and_only_related_points_to_add_relation(self, topic):
+        result = add_logs([{"content": "topic_idが無い", "titel": "x"}, "itemではない"])
+
+        assert [e["index"] for e in result["errors"]] == [0, 1]
+        [warning] = result["warnings"]
+        assert (warning["index"], warning["unknown_keys"]) == (0, ["titel"])
+        assert "add_relation" not in warning["message"]
+
+    @pytest.mark.parametrize(
+        ("tool", "known"),
+        [("add_decisions", decision_service._ITEM_KEYS), ("add_logs", discussion_log_service._ITEM_KEYS)],
+        ids=["decisions", "logs"],
+    )
+    def test_known_keys_match_the_tool_description(self, tool, known):
+        """ツールの説明に引数を足したのに一覧に足し忘れると、正しい引数に「保存していない」と出てしまう"""
+        documented = re.findall(r"^ *- (\w+) \(", all_tool_descriptions()[tool], re.M)
+        assert sorted(documented) == sorted(known)
 
 
 # ========================================

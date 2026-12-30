@@ -4,6 +4,7 @@ from typing import Any
 
 from src.config import ALWAYS_POOL_CAPACITY, HABIT_MANIFEST_DECAY_DAYS
 from src.db import get_connection, row_to_dict
+from src.services import own_rule_writes, write_receipt_service
 from src.services.decay_utils import is_decay_eligible
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ def get_active_habit_contents_with_conn(conn) -> list[str]:
         "AND trigger_mode = 'always' ORDER BY id"
     ).fetchall()
     return [r["content"] for r in rows]
+
+
+def always_habits_text(conn) -> str:
+    """常時の振る舞いを1件1行に並べた文（渡した版との比較に使う）。"""
+    return "\n".join(" ".join(c.split()) for c in get_active_habit_contents_with_conn(conn))
 
 
 def _importance_label(importance_score) -> str:
@@ -160,6 +166,7 @@ def add_habit(content: str, importance_score: int = 3, status: str = "active") -
         habit_id = _add_habit_with_conn(
             conn, content, importance_score=importance_score, status=status
         )
+        write_receipt_service.mark_with_conn(conn, [("habit", habit_id)])
         conn.commit()
 
         result = {"habit_id": habit_id}
@@ -503,11 +510,16 @@ def update_habit(
         set_clause = ", ".join(set_parts)
         values.append(habit_id)
 
+        always_before = always_habits_text(conn)
         conn.execute(
             f"UPDATE habits SET {set_clause} WHERE id = ?",
             tuple(values),
         )
+        always_after = always_habits_text(conn)
         conn.commit()
+        own_rule_writes.note(
+            own_rule_writes.RuleWrite(own_rule_writes.HABITS, "", always_before, always_after)
+        )
 
         # 更新後の振る舞いを取得
         row = conn.execute(

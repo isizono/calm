@@ -19,7 +19,8 @@ description: 【必須】calmの記録(topic/decision/log/material/activity)を�
 4. **候補提示**: 総候補件数に応じて提示ポリシーを切り替える(下表)
 5. **確定リストの復唱**: 型別件数と主要タイトルを要約提示し、最終確認を取る
 6. `export_bundle`を呼ぶ。`selection`引数に手順3の入力(`roots`/`tag_roots`/`max_depth`)をそのまま渡す(manifest.yamlに記録されるだけで、読み取り側の実装は無い)
-7. **結果報告**: 書き出しパス・型別件数・`auto_included`(選択していないのに親topic自動同梱等で機械的に含まれたエンティティ。ユーザーが選んだ覚えのないものが同梱されている、と気づけるように必ず伝える)・`unresolved_refs`(受け手への申し送りになる旨。各要素に`domain_tags`が付くので「次にどのdomainのバンドルを追加で送ってもらうべきか」の判断材料になる旨を説明)・`masked_literals`件数
+7. **結果報告**: 書き出しパス・型別件数・`auto_included`(選択していないのに親topic自動同梱等で機械的に含まれたエンティティ。ユーザーが選んだ覚えのないものが同梱されている、と気づけるように必ず伝える)・`unresolved_refs`(受け手への申し送りになる旨。各要素に`domain_tags`が付くので「次にどのdomainのバンドルを追加で送ってもらうべきか」の判断材料になる旨を説明)・`masked_literals`件数・`tag_notes`
+   - `tag_notes`は、選んだ記録に付いたタグの覚え書き(notes)のうち、全文がバンドルに入ったものの一覧(タグ名と文字数)。環境の名前や設定など、渡すつもりの無い内容が混ざりやすい。1件でもあれば、**バンドルを相手に渡す前に**一覧を見せ、中身(manifest.yamlの`tag_definitions`)に渡せないものが無いかを読んで伝える。渡せないものがあれば`include_tag_notes=False`で書き出し直し、先に書き出したバンドルは渡さないよう伝える
 8. export実行の経緯を`add_logs`で記録する(recording skillの基準に従う)
 
 ## 候補提示ポリシー

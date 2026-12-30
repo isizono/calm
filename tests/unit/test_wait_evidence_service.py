@@ -873,6 +873,21 @@ class TestWaitingActivities:
             conn.close()
 
 
+def _human_answer(decision_id: int) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO asks (kind, question, status, decided_by, chosen, promoted_decision_id, fingerprint,"
+            " answer_body, answered_at)"
+            " VALUES ('ask', '決めてほしいこと: 上限の区切り', 'promoted', 'human', '月ごと', ?, 'test',"
+            " '月ごと', CURRENT_TIMESTAMP)",
+            (decision_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class TestFindAnswers:
     """項目に結び付かない自由な質問。実際にあった「Linux機のGPU」の聞き方で作る。"""
 
@@ -898,6 +913,65 @@ class TestFindAnswers:
             return we.find_answers(conn, question)
         finally:
             conn.close()
+
+    def test_question_with_only_two_character_words_is_looked_up(self, temp_db):
+        _filler(30)
+        t = _topic("料金")
+        wanted = _decision(t, "課金の上限は月ごとにする", "請求と合わせる")
+        _decision(t, "課金の画面は後で作る", "先に本体を作る")
+
+        result = self._ask("課金の上限は毎月でよいか")
+
+        assert result["concepts"] == ["課金", "上限", "毎月"]
+        assert [(x["type"], x["id_raw"]) for x in result["records"]] == [("decision", wanted)]
+        assert "not_checked" not in result
+
+    def test_human_answered_decision_is_not_buried_under_newer_records(self, temp_db):
+        _filler(30)
+        topic = _topic("料金")
+        answered = _decision(topic, "課金の上限は月ごとにする", "請求と合わせる", when=_ago(days=30))
+        newer = [_log(topic, f"課金の上限の調査メモ{i}", when=_ago(hours=i + 1)) for i in range(6)]
+        _human_answer(answered)
+
+        records = self._ask("課金の上限はどうする")["records"]
+
+        assert [r["id_raw"] for r in records] == [answered, *newer[:4]]
+        assert "human_answer" in records[0]
+
+    def test_replaced_decision_comes_after_the_live_records(self, temp_db):
+        _filler(30)
+        topic = _topic("料金")
+        old = _decision(topic, "課金の上限は月ごとにする", "請求と合わせる", when=_ago(days=1))
+        new = _decision(topic, "課金の上限は年ごとにする", "月ごとは細かすぎる", when=_ago(days=30))
+        add_relation("decision", new, [{"type": "decision", "ids": [old]}], "supersedes")
+
+        records = self._ask("課金の上限はどうする")["records"]
+
+        assert [r["id_raw"] for r in records] == [new, old]
+
+    def test_two_character_words_match_materials_and_logs_too(self, temp_db):
+        _filler(30)
+        material = _material("料金の調査", "課金と上限の前例を集めた")
+        log = _log(_topic("料金"), "課金の上限を人に確かめる前のメモ")
+
+        result = self._ask("課金の上限はどうする")
+
+        assert {(x["type"], x["id_raw"]) for x in result["records"]} == {("material", material), ("log", log)}
+
+    def test_add_ask_also_says_it_was_not_checked(self, temp_db):
+        _decision(_topic("料金"), "課金の上限は月ごとにする", "請求と合わせる")
+
+        created = ask_service.add_ask("これでよいですか", blocks=[_activity("作業")], tags=["domain:test"], notify=False)
+
+        assert created["not_checked"] == we.NOT_CHECKED_HINT
+
+    def test_question_without_usable_words_says_it_was_not_checked(self, temp_db):
+        _decision(_topic("料金"), "課金の上限は月ごとにする", "請求と合わせる")
+
+        result = self._ask("これでよいですか")
+
+        assert result["records"] == []
+        assert result["not_checked"] == we.NOT_CHECKED_HINT
 
     def test_returns_matching_records_newest_first(self, temp_db):
         r = self._gpu_records()
@@ -971,7 +1045,9 @@ class TestFindAnswers:
     def test_only_ignored_words_return_nothing(self, temp_db):
         _filler(60)
 
-        assert self._ask("ユーザーに確認して実行する？") == {"concepts": [], "records": []}
+        assert self._ask("ユーザーに確認して実行する？") == {
+            "concepts": [], "records": [], "total_count": 0, "not_checked": we.NOT_CHECKED_HINT,
+        }
 
     def test_add_ask_response_carries_the_candidates(self, temp_db):
         r = self._gpu_records()

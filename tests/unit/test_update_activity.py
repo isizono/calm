@@ -83,7 +83,7 @@ class TestUpdateActivitySuccess:
         match = [a for a in activities if a["id_raw"] == activity_id]
         assert len(match) == 1
         assert match[0]["title"] == "Persisted Title"
-        assert match[0]["description"] == "Persisted Desc"
+        assert match[0]["description"].startswith("Persisted Desc\n\n前の題: ")
         assert match[0]["status"] == "in_progress"
 
     def test_update_preserves_tags(self, test_activity):
@@ -569,6 +569,7 @@ class TestUpdateActivityStopReason:
             "レビュー待ち で止めた", "human", "worker",
         )
         assert cols["stop_reason_at"] is not None
+        assert result.pop("check_request")
         assert result == {
             "activity_id": aid,
             "stop_reason": {

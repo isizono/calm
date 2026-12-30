@@ -260,3 +260,21 @@ def test_a_board_route_refusal_that_is_not_a_missing_route_is_not_read_as_an_old
     finally:
         s.close()
     assert client.legacy is False
+
+
+def test_open_list_asks_for_the_most_important_first(stub):
+    stub.routes[("GET", "/api/asks")] = (200, {"asks": [], "total_count": 0})
+    CalmClient(stub.url).list_asks("open")
+    assert "order=importance" in stub.requests[0][1]
+
+
+def test_shared_awareness_health_reads_on_get_and_records_on_post(stub):
+    stub.routes[("GET", "/api/shared-awareness/health")] = (200, {"runtimes": [], "alarms": []})
+    stub.routes[("POST", "/api/shared-awareness/health")] = (200, {"runtimes": [], "alarms": [], "signals": []})
+    client = CalmClient(stub.url)
+    assert client.shared_awareness_health()["alarms"] == []
+    assert client.shared_awareness_health(record=True)["signals"] == []
+    assert [m for m, _, _ in stub.requests] == ["GET", "POST"]
+    stub.routes[("GET", "/api/shared-awareness/health")] = (200, {"runtimes": []})
+    with pytest.raises(CalmError, match="no alarms"):
+        client.shared_awareness_health()

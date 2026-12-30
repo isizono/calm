@@ -127,7 +127,8 @@ class CalmClient:
     def list_asks(self, view: str) -> dict:
         """表示ごとの一覧。{"asks": [...], "total_count": int}。"""
         if view == VIEW_OPEN:
-            params = {"status": "open", "limit": _MAX_LIMIT}
+            # 大事な順にする
+            params = {"status": "open", "order": "importance", "limit": _MAX_LIMIT}
         elif view == VIEW_TRIAGE:
             params = {"triage_pending_only": "true", "limit": _MAX_LIMIT}
         elif view == VIEW_RECENT:
@@ -254,6 +255,17 @@ class CalmClient:
         result = self._request("GET", "/api/activities/board?" + query)
         if not isinstance(result.get("activities"), list):
             raise CalmError("The server reply has no activities")
+        return result
+
+    def shared_awareness_health(self, record: bool = False) -> dict:
+        """共有意識が黙って壊れていないかの見回り。recordがTrueなら挙がった異常をシグナルに書く。
+        {"runtimes": [...], "alarms": [{harness, kind, summary, detail}], "signals"?: [...]}"""
+        if record:
+            result = self._request("POST", "/api/shared-awareness/health", {})
+        else:
+            result = self._request("GET", "/api/shared-awareness/health")
+        if not isinstance(result.get("alarms"), list):
+            raise CalmError("The server reply has no alarms")
         return result
 
     def progress(self, activity_id: int) -> dict:

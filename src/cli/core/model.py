@@ -41,6 +41,7 @@ KIND_STYLES = {
     "live": RUN,
     "working": RUN,
     "stalled": BAD,
+    "halted": BAD,
     "done": DONE,
     "dep": CLAUDE,
     "children": CLAUDE,
@@ -114,6 +115,8 @@ def stop_label(activity: dict) -> str:
         return "your task"
     if kind == "dep":
         return "blocked"
+    if kind == "halted":
+        return "session ended"
     if kind == "stalled":
         hours = activity.get("hours_since_touch")
         return f"stalled {hours}h" if isinstance(hours, int) else "stalled"

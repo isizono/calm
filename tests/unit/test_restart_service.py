@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1059,6 +1060,30 @@ class TestPruneOrphanedPluginVersions:
         assert result == {"removed": [str(orphaned)], "skipped": []}
         assert not orphaned.exists()
         assert current.exists()
+
+    def test_marker_rewritten_during_removal_does_not_stop_the_cleanup(self, monkeypatch, tmp_path):
+        """消している途中にマーカーを書き直された版は理由付きで残し、ほかの版の掃除は続ける。"""
+        versions_root = tmp_path / "calm"
+        current, rewritten, other = (versions_root / name for name in ("new", "older", "oldest"))
+        for path in (current, rewritten, other):
+            path.mkdir(parents=True)
+        for path in (rewritten, other):
+            (path / ".orphaned_at").write_text("1789054301708")
+        _no_open_handles(monkeypatch)
+        real_rmdir = os.rmdir
+
+        def rmdir(path, *args, **kwargs):
+            if Path(path).name == rewritten.name:
+                (rewritten / ".orphaned_at").write_text("1789054301709")
+            real_rmdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rmdir", rmdir)
+
+        result = restart_service.prune_orphaned_plugin_versions(current)
+
+        assert result["removed"] == [str(other)]
+        (skipped,) = result["skipped"]
+        assert skipped["path"] == str(rewritten) and "removal failed" in skipped["reason"]
 
     def test_never_removes_running_version_dir_even_if_marked(self, monkeypatch, tmp_path):
         """実行中の版が再起動先と別でも、その版は掃除の対象から外す。"""

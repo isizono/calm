@@ -427,7 +427,12 @@ def prune_orphaned_plugin_versions(project_root: Path) -> dict:
         if _has_open_file_handles(entry):
             skipped.append({"path": str(entry), "reason": "open file handles"})
             continue
-        shutil.rmtree(entry)
+        try:
+            shutil.rmtree(entry)
+        except OSError as e:
+            # 消している途中にClaude Code本体がマーカーを書き直すと、ディレクトリが空にならず失敗する
+            skipped.append({"path": str(entry), "reason": f"removal failed: {e}"})
+            continue
         removed.append(str(entry))
 
     return {"removed": removed, "skipped": skipped}

@@ -4,7 +4,12 @@ import sqlite3
 from typing import Any
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service
+from src.services import (
+    board_service,
+    subject_service,
+    validity_service,
+    write_receipt_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -20,6 +25,7 @@ from src.services.embedding_service import (
     build_embedding_text,
     generate_and_store_embedding,
 )
+from src.services.item_keys import unknown_key_warnings
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.relation_service import _add_relation_with_conn
 from src.services.tag_service import (
@@ -41,6 +47,15 @@ def _auto_generate_title(content: str) -> str | None:
     return title if title else None
 
 
+# activityの一覧でたどる、つながる話題の数の上限（新しい順）
+_ACTIVITY_TOPICS_MAX = 10
+
+_ITEM_KEYS = (
+    "topic_id", "content", "title", "tags", "resolves",
+    "question_to", "reply_to", "closes_questions", "notice", "validity",
+)
+
+
 def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
     """
     複数のログを一括追加する（最大10件）。
@@ -58,11 +73,21 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
               state='satisfied'・bound=(log, 新id)・checked_at=now にする。束縛先がaskなら
               そのaskを振り分け済み（dismissed）まで進める。条件が無い・openでない・activity/decision/log/materialに
               束縛済みのときはitemエラー（ログも作られない）
+            - question_to (str, optional): boardタグのtopicに問いとして投稿する。呼んだ相手の名前、
+              誰も呼んでいなければ"なし"
+            - reply_to (int, optional): 返事先の問いのログid
+            - closes_questions (list[int], optional): このログで答えを受け入れて閉じる問いのログid。
+              問いでない・閉じているときはitemエラー
+            - notice (bool, optional): 掲示板への知らせ・経過。boardタグのtopicへの投稿は、上の3つか
+              これのどれかが無いとitemエラー
+            - validity (dict, optional): いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
 
     Returns:
         {created: [...], errors: [{index, error}], related_records: [...]}
+        どの引数でもないキーを渡したitemがあれば warnings [{index, unknown_keys, message}] が付く
+        （ログは作成する）
         related_records（応答トップレベル、呼び出し全体で類似する既存記録上位3件
         [{type, id, title, snippet}]、similarity降順、topicを除く全種別が対象）は
         関連する既存の議論・決定・資材に気づくための導線。
@@ -100,6 +125,9 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 title = item.get("title")
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
+                asked_to, reply_to = board_service.parse_post_marks(item)
+                closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
+                validity = validity_service.parse(item.get("validity"))
 
                 # title自動生成
                 title_is_auto = not title or not title.strip()
@@ -174,6 +202,14 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 resolved = resolve_conditions_with_conn(
                     conn, resolves, "log", log_id, item_notify, session_id=caller_session_id
                 )
+                question = board_service.mark_post_with_conn(
+                    conn, log_id, topic_id, asked_to, reply_to, caller_session_id,
+                    other_kind=bool(closes_questions or item.get("notice")),
+                )
+                closed_questions = board_service.close_questions_with_conn(
+                    conn, closes_questions, "log", log_id, caller_session_id
+                )
+                validity = validity_service.save_with_conn(conn, "log", log_id, validity, caller_session_id)
 
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
                 notify_asks.extend(item_notify)
@@ -187,20 +223,36 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
                 }
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if question:
+                    created_item["question"] = question
+                if closed_questions:
+                    created_item["closed_questions"] = closed_questions
+                if validity:
+                    created_item["validity"] = validity
                 created.append(created_item)
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
-                error_code = "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError) else "ITEM_ERROR"
+                # DBが塞がっていたなどは、中身を直さなくても、もう一度送れば入る
+                error_code = (
+                    "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError)
+                    else "DATABASE_ERROR" if isinstance(e, sqlite3.OperationalError) else "ITEM_ERROR"
+                )
                 errors.append({
                     "index": i,
                     "error": {"code": error_code, "message": str(e)},
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("log", c["log_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("log", c["log_id"]) for c in created])
         conn.commit()
         notify_answered_asks(notify_asks)
+        if any(isinstance(item, dict) and item.get("reply_to") for item in items):
+            # 掲示板の返事は、誰も読まなければ記録役に渡す。循環importを避けて関数内でimportする
+            from src.services import unattended_pickup
+
+            unattended_pickup.notify()
 
         # created分の有効タグを一括取得
         if created:
@@ -250,7 +302,10 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
         else:
             related_records = []
 
-        return {"created": created, "errors": errors, "related_records": related_records}
+        response: dict[str, Any] = {"created": created, "errors": errors, "related_records": related_records}
+        if unknown := unknown_key_warnings(items, _ITEM_KEYS):
+            response["warnings"] = unknown
+        return response
 
     except Exception as e:
         conn.rollback()
@@ -307,6 +362,8 @@ def get_logs(
         total_count: 対象 topic 全体の log 総件数（retractフィルタ適用後、limit/start_idの影響を受けない）
         truncated: この応答が limit/start_id により後続の log を打ち切ったとき true
             （＝続きのページが存在する）
+        remaining_count: この応答より後ろに残っている件数
+        topics_capped: activity指定で、つながる話題が上限を超えて古い話題を数えていないときtrue
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
@@ -353,6 +410,7 @@ def get_logs(
 
             # バッチでタグ取得
             tags_map = get_effective_tags_batch(conn, "log", topic_id)
+            marks = board_service.marks_for_logs_with_conn(conn, [row["id"] for row in rows])
 
             logs = []
             for row in rows:
@@ -369,6 +427,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 
@@ -384,6 +443,7 @@ def get_logs(
                 "logs": logs,
                 "total_count": total_count,
                 "truncated": len(logs) < remaining_count,
+                "remaining_count": remaining_count - len(logs),
             }
 
         elif entity_type == "activity":
@@ -391,10 +451,11 @@ def get_logs(
             relation_rows = conn.execute(
                 "SELECT target_id FROM relations_view"
                 " WHERE source_type = ? AND source_id = ? AND target_type = 'topic'"
-                " ORDER BY target_id DESC LIMIT 10",
-                ("activity", entity_id),
+                " ORDER BY target_id DESC LIMIT ?",
+                ("activity", entity_id, _ACTIVITY_TOPICS_MAX + 1),
             ).fetchall()
-            topic_ids = [r["target_id"] for r in relation_rows]
+            topics_capped = len(relation_rows) > _ACTIVITY_TOPICS_MAX
+            topic_ids = [r["target_id"] for r in relation_rows[:_ACTIVITY_TOPICS_MAX]]
 
             if not topic_ids:
                 return {"logs": [], "total_count": 0, "truncated": False}
@@ -431,6 +492,7 @@ def get_logs(
             # 全topic_idを横断してバッチでタグ取得
             log_ids = [row_to_dict(row)["id"] for row in rows]
             tags_map = get_effective_tags_batch_by_ids(conn, "log", log_ids) if log_ids else {}
+            marks = board_service.marks_for_logs_with_conn(conn, log_ids)
 
             logs = []
             for row in rows:
@@ -446,6 +508,7 @@ def get_logs(
                 }
                 if log.get("retracted_at"):
                     item["retracted_at"] = log["retracted_at"]
+                item.update(marks.get(log["id"], {}))
                 strip_entity_id_inplace(item)
                 logs.append(item)
 
@@ -461,6 +524,8 @@ def get_logs(
                 "logs": logs,
                 "total_count": total_count,
                 "truncated": len(logs) < remaining_count,
+                "remaining_count": remaining_count - len(logs),
+                "topics_capped": topics_capped,
             }
 
         else:

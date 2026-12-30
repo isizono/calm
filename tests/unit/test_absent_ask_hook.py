@@ -279,6 +279,28 @@ class TestLastAssistantText:
         path.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}))
         assert hook.last_assistant_text(str(path)) is None
 
+    def test_reads_codex_transcript(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALM_HARNESS", "codex")
+        path = tmp_path / "rollout.jsonl"
+        items = [
+            {"type": "UserMessage", "id": "1", "content": [{"type": "text", "text": "やって"}]},
+            {"type": "AgentMessage", "id": "2", "content": [{"type": "Text", "text": "## 依頼\nX"}]},
+        ]
+        path.write_text("\n".join(
+            json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": i}}) for i in items))
+        assert hook.last_assistant_text(str(path)) == "## 依頼\nX"
+
+    def test_reads_only_the_tail_of_a_long_transcript(self, tmp_path, monkeypatch):
+        path = tmp_path / "t.jsonl"
+        old = json.dumps({"type": "assistant", "message": {"content": "前"}}) + "\n"
+        last = json.dumps({"type": "assistant", "message": {"content": "後"}}, ensure_ascii=False) + "\n"
+        path.write_text(old * 20_000 + last, encoding="utf-8")
+        harness = type(hook.select_harness())
+        parsed, to_entry = [], harness.to_entry
+        monkeypatch.setattr(harness, "to_entry", staticmethod(lambda raw: parsed.append(raw) or to_entry(raw)))
+        assert hook.last_assistant_text(str(path)) == "後"
+        assert len(parsed) == 1
+
 
 def _auto_ids() -> list[int]:
     return hook.open_auto_ask_ids(SESSION)
@@ -618,8 +640,8 @@ class TestExtractChoices:
         ]
 
     def test_bold_and_fullwidth_colon(self):
-        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留"
-        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す"]
+        request = "**A**：残す\n**B**：消す\n**C**：stgだけ残す\n**D**：保留\n**E**：聞き直す"
+        assert hook.extract_choices(request) == ["A: 残す", "B: 消す", "C: stgだけ残す", "D: 保留"]
 
     def test_single_choice_is_not_choices(self):
         assert hook.extract_choices("- A: 残す\nどうしますか？") is None
@@ -880,12 +902,24 @@ class TestWithdrawKeepsTheWait:
         sleep, now = _clock(*([None] * 15), lambda: hook.on_user_returned(SESSION))
         _run_stop(payload, sleep=sleep, now=now)
 
-    def test_user_return_leaves_the_wait_open_and_tells_once(self, temp_db):
+    def test_user_return_leaves_the_wait_open_and_shows_the_question(self, temp_db):
         _, goal_id = self._checked_in_with_goal()
         self._ask_and_return()
 
         assert [r[2] for r in _asks(temp_db)] == ["withdrawn"]
         assert self._human_conditions(goal_id) == [("open", None, None)]
+
+        lines, ids = ask_notify_section.build_open_ask_reminder_lines(SESSION, "それでいいよ")
+        assert "answers_asks" in lines[0]
+        assert ids == [_asks(temp_db)[0][0]]
+        assert "本番の設定を変えてよいか" in lines[1]
+
+    def test_replaced_wait_is_told_once(self, temp_db):
+        self._checked_in_with_goal()
+        for message in (REQUEST_MESSAGE, "## 依頼\n公開してよいか"):
+            sleep, now = _clock()
+            _run_stop(_stop_payload(message), sleep=sleep, now=now)
+        ask_service.answer_ask(_auto_ids()[0], "よい")
 
         lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
         assert "resolves" in lines[0]
@@ -1021,8 +1055,8 @@ class TestWithdrawKeepsTheWait:
         state.add_absent_ask_kept_waits(ids[:7])
 
         lines, _ = ask_notify_section.build_open_ask_reminder_lines(SESSION)
-        assert len([line for line in lines if line.startswith("- 条件")]) == 5
-        assert lines[-1].startswith("- ほか2件")
+        assert len([line for line in lines if line.startswith("- 条件")]) == 3
+        assert lines[-1].startswith("- ほか4件")
         # 知らせを組んだ後に増えた分は、印付けで消えずに次の発話で知らせる
         state.add_absent_ask_kept_waits(ids[7:])
         ask_notify_section.mark_open_asks_reminded(SESSION, [])
@@ -1067,3 +1101,123 @@ class TestWithdrawKeepsTheWait:
         assert "error" not in goal_service.update_goal(goal_id, reopen_reason="やっぱり続ける")
 
         assert self._human_conditions(goal_id) == [("open", "ask", ask_id)]
+
+
+class TestUnansweredGoesBackToTheInbox:
+    """人が戻って下げた問いは、その番の終わりまでに答えに結ばれなければ受け箱に戻る。"""
+
+    def _returned(self) -> tuple[int, int]:
+        activity_id = _checked_in_activity()
+        _leave_pending()
+        ask_id = hook.create_auto_ask(SESSION, "g1")
+        hook.on_user_returned(SESSION)
+        return activity_id, ask_id
+
+    def _status(self, db_path: str) -> str:
+        return _asks(db_path)[0][2]
+
+    def test_unanswered_question_is_restored_once_and_not_taken_down_again(self, temp_db):
+        activity_id, ask_id = self._returned()
+
+        hook.restore_unanswered(SESSION)
+
+        assert self._status(temp_db) == "open"
+        assert HookState(SESSION).get_tracked_ask_ids() == [ask_id]
+        assert HookState(SESSION).get_returned_asks() == {}
+        conn = sqlite3.connect(temp_db)
+        assert conn.execute("SELECT activity_id FROM ask_blocks WHERE ask_id = ?", (ask_id,)).fetchall() == [(activity_id,)]
+        conn.close()
+        hook.on_user_returned(SESSION)
+        assert self._status(temp_db) == "open"
+
+    @pytest.mark.parametrize(("request_text", "replaced"), [
+        ("決めてほしいこと: 本番の設定変更を進めてよいですか", True),
+        ("ログの保存期間を30日にしてよいか", False),
+    ])
+    def test_restored_question_is_replaced_only_when_asked_again(self, temp_db, request_text, replaced):
+        _checked_in_activity()
+        _leave_pending("本番の設定を変えてよいか決めてください")
+        first = hook.create_auto_ask(SESSION, "g1")
+        hook.on_user_returned(SESSION)
+        hook.restore_unanswered(SESSION)
+
+        _leave_pending(request_text, gen="g2")
+        second = hook.create_auto_ask(SESSION, "g2")
+
+        status = {r[0]: r[2] for r in _asks(temp_db)}
+        assert status == {first: "withdrawn" if replaced else "open", second: "open"}
+
+    def test_question_bound_to_a_decision_is_not_restored(self, temp_db):
+        from src.services.decision_service import add_decisions
+        from src.services.topic_service import add_topic
+
+        _, ask_id = self._returned()
+        topic_id = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+        result = add_decisions([{"topic_id": topic_id, "decision": "Aにする", "reason": "r", "answers_asks": [ask_id]}])
+        assert result["errors"] == []
+
+        hook.restore_unanswered(SESSION)
+
+        assert self._status(temp_db) == "promoted"
+
+    def test_question_withdrawn_as_unneeded_is_not_restored(self, temp_db):
+        _, ask_id = self._returned()
+        assert "error" not in ask_service.withdraw_ask(ask_id, "もう要らない", obsolete=True)
+
+        hook.restore_unanswered(SESSION)
+
+        assert self._status(temp_db) == "withdrawn"
+
+    def test_question_whose_wait_was_resolved_is_not_restored(self, temp_db):
+        from src.services import goal_service
+        from src.services.discussion_log_service import add_logs
+        from src.services.topic_service import add_topic
+
+        activity_id = _checked_in_activity()
+        goal_service.set_goal(activity_id, {"new": {"handle": "h", "statement": "s", "conditions": [
+            {"statement": "c", "actor": "claude"}]}})
+        _leave_pending()
+        hook.create_auto_ask(SESSION, "g1")
+        hook.on_user_returned(SESSION)
+        [condition_id] = next(iter(HookState(SESSION).get_returned_asks().values()))
+        topic_id = add_topic(title="t", description="d", tags=["domain:test"])["topic_id"]
+        result = add_logs([{"topic_id": topic_id, "title": "答え", "content": "A", "resolves": [condition_id]}])
+        assert result["errors"] == []
+
+        hook.restore_unanswered(SESSION)
+
+        assert self._status(temp_db) == "withdrawn"
+
+    def test_question_of_finished_work_is_not_restored(self, temp_db):
+        from src.services.activity_service import update_activity
+
+        activity_id, _ = self._returned()
+        update_activity(activity_id, status="completed")
+
+        hook.restore_unanswered(SESSION)
+
+        assert self._status(temp_db) == "withdrawn"
+
+    @pytest.mark.parametrize("source", ["compact", "resume"])
+    def test_restore_survives_compact_and_resume(self, temp_db, source):
+        self._returned()
+        HookState.clear_for_source(SESSION, source)
+        hook.restore_unanswered(SESSION)
+        assert self._status(temp_db) == "open"
+
+    def test_stop_hook_restores_at_the_end_of_the_turn(self, temp_db):
+        from hooks import stop_hook
+
+        self._returned()
+        state = HookState(SESSION)
+        stop_hook._safe_post_approve(state, [], "", session_id=SESSION, last_message=REQUEST_MESSAGE)
+
+        assert self._status(temp_db) == "open"
+        assert "本番の設定を変えてよいか" in state.get_last_request()
+
+    def test_session_ending_mid_turn_restores(self, temp_db):
+        self._returned()
+        payload = {"session_id": SESSION, "hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}
+        with patch.object(end_hook.sys, "stdin", io.StringIO(json.dumps(payload))):
+            assert end_hook.main() == 0
+        assert self._status(temp_db) == "open"

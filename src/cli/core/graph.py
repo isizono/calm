@@ -761,7 +761,7 @@ def _stop_style(style: str) -> str:
 BOARD_COLUMNS = (
     ("Your turn", YOU, frozenset({"ask", "human"})),
     ("Running", RUN, frozenset({"live", "working"})),
-    ("Stuck", BAD, frozenset({"stalled", "dep", "external", "close", "judge", "children", "unstarted"})),
+    ("Stuck", BAD, frozenset({"stalled", "halted", "dep", "external", "close", "judge", "children", "unstarted"})),
     ("Not started", CLAUDE, frozenset({"idle"})),
 )
 # 1列に並べる点の上限（超えた分は列の下に数だけ出す）

@@ -8,7 +8,7 @@ MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_in
 環境変数:
     GITHUB_CLIENT_ID: GitHub OAuth AppのClient ID
     GITHUB_CLIENT_SECRET: GitHub OAuth AppのClient Secret
-    CALM_BASE_URL: 公開URL（例: https://cc-memory.example.com）
+    CALM_BASE_URL: 公開URL（例: https://cc-memory.example.com）。このホスト宛のリクエストを受け付ける
     CALM_ALLOWED_USERS: 許可するGitHubユーザー名（カンマ区切り、例: "alice,bob"）
     CALM_REMOTE_PORT: リモートサーバーのポート（デフォルト: 8001）
 
@@ -18,7 +18,10 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
 
@@ -26,6 +29,7 @@ from src.db import init_database, refresh_planner_stats, verify_sqlite_vec
 from src.env_compat import env_get, env_names
 from src.main import build_instructions, run_startup_tasks, serve_instructions_to
 from src.main import mcp as internal_mcp
+from src.services import unattended_pickup
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +112,49 @@ def create_remote_server() -> FastMCP:
     # 頼み方を足したリモート向けの版を渡す
     remote = _RemoteFastMCP("calm-remote", auth=auth, instructions=build_instructions(remote=True))
     remote.mount(internal_mcp)
+    from src.middleware import warning_middleware
+
+    warning_middleware.HOOKS_CARRY_STOPS = False
     serve_instructions_to(remote)
+    import src.main as calm_main
+    from src.middleware.hookless_instructions_middleware import (
+        HooklessInstructionsMiddleware,
+    )
+    from src.middleware.rule_update_middleware import RuleBaselineMiddleware
+
+    remote.add_middleware(RuleBaselineMiddleware(calm_main.guide_for))
+    remote.add_middleware(
+        HooklessInstructionsMiddleware(
+            lambda: calm_main.build_instructions_with_habits(calm_main._always_habits, remote=True, hookless=True)
+        )
+    )
     return remote
+
+
+def _public_url_guard(base_url: str) -> dict[str, Any]:
+    """公開URLのホストと自分のOriginを、fastmcpのHost/Origin検査に通す引数を返す。
+
+    localhostで待ち受けるサーバーに対して、fastmcpはlocalhost以外のHostヘッダを421で断る。
+    トンネルやリバースプロキシは公開ホスト名をそのまま渡すので、許可しないと外から1つもつながらない。
+    明示した引数は環境変数 FASTMCP_HTTP_ALLOWED_* を上書きするため、その値も引き継ぐ。
+    """
+    url = urlsplit(base_url)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise SystemExit(f"CALM_BASE_URL は https://ホスト名 の形で書いてください: {base_url}")
+    settings = fastmcp.settings
+    return {
+        "allowed_hosts": [*(settings.http_allowed_hosts or []), url.hostname],
+        "allowed_origins": [*(settings.http_allowed_origins or []), f"{url.scheme}://{url.netloc}"],
+    }
+
+
+def _serve(server: FastMCP) -> None:
+    server.run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=REMOTE_PORT,
+        **_public_url_guard(_require_calm_env("CALM_BASE_URL")),
+    )
 
 
 def _start_staleness_watchdog() -> None:
@@ -146,8 +191,9 @@ if __name__ == "__main__":
         logger.warning("%sは設定されているが読まない: %s", _name, _note)
 
     run_startup_tasks(heal_habit_projection=False)
+    unattended_pickup.enable()
 
     server = create_remote_server()
     _start_staleness_watchdog()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")
-    server.run(transport="streamable-http", host="127.0.0.1", port=REMOTE_PORT)
+    _serve(server)

@@ -1,13 +1,16 @@
-"""check_in応答に添える、アクティビティ非依存の情報（env.alerts / dashboard / notices）。
+"""check_in応答に添える情報（env.alerts / nearby_sessions / dashboard / notices）。
 
 check_inの全体予算の計算とは別枠で、応答の組み立てと切り詰めが済んだ後に足す。
 dashboard・noticesは同じ呼び出し元セッションの最初のcheck_inにだけ付け、
 サブエージェントには付けない。呼び出し元を特定できないときは毎回付ける。
-alertsはDB異常が続く間は毎回付ける。どの節の失敗もcheck_inを失敗させない。
+alertsはDB異常が続く間は毎回付ける。nearby_sessions（セッション台帳から引く、近くに
+いる他のセッション）は毎回付け、サブエージェントには付けない。どの節の失敗も
+check_inを失敗させない。
 """
 import functools
 import logging
 import threading
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +26,8 @@ from src.services import (
     dashboard_service,
     habit_projection,
     oneoff_autoclose_service,
+    session_roster_service,
+    tidy_service,
 )
 from src.services.injection_compositor import Section, compose
 from src.services.search_health_service import (
@@ -32,6 +37,7 @@ from src.services.search_health_service import (
     search_index_check_state_path,
 )
 from src.services.signal_service import capture_signal_safe
+from src.services.workflow_audit_service import is_arg_error
 
 logger = logging.getLogger(__name__)
 
@@ -47,24 +53,31 @@ _SHOWN_CALLERS_MAX = 256
 def _build_signals_section(conn, session_id: str | None = None) -> str:
     """未トリアージ(status='new')のシグナル件数をkind内訳付きで1行表示する。
 
+    ツール引数の渡し間違いは数えない。件数が多く、その場でエラーとして返っていて
+    直す先も無いことがほとんどで、混ぜると故障の件数が埋もれる。傾向は
+    audit_workflowのtool_misuseで見る。
+
     0件時はコンテキスト消費ゼロ（空文字を返す）。signal_events テーブルが
     存在しない場合は例外が呼び出し元のsection単位try/exceptで握られ、
     セクション非表示にフォールバックする。custom: で始まるkindは個別名を
     出さず「custom N」の1項目に畳む（予約budget_charsをcustomの増殖で
     越えて行末の誘導が切れるのを防ぐため）。
     """
-    rows = conn.execute(
-        "SELECT kind, COUNT(*) AS c FROM signal_events WHERE status = 'new' GROUP BY kind"
-    ).fetchall()
-    if not rows:
+    counts = Counter(
+        "custom" if row["kind"].startswith("custom:") else row["kind"]
+        for row in conn.execute("SELECT kind, source, summary FROM signal_events WHERE status = 'new'")
+        if not (
+            row["kind"] == "machine_error"
+            and (row["source"] or "").startswith("tool:")
+            and is_arg_error(row["summary"])
+        )
+    )
+    if not counts:
         return ""
 
-    total = sum(row["c"] for row in rows)
-    custom_total = sum(row["c"] for row in rows if row["kind"].startswith("custom:"))
-    parts = [f"{row['kind']} {row['c']}" for row in rows if not row["kind"].startswith("custom:")]
-    if custom_total:
-        parts.append(f"custom {custom_total}")
-    breakdown = " / ".join(parts)
+    total = counts.total()
+    # customは末尾に置く
+    breakdown = " / ".join(f"{kind} {counts[kind]}" for kind in sorted(counts, key=lambda k: (k == "custom", k)))
     return f"未トリアージのシグナル: {total}件 ({breakdown}) → get_signals で確認\n"
 
 
@@ -159,9 +172,7 @@ def _section_text_len(lines: list[str]) -> int:
 _ORPHAN_MARK = " ［拾い手なし］"
 _ORPHAN_CTA = (
     "→ ［拾い手なし］は質問した窓も、止めている作業とその上の統合の作業の窓も残っていない。"
-    "人とやり取りしている窓ならこの窓で引き取る: get_asks(ids=[...], status=null)で回答を読み、"
-    "続きをやるなら止めている作業にcheck_inして進め、残さないならresolve_ask(action='triage')で閉じる"
-    "（止めている作業が閉じていれば、続ける作業へupdate_activity(move_asks_to)で付け替えてから）。"
+    f"人とやり取りしている窓ならこの窓で引き取る: {ask_handover_service.ORPHAN_STEPS}。"
     "範囲の決まった仕事を任された窓は手を出さない"
 )
 
@@ -336,7 +347,7 @@ def _build_open_asks_section(conn, session_id: str | None = None) -> str:
     """
     open_result = _fetch_asks_with_guaranteed_meta(
         conn,
-        base_kwargs={"status": "open"},
+        base_kwargs={"status": "open", "skip_conflicts": True},
         non_meta_limit=_open_non_meta_display_limit(),
         order="importance",
     )
@@ -600,6 +611,30 @@ def _build_auto_bundle_section(
     return "\n".join(lines) + "\n"
 
 
+_TIDY_HEADER = (
+    "# 溜まった片付けを1件\n"
+    "CALMが選んだこの1件だけを、いまの作業の区切りで片付ける（ほかは探さない）。\n"
+)
+
+
+def _build_tidy_section(conn, session_id: str | None = None, *, exclude_id: int | None = None) -> str:
+    """溜まった片付けを1件だけ渡す。範囲の決まった仕事を任された窓には渡さない。"""
+    caller = session_identity.get_caller_session_id()
+    if (
+        not config.TIDY
+        or session_identity.is_record_only_caller()
+        or not ask_handover_service.caller_takes_orphans(conn, caller)
+    ):
+        return ""
+    try:
+        item = tidy_service.take_with_conn(conn, datetime.now(UTC), caller, exclude_id=exclude_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return f"{_TIDY_HEADER}{item.text}\n" if item else ""
+
+
 IMPROVEMENT_NOTES_BETA_FEATURE = "improvement-notes"
 
 _IMPROVEMENT_NOTES_TEXT = (
@@ -625,7 +660,7 @@ _NOTICE_SECTIONS: list[Section] = [
 
 
 def _notice_sections(activity_id: int | None) -> list[Section]:
-    """noticesの節。自動クローズと自動の束ねは、check_in中のアクティビティを外すためにここで足す。"""
+    """noticesの節。自動クローズ・自動の束ね・片付けの1件は、check_in中のアクティビティを外すためにここで足す。"""
     autoclose = Section(
         "oneoff_autoclose",
         functools.partial(_build_oneoff_autoclose_section, exclude_id=activity_id),
@@ -639,7 +674,14 @@ def _notice_sections(activity_id: int | None) -> list[Section]:
         config.INJECTION_BUDGET_AUTO_BUNDLE_CHARS,
         priority=8,
     )
-    return [autoclose, auto_bundle, *_NOTICE_SECTIONS]
+    # 閉じた・束ねた後に残ったものから選ぶ
+    tidy = Section(
+        "tidy",
+        functools.partial(_build_tidy_section, exclude_id=activity_id),
+        config.INJECTION_BUDGET_TIDY_CHARS,
+        priority=9,
+    )
+    return [autoclose, auto_bundle, tidy, *_NOTICE_SECTIONS]
 
 _DASHBOARD_SECTIONS: list[Section] = [
     Section("activities", dashboard_service._build_activities_section, config.INJECTION_BUDGET_ACTIVITIES_CHARS, priority=10),
@@ -685,6 +727,9 @@ def _mark_shown(key: str | None) -> None:
 # habitsの投影ファイルをcheck_inで直すか。起動器のヘッダはリモートサーバーへも届くため、
 # 呼び出し元の特定とは別に、手元のサーバーの起動処理だけが真にする
 heal_habit_projection = False
+
+# 動いているサーバーの版。起動の処理が入れる（起動しない呼び出しではNoneのまま、応答に出さない）
+server_version: str | None = None
 
 
 def _heal_habit_projection(conn) -> None:
@@ -749,9 +794,25 @@ def _health_warning() -> str | None:
     return backup_service.check_health_and_snapshot(db_path)
 
 
+def _build_nearby_sessions(activity_id: int | None) -> list[dict]:
+    """セッション台帳から、このcheck_inの近くにいる他のセッション（最大5件）。"""
+    if not isinstance(activity_id, int):
+        return []
+    conn = get_connection(load_vec=False)
+    try:
+        return session_roster_service.nearby_sessions(
+            conn, activity_id, session_identity.get_caller_session_id(),
+            alias_entries=session_roster_service.read_alias_entries(),
+        )
+    finally:
+        conn.close()
+
+
 def attach_checkin_extras(result: dict) -> None:
-    """check_inの成功応答のenvに alerts・dashboard・notices を足す（in-place）。"""
+    """check_inの成功応答のenvに server_version・alerts・nearby_sessions・dashboard・notices を足す（in-place）。"""
     env = result.setdefault("env", {})
+    if server_version is not None:
+        env["server_version"] = server_version
     try:
         warning = _health_warning()
         if warning:
@@ -762,6 +823,13 @@ def attach_checkin_extras(result: dict) -> None:
 
     if session_identity.current_agent_id() is not None:
         return
+    try:
+        nearby = _build_nearby_sessions(result.get("anchor", {}).get("activity", {}).get("id_raw"))
+        if nearby:
+            env["nearby_sessions"] = nearby
+    except Exception as e:
+        logger.warning("check_in nearby sessions failed", exc_info=True)
+        capture_signal_safe(kind="machine_error", summary=f"nearby sessions failed: {e}"[:200], source="checkin:nearby")
     try:
         env.update(_build_overview(result.get("anchor", {}).get("activity", {}).get("id_raw")))
     except Exception as e:

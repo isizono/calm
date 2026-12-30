@@ -3,7 +3,9 @@ import datetime
 import json
 import logging
 import os
+import socket
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 
@@ -26,6 +28,12 @@ QUERY_PREFIX = "検索クエリ: "
 logger = logging.getLogger("embedding_server")
 
 _model = None
+
+# 推論は1件でも全コアを使う。並べて走らせると互いに奪い合って全部が遅くなり、
+# クライアントが時間切れで切断しても計算だけが残って、混雑が自然に解けなくなる。
+_encode_lock = threading.Lock()
+# 大きなリクエストがロックを持ち続けないよう、この件数ごとに順番を譲る。
+_ENCODE_CHUNK = 32
 
 
 def _setup_logging():
@@ -103,6 +111,19 @@ class EmbeddingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
+    def _client_gone(self) -> bool:
+        """相手が応答を待たずに切断していれば True。"""
+        try:
+            self.connection.setblocking(False)
+            try:
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            finally:
+                self.connection.setblocking(True)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
     def do_GET(self):
         if self.path == "/health":
             self._send_json(200, {"status": "ok"})
@@ -142,8 +163,15 @@ class EmbeddingHandler(BaseHTTPRequestHandler):
         prefixed_texts = [prefix + t for t in texts]
 
         try:
-            embeddings = _model.encode(prefixed_texts)
-            result = [e.tolist() for e in embeddings]
+            result = []
+            for start in range(0, len(prefixed_texts), _ENCODE_CHUNK):
+                with _encode_lock:
+                    if self._client_gone():
+                        logger.info("client disconnected before encode finished; skipped")
+                        self.close_connection = True
+                        return
+                    embeddings = _model.encode(prefixed_texts[start:start + _ENCODE_CHUNK])
+                result.extend(e.tolist() for e in embeddings)
             self._send_json(200, {"embeddings": result})
         except Exception as e:
             logger.error(f"encode failed: {e}")

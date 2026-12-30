@@ -339,3 +339,20 @@ def test_jumping_to_folded_work_opens_the_fold():
     board = _board(_item(1, "stalled", hours=OLD), _item(2, "stalled", hours=3))
     assert board.jump_to(1)
     assert board.show_stale and board.current["id"] == 1
+
+
+def test_human_turns_follow_the_server_order_even_when_others_waited_longer():
+    first, second, third = _item(1, "human", "human", hours=1), _item(2, "ask", "human", hours=90), _item(
+        3, "ask", "human", hours=5)
+    for rank, item in enumerate((first, third, second), start=1):
+        item["stop"]["rank"] = rank
+    board = _board(second, third, first, _item(4, "stalled", hours=200))
+
+    assert _ids(board) == [1, 3, 2, 4]
+
+
+def test_human_total_comes_from_the_server_and_is_absent_on_an_old_one():
+    board = _board(_item(1, "ask", "human"))
+    assert board.human_total is None
+    board.set_board({"activities": [], "human_waiting": {"total": 6}})
+    assert board.human_total == 6

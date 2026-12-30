@@ -31,14 +31,23 @@ _RENAMES: dict[str, dict[str, str]] = {
     "add_logs": {"entries": "items", "logs": "items"},
     "add_decisions": {"entries": "items", "decisions": "items"},
     "get_map": {"depth": "max_depth"},
+    "get_asks": {"ask_id": "ids"},
     "judge_goal": {"judge_note": "note"},
 }
 
-# 配列を JSON 文字列のまま渡されたときに配列へ戻す引数名。名前だけで判定するので、
-# 同名で str 型の引数を持つツールが増えたらツール別に持つ。entity_type は search 専用の
+# 配列・オブジェクトを JSON 文字列のまま渡されたときに元へ戻す引数名。接続した後に増えた引数は、
+# 呼ぶ側が持つツールの説明に型が無いので文字列で届く。どのツールでも文字列を受けない名前だけを置く
+# （report_signal の context は add_ask では str なので入れない）。entity_type は search 専用の
 # 分岐で扱う（他ツールの str 型 entity_type には触れない）。search の keyword は
 # str | list[str] で、"[abc]" のような文字列が正当な検索語でもありうるため復元しない。
-_LIST_ARGS = {"items", "tags", "related", "targets", "changes"}
+_LIST_ARGS = {
+    "aliases", "archive_tags", "blocks", "changes", "choices", "condition_ids", "detectors", "effects",
+    "entity_types", "facts", "ids", "include_types", "items", "link", "move_ask_ids", "pins", "refs",
+    "related", "remove_aliases", "risks", "roots", "sections", "tag_roots", "tags", "targets",
+    "topic_ids", "unlink",
+}
+_DICT_ARGS = {"goal", "resolutions", "selection", "stop_check", "validity", "versions"}
+_JSON_TYPES: dict[str, type] = dict.fromkeys(_LIST_ARGS, list) | dict.fromkeys(_DICT_ARGS, dict)
 
 # get_by_ids の items に文字列で書かれた要素を dict に直す。"decision:123" / "decision#123"
 # と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
@@ -60,6 +69,10 @@ _ITEMS_WRAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 # そのツールが受けない引数で、別のツールを使うべき取り違え。名前だけでは直せないので、
 # 素の検証エラーより先に、正しいツールへの案内つきエラーにする（machine_error で観測済みのもの）。
 _GET_ONE = 'get_by_ids(items=[{{"type": "{kind}", "id": 123}}])'
+_START_ID_HINT = (
+    "続きは start_id で取ります。前の応答の最後の id_raw に、entity_type が topic なら1を足し（古い順）、"
+    "activity なら1を引く（新しい順）"
+)
 _WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
     "get_activities": dict.fromkeys(
         ("activity_id", "activity_ids", "ids"),
@@ -71,7 +84,21 @@ _WRONG_TOOL_HINTS: dict[str, dict[str, str]] = {
         ("topic_id", "topic_ids", "ids"),
         "get_topics は一覧用で、id を指定して取れません。本文は " + _GET_ONE.format(kind="topic")
         + '、その下のログは get_logs(entity_type="topic", entity_id=123)',
+    )
+    | dict.fromkeys(
+        ("keyword", "query"),
+        'get_topics は言葉で探せません。search(keyword="...", entity_type="topic") を使う',
     ),
+    "get_logs": {
+        "offset": _START_ID_HINT,
+        "since": "get_logs は日付で絞れません。日付で探すなら "
+        'search(keyword="...", entity_type="log", date_after="2026-01-31")',
+    },
+    "get_decisions": {"offset": _START_ID_HINT},
+    "get_timeline": {
+        "entity_type": "起点は topic_id=123 か activity_id=123 で渡し、種別で絞るなら "
+        'entity_types=["decision"]',
+    },
     "search": dict.fromkeys(
         ("topic_id", "activity_id"),
         "search はトピック・アクティビティで絞れません。その下の記録は "
@@ -102,6 +129,15 @@ _USAGE: dict[str, tuple[tuple[str, ...], str]] = {
         ("goal_id",),
         'update_goal(goal_id=1, changes=[{"op": "set", "id": 10, "state": "satisfied"}])'
         "（goal_id は get_goal(handle=...) で引く）",
+    ),
+    "add_activity": (
+        ("title", "description", "tags"),
+        'add_activity(title="[調査] ...", description="...", tags=["domain:x", "intent:investigate"])',
+    ),
+    "add_ask": (
+        ("question", "tags"),
+        'add_ask(question="...", tags=["domain:x"], ask_type="merge", blocks=[123], to="human", decide="...", '
+        'choices=["...", "..."], effects=["...", "..."], recommended="...", reason="...")（blocks は止める activity の id）',
     ),
     "add_material": (
         ("title", "content", "tags", "source"),
@@ -161,7 +197,17 @@ def _comparable(value: Any) -> Any:
     return value
 
 
+def _is_bare_id(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, str) and value.strip().isdecimal()
+    )
+
+
 def _rewrite(tool: str, args: dict[str, Any]) -> None:
+    # 1件を名指しした呼び出しなので、回答済みでも返す（statusの既定は回答待ちだけ）。
+    if tool == "get_asks" and "ask_id" in args and "ids" not in args:
+        args.setdefault("status", None)
+
     renamed: dict[str, str] = {}  # 正しい名前 -> 値を渡してきた別名
     for wrong, right in _RENAMES.get(tool, {}).items():
         if wrong in args:
@@ -178,15 +224,15 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
                 renamed[right] = wrong
             args.setdefault(right, value)
 
-    list_keys = _LIST_ARGS | ({"entity_type"} if tool == "search" else set())
-    for key in list_keys & args.keys():
+    json_types = _JSON_TYPES | ({"entity_type": list} if tool == "search" else {})
+    for key in json_types.keys() & args.keys():
         value = args[key]
-        if isinstance(value, str) and value.lstrip().startswith("["):
+        if isinstance(value, str) and value.lstrip().startswith(("[", "{")):
             try:
                 decoded = json.loads(value)
             except ValueError:
                 continue
-            if isinstance(decoded, list):
+            if isinstance(decoded, json_types[key]):
                 args[key] = decoded
 
     # entity_type は単一値。1要素の配列だけ中身を取り出す（複数はそのままエラーにする）。
@@ -194,7 +240,17 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
     if tool == "search" and isinstance(entity_type, list) and len(entity_type) == 1:
         args["entity_type"] = entity_type[0]
 
+    if tool == "get_asks" and _is_bare_id(args.get("ids")):
+        args["ids"] = [args["ids"]]
+
     if tool == "get_by_ids" and isinstance(args.get("items"), list):
+        bare = [str(v) for v in args["items"] if _is_bare_id(v)]
+        if bare:
+            raise ToolError(
+                f"get_by_ids: 引数 items の {', '.join(bare)} は種別が分かりません。"
+                f"正しい呼び方: {_USAGE['get_by_ids'][1]}"
+                "（type は topic・decision・activity・log・material のどれか）"
+            )
         args["items"] = [
             {"type": (m[1] or "").lower() or TYPE_CODE_TO_NAME[m[2]], "id": int(m[3])}
             if isinstance(v, str) and (m := _TYPED_ID.fullmatch(v.strip()))

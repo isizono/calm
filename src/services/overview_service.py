@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES, SNOOZE_DURATION_DAYS
 from src.db import get_connection, row_to_dict
-from src.services import ask_service, wait_evidence_service
+from src.services import ask_service, human_queue, wait_evidence_service
 from src.services.activity_service import REAL_STATUSES
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import get_entity_tags_batch
@@ -395,7 +395,7 @@ def _format_ask_item(ask: dict, now: datetime) -> dict:
         "days_open": _days_since(first_seen_at, now),
         "domains": _extract_domains(ask.get("tags", [])),
         "blocks": ask.get("blocks", []),
-        **({"later_records": ask["later_records"]} if "later_records" in ask else {}),
+        **{k: ask[k] for k in ("due_on", "order_reason", "later_records") if ask.get(k)},
     }
 
 
@@ -480,12 +480,15 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     （limit）を超えて他のaskが多数存在していても必ず含め、両配列内で非メタ
     askより先頭に配置する（_fetch_asks_with_guaranteed_meta参照）。
 
+    human_waitingは本人が答える件数（human_queue.human_waiting。作業ボード・askの一覧と同じ数）。
+    itemsとgoal_human_*は出し方の都合で分けているので、足した数は件数と一致しないことがある。
+
     kindフィールドは"ask"/"meta"の固定enumとして型付けしない（将来"decision"
     が増える設計変更を型定義の変更なしに受け入れるため）。
     """
     # 人待ちの正本はgoalの人の条件。条件に束縛されたopenのaskはgoal_human_waiting/staleの側で
     # 出すので、itemsには条件に束縛されていないaskだけを出す
-    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open", unbound_only=True)
+    raw = _fetch_asks_with_guaranteed_meta(page_limit=limit, status="open", unbound_only=True, order="importance")
     if "error" in raw:
         return raw
     pending = _fetch_asks_with_guaranteed_meta(
@@ -500,10 +503,12 @@ def _collect_awaiting_human(*, limit: int, now: datetime) -> dict:
     conn = get_connection()
     try:
         goal_human = _collect_goal_human_conditions(conn, limit=limit, now=now)
+        waiting = human_queue.human_waiting(conn)
     finally:
         conn.close()
 
     section = {
+        "human_waiting": waiting,
         "items": items,
         "count": len(items),
         "total_count": raw["total_count"],

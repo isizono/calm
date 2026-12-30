@@ -42,11 +42,14 @@ CALMのhookはfail-open設計であり、1つのhookが例外を投げてもClau
 
 - SessionStart hook本体が失敗した場合（`hook:session_start`）
 - Stop hookの記録ナッジ（`logs_sparse`判定）が失敗した場合（`hook:stop:logs_sparse`）
+- Stop hookの、人の前の答えとの照らし合わせが失敗した場合（`hook:stop:past_answer`）
 - Stop hook本体が失敗した場合（`hook:stop`）
 - UserPromptSubmit hookが失敗した場合（`hook:user_prompt_submit`）
 - PreToolUseの内部IDリークブロックhookが失敗した場合（`hook:preblock`）
 - PreToolUseのbg起動拒否hookが失敗した場合（`hook:deny_nested_bg`）
+- 質問の道具の直前に人の前の答えと照らすhookが失敗した場合（`hook:ask_recheck`）
+- 調べものの要点を残すよう促すhookが失敗した場合（`hook:research_nudge`）
 
 venvの破損や依存パッケージの欠落でhookがimport時点で落ちた場合は、この記録自体が動かず標準エラー出力のみに残る（記録機構自体がDB層のimportに依存するため）。表示専用hook・transcript sanitize系hookも現状この記録の対象外。頻発する場合は`get_signals`で`source`（`hook:section:<セクション名>`等）を確認し、原因を調査する。
 
-上記はhook自身が壊れた場合の記録。これとは別に、PreToolUseの内部IDリークブロックhookとbg入れ子起動ブロックhookは、正常に動作して呼び出しをdeny（拒否）したときに`kind: guard_block`として記録する。同じhook・同じ規則の拒否は1行に畳まれるため、`get_signals(kind="guard_block")`で誤検知・検知漏れの傾向を件数で確認できる。
+上記はhook自身が壊れた場合の記録。これとは別に、PreToolUseの内部IDリークブロックhookとbg入れ子起動ブロックhookは、正常に動作して呼び出しをdeny（拒否）したときに`kind: guard_block`として記録する。人が前に答えた問いを止めたとき（`hook:stop:past_answer`・`hook:ask_recheck`）も同じ。同じhook・同じ規則の拒否は1行に畳まれるため、`get_signals(kind="guard_block")`で誤検知・検知漏れの傾向を件数で確認できる。

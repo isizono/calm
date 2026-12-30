@@ -625,9 +625,10 @@ class TestGetFeedbackEntriesFilters:
         assert _names(fs.get_feedback_entries(tool="Bash")) == ["bash-only"]
 
     def test_needs_attention(self, temp_db):
-        for name in ("pending", "never", "pushed", "healthy", "noted"):
+        for name in ("pending", "never", "pushed", "healthy", "noted", "new-stumble"):
             _create(name)
         fs.add_feedback_note("pending", "stumble", "踏んだ")
+        fs.add_feedback_note("new-stumble", "stumble", "まだ配達されていないのに踏んだ")
         fs.add_feedback_note("noted", "stumble", "踏んだ")
         fs.add_feedback_note("noted", "note", "条件を直した")
         conn = get_connection()
@@ -638,9 +639,12 @@ class TestGetFeedbackEntriesFilters:
         finally:
             conn.close()
 
-        assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "pending", "pushed"]
+        assert _names(fs.get_feedback_entries(needs_attention=True)) == ["never", "new-stumble", "pending", "pushed"]
+        assert _names(fs.get_feedback_entries(needs_attention="stumble")) == ["new-stumble", "pending"]
+        assert _names(fs.get_feedback_entries(needs_attention="undelivered")) == ["never", "new-stumble"]
+        assert _names(fs.get_feedback_entries(needs_attention="overridden")) == ["pushed"]
 
-    @pytest.mark.parametrize("kwargs", [{"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
+    @pytest.mark.parametrize("kwargs", [{"needs_attention": "later"}, {"detail": "brief"}, {"timing": "later"}, {"strength": "hard"}])
     def test_invalid_filter_values_rejected(self, temp_db, kwargs):
         result = fs.get_feedback_entries(**kwargs)
         assert result["ok"] is False
@@ -797,3 +801,24 @@ class TestWriteFeedbackEntryRecoveryHints:
         result = fs.add_feedback_note("kubernetes", "stumble", "踏んだ")
         assert result["error"]["code"] == "NOT_FOUND"
         assert "candidates" not in result["error"]
+
+
+def test_a_lesson_with_stored_examples_can_be_read_and_changed(temp_db):
+    """場面の例が必須だった間に書かれた教訓も、例を渡さずに引けて条件を直せる。例の値は消さない。"""
+    stored = '{"hit": ["push --force", "push -f"], "miss": ["push", "pull"]}'
+    assert _create()["ok"]
+    conn = get_connection()
+    conn.execute("UPDATE feedback_entries SET examples_json = ?", (stored,))
+    conn.commit()
+    conn.close()
+
+    changed = {"tool": None, "all": [{"field": "prompt", "op": "regex", "value": "reset --hard"}]}
+    result = fs.write_feedback_entry(name="stump-1", action="update", condition=changed, read_mark=0)
+    assert result["ok"], result
+    entry = fs.get_feedback_entries(name="stump-1")["entries"][0]
+    assert entry["condition"] == changed
+    assert "examples" not in entry
+    conn = get_connection()
+    kept = conn.execute("SELECT examples_json FROM feedback_entries").fetchone()[0]
+    conn.close()
+    assert kept == stored

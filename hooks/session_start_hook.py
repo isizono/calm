@@ -2,7 +2,7 @@
 
 Codexは~/.claude/rulesを読まないため、どのsourceでも常時の振る舞いの全文を出す。
 sourceがcompactのときは、check_in済みアクティビティの題名・状態・goalのlabelと
-次の一手、transcript pathを出す（transcript pathはsync-memoryのステップ5が使う）。
+次の一手、人が言ってまだ記録に結ばれていない言葉、transcript pathを出す（transcript pathはsync-memoryのステップ5が使う）。
 Claude Codeでは、それ以外のsourceは何も出さない。DBが無い・壊れている場合も無言で正常終了する。
 """
 import json
@@ -18,7 +18,10 @@ if str(_project_root) not in sys.path:
 from hooks.hook_state import HookState
 from hooks.remote_mode import is_remote_connection
 from hooks.signal_capture import try_capture_signal
+from src.beta import unknown_feature_notice
 from src.harness import CodexHarness, select_harness
+
+_HABIT_OUTPUT_MAX_BYTES = 9000
 
 
 def _activity_lines(activity_id: int) -> list[str]:
@@ -52,12 +55,23 @@ def _activity_lines(activity_id: int) -> list[str]:
     return lines
 
 
+def _unrecorded_words(session_id: str) -> list[str]:
+    """圧縮の前に人が言って、まだ記録に結ばれていない言葉。読めなければ空リスト。"""
+    try:
+        from hooks.human_words_hook import after_compact_lines
+
+        return after_compact_lines(session_id)
+    except Exception:
+        return []
+
+
 def _habit_lines() -> list[str]:
-    """常時の振る舞いの全文と、それ以外の件数。読めなければ空リスト。"""
+    """常時の振る舞いの全文と、それ以外の題の一覧（大きすぎるときは件数）。読めなければ空リスト。"""
     if is_remote_connection():
         return []
     try:
         from src.db import get_connection, get_db_path
+        from src.services.habit_projection import render_manifest_section
         from src.services.habit_service import (
             get_active_habit_contents_with_conn,
             list_intelligently_habit_manifest_with_conn,
@@ -71,26 +85,35 @@ def _habit_lines() -> list[str]:
             others = list_intelligently_habit_manifest_with_conn(conn)
         finally:
             conn.close()
+        manifest_section = render_manifest_section(others) if others else ""
     except Exception:
         return []
     if not always and not others:
         return []
     lines = ["# 振る舞い", *(f"- {content}" for content in always)]
-    if others:
-        lines.append(f"他の振る舞い: {len(others)}件 → get_habits で確認")
-    return lines
+    if not others:
+        return lines
+    listed = [*lines, "", manifest_section]
+    # Codexはhookの出力を約10,000バイトまでしか受け取らない
+    if len("\n".join(listed).encode("utf-8")) <= _HABIT_OUTPUT_MAX_BYTES:
+        return listed
+    return [*lines, f"他の振る舞い: {len(others)}件 → get_habits で確認"]
 
 
 def build_context(
     session_id: str | None, source: str | None, transcript_path: str | None, *, codex: bool = False
 ) -> str:
     lines = _habit_lines() if codex else []
+    notice = unknown_feature_notice()
+    if notice:
+        lines.append(notice)
     if source != "compact":
         return "\n".join(lines)
     if session_id:
         activity_id = HookState(session_id).get_checked_in_activity()
         if activity_id is not None:
             lines.extend(_activity_lines(activity_id))
+        lines.extend(_unrecorded_words(session_id))
     if transcript_path:
         lines.append(f"このセッションのtranscript path: {transcript_path}")
     return "\n".join(lines)

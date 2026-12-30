@@ -4,7 +4,8 @@ check_inしたactivityを起点に、以降のツール呼び出しのたびにt
 引き直し（購読テーブルは持たない）、関連topicへ新規追加されたdecision/log/
 materialがあれば、レスポンスにベルとして注入する。watermarkはMCPサーバー
 プロセス内のin-memory dictで保持し、DB・migrationは持たない。サーバー再起動で
-wipeされ、次のcheck_inで再ベースラインされる（意図した挙動）。
+wipeされる。台帳でcheck_in済みの窓が次に呼んだとき、既読位置が消えたことを一度
+知らせて今の位置から数え直す（見落としがあるかもしれないので、check_inし直しを頼む）。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from src.infra.session_identity import (
     evict_for_new_key,
     get_caller_session_id,
 )
-from src.services import delta_service
+from src.services import delta_service, instruction_scope_service
 from src.services.checkin_queries import checkin_scope
 
 # セッション別watermark。キーはdelivery_key(get_caller_session_id())の解決結果（サブエージェントは親と別キー）。Noneが
@@ -92,6 +93,8 @@ class DeltaNotificationMiddleware(Middleware):
                 return result
             tool_name = context.message.name
 
+            if tool_name not in _CHECK_IN_TOOL_NAMES and tool_name not in _CHECK_IN_NESTED_KEY_TOOL_NAMES:
+                _recover_lost_watermark(session_key, result)
             if tool_name in _CHECK_IN_TOOL_NAMES:
                 _handle_check_in(session_key, result)
             elif tool_name in _CHECK_IN_NESTED_KEY_TOOL_NAMES:
@@ -151,6 +154,42 @@ def _handle_check_in(session_key: str, result: Any, nested_key: str | None = Non
         }
 
 
+LOST_WATERMARK_NOTICE = (
+    "📨 [デルタ通知] サーバーが起動し直したため、この窓の既読位置が消えました。"
+    "前にcheck_inしてから今までに、関連トピックへ足された記録を見落としているかもしれません。"
+    "作業を続ける前に、同じ作業へ check_in し直して読み直してください。"
+)
+
+
+def _recover_lost_watermark(session_key: str, result: Any) -> None:
+    """台帳ではcheck_in済みなのに既読位置が無い窓（サーバーが起動し直した）に、読み直しを頼む。
+
+    既読位置はDBに持たない。今の位置から数え直し、消えたことだけを一度知らせる。
+    サブエージェントのキー（親と別キー）は自分でcheck_inしていないことがあるので対象にしない。
+    """
+    session_id = get_caller_session_id()
+    if session_key != session_id:
+        return
+    with _watermarks_lock:
+        if session_key in _watermarks:
+            return
+    with contextlib.closing(get_connection(load_vec=False)) as conn:
+        row = conn.execute(
+            "SELECT last_checkin_activity_id FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            return
+        baseline = delta_service.get_baseline(conn)
+    with _watermarks_lock:
+        if session_key in _watermarks:
+            return
+        evict_for_new_key(_watermarks, _WATERMARKS_MAX_SESSIONS)
+        _watermarks[session_key] = {"activity_id": row[0], **baseline}
+    result.content.append(TextContent(type="text", text=LOST_WATERMARK_NOTICE))
+    if result.structured_content is not None:
+        result.structured_content["delta_lost"] = True
+
+
 def _handle_write(session_key: str, tool_name: str, result: Any) -> None:
     """write系ツールの自己通知抑制: 自分の書き込みでscope内に未配信の差分があれば
     先に注入してから、watermarkを実際のDB上のmaxまで前進する。
@@ -196,6 +235,7 @@ def _handle_write(session_key: str, tool_name: str, result: Any) -> None:
             # ここでは何もしない（他セッション分の配達は次のツール呼び出しに委ねる）
             return
         delta = delta_service.compute_delta(conn, topic_ids, wm["activity_id"], wm)
+        reaching = _reaching(conn, delta, wm["activity_id"])
 
     # 注入する内容だけ、自分が今回作成したid（＝この呼び出し自身の自己通知抑制対象）を
     # 取り除く。他の2種別（例: decisionを書いた呼び出しでのlog/material）はこの
@@ -203,7 +243,7 @@ def _handle_write(session_key: str, tool_name: str, result: Any) -> None:
     # watermarkの前進にはフィルタ前のdeltaを使う（自分のid分もまとめて前進させる。
     # _handle_otherと同じ_advance_watermarkを共有する）。
     list_key = _DELTA_LIST_KEYS[entity_type]
-    notify_delta = {**delta, list_key: [item for item in delta[list_key] if item["id"] not in scoped_ids]}
+    notify_delta = {**reaching, list_key: [item for item in reaching[list_key] if item["id"] not in scoped_ids]}
 
     if notify_delta["new_decisions"] or notify_delta["new_logs"] or notify_delta["new_materials"]:
         _inject(result, notify_delta)
@@ -231,17 +271,38 @@ def _handle_other(session_key: str, result: Any) -> None:
     with contextlib.closing(get_connection(load_vec=False)) as conn:
         topic_ids = delta_service.derive_scope(conn, wm["activity_id"])
         delta = delta_service.compute_delta(conn, topic_ids, wm["activity_id"], wm)
+        reaching = _reaching(conn, delta, wm["activity_id"])
 
     if not (delta["new_decisions"] or delta["new_logs"] or delta["new_materials"]):
         return
 
-    _inject(result, delta)
+    if reaching["new_decisions"] or reaching["new_logs"] or reaching["new_materials"]:
+        _inject(result, reaching)
 
     with _watermarks_lock:
         current = _watermarks.get(session_key)
         if current is None:
             return
         _advance_watermark(current, delta)
+
+
+def _reaching(conn, delta: dict, activity_id: int | None) -> dict:
+    """この窓に知らせる分。別のリポジトリに限った決定は落とし、範囲のある決定には範囲を添える。
+
+    既読位置は落とす前の delta で進める（落とした決定を次の呼び出しで見直さない）。
+    """
+    decisions = delta["new_decisions"]
+    scopes = instruction_scope_service.rows_of(conn, [d["id"] for d in decisions])
+    if not scopes:
+        return delta
+    window = instruction_scope_service.Window.of(conn, get_caller_session_id(), activity_id=activity_id)
+    kept = [
+        dict(d) for d in decisions
+        if (s := scopes.get(d["id"])) is None or s["scope"] != "repo"
+        or instruction_scope_service.covers(s, window) is not False
+    ]
+    instruction_scope_service.attach(conn, kept, window)
+    return {**delta, "new_decisions": kept}
 
 
 def _advance_watermark(current: dict, delta: dict) -> None:
@@ -309,7 +370,7 @@ def _scoped_ids(
 def _inject(result: Any, delta: dict) -> None:
     lines = ["📨 [デルタ通知] check-in以降、関連トピックに新しい記録が追加されました。"]
     for d in delta["new_decisions"]:
-        lines.append(f"  - decision: {d['title']}{_topic_label(d)}（get_decisionsで取得可）")
+        lines.append(f"  - decision: {d['title']}{_topic_label(d)}{_scope_label(d)}（get_decisionsで取得可）")
     for log in delta["new_logs"]:
         lines.append(f"  - log: {log['title']}{_topic_label(log)}")
     for m in delta["new_materials"]:
@@ -324,6 +385,10 @@ def _inject(result: Any, delta: dict) -> None:
     result.content.append(TextContent(type="text", text="\n".join(lines)))
     if result.structured_content is not None:
         result.structured_content["delta"] = delta
+
+
+def _scope_label(item: dict) -> str:
+    return f"［{item['scope']}］" if item.get("scope") else ""
 
 
 def _topic_label(item: dict) -> str:

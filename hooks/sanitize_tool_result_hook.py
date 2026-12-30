@@ -147,6 +147,7 @@ def main() -> int:
         # 二重にラップされ、CLI 側のサイズ計算処理がクラッシュする。tool_response の内部
         # 構造自体はハーネス依存で公開仕様が無いため、この非対称性は暗黙の契約として扱い、
         # 統一しないこと。
+        updated_output: dict | list
         if isinstance(tool_response, dict):
             updated_output = {**tool_response, "content": content_block}
         else:

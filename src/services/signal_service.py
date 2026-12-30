@@ -90,6 +90,11 @@ def _to_json_or_raise(value: object | None, field_name: str) -> str | None:
         raise ValueError(f"{field_name} is not JSON serializable: {e}") from e
 
 
+def agent_fingerprint(kind: str, summary: str) -> str:
+    """窓が report_signal で積む行の、同じ件かを見分ける値。"""
+    return _compute_fingerprint(kind, "agent", summary or "")
+
+
 def record_signal(
     kind: str,
     summary: str,
@@ -232,7 +237,7 @@ def get_signals(
         include_stats: Trueのとき kind×status のクロス集計と直近30日サマリを付与
 
     Returns:
-        {"signals": [...], "total_count": int, "stats": {...} (include_stats時のみ),
+        {"signals": [...], "total_count": int, "stats": {...} (include_stats時のみ。警告があれば warning_outcomes に結末の内訳),
          "next": [{"tool": "get_signals", "args": {"ids": [...], "status": None, "limit": N}}]
          (detail切り詰めが発生した行がある場合のみ)}
         失敗時: {"error": {"code": ..., "message": ...}}
@@ -274,6 +279,7 @@ def get_signals(
 
     conn = get_connection()
     try:
+        _settle_warnings(conn, kind)
         where_parts = []
         params: list[object] = []
         if status is not None:
@@ -418,10 +424,31 @@ def _compute_stats(conn: sqlite3.Connection) -> dict:
     ).fetchall():
         last_period[row["kind"]] = row["c"]
 
-    return {
+    from src.services import breach_service, warning_service
+
+    stats: dict = {
         "by_kind_status": by_kind_status,
         f"last_{_STATS_RECENT_DAYS}d": last_period,
     }
+    if outcomes := warning_service.outcome_stats(conn):
+        stats["warning_outcomes"] = outcomes
+    if breaches := breach_service.stats(conn, _STATS_RECENT_DAYS):
+        stats["breaches"] = breaches
+    return stats
+
+
+def _settle_warnings(conn: sqlite3.Connection, kind: str | None) -> None:
+    """返らない警告を読む前に、閉じたことを知らせてこない窓の分に結末を付ける。失敗しても一覧は返す。"""
+    from src.services import warning_service
+
+    if kind not in (None, warning_service.UNANSWERED_KIND):
+        return
+    try:
+        warning_service.settle_silent(conn)
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        logger.warning("commit after settle_silent failed", exc_info=True)
 
 
 def update_signal(
@@ -429,6 +456,7 @@ def update_signal(
     status: str,
     promoted_type: str | None = None,
     promoted_id: int | None = None,
+    fix: str | None = None,
 ) -> dict:
     """シグナルのトリアージ状態を遷移する。
 
@@ -445,6 +473,9 @@ def update_signal(
         status: 遷移先status（new/triaged/promoted/dismissed）
         promoted_type: 昇格先エンティティ種別（'topic'|'activity'|'decision'|'log'|'material'）
         promoted_id: 昇格先エンティティID
+        fix: 二度聞き・人が先に見つけた食い違いを直して閉じるとき、何をどう直したか。
+            原因の付いた行では、記録に無かったなら人の決定への昇格、ほかは fix が無いと閉じられない
+            （repeat_question_service.check_close）
 
     Returns:
         {"signal": {...}}（更新後の行。get_signalsと同様idをid_rawへ退避し
@@ -481,7 +512,7 @@ def update_signal(
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT id, status, fingerprint FROM signal_events WHERE id = ?", (signal_id,)
+            "SELECT * FROM signal_events WHERE id = ?", (signal_id,)
         ).fetchone()
         if row is None:
             return {
@@ -509,6 +540,12 @@ def update_signal(
                     }
                 }
 
+        # 循環import回避（repeat_question_service はこのモジュールに積む）
+        from src.services import repeat_question_service
+
+        if short := repeat_question_service.check_close(conn, row, status, (promoted_type, promoted_id), fix):
+            return {"error": {"code": "VALIDATION_ERROR", "message": short}}
+
         if promoted_type is not None:
             table = PROMOTED_ENTITY_TABLE[promoted_type]
             exists = conn.execute(
@@ -533,6 +570,11 @@ def update_signal(
             conn.execute(
                 "UPDATE signal_events SET status = ? WHERE id = ?",
                 (status, signal_id),
+            )
+        if row["kind"] in repeat_question_service.REPEAT_KINDS and status in ("triaged", "promoted"):
+            conn.execute(
+                "UPDATE signal_events SET context = ? WHERE id = ?",
+                (repeat_question_service.close_context(row, fix), signal_id),
             )
         conn.commit()
 

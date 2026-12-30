@@ -41,7 +41,7 @@ ERROR = "error"
 
 # 止まり方の画面での並び（サーバーのKIND_LABELSと同じ順）。未知の種類は最後。
 KIND_ORDER = (
-    "ask", "human", "dep", "external", "close", "judge", "children",
+    "ask", "human", "dep", "external", "halted", "close", "judge", "children",
     "stalled", "unstarted", "live", "working", "idle", "resting", "done",
 )
 # 止まり方の英語の名前（画面の札に出す）
@@ -50,6 +50,7 @@ KIND_LABELS = {
     "human": "Your task",
     "dep": "Blocked",
     "external": "External",
+    "halted": "Session ended",
     "close": "Close it",
     "judge": "To judge",
     "children": "Children",
@@ -61,7 +62,9 @@ KIND_LABELS = {
     "resting": "Resting",
     "done": "Done",
 }
-STUCK_KINDS = frozenset({"ask", "human", "dep", "external", "close", "judge", "children", "stalled", "unstarted"})
+STUCK_KINDS = frozenset(
+    {"ask", "human", "dep", "external", "halted", "close", "judge", "children", "stalled", "unstarted"}
+)
 RUNNING_KINDS = frozenset({"live", "working"})
 HOLDER_ORDER = ("human", "external", "claude", "none")
 HOLDER_LABELS = {"human": "You", "external": "External", "claude": "Claude", "none": "Nobody"}
@@ -154,9 +157,10 @@ def fold_text(count: int, shown: bool) -> str:
 
 
 def stuck_sort_key(item: dict) -> tuple:
-    """人が持っているものを先に、同じ担い手なら止まり方の順、その中では長く止まっている順。"""
+    """人が持っているものを先に。人の番の中はサーバーが付けた大事な順（rank）、ほかは同じ担い手なら
+    止まり方の順、その中では長く止まっている順。"""
     stop = item.get("stop") or {}
-    return (_holder_rank(stop.get("holder", "none")), _kind_rank(stop.get("kind", "")), -_age(item), item["id"])
+    return (_holder_rank(stop.get("holder", "none")), stop.get("rank") or 0, _kind_rank(stop.get("kind", "")), -_age(item), item["id"])
 
 
 def all_sort_key(item: dict) -> tuple:
@@ -181,6 +185,8 @@ class ListState:
     view: str = VIEW_STUCK
     items: dict[int, dict] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
+    # 本人が答える件数（サーバーが数える。askボード・全体の一覧と同じ数）。古いサーバーならNone
+    human_total: int | None = None
     rows: list[Row] = field(default_factory=list)
     index: int = 0
     selected_id: int | None = None
@@ -282,6 +288,7 @@ class ListState:
     def set_board(self, board: dict) -> None:
         self.items = {item["id"]: item for item in board.get("activities", [])}
         self.counts = dict(board.get("counts") or {})
+        self.human_total = (board.get("human_waiting") or {}).get("total")
         # 画面の部品は英語にそろえる（サーバーの日本語の名前は使わない）
         self.kind_labels = dict(KIND_LABELS)
         self.progress = {}

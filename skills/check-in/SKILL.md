@@ -46,7 +46,7 @@ check-in結果に `truncated` フィールドがある場合、応答が全体�
 
 - `env.alerts`: DBの異常減少の緊急警告。あれば作業より先にdb-recovery skillを発動する
 - `env.dashboard`: アクティビティ一覧の表示用markdown（「作業中（別セッション）」「優先」の階層と未表示の内訳。orchの子は親の行の下に `✓ ▷ ◷ ✕` 付きでぶら下がる）。出すときは再構成・要約せずそのまま提示する
-- `env.notices`: open ask・回答済み未捌きask、未トリアージのシグナル、検索の劣化、サーバーの版ずれ、自動で閉じたアクティビティ（閉じた回だけ）、改善案の案内（ベータ機能 improvement-notes）
+- `env.notices`: open ask・回答済み未捌きask、未トリアージのシグナル、検索の劣化、サーバーの版ずれ、自動で閉じたアクティビティ（閉じた回だけ）、溜まった片付けの1件（いまの作業の区切りで、書かれた道具で片付ける）、改善案の案内（ベータ機能 improvement-notes）
 
 `dashboard`と`notices`は最初のcheck_inにだけ付く。
 
@@ -64,16 +64,23 @@ check-in結果に `control.asks` フィールドがある場合、対象アク�
 
 ## control.goalフィールドの扱い
 
+応答の先頭に `check_before_waiting` があれば、`control` より先にそれを済ませる。書かれた対象をその窓で実際に見て、見たものを書かれた呼び出しの `seen` に入れて残す。人に聞くのはその後。「やった」という言葉は見たものに数えない。「この窓では確かめられない」と出たものは、手元の窓か人に見てもらい、見えたものを書く。
+
 check-in結果に `control.goal` フィールドがある場合、対象アクティビティの終了条件と次にやるべきこと1件（`next`）がまとまっている。`goal.error`が入っていれば組み立てに失敗しただけなので無視してよい。`label`に応じて次のとおり動く。
 
 - `label: judge_ready`（判定待ち）: `open_questions`に未決があれば畳むかユーザーに1ターン確認する。そのうえで、`terminal`の充足が1件以上あれば`judge_goal(goal_id, verdict="achieved", note=...)`、0件なら`judge_goal(goal_id, verdict="failed", note=...)`をその場で呼ぶ。人間の判断は待たず、判定したことの報告もしない
 - `label: undefined`（未定義）: `next`の文面どおり、真偽の付く終了条件が会話にある、または意図から推せるなら`set_goal`で書く。ユーザーの追認は待たず、書いたことの報告もしない。候補が複数で定まらない、またはこの活動には終わりがあるはずだが何なのか推せないときだけユーザーに聞き、定まれば同様に書く。聞いても定まらない、またはそもそも判断材料が無いときは何もしない
-- `next.rule`が`13`（外部待ちの再確認。確かめる主体はClaudeなので`next.actor`は常に`claude`になる）: `next.what`が示す条件を、ghなど実際の手段で確かめる。確認できたら該当条件を`update_goal`で`satisfied`にし、確かめた事実は`add_material`か`add_logs`に残す。確認できなければ`update_goal`で`{"op": "set", "id": <条件id>, "checked": true}`を書き、openのまま待つ（確認した時刻だけが残り、要確認の表示が消える）
-- `next.rule`が`14`（待ち。まだ再確認の時期に達していない）: 会話や記録から満たされたと分かれば、確認や報告なしに`update_goal`で`satisfied`に書く（答えの記録を束縛するか、何で満たされたかを`note`に書く）。分からず`next.actor`が`human`のときは、その場で聞ければ聞いて決定事項にする（回答が得られればdecision-recordの通常の流れで記録される）。聞けない、または`next.actor`が`external`なら、無理に確かめようとせず`next.what`をユーザーに一言伝えて待つ
+- `next.rule`が`13`（外部待ちの再確認。確かめる主体はClaudeなので`next.actor`は常に`claude`になる）: `next.what`が示す条件を、ghなど実際の手段で確かめる。確認できたら該当条件を`update_goal`で`satisfied`にし、確かめた事実は`add_material`か`add_logs`に残す。確認できなければ`update_goal`で`{"op": "set", "id": <条件id>, "checked": true}`を書き、openのまま待つ（確認した時刻だけが残り、要確認の表示が消える）。条件に `check` があれば、どちらにも `seen`（見たもの）を付ける
+- `next.rule`が`14`（待ち。まだ再確認の時期に達していない）: 会話や記録から満たされたと分かれば、確認や報告なしに`update_goal`で`satisfied`に書く（`next.actor`が`human`なら答えの記録に束縛する。`external`は何で満たされたかを`note`に書くだけでもよい）。分からず`next.actor`が`human`のときは、その場で聞ければ聞いて決定事項にする（回答が得られればdecision-recordの通常の流れで記録される）。聞けない、または`next.actor`が`external`なら、無理に確かめようとせず`next.what`をユーザーに一言伝えて待つ
+- `next.rule`が`16`（未確認。済みにした条件が、人の答えに結ばれていないか、`check` の対象を見て確かめられていない）: `next.what`の直し方のどれかで直す。答えの記録は`search`か`get_decisions`で探す。このためだけに人へ聞き直さない
 - `label: closed`（判定済み）: `last_verdict`をユーザーに伝え、残作業が無ければ`update_activity(status="completed")`で閉じ直す（`closed_by`は渡さない）
 - 上記以外（`next.actor`が`claude`など）: `next.what`が示す作業にそのまま取りかかる
 
 `label: judge_ready`時の判定分岐（`open_questions`の扱いから`judge_goal`の呼び分けまで）は、[recording](../recording/SKILL.md)の「記録の直後にgoalの条件を満たす場合」節・[decision-record](../decision-record/SKILL.md)の「決定記録の直後にgoalの条件を満たす場合」節からも同じロジックとして参照される正本である。判定条件を変更する場合はこの節を更新の起点とし、他の2箇所の記述も同じ内容に揃える。
+
+## control.reopened_waitsフィールドの扱い
+
+人の答えとして結んでいた記録が取り下げられ、開き直した待ち。書き直した記録があればそこへ結び直す（`note`の手順）。無ければ答えは出ていないので、済みとして進めない。
 
 ## 出力フォーマット
 

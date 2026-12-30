@@ -36,6 +36,16 @@ def _isolate_habits_rules_projection(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _disable_unattended_pickup(monkeypatch):
+    """テストが起動するサーバーから、実際の`claude -p`が起動しないようにする。
+
+    サーバーの起動経路を通るテストがあると、以降のテストで回答を保存するたびに
+    タイマーが走り、実行環境のclaudeを起動しうる。
+    """
+    monkeypatch.setenv("CALM_UNATTENDED_PICKUP", "0")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_relay_state_dir(tmp_path, monkeypatch):
     """relay の状態ディレクトリをテストごとの一時パスへ強制する。
 
@@ -153,6 +163,14 @@ def _quiet_checkin_housekeeping(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_server_version(monkeypatch):
+    """起動の処理を通るテストが入れたサーバーの版を、後のテストのcheck_inの応答に残さない。"""
+    from src.services import checkin_notices_service
+
+    monkeypatch.setattr(checkin_notices_service, "server_version", None)
+
+
+@pytest.fixture(autouse=True)
 def _enable_telemetry(monkeypatch):
     """利用の記録は既定で無効なので、テスト中は有効にする。既定値を検証するテストは個別に外す。"""
     monkeypatch.setenv("CALM_TELEMETRY", "1")
@@ -222,6 +240,21 @@ def _synchronous_fetch_telemetry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_background_session_touch(monkeypatch):
+    """ツール呼び出しの台帳への書き込みを、別スレッドで走らせない。
+
+    別スレッドの書き込みがテストの終わりより遅れると、片付け中の一時DBに -wal を作って
+    片付けを失敗させたり、次のテストのDBに行を書いたりする。書かれた行を見るテストは
+    自分で recorder を差し替えて flush() する。
+    """
+    from src.middleware import session_touch_middleware
+
+    monkeypatch.setattr(
+        session_touch_middleware, "_recorder", session_touch_middleware.ToolCallTouchRecorder(background=False)
+    )
+
+
+@pytest.fixture(autouse=True)
 def _synchronous_periodic_snapshot(monkeypatch):
     """定期スナップショットの別スレッドを、呼び出し内でjoinしてから返すようにする。
 
@@ -279,6 +312,8 @@ def _no_real_embedding_server(monkeypatch):
     monkeypatch.setattr(emb, "_last_spawn_failed_at", None)
     monkeypatch.setattr(emb, "_is_server_running", lambda: False)
     monkeypatch.setattr(emb, "_start_server", lambda: None)
+    # 裏のスレッドはテストの終了後まで残りうるので、差し替えの外れた本物の起動へ進ませない
+    monkeypatch.setattr(emb, "start_in_background", lambda: None)
 
 
 @pytest.fixture
@@ -356,7 +391,14 @@ def temp_db(_temp_db_template):
         _injected_tags.clear()
         _fold_pointer_shown.clear()
         _greeted_sessions.clear()
+        # 突き合わせの一致数はメモリに溜めてから書くので、前のテストの分を次のDBへ持ち越さない
+        from src.services.session_notes_service import (
+            _pending_counts,
+            close_matcher_connection,
+        )
+        _pending_counts.clear()
         yield db_path
+        close_matcher_connection()
         if "DISCUSSION_DB_PATH" in os.environ:
             del os.environ["DISCUSSION_DB_PATH"]
         env_pop("CALM_DB_PATH")

@@ -57,6 +57,18 @@ def read_cli_session(pid: int) -> dict | None:
     }
 
 
+def read_cli_session_id(pid: int) -> str | None:
+    """``<pid>.json`` の会話の識別子。名前の無い会話でも返す。読めなければ None。"""
+    try:
+        data = json.loads((sessions_dir() / f"{pid}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("pid") != pid:
+        return None
+    session_id = data.get("sessionId")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
 def find_cli_session(pids: Iterable[int]) -> dict | None:
     """pid 列を先頭から順に見て、最初に解決できた CLI セッションを返す。
 
@@ -74,5 +86,6 @@ __all__ = [
     "CLAUDE_SESSIONS_DIR_ENV",
     "sessions_dir",
     "read_cli_session",
+    "read_cli_session_id",
     "find_cli_session",
 ]

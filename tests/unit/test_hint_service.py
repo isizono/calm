@@ -1082,6 +1082,82 @@ class TestCountStaleActivitiesHelper:
         finally:
             conn.close()
 
+    def test_auto_shelved_excluded_until_hand_shelved(self, temp_db):
+        """CALMが自動で棚上げ（closed_by='auto'）したactivityは件数に入らない。
+        ただし、いったん戻して（pendingへ）から手で棚上げし直したものは、
+        閉じた記録が消えるため数える"""
+        from src.services.activity_service import update_activity
+
+        activity_id = _make_activity_for_cleanup(status="shelved")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE activities SET closed_by = 'auto', closed_at = ?, "
+                "closed_reason = '成果の記録なし' WHERE id = ?",
+                (STALE_TS, activity_id),
+            )
+            conn.commit()
+            assert _count_stale_activities(conn) == 0
+        finally:
+            conn.close()
+
+        update_activity(activity_id, status="pending")
+        update_activity(activity_id, status="shelved")
+
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT closed_by, closed_at, closed_reason FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            assert (row["closed_by"], row["closed_at"], row["closed_reason"]) == (None, None, None)
+            # update_activityがupdated_atを今に進めるため、放置扱いに戻してから数える
+            conn.execute(
+                "UPDATE activities SET updated_at = ? WHERE id = ?", (STALE_TS, activity_id)
+            )
+            conn.commit()
+            assert _count_stale_activities(conn) == 1
+        finally:
+            conn.close()
+
+    def test_auto_shelved_resent_shelved_stays_excluded(self, temp_db):
+        """自動で棚上げ（closed_by='auto'）されたままの行へstatus='shelved'を再指定しても、
+        閉じた記録は残り、件数には入らない（だれも戻していない行は除外が続く）"""
+        from src.services.activity_service import update_activity
+
+        activity_id = _make_activity_for_cleanup(status="shelved")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE activities SET closed_by = 'auto', closed_at = ?, "
+                "closed_reason = '成果の記録なし' WHERE id = ?",
+                (STALE_TS, activity_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        update_activity(activity_id, status="shelved")
+
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT closed_by, closed_at, closed_reason FROM activities WHERE id = ?",
+                (activity_id,),
+            ).fetchone()
+            assert (row["closed_by"], row["closed_at"], row["closed_reason"]) == (
+                "auto",
+                STALE_TS,
+                "成果の記録なし",
+            )
+            conn.execute(
+                "UPDATE activities SET updated_at = ? WHERE id = ?", (STALE_TS, activity_id)
+            )
+            conn.commit()
+            assert _count_stale_activities(conn) == 0
+        finally:
+            conn.close()
+
 
 class TestActivityCleanupHint:
     """scope=activityで発火するactivity_cleanup hintの統合テスト。

@@ -15,7 +15,7 @@ open askを一覧し、1件ずつ人間に提示して回答を得たら`resolve
 2. `total_count`が0件なら「open askはありません」と提示し、`resolve_ask(action="answer")`を呼ばずにここで終了する。
 3. 人に出す前に、`obsolete_hint`の付いたask（止めていた作業がすべて閉じた）は、まだ人の答えが要るかを読んで判断する。要らなければ`resolve_ask(action="withdraw", obsolete=True, reason=<そう判断した根拠>)`で閉じて提示から外し、閉じた件数と問いの要約を最後の報告で伝える（間違いなら`resolve_ask(action="reopen")`で戻せる）。要るものはそのまま提示に回す。
 4. 返り値の`asks`件数が`total_count`より少ない場合は「上位N件のみ表示（全M件）」と明記してから、1件ずつ順に人間へ提示する。提示は`question`（概要）を中心に、必要なら`context`も見せる。内部ID（`id_raw`）は表示せず、タイトル・要約ベースで「これは何のaskか」が伝わる形にする。
-5. 人間から回答が得られたら、その発言をそのまま、または意図を汲んだ文面で`resolve_ask(ask_id=<該当askのid_raw>, action="answer", answer_body=<回答本文>)`を呼ぶ。回答本文は人間の判断そのものであり、AIが代わりに考えて埋めない。`A`/`はい`のような一言回答も、そのまま`answer_body`に渡してよい（`ask-compose`のテンプレートが一言回答を許容しているため）。
+5. 人間から回答が得られたら、その発言をそのまま、または意図を汲んだ文面で`resolve_ask(ask_id=<該当askのid_raw>, action="answer", answer_body=<回答本文>)`を呼ぶ。回答本文は人間の判断そのものであり、AIが代わりに考えて埋めない。`A`/`はい`のような一言回答も、そのまま`answer_body`に渡してよい（`ask-compose`のテンプレートが一言回答を許容しているため）。人が目の前で答えたので`decided_by="human"`を付ける。「任せる」「聞かなくていい」のような答えは言い換えない（この言葉から、次に同じ型の問いを聞くかどうかが決まる）。
 6. `resolve_ask(action="answer")`が成功し、返り値の`next_step`にトリアージへの誘導が含まれていても、それはこのskillでは実行しない（次のaskへ進む）。対象がすでにanswered/promoted/dismissed等で`resolve_ask(action="answer")`がエラーを返した場合は、エラーをそのまま提示して次のaskへ進む。
 7. 残りのaskについて4〜6を繰り返し、最後まで進んだら完了を短く報告する。
 
@@ -30,6 +30,6 @@ open askを一覧し、1件ずつ人間に提示して回答を得たら`resolve
 
 ## 関連skillとの境界
 
-- `ask-compose`: `add_ask`を呼ぶ**前**にquestion/contextを構成する。ask-answerは既に起票済みのaskに答える側であり、起票前の作業は担当しない
+- `ask-compose`: `add_ask`を呼ぶ**前**に問いの各欄とcontextを構成する。ask-answerは既に起票済みのaskに答える側であり、起票前の作業は担当しない
 - `ask-distill`: `add_ask`呼び出し**後**、`similar_asks`から同型askの反復に気づいたときにメタaskを起票する。ask-answerは回答フローに専念し、同型判定・メタask起票は行わない
 - `ask-watch`: open askの滞留をMonitorでイベント駆動監視し続けるスキル。ask-answerは1回限りの一覧+回答フローであり、継続監視は行わない

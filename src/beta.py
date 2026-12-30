@@ -11,9 +11,12 @@
 
 機能の一覧（名前と中身）は ``BETA_FEATURES`` に置き、docs/setup.md の
 「ベータ機能」節はここと揃える。一覧に無い名前を ``CALM_BETA`` に書いても
-エラーにはせず、何も有効にならないだけにする（打ち間違いで起動を止めない）。
+エラーにはせず（打ち間違いで起動を止めない）、何も有効にしないまま
+``unknown_feature_notice`` の一文で知らせる。
 """
 from __future__ import annotations
+
+import difflib
 
 from src.env_compat import env_get
 
@@ -45,6 +48,10 @@ BETA_FEATURES: dict[str, str] = {
     "improvement-notes": (
         "最初のcheck_inで、気づいた改善案をfrictionシグナルに残すよう一言添える"
     ),
+    "human-words": (
+        "人の発言を手元のDBに原文で控え、決定か対象の事実に引用で結ばれるまで残す。"
+        "結ばれないまま窓が閉じた言葉は、次に同じ作業を開いた窓へ渡す"
+    ),
 }
 
 
@@ -57,3 +64,14 @@ def enabled_features() -> frozenset[str]:
 def is_enabled(feature: str) -> bool:
     """その機能がベータとして有効か。既定は無効。"""
     return feature in enabled_features()
+
+
+def unknown_feature_notice() -> str | None:
+    """``CALM_BETA`` に一覧に無い名前があれば、近い名前を添えた知らせを返す。無ければNone。"""
+    names = []
+    for name in sorted(enabled_features() - BETA_FEATURES.keys()):
+        near = difflib.get_close_matches(name, list(BETA_FEATURES), n=1)
+        names.append(f"{name}（{near[0]} のことか）" if near else name)
+    if not names:
+        return None
+    return f"{BETA_ENV}に知らない名前がある。その名前では何も有効にならない: {'、'.join(names)}"

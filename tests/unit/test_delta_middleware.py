@@ -566,7 +566,7 @@ async def test_board_tagged_topic_related_after_checkin_delivers_new_log(scope, 
     add_relation("topic", tid, [{"type": "topic", "ids": [board_tid]}])
 
     new_log = add_logs(
-        [{"topic_id": board_tid, "content": "掲示板への投稿", "title": "掲示板への投稿"}]
+        [{"topic_id": board_tid, "content": "掲示板への投稿", "title": "掲示板への投稿", "notice": True}]
     )["created"][0]
 
     result = await middleware.on_call_tool(
@@ -623,7 +623,7 @@ async def test_pre_existing_log_in_later_related_board_topic_is_not_flooded(scop
     board_topic = add_topic(title="Board Topic", description="d", tags=["domain:test", "board"])
     board_tid = board_topic["topic_id"]
     add_logs([
-        {"topic_id": board_tid, "content": "check-in前の古い投稿", "title": "古い投稿"}
+        {"topic_id": board_tid, "content": "check-in前の古い投稿", "title": "古い投稿", "notice": True}
     ])
 
     _set_caller(monkeypatch, "caller-A")
@@ -704,7 +704,7 @@ async def test_self_write_to_newly_related_board_topic_is_not_self_notified(scop
     add_relation("topic", tid, [{"type": "topic", "ids": [board_tid]}])
 
     own_write_result = add_logs([
-        {"topic_id": board_tid, "content": "自分の投稿", "title": "自分の投稿"}
+        {"topic_id": board_tid, "content": "自分の投稿", "title": "自分の投稿", "notice": True}
     ])
     write_result = await middleware.on_call_tool(
         _make_context("add_logs"),

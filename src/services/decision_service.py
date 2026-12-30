@@ -4,7 +4,22 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
-from src.services import subject_service, wait_evidence_service
+from src.services import (
+    board_service,
+    conflict_recheck_service,
+    conflict_service,
+    done_check_service,
+    human_voice,
+    human_words_service,
+    instruction_scope_service,
+    near_decision_service,
+    own_rule_writes,
+    subject_service,
+    validity_service,
+    wait_evidence_service,
+    warning_service,
+    write_receipt_service,
+)
 from src.services.budget_service import count_entities_for_topics
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
@@ -26,6 +41,7 @@ from src.services.embedding_service import (
     generate_and_store_embedding,
 )
 from src.services.habit_service import _add_habit_with_conn
+from src.services.item_keys import unknown_key_warnings
 from src.services.precedent_pure import (
     attach_precedent,
     parse_precedent_sections,
@@ -98,7 +114,24 @@ def _parse_supersedes(value: object) -> list[int]:
     return list(dict.fromkeys(value))
 
 
-def add_decisions(items: list[dict], caller_session_id: str | None = None) -> dict:
+# activityの一覧でたどる、つながる話題の数の上限（新しい順）
+_ACTIVITY_TOPICS_MAX = 10
+
+_ITEM_KEYS = (
+    "topic_id", "decision", "reason", "title", "tags", "propagate_to", "resolves",
+    "supersedes", "ask", "answers_asks", "closes_questions", "reflect", "validity",
+)
+
+
+def add_decisions(
+    items: list[dict],
+    caller_session_id: str | None = None,
+    *,
+    open_warnings: bool = True,
+    ask_relations: bool = False,
+    require_words: bool = False,
+    require_scope: bool = False,
+) -> dict:
     """
     複数の決定事項を一括記録する（最大10件）。
 
@@ -131,7 +164,11 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
-              created要素に judged_asks [{ask_id, created}] が付く
+              created要素に judged_asks [{ask_id, created}] が付く。answerは人の言葉そのもの（一部でよい）で、
+              人の言葉の控えがあればそれと照らし、合えばその発言を結ばれたものにして、created要素に
+              quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける。
+              scopeはその指示が効く範囲（"activity"|"activity:<id>"|"repo"|"repo:<owner/name>"|"all"）で、
+              created要素に scope（範囲の文）が付く。狭い範囲の決定では、広い範囲の決定を置き換えられない
             - answers_asks (list[int], optional): この決定が答えになったaskのid。goalの条件に
               結ばれていなくても、同じSAVEPOINTの中でそのaskを（openなら回答してから）振り分け済み
               （promoted、promoted_decision_idにこのdecision）まで進め、askに結ばれた条件も閉じる。
@@ -139,8 +176,23 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
               開いたまま残さないため。askが無い・openでも振り分け待ちでもない・メタaskのときは
               itemエラー。askを渡せばそのaskにdecided_by・chosenを書く（resolvesと同じ）。
               created要素に answered_asks [ask_id] が付く
+            - closes_questions (list[int], optional): この決定で答えを受け入れて閉じる、掲示板の
+              問い（add_logsのquestion_to）のログid。問いでない・閉じているときはitemエラー
+            - reflect (dict, optional): 仕組みを外す・変える決定の、反映の確かめ方
+              {target, done, activity_id?}。その作業（省略時は呼び出した窓が開いている作業）の未判定の
+              goalに、反映を確かめるclaudeの条件を1つ足す。created要素に reflect_wait が付く。
+              無いのに仕組みを外す・変えると読める決定には、応答トップレベルの reflect_request で求める
+            - validity (dict, optional): いつ時点の話か・終わりの日・前提の版・外の人（validity_service参照）
         caller_session_id: 呼出セッションの相関キー。記録=クエリ添付のセッション内重複排除と
             injection_telemetryの記録に使う。MCP context外の直接呼出ではNone
+        open_warnings: Falseなら食い違うかもしれない作業を探さず、返事の欄も置かない
+            （呼び出し側が宛先を決めて欄を置くとき）
+        ask_relations: Trueなら近い生きた決定ごとに返事の欄を置き、created要素のnear_decisionsに載せる。
+            応答を窓がそのまま読む呼び出しだけが渡す（読まない呼び出しで置くと、誰も返せない欄が残る）
+        require_words: Trueなら、この会話の人の言葉が控えてあるのに decided_by="human" のitemに
+            ask.answer（人の言葉）が無いとき、itemエラーにする（askを閉じるitemは、答えがaskに残っているので求めない）
+        require_scope: Trueなら、decided_by="human" のitemに ask.scope（どこまで効くか）が無いときitemエラーにする。
+            人が答えたaskを閉じるitemも、askを付けなければ同じ
 
     Returns:
         {created: [...], errors: [{index, error}], related_decisions: [...]}
@@ -154,6 +206,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         あってもdecision作成自体は拒否しない（soft validation）。warningがあればcreated
         要素に precedent_warnings（文字列のリスト）を付ける。tagsに intent:design を含む要素で
         「隣接確認:」節が無い場合も同様にprecedent_warningsへwarningが積まれる（decision作成は拒否しない）。
+        どの引数でもないキーを渡したitemがあれば、応答トップレベルに
+        warnings [{index, unknown_keys, message}] が付く（decisionは作成する）。
         propagate_to type='habit' が1件以上成功していれば~/.claude/rules配下への
         投影ファイル書き出しを試み、失敗時のみ "rules_projection" キーが付く（decision
         作成自体の成否には影響しない）。
@@ -183,17 +237,20 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
         }
 
     # ask_service は decision_service を import しているため遅延 import にする
-    from src.services import ask_service
+    from src.services import ask_lines, ask_service
 
     created: list[dict[str, Any]] = []
     errors = []
+    without_reflect: list[tuple[int, str | None, str]] = []
     notify_asks: list[int] = []
     inline_ask_ids: list[int] = []
     habit_propagated = False
     propagation_failures = []
+    rule_writes: list[own_rule_writes.RuleWrite] = []
 
     conn = get_connection()
     try:
+        conversation = human_words_service.caller_conversation(conn, caller_session_id)
         for i, item in enumerate(items):
             conn.execute(f"SAVEPOINT item_{i}")
             try:
@@ -209,8 +266,22 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 tags = item.get("tags")
                 resolves = parse_resolves(item.get("resolves"))
                 supersedes = _parse_supersedes(item.get("supersedes"))
+                closes_questions = board_service.parse_closes_questions(item.get("closes_questions"))
                 judgment = ask_service.parse_decision_judgment(item.get("ask"))
                 answers_asks = ask_service.parse_answers_asks(item.get("answers_asks"))
+                reflect = done_check_service.parse_reflect(item.get("reflect"))
+                validity = validity_service.parse(item.get("validity"))
+
+                quote = judgment["answer"] if judgment else None
+                if (
+                    require_words and judgment and quote is None and judgment["decided_by"] == "human"
+                    and not resolves and not answers_asks
+                    and (refused := human_words_service.missing_quote(conn, conversation))
+                ):
+                    raise ValueError(refused)
+                scope = judgment["scope"] if judgment else None
+                if require_scope and judgment and judgment["decided_by"] == "human" and scope is None:
+                    raise ValueError(instruction_scope_service.MISSING)
 
                 # titleのバリデーション（None は skip）
                 title_err = validate_title(title)
@@ -274,6 +345,12 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     tag_ids = ensure_tag_ids(conn, parsed_tags)
                     link_tags(conn, "decision_tags", "decision_id", decision_id, tag_ids)
 
+                # 範囲は置き換えより先に付ける（狭い範囲で広い決まりを置き換えないかを、辺を張る所で見る）
+                scope_label = (
+                    instruction_scope_service.save_with_conn(conn, decision_id, scope, caller_session_id)
+                    if scope else None
+                )
+
                 # この決定が置き換える古い decision への辺を同じ SAVEPOINT の中で張る
                 # （無い id を指すと item ごと巻き戻る）
                 pins_transferred = 0
@@ -310,8 +387,12 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
 
                 # resolvesが閉じる条件のうちaskに結ばれたもの。条件の束縛は次で記録へ張り替わるので先に読む
                 bound_ask_ids = (
-                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment else []
+                    ask_service.bound_ask_ids_with_conn(conn, resolves) if judgment or require_scope else []
                 )
+                if require_scope and judgment is None and (
+                    refused := instruction_scope_service.missing_for_answered_asks(conn, bound_ask_ids + answers_asks)
+                ):
+                    raise ValueError(refused)
 
                 # このdecisionが答えになる待ち（goal条件）を同じSAVEPOINTの中で閉じる
                 item_notify: list[int] = []
@@ -335,6 +416,27 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     )
                     if judgment else []
                 )
+                # 人が、聞かずにおすすめで決めたことを直したなら、その型をまた人に聞く側に戻す
+                asking_again = (
+                    ask_lines.record_correction_with_conn(
+                        conn, decision_id, [j["ask_id"] for j in judged_asks], judgment["chosen"]
+                    )
+                    if judgment and judgment["decided_by"] == "human" else []
+                )
+
+                # 食い違いの問いが開いていた決定を人の決定で置き換えたなら、その決定が答え
+                if supersedes:
+                    item_notify.extend(conflict_service.close_questions(conn, supersedes))
+
+                # 人の言葉を控えと照らし、合えばその発言を結ばれたものにする
+                quote_check = (
+                    human_words_service.bind(conn, conversation, "decision", decision_id, quote) if quote else None
+                )
+
+                closed_questions = board_service.close_questions_with_conn(
+                    conn, closes_questions, "decision", decision_id, caller_session_id
+                )
+                validity = validity_service.save_with_conn(conn, "decision", decision_id, validity, caller_session_id)
 
                 # propagate_to 処理
                 propagate_to = item.get("propagate_to")
@@ -346,6 +448,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                         p_content = propagate_to.get("content", "")
                         if p_type not in PROPAGATE_TYPES:
                             raise ValueError(f"Invalid propagate_to.type: {p_type}")
+                        if scope and (refused := instruction_scope_service.refuse_propagation(scope, p_type)):
+                            raise ValueError(refused)
                         if p_type == "habit":
                             p_id = _add_habit_with_conn(conn, p_content)
                             propagation_result = {"status": "ok", "type": "habit", "id": p_id}
@@ -354,7 +458,7 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                             p_tag = propagate_to.get("tag")
                             if not p_tag:
                                 raise ValueError("propagate_to.tag is required when type is 'tag_note'")
-                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content)
+                            p_id = _append_tag_notes_with_conn(conn, p_tag, p_content, rule_writes)
                             propagation_result = {"status": "ok", "type": "tag_note", "id": p_id}
                         conn.execute(f"RELEASE SAVEPOINT propagate_{i}")
                     except Exception as e:
@@ -371,7 +475,16 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                             failure_entry["tag"] = propagate_to.get("tag")
                         propagation_failures.append(failure_entry)
 
+                reflect_wait = (
+                    done_check_service.add_reflect_wait(
+                        conn, decision_id, title or decision, reflect, caller_session_id
+                    )
+                    if reflect else None
+                )
+
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
+                if reflect is None:
+                    without_reflect.append((decision_id, title, decision))
                 notify_asks.extend(item_notify)
                 inline_ask_ids.extend(a["ask_id"] for a in judged_asks if a["created"])
                 created_item = {
@@ -380,6 +493,8 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                     "decision": decision,
                     "reason": reason,
                     "_is_direction_item": is_direction_item,
+                    "_human_voice": isinstance(item.get("ask"), dict) and item["ask"].get("decided_by") == "human",
+                    "_supersedes": supersedes,
                 }
                 # soft validation: 定型節（docs/precedent-format.md）があれば
                 # precedentをecho、書式ゆれ等のwarningがあればprecedent_warningsを付ける。
@@ -394,31 +509,55 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 # （itemが明示したtagsのみ判定、topic継承タグは見ない）。
                 _apply_adjacent_check_warning(created_item, item.get("tags") or [])
 
+                if asking_again:
+                    created_item["asking_again"] = asking_again
                 if supersedes:
                     created_item["supersedes"] = supersedes
                     if pins_transferred:
                         created_item["pins_transferred"] = pins_transferred
+                    if note := instruction_scope_service.replaced_unscoped_note(conn, decision_id, supersedes):
+                        created_item["supersedes_note"] = note
                 if propagation_result:
                     created_item["propagation"] = propagation_result
                 if resolved:
                     created_item["resolved_conditions"] = resolved
+                if closed_questions:
+                    created_item["closed_questions"] = closed_questions
                 if judged_asks:
                     created_item["judged_asks"] = judged_asks
+                if reflect_wait:
+                    created_item["reflect_wait"] = reflect_wait
                 if answered_asks:
                     created_item["answered_asks"] = answered_asks
+                    if leftover := conflict_service.leftover_note(conn, decision_id):
+                        created_item["conflict_leftover"] = leftover
+                if quote_check:
+                    created_item["quote_check"] = quote_check
+                if scope_label:
+                    created_item["scope"] = scope_label
+                if validity:
+                    created_item["validity"] = validity
+                if item.get("ask") is None:
+                    created_item["decided_by_missing"] = human_voice.DECIDED_BY_MISSING
                 created.append(created_item)
 
             except Exception as e:
                 conn.execute(f"ROLLBACK TO SAVEPOINT item_{i}")
                 conn.execute(f"RELEASE SAVEPOINT item_{i}")
-                error_code = "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError) else "ITEM_ERROR"
+                # DBが塞がっていたなどは、中身を直さなくても、もう一度送れば入る
+                error_code = (
+                    "CONSTRAINT_VIOLATION" if isinstance(e, sqlite3.IntegrityError)
+                    else "DATABASE_ERROR" if isinstance(e, sqlite3.OperationalError) else "ITEM_ERROR"
+                )
                 errors.append({
                     "index": i,
                     "error": {"code": error_code, "message": str(e)},
                 })
 
         subject_service.autolink_in_write_with_conn(conn, [("decision", c["decision_id"]) for c in created])
+        write_receipt_service.mark_with_conn(conn, [("decision", c["decision_id"]) for c in created])
         conn.commit()
+        own_rule_writes.note(*rule_writes)
         notify_answered_asks(notify_asks)
         # その場で決めた判断のaskに問いのembeddingを足す（失敗してもdecisionの記録は成功のまま）
         try:
@@ -489,6 +628,69 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                         "張ってください。併存する場合は、併存理由をreasonに明記してください。"
                     )
 
+            # 食い違うかもしれない作業を探し、返事の欄を置く（失敗しても決定の記録は成功のまま）
+            for c, rec in zip(created, related_records_items, strict=True):
+                is_human, supersedes_ids = c.pop("_human_voice"), c.pop("_supersedes")
+                if is_human:
+                    from src.services import repeat_question_service
+                    repeat_question_service.attach_from_answer(conn, c, c["decision_id"], caller_session_id)
+                if ask_relations:
+                    try:
+                        if near := near_decision_service.open_choices(
+                            conn, c["decision_id"], c["topic_id"], embedding=rec["embedding"], human_voice=is_human,
+                            writer_session_id=caller_session_id, exclude_ids=created_ids,
+                            explain=not any("near_decisions" in x for x in created),
+                        ):
+                            c["near_decisions"] = near
+                        conn.commit()
+                    except Exception:  # noqa: BLE001 添え物。候補探しに失敗しても応答は返す
+                        conn.rollback()
+                        c.pop("near_decisions", None)
+                        logger.warning("near_decision_service.open_choices failed", exc_info=True)
+                if not open_warnings:
+                    continue
+                report: dict = {}
+                try:
+                    partners = warning_service.open_for_decision(
+                        conn, c["decision_id"], embedding=rec["embedding"], human_voice=is_human,
+                        writer_session_id=caller_session_id, supersedes=supersedes_ids, report=report,
+                    )
+                    conn.commit()
+                except Exception:  # noqa: BLE001 添え物。相手探しに失敗しても応答は返す
+                    conn.rollback()
+                    logger.warning("warning_service.open_for_decision failed", exc_info=True)
+                    partners, report = [], {}
+                # 「相手がいなかった」と「探せなかった」を分けて返し、探し切れなかった分は次の決定の時に照らし直す
+                c["conflict_check"] = conflict_recheck_service.result_of(
+                    conn, c["decision_id"], partners, report, writer_session_id=caller_session_id, human_voice=is_human,
+                )
+                if partners:
+                    # 人が置き換えた決定では書いた窓の返事は作った時点で済んでいる。済んだ返事を求めない
+                    if conn.execute(
+                        "SELECT 1 FROM warnings WHERE decision_id = ? AND role = 'writer' AND near_decision_id IS NULL "
+                        "AND replied_at IS NULL",
+                        (c["decision_id"],),
+                    ).fetchone():
+                        # 窓の識別が無い接続には次からの応答で届けられないので、返事待ちの文をここに置く
+                        c["conflict_check"]["note"] = (
+                            warning_service.unidentified_ask(conn, c["decision_id"])
+                            if caller_session_id is None
+                            else "応答の先頭の返事待ちを読み、reply_warning で返事を書く"
+                        )
+                    elif targets := warning_service.unreachable_partners(conn, c["decision_id"]):
+                        # 返事待ちの文が出ないので、起こせない相手の分はここで頼む
+                        c["conflict_check"]["unreachable"] = warning_service.render_unreachable(targets)
+
+            rechecked = []
+            if open_warnings and any(r["embedding"] is not None for r in related_records_items):
+                try:
+                    rechecked = conflict_recheck_service.run(
+                        conn, exclude=[c["decision_id"] for c in created], caller_session_id=caller_session_id
+                    )
+                except sqlite3.Error:
+                    conn.rollback()
+                    logger.warning("conflict_recheck_service.run failed", exc_info=True)
+
             # レスポンス軽量化: embedding生成後は decision/reason/topic_id/tags/created_at を除去
             # （decision_id/precedent/precedent_warnings/propagation/
             # existing_direction_decisions/direction_note は残す）
@@ -509,9 +711,15 @@ def add_decisions(items: list[dict], caller_session_id: str | None = None) -> di
                 caller_session_id=caller_session_id,
             )
         else:
-            related_decisions = []
+            related_decisions, rechecked = [], []
 
         response: dict[str, Any] = {"created": created, "errors": errors, "related_decisions": related_decisions}
+        if rechecked:
+            response["rechecked_conflicts"] = rechecked
+        if unknown := unknown_key_warnings(items, _ITEM_KEYS):
+            response["warnings"] = unknown
+        if request := done_check_service.reflect_request(without_reflect):
+            response["reflect_request"] = request
 
         # 別のセッションで答えが出たaskを開いたまま残さないよう、書いた決定が答えになっていそうな
         # 回答待ちのaskを添える（resolvesで同じ書き込みで閉じたaskはもうopenでないので出ない）。失敗しても書き込みは済んでいる
@@ -612,24 +820,48 @@ def _count_decisions_for_topics(
     )
 
 
+def _tag_filter_sql(tag_ids: list[int]) -> str:
+    """tag_ids を全部持つ decision に絞る条件句。タグは所属 topic から継承したものも数える。
+
+    呼び出し側のパラメータの並びを変えずに済むよう、id は int() を通して直に埋める（整数以外は例外になる）。
+    """
+    ids = ",".join(str(int(t)) for t in tag_ids)
+    # topic_tags（指定タグの索引）を外側に固定する。普通の JOIN だと、統計の無い DB で
+    # relations の belongs_to を全走査する順になる
+    return f""" AND d.id IN (
+        SELECT decision_id FROM (
+            SELECT br.source_id AS decision_id, tt.tag_id FROM topic_tags tt
+            CROSS JOIN relations br ON br.target_type = 'topic' AND br.target_id = tt.topic_id
+                                   AND br.source_type = 'decision' AND br.relation_type = 'belongs_to'
+            WHERE tt.tag_id IN ({ids})
+            UNION
+            SELECT decision_id, tag_id FROM decision_tags WHERE tag_id IN ({ids})
+        ) GROUP BY decision_id HAVING COUNT(DISTINCT tag_id) = {len(tag_ids)}
+    )"""
+
+
 def get_decisions(
-    entity_type: str,
-    entity_id: int,
+    entity_type: str | None = None,
+    entity_id: int | None = None,
     start_id: int | None = None,
     limit: int = 30,
     include_retracted: bool = False,
+    tags: list[str] | None = None,
 ) -> dict:
     """
-    指定エンティティに関連する決定事項を取得する。
+    指定エンティティに関連する決定事項、または指定タグを持つ決定事項を取得する。
 
     Args:
-        entity_type: エンティティタイプ（"topic" または "activity"）
+        entity_type: エンティティタイプ（"topic" または "activity"）。entity_idと一緒に渡すか、
+            どちらも省いてtagsだけを渡す
         entity_id: 対象エンティティのID
         start_id: 取得開始位置の決定事項ID（ページネーション用）
         limit: 取得件数上限（最大30件）
+        tags: AND条件のタグ。所属topicから継承したタグも数える。entityと一緒に渡せば、その中を絞る
 
     Returns:
         決定事項一覧（各decisionにtags付き）
+        tagsだけ: 全topicを横断してid順に取得
         entity_type == "topic": topic_id で直接取得
         entity_type == "activity": related topics（上限10件）経由でdecisions集約。
             related topics が10件を超える場合、古い側の topic に属する decision は
@@ -638,17 +870,62 @@ def get_decisions(
         truncated: この応答が limit/start_id により後続の decision を打ち切ったとき true
             （＝続きのページが存在する）。start_id 未指定時は total_count > limit と一致し、
             start_id 指定時は start_id 以降にさらに残件があるかを表す
+        remaining_count: この応答より後ろに残っている件数
+        topics_capped: activity指定で、つながる話題が上限を超えて古い話題を数えていないときtrue
     """
     retract_filter = "" if include_retracted else " AND retracted_at IS NULL"
 
     if limit < 1:
         # 負の値は min(limit, 30) を素通りして SQLite の LIMIT -1（無制限）になる
         return {"error": {"code": "INVALID_PARAMETER", "message": "limit must be >= 1"}}
+    if (entity_type is None) != (entity_id is None) or (entity_type is None and tags is None):
+        return {
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "entity_type と entity_id を一緒に渡すか、tags を渡す",
+            }
+        }
+    parsed_tags = None if tags is None else validate_and_parse_tags(tags, required=True)
+    if isinstance(parsed_tags, dict):
+        return parsed_tags
 
     conn = get_connection()
     try:
         # limitを30件に制限
         limit = min(limit, 30)
+
+        tag_filter = ""
+        if parsed_tags is not None:
+            tag_ids = resolve_tag_ids(conn, parsed_tags)
+            if len(tag_ids) < len(parsed_tags):
+                # 無いタグを含むので、全部を持つdecisionは無い
+                return {"decisions": [], "total_count": 0, "truncated": False}
+            # 別名と正規名を両方渡すと同じidが2回返る
+            tag_filter = _tag_filter_sql(list(dict.fromkeys(tag_ids)))
+
+        if entity_type is None or entity_id is None:
+            where = f"WHERE 1=1{retract_filter.replace('retracted_at', 'd.retracted_at')}{tag_filter}"
+            page = "" if start_id is None else " AND d.id >= ?"
+            page_params = () if start_id is None else (start_id,)
+            rows = conn.execute(
+                f"SELECT d.* FROM decisions d {where}{page} ORDER BY d.id LIMIT ?", (*page_params, limit)
+            ).fetchall()
+            decision_ids = [row["id"] for row in rows]
+            tags_map = get_effective_tags_batch_by_ids(conn, "decision", decision_ids)
+            supersede_map = compute_supersede_info_batch(conn, decision_ids)
+            destabilization_map = compute_destabilization_info_batch(conn, decision_ids)
+            count = f"SELECT COUNT(*) AS cnt FROM decisions d {where}"
+            total_count = conn.execute(count).fetchone()["cnt"]
+            remaining_count = conn.execute(count + page, page_params).fetchone()["cnt"]
+            return {
+                "decisions": [
+                    _build_decision_item(row_to_dict(row), tags_map, supersede_map, destabilization_map)
+                    for row in rows
+                ],
+                "total_count": total_count,
+                "truncated": len(rows) < remaining_count,
+                "remaining_count": remaining_count - len(rows),
+            }
 
         if entity_type == "topic":
             topic_id = entity_id
@@ -670,7 +947,7 @@ def get_decisions(
                 }
 
             # decisions の親 topic は relations.belongs_to 経由で解決する
-            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at")
+            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at") + tag_filter
             if start_id is None:
                 rows = conn.execute(
                     f"""
@@ -724,6 +1001,7 @@ def get_decisions(
                 "decisions": decisions,
                 "total_count": total_count,
                 "truncated": len(decisions) < remaining_count,
+                "remaining_count": remaining_count - len(decisions),
             }
 
         elif entity_type == "activity":
@@ -731,10 +1009,11 @@ def get_decisions(
             relation_rows = conn.execute(
                 "SELECT target_id FROM relations_view"
                 " WHERE source_type = ? AND source_id = ? AND target_type = 'topic'"
-                " ORDER BY target_id DESC LIMIT 10",
-                ("activity", entity_id),
+                " ORDER BY target_id DESC LIMIT ?",
+                ("activity", entity_id, _ACTIVITY_TOPICS_MAX + 1),
             ).fetchall()
-            topic_ids = [r["target_id"] for r in relation_rows]
+            topics_capped = len(relation_rows) > _ACTIVITY_TOPICS_MAX
+            topic_ids = [r["target_id"] for r in relation_rows[:_ACTIVITY_TOPICS_MAX]]
 
             if not topic_ids:
                 return {"decisions": [], "total_count": 0, "truncated": False}
@@ -742,7 +1021,7 @@ def get_decisions(
             placeholders = ",".join("?" * len(topic_ids))
             # decisions の親 topic 集約も relations.belongs_to 経由。
             # DISTINCT で複数 topic に belongs_to する decision の重複を抑制
-            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at")
+            decision_retract_filter = retract_filter.replace("retracted_at", "d.retracted_at") + tag_filter
             if start_id is None:
                 rows = conn.execute(
                     f"""
@@ -794,6 +1073,8 @@ def get_decisions(
                 "decisions": decisions,
                 "total_count": total_count,
                 "truncated": len(decisions) < remaining_count,
+                "remaining_count": remaining_count - len(decisions),
+                "topics_capped": topics_capped,
             }
 
         else:

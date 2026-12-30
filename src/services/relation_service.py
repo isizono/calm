@@ -4,6 +4,7 @@ import sqlite3
 from collections import defaultdict
 
 from src.db import get_connection
+from src.services import ask_lines
 from src.services.citations_pure import check_target_exists
 from src.services.pin_service import bump_updated_at_with_conn
 from src.services.readable_id import strip_entity_id_inplace
@@ -431,9 +432,10 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
         (追加件数, pin付け替え件数)
 
     Raises:
-        ValueError: 循環が検出された場合
+        ValueError: 循環が検出された場合・狭い範囲の指示で広い範囲の決まりを置き換えようとした場合
     """
     # pin_service との循環import回避のためローカルimport
+    from src.services import instruction_scope_service, warning_service
     from src.services.pin_service import _transfer_pins_with_conn
 
     _ensure_exists_with_conn(conn, "decision", [source_id, *target_ids])
@@ -450,6 +452,7 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
                 f"Circular supersedes detected: adding {source_id}→{target_id} "
                 f"would create a cycle"
             )
+        instruction_scope_service.check_supersede_with_conn(conn, source_id, target_id)
 
         conn.execute(
             "INSERT OR IGNORE INTO decision_supersedes (source_id, target_id, kind) VALUES (?, ?, 'replaces')",
@@ -459,6 +462,10 @@ def _add_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_i
             added += 1
             # INSERT成功時のみpin付け替えを実行（superseded側=target_id, superseder側=source_id）
             pins_transferred += _transfer_pins_with_conn(conn, "decision", target_id, source_id)
+    if added:
+        warning_service.refresh_obsolete(conn, target_ids)
+        # 人が決めた決定で、聞かずに進めたことを後から置き換えたなら、その型を聞く側に戻す
+        ask_lines.record_late_supersede_with_conn(conn, source_id)
     return added, pins_transferred
 
 
@@ -523,6 +530,14 @@ def _add_destabilizes_with_conn(conn: sqlite3.Connection, source_id: int, target
     return added
 
 
+def unsupersede_decisions_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
+    """置き換えの辺を、呼び出し側のトランザクションで外す（移ったピンは戻さない）。外した件数を返す。"""
+    removed = _remove_supersedes_with_conn(conn, source_id, target_ids)
+    if removed > 0:
+        _bump_endpoints_with_conn(conn, "decision", source_id, [{"type": "decision", "ids": target_ids}])
+    return removed
+
+
 def _remove_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, target_ids: list[int]) -> int:
     """supersedesリレーションをdecision_supersedesテーブルから削除する。
 
@@ -547,6 +562,10 @@ def _remove_supersedes_with_conn(conn: sqlite3.Connection, source_id: int, targe
             (source_id, target_id),
         )
         removed += conn.execute("SELECT changes()").fetchone()[0]
+    if removed:
+        from src.services import warning_service
+
+        warning_service.refresh_obsolete(conn, target_ids)
     return removed
 
 
@@ -649,7 +668,12 @@ def add_relation(source_type: str, source_id: int, targets: list[dict], relation
                 pins_transferred += p
             if added > 0:
                 _bump_endpoints_with_conn(conn, source_type, source_id, targets)
+            from src.services import conflict_service
+            from src.services.condition_resolution import notify_answered_asks
+
+            settled = conflict_service.close_questions(conn, [i for t in targets for i in t["ids"]])
             conn.commit()
+            notify_answered_asks(settled)
             result: dict = {"added": added}
             if pins_transferred > 0:
                 result["pins_transferred"] = pins_transferred

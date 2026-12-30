@@ -20,6 +20,7 @@ KIND_GLYPHS = {
     "close": "◆",
     "judge": "◆",
     "stalled": "✕",
+    "halted": "✕",
     "unstarted": "○",
     "live": "●",
     "working": "●",

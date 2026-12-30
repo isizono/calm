@@ -16,8 +16,10 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterator
 
 from src.db import get_connection
+from src.services import human_words_service
 from src.services.tag_service import resolve_tag_ids, validate_and_parse_tags
 
 logger = logging.getLogger(__name__)
@@ -113,6 +115,26 @@ def link_with_conn(conn: sqlite3.Connection, subject_id: int, entity_type: str, 
 
 
 def _set_fact_with_conn(
+    conn: sqlite3.Connection,
+    subject_id: int,
+    fact: dict,
+    default_verifier: str,
+    conversation: str | None = None,
+) -> dict:
+    """事実を1つ書く。quote（人の言葉そのもの）があれば、控えと照らして結ぶ。"""
+    try:
+        quote = human_words_service.parse_quote(fact.get("quote"), f"facts の quote（{fact.get('key')}）")
+    except ValueError as e:
+        raise SubjectError(str(e)) from None
+    result = _write_fact_with_conn(conn, subject_id, fact, default_verifier)
+    if quote and result.get("fact_id") is not None:
+        check = human_words_service.bind(conn, conversation, "subject_fact", result["fact_id"], quote)
+        if check:
+            result["quote_check"] = check
+    return result
+
+
+def _write_fact_with_conn(
     conn: sqlite3.Connection,
     subject_id: int,
     fact: dict,
@@ -237,6 +259,7 @@ def set_subject(
     verified_by: str = "claude",
     link: list[dict] | None = None,
     unlink: list[dict] | None = None,
+    caller_session_id: str | None = None,
 ) -> dict:
     """対象を作る・更新する。handle が未登録なら新規作成（kind 必須）。
 
@@ -286,7 +309,8 @@ def set_subject(
 
         if verified_by not in _VERIFIERS:
             raise SubjectError(f"verified_by は {sorted(_VERIFIERS)} のいずれかです: {verified_by}")
-        fact_results = [_set_fact_with_conn(conn, subject_id, f, verified_by) for f in facts or []]
+        conversation = human_words_service.caller_conversation(conn, caller_session_id) if facts else None
+        fact_results = [_set_fact_with_conn(conn, subject_id, f, verified_by, conversation) for f in facts or []]
 
         linked = 0
         for item in link or []:
@@ -477,8 +501,8 @@ def _fold_case(s: str) -> str:
     return "".join(c if len(low := c.lower()) != 1 else low for c in s)
 
 
-def _mentions(low: str, needle: str) -> bool:
-    """本文が別名に触れているか（どちらも _fold_case 済みで渡す）。
+def mention_starts(low: str, needle: str) -> Iterator[int]:
+    """本文が別名に触れている位置を頭から返す（どちらも _fold_case 済みで渡す）。
 
     別名の端の文字と、本文で隣り合う文字が同じ種類（英数字・漢字・カタカナ）なら、
     別の語の一部とみなして一致にしない（"calm" と "calmly"、"Linux機" と "Linux機能"、
@@ -490,10 +514,15 @@ def _mentions(low: str, needle: str) -> bool:
         end = pos + len(needle)
         before = _script(low[pos - 1]) if pos > 0 else None
         after = _script(low[end]) if end < len(low) else None
-        if not ((head and before == head) or (tail and after == tail)):
-            return True
-        start = pos + 1
-    return False
+        if (head and before == head) or (tail and after == tail):
+            start = pos + 1
+            continue
+        yield pos
+        start = end
+
+
+def _mentions(low: str, needle: str) -> bool:
+    return next(mention_starts(low, needle), None) is not None
 
 
 def autolink_with_conn(conn: sqlite3.Connection, records: list[tuple[str, int]]) -> list[dict]:

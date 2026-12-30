@@ -1,7 +1,10 @@
 """staleness_watchdogモジュールのユニットテスト"""
 import shutil
+import sys
 import threading
 import time
+
+import pytest
 
 from src.infra.staleness_watchdog import (
     CHECK_INTERVAL_ENV,
@@ -14,6 +17,15 @@ from src.infra.staleness_watchdog import (
 )
 
 
+def _start(wd):
+    """起動して、基準のハッシュが入るまで待つ。直後の書き換えが基準に混ざらないようにする。"""
+    wd.start()
+    deadline = time.time() + 3
+    while wd._baseline_hash is None and time.time() < deadline:
+        time.sleep(0.005)
+    assert wd._baseline_hash is not None
+
+
 class TestNoChangeNoShutdown:
     def test_no_change_never_triggers_shutdown(self, tmp_path):
         """起動時ハッシュ計算 → ファイル内容変更なし → shutdown callbackが呼ばれない"""
@@ -24,7 +36,7 @@ class TestNoChangeNoShutdown:
             tmp_path, check_interval_sec=0.2, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             # 複数チェックサイクル分待っても発火しないこと
             assert shutdown_called.wait(timeout=1) is False
@@ -43,7 +55,7 @@ class TestChangeDetectedShutdown:
             tmp_path, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             target.write_text("changed")
             assert shutdown_called.wait(timeout=3) is True
@@ -80,7 +92,7 @@ class TestRollingBugRegression:
             return original_compute()
 
         wd._compute_hash = counting_compute
-        wd.start()
+        _start(wd)
         try:
             target.write_text("changed")
             assert shutdown_called.wait(timeout=3) is True
@@ -116,7 +128,7 @@ class TestShutdownIsOneShot:
             tmp_path, check_interval_sec=0.05, debounce_sec=0.05,
             shutdown_callback=on_shutdown,
         )
-        wd.start()
+        _start(wd)
         try:
             target.write_text("changed")
             assert first_call.wait(timeout=3) is True
@@ -141,7 +153,7 @@ class TestDebounceRevertNoShutdown:
             tmp_path, check_interval_sec=999, debounce_sec=0.2,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             target.write_text("changed")
 
@@ -238,11 +250,90 @@ class TestProjectRootMissing:
             root, check_interval_sec=999, debounce_sec=0.05,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             shutil.rmtree(root)
             wd._check_once()  # raiseしないこと
             assert shutdown_called.is_set() is False
+        finally:
+            wd.stop()
+
+
+class TestStartDoesNotWaitForBaseline:
+    def test_start_returns_while_baseline_hash_is_still_running(self, tmp_path):
+        """ファイルの読み込みが終わらなくてもstart()は返り、呼び出し側はHTTPの受付を始められる"""
+        (tmp_path / "a.py").write_text("x")
+        release = threading.Event()
+        wd = StalenessWatchdog(tmp_path, check_interval_sec=999)
+        original_compute = wd._compute_hash
+
+        def slow_compute():
+            assert release.wait(timeout=10)
+            return original_compute()
+
+        wd._compute_hash = slow_compute
+        caller = threading.Thread(target=wd.start, daemon=True)
+        caller.start()
+        try:
+            caller.join(timeout=3)
+            assert caller.is_alive() is False
+        finally:
+            release.set()
+            wd.stop()
+
+    def test_plugin_update_during_baseline_hash_is_detected(self, tmp_path, monkeypatch):
+        """基準のハッシュを計算している間にinstallPathが付け替わっても、付け替えとして止まる"""
+        old, new = _plugin_cache(tmp_path, "v1", "v2")
+        _point_install_path(tmp_path, monkeypatch, old)
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            old, check_interval_sec=0.05, debounce_sec=0.05,
+            shutdown_callback=shutdown_called.set,
+        )
+        original_compute = wd._compute_hash
+        computing, updated = threading.Event(), threading.Event()
+
+        def slow_compute():
+            computing.set()
+            assert updated.wait(timeout=10)
+            return original_compute()
+
+        wd._compute_hash = slow_compute
+        wd.start()
+        try:
+            assert computing.wait(timeout=3)
+            _point_install_path(tmp_path, monkeypatch, new)
+            updated.set()
+            assert shutdown_called.wait(timeout=3) is True
+        finally:
+            wd.stop()
+
+    def test_failed_baseline_is_retaken_and_later_change_is_detected(self, tmp_path):
+        """基準の計算が例外で落ちても「変わった」と誤判定せず、次の周期に取り直して以後の変更を検知する"""
+        target = tmp_path / "a.py"
+        target.write_text("original")
+
+        shutdown_called = threading.Event()
+        wd = StalenessWatchdog(
+            tmp_path, check_interval_sec=0.05, debounce_sec=0.05,
+            shutdown_callback=shutdown_called.set,
+        )
+        original_compute = wd._compute_hash
+        calls = []
+
+        def failing_once():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return original_compute()
+
+        wd._compute_hash = failing_once
+        _start(wd)
+        try:
+            assert shutdown_called.is_set() is False
+            target.write_text("changed")
+            assert shutdown_called.wait(timeout=3) is True
         finally:
             wd.stop()
 
@@ -255,11 +346,9 @@ class TestCheckIntervalZeroDisablesThread:
         assert wd._thread is None
 
     def test_check_interval_zero_skips_baseline_hash_computation(self, tmp_path):
-        """check_interval_sec=0の場合、無効化判定が_compute_hash()より先に行われ、
+        """check_interval_sec=0の場合、プロジェクトルート全体を読むハッシュ計算を一度も行わない
 
-        プロジェクトルート全体を読み切る重い処理を無効化ケースでも
-        同期実行してしまうことがない（結果が使われないbaseline計算の無駄打ち
-        の回帰ガード）。
+        （結果が使われないbaseline計算の無駄打ちの回帰ガード）。
         """
         (tmp_path / "a.py").write_text("x")
 
@@ -375,7 +464,7 @@ class TestDeferredShutdownRetries:
             tmp_path, check_interval_sec=0.1, debounce_sec=0.05,
             shutdown_callback=cb,
         )
-        wd.start()
+        _start(wd)
         try:
             target.write_text("changed")
             deadline = time.time() + 3
@@ -421,7 +510,7 @@ class TestInstallPathMoved:
             old, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             _point_install_path(tmp_path, monkeypatch, new)
             assert shutdown_called.wait(timeout=3) is True
@@ -438,7 +527,7 @@ class TestInstallPathMoved:
             old, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             _point_install_path(tmp_path, monkeypatch, new)
             shutil.rmtree(old)
@@ -456,7 +545,7 @@ class TestInstallPathMoved:
             old, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             assert shutdown_called.wait(timeout=1) is False
         finally:
@@ -473,7 +562,7 @@ class TestInstallPathMoved:
             tmp_path, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             assert shutdown_called.wait(timeout=1) is False
         finally:
@@ -489,7 +578,7 @@ class TestInstallPathMoved:
             old, check_interval_sec=0.1, debounce_sec=0.1,
             shutdown_callback=shutdown_called.set,
         )
-        wd.start()
+        _start(wd)
         try:
             _point_install_path(tmp_path, monkeypatch, old.parent / "v2-not-yet-extracted")
             assert shutdown_called.wait(timeout=0.6) is False
@@ -505,7 +594,7 @@ class TestInstallPathMoved:
 
         calls = []
         wd = StalenessWatchdog(old, check_interval_sec=3600, debounce_sec=0, shutdown_callback=lambda: calls.append(1))
-        wd.start()
+        _start(wd)
         try:
             states = iter([new, old])
             import src.infra.staleness_watchdog as mod
@@ -518,8 +607,13 @@ class TestInstallPathMoved:
 
 
 class TestRequireSyncedInstall:
-    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch):
-        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる"""
+    @pytest.mark.parametrize(
+        ("platform", "python"),
+        [("win32", (".venv", "Scripts", "python.exe")), ("darwin", (".venv", "bin", "python"))],
+    )
+    def test_unsynced_target_is_ignored_until_venv_exists(self, tmp_path, monkeypatch, platform, python):
+        """手元サーバー向け: 付け替え先にvenvが揃うまでは止まらず、揃ったら止まる。venvの中の置き場所はOSで違う"""
+        monkeypatch.setattr(sys, "platform", platform)
         old, new = _plugin_cache(tmp_path, "v1", "v2")
         _point_install_path(tmp_path, monkeypatch, old)
 
@@ -529,12 +623,12 @@ class TestRequireSyncedInstall:
             shutdown_callback=shutdown_called.set,
             require_synced_install=True,
         )
-        wd.start()
+        _start(wd)
         try:
             _point_install_path(tmp_path, monkeypatch, new)
             assert shutdown_called.wait(timeout=0.6) is False
-            (new / ".venv" / "bin").mkdir(parents=True)
-            (new / ".venv" / "bin" / "python").write_text("")
+            new.joinpath(*python).parent.mkdir(parents=True)
+            new.joinpath(*python).touch()
             assert shutdown_called.wait(timeout=3) is True
         finally:
             wd.stop()

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 from src.env_compat import env_get
+from src.handling_table import amount
 
 # --- Database ---
 # CALM_DB_PATH（旧名 CCM_DB_PATH / CC_MEMORY_DB_PATH）を優先、
@@ -14,12 +15,16 @@ DB_PATH: str | None = env_get("CALM_DB_PATH") or os.environ.get("DISCUSSION_DB_P
 
 # --- Activity ---
 HEARTBEAT_TIMEOUT_MINUTES: int = int(env_get("CALM_HEARTBEAT_TIMEOUT", "20"))
-SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", "3"))
+SNOOZE_DURATION_DAYS: int = int(env_get("CALM_SNOOZE_DURATION_DAYS", str(amount("snooze_days"))))
 # 一回きりの相談・調査のin_progressアクティビティを自動で閉じるまでの、動きの無い日数。0以下で無効
-ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", "14"))
-STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", "30"))
+ONEOFF_AUTOCLOSE_DAYS: int = int(env_get("CALM_ONEOFF_AUTOCLOSE_DAYS", str(amount("oneoff_close_days"))))
+STALE_AUTOCLOSE_DAYS: int = int(env_get("CALM_STALE_AUTOCLOSE_DAYS", str(amount("stale_close_days"))))
 # 続いているプロジェクトのdomain（作る仕事が多いdomain）の止まった作業を閉じる日数。0で無効
-PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", "60"))
+PROJECT_STALE_DAYS: int = int(env_get("CALM_PROJECT_STALE_DAYS", str(amount("project_close_days"))))
+# 作業を開いた応答に、溜まった片付けを1件だけ添えるか。0で切る
+TIDY: bool = env_get("CALM_TIDY", "1").strip().lower() not in ("0", "false", "no", "off", "")
+# 返事の無い人待ちを、まだ要るか確かめ直すまでの日数。0以下で古い人待ちを片付けに出さない
+WAIT_RECHECK_DAYS: int = int(env_get("CALM_WAIT_RECHECK_DAYS", str(amount("wait_recheck_days"))))
 # 止まった作業の自動クローズで閉じないdomain（カンマ区切り、"domain:"は付けない）。一回きりの相談には効かない
 AUTOCLOSE_KEEP_DOMAINS: frozenset[str] = frozenset(
     name.strip().removeprefix("domain:")
@@ -35,7 +40,7 @@ AUTO_BUNDLE_RECENT_DAYS: int = int(env_get("CALM_AUTO_BUNDLE_RECENT_DAYS", "14")
 
 # --- Goal ---
 # 担い手human/externalのopen条件で、この時間その行への書き込みが無ければrecheckフラグを立てる
-GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", "6"))
+GOAL_RECHECK_HOURS: int = int(env_get("CALM_GOAL_RECHECK_HOURS", str(amount("goal_recheck_hours"))))
 
 # --- Active Context 表示 ---
 # アクティビティ一覧の階層2（優先）に in_progress アクティビティを載せる updated_at 上限（日）
@@ -66,6 +71,17 @@ SNAPSHOT_ANOMALY_THRESHOLD: int = int(env_get("CALM_SNAPSHOT_ANOMALY_THRESHOLD",
 def telemetry_enabled() -> bool:
     """検索語・取得した記録・添付の提示・宛先候補・判例の引き当ての記録を手元のDBに残すか（外部へは送らない）。"""
     return env_get("CALM_TELEMETRY", "false").lower() in ("true", "1")
+
+
+# --- 目印（セッションが今触っているリポジトリ・ブランチ・ファイル） ---
+def shared_awareness_excluded_repos() -> frozenset[str]:
+    """目印を出さないリポジトリ（小文字のowner/name）。既定は空で、全部出す。
+
+    呼ぶたびに環境変数を読む（launcherとサーバーの両方が読み、テストで差し替えられるように）。
+    """
+    from src.infra.marks_protocol import EXCLUDE_REPOS_ENV, parse_excluded_repos
+
+    return parse_excluded_repos(env_get(EXCLUDE_REPOS_ENV))
 
 
 # --- Search health（search_telemetryの直近記録からの縮退・クエリ拡張停止検知） ---
@@ -108,13 +124,6 @@ HABITS_RULES_EXPORT_ENABLED: bool = env_get("CALM_HABITS_RULES_EXPORT", "1") != 
 PROJECTION_MANIFEST_MAX_ITEMS: int = int(
     env_get("CALM_PROJECTION_MANIFEST_MAX_ITEMS", "30")
 )
-
-# --- Peer coordination ---
-# 既定OFF。ONにすると、boardタグ付きトピックへのadd_logsの応答に関連する
-# 他セッションへの声かけを勧める文言を添え、判定待ちgoalの宛先候補injection
-# （check_in/set_goal/update_goal/judge_goal/update_activity）の推奨文言にも
-# peer-nudgeスキルへの誘導を1行加える。Falseの間は両経路とも応答を変えない
-PEER_NUDGE_ENABLED: bool = env_get("CALM_PEER_NUDGE_ENABLED", "0") == "1"
 
 # --- Direction Layer ---
 # domainごとのactiveな方向性decision(layer:direction)件数がこの値以上になったら
@@ -181,6 +190,7 @@ INJECTION_BUDGET_OPEN_ASKS_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_OPEN_
 INJECTION_BUDGET_VERSION_CHECK_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_VERSION_CHECK", "300"))
 INJECTION_BUDGET_SEARCH_HEALTH_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_SEARCH_HEALTH", "300"))
 INJECTION_BUDGET_ONEOFF_AUTOCLOSE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_ONEOFF_AUTOCLOSE", "400"))
+INJECTION_BUDGET_TIDY_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_TIDY", "1200"))
 INJECTION_BUDGET_AUTO_BUNDLE_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_AUTO_BUNDLE", "400"))
 INJECTION_BUDGET_IMPROVEMENT_NOTES_CHARS: int = int(env_get("CALM_INJECTION_BUDGET_IMPROVEMENT_NOTES", "300"))
 # Σ上のINJECTION_BUDGET_*を超えない値にする（CIゼロサムテストで検証）。実装者が
@@ -237,6 +247,11 @@ _REMOVED_SETTINGS: dict[str, str] = {
     "CALM_RECORDER": (
         "記録役の自動起動は廃止した。記録は話しているセッションがその場で書く。"
         "長い作業を引き継ぐときだけ、CALM_BETAにrecorderを入れてscripts/recorder.py startで付ける"
+    ),
+    "CALM_PEER_NUDGE_ENABLED": (
+        "check_inの近傍・掲示板への投稿で他セッションを宛先候補に出す経路は廃止した。"
+        "近くのセッションはcheck_inのenv.nearby_sessionsに、同じものを触っている別のセッションは"
+        "次のツール呼び出しの応答の末尾の知らせに出る"
     ),
 }
 

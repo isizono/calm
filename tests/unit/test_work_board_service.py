@@ -314,14 +314,40 @@ def test_resolve_condition_refuses_a_closed_goal_instead_of_reporting_success(db
     _goal(aid, "closed1", [{"statement": "見る", "actor": "human"}, {"statement": "作る", "actor": "claude"}])
     conditions = _board()[aid]["goal"]["conditions"]
     goal_id = _goal_id(aid)
-    goal_service.update_goal(goal_id, changes=[
-        {"op": "set", "id": c["id"], "state": "satisfied", "note": "済んだ"} for c in conditions
-    ])
-    assert "error" not in goal_service.judge_goal(goal_id, "achieved", note="もう十分")
+    assert "error" not in goal_service.judge_goal(goal_id, "failed", note="やめた")
 
     result = wb.resolve_condition(conditions[0]["id"], "satisfied", "見た")
 
     assert result["error"]["code"] == "CONFLICT"
+    assert ask_service.get_asks(status=None)["asks"] == []
+
+
+def test_a_wait_the_person_marks_done_on_the_board_counts_as_answered(db):
+    aid = _act("見てもらう", status="in_progress")
+    condition_id = _single_condition(aid, "board-answer", {"statement": "色を決める", "actor": "human"})
+
+    result = wb.resolve_condition(condition_id, "satisfied", "青で")
+
+    assert "unconfirmed_conditions" not in result
+    assert result["goal"]["label"] == "judge_ready"
+    [ask] = ask_service.get_asks(status=None)["asks"]
+    assert (ask["question"], ask["answer_body"], ask["status"], ask["decided_by"]) == (
+        "色を決める", "青で", "dismissed", "human",
+    )
+    assert "error" not in goal_service.judge_goal(_goal_id(aid), "achieved")
+
+
+def test_a_wait_closed_with_only_a_note_is_claudes_to_bind(db):
+    aid = _act("見てもらう", status="in_progress")
+    condition_id = _single_condition(aid, "note-only", {"statement": "色を決める", "actor": "human"})
+    goal_service.update_goal(_goal_id(aid), changes=[
+        {"op": "set", "id": condition_id, "state": "satisfied", "note": "青でと言われた"}
+    ])
+
+    stop = _board()[aid]["stop"]
+
+    assert (stop["kind"], stop["holder"]) == ("judge", "claude")
+    assert "未確認" in stop["reason"]
 
 
 def test_resting_relatives_are_not_counted_when_resting_is_hidden(db):
@@ -404,8 +430,8 @@ def test_summary_filters_by_holder_and_can_include_work_that_is_not_stuck(db):
     assert human_only["stuck_by_holder"] == {"human": 1, "claude": 1}
     assert [a["id"] for a in claude_all["activities"]] == [stalled]
     ids = [a["id"] for a in everything["activities"]]
-    # 親の無い未着手は、やるか・いつやるかを人が決めるので人の番に並ぶ
-    assert ids == [asked, idle, stalled]
+    # 誰も着手していない作業は、本人が答えることが無いので最後（誰の番でもない）
+    assert ids == [asked, stalled, idle]
     assert done not in ids and snoozed not in ids
 
 
@@ -533,7 +559,7 @@ def test_since_of_chained_waits_is_the_latest_link_to_an_open_blocker(db):
     assert board[parent]["stop"]["since"] == "2026-05-02 00:00:00"
 
 
-def test_idle_holder_is_claude_under_an_orch_and_human_otherwise(db):
+def test_idle_holder_is_claude_under_an_orch_and_nobody_otherwise(db):
     tagged_orch = add_activity(
         title="まとめ役", description="背景", tags=["domain:test", "orch"], check_in=False,
     )["activity_id"]
@@ -555,14 +581,14 @@ def test_idle_holder_is_claude_under_an_orch_and_human_otherwise(db):
     )
     assert board[under_tagged]["stop"]["holder"] == "claude"
     assert board[under_titled]["stop"]["holder"] == "claude"
-    assert board[under_plain]["stop"]["holder"] == "human"
-    assert board[lone]["stop"]["holder"] == "human"
+    assert board[under_plain]["stop"]["holder"] == "none"
+    assert board[lone]["stop"]["holder"] == "none"
     # 親の担い手は根っこ（未着手の子）の担い手から決まる
     assert board[tagged_orch]["stop"]["holder"] == "claude"
-    assert board[plain_parent]["stop"]["holder"] == "human"
+    assert board[plain_parent]["stop"]["holder"] == "none"
 
 
-def test_idle_child_of_a_closed_orch_goes_back_to_the_human(db):
+def test_idle_child_of_a_closed_orch_is_nobodys_turn(db):
     orch = _act("[統合] 済んだまとめ", status="in_progress")
     child = _act("残った子")
     _goal(orch, "idle-closed", [{"statement": "子", "actor": "claude", "bound": {"type": "activity", "id": child}}])
@@ -570,7 +596,7 @@ def test_idle_child_of_a_closed_orch_goes_back_to_the_human(db):
 
     item = _board()[child]
 
-    assert (item["stop"]["kind"], item["stop"]["holder"]) == ("idle", "human")
+    assert (item["stop"]["kind"], item["stop"]["holder"]) == ("idle", "none")
 
 
 def test_child_dispatched_long_ago_but_never_started_is_unstarted(db):
@@ -645,7 +671,7 @@ def test_old_log_before_the_binding_does_not_count_as_a_start(db):
     assert _board()[child]["stop"]["kind"] == "unstarted"
 
 
-def test_idle_child_whose_condition_the_orch_dropped_goes_back_to_the_human(db):
+def test_idle_child_whose_condition_the_orch_dropped_is_nobodys_turn(db):
     orch = _act("[統合] まとめ", status="in_progress")
     dropped = _act("要らなくなった子")
     kept = _act("まだ要る子")
@@ -657,7 +683,7 @@ def test_idle_child_whose_condition_the_orch_dropped_goes_back_to_the_human(db):
 
     board = _board()
 
-    assert (board[dropped]["stop"]["kind"], board[dropped]["stop"]["holder"]) == ("idle", "human")
+    assert (board[dropped]["stop"]["kind"], board[dropped]["stop"]["holder"]) == ("idle", "none")
     assert (board[kept]["stop"]["kind"], board[kept]["stop"]["holder"]) == ("idle", "claude")
 
 

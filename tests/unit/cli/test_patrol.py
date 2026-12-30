@@ -29,6 +29,8 @@ class _FakeBoard:
         self.written: list[tuple[int, str, str | None]] = []
         self.seen: list[str | None] = []
         self.conflicts: set[int] = set()
+        self.health = {"runtimes": [], "alarms": []}
+        self.health_calls: list[bool] = []
 
     def board(self, include_resting: bool = False) -> dict:
         return {"activities": self.items}
@@ -47,6 +49,12 @@ class _FakeBoard:
         self.written.append((activity_id, reason, holder))
         self.seen.append(seen_touch_at)
         return {"activity_id": activity_id}
+
+    def shared_awareness_health(self, record: bool = False) -> dict:
+        self.health_calls.append(record)
+        if isinstance(self.health, Exception):
+            raise self.health
+        return self.health
 
 
 class _FakeLlm:
@@ -282,3 +290,43 @@ def test_cli_exit_codes_and_summary(capsys, monkeypatch):
 
     assert main([], api=_Down([])) == 2
     assert main(["--limit", "0"], api=_FakeBoard([])) == 2
+
+
+_NO_MARKS = {
+    "harness": "codex", "kind": "no_marks",
+    "summary": "共有意識: Codexのlauncherのセッションが24時間、目印を1つも書いていない",
+    "detail": "直近24時間にツールを呼んだlauncherのセッション2件",
+}
+
+
+def test_shared_awareness_alarms_are_printed_and_reported_only_when_writing(capsys, monkeypatch):
+    """LLMの宛先が無くても共有意識は確かめる。--dry-run は読むだけ（シグナルに書かせない）。"""
+    monkeypatch.delenv("CALM_PATROL_LLM_URL", raising=False)
+    board = _FakeBoard([])
+    board.health = {
+        "runtimes": [{"harness": "codex", "launcher_sessions": 2, "remote_sessions": 0}],
+        "alarms": [_NO_MARKS],
+    }
+
+    assert main(["--dry-run"], api=board) == 0
+    out = capsys.readouterr().out
+    assert "共有意識: 24時間に動いたセッション codex launcher2・リモート0 異常1件（シグナルに書いていない）" in out
+    assert "  [no_marks] 共有意識: Codexのlauncherのセッションが24時間、目印を1つも書いていない" in out
+
+    assert main([], api=board) == 0
+    assert "シグナルに書いていない" not in capsys.readouterr().out
+    assert board.health_calls == [False, True]
+
+
+def test_shared_awareness_quiet_and_unreachable(capsys, monkeypatch):
+    monkeypatch.delenv("CALM_PATROL_LLM_URL", raising=False)
+    board = _FakeBoard([])
+    assert main([], api=board) == 0
+    assert "共有意識: 24時間に動いたセッション なし 異常なし" in capsys.readouterr().out
+
+    refused = BoardError("HTTP 404")
+    refused.status = 404
+    board.health = refused
+    # 古いサーバーで確かめられなかった回は、作業の見回りが回っていても失敗として返す
+    assert main([], api=board) == 1
+    assert "共有意識を確かめられなかった: HTTP 404" in capsys.readouterr().err

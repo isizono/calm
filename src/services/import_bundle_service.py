@@ -42,7 +42,7 @@ import yaml
 from sqlite_vec import serialize_float32
 
 from src.db import get_connection, row_to_dict
-from src.services import material_service
+from src.services import material_service, own_rule_writes
 from src.services.activity_service import REAL_STATUSES
 from src.services.citations_pure import (
     OWNER_TEXT_FIELDS,
@@ -862,6 +862,7 @@ def _resolve_and_apply_tags_with_conn(
     all_tag_strings: set[str],
     tag_notes_incoming: dict[str, str],
     tag_renames: dict[str, str],
+    written: list[own_rule_writes.RuleWrite],
 ) -> tuple[dict[str, int], list[dict]]:
     """バンドルが使う全タグを解決し、新規作成タグにはincoming notesを設定、
     プレーンな既存タグ(archived/aliasを除く)には差分行のみ追記する
@@ -872,6 +873,7 @@ def _resolve_and_apply_tags_with_conn(
     notes差分の対象外のため、レビューされていない書き込みをしないようにする)。
     notesの書き込みがラチェット天井(4000字)を超えて伸びる場合は書かずに警告へ回す
     (DBトリガーに拒否されて取り込み全体が失敗するのを避ける)。
+    notesを書いたタグは、前後の文をwrittenに足す。
 
     Returns:
         ({raw_tag_string: local_tag_id}, warnings)
@@ -897,6 +899,7 @@ def _resolve_and_apply_tags_with_conn(
                     _set_tag_notes_by_id_with_conn(
                         conn, tag_id, incoming_notes, touch_notes_updated_at=True
                     )
+                    written.append(own_rule_writes.tag_notes_write(ns, name, "", incoming_notes))
             result[raw] = tag_id
             continue
 
@@ -910,6 +913,7 @@ def _resolve_and_apply_tags_with_conn(
                     _set_tag_notes_by_id_with_conn(
                         conn, row["id"], merged, touch_notes_updated_at=True
                     )
+                    written.append(own_rule_writes.tag_notes_write(ns, name, local_notes, merged))
 
         result[raw] = row["canonical_id"] if row["canonical_id"] is not None else row["id"]
     return result, warnings
@@ -1071,7 +1075,8 @@ def _update_entity_row_with_conn(
         )
     elif etype == "activity":
         conn.execute(
-            "UPDATE activities SET title = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE activities SET title = ?, description = ?, description_updated_at = CURRENT_TIMESTAMP, "
+            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (title_raw, fields.get("description", ""), local_id),
         )
     elif etype == "material":
@@ -1103,6 +1108,11 @@ def _apply_new_entity_retract_state_with_conn(
     table = TYPE_TO_TABLE[etype]
     conn.execute(f"UPDATE {table} SET retracted_at = ? WHERE id = ?", (now, local_id))
     _delete_search_index_entry(conn, etype, local_id)
+    if etype == "decision":
+        from src.services import warning_service
+
+        # 置き換えの印は先に張ってある。取り下げ済みの決定による置き換えで、手元の警告を用済みのままにしない
+        warning_service.refresh_after_retract(conn, [local_id])
 
 
 def _upsert_provenance_with_conn(
@@ -1179,8 +1189,9 @@ def _apply_bundle_with_conn(
         for d in (manifest.get("tag_definitions") or [])
         if isinstance(d, dict) and d.get("tag")
     }
+    rule_writes: list[own_rule_writes.RuleWrite] = []
     tag_id_by_raw, tag_warnings = _resolve_and_apply_tags_with_conn(
-        conn, all_tag_strings, tag_notes_incoming, tag_renames
+        conn, all_tag_strings, tag_notes_incoming, tag_renames, rule_writes
     )
 
     # --- 操作決定 + skip集計 ---
@@ -1396,6 +1407,7 @@ def _apply_bundle_with_conn(
         _apply_new_entity_retract_state_with_conn(conn, etype, local_id, fm, now)
 
     conn.commit()
+    own_rule_writes.note(*rule_writes)
 
     # --- ポストコミット: embedding/vec同期(ベストエフォート、失敗してもapply結果には影響しない) ---
     for key, (etype, local_id) in created_local_id.items():

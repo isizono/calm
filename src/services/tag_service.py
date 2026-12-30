@@ -8,9 +8,12 @@ from typing import Literal, cast
 from src.config import TAG_NOTES_DECAY_DAYS
 from src.db import get_connection, row_to_dict
 from src.infra.session_identity import delivery_key, evict_for_new_key
+from src.services import own_rule_writes
 from src.services.decay_utils import is_decay_eligible
 
-VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer'}
+# res: は外部リソースの名前（例: res:prod-db）。ログに付けると、そのセッションの目印になる
+# （session_marks_service.add_log_marks）
+VALID_NAMESPACES = {'', 'domain', 'intent', 'glossary', 'layer', 'res'}
 
 # tags.notesのDBトリガー天井（migrations/0066_add_tags_notes_ratchet_trigger.sql）と
 # 同値。ここでの事前検証はUX目的（VALIDATION_ERRORでの案内）であり、実際の強制は
@@ -642,6 +645,11 @@ _SEARCH_TAGS_W_LIKE = 1.0
 _SEARCH_TAGS_W_VEC = 1.0
 
 
+# search_tagsが1回で集める候補の倍率。取得と「以上」の判定で同じ値を使う
+_TAG_LIKE_FETCH = 5
+_TAG_VEC_FETCH = 3
+
+
 def search_tags(
     query: str,
     namespace: str | None = None,
@@ -662,7 +670,8 @@ def search_tags(
         limit: 取得件数上限（デフォルト20）
 
     Returns:
-        検索結果（tags配列、各要素にscore付き）
+        検索結果（tags配列、各要素にscore付き）。ほかに candidate_count（limitで切る前の候補の数）、
+        candidates_capped（その数が下限でしかないか）、degraded（意味の検索が使えていないか）
     """
     from src.services.embedding_service import search_similar_tags
 
@@ -698,7 +707,7 @@ def search_tags(
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, like_pattern, namespace, limit * 5),
+                    (like_pattern, like_pattern, namespace, limit * _TAG_LIKE_FETCH),
                 ).fetchall()
             else:
                 like_rows = conn.execute(
@@ -717,7 +726,7 @@ def search_tags(
                     ORDER BY usage_count DESC, t.name ASC
                     LIMIT ?
                     """,
-                    (like_pattern, like_pattern, limit * 5),
+                    (like_pattern, like_pattern, limit * _TAG_LIKE_FETCH),
                 ).fetchall()
 
             # LIKE結果をdict化（id -> row_dict + rank）
@@ -730,7 +739,7 @@ def search_tags(
                 like_ranks[tag_id] = rank
 
             # --- チャネル2: ベクトルKNN検索 ---
-            vec_results = search_similar_tags(query, k=limit * 3)
+            vec_results = search_similar_tags(query, k=limit * _TAG_VEC_FETCH)
             # namespace後フィルタ
             vec_ranks: dict[int, int] = {}
             rank_counter = 1
@@ -826,7 +835,14 @@ def search_tags(
                     entry["notes"] = r["notes"]
                 tags.append(entry)
 
-            return {"tags": tags}
+            return {
+                "tags": tags,
+                "candidate_count": len(all_tag_ids),
+                # どちらかの経路が取得の上限に届いていれば、候補の数は下限でしかない
+                "candidates_capped": len(like_rows) >= limit * _TAG_LIKE_FETCH or len(vec_results) >= limit * _TAG_VEC_FETCH,
+                # 近い順に必ずk件返る検索なので、空ならサーバーが止まっているかタグの索引が無い
+                "degraded": not vec_results,
+            }
 
         finally:
             conn.close()
@@ -1073,6 +1089,7 @@ def update_tag(
                 (notes, tag_id),
             )
             conn.commit()
+            own_rule_writes.note(own_rule_writes.tag_notes_write(namespace, name, existing_notes, notes))
             return {"tag": tag_str, "notes": notes, "updated": True}
 
         # --- archived 更新 ---
@@ -1558,6 +1575,11 @@ def _read_fold_pointer_text(tag_str: str) -> str:
     )
 
 
+def is_notes_pointer(tag_str: str, text: str) -> bool:
+    """tag_notesの1件が、全文の代わりに置いた1行ポインタかを返す。"""
+    return text in (_decay_pointer_text(tag_str), _fold_pointer_text(tag_str), _read_fold_pointer_text(tag_str))
+
+
 def fold_read_tag_notes(notes: list[dict], cap_chars: int) -> None:
     """読み取り経路（mark=False）のtag_notesを天井に収める（in-place）。
 
@@ -1598,8 +1620,13 @@ def _set_tag_notes_by_id_with_conn(
         conn.execute("UPDATE tags SET notes = ? WHERE id = ?", (notes, tag_id))
 
 
-def _append_tag_notes_with_conn(conn, tag_str: str, content: str) -> int:
-    """タグのnotesにcontentを追記しtag_idを返す。タグ不在時はValueError。"""
+def _append_tag_notes_with_conn(
+    conn, tag_str: str, content: str, written: list[own_rule_writes.RuleWrite]
+) -> int:
+    """タグのnotesにcontentを追記しtag_idを返す。タグ不在時はValueError。
+
+    書いた前後の文をwrittenに足す。commitした呼び出し元がown_rule_writes.noteに渡す。
+    """
     if not content or not content.strip():
         raise ValueError("content must not be empty")
     parsed = validate_and_parse_tags([tag_str])
@@ -1619,6 +1646,7 @@ def _append_tag_notes_with_conn(conn, tag_str: str, content: str) -> int:
         "UPDATE tags SET notes = ?, notes_updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (new_notes, tag_id),
     )
+    written.append(own_rule_writes.tag_notes_write(namespace, name, existing, new_notes))
     return tag_id
 
 
@@ -1732,29 +1760,23 @@ def demote_tag_notes(
     | 特定の機械・repoの事実(IP・入っている道具等) | 0行 | set_subjectのfacts(check_inに出る) |
     | その他の環境知識 | 全文(rules / auto-memoryと重複させない) | notes自身 |
 
-    既に書かれた分は本ツールで資材へ退避してから縮める(引き先なしに縮めると情報が消える)。退避と縮小は
-    1トランザクションで、notesが上限(4000字)で拒否されると退避側も含め全体がロールバックされる。
+    既に書かれた分は本ツールで資材へ退避してから縮める。notesが上限(4000字)で拒否されると退避も戻る。
 
     ## 引数(詳細は docs/spec/mcp-tools.md 2.9b節)
 
     tag: 対象タグ。
     sections: 退避する見出しの配列("## "の有無は不問)。無い見出しはSECTION_NOT_FOUND、重複見出しは
-        AMBIGUOUS_SECTION。最初の"## "行より前の前文は退避できない。
+        AMBIGUOUS_SECTION。前文は退避できない。
     mode: "pointer"(既定)=notes末尾に1行ポインタを残す(索引は1セクションに集約)。"drop"=残さない。
-    archive_material_id: 既存の退避先資材へ追記(省略時は新規。retract済み・不在はVALIDATION_ERROR)。
-    archive_tags: 退避先資材のタグ(省略時 [tag, "tag-notes-archive"])。
-    reason: 退避理由の1行(退避先資材の冒頭に入る)。
+    archive_material_id: 既存の退避先資材へ追記(省略時は新規)。
+    archive_tags: 退避先資材のタグ(既定 [tag, "tag-notes-archive"])。
+    reason: 退避理由の1行(資材の冒頭に入る)。
 
     ## 返り値
 
     成功時: {tag, material_id, material_title, material_created, demoted_sections, pointers_added,
     notes_length: {before, after, ceiling, over_budget}, citations_converted}。
-    over_budgetがTrueの間は縮む更新以外の追記が拒否され続ける(ラチェット則)。整理の終了はdemote回数でなく
-    over_budgetがFalseになったかで判定する。citations_convertedは退避先で生ID参照が{{cite:...}}へ変換された
-    件数(notes側はバイト同一、退避先はこの分だけ表記が変わる)。
-
-    失敗時: {"error": {"code": str, "message": str}}(NOT_FOUND / SECTION_NOT_FOUND / AMBIGUOUS_SECTION /
-    VALIDATION_ERROR / CONSTRAINT_VIOLATION / DATABASE_ERROR)
+    整理の終わりはover_budgetがFalseになったかで判定する。
     """
     # NOTE: 上記docstringは main.py の demote_tag_notes ツールdocstringと
     # 同一に保つこと(二層とも同じ内容が必要)。
@@ -1948,6 +1970,7 @@ def demote_tag_notes(
             }
 
         conn.commit()
+        own_rule_writes.note(own_rule_writes.tag_notes_write(namespace, name, existing_notes, new_notes))
     except sqlite3.IntegrityError as e:
         conn.rollback()
         return {"error": {"code": "CONSTRAINT_VIOLATION", "message": str(e)}}

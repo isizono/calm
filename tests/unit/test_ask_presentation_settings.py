@@ -85,5 +85,6 @@ def test_get_asks_tool_passes_order_through(temp_db):
     finally:
         conn.close()
 
-    assert get_asks()["asks"][0]["id_raw"] == newer
+    assert get_asks(order="recent")["asks"][0]["id_raw"] == newer
+    assert get_asks()["asks"][0]["id_raw"] == blocking
     assert get_asks(order="importance")["asks"][0]["id_raw"] == blocking

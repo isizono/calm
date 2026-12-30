@@ -51,6 +51,10 @@ BRIDGE_SESSION_HEADER = "x-calm-bridge-session-id"
 # 改名前の旧ヘッダ名。改名前のコードで起動した launcher は新しいサーバーに接続
 # し直しても旧ヘッダしか送らないため、新ヘッダが無いときのフォールバックとして読む。
 LEGACY_BRIDGE_SESSION_HEADER = "x-cc-memory-bridge-session-id"
+# 記録だけを許す呼び出し（誰も片づけない回答を記録するClaude）の目印。launcherが
+# この環境変数を見てヘッダを足し、サーバーはできる操作を絞る（src/services/record_only.py）
+RECORD_ONLY_ENV = "CALM_RECORD_ONLY"
+RECORD_ONLY_HEADER = "x-calm-record-only"
 # 従来の初期化（initialize）で張ったstreamable HTTPの接続でクライアントが毎回送る、
 # 接続ごとのセッションID。
 MCP_SESSION_HEADER = "mcp-session-id"
@@ -163,6 +167,61 @@ def get_caller_session_id() -> str | None:
     return None
 
 
+def get_caller_ledger_identity() -> tuple[str, str] | None:
+    """セッション台帳(sessions)の行に使う呼び出し元の識別子と、その種類(id_kind)。
+
+    launcherのヘッダがあれば (それ, 'bridge')、無ければ従来の初期化で張った
+    接続の Mcp-Session-Id で (それ, 'ephemeral') を返す。どちらも無い、または
+    HTTPリクエストの外（stdio・メモリ内の接続・テスト）なら None（台帳に載せない）。
+    識別子の値は get_caller_session_id() と同じ（台帳の行をそれで引けるように）。
+
+    1回のツール呼び出しの中で複数の middleware が呼ぶので、解決した結果はそのHTTP
+    リクエストの scope に覚えておき、2回目からはヘッダーを読み直さない。
+    """
+    if not _in_http_request():
+        return None
+    scope = _current_request_scope()
+    if scope is not None:
+        cached = scope.get(_LEDGER_IDENTITY_SCOPE_KEY, _UNRESOLVED)
+        if cached is not _UNRESOLVED:
+            return cached
+    identity = _resolve_ledger_identity()
+    if scope is not None:
+        scope[_LEDGER_IDENTITY_SCOPE_KEY] = identity
+    return identity
+
+
+# get_caller_ledger_identity の結果を覚えておく、HTTPリクエストの scope のキー
+_LEDGER_IDENTITY_SCOPE_KEY = "calm.ledger_identity"
+_UNRESOLVED = object()
+
+
+def _current_request_scope() -> dict | None:
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        scope = get_http_request().scope
+    except Exception:
+        return None
+    return scope if isinstance(scope, dict) else None
+
+
+def _resolve_ledger_identity() -> tuple[str, str] | None:
+    bridge_id = get_bridge_session_id()
+    if bridge_id:
+        return bridge_id, "bridge"
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers(include={MCP_SESSION_HEADER})
+    except Exception:
+        return None
+    negotiated = headers.get(MCP_SESSION_HEADER)
+    if isinstance(negotiated, str) and negotiated.strip():
+        return negotiated.strip(), "ephemeral"
+    return None
+
+
 def get_bridge_session_id() -> str | None:
     """launcherがヘッダで送る識別子。ヘッダを送らない呼び出し元ならNone。"""
     try:
@@ -177,6 +236,21 @@ def get_bridge_session_id() -> str | None:
         if isinstance(stable_id, str) and stable_id.strip():
             return stable_id.strip()
     return None
+
+
+def is_unidentified_http_caller() -> bool:
+    """起動器を通らないHTTPの接続（コネクタなど。hookも無く、窓を見分けられない）からの呼び出しかを返す。"""
+    return _in_http_request() and get_bridge_session_id() is None
+
+
+def is_record_only_caller() -> bool:
+    """記録だけを許す呼び出しかを返す。"""
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        return get_http_headers().get(RECORD_ONLY_HEADER) == "1"
+    except Exception:
+        return False
 
 
 # サブエージェント内のCALM呼び出しに PreToolUse hook（hooks/agent_identity_hook.py）が足す引数名。
@@ -195,6 +269,16 @@ def current_agent_id() -> str | None:
 
 def set_current_agent_id(agent_id: str | None) -> Token[str | None]:
     return _current_agent_id.set(agent_id)
+
+
+# 預かった記録を送り直す間だけ使う呼び出し元の印。窓ごとに1回だけ出す物の既出管理を、書いた窓のものと分ける
+RESEND_AGENT_ID = "resend"
+RESEND_SUBAGENT_ID = "resend-subagent"
+
+
+def is_main_window_call() -> bool:
+    """サブエージェントでなく窓そのものの呼び出しか。窓が書いて預けた記録の送り直しも、窓の呼び出しとして数える。"""
+    return current_agent_id() in (None, RESEND_AGENT_ID)
 
 
 def reset_current_agent_id(token: Token[str | None]) -> None:

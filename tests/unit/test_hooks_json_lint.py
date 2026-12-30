@@ -26,7 +26,9 @@ _CODEX_HOOKS_JSON_PATH = _PROJECT_ROOT / ".codex" / "hooks.json"
 # PostToolUseFailure: Codexのhooks.jsonスキーマ（codex-rs/config/src/hook_config.rs
 # HookEventsToml）に対応キーが無く、登録しても未知キーとして無視され発火しない
 # （codex-cli 0.149.0で確認。#608, #610）。
-_CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
+# SubagentStart・SubagentStop: 手伝い役が動いている印を付ける・消すために使う。印は入力の agent_id ごとに持つが、
+# Codexの道具の前の入力には agent_id が無く、持つ印ができない。
+_CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure", "SubagentStart", "SubagentStop"}
 
 # イベント自体はCodexに存在するが、スクリプトが依存するハーネス機構が
 # Codexに無いため、Codex側登録の期待値導出から除外するスクリプト。
@@ -45,7 +47,11 @@ _CODEX_UNSUPPORTED_EVENTS = {"MessageDisplay", "PostToolUseFailure"}
 # 固有のサブコマンドで、Codexには対応するbg起動・一覧機構が無い。
 # agent_identity_hook.py: 入力の agent_id はClaude Code の Agent ツールで起動した
 # サブエージェントにだけ付く値で、Codexの入力には無いため注入する対象が生じない。
+# deferred_context_hook.py: Codexでは預けずに発話の時点で渡す（user_prompt_submit_hook）。
+# human_words_hook.py: 選択肢の画面（AskUserQuestion）で選んだ答えを控える。Codexにこの道具は
+# 無い（発話の控えは user_prompt_submit_hook.py が呼ぶので、Codexでも動く）。
 _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
+    "human_words_hook.py",
     "ask_answer_rewake_hook.py",
     "absent_ask_hook.py",
     "absent_ask_session_end_hook.py",
@@ -55,6 +61,12 @@ _CODEX_UNSUPPORTED_SCRIPTS: set[str] = {
     "recorder_session_hook.py",
     "deny_nested_bg_hook.py",
     "agent_identity_hook.py",
+    "deferred_context_hook.py",
+    # Codexの質問の道具（request_user_input）でPreToolUseが動くか確かめられていない。Codexでは
+    # 返事の終わりの照らし合わせ（stop_hook.py）だけが働く
+    "ask_recheck_hook.py",
+    # CodexのWeb検索でPreToolUseが動くか確かめられていない
+    "research_nudge_hook.py",
 }
 
 # hooks/ 配下のスクリプトが自身の担当イベントを宣言する規約:
@@ -225,7 +237,7 @@ def _calm_tool_names() -> list[str]:
     return [f"{prefix}search" for prefix in prefixes]
 
 
-@pytest.mark.parametrize("script", ["sanitize_tool_result_hook.py", "agent_identity_hook.py"])
+@pytest.mark.parametrize("script", ["sanitize_tool_result_hook.py", "agent_identity_hook.py", "deferred_context_hook.py"])
 def test_calm_only_hook_matcher_covers_calm_tools_only(script):
     """CALM のツール呼び出しにしか作用しない hook は、matcher も CALM のツールに絞る。
 
@@ -241,6 +253,16 @@ def test_calm_only_hook_matcher_covers_calm_tools_only(script):
             assert re.fullmatch(matcher, name), f"matcher {matcher!r} が {name} にマッチしない"
         for name in ("Bash", "Read", "Edit", "mcp__github__create_issue", "mcp__plugin_other_tools__calmness"):
             assert not re.search(matcher, name), f"matcher {matcher!r} が CALM 以外の {name} にマッチする"
+
+
+def test_stop_notice_hook_matcher_covers_writing_and_paced_reading_tools():
+    """hookが間を空けて確かめる読む道具は、matcherに無ければ一度も確かめられない。CALMの道具は応答で届くので含めない。"""
+    from hooks.stop_notice_hook import _PACED_TOOLS
+
+    [matcher] = [m for m in _matchers_of("stop_notice_hook.py") if m != "*"]  # "*" は SubagentStart・SubagentStop の登録
+    for name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"} | _PACED_TOOLS:
+        assert re.fullmatch(matcher, name), name
+    assert not re.search(matcher, "mcp__plugin_calm_calm__search")
 
 
 class TestCodexHooksJsonConsistency:

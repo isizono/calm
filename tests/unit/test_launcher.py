@@ -19,6 +19,7 @@ import pytest
 
 from src import launcher
 from src.infra import git_repo, session_identity
+from tests.helpers import all_tool_descriptions
 
 
 class _HealthOkHandler(BaseHTTPRequestHandler):
@@ -70,9 +71,15 @@ class TestOpenBridgeRequest:
         assert calls == [("urlopen", 3)]
 
 
+_REAL_START_PARENT_WATCHDOG = launcher._start_parent_watchdog
+
+
 @pytest.fixture(autouse=True)
 def _no_process_exit_hooks(monkeypatch):
-    """main()が登録するatexit・SIGTERMハンドラをpytestプロセスに残さない。
+    """main()が登録するatexit・SIGTERMハンドラと親の見張りをpytestプロセスに残さない。
+
+    親の見張りはテストが終わっても回り続けるスレッドで、後のテストが
+    psutil.Processを差し替えると親が消えたと判断し、pytestのワーカーにSIGTERMを送る。
 
     atexitに登録されたlauncher._cleanupは、テスト後にmonkeypatchが戻った本物の
     _unregister_sessionをpytest終了時に呼び、起動中のcalmサーバーへ
@@ -80,6 +87,7 @@ def _no_process_exit_hooks(monkeypatch):
     """
     monkeypatch.setattr(launcher.atexit, "register", lambda *a, **kw: None)
     monkeypatch.setattr(launcher.signal, "signal", lambda *a, **kw: None)
+    monkeypatch.setattr(launcher, "_start_parent_watchdog", lambda targets: None)
 
 
 class TestIsServerRunning:
@@ -220,7 +228,7 @@ class TestStartHttpServer:
         assert called_with["kwargs"]["env"]["CALM_PROJECT_ROOT"] == launcher._PROJECT_ROOT
 
     def test_calls_popen_with_installed_root_when_resolved_and_synced(self, tmp_path, monkeypatch):
-        """インストール先が解決でき、uv sync済み（.venv/bin/python存在）ならそこから起動する"""
+        """インストール先が解決でき、uv sync済みならそこから起動する"""
         import src.db as db
         from src.infra import detached_process
 
@@ -245,8 +253,27 @@ class TestStartHttpServer:
         assert called_with["kwargs"]["cwd"] == str(installed_root)
         assert called_with["kwargs"]["env"]["CALM_PROJECT_ROOT"] == str(installed_root)
 
+    @pytest.mark.parametrize(
+        ("platform", "python"),
+        [("win32", (".venv", "Scripts", "python.exe")), ("darwin", (".venv", "bin", "python"))],
+    )
+    def test_synced_installed_root_is_started_on_each_os(self, tmp_path, monkeypatch, platform, python):
+        """venvのPythonの置き場所が違うOSでも、sync済みのインストール先を選び、そのPythonで起動する"""
+        installed_root = tmp_path / "installed" / "newver"
+        installed_root.joinpath(*python).parent.mkdir(parents=True)
+        installed_root.joinpath(*python).touch()
+        monkeypatch.setattr(launcher, "resolve_installed_plugin_root", lambda bundled_root: installed_root)
+        monkeypatch.setattr(sys, "platform", platform)
+
+        assert launcher._resolve_server_root() == (installed_root, "installed")
+
+        commands = []
+        monkeypatch.setattr(launcher, "popen_detached", lambda args, **kwargs: commands.append(args))
+        assert launcher._start_http_server() is True
+        assert commands[0][0] == str(installed_root.joinpath(*python))
+
     def test_falls_back_to_bundled_root_when_installed_venv_not_synced(self, tmp_path, monkeypatch):
-        """インストール先は解決できても.venv/bin/pythonが無い（未sync）場合はbundled rootにフォールバックする"""
+        """インストール先は解決できてもvenvのPythonが無い（未sync）場合はbundled rootにフォールバックする"""
         import src.db as db
         from src.infra import detached_process
 
@@ -951,6 +978,80 @@ class TestBridgeProtocolVersionHeader:
 
         assert sent[0].metadata is None
         assert sent[1].metadata.headers == {"mcp-protocol-version": "2025-11-25"}
+
+
+class TestBridgeCodexInstructions:
+    """_bridge: Codexから起動したローカル接続だけ、利用ガイドを短い版にして返す。"""
+
+    RESULT = {"protocolVersion": "2025-11-25", "capabilities": {}, "instructions": "全文"}
+
+    def _initialize(self, monkeypatch, *, result, harness="codex", local=True) -> dict:
+        import types as std_types
+        from contextlib import asynccontextmanager
+
+        import anyio
+        import mcp.client.streamable_http as streamable_http_module
+        from mcp import types
+        from mcp.shared.message import SessionMessage
+
+        state = launcher._StdinBridgeState()
+        stdout = io.BytesIO()
+
+        @asynccontextmanager
+        async def fake_client(**kwargs):
+            read_send, read_recv = anyio.create_memory_object_stream(10)
+            write_send, write_recv = anyio.create_memory_object_stream(10)
+
+            async def serve() -> None:
+                async for session_msg in write_recv:
+                    await read_send.send(
+                        SessionMessage(
+                            types.JSONRPCResponse(
+                                jsonrpc="2.0", id=session_msg.message.id, result=dict(result)
+                            )
+                        )
+                    )
+                    state.outbound.put_nowait(None)
+                await read_send.aclose()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(serve)
+                yield (read_recv, write_send)
+
+        monkeypatch.setattr(streamable_http_module, "streamable_http_client", fake_client)
+        monkeypatch.setattr(launcher.sys, "stdout", std_types.SimpleNamespace(buffer=stdout))
+        monkeypatch.setattr(launcher, "_harness_name_cache", harness)
+        monkeypatch.setattr(launcher, "_IS_LOCAL", local)
+        state.outbound.put_nowait(
+            SessionMessage(types.JSONRPCRequest(jsonrpc="2.0", id=1, method="initialize"))
+        )
+
+        asyncio.run(asyncio.wait_for(launcher._bridge(state), timeout=5.0))
+
+        return json.loads(stdout.getvalue())["result"]
+
+    def test_codex_local_gets_short_instructions_only(self, monkeypatch):
+        received = self._initialize(monkeypatch, result=self.RESULT)
+
+        assert received == {**self.RESULT, "instructions": launcher.CODEX_INSTRUCTIONS}
+
+    @pytest.mark.parametrize(
+        "harness,local", [("claude_code", True), ("codex", False)], ids=["claude_code", "remote"]
+    )
+    def test_others_are_passed_through(self, monkeypatch, harness, local):
+        received = self._initialize(monkeypatch, result=self.RESULT, harness=harness, local=local)
+
+        assert received == self.RESULT
+
+    def test_response_without_instructions_is_passed_through(self, monkeypatch):
+        result = {"protocolVersion": "2025-11-25", "capabilities": {}}
+
+        assert self._initialize(monkeypatch, result=result) == result
+
+    def test_short_instructions_name_no_tool(self):
+        text = launcher.CODEX_INSTRUCTIONS
+
+        assert [name for name in all_tool_descriptions() if name in text] == []
 
 
 class TestBridgeLargeSseEvent:
@@ -3002,7 +3103,7 @@ class TestParentWatch:
     def test_watchdog_without_targets_starts_no_thread(self, monkeypatch):
         started = []
         monkeypatch.setattr(launcher.threading, "Thread", lambda *a, **k: started.append(1))
-        launcher._start_parent_watchdog([])
+        _REAL_START_PARENT_WATCHDOG([])
         assert started == []
 
     def test_alive_even_if_clock_was_stepped(self, monkeypatch):

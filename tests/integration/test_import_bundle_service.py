@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from src.db import get_connection, init_database
-from src.services import import_bundle_service
+from src.services import import_bundle_service, own_rule_writes
 from src.services.activity_service import add_activity, update_activity
 from src.services.export_bundle_service import export_bundle
 from src.services.import_bundle_service import import_bundle
@@ -970,7 +970,8 @@ class TestApplyTags:
         finally:
             conn.close()
 
-        result = import_bundle(bundle["path"], mode="apply")
+        with own_rule_writes.collect() as own_writes:
+            result = import_bundle(bundle["path"], mode="apply")
         assert "error" not in result
 
         conn = get_connection(load_vec=False)
@@ -983,6 +984,9 @@ class TestApplyTags:
             conn.close()
         assert row["notes"] == "incoming line one\n\nincoming line two"
         assert row["notes_updated_at"] is not None
+        # 取り込んだ窓に自分の行を送り返さないための控え
+        assert own_writes == [own_rule_writes.RuleWrite(
+            "tag_notes", "domain:shared-tag", "incoming line one", "incoming line one\n\nincoming line two")]
 
     def test_apply_tag_renames_resolution_redirects_to_local_tag(self, dbs, mock_embedding_server):
         db_a, db_b = dbs
@@ -1442,6 +1446,41 @@ class TestApplyEntityOverrides:
 
 
 class TestApplyRetractedNewEntity:
+    def test_retracted_replacement_from_a_bundle_does_not_close_a_local_warning(self, dbs, mock_embedding_server):
+        """取り下げ済みの決定がバンドルで入り、手元の決定を置き換える印を持っていても、置き換えは効いて
+        いないので、手元の決定の警告を用済みにしない。"""
+        db_a, db_b = dbs
+        _switch_db(db_a)
+        _set_instance("team-a")
+        topic = _topic()
+        base = _decision(topic, decision="Base decision")
+        first = export_bundle(items=[{"type": "topic", "ids": [topic]}, {"type": "decision", "ids": [base]}])
+        newer = _decision(topic, decision="Replacement withdrawn later")
+        add_relation("decision", newer, [{"type": "decision", "ids": [base]}], "supersedes")
+        retract("decision", [newer])
+        second = export_bundle(items=[{"type": "decision", "ids": [base, newer]}])
+
+        _switch_db(db_b)
+        _set_instance("team-b")
+        assert "error" not in import_bundle(first["path"], mode="apply", skip_duplicate_check=True)
+        conn = get_connection(load_vec=False)
+        try:
+            local = conn.execute("SELECT id FROM decisions WHERE decision = 'Base decision'").fetchone()["id"]
+            conn.execute("INSERT INTO warnings (decision_id, role, session_id) VALUES (?, 'writer', 'w')", (local,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = import_bundle(second["path"], mode="apply", skip_duplicate_check=True)
+
+        assert "error" not in result
+        conn = get_connection(load_vec=False)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM decision_supersedes WHERE target_id = ?", (local,)).fetchone()[0] == 1
+            assert conn.execute("SELECT obsolete_at FROM warnings").fetchone()["obsolete_at"] is None
+        finally:
+            conn.close()
+
     def test_apply_creates_retracted_material_without_orphan_fts_row(self, dbs, mock_embedding_server):
         """新規作成でretracted_atを持つエンティティをapplyしても、search_index_ftsに
         search_index側の対応行を持たない孤立行が残らないことを確認する

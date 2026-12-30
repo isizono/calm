@@ -43,6 +43,7 @@ def mark_sections() -> list[Section]:
                 Entry(_mark(K["ask"], YOU), "Your turn: an ask to answer or a task to do"),
                 Entry(_mark(K["live"], RUN), "Running: a session is on it now"),
                 Entry(_mark(K["stalled"], BAD), "Stalled: not moving, no one is on it"),
+                Entry(_mark(K["halted"], BAD), "Session ended: the session holding it stopped"),
                 Entry(_mark(K["external"], EXTERNAL), "Waiting on someone outside"),
                 Entry(_mark(K["dep"], CLAUDE), "Blocked by other work or its children"),
                 Entry(_mark(K["close"], CLAUDE), "Ready to close, or waiting to be judged"),

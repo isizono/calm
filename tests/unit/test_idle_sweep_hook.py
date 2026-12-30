@@ -5,6 +5,7 @@ main()のsleep/now引数を差し替えて時間経過を再現する。DBには
 import io
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -311,3 +312,19 @@ def test_idle_sweep_is_off_unless_listed_in_calm_beta(monkeypatch):
     assert hook.threshold_minutes() == 0
     monkeypatch.setenv("CALM_BETA", "idle-sweep")
     assert hook.threshold_minutes() == hook.DEFAULT_MINUTES
+
+
+def test_transcript_moved_without_since_counts_turn_without_timestamp(tmp_path):
+    # since が無いとき（掃除の基準時刻なし）は、時刻の無い応答も「動いた」と数える
+    path = tmp_path / "t.jsonl"
+    path.write_text(json.dumps({"type": "assistant", "message": {"content": "ok"}}) + "\n", encoding="utf-8")
+    assert hook._transcript_moved(str(path), 0) is True
+
+
+def test_transcript_moved_ignores_turn_older_than_since(tmp_path):
+    # since より前の時刻が付いた応答は、今回のターンの動きとして数えない
+    path = tmp_path / "t.jsonl"
+    old = {"type": "assistant", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "ok"}}
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    since = datetime(2026, 6, 1, tzinfo=UTC).timestamp()
+    assert hook._transcript_moved(str(path), 0, since) is False

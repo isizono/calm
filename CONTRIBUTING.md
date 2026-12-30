@@ -119,10 +119,12 @@ uv run python scripts/lint_doc_cochange.py --base origin/main --head HEAD
 ## Pull Request
 
 - リポジトリへの書き込み権限がない場合は、fork にブランチを push してから PR を作成してください
-- PR 本文は [PR テンプレート](.github/PULL_REQUEST_TEMPLATE.md) の構成（概要・補足・テスト計画・Revert）に沿って書いてください。何を書き何を書かないかは [CLAUDE.md の「PRの書き方」](CLAUDE.md#prの書き方) に従います。要点は、マージを判断する人が読んで分かるように、変更前の振る舞い・何をどう変えたか・なぜ要るか・確かめ方を書くことです
+- PR 本文は [PR テンプレート](.github/PULL_REQUEST_TEMPLATE.md) の構成（概要・補足・呼ばれ方・テスト計画・Revert）に沿って書いてください。何を書き何を書かないかは [CLAUDE.md の「PRの書き方」](CLAUDE.md#prの書き方) に従います。要点は、マージを判断する人が読んで分かるように、変更前の振る舞い・何をどう変えたか・なぜ要るか・確かめ方を書くことです
 - 1 PR は 1 つの目的に絞ってください。大きすぎる PR には CI（PR Size Check）がコメントで知らせます。fork からの PR ではこのコメントが付かないので、手元で `uv run python scripts/pr_size_check.py --local` を実行して確かめてください。途中で別の直したい点に気づいたら、同じ PR に入れずに issue に書いてください
 - CI がすべて通っていることを確認してからレビューを依頼してください。初めて PR を出すときは、メンテナーが CI の実行を承認するまで CI が走りません
 - テストを消すときは、PR 本文に `[test-removal: 理由]` で始まる行を入れてください。CI がテスト関数の消失を検査しています。本文を直すと CI が再実行されます
+- MCP ツールか hook を足すときは、PR 本文の「呼ばれ方」の欄をすべて埋めてください。足しただけで誰にも呼ばれない道具を防ぐためのもので、増えているのに空の欄があると CI（`scripts/check_call_path.py`）が落ちます。CI が見るのは空かどうかだけなので、分からない欄は「分からない」と理由を添えて書いて構いません。足していなければ、この節は消してください
+- 窓を起こす・仕事を渡す・終えるhookや起こし役、応答に知らせを足すmiddlewareを足す・変えるときは、先に `get_handling_table`（正は `src/handling_table.py`）で今の条件を読み、同じ PR で表の行も直してください。hook や middleware の登録と表が食い違うと `tests/unit/test_handling_table.py` が落ちます。待つ時間などの数は、表の `VALUES` だけに書きます
 
 ### レビューと返事
 
@@ -130,6 +132,14 @@ uv run python scripts/lint_doc_cochange.py --base origin/main --head HEAD
 - fork からの PR では、AI によるレビュー（Claude Code Review）は自動では走りません。メンテナーが中身を確認してから手動で起動します
 - レビューで直してほしい点があれば PR にコメントします。直したらコメントで知らせてください
 - 方向が合わない PR は、理由を添えて閉じることがあります。あなたの作業を否定するものではありません
+
+## Release
+
+GitHub release は `.github/workflows/release.yml` が出します。前の release から13日以上たっていて変更があるとき、月曜の定期実行が E2E（`scripts/release_e2e.py`）を通し、通ったら版の minor を1つ上げて公開します。公開を止めたい不具合があるときは、その issue に `release-blocker` ラベルを付けてください。
+
+## 依存の更新
+
+Dependabot の更新PRは、patch と minor なら Test と E2E が通ったあと `.github/workflows/dependabot-merge.yml` が取り込みます。major は自動では取り込みません。取り込みたくない更新PRは閉じてください。
 
 ## AI エージェントと一緒に開発する場合
 

@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any, cast
 
 from src.db import get_connection, inserted_row_id, row_to_dict
+from src.services import write_receipt_service
 from src.services.citations_pure import truncate_keeping_cites
 from src.services.citations_service import (
     apply_and_writeback_conversions,
@@ -217,6 +218,7 @@ def add_topic(
             conn, "topic", topic_id, title=title, description=description
         )
 
+        write_receipt_service.mark_with_conn(conn, [("topic", topic_id)])
         conn.commit()
 
         # タグを取得

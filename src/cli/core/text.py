@@ -359,6 +359,11 @@ def summarize(question: str) -> str:
 _WORK_LABEL_MAX_WIDTH = 24
 
 
+def not_in_inbox_label(count: int) -> str:
+    """受け箱に入らなかった問いの数の見出し。サーバーが気づけた分だけなので「以上」と書く。"""
+    return f"積み漏れ {count}件以上" if count else ""
+
+
 def list_row(
     ask: dict,
     width: int,
@@ -370,7 +375,7 @@ def list_row(
 ) -> str:
     """一覧の1行: 番号・経過・（状態）・何の作業か・何を決めてほしいか。表示幅widthに収める。
 
-    経過は初出からの日数等で出す（時刻より、どれだけ待たせているかが一目で分かるように）。
+    上の数件には、サーバーが付けた並べた理由を添える。経過は初出からの日数等で出す（時刻より、どれだけ待たせているかが一目で分かるように）。
     作業名は長いと要約を押し出すので、表示幅24までで切る。
     """
     head = f"{'▶' if selected else ' '}{mark}#{ask['id_raw']:<4} "
@@ -380,6 +385,8 @@ def list_row(
         head += f"{status_text(ask)} "
     if (ask.get("occurrence_count") or 1) > 1:
         head += f"×{ask['occurrence_count']} "
+    if ask.get("order_reason"):
+        head += f"［{ask['order_reason']}］"
     label = work_label(ask, _WORK_LABEL_MAX_WIDTH)
     if label:
         head += f"【{label}】"
@@ -515,6 +522,8 @@ def ask_body_lines(ask: dict, width: int) -> list[Line]:
         meta += f" ({age})"
     if (ask.get("occurrence_count") or 1) > 1:
         meta += f"  asked {ask['occurrence_count']}x (last {local_time(ask.get('last_seen_at'))})"
+    if ask.get("due_on"):
+        meta += f"  due {ask['due_on']}"
     out.extend(wrap_segments([(meta, DIM)], width))
     blocks = ask.get("blocks") or []
     if blocks:

@@ -102,7 +102,7 @@ def _render_body_from_layers(always_contents: list[str], manifest: list[dict]) -
         )
 
     if manifest:
-        sections.append(_render_manifest_section(manifest))
+        sections.append(render_manifest_section(manifest))
 
     return "\n\n".join(sections) + "\n"
 
@@ -118,7 +118,7 @@ def render_body(conn) -> str:
     return _render_body_from_layers(always_contents, manifest)
 
 
-def _render_manifest_section(manifest: list[dict]) -> str:
+def render_manifest_section(manifest: list[dict]) -> str:
     """intelligently層マニフェストを、独立予算内に選抜して1セクションにレンダリングする。
 
     importance_score降順（呼び出し元のSELECTで整列済み）の先頭からmax_items件を列挙し、

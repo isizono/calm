@@ -4,12 +4,12 @@ version = "1.0.0"
 description = "Claude Codeの記憶を外部DBに保存し、セッション間で知識・決定事項・アクティビティを永続化する"
 requires-python = ">=3.12"
 dependencies = [
-    "fastmcp>=4.2.6,<5",
-    "filelock>=3.24.3",
+    "fastmcp>=4.2.11,<5",
+    "filelock>=4.3.0",
     "httpx2>=2.10.0",
     "psutil>=7.2.2",
     "pyyaml>=6.0",
-    "sentence-transformers>=5,<6",
+    "sentence-transformers>=5.6.0,<6",
     "sqlite-vec>=0.1.6,<0.2",
     "textual>=8.2.8",
     "yoyo-migrations>=9,<10",
@@ -30,7 +30,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.mypy]
-files = ["src", "scripts"]
+files = ["src", "scripts", "hooks"]
 explicit_package_bases = true
 ignore_missing_imports = true
 

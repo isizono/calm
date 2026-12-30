@@ -320,6 +320,14 @@ def detail_lines(
             out.append(session_line(sess))
     if stop.get("reason"):
         out.extend(wrap_segments(parse_inline(stop["reason"]), width, ("  ", NORMAL)))
+    if stop.get("order_reason"):
+        out.extend(wrap_segments([(stop["order_reason"], DIM)], width, ("  ", NORMAL)))
+    if stop.get("human_waits"):
+        waits = stop["human_waits"]
+        rest = f"  +{waits['count'] - 1} more" if waits["count"] > 1 else ""
+        out.extend(wrap_segments([(waits["first"] + rest, HUMAN)], width, ("  Also waiting on you: ", HUMAN)))
+    if stop.get("stale_reason") and stop["stale_reason"] not in (stop.get("reason") or ""):
+        out.extend(wrap_segments([(stop["stale_reason"], DIM)], width, ("  Reason given before it stopped: ", DIM)))
     roots = stop.get("root_causes") or []
     if roots:
         more = (stop.get("root_cause_count") or len(roots)) - len(roots)

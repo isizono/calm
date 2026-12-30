@@ -10,16 +10,20 @@ import difflib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
+from typing import Literal
+
+from sqlite_vec import serialize_float32
 
 from hooks.turn_origin import NONHUMAN_TURN_MARKERS
 from src.db import get_connection, inserted_row_id
+from src.services import embedding_service, feedback_tool_match, write_receipt_service
 from src.services.feedback_rules import (
     PENDING_STUMBLES_SQL,
     ConditionError,
     maintenance_hint,
     override_rate_high,
     parse_condition,
-    tool_matches,
     unresolvable_field_warnings,
     validate_condition,
 )
@@ -154,13 +158,13 @@ def _condition_tool(row: sqlite3.Row) -> str | None:
     return tool if isinstance(tool, str) else None
 
 
-def _needs_attention(row: sqlite3.Row) -> bool:
-    """未処理の躓きがある・一度も配達されていない・押し切りが半分を超えている、のいずれか。"""
-    return (
-        row["pending_stumbles"] > 0
-        or row["delivered_count"] == 0
-        or override_rate_high(row["delivered_count"], row["overridden_count"])
-    )
+# 手入れの目安。get_feedback_entriesのneeds_attentionで1つに絞るときに使う
+Attention = Literal["stumble", "undelivered", "overridden"]
+_ATTENTION: dict[Attention, Callable[[sqlite3.Row], bool]] = {
+    "stumble": lambda row: row["pending_stumbles"] > 0,
+    "undelivered": lambda row: row["delivered_count"] == 0,
+    "overridden": lambda row: override_rate_high(row["delivered_count"], row["overridden_count"]),
+}
 
 
 def _like_pattern(word: str) -> str:
@@ -189,14 +193,15 @@ def get_feedback_entries(
     timing: str | None = None,
     strength: str | None = None,
     tool: str | None = None,
-    needs_attention: bool = False,
+    needs_attention: bool | Attention = False,
 ) -> dict:
     """エントリを引く。
 
     query は空白で区切った語のAND。各語は name・body・ref・condition_json・ノート本文の
     どれかへの部分一致（%と_は文字どおり）。tool はconditionのtoolがその名前に当たる
     エントリ（toolがnullのエントリは含めない）。detail='summary' はノート本文・ref・
-    conditionを省き、件数と手入れの目安だけを返す。
+    conditionを省き、件数と手入れの目安だけを返す。needs_attention はTrueで目安のどれかに
+    当たるもの、目安の名前（_ATTENTION のキー）でその目安に当たるものだけに絞る。
     """
     if detail not in _VALID_DETAILS:
         return _reject("VALIDATION_ERROR", f"detail は {_VALID_DETAILS} のいずれか")
@@ -204,6 +209,8 @@ def get_feedback_entries(
         return _reject("VALIDATION_ERROR", f"timing は {_VALID_TIMINGS} のいずれか")
     if strength is not None and strength not in _VALID_STRENGTHS:
         return _reject("VALIDATION_ERROR", f"strength は {_VALID_STRENGTHS} のいずれか")
+    if not isinstance(needs_attention, bool) and needs_attention not in _ATTENTION:
+        return _reject("VALIDATION_ERROR", f"needs_attention は true か {tuple(_ATTENTION)} のいずれか")
 
     conn = get_connection()
     try:
@@ -227,9 +234,13 @@ def get_feedback_entries(
         sql += " ORDER BY e.name"
         rows = conn.execute(sql, params).fetchall()
         if tool is not None:
-            rows = [r for r in rows if (t := _condition_tool(r)) is not None and tool_matches(t, tool)]
+            hit = feedback_tool_match.run_tool_matches(
+                [t for r in rows if (t := _condition_tool(r)) is not None], tool
+            )
+            rows = [r for r in rows if _condition_tool(r) in hit]
         if needs_attention:
-            rows = [r for r in rows if _needs_attention(r)]
+            checks = list(_ATTENTION.values()) if needs_attention is True else [_ATTENTION[needs_attention]]
+            rows = [r for r in rows if any(check(r) for check in checks)]
 
         ids = [r["id"] for r in rows]
         if detail == "summary":
@@ -257,6 +268,51 @@ def get_feedback_entries(
         }
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 意味の近さで引く（作業を開いた応答に添える）
+# ---------------------------------------------------------------------------
+
+
+def is_on(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT mode FROM feedback_switch WHERE id = 1").fetchone()
+    return row is not None and row["mode"] == "on"
+
+
+def nearest_entries(conn: sqlite3.Connection, text: str, limit: int) -> list[dict]:
+    """文に意味の近い有効な教訓を近い順に返す。埋め込みを作れないとき・教訓が無いときは空。
+
+    近さの下限は置かない（当てはまるかは受け取った側が決める）。埋め込みサーバーの起動は待たない
+    （作業を開く応答が何十秒も遅れるより、教訓が付かない方がよい）。
+    """
+    if conn.execute("SELECT 1 FROM feedback_entries WHERE deleted_at IS NULL LIMIT 1").fetchone() is None:
+        return []
+    embedding = embedding_service.encode_query_without_waiting(text)
+    if embedding is None:
+        return []
+    # 消し損ねた行が混ざっても件数が減らないよう、余分に引いてから有効なものに絞る
+    near = conn.execute(
+        "SELECT rowid, distance FROM feedback_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+        (serialize_float32(embedding), limit * 5),
+    ).fetchall()
+    out = []
+    for hit in near:
+        row = conn.execute(
+            "SELECT id, name, body, ref FROM feedback_entries WHERE id = ? AND deleted_at IS NULL", (hit["rowid"],)
+        ).fetchone()
+        if row is not None:
+            out.append(dict(row))
+    return out[:limit]
+
+
+def note_attached(conn: sqlite3.Connection, entry_ids: list[int]) -> None:
+    """作業を開いた応答に添えた回数を足す。commitは呼び出し側。"""
+    conn.executemany(
+        "UPDATE feedback_entries SET attached_count = attached_count + 1, last_attached_at = CURRENT_TIMESTAMP "
+        "WHERE id = ?",
+        [(i,) for i in entry_ids],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +412,16 @@ def _apply_delete(conn: sqlite3.Connection, name: str, existing, read_mark) -> i
     return existing["id"]
 
 
+def _start_counts_over(conn: sqlite3.Connection, entry_id: int) -> None:
+    """手入れをした（直した・見直した結果を残した）ので、手入れの後の回数をここから数え直す。"""
+    conn.execute(
+        "UPDATE feedback_entries SET reviewed_delivered = delivered_count, reviewed_overridden = overridden_count, "
+        "outcome_stopped = 0, outcome_fixed = 0, outcome_unchanged = 0 WHERE id = ?",
+        (entry_id,),
+    )
+    conn.execute("DELETE FROM feedback_outcome_waits WHERE entry_id = ?", (entry_id,))
+
+
 def _apply_update(
     conn: sqlite3.Connection, name: str, existing, body, ref, strength, timing, condition, read_mark
 ) -> tuple[int, dict]:
@@ -388,6 +454,7 @@ def _apply_update(
            WHERE id = ?""",
         (body, ref, strength, timing, json.dumps(normalized, ensure_ascii=False), existing["id"]),
     )
+    _start_counts_over(conn, existing["id"])
     return existing["id"], normalized
 
 
@@ -442,6 +509,7 @@ def _apply_create(
                WHERE id = ?""",
             (body, ref, strength, timing, condition_json, existing["id"]),
         )
+        _start_counts_over(conn, existing["id"])
         return existing["id"], normalized
 
     cur = conn.execute(
@@ -504,6 +572,13 @@ def _similar_entries(conn: sqlite3.Connection, entry: dict) -> list[dict]:
     return [{"name": n, "body": b, "score": round(sc, 2)} for sc, n, b in scored[:SIMILAR_MAX]]
 
 
+def _indexed_text(row: sqlite3.Row | None) -> tuple | None:
+    """意味の近さの索引に載る中身。載らない（無い・削除済み）ならNone。"""
+    if row is None or row["deleted_at"] is not None:
+        return None
+    return row["name"], row["body"], row["ref"]
+
+
 def write_feedback_entry(
     name: str,
     action: str,
@@ -540,6 +615,8 @@ def write_feedback_entry(
         entry = _row_to_entry(conn, row)
         similar = _similar_entries(conn, entry) if action == "create" else []
         conn.commit()
+        if _indexed_text(existing) != _indexed_text(row):
+            embedding_service.refresh_feedback_embedding(entry_id)
         result: dict = {"ok": True, "entry": entry}
         if normalized is not None:
             warnings = _condition_warnings(normalized, row["timing"])
@@ -584,6 +661,8 @@ def add_feedback_note(name: str, kind: str, body: str) -> dict:
             "INSERT INTO feedback_notes (entry_id, kind, body) VALUES (?, ?, ?)",
             (entry_id, kind, body),
         )
+        if kind == "note":
+            _start_counts_over(conn, entry_id)
         note_row = conn.execute(
             "SELECT id, kind, body, created_at FROM feedback_notes WHERE id = ?", (cur.lastrowid,)
         ).fetchone()
@@ -593,6 +672,7 @@ def add_feedback_note(name: str, kind: str, body: str) -> dict:
             f"SELECT {PENDING_STUMBLES_SQL} AS p FROM feedback_entries e WHERE e.id = ?",
             (entry_id,),
         ).fetchone()
+        write_receipt_service.mark_with_conn(conn, [("feedback_note", note_row["id"])])
         conn.commit()
         result = {
             "ok": True,

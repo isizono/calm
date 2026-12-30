@@ -7,6 +7,8 @@ topicスコープを引き直しつつ、以降追加されたdecision/log/mater
 """
 import sqlite3
 
+from src.services.ask_handover_service import get_line_activity_ids
+
 LOG_TITLE_SNIPPET_LEN = 50
 
 
@@ -14,7 +16,7 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
     """activity_idから差分通知のtopicスコープをその場で引き直す。
 
     スコープは購読状態として保存せず、呼び出しのたびに次の2つの和として計算する。
-      - activity_idから1段の関連にあるtopic
+      - activity_idと、同じ線（goalの親子でつながる木）の終わっていない作業から、1段の関連にあるtopic
       - それらのtopicに関連する、素タグ `board`（namespace=''）の付いたtopic
 
     `board` を別のタグのエイリアスにした場合は、付け替わった先（canonical）のタグを
@@ -27,11 +29,13 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
         topic_idのリスト（重複なし、順不同）。activity_idに直接関連するtopicが
         無ければ空リスト。
     """
+    activity_ids = [activity_id, *get_line_activity_ids(conn, activity_id)]
     rows = conn.execute(
-        """
+        f"""
         WITH direct(topic_id) AS (
             SELECT target_id FROM relations_view
-            WHERE source_type = 'activity' AND source_id = ? AND target_type = 'topic'
+            WHERE source_type = 'activity' AND source_id IN ({",".join("?" * len(activity_ids))})
+              AND target_type = 'topic'
         )
         SELECT topic_id FROM direct
         UNION
@@ -43,7 +47,7 @@ def derive_scope(conn: sqlite3.Connection, activity_id: int) -> list[int]:
                              WHERE b.namespace = '' AND b.name = 'board')
         WHERE rv.target_type = 'topic'
         """,
-        (activity_id,),
+        activity_ids,
     ).fetchall()
     return [row["topic_id"] for row in rows]
 

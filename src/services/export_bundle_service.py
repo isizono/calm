@@ -344,7 +344,7 @@ def _fetch_tag_definitions_with_conn(conn: sqlite3.Connection, tag_strings: set[
     placeholders = " OR ".join("(namespace = ? AND name = ?)" for _ in parsed)
     params = [v for pair in parsed for v in pair]
     rows = conn.execute(
-        f"SELECT namespace, name, notes FROM tags WHERE ({placeholders}) AND notes IS NOT NULL",
+        f"SELECT namespace, name, notes FROM tags WHERE ({placeholders}) AND notes != ''",
         params,
     ).fetchall()
     result = [
@@ -500,6 +500,7 @@ def export_bundle(
     bundle_name: str | None = None,
     include_supersede_targets: bool = False,
     selection: dict | None = None,
+    include_tag_notes: bool = True,
 ) -> dict:
     """確定した候補リストからバンドル(manifest.yaml + エンティティ別mdファイル)を書き出す。
 
@@ -511,13 +512,18 @@ def export_bundle(
             実体をバンドルに同梱する(デフォルトFalse。既定はエッジ情報のみ運ぶ)
         selection: collect_export_candidatesへの入力をverbatimで記録するための任意dict。
             manifest.yamlのselectionフィールドにそのまま書き込まれる(再exportの追跡用)
+        include_tag_notes: Falseのとき、記録に付いたタグのnotesを同梱しない。タグ自体は
+            記録のfrontmatterで運ばれる
 
     親topicの自動同梱: 選択されたdecision/logのbelongs_to先topicは必ずバンドルに含まれる
     (機械規則、ユーザー裁定を経ない)。activityには適用しない(activityは常に明示選択のみ)。
 
     Returns:
         成功時: {"path": str, "bundle_id": str, "counts": {type: n}, "auto_included": [...],
-            "unresolved_refs": [...], "masked_literals": int, "warnings": [...]}
+            "unresolved_refs": [...], "masked_literals": int, "warnings": [...],
+            "tag_notes": [{"tag": str, "chars": int}, ...]}
+            tag_notesは同梱したnotesの一覧(大きい順)。notesは選んだ記録の本文ではなく、
+            本文の参照変換・マスクも通らないため、渡す前に見せられるよう必ず返す
         失敗時: {"error": {"code": ..., "message": ...}}
     """
     err = _validate_items(items)
@@ -836,7 +842,7 @@ def export_bundle(
         all_tag_strings: set[str] = set()
         for tags in tags_by_key.values():
             all_tag_strings.update(tags)
-        tag_definitions = _fetch_tag_definitions_with_conn(conn, all_tag_strings)
+        tag_definitions = _fetch_tag_definitions_with_conn(conn, all_tag_strings) if include_tag_notes else []
 
         bundle_id = f"{instance_id}-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
         exported_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
@@ -865,6 +871,10 @@ def export_bundle(
             "unresolved_refs": unresolved_refs,
             "masked_literals": total_masked,
             "warnings": warnings,
+            "tag_notes": sorted(
+                ({"tag": d["tag"], "chars": len(d["notes"])} for d in tag_definitions),
+                key=lambda d: (-d["chars"], d["tag"]),
+            ),
         }
     except Exception as e:
         logger.error(f"export_bundle failed: {e}")
