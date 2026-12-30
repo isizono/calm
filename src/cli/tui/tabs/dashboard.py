@@ -185,13 +185,16 @@ class DashboardTab(Vertical):
         self._queue = {q.key: q for q in asks + tasks}
         self.plain = not snapshot.integrated
         self.rows("dash-asks").border_title = f"Asks · {len(asks)}"
-        self.rows("dash-asks").set_rows([queue_row(q, width) for q in asks])
+        ask_width = self._room("dash-asks", len(asks), width)
+        self.rows("dash-asks").set_rows([queue_row(q, ask_width) for q in asks])
         self.rows("dash-tasks").border_title = f"Your tasks · {len(recent_tasks) + len(old_tasks)}"
-        task_rows = [queue_row(q, width) for q in recent_tasks]
+        shown = recent_tasks + (old_tasks if self.show_old_tasks else [])
+        task_width = self._room("dash-tasks", len(shown) + (1 if old_tasks else 0), width)
+        task_rows = [queue_row(q, task_width) for q in recent_tasks]
         if old_tasks:
-            task_rows.append(tasks_fold_row(len(old_tasks), self.show_old_tasks, width))
+            task_rows.append(tasks_fold_row(len(old_tasks), self.show_old_tasks, task_width))
             if self.show_old_tasks:
-                task_rows.extend(queue_row(q, width) for q in old_tasks)
+                task_rows.extend(queue_row(q, task_width) for q in old_tasks)
         self.rows("dash-tasks").set_rows(task_rows)
         self._old_tasks = len(old_tasks)
         self._apply_shape(len(asks), len(recent_tasks) + len(old_tasks))
@@ -215,6 +218,13 @@ class DashboardTab(Vertical):
                 self.overview.show_nothing()
         else:
             self.show_key(*self.current)
+
+    def _room(self, name: str, count: int, width: int) -> int:
+        """欄に収まらず縦のスクロールバーが出るときは、その分だけ行を詰める（右端の経過を切らない）。"""
+        rows = self.rows(name)
+        if rows.content_size.height and count > rows.content_size.height:
+            return width - (rows.scrollbar_size_vertical or 1)
+        return width
 
     def _apply_shape(self, asks: int, tasks: int) -> None:
         """統合を使っていないときは、人の作業待ちの欄（空のとき）と統合の鎖を隠し、
@@ -241,8 +251,7 @@ class DashboardTab(Vertical):
         work = self.rows("dash-standalone")
         work.border_title = f"Work · {len(recent)} touched in {STALE_DAYS}d"
         work.empty = f"No work touched in the last {STALE_DAYS} days"
-        if work.size.height and len(recent) > work.size.height:
-            width -= work.scrollbar_size_vertical or 1  # 縦のスクロールバーの分だけ詰める
+        width = self._room("dash-standalone", len(recent), width)
         work.set_rows([standalone_row(a, width) for a in recent])
         return recent[0]["id"] if recent else None
 
