@@ -1,0 +1,113 @@
+name: Dependabot Merge
+
+# Dependabot の更新PRのうち patch と minor を、Test と E2E が通ったら取り込む。major は人が見る。
+# 取り込みには Dependabot secrets の DEPENDABOT_MERGE_TOKEN(このリポジトリだけの PAT。
+# Contents・Pull requests・Workflows の書き込み)を使う。GITHUB_TOKEN で取り込むと main の Test が
+# 起動せず、定期リリースが「Test が通っていない」で止まる。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: dependabot-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  judge:
+    # actor も見るのは、他の人が足した commit を自動で取り込まないため
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merge: ${{ steps.decide.outputs.merge }}
+      ecosystem: ${{ steps.meta.outputs.package-ecosystem }}
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v3
+
+      - name: Decide whether to merge automatically
+        id: decide
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+        run: |
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch | version-update:semver-minor)
+              echo "merge=true" >>"$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "merge=false" >>"$GITHUB_OUTPUT"
+              echo "::notice::自動では取り込みません(update-type: ${UPDATE_TYPE:-不明})"
+              ;;
+          esac
+
+  # Python の依存は、まっさらなインストールと前の版からの更新を実物の embedding で通す
+  e2e:
+    needs: judge
+    if: needs.judge.outputs.merge == 'true' && needs.judge.outputs.ecosystem == 'uv'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+          save-cache: false # 保存は test.yml の doc-gen-drift のみ
+          python-version: "3.12"
+
+      - name: Run release E2E
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          E2E_REQUIRE_MEANING_SEARCH: "1"
+          # 版ごとの venv を uv キャッシュと同じディスクに置く(test.yml の test-pyramid と同じ理由)
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          previous="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+          python3 scripts/release_e2e.py . "$SHA" "$previous"
+
+  merge:
+    needs: [judge, e2e]
+    if: ${{ !cancelled() && needs.judge.outputs.merge == 'true' && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+    env:
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Wait for Test on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result=""
+          for _ in $(seq 80); do
+            result="$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$HEAD_SHA&event=pull_request" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
+            [[ "$result" == completed* ]] && break
+            sleep 30
+          done
+          if [ "$result" != "completed success" ]; then
+            echo "::error::$HEAD_SHA の Test が通っていないので取り込みません: ${result:-実行が見つかりません}"
+            exit 1
+          fi
+
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_MERGE_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Dependabot secrets に DEPENDABOT_MERGE_TOKEN が無いので取り込めません"
+            exit 1
+          fi
+          gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"

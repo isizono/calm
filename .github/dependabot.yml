@@ -6,6 +6,9 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore
+    # 出たばかりの版は自動取り込みに乗せない(セキュリティの更新は待たない)
+    cooldown:
+      default-days: 7
     groups:
       python-minor-patch:
         update-types: [minor, patch]
@@ -16,6 +19,10 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]
+        # major は別のPRにして、minor と patch の自動取り込みを止めない
+        update-types: [minor, patch]

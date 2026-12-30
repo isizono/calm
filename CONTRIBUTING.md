@@ -144,6 +144,10 @@ uv run python scripts/lint_doc_cochange.py --base origin/main --head HEAD
 
 GitHub release は `.github/workflows/release.yml` が出します。前の release から13日以上たっていて変更があるとき、月曜の定期実行が E2E（`scripts/release_e2e.py`）を通し、通ったら版の minor を1つ上げて公開します。公開を止めたい不具合があるときは、その issue に `release-blocker` ラベルを付けてください。
 
+## 依存の更新
+
+Dependabot の更新PRは、patch と minor なら Test と E2E が通ったあと `.github/workflows/dependabot-merge.yml` が取り込みます。major は自動では取り込みません。取り込みたくない更新PRは閉じてください。
+
 ## AI エージェントと一緒に開発する場合
 
 Claude Code などのエージェントを使っての開発を歓迎します。[CLAUDE.md](CLAUDE.md) にエージェント向けの規約があり、人間が書く場合もコミット・ブランチ・PR の書き方は同じです。
