@@ -223,9 +223,11 @@ def test_only_a_question_about_the_same_thing_counts_as_the_rewritten_one(kept, 
 
 def test_blocks_sent_as_text_still_tie_the_question_to_its_work():
     a = work()
-    with pytest.raises(ToolError, match=rf"配列で渡す（blocks=\[{a}\]）"):
-        call("add_ask", question="名前はこれでよいか", tags='["domain:shop"]', blocks=f"[{a}]")
+    sent = {"tags": '["domain:shop"]', "blocks": f"[{a}]", "effects": json.dumps(SHAPE["effects"])}
+    assert "error" in call("add_ask", question=LONG, **sent)
     assert json.loads(rows()[0]["activity_ids"]) == [a]
+    asked = call("add_ask", question="名前はこれでよいか", **sent)["id"]
+    assert sql("SELECT activity_id FROM ask_blocks WHERE ask_id = ?", asked)[0][0] == a
 
 
 def test_a_question_refused_again_later_counts_as_just_refused(window):
