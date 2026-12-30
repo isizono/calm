@@ -272,7 +272,7 @@ def _tail_entries(path: str, offset: int) -> list[dict]:
     return entries
 
 
-def _tool_use_ids(entry: dict) -> set[str]:
+def _tool_use_ids(entry: dict) -> set[str | None]:
     content = (entry.get("message") or {}).get("content")
     if entry.get("type") != "assistant" or not isinstance(content, list):
         return set()
@@ -360,6 +360,7 @@ def _emit(
             harness.emit_permission_decision("deny", SIBLING_DENY)
             return True
         if denied:
+            assert state is not None  # denied は state からしか読まれない
             state.clear_stop_notice_denied()
         if added := more():
             harness.emit_additional_context(added)

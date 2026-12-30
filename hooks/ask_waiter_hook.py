@@ -363,7 +363,9 @@ class _BoardWindows:
 
     def asker_window(self, asker: str | None, asked_from: int | None) -> tuple[bool, int | None]:
         """問いを出した窓が生きているかと、問いが出た作業。"""
-        alive = asker in self.live_ids or self.ledger.get(asker, (None,))[0] in self.live_cli
+        alive = asker is not None and (
+            asker in self.live_ids or self.ledger.get(asker, (None,))[0] in self.live_cli
+        )
         return alive, asked_from
 
     def addressee_window(

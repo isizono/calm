@@ -222,7 +222,7 @@ def _transcript_moved(path: str, offset: int, since: float | None = None) -> boo
             if not _is_turn_entry(raw):
                 continue
             epoch = _entry_epoch(raw) if since is not None else None
-            if epoch is not None and epoch < since:
+            if epoch is not None and since is not None and epoch < since:
                 continue
             return True
         return False
@@ -294,7 +294,7 @@ def main(*, sleep=time.sleep, now=time.time) -> int:
         try:
             transcript_path = data.get("transcript_path")
             path = Path(transcript_path).expanduser() if transcript_path else None
-            if path is None or not path.exists():
+            if not transcript_path or path is None or not path.exists():
                 return 0
             since = time.time()
             offset = path.stat().st_size
