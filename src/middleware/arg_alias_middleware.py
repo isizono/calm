@@ -47,6 +47,7 @@ _LIST_ARGS = {
     "topic_ids", "unlink",
 }
 _DICT_ARGS = {"goal", "resolutions", "selection", "stop_check", "validity", "versions"}
+_JSON_TYPES: dict[str, type] = dict.fromkeys(_LIST_ARGS, list) | dict.fromkeys(_DICT_ARGS, dict)
 
 # get_by_ids の items に文字列で書かれた要素を dict に直す。"decision:123" / "decision#123"
 # と、表示に出る略号の "D#123"（# を落とした "D123" も）を受ける。略号は大文字だけにする
@@ -223,9 +224,7 @@ def _rewrite(tool: str, args: dict[str, Any]) -> None:
                 renamed[right] = wrong
             args.setdefault(right, value)
 
-    json_types: dict[str, type] = {k: list for k in _LIST_ARGS} | {k: dict for k in _DICT_ARGS}
-    if tool == "search":
-        json_types["entity_type"] = list
+    json_types = _JSON_TYPES | ({"entity_type": list} if tool == "search" else {})
     for key in json_types.keys() & args.keys():
         value = args[key]
         if isinstance(value, str) and value.lstrip().startswith(("[", "{")):
