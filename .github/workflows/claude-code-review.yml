@@ -16,7 +16,8 @@ jobs:
     # fork PRをレビューしたい場合はworkflow_dispatchからPR番号を指定して手動起動する。詳細: #645
     # 手動起動のcheckoutは起動時の--refの中身になる。fork PRはデフォルトブランチから起動し、fork由来のコードをsecretsのある環境に取り込まない。ただしPRのdiffはエージェントに読ませるため、起動前にPR内容を確認すること。
     # draft PRは除外する。workflow_dispatchにはpull_requestコンテキストが無いため別扱いにする。
-    if: github.event_name == 'workflow_dispatch' || (!github.event.pull_request.head.repo.fork && !github.event.pull_request.draft)
+    # Dependabot の PR にも同じ secrets が配布されないため除外する。
+    if: github.event_name == 'workflow_dispatch' || (!github.event.pull_request.head.repo.fork && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]')
 
     # Optional: Filter by PR author
     # if: |
