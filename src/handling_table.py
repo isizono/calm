@@ -52,6 +52,8 @@ VALUES: dict[str, Value] = {
     "stop_followup_days": Value(7, "日", "これより古い止める指示は、範囲・再開・返事を運ばない", read_by="both"),
     "stop_agent_days": Value(1, "日", "これより古い止める指示は、手伝い役に見せない", read_by="both"),
     "stop_pace_seconds": Value(180, "秒", "読む道具の前で、止める指示を見に行く間隔", read_by="hook"),
+    "premise_wait_seconds": Value(1, "秒", "道具の前で、読んだ決定の変化をサーバーに聞いて待つ上限", read_by="hook"),
+    "premise_pause_seconds": Value(60, "秒", "サーバーが時間内に返さなかった窓で、読んだ決定の変化を聞かずに置く長さ", read_by="hook"),
     "goal_recheck_hours": Value(6, "時間", "人・外の返事を待つ条件を、確かめ直すよう促すまで", "CALM_GOAL_RECHECK_HOURS"),
     "turn_end_check_from": Value(3, "回目", "記録の有無を、人の何回目の発言から確かめるか", read_by="hook"),
     "turn_end_block_limit": Value(1, "回", "1つの会話で、終わりを止める回数の上限", read_by="hook"),
@@ -292,6 +294,23 @@ ROWS: tuple[Row, ...] = (
         bound_to=("server:src.middleware.warning_middleware:WarningDeliveryMiddleware",),
         works_on=_on(YES, YES, YES, PART),
         gap="起動器を通らない接続のうち、接続のidも無い窓には届かない",
+    ),
+    Row(
+        "premise-changes", "読んだ決定の変化を、読んだ窓へ渡す", HAND,
+        when="窓が読んだ決定が、読んだ後に置き換え・取り下げ・移し替えられた。書き換える道具の前では毎回、"
+             f"読む道具の前では{_v('stop_pace_seconds')}ごとにも見る",
+        hands="古い方と新しい方の題と、それぞれ誰が決めたか。返事は求めない",
+        forbids="同じ変化は1回だけで、道具は拒まない。その窓が自分で変えた決定と、記録だけの窓には出さない。"
+                "手伝い役には、手伝い役が読んだ分だけを出す",
+        evidence="窓ごとの読んだ時の状態（サーバーのメモリだけ。DBには残さない）",
+        runs_by=f"どの道具の応答にも付く知らせと、道具の実行前に動くhook（待つのは{_v('premise_wait_seconds')}まで。"
+                f"返らなければ{_v('premise_pause_seconds')}は聞かない）",
+        bound_to=(
+            "server:src.middleware.premise_middleware:PremiseChangeMiddleware", "hook:PreToolUse:stop_notice_hook.py",
+        ),
+        works_on=_on(YES, YES, PART, PART),
+        gap="サーバーが起動し直すと、読んだ控えは消える（前の呼び出しより後の変化を、読んだか分からない物として1回出す）。"
+            "hookの無いつなぎ方では次のCALMの応答まで届かず、接続のidも無い窓には届かない",
     ),
     Row(
         "stop-notice", "人の止める指示を、作業中の窓と手伝い役へ渡す", HAND,

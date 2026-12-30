@@ -152,6 +152,7 @@ graph TB
 - `src/services/direction_service.py`: `layer:direction`decisionの非ランク網羅列挙。`hint_service`のdirection_overflow判定と`add_decisions`のexisting_direction_decisions/direction_noteの土台
 - `src/services/reask_detection_service.py`: `detect_reask_candidates`のtranscript抽出ロジック
 - `src/services/board_delivery_service.py`: 掲示板の問いへの返事・返事の無い問いの答えの頼み・期限の知らせを、相手の窓の次の応答に1回ずつ載せる（`src/middleware/board_delivery_middleware.py`が応答の先頭に置く）。答えを頼む作業もここで選ぶ。見回りはせず、窓がCALMを呼んだときだけ動く
+- `src/services/premise_service.py`: 窓が読んだ決定の控え（サーバーのメモリだけ）と、読んだ後に置き換え・取り下げ・移し替えられた知らせ。`src/middleware/premise_middleware.py`が次の応答の先頭に、`hooks/stop_notice_hook.py`が`POST /session/premise-changes`で道具の前に出す。答えの出た問いに変わった決定を添え、近い決定を読んだ窓を食い違いの警告の相手探しに渡す
 - `src/services/lost_ask_service.py`: 断られた`add_ask`と、問いの無い人待ちの控え（`lost_asks`）。残す・片づいたか決める・見せる文を作る・数える。応答への出し入れは`src/middleware/lost_ask_middleware.py`
 - `src/services/mechanism_status_service.py`: 仕組みごとの状態（有効か・届くか・届いた数・0件の訳）と手入れする物を、呼ばれたときに組み立てる。`get_mechanism_status`と、1週間に1行の知らせ（`src/middleware/mechanism_notice_middleware.py`）が使う
 - `src/handling_table.py`: 窓を起こす・仕事を渡す・終える条件の表と、待つ時間などの数。手元のhook・起動器・サーバーが数をここから読む。`src/services/handling_table_service.py`が`get_handling_table`で返し、`src/middleware/connection_limits_middleware.py`が窓の最初の応答に、つなぎ方で動かない働きを1行置く。hook・起こし役を作る・直すときは、先にこの表を引き、変えたら表の行も直す（登録と食い違えば`tests/unit/test_handling_table.py`が落ちる）
@@ -204,7 +205,7 @@ Claude Code harnessのhookシグナルを受けてプロセスとして起動す
 | `hooks/stop_hook.py` | Stop（`*`） | transcript差分抽出→events.jsonl追記、check-in判定、人の前の答えとの照らし合わせ、nudge発火判定、heartbeat更新 |
 | `hooks/preblock_hook.py` | PreToolUse（`*`） | tool_inputに含まれる内部ID表記のリテラルをblock（`deny`） |
 | `hooks/ask_recheck_hook.py` | PreToolUse（`AskUserQuestion`） | 聞こうとした問いに、置き換わっていない人の前の答えがあれば1回だけ拒否して見せる |
-| `hooks/stop_notice_hook.py` | SubagentStart・SubagentStop（Claude Codeのみ）、PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。手伝い役（サブエージェント）の道具の前では、親の窓に届けた印を付けずに手伝い役ごとに1回見せ、SubagentStartで手伝い役が動いている印を付け、SubagentStopで消す。範囲が別の範囲か全部に変わった知らせは止める指示として拒否して見せ、範囲を絞った・取り下げた・再開した知らせと相手の返事は、拒否せず文脈として見せる。リモート接続では何もしない |
+| `hooks/stop_notice_hook.py` | SubagentStart・SubagentStop（Claude Codeのみ）、PreToolUse（Claude Codeは書き換えの道具・シェルと`Read`・`Grep`・`Glob`・`WebFetch`・`WebSearch`、Codexは`Bash`・`apply_patch`） | check_in中の作業に届いた人の止める指示と、人の決定との食い違いの警告を1回だけ見せる。止める指示は最初の1回の呼び出しを拒否して見せ、警告は文脈を足すだけ。読む道具の前では、前に確かめてから3分たったときだけDBを見る。手伝い役（サブエージェント）の道具の前では、親の窓に届けた印を付けずに手伝い役ごとに1回見せ、SubagentStartで手伝い役が動いている印を付け、SubagentStopで消す。範囲が別の範囲か全部に変わった知らせは止める指示として拒否して見せ、範囲を絞った・取り下げた・再開した知らせと相手の返事は、拒否せず文脈として見せる。窓が読んだ決定の変化も、手元のサーバーに聞いて文脈として足す（手伝い役の道具の前では聞かない）。リモート接続では何もしない |
 | `hooks/research_nudge_hook.py` | PreToolUse（`WebSearch`・`WebFetch`） | 記録を残さずに調べものを続けたら、次の呼び出しの前に要点を残すよう1回だけ促す（文脈を足すだけで、呼び出しは止めない）。CALMにつながっていない会話・サブエージェント・リモート接続では何もしない。Codexには登録していない（`docs/spec/mcp-tools.md` 4.1aa） |
 | `hooks/deny_nested_bg_hook.py` | PreToolUse（`Bash`） | bgセッションからの`claude --bg`起動（入れ子bg）を拒否 |
 | `hooks/stop_notice_hook.py` | PreToolUse（`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell`） | この窓の作業に届いた人の止める指示を1回だけ見せる。止めなかった書き換えを`hooks/write_tally.py`で数える |

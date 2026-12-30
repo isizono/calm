@@ -270,6 +270,14 @@ class HookState:
     def clear_stop_notice_denied(self) -> None:
         self._delete(self._path("stop_notice_denied"))
 
+    # premise_timeout: 読んだ決定の変化をサーバーに聞いて時間切れになった時刻（hooks/stop_notice_hook.py）
+
+    def get_premise_timeout_at(self) -> int:
+        return self._read_int(self._path("premise_timeout"))
+
+    def set_premise_timeout_at(self, at: float) -> None:
+        self._write(self._path("premise_timeout"), str(int(at)))
+
     # --- write_tally（最後の記録の後の書き換えの数。hooks/write_tally.py） ---
     #
     # DBへまだ写していない分だけを持つ: {activity_id, row_id, pending, files, copied_at}

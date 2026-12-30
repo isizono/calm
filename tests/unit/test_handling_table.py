@@ -155,6 +155,8 @@ def test_hooks_and_the_server_read_the_numbers_from_the_table():
         "unattended_delay_minutes": [unattended_pickup.DELAY_SECONDS // 60],
         "unattended_per_day": [unattended_pickup.MAX_ITEMS_PER_DAY],
         "stop_pace_seconds": [stop_notice_hook._PACE_SEC],
+        "premise_wait_seconds": [stop_notice_hook._PREMISE_TIMEOUT_SEC],
+        "premise_pause_seconds": [stop_notice_hook._PREMISE_PAUSE_SEC],
         "stop_followup_days": [stop_notice_service.ACTIVE_DAYS],
         "stop_agent_days": [stop_notice_service._AGENT_STOP_DAYS],
         "touch_grace_days": [oneoff_autoclose_service.TOUCH_GRACE_DAYS],

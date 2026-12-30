@@ -25,7 +25,7 @@ from collections.abc import Collection
 
 from src import config
 from src.handling_table import amount
-from src.services import instruction_scope_service, signal_service
+from src.services import instruction_scope_service, premise_service, signal_service
 from src.services.ask_handover_service import get_line_activity_ids, live_session_rows
 from src.services.breach_service import activity_for_session
 
@@ -45,6 +45,7 @@ WAKE_DAYS = amount("pickup_days")
 # （道具1回の実行はふつうこれより短い）
 QUIET_SECONDS = 600
 OUTSIDE_LINE_LIMIT = 3
+READER_LIMIT = 3
 # 記録の近さだけで見つけた相手の外れが多いとき、いちばん近い相手だけに絞る
 NARROWED_LIMIT = 1
 NARROW_MIN_JUDGED = 10
@@ -159,10 +160,13 @@ def find_partners(
     supersedes: list[int] | None = None,
     known: Collection[int] = (),
     report: dict | None = None,
-) -> dict[int, str]:
+    *,
+    readers: bool = False,
+) -> dict[int, str | None]:
     """Xと食い違うかもしれない、終わっていない作業（書いた窓の作業は除く）と、見つけた条件（match_kind）。
 
-    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（near_limit 件まで）。
+    同じ線の作業 ∪ Xが置き換える決定の作業 ∪ 線の外で記録がXに近い作業（near_limit 件まで）
+    ∪ readers なら、Xに近い決定を読んだ生きている窓の作業（3件まで。match_kind は残さず、外れの率に数えない）。
     Xの効く範囲の外の作業は、置き換える決定の作業を除いて相手にしない。
     known の作業は相手にしない（照らし直すとき、もう欄のある作業を除く）。report を渡すと、記録の近さで探せなかった
     （unsearched）か、上限で切って見ていない作業の数（cut。外れが多くて絞ったときは数えない）を入れる。
@@ -173,9 +177,9 @@ def find_partners(
     # 1つの作業に限った指示は、ほかの線の外の作業とは食い違わないので、記録の近さでは探さない
     one_work = scope is not None and scope["scope"] == "activity"
     report.update(unsearched=embedding is None and not one_work, cut=0)
-    partners: dict[int, str] = {}
+    partners: dict[int, str | None] = {}
 
-    def take(kind: str, ids: list[int], limit: int | None = None) -> None:
+    def take(kind: str | None, ids: list[int], limit: int | None = None) -> None:
         n = 0
         for aid in _open_activities(conn, [i for i in ids if i not in exclude and i not in partners]):
             if limit is not None and n >= limit:
@@ -206,6 +210,11 @@ def find_partners(
         ordered = [i for i in ordered if i not in elsewhere]
         limit = near_limit(conn)
         take("near", ordered, limit)
+        if readers:
+            who = premise_service.readers_of(r["id"] for r in near if r["type"] == "decision")
+            read_by = [r[1] for r in live_session_rows(conn) if r[0] in who and r[1] is not None]
+            elsewhere = instruction_scope_service.in_other_repo(conn, scope, read_by)
+            take(None, [i for i in read_by if i not in elsewhere], READER_LIMIT)
         if limit == OUTSIDE_LINE_LIMIT:
             report["cut"] = len(_open_activities(conn, [i for i in ordered if i not in exclude and i not in partners]))
     return partners
@@ -350,7 +359,9 @@ def open_for_decision(
     settle_silent(conn)
     writer_activity = activity_for_session(conn, writer_session_id)
     writer_window = window_kind(conn, writer_session_id)
-    partners = find_partners(conn, decision_id, writer_activity, embedding, supersedes, report=report)
+    partners = find_partners(
+        conn, decision_id, writer_activity, embedding, supersedes, report=report, readers=human_voice
+    )
     if not partners:
         return []
     if human_voice and supersedes:
@@ -377,7 +388,7 @@ def open_for_decision(
 
 
 def add_partner_rows(
-    conn: sqlite3.Connection, decision_id: int, partners: dict[int, str], *, human_voice: bool, writer_session_id: str | None
+    conn: sqlite3.Connection, decision_id: int, partners: dict[int, str | None], *, human_voice: bool, writer_session_id: str | None
 ) -> list[str]:
     """相手の作業ごとに返事の欄を置き、作業の題を返す。"""
     # 相手の欄は人の声の決定でだけ相手に届け、数える。印の無い決定では書いた窓に相手を見せるためだけに置く

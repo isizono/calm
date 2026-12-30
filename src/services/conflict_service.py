@@ -14,7 +14,11 @@ import logging
 import sqlite3
 
 from src.handling_table import amount
-from src.services import instruction_scope_service, warning_service
+from src.services import (
+    instruction_scope_service,
+    premise_service,
+    warning_service,
+)
 from src.services.breach_service import activity_for_session
 from src.services.near_decision_service import decided_by, may_replace
 from src.services.tag_service import get_effective_tags_batch_by_ids
@@ -649,7 +653,12 @@ def take_lines(conn: sqlite3.Connection, session_id: str) -> list[str]:
                 (session_id, pair["id"]),
             )
             # 届く前に決定が置き換わったか、返事が変わっていれば、古い結果は見せない
-            if pair["notice_verdict"] == "supersede" or _is_open(conn, pair):
+            if pair["notice_verdict"] == "supersede":
+                # 読んだ決定の変化として、もうこの窓に知らせた置き換えは重ねない
+                shown = premise_service.knows_replacement(session_id, pair["earlier_decision_id"], pair["later_decision_id"])
+            else:
+                shown = not _is_open(conn, pair)
+            if not shown:
                 lines.append(_notice_line(conn, pair))
             continue
         due = conn.execute(

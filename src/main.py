@@ -9,6 +9,7 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +41,7 @@ from src.infra.session_identity import (
     RESEND_AGENT_ID,
     RESEND_SUBAGENT_ID,
     current_agent_id,
+    delivery_key,
     get_bridge_session_id,
     get_caller_session_id,
     is_main_window_call,
@@ -84,6 +86,7 @@ from src.services import (
     overview_service,
     pin_service,
     precedent_pull_service,
+    premise_service,
     previous_window_service,
     reask_detection_service,
     record_only,
@@ -569,6 +572,15 @@ from src.middleware.board_delivery_middleware import (  # noqa: E402
 )
 
 mcp.add_middleware(BoardDeliveryMiddleware())
+
+# 窓が読んだ決定が読んだ後に変わったら、次の応答の先頭に一度置く middleware を登録する
+# （警告・掲示板の知らせより内側に置き、それらを上に残す。食い違いの結果の行は、ここで知らせた置き換えを重ねない）
+from src.middleware.premise_middleware import (  # noqa: E402
+    PremiseChangeMiddleware,
+    ints_in,
+)
+
+mcp.add_middleware(PremiseChangeMiddleware())
 
 # 書き換わった決まりの変わった行を、開いたままの窓の応答の先頭に一度置く middleware を登録する
 # （警告より内側に置き、警告を一番上に残す）
@@ -3327,6 +3339,14 @@ def get_asks(
             result["stats"]["not_in_inbox"] = not_in_inbox
         for ask in result.get("asks", []):
             _drop_null_ask_fields(ask)
+        # 回答済みの問いと、番号で名指しした問い（答えの知らせから読みに来る）にだけ足す
+        given = [
+            a for a in result.get("asks", [])
+            if a.get("status") == "answered" or (ids and a.get("status") == "promoted")
+        ]
+        if given:
+            with contextlib.closing(get_connection(load_vec=False)) as conn:
+                premise_service.attach_to_answers(conn, given, delivery_key(get_caller_session_id()))
     return coverage_line.for_list(
         result, "asks",
         filters=[
@@ -4197,6 +4217,31 @@ async def session_register(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+@mcp.custom_route("/session/premise-changes", methods=["POST"])
+async def session_premise_changes(request: Request) -> JSONResponse:
+    """この会話の窓が読んだ決定の、まだ知らせていない変化の文を渡す。渡したものは知らせ済みになる。
+
+    書き換えの道具の前のhook（hooks/stop_notice_hook.py）が呼ぶ。読んだ決定の控えはこのサーバーの
+    メモリにしか無いので、DBを直接読むhookからは分からない。deadline（UNIX時刻の秒）を過ぎていたら
+    hookはもう待っていないので、知らせ済みにせず何も渡さない。
+    """
+    origin_error = _check_origin(request)
+    if origin_error is not None:
+        return origin_error
+    cli_session_id = await _read_string_field(request, "cli_session_id")
+    if isinstance(cli_session_id, JSONResponse):
+        return cli_session_id
+    deadline = (await request.json()).get("deadline")
+    if isinstance(deadline, (int, float)) and time.time() > deadline:
+        return JSONResponse({"text": None})
+    try:
+        with contextlib.closing(get_connection(load_vec=False)) as conn:
+            return JSONResponse({"text": premise_service.take_before_write(conn, cli_session_id)})
+    except Exception:
+        logger.exception("session_premise_changes failed")
+        return JSONResponse({"text": None}, status_code=500)
+
+
 @mcp.custom_route("/session/unregister", methods=["POST"])
 async def session_unregister(request: Request) -> JSONResponse:
     """セッション解除エンドポイント
@@ -4290,6 +4335,8 @@ def _settle_after_resend(message: CallToolRequestParams, result: ToolResult, sen
                 with contextlib.closing(get_connection(load_vec=False)) as conn:
                     research_service.mark_saved(conn, caller)
                     conn.commit()
+                    if caller is not None:
+                        premise_service.settle_resent(conn, caller, ints_in(message.arguments))
         if message.name in SETTLING_TOOLS:
             with contextlib.closing(get_connection(load_vec=False)) as conn:
                 if tidy_service.record_outcomes_with_conn(conn, caller):

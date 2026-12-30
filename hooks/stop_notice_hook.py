@@ -32,6 +32,10 @@ Codex にも登録している（.codex/hooks.json）。Codex は読むのも書
 
 書き換えの呼び出しなら、そのファイルのあるgitの作業ツリーも控える（hooks/touched_folders.py）。
 拒否しなかった書き換えは、最後の記録の後の書き換えとして数える（hooks/write_tally.py）。
+
+この窓が読んだ決定が、読んだ後に置き換え・取り下げ・移し替えられた知らせも同じ口で見せる（文脈を足すだけ）。
+読んだ決定の控えはサーバーのメモリにしか無いので、手元のサーバーに聞く。サーバーがいなければ何も出さない。
+手伝い役の道具の前では聞かない。
 """
 from __future__ import annotations
 
@@ -41,6 +45,7 @@ import pathlib
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 
 _PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
@@ -184,6 +189,48 @@ def _agent_notice(cli_session_id: str, state: HookState, seen: dict) -> tuple[st
     return "\n".join(lines), bool(fresh or widened)
 
 
+_PREMISE_TIMEOUT_SEC = amount("premise_wait_seconds")
+# サーバーが時間内に返さなかった後、書き換えのたびに待たされないよう、この間は聞かない
+_PREMISE_PAUSE_SEC = amount("premise_pause_seconds")
+
+
+def take_premise_changes(cli_session_id: str | None) -> str | None:
+    """この会話の窓が読んだ決定の、まだ知らせていない変化の文をサーバーから取る。無ければ None。
+
+    待つのをやめた後にサーバーが知らせ済みにすると、誰も見ないまま消える。待つ期限を渡し、過ぎていたら
+    サーバーは何も取り出さない。
+    """
+    if not cli_session_id or is_remote_connection():
+        return None
+    state = HookState(cli_session_id)
+    if time.time() - state.get_premise_timeout_at() < _PREMISE_PAUSE_SEC:
+        return None
+    import http.client
+    import json
+    import urllib.request
+
+    from src.http_config import HTTP_HOST, HTTP_PORT
+    from src.infra.loopback_http import NO_PROXY_OPENER
+
+    request = urllib.request.Request(
+        f"http://{HTTP_HOST}:{HTTP_PORT}/session/premise-changes",
+        data=json.dumps(
+            {"cli_session_id": cli_session_id, "deadline": time.time() + _PREMISE_TIMEOUT_SEC}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with NO_PROXY_OPENER.open(request, timeout=_PREMISE_TIMEOUT_SEC) as response:
+            answer = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        # つなぐ途中の時間切れは URLError に包まれて届く
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            state.set_premise_timeout_at(time.time())
+        return None
+    text = answer.get("text") if isinstance(answer, dict) else None
+    return text if isinstance(text, str) else None
+
+
 # 拒否の文は窓に「PreToolUse:Edit hook error: …」の見出しで出るので、頭で故障ではないと言う
 DENY_HEAD = "これは道具の故障ではなく、人の指示です。人の言葉を届けるために、この呼び出しを1回だけ止めました。\n"
 SIBLING_DENY = (
@@ -299,8 +346,14 @@ def _agent_transcript(data: dict, agent_id: str) -> str | None:
     return str(path) if path.is_file() else None
 
 
-def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: bool) -> bool:
-    """見せる文を出し、この呼び出しを拒否したらTrue。stop は人の止める指示を含むか。出す文が無ければ、拒否した呼び出しと同じ応答の残りかだけを見る。"""
+def _emit(
+    harness, state: HookState | None, data: dict, text: str | None, stop: bool,
+    more: Callable[[], str | None] = lambda: None,
+) -> bool:
+    """見せる文を出し、この呼び出しを拒否したらTrue。stop は人の止める指示を含むか。出す文が無ければ、拒否した呼び出しと同じ応答の残りかだけを見る。
+
+    more は、拒否しないと決まってから取りに行く文（取ると知らせ済みになるので、拒否する呼び出しでは取らない）。
+    """
     if text is None:
         denied = state.get_stop_notice_denied() if state else None
         if denied and _same_response(denied, data):
@@ -308,7 +361,10 @@ def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: 
             return True
         if denied:
             state.clear_stop_notice_denied()
-        harness.emit_empty()
+        if added := more():
+            harness.emit_additional_context(added)
+        else:
+            harness.emit_empty()
         return False
     if stop and env_get("CALM_STOP_NOTICE_MODE", "deny").lower() == "deny":
         offset = _transcript_size(data.get("transcript_path"))
@@ -324,7 +380,7 @@ def _emit(harness, state: HookState | None, data: dict, text: str | None, stop: 
         harness.emit_permission_decision("deny", DENY_HEAD + text)
         return True
     # 拒否するのは人の止める指示だけ（相手宛ての警告と、止める知らせの続きは文脈を足すだけ）
-    harness.emit_additional_context(text)
+    harness.emit_additional_context("\n".join(t for t in (text, more()) if t))
     return False
 
 
@@ -394,7 +450,7 @@ def _notify(harness, data: dict) -> bool:
         return False
     items, followups, stop = take_items(cli_session_id)
     text = _render(items, followups) if items or followups else None
-    return _emit(harness, state, data, text, stop)
+    return _emit(harness, state, data, text, stop, lambda: take_premise_changes(cli_session_id))
 
 
 if __name__ == "__main__":

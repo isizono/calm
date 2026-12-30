@@ -119,7 +119,9 @@ def _recheck(
         "SELECT activity_id FROM warnings WHERE decision_id = ? AND role = 'partner' AND activity_id IS NOT NULL", (decision_id,)
     )]
     report: dict = {}
-    partners = warning_service.find_partners(conn, decision_id, writer_activity, embedding, known=known, report=report)
+    partners = warning_service.find_partners(
+        conn, decision_id, writer_activity, embedding, known=known, report=report, readers=human_voice
+    )
     if report["cut"]:
         conn.execute("UPDATE conflict_rechecks SET cause = 'cut' WHERE decision_id = ?", (decision_id,))
     else:
