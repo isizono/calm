@@ -31,6 +31,8 @@ export CALM_ALLOWED_USERS="your-github-username"  # カンマ区切りで複数�
 
 `CALM_ALLOWED_USERS`に含まれないGitHubユーザーはOAuth認証後にアクセスが拒否される。
 
+サーバーが受け付けるのは、localhostと`CALM_BASE_URL`のホスト宛のリクエストだけである。それ以外のホスト名で届いたリクエストには421を返す。別のホスト名でも受けるときは`FASTMCP_HTTP_ALLOWED_HOSTS='["other.example.com"]'`で足す。
+
 ### 4. Cloudflare Tunnelのセットアップ
 
 ```bash

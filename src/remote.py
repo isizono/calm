@@ -8,7 +8,7 @@ MCP指示文はmountでは引き継がれないため、main.pyと同じbuild_in
 環境変数:
     GITHUB_CLIENT_ID: GitHub OAuth AppのClient ID
     GITHUB_CLIENT_SECRET: GitHub OAuth AppのClient Secret
-    CALM_BASE_URL: 公開URL（例: https://cc-memory.example.com）
+    CALM_BASE_URL: 公開URL（例: https://cc-memory.example.com）。このホスト宛のリクエストを受け付ける
     CALM_ALLOWED_USERS: 許可するGitHubユーザー名（カンマ区切り、例: "alice,bob"）
     CALM_REMOTE_PORT: リモートサーバーのポート（デフォルト: 8001）
 
@@ -18,7 +18,10 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
 
@@ -128,6 +131,32 @@ def create_remote_server() -> FastMCP:
     return remote
 
 
+def _public_url_guard(base_url: str) -> dict[str, Any]:
+    """公開URLのホストと自分のOriginを、fastmcpのHost/Origin検査に通す引数を返す。
+
+    localhostで待ち受けるサーバーに対して、fastmcpはlocalhost以外のHostヘッダを421で断る。
+    トンネルやリバースプロキシは公開ホスト名をそのまま渡すので、許可しないと外から1つもつながらない。
+    明示した引数は環境変数 FASTMCP_HTTP_ALLOWED_* を上書きするため、その値も引き継ぐ。
+    """
+    url = urlsplit(base_url)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise SystemExit(f"CALM_BASE_URL は https://ホスト名 の形で書いてください: {base_url}")
+    settings = fastmcp.settings
+    return {
+        "allowed_hosts": [*(settings.http_allowed_hosts or []), url.hostname],
+        "allowed_origins": [*(settings.http_allowed_origins or []), f"{url.scheme}://{url.netloc}"],
+    }
+
+
+def _serve(server: FastMCP) -> None:
+    server.run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=REMOTE_PORT,
+        **_public_url_guard(_require_calm_env("CALM_BASE_URL")),
+    )
+
+
 def _start_staleness_watchdog() -> None:
     """古い版のまま動き続けないよう、手元サーバーと同じ陳腐化検知を回す。
 
@@ -167,4 +196,4 @@ if __name__ == "__main__":
     server = create_remote_server()
     _start_staleness_watchdog()
     logger.info(f"Starting remote server on port {REMOTE_PORT}")
-    server.run(transport="streamable-http", host="127.0.0.1", port=REMOTE_PORT)
+    _serve(server)

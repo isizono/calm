@@ -21,12 +21,7 @@ from datetime import UTC, datetime
 
 from src.config import HEARTBEAT_TIMEOUT_MINUTES, SNOOZE_DURATION_DAYS
 from src.db import get_connection, row_to_dict
-from src.services import (
-    ask_service,
-    fix_check_service,
-    human_queue,
-    wait_evidence_service,
-)
+from src.services import ask_service, human_queue, wait_evidence_service
 from src.services.activity_service import REAL_STATUSES
 from src.services.readable_id import strip_entity_id_inplace
 from src.services.tag_service import get_entity_tags_batch
@@ -568,7 +563,6 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
         stalled = _collect_stalled_with_conn(conn, limit=limit, hb_min=hb_min, now=now_str)
         recently_done = _collect_recently_done_with_conn(conn, days=days, limit=limit, now=now_str)
         backlog = _collect_backlog_with_conn(conn, hb_min=hb_min, now=now_str)
-        fix_checks = fix_check_service.summary(conn, now)
     except Exception as e:
         return {"error": {"code": "DATABASE_ERROR", "message": str(e)}}
     finally:
@@ -595,5 +589,4 @@ def get_overview(days: int = DEFAULT_DAYS, limit: int = DEFAULT_LIMIT) -> dict:
         "recently_done": recently_done,
         "awaiting_human": awaiting_human,
         "backlog": backlog,
-        **({"fix_checks": fix_checks} if fix_checks else {}),
     }

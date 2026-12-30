@@ -245,8 +245,6 @@ def _block_fixes(conn: sqlite3.Connection, args: dict, activity_ids: list[int]) 
         return [f"{remove}blocksに、答えを待つ作業のidを入れる（{where}）"]
     if all(status == "completed" for status in existing.values()):
         return [f"{remove}blocksの作業がどれも完了済み。続きの作業を1件入れるか、作業を開き直す"]
-    if not isinstance(blocks, list):
-        return [f"blocksを文字列でなく配列で渡す（blocks={sorted(existing)}）"]
     return [remove.rstrip("。")] if remove else []
 
 

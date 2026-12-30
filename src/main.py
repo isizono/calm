@@ -69,7 +69,6 @@ from src.services import (
     export_candidate_service,
     feedback_service,
     first_write_service,
-    fix_check_service,
     goal_service,
     habit_projection,
     habit_service,
@@ -491,7 +490,7 @@ def run_startup_tasks(*, heal_habit_projection: bool) -> None:
 
     try:
         with contextlib.closing(get_connection(load_vec=False)) as conn:
-            fix_check_service.record_startup(conn, _SERVER_ROOT, checkin_notices_service.server_version)
+            validity_service.record_startup_version(conn, checkin_notices_service.server_version)
     except Exception:
         logger.exception("failed to record the running version")
 
@@ -2924,36 +2923,6 @@ def reply_warning(warning_id: int, verdict: str, reason: str, against: int | Non
     if filed.get("state") == "filed":
         conflict_service.embed_question(filed["ask_id"])
     return result
-
-
-@mcp.tool()
-def check_fixes(
-    name: str | None = None,
-    result: Literal["worked", "not_working", "not_applicable", "not_yet"] | None = None,
-    note: str | None = None,
-) -> dict:
-    """Choose: check_inやget_overviewに、動いたか確かめる直しの件数が出たとき（check shipped fixes）。
-
-    引数なしで一覧（見る跡と試し方つき）。確かめたら1件ずつname・result・note（見たもの）で残す。
-    """
-    with contextlib.closing(get_connection(load_vec=False)) as conn:
-        if name is None and result is None and note is None:
-            listed = fix_check_service.list_open(conn)
-            conn.commit()
-            return coverage_line.for_list(
-                listed, "checks", filters=["確かめる番のものだけ"],
-                next_page="残りは次に知らせを受けた窓が確かめる", zero_step=None,
-            )
-        if name is None:
-            return {"error": {"code": "VALIDATION_ERROR", "message": "結果を残すには name も渡す"}}
-        try:
-            out = fix_check_service.record_result(conn, name, result, note, get_caller_session_id())
-        except ValueError as e:
-            return {"error": {"code": "VALIDATION_ERROR", "message": str(e)}}
-        except LookupError as e:
-            return {"error": {"code": "NOT_FOUND", "message": str(e)}}
-        conn.commit()
-    return out
 
 
 # ----------------------------

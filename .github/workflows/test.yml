@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     # edited を含めるのは、CI fail 後に PR 本文へ例外マーカー
-    # ([no-schema-shape-change] 等) や「呼ばれ方」の欄を追記したり、題を直したりしたとき lint-docs を再実行させるため。
+    # ([no-schema-shape-change] 等) や「呼ばれ方」の欄を追記したとき lint-docs を再実行させるため。
     types: [opened, synchronize, reopened, edited]
 
 # 同一PRへの連続pushで古いrunを止める。PR本文の編集(edited)は別groupにし、
@@ -89,18 +89,6 @@ jobs:
           git show HEAD^1:scripts/check_call_path.py > "$tmp/check_call_path.py" \
             || cp scripts/check_call_path.py "$tmp/check_call_path.py"
           python3 "$tmp/check_call_path.py" --base HEAD^1 --head HEAD
-
-      - name: Check fixes ship with a way to see them working
-        env:
-          CALM_PR_TITLE: ${{ github.event.pull_request.title }}
-          CALM_PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          # 上の検査と同じく base 版の検出器で判定し、base にまだ無いときだけ PR 側の版で代用する
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          git show HEAD^1:scripts/check_fix_check.py > "$tmp/check_fix_check.py" \
-            || cp scripts/check_fix_check.py "$tmp/check_fix_check.py"
-          python3 "$tmp/check_fix_check.py" --base HEAD^1 --head HEAD
 
   pre-commit:
     runs-on: ubuntu-latest

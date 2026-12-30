@@ -119,7 +119,7 @@ tag notesの指定セクションを資材へ逐語退避し、notesを縮小す
 - `env`: `{tag_notes, subjects, hints, coverage, session, flow_guide, server_version, alerts, nearby_sessions, dashboard, notices}`。`server_version`は動いているサーバーの版（プラグインなら配置された版の名、gitのチェックアウトなら起動時のcommitの短い番号）。`subjects`はこの作業につながった機械・repoとタグが対応する対象の現行の事実（`{items, more?}`、確認から30日超・出典取り下げには`check`が付く）。セッション内でcheck_inを初めて呼んだときのみ`flow_guide`（コンテキスト取得の手がかり）も含まれる
 
 
-`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ（まだ動いていない直しの件数つき）、動いたか確かめる直しの件数（2.41節）、自動で閉じたアクティビティ、溜まった片付けの1件（4.1ad節）、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
+`env.alerts`はDBの行数の異常減少の警告文で、異常が続く間はcheck_inのたびに入る（ヘルスチェックを走らせるのは、サーバー起動時、呼び出し元を特定できるときはその最初のcheck_in、前回が異常だったとき、定期スナップショットの取得間隔を過ぎたとき）。自動クローズは、いまcheck_inしているアクティビティを対象にしない。`env.dashboard`（アクティビティ一覧の表示用markdown）と`env.notices`（open ask・回答済み未捌きask、未トリアージのシグナル（ツール引数の渡し間違いは数えず、`audit_workflow`の`tool_misuse`だけで集計する）、検索の劣化、稼働サーバーの版ずれ、自動で閉じたアクティビティ、溜まった片付けの1件（4.1ad節）、ベータの改善案の案内）は、同じ呼び出し元セッションの最初のcheck_inにだけ付く。呼び出し元を特定できない（識別ヘッダを送らないクライアント）ときは毎回付き、サブエージェントの呼び出しには付かない。3キーは全体予算の外で足し、`dashboard`と`notices`はそれぞれ`CALM_INJECTION_BUDGET_*`の上限で切る（`alerts`は切らない）。`add_activity(check_in=True)`の`check_in_result`にも同じように付く。
 `env.nearby_sessions`は、セッション台帳（`sessions`）で生きている他のセッションを最大5件、check_inのたびに付ける（全体予算の外。サブエージェントの呼び出しには付けず、該当が無ければキーを省く）。生きているとは、閉じておらず、起動器の心拍と最後のツール呼び出しの新しい方が1時間以内であること。台帳の列だけで決めるので、Codexやリモート接続のセッションも同じ扱いで載る。並びは、このactivityにcheck_inしている（`relation: "same_activity"`）→ このactivityと同じトピックか1段relatedなトピックの作業（`"near_topic"`）か、目印の一致（`reasons`）がある → その他、同じ段の中は最後に動いたのが新しい順。goalの条件の束縛でつながるorchの親子（このactivityの親、親の他の子、このactivityの子）にいるセッションは出さない。各件は`{harness, host, activity_title, idle_min, alias?, relation?, reasons?, activity_id_raw?}`で、`alias`は`get_sessions`と同じ別名（作業にcheck_inしていないセッションには付かない）、`reasons`は目印の強い・中くらいの一致を短い文で並べたもの（同じ外部リソース・同じエラー・同じファイルの重なり・同じブランチ。知らせの1日の上限を超えて届けなかった強い一致もここに出る。`docs/spec/db-schema.md`の`session_notes`節）、`idle_min`は最後に動いて（ツール呼び出しかcheck_in。起動器の心拍は数えない）からの分（動いた記録が無ければnull）。harness・hostは起動器が登録で申告した値で、申告の無い接続はnull。呼び出し元自身の行は出さず、セッションの識別子は載せない。
 
 **共有意識の知らせ（全ツール共通）**: 呼び出し元のセッション宛てに、同じものを触っている別のセッションの知らせ（`session_notes`）が積まれていれば、応答の末尾に1件1〜2行のテキストを足し、`structured_content.shared_awareness`にも同じものを`[{text, harness, host, activity_title, kind, label, idle_min, peer_active, urgent}]`で入れる。例: 「共有意識: Codexのセッション（mac-mini）が「見回りの試走」で同じファイル2件（src/work_board/patrol.py ほか）を変更中。12分前に動いた。中身はその作業の記録へ。」。障害の対応が重なった急ぎの知らせ（`urgent`）は両方のセッションに届き、2行目で、どちらが続けるかを相手のセッションと決めてログに残すよう促す（人の受け箱には積まない）。1回の応答に2件まで、急ぎを除いて1セッション1日5件まで。内部の識別子は出さない。サブエージェントの呼び出しには載せず、親の呼び出しで届く。接続IDの無い呼び出し元には、`check_in`の応答でだけ、作業・日付ごとに1回渡す。積み方・届け方は`docs/spec/db-schema.md`の`session_notes`節。
@@ -296,7 +296,6 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 - `recently_done`: completedかつ更新日時が`days`日以内。完了時刻カラムは無く更新日時での近似なので、完了後にタグ等を編集すると再浮上する。件数を「今週の完了数」として語らないこと。
 - `awaiting_human`: `human_waiting`は本人が答える件数（作業ボード・askの一覧と同じ数。4.1z）。人待ちの正本はgoalの人の条件なので、openのaskのうち人待ちの条件に束縛されていないもの（メタask・goalの無い作業のask）だけを`items`に返す。条件に束縛されたaskの待ちは、条件として下の`goal_human_*`に出し、項目に答えるためのaskのid（`ask.id_raw`）を添える。kind="meta"のaskは`limit`に関わらず必ず含まれる（非メタのみ`limit`で切り詰める）。回答済み未トリアージのものは`triage_pending_count`（件数）と`triage_pending_items`（question付き、metaは同様に必ず含む）で返す。未判定のgoalの、担い手がhumanでopenの条件（回答済みで振り分け前のaskに束縛されたものは、答えが出ていて振り分けを待つだけなので除く。そのaskは`triage_pending_items`に出る）を、`goal_human_waiting`（未完了activityに紐づくもの）と`goal_human_stale`（紐づくactivityが全てcompleted・shelvedか、紐づくactivityが1件も無いのに、goalが未判定のまま残っているもの。作業は閉じたがgoalの判定を忘れた、または人の答えを待たずに作業だけ閉じた状態で、`judge_goal`で閉じるか作業を開き直す）に、条件文・goalのhandle・activity（紐づくactivityが無ければnull）・経過日数（条件を作った時刻から。満たしてから開き直した条件は最後に満たした時刻から。askを結ぶ・noteを直すといった操作では数え直さない）つきで古い順に返す。判定済みのgoalの条件は、判定時にwaivedになるのでどちらにも出ない。同じ待ちを`items`のaskと二度数えない（上のとおり、条件に束縛されたaskは`items`に出さない）。
 - `backlog`: それ以外の残り。件数とstatus別・domain別の内訳のみ。`stale_in_progress_count`は`stalled`の`total_count`と同じ。`by_status`は期限切れsnoozed（SNOOZE_DURATION_DAYS超過）をpendingとして数える（表示時の評価のみで、DBのstatusは書き換えない）。
-- `fix_checks`: 動いている版に入った、動いたか確かめる番の直しの件数（`open_count`、うち14日を過ぎたものと見直し日を過ぎた試しの機能は`overdue_count`）と次の手（`next`）。0件ならキーごと無い。読むだけで、check_inで知らせる番は進めない
 
 `working`/`stalled`/`recently_done`/`backlog`は`count`と`total_count`が異なれば`limit`で切り詰められている。`awaiting_human`はmeta askが`limit`を無視して追加されるため`count`が`limit`を超えることがあり、`total_count`はkindで絞らない、条件に束縛されていないopen askの件数なので`count`と一致しないことがある。
 
@@ -389,16 +388,6 @@ DBの現状（アクティビティのstatus/heartbeat、askのstatus）から5�
 人の声の決定では、食い違うかもしれない作業に、近い決定を読んだ生きている窓の作業（3件まで）も入れる。読んだ窓はサーバーが動いている間だけ覚えているもの（4.1l）で引く。
 
 起こせる窓の無い相手（窓が無い・閉じた・無人実行・hookの無いつなぎ方・待機切れ・待機しておらず10分以上使われていない窓）は、書いた窓への返事待ちの文に理由つきで出し、書いた窓が代わりに確かめて相手の作業のトピックに書き置きするよう頼む。書いた窓の返事が済んでいる決定（人が置き換えた決定）では、同じ文を`add_decisions`の`conflict_check.unreachable`に入れる。
-
-### 2.41 check_fixes
-
-動いている版に入った直しが、この利用者の手元で動いたかを確かめる。直しのPRが足した`src/fix_checks/<名前>.yaml`（`fixes`＝何が直るか・`trace`＝どの記録や応答が動いた跡か・`try`＝試し方）を版に同梱して配り、サーバーが起動時に、初めて見る名前を台帳（`fix_checks`）へ載せる。
-
-- **知らせ**: 番の来ているものがあると、最初のcheck_inの`env.notices`に件数を1行で出す。新しく入った直しは1つの窓に1回だけ、結果が残らないまま14日たったものは、残るまで1日1回。サブエージェントとheadlessの窓には出さない。`get_overview`の`fix_checks`にも件数が出る。hookは使わないので、リモート接続でもCodexでも同じに届く
-- **一覧**（引数なし）: `{coverage_line, running_version, checks: [{name, fixes, trace, try, version, since, overdue, last_note?}], total_count, how}`。古い順に3件までで、1つの窓が確かめるのはその分だけ。残りは次に知らせを受けた窓に回る。`not_yet`と残したものは14日たつまで出さない。`version`・`since`は、その直しが初めて動いた版と時刻。動いている版に同梱されていないものは出さない
-- **結果**（`name`・`result`・`note`）: `worked`（跡があった・試して動いた）で閉じる。`not_working`（動いていなかった）で閉じ、`friction`のシグナルを積んで番号を`signal_id`で返す。`not_applicable`（OSや使う道具が違い、この利用者には関係ない）で閉じる。`not_yet`（いま確かめられない）は開いたままにし、14日後にまた知らせる。`note`（見た記録や応答、確かめられない訳）は必須。閉じたものも書き直せる。返り値は`{name, result, remaining, signal_id?}`。引数の不足・不正は`VALIDATION_ERROR`、動いている版に無い名前は`NOT_FOUND`
-- **試しの機能**: `CALM_BETA`で有効にしている機能が見直し日（`src/beta.py`の`BETA_REVIEW_ON`）を過ぎると、`beta:<機能名>:<日付>`の名前で同じ一覧に入る。日付が延びれば、次の日付でまた出る
-- **入れたばかりの利用者**: 作業が1件も無いDBでの初めての起動では、直る前の版を使っていないので、同梱済みの直しを対象にしない（`baseline`）
 
 ### 2.45 get_mechanism_status
 
