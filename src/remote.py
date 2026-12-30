@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import fastmcp
@@ -130,7 +131,7 @@ def create_remote_server() -> FastMCP:
     return remote
 
 
-def _public_url_guard(base_url: str) -> dict[str, list[str]]:
+def _public_url_guard(base_url: str) -> dict[str, Any]:
     """公開URLのホストと自分のOriginを、fastmcpのHost/Origin検査に通す引数を返す。
 
     localhostで待ち受けるサーバーに対して、fastmcpはlocalhost以外のHostヘッダを421で断る。
