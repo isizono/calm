@@ -139,7 +139,7 @@ GitHub release は `.github/workflows/release.yml` が出します。前の rele
 
 ## 依存の更新
 
-Dependabot の更新PRは、patch と minor なら Test と E2E が通ったあと `.github/workflows/dependabot-merge.yml` が取り込みます。major は自動では取り込みません。取り込みたくない更新PRは閉じてください。
+Dependabot の更新PRは、patch と minor なら Test と E2E が通ったあと `.github/workflows/dependabot-merge.yml` が取り込みます。Gate など他の workflow が失敗している間は取り込みません。major は自動では取り込みません。取り込みたくない更新PRは閉じてください。
 
 ## AI エージェントと一緒に開発する場合
 

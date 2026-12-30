@@ -1,6 +1,7 @@
 name: Dependabot Merge
 
-# Dependabot の更新PRのうち patch と minor を、Test と E2E が通ったら取り込む。major は人が見る。
+# Dependabot の更新PRのうち patch と minor を、Test と E2E が通り、他の workflow も落ちていなければ
+# 取り込む。major は人が見る。
 # 取り込みには Dependabot secrets の DEPENDABOT_MERGE_TOKEN(このリポジトリだけの PAT。
 # Contents・Pull requests・Workflows の書き込み)を使う。GITHUB_TOKEN で取り込むと main の Test が
 # 起動せず、定期リリースが「Test が通っていない」で止まる。
@@ -89,25 +90,29 @@ jobs:
       REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      - name: Wait for Test on this commit
+      - name: Wait for checks on this commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # PR の本文が書き換わると、同じ commit に Test が2つ走る。全部終わるまで待ち、
-          # 後の実行に置き換えられた cancelled 以外が1つでも失敗していれば取り込まない
+          # この commit に pull_request で走った workflow(Test、Gate など)を、この workflow 以外
+          # 全部待つ。必須チェックでない workflow の失敗は GitHub が止めないので、ここで止める。
+          # PR の本文が書き換わると同じ commit に Test が2つ走るので、workflow ごとに全部の実行を見る。
+          # 後の実行に置き換えられた cancelled は許すが、cancelled しか無い workflow があれば取り込まない
           result="wait"
           for _ in $(seq 80); do
-            result="$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
+            result="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
               --jq '.workflow_runs
-                | if length == 0 or any(.status != "completed") then "wait"
-                  elif any(.conclusion != "success" and .conclusion != "cancelled") then "failed"
-                  elif any(.conclusion == "success") then "ok"
-                  else "cancelled" end')"
+                | map(select(.path != ".github/workflows/dependabot-merge.yml"))
+                | if (any(.[]; .path == ".github/workflows/test.yml") | not) or any(.[]; .status != "completed") then "wait"
+                  elif any(.[]; .conclusion != "success" and .conclusion != "skipped" and .conclusion != "cancelled") then "failed"
+                  elif (group_by(.path) | any(.[]; all(.[]; .conclusion == "cancelled"))) then "cancelled"
+                  elif any(.[]; .path == ".github/workflows/test.yml" and .conclusion == "success") then "ok"
+                  else "no-test" end')"
             [ "$result" != wait ] && break
             sleep 30
           done
           if [ "$result" != ok ]; then
-            echo "::error::$HEAD_SHA の Test が通っていないので取り込みません: $result"
+            echo "::error::$HEAD_SHA のチェックが通っていないので取り込みません: $result"
             exit 1
           fi
 
