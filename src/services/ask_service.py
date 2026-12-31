@@ -1502,6 +1502,8 @@ def answer_ask(
 ) -> dict:
     conn = get_connection()
     try:
+        # 読んでから書くと、間に別の接続が書き終えたとき、待たずに locked で落ちる。読む前に書き込みロックを取る
+        conn.execute("BEGIN IMMEDIATE")
         result = answer_ask_with_conn(
             conn, ask_id, answer_body, session_id=session_id, decided_by=decided_by
         )
@@ -2409,6 +2411,8 @@ def withdraw_ask(
 ) -> dict:
     conn = get_connection()
     try:
+        # 読んでから書くと、間に別の接続が書き終えたとき、待たずに locked で落ちる。読む前に書き込みロックを取る
+        conn.execute("BEGIN IMMEDIATE")
         result = withdraw_ask_with_conn(
             conn, ask_id, reason, session_id=session_id, obsolete=obsolete, keep_wait=keep_wait
         )

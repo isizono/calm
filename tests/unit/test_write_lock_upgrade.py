@@ -68,6 +68,20 @@ def test_retract_waits_its_turn(topic_id, monkeypatch):
     assert outcome == ["locked"]
 
 
+def test_answer_ask_waits_its_turn(topic_id, monkeypatch):
+    ask = ask_service.add_ask("どうするか", None, ["domain:test"], kind="meta")
+    outcome = _write_from_elsewhere_before(monkeypatch, ask_service, "UPDATE asks")
+    assert ask_service.answer_ask(ask["id"], "こうする").get("status") == "answered"
+    assert outcome == ["locked"]
+
+
+def test_withdraw_ask_waits_its_turn(topic_id, monkeypatch):
+    ask = ask_service.add_ask("どうするか", None, ["domain:test"], kind="meta")
+    outcome = _write_from_elsewhere_before(monkeypatch, ask_service, "UPDATE asks")
+    assert ask_service.withdraw_ask(ask["id"], "要らなくなった").get("status") == "withdrawn"
+    assert outcome == ["locked"]
+
+
 def test_promote_reports_why_the_decision_was_not_written(topic_id, monkeypatch):
     """書き込みの順番が来なかったときは、わけを返して問いを振り分け待ちに残す。"""
     ask = ask_service.add_ask("どうするか", None, ["domain:test"], kind="meta")
