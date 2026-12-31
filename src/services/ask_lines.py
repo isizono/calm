@@ -79,7 +79,9 @@ _EN_SIGNALS: dict[str, str] = {
     NEEDLESS: (
         rf"(?:there(?:'s| is) )?no need to ask{_EN_ABOUT}|"
         rf"(?:you )?(?:don't|do not|didn't|did not) (?:need|have) to ask{_EN_ABOUT}|"
-        rf"(?:don't|do not|stop) ask(?:ing)?{_EN_ABOUT}|"
+        # 対象の無い "don't ask me" は「私に聞かれても分からない」でも使うので読まない
+        rf"stop asking{_EN_ABOUT}|"
+        r"(?:don't|do not) ask(?: me)? (?:about )?(?:this|that|these|those)|"
         rf"(?:just )?(?:do|merge) it without asking{_EN_ABOUT}|"
         r"you (?:could have|could've) just done it"
     ),
@@ -297,8 +299,10 @@ def _signal_of(row: sqlite3.Row, words: str | None) -> str | None:
         return OVERRODE
     if words is None and human and not (row["answer_body"] or "").startswith(ANSWER_RECORDED_PREFIXES):
         words = row["answer_body"]
-    if row["choices"] and words is not None and words.strip() == row["chosen"]:
-        words = None  # 選択肢の文は問いを書いた側の言葉で、人の言葉ではない
+    if words is not None and (
+        words.strip() == row["recommended"] or (row["choices"] and words.strip() == row["chosen"])
+    ):
+        words = None  # 選択肢やおすすめの文は問いを書いた側の言葉で、人の言葉ではない
     return read_words(words) or (AS_RECOMMENDED if human and same else None)
 
 
