@@ -37,15 +37,26 @@ def client(mode: str, root: str):
             env=dict(os.environ), cwd=root,
         )
         async with Client(transport, timeout=240) as c:
-            async def call(name, **args):
-                r = await c.call_tool(name, args)
-                text = "".join(getattr(x, "text", "") for x in r.content)
-                if '"error":' in text[:40]:
-                    raise AssertionError(f"{name}: {text[:300]}")
-                return text
+            def body(text):
+                return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
 
             def jid(text, key):
-                return json.JSONDecoder().raw_decode(text[text.index("{"):])[0][key]
+                return body(text)[key]
+
+            async def call(name, **args):
+                for attempt in range(20):
+                    r = await c.call_tool(name, args)
+                    text = "".join(getattr(x, "text", "") for x in r.content)
+                    # まとめて書くツールは、1件が書けなくても全体はエラーにならず errors に入る
+                    if not ('"error":' in text[:40] or (name.startswith("add_") and body(text).get("errors"))):
+                        return text
+                    # 1.12.0 は、起動直後の裏の書き込みと重なると待たずに落ちる。書かれていないので送り直す。
+                    # 出すコミットで起きたら不具合なので、送り直さない
+                    if mode != "seed" or "database is locked" not in text:
+                        break
+                    print(f"{name}: database is locked, retry {attempt + 1}")
+                    await asyncio.sleep(0.5)
+                raise AssertionError(f"{name}: {text[:300]}")
 
             state_path = os.environ["E2E_STATE"]
             if mode in ("fresh", "seed"):
