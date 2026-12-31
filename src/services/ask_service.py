@@ -2193,10 +2193,9 @@ def triage_ask_with_conn(
                     "title": title, "tags": tags,
                 }]
             )
-            if decision_result.get("errors"):
-                raise ValueError(
-                    f"decision creation failed: {decision_result['errors'][0]['error']['message']}"
-                )
+            if not decision_result.get("created"):
+                error = decision_result.get("error") or decision_result["errors"][0]["error"]
+                raise ValueError(f"decision creation failed: {error['message']}")
             promoted_decision_id = decision_result["created"][0]["decision_id"]
 
             cursor = conn.execute(

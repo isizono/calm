@@ -114,6 +114,8 @@ def add_logs(items: list[dict], caller_session_id: str | None = None) -> dict:
 
     conn = get_connection()
     try:
+        # 読んでから書くと、間に別の接続が書き終えたとき、待たずに locked で落ちる。読む前に書き込みロックを取る
+        conn.execute("BEGIN IMMEDIATE")
         for i, item in enumerate(items):
             conn.execute(f"SAVEPOINT item_{i}")
             try:

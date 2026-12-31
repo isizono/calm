@@ -254,6 +254,8 @@ def add_decisions(
     conn = get_connection()
     try:
         conversation = human_words_service.caller_conversation(conn, caller_session_id)
+        # 読んでから書くと、間に別の接続が書き終えたとき、待たずに locked で落ちる。読む前に書き込みロックを取る
+        conn.execute("BEGIN IMMEDIATE")
         for i, item in enumerate(items):
             conn.execute(f"SAVEPOINT item_{i}")
             try:
