@@ -451,6 +451,36 @@ def test_leaving_it_to_someone_else_is_not_entrusting(words, signal):
     assert _row(ask_id)["answer_signal"] == signal
 
 
+@pytest.mark.parametrize("words, signal", [
+    ("up to you", "entrusted"), ("It's up to you.", "entrusted"), ("your call, thanks!", "entrusted"),
+    ("You decide", "entrusted"), ("I’ll leave it to you", "entrusted"), ("either is fine", "entrusted"),
+    ("Sure, go with your recommendation", "entrusted"), ("I don't mind either way", "entrusted"),
+    ("whatever you think is best", "entrusted"),
+    ("as you recommended", "as_recommended"), ("OK, the recommended one", "entrusted"),
+    ("no need to ask", "needless"), ("No need to ask me about this, just do it.", "needless"),
+    ("you didn't need to ask", "needless"), ("don't ask me about this", "needless"), ("up to you. stop asking", "needless"),
+    # 条件・打ち消し・ほかの人・ほかの語が混じる返事は読まない
+    ("up to you, but not today", None), ("your call unless it breaks CI", None), ("leave it to Bob", None),
+    ("up to you and Bob", None), ("don't ask me yet", None), ("don't ask me", None), ("don't ask", None), ("don't ask Bob", None),
+    ("don't go with your recommendation", None), ("not your call", None), ("is it up to you?", None), ("up to you?", None),
+    ("you decide what to order, I'll decide the merge", None), ("ok", None), ("just do it", None),
+    ("whatever", None),
+])
+def test_english_reply_is_read_only_when_nothing_else_is_said(words, signal):
+    assert ask_lines.read_words(words) == signal
+
+
+def test_the_recommended_text_echoed_back_is_not_read_as_human_words():
+    ask_id = _ask("どうする？", choices=None, recommended="Merge it without asking")["id"]
+    _board(ask_id, "Merge it without asking")
+    assert _row(ask_id)["answer_signal"] is None
+
+
+def test_english_entrusting_opens_the_line():
+    _train(["する", "する", "する", "up to you", "no need to ask"])
+    assert _ask("英語で任せた後の問い？", risks=[])["status"] == "answered"
+
+
 def test_override_survives_a_wrong_transcription():
     ask_id = _ask("マージする？")["id"]
     _board(ask_id, "しない")
