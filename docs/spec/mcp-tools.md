@@ -38,7 +38,7 @@ last-synced-migration: 0077
 - `answers_asks`: このdecisionが答えになったaskのidの配列。人どうしの話し合いなどaskの外で決まったことを記録するとき、答えを待っていたaskを開いたまま残さないために渡す。goalの条件に結ばれていないaskでも、同じitemのSAVEPOINTの中で`resolves`の束縛先askと同じ進め方（openなら回答本文を記録の題から作ってanswered、続けてpromoted・`promoted_decision_id`にこのdecision、`triage_reason`に「resolvesで閉じた」、そのaskに結ばれたgoalの条件も`satisfied`にして束縛をこのdecisionへ）で振り分け済みまで進める。通知を希望したaskは回答として通知する。askが無い・openでも振り分け待ち（answeredで未triage）でもない・メタask（`kind='meta'`。一般化ルールの発効は人のpromote裁定と配置を経るため）なら当該itemが`ITEM_ERROR`になり、decisionも作られない。確かめるのは`resolves`より前なので、同じitemの`resolves`で同じaskが先に閉じた場合は二重に振り分けない。同じ呼び出しの別のitemにも同じaskを渡したときは、先のitemの決定に振り分けたまま、後のitemでは閉じ直さずエラーにもしない（後のitemの`answered_asks`には出ない）。語が似ているだけのaskを自動では閉じない（どのaskの答えかは呼んだ側が問いを読んで決める）。created要素に`answered_asks`（閉じたaskのidの配列）が付く。決定を記録した後に気づいたときは`resolve_ask(action="answer", decision_id=...)`（2.35）で閉じる。
 - `supersedes`: このdecisionが置き換える古いdecisionのidの配列。同じitemのSAVEPOINTの中で置き換えの辺（`add_relation(relation_type="supersedes")`と同じ`decision_supersedes`の`replaces`の行）を張り、古いdecisionのpinを新しいdecisionへ移す。無いidを含むと当該itemが`ITEM_ERROR`になり、decisionも作られない。新しい合意が古い決定を覆すと分かっているときは、作成と同時にここで印を付ける（作成後に分かったときは`add_relation`で張る）。
 
-- `ask`: この決定で答えた判断の履歴。`{decided_by, scope?, question?, context?, choices?, recommended?, chosen?, answer?}`。`answer`は人の言葉そのもの（言い換えない）で、askに結ぶときは決定の題から作った回答本文をこの言葉に置き換え、型のあるaskではここから答え方を読む（4.1r）。`decided_by`は必須で`"human"`（人が選んだ）か`"claude"`（人に委ねられてClaudeが選んだ）。`choices`は最大4件・各100字以内で、`choices`があれば`recommended`（選ぶ前に勧めた答え）と`chosen`（選ばれた答え）はそのどれかと一致しなければならない（推奨が覆されたかを比べるため、言い換えを許さない）。選択肢が無いときは`recommended`・`chosen`は自由文（500字以内）。知らないキーを渡すと当該itemが`ITEM_ERROR`になる。
+- `ask`: この決定で答えた判断の履歴。`{decided_by, scope?, question?, context?, choices?, recommended?, chosen?, answer?, ask_again?}`。`ask_again`は人が「次からは聞いて」と言った問いの型（4.1rの聞かずに進める型だけ。`decided_by="human"`と`question`が必須で、`resolves`・`answers_asks`でaskを閉じるitemには付けられない）。`answer`は人の言葉そのもの（言い換えない）で、askに結ぶときは決定の題から作った回答本文をこの言葉に置き換え、型のあるaskではここから答え方を読む（4.1r）。`decided_by`は必須で`"human"`（人が選んだ）か`"claude"`（人に委ねられてClaudeが選んだ）。`choices`は最大4件・各100字以内で、`choices`があれば`recommended`（選ぶ前に勧めた答え）と`chosen`（選ばれた答え）はそのどれかと一致しなければならない（推奨が覆されたかを比べるため、言い換えを許さない）。選択肢が無いときは`recommended`・`chosen`は自由文（500字以内）。知らないキーを渡すと当該itemが`ITEM_ERROR`になる。
   - `resolves`がaskに結ばれた条件を閉じるとき・`answers_asks`でaskを閉じるとき: そのask（取り下げ・見送り済みのものを除く）に`decided_by`・`chosen`を書き、`recommended`はaskにまだ無いときだけ埋める（問いを立てた側の推奨を上書きしない）。`chosen`・`decided_by`は回答時に残った値より優先する（人の回答を書き写しただけのaskを、委ねられてClaudeが選んだと直すのもここで行う）。`chosen`を省くと回答時に残った値を保つ。問い・背景・選択肢はaskにもうあるので、`question`/`context`/`choices`を渡すと`ITEM_ERROR`。askの選択肢にない`chosen`と、askにまだ推奨が無いときの選択肢にない`recommended`も`ITEM_ERROR`。同じaskの別の条件を先の`resolves`で一緒に閉じていた（`already_resolved`で返る）条件を渡したときも、そのaskに書く
   - 結ばれたaskが無いとき: その場で聞いて決めた判断として、askを1件作る。`question`必須。作るaskは`origin='inline'`、振り分け済み（`status='promoted'`・`triage='promote'`・`promoted_decision_id`にこのdecision、回答・振り分けの時刻は今）、`notify_wanted=0`。同じ問い（fingerprint一致）が受け箱で答えを待っている（openか、回答済みで振り分け前）なら、別の行を作らず`ITEM_ERROR`にして、そのaskのidを示して`answers_asks`に渡させる。回答本文は`chosen`、無ければdecisionの題（無ければ本文）。タグはdecisionの有効タグ（topicの継承込み）を`ask_tags`に写し、問いのembeddingはcommit後に足す。振り分け済みなので、同じ問いを後から`add_ask`で受け箱に積むと別の行になる
   - `answer`は、人の言葉の控えがあればそれと照らし、結果がcreated要素の`quote_check`に付く。控えのある会話で`decided_by="human"`なのに無ければ`ITEM_ERROR`（4.1u）
@@ -996,7 +996,7 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 | `outside` | 外部・お金・私生活 | しない（いつも聞く） |
 | `fact` | 事実の確認 | しない（自分で調べるよう`ask_line.why`で返す） |
 
-型は問いを積むClaudeが選ぶ。サーバーは問いの文から型を推し量らない。hookが自動で積む問い（不在時の自動ask）・型ができる前の問い・`add_decisions`の`ask`で作るその場の問いには型が無く、必ず人に聞き、数えもしない。
+型は問いを積むClaudeが選ぶ。サーバーは問いの文から型を推し量らない。hookが自動で積む問い（不在時の自動ask）・型ができる前の問い・`add_decisions`の`ask`で作るその場の問い（`ask_again`を付けたものを除く）には型が無く、必ず人に聞き、数えもしない。
 
 **聞かずに進める条件**（全部を満たすときだけ。1つでも欠ければ受け箱へ積む）:
 - 型の線: その型で答え方が残った直近5件に「覆した」も、読み取れない人の返事（おすすめの付いた問いへの「やめて」「もう少し考える」など、答え方の残らないもの）も無く、「任せた」「聞かなくてよかった」が合わせて2件以上あり、一番新しい1件が60日以内。おすすめどおりの答えが続いただけでは入らない
@@ -1017,7 +1017,7 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 | `as_recommended` | おすすめどおり | 人が選んだ答えがおすすめと一致した、または人の言葉が「おすすめどおり」 |
 | `already_done` | 本人が先に済ませた | 取り下げの理由が、本人がもう済ませたと書いている |
 | `needless` | 聞かなくてよかった | 人の言葉が「聞かなくていい」「勝手にやって」「聞く前に調べて」など |
-| `overrode` | 覆した | 選択肢のある問いで人がおすすめと違う答えを選んだ、または聞かずに進めた決定を人が直した |
+| `overrode` | 覆した | 選択肢のある問いで人がおすすめと違う答えを選んだ、聞かずに進めた決定を人が直した、または人が「次からは聞いて」と言った（`ask.ask_again`） |
 
 - 残す場所: 受け箱（`/api/asks/{id}/answer`）、`resolve_ask`のanswerとwithdraw、`add_decisions`の`answers_asks`・`resolves`と`ask`
 - 人の言葉として読むのは、人が選んだ（`decided_by="human"`）ときの回答本文と、`add_decisions`の`ask.answer`だけ。Claudeが選んだ・誰が選んだか分からない答えは、`ask.answer`に人の言葉が無ければ数えない
@@ -1029,11 +1029,13 @@ decision/log/materialを`retract`すると、その記録に束縛して済み�
 
 **聞く側への戻り方**: 聞かずに進めた決定を、人が決めた決定（`ask.decided_by="human"`）が`supersedes`で置き換える（間に別の置き換えを挟んでも、`add_relation`で後から張ってもよい）と、元の問いが「覆した」になり、その型は直近5件からそれが外れるまで人に聞く。`add_decisions`のcreated要素に`asking_again`（聞く側に戻った型）が付く。まだ決定に残していない問いに、人がおすすめと違う答えを出したときも同じ。人がおすすめと違う答えを選んだだけでも、同じく「覆した」が残って戻る。
 
+直す決定が無いまま、人が型そのものについて「次からは聞いて」と言ったときは、`add_decisions`の`ask.ask_again`にその型を書く。その場の問いが1件作られ、型と「覆した」が付く。`scope`で範囲を絞って書いても、聞く側に戻るのは型全体。聞かずに進めて答え済みになった`add_ask`の`next_step`にも、この残し方を書く。
+
 **hookの無い接続**: 判定・記録とも、ツールの中で済む。hookには頼らない。
 
 **制約**:
 - 型と`risks`は積むClaudeの申告で、サーバーは中身が合っているかを確かめない
-- 人が会話で直しても、`supersedes`と`ask.decided_by="human"`の付いた決定に残さなければ、聞く側に戻らない
+- 人が会話で直しても、`supersedes`か`ask.ask_again`と`ask.decided_by="human"`の付いた決定に残さなければ、聞く側に戻らない
 - 型ができる前の問いには答え方が残っていないので、どの型も最初は人に聞く
 
 ### 4.1x 問いの宛先と読める形（add_askのto・decide・effects・reason・same_as）

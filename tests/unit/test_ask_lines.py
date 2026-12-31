@@ -322,6 +322,65 @@ def test_settled_ask_must_be_recorded_not_dismissed():
 # --- 見せる ---
 
 
+def test_telling_the_type_to_ask_again_puts_it_back_to_asking():
+    _train(OPENING)
+    assert _ask("マージする？", risks=[])["status"] == "answered"
+    result = _decide(ask={
+        "decided_by": "human", "ask_again": "merge", "question": "マージは次から聞く？",
+        "answer": "次からは聞いて",
+    })
+    created = result["created"][0]
+    assert created["asking_again"] == ["merge"]
+    row = _row(created["judged_asks"][0]["ask_id"])
+    assert row["ask_type"] == "merge" and row["answer_signal"] == "overrode"
+    assert _ask("次の直しをマージする？", risks=[])["ask_line"]["ask_human"] is True
+
+
+def test_ask_again_can_reuse_the_question_of_the_ask_just_settled():
+    _train(OPENING)
+    assert _ask("マージする？", risks=[])["status"] == "answered"
+    result = _decide(ask={"decided_by": "human", "ask_again": "merge", "question": "マージする？"})
+    assert result["errors"] == []
+    assert _ask("次の直しをマージする？", risks=[])["ask_line"]["ask_human"] is True
+
+
+@pytest.mark.parametrize("words", ["今回は任せる。次からは聞いて", "任せる、次は聞いて"])
+def test_a_reply_asking_to_be_asked_next_time_is_not_entrusting(words):
+    assert ask_lines.read_words(words) is None
+
+
+def test_type_asked_again_reopens_after_five_newer_answers():
+    _train(OPENING)
+    _decide(ask={"decided_by": "human", "ask_again": "merge", "question": "q"})
+    # 「次からは聞いて」より後の答えだけで直近5件が埋まるまで戻らない
+    _run("UPDATE asks SET signal_at = datetime('now', '-2 hours') WHERE answer_signal IS NOT NULL "
+         "AND answer_signal != 'overrode'")
+    _run("UPDATE asks SET signal_at = datetime('now', '-1 hour') WHERE answer_signal = 'overrode'")
+    _train(["する", "する", "任せる", "任せる"])
+    assert _ask("まだ聞く？", risks=[])["ask_line"]["ask_human"] is True
+    last = _ask("五つ目？")["id"]
+    _board(last, "任せる")
+    assert _ask("もう聞かない？", risks=[])["status"] == "answered"
+
+
+@pytest.mark.parametrize("ask", [
+    {"decided_by": "claude", "ask_again": "merge", "question": "q"},
+    {"decided_by": "human", "ask_again": "design_core", "question": "q"},
+    {"decided_by": "human", "ask_again": ["merge"], "question": "q"},
+    {"decided_by": "human", "ask_again": "merge"},
+])
+def test_ask_again_refuses_what_it_cannot_record(ask):
+    result = _decide(ask=ask)
+    assert result["created"] == [] and result["errors"]
+
+
+def test_ask_again_is_not_taken_on_an_item_that_closes_an_ask():
+    ask_id = _ask("マージする？")["id"]
+    result = _decide(answers_asks=[ask_id], ask={"decided_by": "human", "ask_again": "merge"})
+    assert result["created"] == [] and "ask_again" in result["errors"][0]["error"]["message"]
+    assert _row(ask_id)["status"] == "open"
+
+
 def test_stats_count_signals_by_type():
     _train(OPENING)
     _settled_and_recorded()

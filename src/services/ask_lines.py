@@ -52,12 +52,14 @@ SETTLED_NEXT_STEP = (
     "この型の問いは聞かずにおすすめで進めてよいので、受け箱に積まずおすすめで答え済みにした。待たずに進め、"
     "add_decisionsのitemにanswers_asks=[このaskのid]を付けて決めたことを残す（人には結果だけ伝える）。"
     "あとで人が直したら、直した決定に supersedes=[その決定] と ask={decided_by: \"human\", question, chosen, scope=効く範囲} を"
-    "付ける。この型はまた人に聞くようになる"
+    "付ける。この型はまた人に聞くようになる。人が直す中身を言わず「この種類は次からは聞いて」と言ったら、"
+    "add_decisionsのitemに ask={decided_by: \"human\", ask_again: ask_line.ask_typeの値, question, "
+    "answer: 人の言葉そのまま, scope} を付けて残す"
 )
 
 # 人の言葉から答え方を読む。長い返事や条件の付いた返事は、任せたとも聞かなくてよいとも読まない
 _SHORT_WORDS_CHARS = 40
-_CAVEAT = re.compile(r"ない|じゃなく|ではなく|けど|けれど|ただ|でも、|以外|だめ|ダメ|やめ|待って|困")
+_CAVEAT = re.compile(r"ない|じゃなく|ではなく|けど|けれど|ただ|でも、|以外|だめ|ダメ|やめ|待って|困|次(から)?は?聞いて")
 _NEEDLESS = re.compile(
     r"聞く前に(見|調べ|確かめ|確認)|聞かなくて(も)?(いい|良い|よい|よかった|大丈夫)|聞かないで|いちいち聞|聞くこと(じゃ|では)ない|"
     r"(何|なん|なに)(だ|なの)?(その|この)質問|勝手に(やって|進めて|決めて|して|マージして|消して)(いい|良い|よい|よ|くれ|ください|おいて|ほしい|。|$)"
@@ -323,6 +325,17 @@ def record_correction_with_conn(
     for ask_id in judged_ask_ids:
         types += _mark_corrected(conn, "id = ? AND recommended IS NOT ?", (ask_id, chosen))
     return sorted(set(types))
+
+
+def record_ask_again_with_conn(conn: sqlite3.Connection, ask_id: int, ask_type: str) -> None:
+    """人が「この型は次からは聞いて」と言ったのを残したaskに「覆した」を付け、その型を聞く側に戻す。
+
+    直す決定が無くても戻せるようにするための印で、「覆した」が直近の件数から外れるまで聞く。
+    """
+    conn.execute(
+        "UPDATE asks SET ask_type = ?, answer_signal = 'overrode', signal_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (ask_type, ask_id),
+    )
 
 
 def record_late_supersede_with_conn(conn: sqlite3.Connection, decision_id: int) -> None:
