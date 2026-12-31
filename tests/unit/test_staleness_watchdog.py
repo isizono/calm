@@ -160,7 +160,8 @@ class TestDebounceRevertNoShutdown:
             debounced = []
 
             def revert_during_debounce(timeout=None):
-                # ループスレッドの待機も同じEventを使うので、debounceの待機だけ差し替える
+                # ループスレッドの待機も同じEventを使うので、debounceの待機だけ差し替える。
+                # 秒数で見分けるため、check_interval_secとは違う値にしておく
                 if timeout != wd._debounce_sec:
                     return real_wait(timeout)
                 debounced.append(timeout)
@@ -171,7 +172,7 @@ class TestDebounceRevertNoShutdown:
 
             wd._check_once()  # debounce待機を含め同期的に1回分実行
 
-            assert debounced == [0.2]
+            assert len(debounced) == 1
             assert shutdown_called.is_set() is False
         finally:
             wd.stop()
