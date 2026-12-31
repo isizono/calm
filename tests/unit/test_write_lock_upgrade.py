@@ -69,13 +69,21 @@ def test_retract_waits_its_turn(topic_id, monkeypatch):
 
 
 def test_promote_reports_why_the_decision_was_not_written(topic_id, monkeypatch):
-    """決定を1件も書けず全体のエラーで返ったときも、わけを返して問いを振り分け待ちに残す。"""
+    """書き込みの順番が来なかったときは、わけを返して問いを振り分け待ちに残す。"""
     ask = ask_service.add_ask("どうするか", None, ["domain:test"], kind="meta")
     ask_service.answer_ask(ask["id"], "こうする")
-    monkeypatch.setattr(
-        ask_service, "add_decisions",
-        lambda items: {"error": {"code": "DATABASE_ERROR", "message": "database is locked"}},
-    )
-    result = ask_service.triage_ask(ask["id"], "promote", decision="こうする", reason="理由", topic_id=topic_id)
+
+    def connect_without_waiting():
+        conn = get_connection()
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    monkeypatch.setattr(decision_service, "get_connection", connect_without_waiting)
+    other = sqlite3.connect(get_db_path())
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        result = ask_service.triage_ask(ask["id"], "promote", decision="こうする", reason="理由", topic_id=topic_id)
+    finally:
+        other.close()
     assert "database is locked" in result["error"]["message"]
     assert ask_service.get_asks(ids=[ask["id"]], status=None)["asks"][0]["status"] == "answered"
