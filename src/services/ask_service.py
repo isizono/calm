@@ -2002,7 +2002,8 @@ def record_decision_judgment_with_conn(
         """,
         (fingerprint,),
     ).fetchone() or _waiting_ask_deciding(conn, question)
-    if pending:
+    # ask_again は型への指示で、待っている ask への答えではないので、同じ問いが待っていても残す
+    if pending and judgment.get("ask_again") is None:
         raise ValueError(
             f"ask: the same question is waiting in the inbox as ask {pending['id']} (open or answered, "
             f"not triaged); pass answers_asks=[{pending['id']}] instead of ask.question"
