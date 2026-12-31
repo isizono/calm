@@ -70,6 +70,42 @@ _ENTRUSTED = re.compile(
     r"(^|[、。 ]|全部|じゃあ|とりあえず)(おすすめ|オススメ|お勧め|推奨)(の(ほう|方|案|やつ))?で(?!しょ|す|は)"
 )
 _AS_RECOMMENDED = re.compile(r"(おすすめ|オススメ|お勧め|推奨)(の)?(どおり|どうり|通り)")
+
+# 英語は、返事の全体が下の言い回しと添え言葉だけでできているときに限って読む。一部だけの一致で読むと、
+# 「up to you, but not today」のような条件の付いた返事や、ほかの人に任せる返事まで聞かない側に数えてしまう
+_EN_CHARS = 120
+_EN_ABOUT = r"(?: me)?(?: (?:about )?(?:this|that|these|those))?"
+_EN_SIGNALS: dict[str, str] = {
+    NEEDLESS: (
+        rf"(?:there(?:'s| is) )?no need to ask{_EN_ABOUT}|"
+        rf"(?:you )?(?:don't|do not|didn't|did not) (?:need|have) to ask{_EN_ABOUT}|"
+        rf"(?:don't|do not|stop) ask(?:ing)?{_EN_ABOUT}|"
+        rf"(?:just )?(?:do|merge) it without asking{_EN_ABOUT}|"
+        r"you (?:could have|could've) just done it"
+    ),
+    AS_RECOMMENDED: (
+        r"(?:(?:do|go) )?as (?:you )?(?:recommended|suggested|proposed)|"
+        r"your recommendation (?:is fine|is good|works)"
+    ),
+    ENTRUSTED: (
+        r"(?:it's |its |it is )?(?:up to you|your (?:call|choice))|"
+        r"you (?:can )?(?:decide|choose|pick)|"
+        r"(?:i(?:'ll| will) |i )?leave (?:it|that) (?:up )?to you|"
+        r"(?:either|either one|either way|any|any of them|anything)(?: one)? (?:is fine|works)|"
+        r"(?:i )?(?:don't|do not) mind(?: (?:either way|which))?|no preference|"
+        r"go with (?:your|the) (?:recommendation|pick|suggestion)|"
+        r"(?:go with )?(?:the )?recommended (?:one|option)|"
+        r"(?:go with )?whatever you (?:recommend|suggest|prefer|think(?: is best)?)|"
+        r"(?:do )?what(?:ever)? you think is best|"
+        r"use your (?:own )?(?:judgment|judgement)"
+    ),
+}
+_EN_FILLER = (
+    r"ok|okay|sure|yes|yeah|yep|fine|please|thanks|thank you|sounds good|go ahead|just do it|do it|i trust you"
+)
+# 「?」は区切りにしない（"up to you?" は任せた返事ではなく聞き返し）
+_EN_SEP = r"(?:[\s,.;:!()\-–—]+|$)"
+_EN_REPLY = re.compile(rf"(?:(?:{'|'.join(_EN_SIGNALS.values())}|{_EN_FILLER}){_EN_SEP})+")
 _DID_IT = r"(済ませ(た|て(い)?(る|た))|マージした|片付けた|やった|やってある|終わらせた|終えた|対応した)(?!か|ら|い|ほう|方|こと)"
 _HUMAN_DID_IT = re.compile(rf"(本人|ユーザー|人)(が|は)[^。、\n]{{0,20}}?{_DID_IT}")
 _DID_IT_SELF = re.compile(_DID_IT)
@@ -224,9 +260,22 @@ def settle_with_conn(conn: sqlite3.Connection, ask_id: int, session_id: str | No
 # ----------------------------------------
 
 
+def _read_english(text: str) -> str | None:
+    """英語の返事の答え方。全体が決まった言い回しだけでできていなければNone。"""
+    text = text.lower().replace("’", "'")
+    if len(text) > _EN_CHARS or not _EN_REPLY.fullmatch(text):
+        return None
+    for signal, phrases in _EN_SIGNALS.items():
+        if re.search(rf"\b(?:{phrases}){_EN_SEP}", text):
+            return signal
+    return None
+
+
 def read_words(words: str | None) -> str | None:
     """人の言葉だけから分かる答え方。分からなければNone。"""
     text = " ".join((words or "").split())
+    if signal := _read_english(text):
+        return signal
     if not text or len(text) > _SHORT_WORDS_CHARS:
         return None
     needless = _NEEDLESS.search(text) is not None
