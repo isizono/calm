@@ -47,16 +47,18 @@ def client(mode: str, root: str):
                 for attempt in range(20):
                     r = await c.call_tool(name, args)
                     text = "".join(getattr(x, "text", "") for x in r.content)
-                    # まとめて書くツールは、1件が書けなくても全体はエラーにならず errors に入る
-                    if not ('"error":' in text[:40] or (name.startswith("add_") and body(text).get("errors"))):
+                    # この2つは、1件が書けなくても全体はエラーにならず errors に入る
+                    errors = body(text).get("errors") if name in ("add_decisions", "add_logs") else None
+                    if not errors and '"error":' not in text[:40]:
                         return text
+                    why = json.dumps(errors, ensure_ascii=False) if errors else text
                     # 1.12.0 は、起動直後の裏の書き込みと重なると待たずに落ちる。書かれていないので送り直す。
                     # 出すコミットで起きたら不具合なので、送り直さない
-                    if mode != "seed" or "database is locked" not in text:
+                    if mode != "seed" or "database is locked" not in why:
                         break
                     print(f"{name}: database is locked, retry {attempt + 1}")
                     await asyncio.sleep(0.5)
-                raise AssertionError(f"{name}: {text[:300]}")
+                raise AssertionError(f"{name}: {why[:300]}")
 
             state_path = os.environ["E2E_STATE"]
             if mode in ("fresh", "seed"):
