@@ -57,6 +57,7 @@ user-invocable: false
 1. 決めたことを`add_decisions`で残し、itemに`answers_asks: [<返ったid>]`を付ける。`ask`を付けるなら`decided_by: "claude"`にする（人が選んだことにしない）
 2. 人には「こう決めて進めた」と結果だけ伝える。よいかどうかは聞き返さない
 3. あとで人が直したら、直した決定に`supersedes: [<1.の決定>]`と`ask: {decided_by: "human", scope: <効く範囲>, question, chosen, answer: <人の言葉そのまま>}`を付ける。その型はまた人に聞くようになる
+4. 人が直す中身を言わず「この種類は次からは聞いて」「勝手に決めないで」と言ったら、`add_decisions`のitemに`ask: {decided_by: "human", ask_again: <型>, question, answer: <人の言葉そのまま>, scope: <効く範囲>}`を付ける。その型はまた人に聞くようになる（`answers_asks`・`resolves`とは別のitemにする）
 
 ## 宛先
 

@@ -1785,7 +1785,9 @@ def settle_with_decision(
 # add_decisions の item に書いた判断（ask）
 # ========================================
 
-_JUDGMENT_KEYS = frozenset({"question", "context", "choices", "recommended", "chosen", "decided_by", "answer", "scope"})
+_JUDGMENT_KEYS = frozenset({
+    "question", "context", "choices", "recommended", "chosen", "decided_by", "answer", "scope", "ask_again",
+})
 
 
 def parse_decision_judgment(value: object) -> dict | None:
@@ -1793,7 +1795,8 @@ def parse_decision_judgment(value: object) -> dict | None:
 
     受け付けるキー: decided_by（必須、"human"|"claude"）、question、context、choices、
     recommended、chosen、answer（人の言葉そのもの）、scope（人の指示が効く範囲。返り値では
-    instruction_scope_service.Scope）。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
+    instruction_scope_service.Scope）、ask_again（人が次からは聞くよう言った問いの型。
+    decided_by="human"だけ）。choicesがあれば recommended・chosen はそのどれか。誤りは ValueError
     （呼び出し側が item ごと巻き戻す）。question が要るかどうかは、resolves が ask に結んだ
     条件を閉じるかで決まるので、record_decision_judgment_with_conn で確かめる。
     """
@@ -1842,6 +1845,14 @@ def parse_decision_judgment(value: object) -> dict | None:
         raise ValueError("ask.answer must be a string")
     judged["answer"] = (answer or "").strip()[:ANSWER_BODY_MAX_LEN] or None
     judged["scope"] = instruction_scope_service.parse(value.get("scope"))
+    ask_again = value.get("ask_again")
+    if ask_again is not None:
+        learnable = sorted(ask_lines.LEARNABLE_TYPES)
+        if ask_again not in learnable:
+            raise ValueError(f"ask.ask_again must be one of {learnable} (other types are always asked)")
+        if decided_by != "human":
+            raise ValueError('ask.ask_again needs decided_by="human"')
+    judged["ask_again"] = ask_again
     return judged
 
 
@@ -1927,9 +1938,17 @@ def record_decision_judgment_with_conn(
     （topic の継承込み）を写す。通知は要らないので notify_wanted=0。問いの embedding は
     commit 後に呼び出し側が insert_ask_embedding_with_conn で足す。
 
+    judgment に ask_again があれば、作る ask にその型と「覆した」を付けて型を聞く側に戻す。
+    ask を閉じる item には付けられない（閉じる ask の型・答え方を書き換えてしまうため）。
+
     Returns: [{"ask_id": int, "created": bool}, ...]
     """
     if bound_ask_ids:
+        if judgment.get("ask_again") is not None:
+            raise ValueError(
+                "ask.ask_again cannot be given when resolves or answers_asks closes an ask; "
+                "put it in a separate item with its own ask.question"
+            )
         given = [f for f in ("question", "context", "choices") if judgment.get(f) is not None]
         if given:
             raise ValueError(
@@ -2032,6 +2051,8 @@ def record_decision_judgment_with_conn(
         """,
         (ask_id, decision_id, ask_id, decision_id),
     )
+    if judgment.get("ask_again") is not None:
+        ask_lines.record_ask_again_with_conn(conn, ask_id, judgment["ask_again"])
     return [{"ask_id": ask_id, "created": True}]
 
 

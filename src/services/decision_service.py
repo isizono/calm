@@ -159,11 +159,14 @@ def add_decisions(
               そのaskを振り分け済み（promoted、promoted_decision_idにこのdecision）まで進める。条件が無い・openでない・activity/decision/log/materialに
               束縛済みのときはitemエラー（decisionも作られない）
             - ask (dict, optional): この決定で答えた判断。{decided_by (必須、"human"|"claude"),
-              question, context, choices, recommended, chosen}。choicesがあればrecommended・chosenは
+              question, context, choices, recommended, chosen, ask_again}。choicesがあればrecommended・chosenは
               そのどれか。resolvesがaskに結んだ条件を閉じるときは、そのaskにdecided_by・chosenを書き、
               recommendedは未記入のときだけ埋める（question/context/choicesは渡せない）。結んだaskが
               無ければquestion必須で、その場で決めた判断としてaskを1件作る（origin='inline'、
               振り分け済みpromoted、promoted_decision_idにこのdecision、タグは有効タグを写す）。
+              ask_againは、人が「この型の問いは次からは聞いて」と言ったときの型（decided_by="human"で、
+              askを閉じないitemだけ）。作るaskにその型と「覆した」を付けて聞く側に戻し、created要素に
+              asking_again が付く。直す決定が無くても戻せる。
               created要素に judged_asks [{ask_id, created}] が付く。answerは人の言葉そのもの（一部でよい）で、
               人の言葉の控えがあればそれと照らし、合えばその発言を結ばれたものにして、created要素に
               quote_check {state: verified|not_found|unverified, bulk?, note?} を付ける。
@@ -423,6 +426,9 @@ def add_decisions(
                     )
                     if judgment and judgment["decided_by"] == "human" else []
                 )
+
+                if judgment and judgment["ask_again"]:
+                    asking_again = sorted({*asking_again, judgment["ask_again"]})
 
                 # 食い違いの問いが開いていた決定を人の決定で置き換えたなら、その決定が答え
                 if supersedes:

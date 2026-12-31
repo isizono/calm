@@ -766,7 +766,8 @@ def add_decisions(items: list[dict], ctx: Context) -> dict:
         - resolves (list[int]): add_logsと同じ（bound=このdecision）
         - supersedes (list[int]): この決定が置き換える古いdecisionのid。古い合意を覆したら必ず付ける
         - ask (dict): 人が選んだ・委ねられた判断 {decided_by(必須 human|claude), question, choices,
-          recommended, chosen, answer=人の言葉そのまま（humanなら付ける）, scope}。
+          recommended, chosen, answer=人の言葉そのまま（humanなら付ける）, scope, ask_again}。
+          ask_again(型): 聞かずに進める型(merge等)を人が「次からは聞いて」と言ったら、その型を書く（human限定）。
           scope(効く範囲。human必須): activity=この作業 | activity:<id> | repo=このリポジトリ | repo:<owner/name> | all=どの作業でも。
           迷えば狭い方。resolves・answers_asksでaskを閉じるならそのaskに書き、無ければquestion必須で新規作成
         - answers_asks (list[int]): この決定が答えたaskのid。同じ書き込みでこの決定に振り分けて閉じる
