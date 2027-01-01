@@ -104,6 +104,34 @@ def test_sigterm_terminates_launcher(launcher_env, spawned):
     assert p.wait(timeout=15) == 0  # 強制終了(1)ではなく通常終了
 
 
+def test_sigterm_during_a_destructor_still_exits_normally(launcher_env, spawned):
+    """デストラクタの中で投げた例外はPythonに捨てられる。そこに割り込んでも終わること。"""
+    script = textwrap.dedent(
+        """
+        import asyncio, os, signal, time
+        from src import launcher
+        launcher.SHUTDOWN_DEADLINE_SEC = 3.0
+
+        class Dying:
+            def __del__(self):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.1)
+
+        async def bridge(state):
+            Dying()
+            await asyncio.sleep(60)
+
+        launcher._bridge = bridge
+        launcher.main()
+        """
+    )
+    p = subprocess.Popen(
+        [sys.executable, "-c", script], env=launcher_env, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    spawned.append(p)
+    assert p.wait(timeout=30) == 0
+
+
 def test_launcher_exits_when_watched_cli_dies_even_if_direct_parent_lives(launcher_env, spawned, held_stdin):
     cli = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
     spawned.append(cli)

@@ -1297,6 +1297,8 @@ async def _run_retry_loop() -> None:
     なら連続失敗が MAX_RETRIES 回まで（健全に動いたbridgeが切れたときは数え直す）。
     stdin EOF（Claude Code終了）時は即座に終了する。
     """
+    global _main_task
+    _main_task = asyncio.current_task()
     state = _StdinBridgeState()
     reader_task = asyncio.ensure_future(_stdin_reader_task(state))
     try:
@@ -1437,6 +1439,9 @@ def _parent_watch_targets() -> list[psutil.Process]:
 
 _shutdown_timer_started = False
 
+# イベントループで動いている本体。シグナルを受けたときにキャンセルする相手
+_main_task: asyncio.Task | None = None
+
 
 def _force_exit() -> None:
     logger.error("Shutdown did not finish within %ss; forcing exit", SHUTDOWN_DEADLINE_SEC)
@@ -1505,7 +1510,11 @@ def main() -> None:
             killer = threading.Timer(SHUTDOWN_DEADLINE_SEC, _force_exit)
             killer.daemon = True
             killer.start()
-        return sys.exit(0)  # atexitが発火する
+        if _main_task is None or _main_task.done():
+            sys.exit(0)  # atexitが発火する
+        # ここで例外を投げると、割り込んだ先がデストラクタやweakrefのコールバックのとき
+        # Pythonに捨てられ、終了しないまま動き続ける。本体のキャンセルで終わらせる
+        _main_task.get_loop().call_soon_threadsafe(_main_task.cancel)
     signal.signal(signal.SIGTERM, _exit_handler)
     # SIGBREAK（Ctrl+Break）はWindowsにしか無い。
     if hasattr(signal, "SIGBREAK"):
@@ -1527,7 +1536,7 @@ def main() -> None:
 
     try:
         asyncio.run(_run_retry_loop())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
 
     _cleanup()
