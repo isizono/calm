@@ -211,6 +211,8 @@ def retract(entity_type: str, ids: list[int], undo: bool = False) -> dict:
 
     conn = get_connection()
     try:
+        # 読んでから書くと、間に別の接続が書き終えたとき、待たずに locked で落ちる。読む前に書き込みロックを取る
+        conn.execute("BEGIN IMMEDIATE")
         for i, entity_id in enumerate(ids):
             conn.execute(f"SAVEPOINT retract_{i}")
             item_waits: list[dict] = []
