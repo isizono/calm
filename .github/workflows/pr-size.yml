@@ -32,7 +32,7 @@ jobs:
         run: git fetch origin "${{ github.event.pull_request.base.ref }}"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           # test.yml と同一のキャッシュキーを使うため復元のみ。保存は test.yml の
